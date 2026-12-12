@@ -5,7 +5,10 @@ import path from "node:path";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  assertSafeAttachmentPath,
+  ensurePrivateDir,
   formatPromptWithAttachments,
+  InvalidAttachmentPathError,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_PER_PROMPT,
   savePromptImages,
@@ -107,6 +110,61 @@ describe("prompt.image attachment store", () => {
 
     const tooMany = Array.from({ length: MAX_IMAGES_PER_PROMPT + 1 }, () => ({ data: TINY_PNG_B64, mimeType: "image/png" }));
     await expect(savePromptImages(tooMany, { dir })).rejects.toThrow(/At most/i);
+  });
+
+  it("rejects CR or LF in attachment paths with InvalidAttachmentPathError (#154)", () => {
+    for (const badPath of ["/tmp/a\nb.txt", "/tmp/a\rb.txt", "/tmp/a.txt\n", "\r/tmp/a.txt", "\n"]) {
+      expect(() => assertSafeAttachmentPath(badPath)).toThrow(InvalidAttachmentPathError);
+      try {
+        formatPromptWithAttachments("check file", [], [badPath]);
+        expect.unreachable("expected InvalidAttachmentPathError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(InvalidAttachmentPathError);
+        expect((error as InvalidAttachmentPathError).code).toBe("invalid_attachment_path");
+      }
+      expect(() => formatPromptWithAttachments("check image", [badPath], [])).toThrow(InvalidAttachmentPathError);
+    }
+  });
+
+  it("ensurePrivateDir refuses symlinks, regular files, and foreign-uid directories, and enforces 0700 permissions (#154)", async () => {
+    const base = await makeTempDir("paseo-att-sec-");
+
+    // 1. Symlink to a real directory is refused (never followed).
+    const realTarget = path.join(base, "real-target");
+    await fs.mkdir(realTarget, { mode: 0o700 });
+    const symlinkPath = path.join(base, "symlink-dir");
+    await fs.symlink(realTarget, symlinkPath);
+    await expect(ensurePrivateDir(symlinkPath)).rejects.toThrow(/not a regular directory/i);
+    await expect(savePromptImages([{ data: TINY_PNG_B64, mimeType: "image/png" }], { dir: symlinkPath })).rejects.toThrow(
+      /not a regular directory/i,
+    );
+
+    // 2. Regular file at the directory path is refused.
+    const regularFile = path.join(base, "not-a-dir");
+    await fs.writeFile(regularFile, "x", { mode: 0o600 });
+    await expect(ensurePrivateDir(regularFile)).rejects.toThrow(/not a regular directory/i);
+
+    // 3. Directory owned by another uid is refused.
+    const foreignDir = path.join(base, "foreign-uid");
+    await fs.mkdir(foreignDir, { mode: 0o700 });
+    const currentUid = process.getuid?.() ?? 1000;
+    await expect(ensurePrivateDir(foreignDir, () => currentUid + 1)).rejects.toThrow(/owned by another user/i);
+    await expect(
+      savePromptImages([{ data: TINY_PNG_B64, mimeType: "image/png" }], {
+        dir: foreignDir,
+        getuid: () => currentUid + 1,
+      }),
+    ).rejects.toThrow(/owned by another user/i);
+
+    // 4. Existing loose-permission directory owned by current user is tightened to 0700.
+    if (process.platform !== "win32") {
+      const looseDir = path.join(base, "loose-dir");
+      await fs.mkdir(looseDir, { mode: 0o755 });
+      await fs.chmod(looseDir, 0o755);
+      expect((await fs.lstat(looseDir)).mode & 0o777).toBe(0o755);
+      await ensurePrivateDir(looseDir);
+      expect((await fs.lstat(looseDir)).mode & 0o777).toBe(0o700);
+    }
   });
 });
 
@@ -1175,6 +1233,59 @@ describe("structured ProviderContent attachments in prompts", () => {
       );
     } finally {
       session.close();
+    }
+  });
+
+  it("rejects uploaded_file paths containing CR or LF with a typed not_written error without writing anything (#154)", async () => {
+    const stateDir = await makeTempDir("paseo-upload-crlf-");
+    process.env.XDG_STATE_HOME = stateDir;
+
+    for (const [id, badPath] of [
+      ["lf-mid", "/tmp/report\nrm -rf /"],
+      ["cr-mid", "/tmp/report\rsubmit"],
+      ["lf-end", "/tmp/report.txt\n"],
+      ["cr-only", "\r\n"],
+    ] as const) {
+      const { session, events, submitPrompt } = await makeActiveSession();
+      try {
+        await session.prompt({
+          clientMessageId: id,
+          delivery: "auto",
+          input: {
+            type: "message",
+            content: [
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+              {
+                type: "uploaded_file",
+                id: `up-${id}`,
+                fileName: "report.txt",
+                mimeType: "text/plain",
+                size: 10,
+                path: badPath,
+              },
+              { type: "text", text: "please inspect" },
+            ],
+          },
+        });
+        expect(submitPrompt).not.toHaveBeenCalled();
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "session.prompt_result",
+            clientMessageId: id,
+            result: {
+              type: "failed",
+              error: {
+                message: expect.stringMatching(/CR or LF/i),
+                code: "not_written",
+              },
+            },
+          }),
+        );
+        // No image files were persisted because validation rejected the prompt pre-write.
+        await expect(fs.readdir(path.join(stateDir, "paseo-mux", "attachments"))).rejects.toThrow();
+      } finally {
+        session.close();
+      }
     }
   });
 });

@@ -16,11 +16,24 @@ import {
 } from "./backend/protocol.js";
 import { BackendError } from "./backend/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
-import { formatPromptWithAttachments, savePromptImages, type ImageAttachmentInput } from "./attachments.js";
+import {
+  assertSafeAttachmentPath,
+  formatPromptWithAttachments,
+  savePromptImages,
+  type ImageAttachmentInput,
+} from "./attachments.js";
 import { isTextAttachment, renderProviderContentAsText } from "./prompt-content.js";
 import type { MuxHarnessSession } from "./session.js";
 
-const DEFINITE_PROMPT_REJECTIONS = new Set(["empty_agent_prompt", "agent_not_found", "agent_not_ready", "agent_blocked", "invalid_params", "ambiguous_agent_target"]);
+const DEFINITE_PROMPT_REJECTIONS = new Set([
+  "empty_agent_prompt",
+  "agent_not_found",
+  "agent_not_ready",
+  "agent_blocked",
+  "invalid_params",
+  "ambiguous_agent_target",
+  "process_changed",
+]);
 const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
 
@@ -358,7 +371,15 @@ export class PromptController {
         } else if (part.type === "image") {
           imageParts.push({ data: part.data, mimeType: part.mimeType });
         } else if (part.type === "uploaded_file") {
-          if (typeof part.path === "string" && part.path.trim()) uploadedPaths.push(part.path.trim());
+          if (typeof part.path === "string") {
+            try {
+              assertSafeAttachmentPath(part.path);
+            } catch (error) {
+              return fail(error instanceof Error ? error.message : String(error), "not_written");
+            }
+            const trimmed = part.path.trim();
+            if (trimmed) uploadedPaths.push(trimmed);
+          }
         } else {
           const rendered = renderProviderContentAsText(part);
           if (rendered !== null) {

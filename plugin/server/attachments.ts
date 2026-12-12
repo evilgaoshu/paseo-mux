@@ -1,5 +1,6 @@
 import { STATE_DIR_NAME } from "../shared/persisted-names.js";
 import { randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,27 @@ export interface AttachmentStoreOptions {
   home?: string;
   now?: () => number;
   ttlMs?: number;
+  /** Override current process uid check (used by tests). */
+  getuid?: () => number;
+}
+
+const ATTACHMENT_PATH_NEWLINE_RE = /[\r\n]/;
+
+/** Typed error thrown when an attachment path contains CR or LF characters. */
+export class InvalidAttachmentPathError extends Error {
+  readonly code = "invalid_attachment_path" as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidAttachmentPathError";
+  }
+}
+
+/** Reject attachment paths containing CR or LF so they cannot break out of inline tags or inject terminal input. */
+export function assertSafeAttachmentPath(filePath: string, label = "Uploaded file"): void {
+  if (ATTACHMENT_PATH_NEWLINE_RE.test(filePath)) {
+    throw new InvalidAttachmentPathError(`${label} path must not contain CR or LF characters.`);
+  }
 }
 
 function expandTilde(value: string, home: string): string {
@@ -76,18 +98,40 @@ function decodeImagePart(part: ImageAttachmentInput): { ext: string; bytes: Buff
   return { ext, bytes };
 }
 
-async function ensurePrivateDir(dirPath: string): Promise<void> {
-  try {
-    const stat = await fs.lstat(dirPath);
-    if (!stat.isDirectory()) {
+async function verifyPrivateDir(dirPath: string, stat: Stats, getuid?: () => number): Promise<void> {
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Attachments path is not a regular directory: ${dirPath}`);
+  }
+  const currentUid = getuid ? getuid() : process.getuid?.();
+  if (currentUid !== undefined && stat.uid !== currentUid) {
+    throw new Error(`Attachments directory is owned by another user: ${dirPath}`);
+  }
+  if (process.platform !== "win32" && (stat.mode & 0o777) !== 0o700) {
+    await fs.chmod(dirPath, 0o700);
+    const updated = await fs.lstat(dirPath);
+    if (updated.isSymbolicLink() || !updated.isDirectory()) {
       throw new Error(`Attachments path is not a regular directory: ${dirPath}`);
     }
+    if (currentUid !== undefined && updated.uid !== currentUid) {
+      throw new Error(`Attachments directory is owned by another user: ${dirPath}`);
+    }
+    if ((updated.mode & 0o777) !== 0o700) {
+      throw new Error(`Attachments directory does not have private (0700) permissions: ${dirPath}`);
+    }
+  }
+}
+
+export async function ensurePrivateDir(dirPath: string, getuid?: () => number): Promise<void> {
+  try {
+    const stat = await fs.lstat(dirPath);
+    await verifyPrivateDir(dirPath, stat, getuid);
     return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
   }
   await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
-  await fs.chmod(dirPath, 0o700).catch(() => undefined);
+  const stat = await fs.lstat(dirPath);
+  await verifyPrivateDir(dirPath, stat, getuid);
 }
 
 async function pruneOldAttachments(dirPath: string, nowMs: number, ttlMs: number): Promise<void> {
@@ -123,7 +167,7 @@ export async function savePromptImages(
   }
   const decoded = images.map(decodeImagePart);
   const dirPath = attachmentsDir(options);
-  await ensurePrivateDir(dirPath);
+  await ensurePrivateDir(dirPath, options.getuid);
 
   const written: string[] = [];
   try {
@@ -151,9 +195,11 @@ export function formatPromptWithAttachments(
 ): string {
   const lines: string[] = [];
   for (const imagePath of imagePaths) {
+    assertSafeAttachmentPath(imagePath, "Attached image");
     lines.push(`[Attached image: ${imagePath}]`);
   }
   for (const filePath of uploadedFilePaths) {
+    assertSafeAttachmentPath(filePath, "Uploaded file");
     lines.push(`[Attached file: ${filePath}]`);
   }
   const trimmed = userText.trim();

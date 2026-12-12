@@ -297,7 +297,11 @@ describe("generic adapter in a session", () => {
     expect(session.state.outcome).toBe("active");
     await session.prompt(prompt("p1", "do the thing"));
     expect(promptResults(events)).toEqual(["p1:turn"]);
-    expect(log.find((entry) => entry.method === "agent.prompt")?.params).toEqual({ target: "pane-1", text: "do the thing" });
+    expect(log.find((entry) => entry.method === "agent.prompt")?.params).toEqual({
+      target: "pane-1",
+      text: "do the thing",
+      expected_pid: 100,
+    });
     expect(count("pane.send_keys")).toBe(0); // submission is agent.prompt, never raw keystrokes
   });
 
@@ -318,7 +322,11 @@ describe("generic adapter in a session", () => {
     const { session, events, log } = await world();
     await session.prompt(prompt("p2", "line one\n\tline two\r\n"));
     expect(promptResults(events)).toEqual(["p2:turn"]);
-    expect(log.find((entry) => entry.method === "agent.prompt")?.params).toEqual({ target: "pane-1", text: "line one\n\tline two\r\n" });
+    expect(log.find((entry) => entry.method === "agent.prompt")?.params).toEqual({
+      target: "pane-1",
+      text: "line one\n\tline two\r\n",
+      expected_pid: 100,
+    });
   });
 
   it("refuses a control character in a slash command's arguments before agent.prompt", async () => {
@@ -533,5 +541,26 @@ describe("generic adapter in a session", () => {
     await session.live.reconcile();
     expect(timelineRows(events).length).toBe(before);
     expect(session.state.outcome).toBe("active");
+  });
+
+  it("passes expected_pid for non-tmux backends and classifies process_changed as a definite rejection (#154)", async () => {
+    for (const paneId of ["hc:t42", "rex:block:b-7"]) {
+      const seen: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const delivery = await genericAdapter.submitPrompt(
+        { pid: 4321, ref: null, instanceId: "4321@start", paneId, terminalId: paneId, agentKind: "grok" },
+        "check status",
+        {
+          signal: new AbortController().signal,
+          request: mockBackendRequest(async (method, params) => {
+            seen.push({ method, params });
+            throw new BackendError("process_changed", "The foreground process in the terminal changed");
+          }),
+        },
+      );
+      expect(seen).toEqual([
+        { method: "agent.prompt", params: { target: paneId, text: "check status", expected_pid: 4321 } },
+      ]);
+      expect(delivery).toEqual({ type: "rejected", message: "The foreground process in the terminal changed" });
+    }
   });
 });

@@ -1,5 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { mapAgentExecutable, posixQuote, stripAnsi } from "../backend/shell-quote.js";
+import {
+  DISALLOWED_CONTROL_CHAR_RE,
+  mapAgentExecutable,
+  posixQuote,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -10,7 +16,7 @@ import type {
   TabCreatedResult,
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
-import { isShellForeground } from "../shell.js";
+import { isPlainShellForeground } from "../shell.js";
 import { isHerdrCoreId, parseHcPaneId, parseHcTabId, parseHcWorkspaceId, toHcPaneId, toHcTabId, toHcWorkspaceId } from "./ids.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS, HC_SEND_TIMEOUT_MS } from "./transport.js";
 import {
@@ -19,6 +25,7 @@ import {
   DEFAULT_TAB_ID,
   detectHcAgentKind,
   type HcTerminal,
+  mapHcStatusState,
   mapKeyNameForHc,
 } from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
@@ -26,14 +33,6 @@ import type { HerdrCoreRpc } from "./rpc.js";
 import type { HerdrCoreSnapshots } from "./snapshot.js";
 
 /** Workspace/tab/pane writes and agent interaction of `HerdrCoreClient`. */
-/**
- * Literal `pane.send_text` payload as raw terminal bytes. A newline becomes CR, which is what the Enter key sends
- * (the earlier `terminal.keys` path mapped "\n" to `enter`; a raw LF is Ctrl+J to a raw-mode TUI and never submits).
- * Other C0 controls and DEL are dropped, so text cannot smuggle escape sequences: keys go through `pane.send_keys`.
- */
-export function toLiteralTerminalText(text: string): string {
-  return text.replace(/\r\n|\n/g, "\r").replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/g, "");
-}
 
 /** Generate a unique Herdr tab ID matching `RAW_HC_HASH_RE` (`tb` + 32 hex chars). */
 function generateHcTabId(): string {
@@ -226,19 +225,37 @@ export class HerdrCoreAgents {
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
     if (!text) return { type: "ok" };
     if (bracketed) {
-      await this.rpc.sendFramedBracketedPaste(addr, text, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      const safeText = sanitizeBracketedText(text);
+      if (!safeText) return { type: "ok" };
+      if (DISALLOWED_CONTROL_CHAR_RE.test(safeText)) {
+        throw new BackendError(
+          "invalid_params",
+          "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
+        );
+      }
+      await this.rpc.sendFramedBracketedPaste(addr, safeText, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     } else {
+      if (DISALLOWED_CONTROL_CHAR_RE.test(text)) {
+        throw new BackendError(
+          "invalid_params",
+          "Literal pane text must not contain control characters; use pane.send_keys for keys",
+        );
+      }
+      if (/[\r\n]/.test(text)) {
+        throw new BackendError(
+          "invalid_params",
+          "Literal pane text must not contain newlines; use bracketed paste or pane.send_keys",
+        );
+      }
       // `terminal.keys` only accepts named/unshifted key names and rejects punctuation like `_` or `%`;
       // deliver literal UTF-8 bytes over the framed `terminal.attach` channel instead.
-      const literal = toLiteralTerminalText(text);
-      if (!literal) return { type: "ok" };
-      await this.rpc.sendFramedInput(addr, Buffer.from(literal, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      await this.rpc.sendFramedInput(addr, Buffer.from(text, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     }
     this.snapshots.invalidate();
     return { type: "ok" };
   }
 
-  private async getTargetedAgent(addr: string, options: RequestOptions): Promise<AgentInfo | null> {
+  private async fetchLiveTerminal(addr: string, options: RequestOptions): Promise<HcTerminal | null> {
     let term: HcTerminal | null;
     try {
       term = (await this.rpc.rpcCall(
@@ -254,6 +271,12 @@ export class HerdrCoreAgents {
     if (!term || typeof term !== "object" || typeof term.address !== "string" || !term.address || term.state === "finished") {
       return null;
     }
+    return term;
+  }
+
+  private async getTargetedAgent(addr: string, options: RequestOptions): Promise<AgentInfo | null> {
+    const term = await this.fetchLiveTerminal(addr, options);
+    if (!term) return null;
     const mapped = await this.snapshots.mapTerminal(term);
     return mapped.agent;
   }
@@ -311,7 +334,7 @@ export class HerdrCoreAgents {
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     const extraArgs = params.args ?? [];
-    if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
+    if (extraArgs.some((arg) => /[\x00-\x1f\x7f\u0080-\u009f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
     const argv = mapAgentExecutable(params.kind, extraArgs, {
@@ -334,7 +357,7 @@ export class HerdrCoreAgents {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);
-      if (detectHcAgentKind(term, proc, this.config.getProbes()) !== null || !isShellForeground(proc)) {
+      if (detectHcAgentKind(term, proc, this.config.getProbes()) !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is not at an idle shell prompt`);
       }
 
@@ -458,17 +481,64 @@ export class HerdrCoreAgents {
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
-    // Refuse rather than ignore: a caller passing `expected_pid` relies on it being verified before the write.
-    if (params.expectedPid !== undefined) {
-      throw new BackendError("invalid_params", "herdr-core agent.prompt does not support expected_pid");
+    if (DISALLOWED_CONTROL_CHAR_RE.test(params.text)) {
+      throw new BackendError("invalid_params", "agent prompt must not contain control characters");
     }
-    const { agent } = await this.agentGet(params.target, options);
-    const addr = parseHcPaneId(agent.pane_id)!;
+
+    const probes = this.config.getProbes();
+    const hcAddr = isHerdrCoreId(params.target) ? parseHcPaneId(params.target) : null;
+    let agent: AgentInfo;
+    let addr: string;
+    let liveTerm: HcTerminal | null;
+
+    if (hcAddr) {
+      liveTerm = await this.fetchLiveTerminal(hcAddr, options);
+      if (!liveTerm) {
+        throw new BackendError("agent_not_found", `herdr-core agent not found: ${params.target}`);
+      }
+      const proc = buildProcessInfo(liveTerm, null);
+      if (isPlainShellForeground(proc)) {
+        throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+      }
+      const mapped = await this.snapshots.mapTerminal(liveTerm);
+      if (!mapped.agent) {
+        throw new BackendError("agent_not_found", `herdr-core agent not found: ${params.target}`);
+      }
+      agent = mapped.agent;
+      addr = hcAddr;
+    } else {
+      const resolved = await this.agentGet(params.target, options);
+      agent = resolved.agent;
+      addr = parseHcPaneId(agent.pane_id)!;
+      liveTerm = await this.fetchLiveTerminal(addr, options);
+    }
+
     if (agent.agent_status === "blocked") {
       throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }
     if ((agent.agent_status === "working" && !params.allowWorking) || agent.launch_pending || !agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
+    }
+
+    // Re-verify live foreground occupant, status, and optional expected_pid right before writing so we never
+    // send a prompt into a shell, a different process, or a newly blocked agent.
+    if (!liveTerm) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
+    const liveStatus = mapHcStatusState(liveTerm.status);
+    if (liveStatus === "blocked") {
+      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+    }
+    if (liveStatus === "working" && !params.allowWorking) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
+    }
+    const liveProc = buildProcessInfo(liveTerm, null);
+    const liveKind = detectHcAgentKind(liveTerm, liveProc, probes);
+    if (isPlainShellForeground(liveProc) || !liveKind || liveKind !== agent.agent) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
+    if (params.expectedPid !== undefined && liveProc.foreground_process_group_id !== params.expectedPid) {
+      throw new BackendError("process_changed", "The foreground process in the terminal changed");
     }
 
     // Do NOT pass `if: "idle"` because idle `herdr-core` agents frequently sit in `"done"`.

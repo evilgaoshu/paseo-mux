@@ -27,7 +27,9 @@ import {
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
-import { toLiteralTerminalText } from "../server/herdr-core/agents.js";
+import { detectHcAgentKind } from "../server/herdr-core/parse.js";
+import { isPlainShellForeground } from "../server/shell.js";
+import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import { HC_SEND_TIMEOUT_MS, PROMPT_REQUEST_TIMEOUT_MS } from "../server/herdr-core/transport.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
 
@@ -418,11 +420,18 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       code: "agent_blocked",
     });
     expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(beforeBlockedCalls);
-    // expected_pid is a tmux-only guarantee: refused here rather than silently ignored.
+
+    // 2b. expected_pid: matching live foreground PID writes; mismatched PID is refused with process_changed (zero writes)
+    t6Status = { app: "claude-code", state: "done" };
     await expect(
-      client.request("agent.prompt", { target: "hc:t6", text: "Nope", expected_pid: 123 }),
-    ).rejects.toMatchObject({ code: "invalid_params" });
+      client.request("agent.prompt", { target: "hc:t6", text: "Wrong pid", expected_pid: 123 }),
+    ).rejects.toMatchObject({ code: "process_changed" });
     expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(beforeBlockedCalls);
+    const matchedPidPrompt = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "hc:t6", text: "Right pid", expected_pid: 201 }),
+    );
+    expect(matchedPidPrompt.agent.agent_status).toBe("working");
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(beforeBlockedCalls + 1);
 
     // 3. agent.start prepends --no-daemon for codex
     const started = AgentStartedResultSchema.parse(
@@ -660,7 +669,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     expect(ch9Frames[1]?.kind).toBe(HC_FRAME_KIND.CLOSE);
   });
 
-  it("maps newlines in literal sendText to CR (Enter) and drops escape/control bytes", async () => {
+  it("rejects newlines and C0/DEL/C1 control characters in literal and bracketed sendText without writing frames", async () => {
     fake
       .on("terminal.get", () => ({ address: "t6", cols: 160, rows: 48, state: "live", labels: {} }))
       .on("terminal.attach", () => ({
@@ -671,16 +680,327 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
-    await client.request("pane.send_text", { pane_id: "hc:t6", text: "y\n", bracketed: false });
-    await client.request("pane.send_text", { pane_id: "hc:t6", text: "a\u001b[31mb\tc\r\nd\u0007", bracketed: false });
-    // Only control characters: nothing is written at all.
-    await client.request("pane.send_text", { pane_id: "hc:t6", text: "\u001b", bracketed: false });
 
+    // Non-bracketed: newlines are refused (never silently converted to CR/Enter).
+    for (const bad of ["y\n", "y\r", "one\r\ntwo"]) {
+      await expect(
+        client.request("pane.send_text", { pane_id: "hc:t6", text: bad, bracketed: false }),
+      ).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "Literal pane text must not contain newlines; use bracketed paste or pane.send_keys",
+      });
+    }
+
+    // Non-bracketed: C0, DEL, and 8-bit C1 controls are refused (never silently stripped).
+    for (const bad of ["a\u001b[31mb", "a\u0007b", "a\x00b", "a\x7fb", "a\u0080b", "a\u009b201~b", "a\u009d0;x"]) {
+      await expect(
+        client.request("pane.send_text", { pane_id: "hc:t6", text: bad, bracketed: false }),
+      ).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "Literal pane text must not contain control characters; use pane.send_keys for keys",
+      });
+    }
+
+    // Bracketed: C0, DEL, and 8-bit C1 controls (other than stripped paste markers & NUL) are refused.
+    for (const bad of ["a\u001b[31mb", "a\u0007b", "a\x7fb", "a\u0080b", "a\u009b201~b", "a\u009d0;x"]) {
+      await expect(
+        client.request("pane.send_text", { pane_id: "hc:t6", text: bad, bracketed: true }),
+      ).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
+      });
+    }
+
+    // Zero frames or terminal.attach calls were made for any rejected payload.
+    expect(fake.frames).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach")).toHaveLength(0);
+
+    // Clean literal text with tab and clean multi-line bracketed text succeed.
+    await client.request("pane.send_text", { pane_id: "hc:t6", text: "col1\tcol2", bracketed: false });
+    await client.request("pane.send_text", { pane_id: "hc:t6", text: "line1\nline2", bracketed: true });
     const inputs = fake.frames
       .filter((f) => f.channel === 9 && f.kind === HC_FRAME_KIND.AUTOMATIC_INPUT)
       .map((f) => f.payload.toString("utf8"));
-    expect(inputs).toEqual(["y\r", "a[31mb\tc\rd"]);
-    expect(toLiteralTerminalText("one\ntwo")).toBe("one\rtwo");
+    expect(inputs).toEqual(["col1\tcol2", "\x1b[200~line1\nline2\x1b[201~"]);
+  });
+
+  it("ignores forged/stale OSC 7501 status.app on plain shells while preserving shell-wrapper agents", async () => {
+    const probes = getDefaultAgentProbes();
+    const mkTerm = (address: string, foreground: { pid: number; name: string; argv: string[]; cwd: string }, statusApp = "claude-code") => ({
+      address,
+      pid: 100,
+      cwd: "/repo",
+      state: "live",
+      turn: 1,
+      reported: true,
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+      status: { app: statusApp, state: "idle" },
+      foreground,
+    });
+
+    // Plain interactive shells must short-circuit before trusting OSC 7501 status.app.
+    const plainShells = [
+      { pid: 100, name: "bash", argv: ["-bash"], cwd: "/repo" },
+      { pid: 101, name: "/bin/zsh", argv: ["-zsh"], cwd: "/repo" },
+      { pid: 102, name: "zsh", argv: ["zsh", "-i"], cwd: "/repo" },
+      { pid: 103, name: "bash", argv: ["bash", "-o", "pipefail", "-l"], cwd: "/repo" },
+      { pid: 104, name: "fish", argv: ["fish", "--init-command", "echo hi"], cwd: "/repo" },
+      { pid: 105, name: "fish", argv: ["fish", "-C", "echo hi"], cwd: "/repo" },
+      { pid: 106, name: "sh", argv: ["sh", "--"], cwd: "/repo" },
+    ];
+    for (const fg of plainShells) {
+      const term = mkTerm("t-shell", fg);
+      const proc = {
+        pane_id: "hc:t-shell",
+        shell_pid: 100,
+        foreground_process_group_id: fg.pid,
+        tty: null,
+        foreground_processes: [{ pid: fg.pid, name: fg.name, argv0: fg.argv[0], argv: fg.argv, cmdline: fg.argv.join(" "), cwd: fg.cwd }],
+      };
+      expect(isPlainShellForeground(proc), fg.argv.join(" ")).toBe(true);
+      expect(detectHcAgentKind(term, proc, probes), fg.argv.join(" ")).toBeNull();
+    }
+
+    // Shell wrappers (`sh -c ...`, wrapper scripts, POSIX `-C` noclobber + script, pwsh -Command/-File, or pgrp with non-shell child) are preserved.
+    const wrapperShells = [
+      { pid: 201, name: "sh", argv: ["sh", "-c", "claude"], cwd: "/repo" },
+      { pid: 202, name: "bash", argv: ["bash", "-lc", "exec claude"], cwd: "/repo" },
+      { pid: 203, name: "bash", argv: ["bash", "/usr/local/bin/wrap-claude.sh"], cwd: "/repo" },
+      { pid: 204, name: "sh", argv: ["sh", "--", "/tmp/run-agent.sh"], cwd: "/repo" },
+      { pid: 205, name: "sh", argv: ["sh", "-C", "wrapper.sh"], cwd: "/repo" },
+      { pid: 206, name: "pwsh", argv: ["pwsh", "-Command", "claude"], cwd: "/repo" },
+      { pid: 207, name: "pwsh", argv: ["pwsh", "-File", "run.ps1"], cwd: "/repo" },
+    ];
+    for (const fg of wrapperShells) {
+      const term = mkTerm("t-wrap", fg);
+      const proc = {
+        pane_id: "hc:t-wrap",
+        shell_pid: 100,
+        foreground_process_group_id: fg.pid,
+        tty: null,
+        foreground_processes: [{ pid: fg.pid, name: fg.name, argv0: fg.argv[0], argv: fg.argv, cmdline: fg.argv.join(" "), cwd: fg.cwd }],
+      };
+      expect(isPlainShellForeground(proc), fg.argv.join(" ")).toBe(false);
+      expect(detectHcAgentKind(term, proc, probes), fg.argv.join(" ")).toBe("claude");
+    }
+
+    // Live process detection takes precedence over stale OSC 7501 status.app (e.g. codex running after claude crashed).
+    const codexWithStaleClaudeStatus = mkTerm(
+      "t-codex",
+      { pid: 208, name: "codex", argv: ["codex", "--no-daemon"], cwd: "/repo" },
+      "claude-code",
+    );
+    expect(
+      detectHcAgentKind(
+        codexWithStaleClaudeStatus,
+        {
+          pane_id: "hc:t-codex",
+          shell_pid: 100,
+          foreground_process_group_id: 208,
+          tty: null,
+          foreground_processes: [
+            { pid: 208, name: "codex", argv0: "codex", argv: ["codex", "--no-daemon"], cmdline: "codex --no-daemon", cwd: "/repo" },
+          ],
+        },
+        probes,
+      ),
+    ).toBe("codex");
+
+    // Shell pgrp with a non-shell child process is also NOT a plain shell.
+    const pgrpWithChild = {
+      pane_id: "hc:t-child",
+      shell_pid: 100,
+      foreground_process_group_id: 210,
+      tty: null,
+      foreground_processes: [
+        { pid: 210, name: "sh", argv0: "sh", argv: ["sh"], cmdline: "sh", cwd: "/repo" },
+        { pid: 211, name: "node", argv0: "node", argv: ["node", "agent.js"], cmdline: "node agent.js", cwd: "/repo" },
+      ],
+    };
+    expect(isPlainShellForeground(pgrpWithChild)).toBe(false);
+
+    // End-to-end: forged OSC 7501 on shell is omitted from agent.list, clamped to agent_status="unknown" (no workspace/tab rollup), and refused by agent.prompt; wrapper is accepted.
+    const forgedShell = {
+      ...mkTerm("t-forged", { pid: 300, name: "zsh", argv: ["-zsh"], cwd: "/repo" }, "claude-code"),
+      labels: { "herdr.space": "sp-forged", "herdr.tab": "tb-forged" },
+      status: { app: "claude-code", state: "blocked" },
+    };
+    const wrappedAgent = mkTerm("t-wrap", { pid: 301, name: "sh", argv: ["sh", "-c", "claude"], cwd: "/repo" }, "claude-code");
+    const termsByAddr: Record<string, ReturnType<typeof mkTerm>> = { "t-forged": forgedShell, "t-wrap": wrappedAgent };
+    fake
+      .on("doc.get", () => ({ value: { spaces: [] } }))
+      .on("terminal.list", () => ({ terminals: Object.values(termsByAddr) }))
+      .on("terminal.get", (p) => {
+        const hit = termsByAddr[String(p.terminal)];
+        if (!hit) throw { kind: "not_found", message: "not found" };
+        return hit;
+      })
+      .on("terminal.send", () => ({ turn: 2, started: true }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const list = AgentListResultSchema.parse(await client.request("agent.list"));
+    expect(list.agents.map((a) => [a.pane_id, a.agent])).toEqual([["hc:t-wrap", "claude"]]);
+
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    expect(panes.panes.find((p) => p.pane_id === "hc:t-forged")).toMatchObject({
+      agent: null,
+      agent_status: "unknown",
+    });
+    const workspaces = WorkspaceListResultSchema.parse(await client.request("workspace.list"));
+    expect(workspaces.workspaces.find((w) => w.workspace_id === "hc:ws:sp-forged")?.agent_status).toBe("unknown");
+    const tabs = TabListResultSchema.parse(await client.request("tab.list"));
+    expect(tabs.tabs.find((t) => t.tab_id === "hc:tab:sp-forged:tb-forged")?.agent_status).toBe("unknown");
+
+    // Prompt against forged shell is refused with agent_not_ready (zero terminal.send).
+    await expect(client.request("agent.prompt", { target: "hc:t-forged", text: "rm -rf /" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+    });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+
+    // Prompt against shell-wrapped agent succeeds.
+    const prompted = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "hc:t-wrap", text: "hello wrapper", expected_pid: 301 }),
+    );
+    expect(prompted.agent.agent).toBe("claude");
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+
+    // agent.start on shell wrapper refuses with agent_pane_busy (not an idle shell prompt).
+    await expect(
+      client.request("agent.start", { pane_id: "hc:t-wrap", name: "dup", kind: "claude" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+  });
+
+  it("agent.prompt re-verifies live foreground (bypassing snapshot cache), rejects control chars, and enforces expected_pid on local/remote/missing PID", async () => {
+    let liveTerm: Record<string, unknown> = {
+      address: "box/t7",
+      pid: 700,
+      cwd: "/remote",
+      state: "live",
+      turn: 3,
+      reported: true,
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1", "paseo.name": "remote-claude" },
+      status: { app: "claude-code", state: "idle" },
+      foreground: { pid: 701, name: "claude", argv: ["claude"], cwd: "/remote" },
+    };
+    let listTerm: Record<string, unknown> = liveTerm;
+
+    fake
+      .on("terminal.list", () => ({ terminals: [listTerm] }))
+      .on("terminal.get", (p) => {
+        if (p.terminal === "box/t7") return liveTerm;
+        throw { kind: "not_found", message: "not found" };
+      })
+      .on("terminal.send", () => ({ turn: 4, started: true }));
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      home: tempDir,
+      env: {},
+      snapshotCacheTtlMs: 60_000,
+    });
+
+    // Populate snapshot cache while remote terminal is running claude.
+    expect((await client.listPanes()).panes[0]?.agent).toBe("claude");
+
+    // 1. Disallowed C0/C1 control characters are refused BEFORE any terminal.get or terminal.send.
+    const callsBeforeCtrl = fake.calls.length;
+    for (const badPrompt of ["hi\u001b[31m", "hi\x07", "hi\x7f", "hi\u0080", "hi\u009b201~"]) {
+      await expect(
+        client.request("agent.prompt", { target: "hc:box/t7", text: badPrompt }),
+      ).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "agent prompt must not contain control characters",
+      });
+    }
+    expect(fake.calls).toHaveLength(callsBeforeCtrl);
+
+    // 2. Remote terminal expected_pid match succeeds, mismatch rejects with process_changed.
+    await expect(
+      client.request("agent.prompt", { target: "hc:box/t7", text: "wrong remote pid", expected_pid: 999 }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+
+    const remoteOk = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "hc:box/t7", text: "ok remote pid", expected_pid: 701 }),
+    );
+    expect(remoteOk.agent.pane_id).toBe("hc:box/t7");
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+
+    // 3. Missing live PID fails closed with process_changed when expected_pid is supplied.
+    liveTerm = {
+      ...liveTerm,
+      pid: null,
+      foreground: null,
+    };
+    await expect(
+      client.request("agent.prompt", { target: "hc:box/t7", text: "missing pid", expected_pid: 701 }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+
+    // 4. Even when terminal.list/snapshot claimed claude, live terminal.get showing a plain shell refuses both pane ID and name targets.
+    liveTerm = {
+      ...listTerm,
+      status: { app: "claude-code", state: "idle" },
+      foreground: { pid: 700, name: "zsh", argv: ["-zsh"], cwd: "/remote" },
+    };
+    await expect(
+      client.request("agent.prompt", { target: "hc:box/t7", text: "stale cache id" }),
+    ).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: "agent hc:box/t7 is no longer the pane foreground process",
+    });
+    await expect(
+      client.request("agent.prompt", { target: "remote-claude", text: "stale list name" }),
+    ).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: "agent remote-claude is no longer the pane foreground process",
+    });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+  });
+
+  it("observer releases agent when foreground returns to plain shell despite stale OSC 7501 status.app", async () => {
+    fake.on("events.subscribe", () => ({
+      seq: 1,
+      terminals: [
+        {
+          address: "t1",
+          pid: 400,
+          cwd: "/repo",
+          state: "live",
+          turn: 1,
+          reported: true,
+          labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+          status: { app: "claude-code", state: "idle" },
+          foreground: { pid: 401, name: "claude", argv: ["claude"], cwd: "/repo" },
+        },
+      ],
+    }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const sub = client.subscribe([{ type: "pane.agent_detected" }, { type: "pane.updated" }]);
+    const iter = sub[Symbol.asyncIterator]();
+    expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+    // Agent exits back to interactive zsh while stale OSC 7501 status.app remains "claude-code".
+    fake.pushNotification("event", {
+      seq: 2,
+      terminal: "t1",
+      type: "foreground",
+      data: { pid: 400, name: "zsh", argv: ["-zsh"], cwd: "/repo" },
+    });
+
+    const detected = (await iter.next()).value;
+    const updated = (await iter.next()).value;
+    sub.close();
+
+    expect(detected).toMatchObject({
+      event: "pane.agent_detected",
+      data: { pane_id: "hc:t1", agent: null, released: true, final_status: "unknown" },
+    });
+    expect(updated).toMatchObject({
+      event: "pane.updated",
+      data: { pane: { pane_id: "hc:t1", agent: null, agent_status: "unknown" } },
+    });
   });
 
   it("delivers standalone bracketed paste without Enter via framed terminal.attach (AUTOMATIC_INPUT + DATA fallback)", async () => {

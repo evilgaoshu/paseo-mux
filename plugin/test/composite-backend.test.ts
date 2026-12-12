@@ -13,7 +13,7 @@ import {
 } from "../server/backend/composite.js";
 import { mergeSubscriptions } from "../server/backend/observer.js";
 import { checkBackendStatus } from "../server/backend/status.js";
-import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
+import { BackendError, type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createHerdrCoreClient, hcAttachArgs } from "../server/herdr-core/client.js";
 import { detectPiScreenDraft, piAdapter, reloadPiCompanion } from "../server/harness/pi/adapter.js";
 import { installPiCompanion } from "../server/harness/pi/companion-install.js";
@@ -850,7 +850,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(delivery).toEqual({ type: "accepted" });
     expect(reqCalls.find((call) => call.method === "agent.prompt")).toEqual({
       method: "agent.prompt",
-      params: { target: "hc:t7", text: "hello pi" },
+      params: { target: "hc:t7", text: "hello pi", expected_pid: pid },
     });
 
     const interruptRes = await piAdapter.interrupt!(
@@ -1032,7 +1032,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(reloaded).toEqual({ status: "reloaded" });
     expect(sent).toEqual([
       { method: "pane.read", params: { pane_id: "hc:t1", source: "visible", lines: 25, strip_ansi: true } },
-      { method: "agent.prompt", params: { target: "hc:t1", text: "/reload" } },
+      { method: "agent.prompt", params: { target: "hc:t1", text: "/reload", expected_pid: 1234 } },
     ]);
 
     // 3. Already current -> short-circuits without sending /reload.
@@ -1068,6 +1068,46 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       { probe: async () => ({ reachable: false, current: false }), pollMs: 5, timeoutMs: 20 },
     );
     expect(timedOut).toMatchObject({ status: "failed", reason: expect.stringMatching(/did not connect/i) });
+
+    // 5. Non-tmux backends (herdr-core & Rex) pass expected_pid on /reload, /new, and degraded submitPrompt,
+    //    and treat BackendError("process_changed") as a definite pre-write rejection (never uncertain).
+    for (const paneId of ["hc:t9", "rex:block:b-pi"]) {
+      const seen: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const rejectProcessChanged = mockBackendRequest(async (method, params) => {
+        seen.push({ method, params });
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: emptyBox } };
+        if (method === "agent.prompt") {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+        return {};
+      });
+
+      const reloadRes = await reloadPiCompanion(
+        { terminalId: paneId, paneId, pid: 7777, ref: null },
+        { signal: new AbortController().signal, request: rejectProcessChanged },
+        { probe: async () => ({ reachable: false, current: false }), pollMs: 5, timeoutMs: 20 },
+      );
+      expect(reloadRes).toEqual({ status: "skipped", reason: "The foreground process in the terminal changed" });
+
+      const resetRes = await piAdapter.submitInProcessReset!(
+        { pid: 7777, ref: null, instanceId: `backend:${paneId}`, paneId, terminalId: paneId },
+        { signal: new AbortController().signal, request: rejectProcessChanged },
+      );
+      expect(resetRes).toEqual({ type: "rejected", message: "The foreground process in the terminal changed" });
+
+      const promptRes = await piAdapter.submitPrompt(
+        { pid: 7777, ref: null, instanceId: `backend:${paneId}`, paneId, terminalId: paneId },
+        "hello pi",
+        { signal: new AbortController().signal, request: rejectProcessChanged },
+      );
+      expect(promptRes).toEqual({ type: "rejected", message: "The foreground process in the terminal changed" });
+
+      expect(seen.filter((entry) => entry.method === "agent.prompt").map((entry) => entry.params)).toEqual([
+        { target: paneId, text: "/reload", expected_pid: 7777 },
+        { target: paneId, text: "/new", expected_pid: 7777 },
+        { target: paneId, text: "hello pi", expected_pid: 7777 },
+      ]);
+    }
   });
 
   it("passes pane.send_text bracketed:true through to herdr-core, Rex, and tmux", async () => {

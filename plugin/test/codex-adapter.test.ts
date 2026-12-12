@@ -118,7 +118,7 @@ describe("codexAdapter", () => {
     expect(accepted).toEqual({ type: "accepted" });
     expect(calls).toEqual([
       { method: "pane.read", params: { pane_id: "pane-1", source: "visible", strip_ansi: false } },
-      { method: "agent.prompt", params: { target: "pane-1", text: "Fix lint" } },
+      { method: "agent.prompt", params: { target: "pane-1", text: "Fix lint", expected_pid: 200 } },
     ]);
 
     // Definite backend pre-write rejection (e.g. blocked on approval)

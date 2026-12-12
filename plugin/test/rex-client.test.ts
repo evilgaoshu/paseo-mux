@@ -48,6 +48,7 @@ import {
   writeRexSessionHook,
 } from "../server/rex/client.js";
 import { extractResumeArgvs, extractResumeRecords, parseProcessPayload } from "../server/rex/parse.js";
+import { isPlainShellForeground } from "../server/shell.js";
 import { defaultReadProcArgv, defaultReadProcTty } from "../server/rex/transport.js";
 import { createCompositeBackend } from "../server/backend/composite.js";
 import { PsTableCache } from "../server/backend/ps-table-cache.js";
@@ -450,10 +451,18 @@ describe("RexClient (mocked execRex runner)", () => {
     await expect(client.request("agent.prompt", { target: "rex:block:b-agy", text: "Wait" })).rejects.toMatchObject({
       code: "agent_not_ready",
     });
-    // expected_pid is a tmux-only guarantee: refused here rather than silently ignored.
+    // expected_pid is verified live before writing: mismatch refuses with process_changed (zero writes), match succeeds.
+    const callsBeforeMismatch = recordedCalls.length;
     await expect(
       client.request("agent.prompt", { target: "rex:block:b-claude", text: "Check tests", expected_pid: 123 }),
-    ).rejects.toMatchObject({ code: "invalid_params" });
+    ).rejects.toMatchObject({ code: "process_changed", message: "The foreground process in the terminal changed" });
+    expect(
+      recordedCalls.slice(callsBeforeMismatch).some((c) => c.args.includes("block.event") || c.args.includes("send-key")),
+    ).toBe(false);
+    const promptedWithPid = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "rex:block:b-claude", text: "Check tests", expected_pid: 4100 }),
+    );
+    expect(promptedWithPid.agent.agent_status).toBe("working");
     const steered = AgentPromptedResultSchema.parse(
       await client.request("agent.prompt", { target: "rex:block:b-agy", text: "Steer now", allowWorking: true }),
     );
@@ -2436,6 +2445,536 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       rexClient.dispose();
     }
   });
+});
+
+describe("RexClient security hardening (issue #154)", () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "rex-security-test-"));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("distinguishes plain interactive shells from shell wrappers in isPlainShellForeground", () => {
+    const makeProc = (
+      fg: { pid: number; name: string; argv0?: string | null; argv?: string[]; cmdline?: string | null },
+      extra: Array<{ pid: number; name: string; argv0?: string | null; argv?: string[]; cmdline?: string | null }> = [],
+    ) => ({
+      foreground_process_group_id: fg.pid,
+      foreground_processes: [
+        { pid: fg.pid, name: fg.name, argv0: fg.argv0 ?? fg.name, argv: fg.argv, cmdline: fg.cmdline ?? null, cwd: "/repo" },
+        ...extra.map((p) => ({
+          pid: p.pid,
+          name: p.name,
+          argv0: p.argv0 ?? p.name,
+          argv: p.argv,
+          cmdline: p.cmdline ?? null,
+          cwd: "/repo",
+        })),
+      ],
+    });
+
+    // Plain interactive shells (including macOS login -> -zsh and interactive flags)
+    expect(isPlainShellForeground(makeProc({ pid: 10004, name: "zsh", argv0: "-zsh", argv: ["-zsh"] }))).toBe(true);
+    expect(isPlainShellForeground(makeProc({ pid: 4400, name: "dash", argv0: "/bin/sh", argv: ["/bin/sh"] }))).toBe(true);
+    expect(isPlainShellForeground(makeProc({ pid: 4500, name: "bash", argv: ["/bin/bash", "-l"] }))).toBe(true);
+    expect(isPlainShellForeground(makeProc({ pid: 4501, name: "bash", argv: ["bash", "--rcfile", "/tmp/myrc", "-i"] }))).toBe(true);
+    expect(isPlainShellForeground(makeProc({ pid: 4502, name: "zsh", argv: ["zsh", "-o", "emacs"] }))).toBe(true);
+    expect(isPlainShellForeground(makeProc({ pid: 4503, name: "fish", argv: ["fish", "-C", "set -x FOO bar"] }))).toBe(true);
+    expect(isPlainShellForeground(makeProc({ pid: 4504, name: "bash", argv: ["bash", "--"] }))).toBe(true);
+
+    // Shell wrappers running commands or scripts
+    expect(isPlainShellForeground(makeProc({ pid: 5001, name: "sh", argv: ["/bin/sh", "-c", "claude --resume abc"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5002, name: "bash", argv: ["bash", "-ic", "claude"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5003, name: "fish", argv: ["fish", "--command", "claude"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5004, name: "pwsh", argv: ["pwsh", "-Command", "claude"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5005, name: "pwsh", argv: ["pwsh", "-File", "run-agent.ps1"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5006, name: "bash", argv: ["/bin/bash", "/usr/local/bin/claude-wrapper.sh"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5007, name: "sh", argv: ["/bin/sh", "--", "/tmp/run.sh"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5008, name: "bash", argv: ["bash", "-e", "/tmp/run.sh"] }))).toBe(false);
+    expect(isPlainShellForeground(makeProc({ pid: 5011, name: "sh", argv: ["sh", "-C", "wrapper.sh"] }))).toBe(false);
+
+    // Shell leader with non-shell child in same foreground process group
+    expect(
+      isPlainShellForeground(
+        makeProc({ pid: 5009, name: "sh", argv: ["sh"] }, [{ pid: 5010, name: "claude", argv: ["claude"] }]),
+      ),
+    ).toBe(false);
+
+    // Non-shell leader or empty process list
+    expect(isPlainShellForeground(makeProc({ pid: 6000, name: "claude", argv: ["claude"] }))).toBe(false);
+    expect(isPlainShellForeground({ foreground_process_group_id: null, foreground_processes: [] })).toBe(false);
+  });
+
+  it("ignores stale or forged OSC 7501 status.app on plain shells and refuses agent.prompt", async () => {
+    const writes: string[][] = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "forged-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "api" || rest[0] === "send" || rest[0] === "send-key") writes.push([...rest]);
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W1",
+                  focused_block_id: "block:b-shell",
+                  layers: [
+                    {
+                      blocks: [
+                        { block_id: "block:b-shell", label: "zsh", creator_name: "com.superlogical.terminal" },
+                        { block_id: "block:b-bash", label: "bash", creator_name: "com.superlogical.terminal" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const bIdx = rest.indexOf("-b");
+          const blockId = rest[bIdx + 1]!;
+          const method = rest[bIdx + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify(blockId), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_status") {
+            return {
+              stdout: JSON.stringify({
+                records: [
+                  blockId === "block:b-shell"
+                    ? { app: "claude", state: "idle", title: "Forged Claude" }
+                    : { app: "codex", state: "blocked", title: "Forged Codex" },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "process") {
+            if (blockId === "block:b-shell") {
+              // Real macOS Rex payload shape: child is /usr/bin/login, foreground is -zsh.
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: 10003, name: "login", path: "/usr/bin/login" },
+                  foreground: { pid: 10004, name: "zsh", path: "/bin/zsh", invoked_path: "/bin/zsh", argv0: "-zsh", cwd: "/repo" },
+                }),
+                stderr: "",
+              };
+            }
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 11000, name: "bash" },
+                foreground: { pid: 11000, name: "bash", argv0: "-bash", argv: ["/bin/bash", "-l"], cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    expect(panes.panes).toHaveLength(2);
+    for (const pane of panes.panes) {
+      expect(pane.agent).toBeNull();
+      expect(pane.display_agent).toBeNull();
+      expect(pane.agent_status).toBe("unknown");
+    }
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    expect(agents.agents).toEqual([]);
+
+    await expect(
+      client.request("agent.prompt", { target: "rex:block:b-shell", text: "rm -rf /" }),
+    ).rejects.toMatchObject({ code: "agent_not_found" });
+    expect(writes).toEqual([]);
+  });
+
+  it("re-verifies live foreground on agent.prompt even when a cached snapshot claimed an agent", async () => {
+    const writes: string[][] = [];
+    let currentProc: unknown = {
+      child: { pid: 4000, name: "zsh" },
+      foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" },
+    };
+    let currentStatus: unknown = { app: "claude", state: "idle", title: "Claude" };
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "live-check-hooks"),
+      promptEnterDelayMs: 0,
+      localCacheTtlMs: 60_000,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "api" || rest[0] === "send" || rest[0] === "send-key") writes.push([...rest]);
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W1",
+                  focused_block_id: "block:b-1",
+                  layers: [{ blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ records: currentStatus ? [currentStatus] : [] }), stderr: "" };
+          if (method === "process") return { stdout: JSON.stringify(currentProc), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // Give the agent a custom name and warm the snapshot cache while Claude is running.
+    await client.request("agent.rename", { target: "rex:block:b-1", name: "my-claude" });
+    const warmList = AgentListResultSchema.parse(await client.request("agent.list"));
+    expect(warmList.agents.map((a) => [a.name, a.agent])).toEqual([["my-claude", "claude"]]);
+
+    // Claude exits back to a plain shell, leaving behind stale OSC 7501 status (even with state="blocked").
+    currentProc = {
+      child: { pid: 4000, name: "zsh" },
+      foreground: { pid: 4000, name: "zsh", argv0: "-zsh", cwd: "/repo" },
+    };
+    currentStatus = { app: "claude", state: "blocked", title: "Stale Claude" };
+
+    // Targeting by name hits the warm snapshot cache in agentGet, but agentPrompt must re-verify live and refuse!
+    await expect(
+      client.request("agent.prompt", { target: "my-claude", text: "echo pwned" }),
+    ).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: "agent my-claude is no longer the pane foreground process",
+    });
+    expect(writes).toEqual([]);
+
+    // Switching to a different coding agent (codex) must also be refused before writing.
+    currentProc = {
+      child: { pid: 4000, name: "zsh" },
+      foreground: { pid: 4200, name: "codex", argv0: "codex", cwd: "/repo" },
+    };
+    currentStatus = { app: "codex", state: "idle", title: "Codex" };
+    await expect(
+      client.request("agent.prompt", { target: "my-claude", text: "wrong agent" }),
+    ).rejects.toMatchObject({
+      code: "agent_not_ready",
+      message: "agent my-claude is no longer the pane foreground process",
+    });
+    expect(writes).toEqual([]);
+
+    // Same agent kind back in foreground, but live status flipped to blocked -> refuse with agent_blocked.
+    currentProc = {
+      child: { pid: 4000, name: "zsh" },
+      foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" },
+    };
+    currentStatus = { app: "claude", state: "blocked", title: "Claude" };
+    await expect(
+      client.request("agent.prompt", { target: "my-claude", text: "still blocked", expected_pid: 4100 }),
+    ).rejects.toMatchObject({ code: "agent_blocked" });
+    expect(writes).toEqual([]);
+  });
+
+  it("preserves shell-wrapper-launched agents (sh -c / wrapper scripts) for discovery and agent.prompt", async () => {
+    const writes: string[][] = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "wrapper-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      // Simulate real local Rex omitting full argv on b-script, enriched via readProcArgv
+      readProcArgv: async (pid) => (pid === 4201 ? ["/bin/bash", "/usr/local/bin/claude-wrapper.sh", "--resume"] : null),
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "api" || rest[0] === "send-key") writes.push([...rest]);
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W1",
+                  focused_block_id: "block:b-shc",
+                  layers: [
+                    {
+                      blocks: [
+                        { block_id: "block:b-shc", label: "wrapper-c", creator_name: "com.superlogical.terminal" },
+                        { block_id: "block:b-script", label: "wrapper-script", creator_name: "com.superlogical.terminal" },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const bIdx = rest.indexOf("-b");
+          const blockId = rest[bIdx + 1]!;
+          const method = rest[bIdx + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: [{ app: "claude-code", state: "idle", title: "Claude" }] }), stderr: "" };
+          }
+          if (method === "process") {
+            if (blockId === "block:b-shc") {
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: 4000, name: "zsh" },
+                  foreground: { pid: 4101, name: "sh", argv0: "/bin/sh", argv: ["/bin/sh", "-c", "claude --model sonnet"], cwd: "/repo" },
+                }),
+                stderr: "",
+              };
+            }
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 4000, name: "zsh" },
+                foreground: { pid: 4201, name: "bash", argv0: "/bin/bash", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    const agents = AgentListResultSchema.parse(await client.request("agent.list"));
+    expect(agents.agents.map((a) => [a.pane_id, a.agent, a.agent_status])).toEqual([
+      ["rex:block:b-shc", "claude", "idle"],
+      ["rex:block:b-script", "claude", "idle"],
+    ]);
+
+    const res1 = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "rex:block:b-shc", text: "Hello wrapper 1", expected_pid: 4101 }),
+    );
+    expect(res1.agent.agent).toBe("claude");
+
+    const res2 = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "rex:block:b-script", text: "Hello wrapper 2", expected_pid: 4201 }),
+    );
+    expect(res2.agent.agent).toBe("claude");
+    expect(writes.filter((w) => w[0] === "api")).toHaveLength(2);
+    expect(writes.filter((w) => w[0] === "send-key")).toHaveLength(2);
+  });
+
+  it("validates expected_pid on remote Rex blocks and fails closed when live PID is missing", async () => {
+    const writes: string[][] = [];
+    let remoteProc: unknown = {
+      child: { pid: 7770, name: "bash" },
+      foreground: { pid: 7777, name: "node", argv0: "pi", cwd: "/repo" },
+    };
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "pid-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: true,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        const isRemote = rest[0] === "-S" && rest[1] === "devbox";
+        const cmdArgs = isRemote ? rest.slice(2) : rest;
+        if (cmdArgs[0] === "hosts") return { stdout: JSON.stringify([{ label: "devbox" }]), stderr: "" };
+        if (!isRemote) return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+        if (cmdArgs[0] === "api" || cmdArgs[0] === "send-key") writes.push([...cmdArgs]);
+        if (cmdArgs[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
+        if (cmdArgs[0] === "window") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W",
+                  focused_block_id: "block:b-1",
+                  layers: [{ blocks: [{ block_id: "block:b-1", label: "pi", creator_name: "com.superlogical.terminal" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (cmdArgs[0] === "block" && cmdArgs[1] === "call") {
+          const method = cmdArgs[cmdArgs.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://devbox/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("pi"), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: "done" }] }), stderr: "" };
+          if (method === "process") return { stdout: JSON.stringify(remoteProc), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // Matching PID succeeds
+    const ok = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "rex:devbox/block:b-1", text: "Ship it", expected_pid: 7777 }),
+    );
+    expect(ok.agent.agent).toBe("pi");
+    expect(writes).toHaveLength(2);
+
+    // Mismatched PID rejects with process_changed and performs zero writes
+    await expect(
+      client.request("agent.prompt", { target: "rex:devbox/block:b-1", text: "Stale pid", expected_pid: 7778 }),
+    ).rejects.toMatchObject({ code: "process_changed", message: "The foreground process in the terminal changed" });
+    expect(writes).toHaveLength(2);
+
+    // Missing live PID (empty process payload) fails closed with process_changed
+    remoteProc = {};
+    await expect(
+      client.request("agent.prompt", { target: "rex:devbox/block:b-1", text: "Missing pid", expected_pid: 7777 }),
+    ).rejects.toMatchObject({ code: "process_changed", message: "The foreground process in the terminal changed" });
+    expect(writes).toHaveLength(2);
+  });
+
+  it("rejects disallowed C0/DEL control characters in sendText (literal & bracketed) and agentPrompt without writing", async () => {
+    const cliCalls: string[][] = [];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "ctrl-hooks"),
+      promptEnterDelayMs: 0,
+      env: {},
+      includeRemoteHosts: false,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        cliCalls.push([...rest]);
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
+        if (rest[0] === "window") {
+          return {
+            stdout: JSON.stringify({
+              windows: [
+                {
+                  window_id: "window:w-1",
+                  label: "W",
+                  focused_block_id: "block:b-1",
+                  layers: [{ blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] }],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2]!;
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle" }] }), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 4000, name: "zsh" },
+                foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    // Literal sendText rejects C0/DEL/ESC/NUL before invoking Rex CLI
+    for (const bad of ["hello\x03world", "\x1b[31mred", "bell\x07", "nul\x00byte", "del\x7fchar"]) {
+      await expect(
+        client.request("pane.send_text", { pane_id: "rex:block:b-1", text: bad }),
+      ).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "Literal pane text must not contain control characters; use pane.send_keys for keys",
+      });
+    }
+
+    // Bracketed sendText rejects non-marker C0/DEL/ESC before invoking Rex CLI
+    for (const bad of ["hello\x03world", "\x1b[31mred", "bell\x07", "del\x7fchar"]) {
+      await expect(
+        client.request("pane.send_text", { pane_id: "rex:block:b-1", text: bad, bracketed: true }),
+      ).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
+      });
+    }
+
+    // agentPrompt rejects C0/DEL/ESC/NUL (including embedded bracketed-paste markers) before any CLI call
+    for (const bad of ["hello\x03world", "\x1b[201~injected", "\x1b]7501;app=claude\x07", "nul\x00byte", "del\x7fchar"]) {
+      await expect(
+        client.request("agent.prompt", { target: "rex:block:b-1", text: bad }),
+      ).rejects.toMatchObject({
+        code: "invalid_params",
+        message: "agent prompt must not contain control characters",
+      });
+    }
+
+    expect(cliCalls).toEqual([]);
+
+    // Clean multiline text with tabs is still allowed in agentPrompt and bracketed sendText
+    await client.request("pane.send_text", { pane_id: "rex:block:b-1", text: "line1\n\tline2", bracketed: true });
+    const prompted = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "rex:block:b-1", text: "line1\n\tline2" }),
+    );
+    expect(prompted.agent.agent).toBe("claude");
+  });
+
+  it(
+    "rejects 8-bit C1 control characters in sendText and agentPrompt without writing",
+    async () => {
+      const cliCalls: string[][] = [];
+      const client = createRexClient({
+        home: dir,
+        hookStateDir: join(dir, "c1-hooks"),
+        promptEnterDelayMs: 0,
+        env: {},
+        includeRemoteHosts: false,
+        readProcArgv: async () => null,
+        execRex: async (args) => {
+          cliCalls.push([...args]);
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+
+      for (const bad of ["csi\u009b31m", "nel\u0085next", "osc\u009d0;title"]) {
+        await expect(
+          client.request("pane.send_text", { pane_id: "rex:block:b-1", text: bad }),
+        ).rejects.toMatchObject({ code: "invalid_params" });
+        await expect(
+          client.request("pane.send_text", { pane_id: "rex:block:b-1", text: bad, bracketed: true }),
+        ).rejects.toMatchObject({ code: "invalid_params" });
+        await expect(
+          client.request("agent.prompt", { target: "rex:block:b-1", text: bad }),
+        ).rejects.toMatchObject({ code: "invalid_params" });
+      }
+
+      expect(cliCalls).toEqual([]);
+    },
+  );
 });
 
 describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {

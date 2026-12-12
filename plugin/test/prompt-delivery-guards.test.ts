@@ -1306,7 +1306,7 @@ describe("regression tests for review P1/P2 fixes", () => {
       });
       expect(calls.filter((c) => c.method === "pane.send_text")).toHaveLength(1);
       expect(calls.filter((c) => c.method === "agent.prompt")).toEqual([
-        { method: "agent.prompt", params: { target: "hc:c1", text: "explain this diagram" } },
+        { method: "agent.prompt", params: { target: "hc:c1", text: "explain this diagram", expected_pid: 77 } },
       ]);
       expect(
         events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "hc-img-clean"),
@@ -2504,5 +2504,45 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       type: "uncertain",
       message: "Images and prompt text were pasted but submitting Enter could not be confirmed: socket closed",
     });
+  });
+
+  it("passes expected_pid on non-tmux backends (herdr-core / Rex) and handles process_changed as a definite pre-write refusal (#154)", async () => {
+    for (const paneId of ["hc:c9", "rex:block:b-claude"]) {
+      const seen: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const req = mockBackendRequest(async (method, params) => {
+        seen.push({ method, params });
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: CLAUDE_EMPTY_SCREEN } };
+        if (method === "agent.prompt") {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+        throw new Error(`unexpected call: ${method}`);
+      });
+
+      const rejected = await claudeAdapter.submitPrompt(
+        makeTarget({ paneId, terminalId: paneId, pid: 8888 }),
+        "run checks",
+        { signal: new AbortController().signal, request: req },
+      );
+      expect(rejected).toEqual({
+        type: "rejected",
+        message: "The foreground process in the terminal changed; input was not sent",
+      });
+
+      const withImages = await claudeAdapter.submitPrompt(
+        makeTarget({ paneId, terminalId: paneId, pid: 8888 }),
+        "describe image",
+        { signal: new AbortController().signal, request: req, hasPastedAttachments: true },
+      );
+      expect(withImages).toEqual({
+        type: "written_not_submitted",
+        message:
+          "Attached images are sitting in the terminal input, unsent — the foreground process changed before the follow-up prompt could be sent. Submit or clear them in the terminal.",
+      });
+
+      expect(seen.filter((entry) => entry.method === "agent.prompt").map((entry) => entry.params)).toEqual([
+        { target: paneId, text: "run checks", expected_pid: 8888 },
+        { target: paneId, text: "describe image", expected_pid: 8888 },
+      ]);
+    }
   });
 });

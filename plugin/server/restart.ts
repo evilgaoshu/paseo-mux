@@ -3,6 +3,7 @@ import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { remoteHostOf } from "../shared/remote.js";
 import { BackendError } from "./backend/types.js";
+import { isPlainShellForeground } from "./shell.js";
 import {
   AgentListResultSchema,
   AgentStartedResultSchema,
@@ -88,10 +89,24 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     throw new RestartError(`The pane's foreground process changed before restart; nothing was changed.`);
   }
   kill(pid, "SIGTERM");
+  let afterExit = before;
   for (const deadline = now() + EXIT_TIMEOUT_MS; ;) {
     await sleep(POLL_MS);
-    if (!adapter.isOccupant(await foreground())) break;
+    afterExit = await foreground();
+    if (!adapter.isOccupant(afterExit)) break;
     if (now() >= deadline) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
+  }
+
+  // Clear any leftover buffered shell line input before `agent.start` types the relaunch command.
+  // Only send C-e / C-u when the live foreground is a shell — never send C-c or write into a non-shell process.
+  if (isPlainShellForeground(afterExit)) {
+    try {
+      await deps.request("pane.send_keys", { pane_id: target.paneId, keys: ["ctrl+e", "ctrl+u"] });
+    } catch (error) {
+      throw new RestartError(
+        `${adapter.label} stopped, but clearing the shell prompt failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`,
+      );
+    }
   }
 
   // The pane is back at its shell; the backend may still report the old agent for a moment (agent_pane_busy).

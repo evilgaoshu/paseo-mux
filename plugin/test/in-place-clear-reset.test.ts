@@ -205,7 +205,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
     );
 
     expect(signals).toEqual([]);
-    expect(prompts).toEqual([{ target: "hc:t1", text: "/clear" }]);
+    expect(prompts).toEqual([{ target: "hc:t1", text: "/clear", expected_pid: 200 }]);
     expect(result).toEqual({
       agentName: "paseo-claude",
       terminalId: "hc:t1",
@@ -283,7 +283,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
     );
 
     expect(signals).toEqual([]);
-    expect(prompts).toEqual([{ target: "hc:p1", text: "/new" }]);
+    expect(prompts).toEqual([{ target: "hc:p1", text: "/new", expected_pid: 210 }]);
     expect(configured).toEqual([{ model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high" }]);
     expect(result?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
   });

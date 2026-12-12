@@ -1,3 +1,4 @@
+import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
 import { canonicalTtyDevicePath } from "../backend/ps-table-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
@@ -12,6 +13,7 @@ import type {
 } from "../backend/protocol.js";
 import { extractSessionRefFromArgv, resolveLayeredSessionRef } from "../backend/session-ref.js";
 import { stripAnsi } from "../backend/shell-quote.js";
+import { isPlainShellForeground } from "../shell.js";
 import { readRexSessionHook } from "./hooks.js";
 import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
@@ -27,6 +29,20 @@ import {
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
+
+/**
+ * Detect the coding agent kind occupying a Rex block.
+ * A plain interactive shell always yields `null` regardless of stale or forged OSC 7501 `status.app`;
+ * shell wrappers (`sh -c ...`, wrapper scripts) still fall through to `probes.mapAppHint(statusApp)`.
+ */
+export function detectRexAgentKind(
+  proc: PaneProcessInfo,
+  statusApp: string | null | undefined,
+  probes: AgentProbeTable,
+): string | null {
+  if (isPlainShellForeground(proc)) return null;
+  return probes.detectFromProcess(proc) ?? probes.mapAppHint(statusApp);
+}
 
 /** Block inspection, process identity and native session resolution of `RexClient`. */
 export class RexInspector {
@@ -139,9 +155,8 @@ export class RexInspector {
     }
     const progStatus = parseProgramStatusPayload(progStatusRaw);
     const probes = this.config.getProbes();
-    const agentFromStatus = probes.mapAppHint(progStatus?.app);
-    const agentKind = agentFromStatus ?? probes.detectFromProcess(proc);
-    const status = mapRexProgramStatus(progStatus);
+    const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
+    const status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
 
     let agentSession: AgentSessionInfo | null = null;
     if (agentKind) {
@@ -187,8 +202,7 @@ export class RexInspector {
         ? rawPending
         : (rawPending ? (this.blocks.pendingLaunches.delete(paneId), undefined) : undefined);
 
-    const effectiveStatus: AgentStatus = agentKind !== null ? status : "unknown";
-    const seqState = this.blocks.blockStates.observe(paneId, effectiveStatus, startWriteEpoch);
+    const seqState = this.blocks.blockStates.observe(paneId, status, startWriteEpoch);
 
     const agent: AgentInfo | null = agentKind
       ? {
@@ -245,6 +259,27 @@ export class RexInspector {
         : null;
 
     return { pane, agent, proc };
+  }
+
+  /** Live, uncached foreground process and OSC 7501 status check performed immediately before prompt writes. */
+  async inspectLiveForeground(
+    block: RawRexBlock,
+    options: RequestOptions,
+  ): Promise<{ proc: PaneProcessInfo; agentKind: string | null; status: AgentStatus }> {
+    const paneId = toRexPaneId(block.id, block.host);
+    const [procRaw, progStatusRaw] = await Promise.all([
+      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
+      this.blockCallJson(block.host, block.sessionId, block.id, "program_status", options),
+    ]);
+    const proc = parseProcessPayload(paneId, procRaw, null);
+    if (!block.host) {
+      await this.enrichLocalProcess(proc, procRaw, { skipTty: true });
+    }
+    const progStatus = parseProgramStatusPayload(progStatusRaw);
+    const probes = this.config.getProbes();
+    const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
+    const status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+    return { proc, agentKind, status };
   }
 
   private async resolveBlockSessionRef(
@@ -363,13 +398,17 @@ export class RexInspector {
     }
   }
 
-  private async enrichLocalProcess(proc: PaneProcessInfo, procRaw: unknown): Promise<void> {
+  private async enrichLocalProcess(
+    proc: PaneProcessInfo,
+    procRaw: unknown,
+    options: { skipTty?: boolean } = {},
+  ): Promise<void> {
     const fg = proc.foreground_processes[0];
     const rawObj = asRecord(procRaw);
     const fgRaw = asRecord(rawObj?.foreground) ?? asRecord(rawObj?.foreground_process);
     const hasExplicitMultiArgv = Array.isArray(fgRaw?.argv) && fgRaw.argv.length > 1;
     const needArgv = Boolean(fg && !hasExplicitMultiArgv);
-    const needTty = !proc.tty;
+    const needTty = !options.skipTty && !proc.tty;
     if (!needArgv && !needTty) return;
 
     const ttyCandidates: number[] = [];

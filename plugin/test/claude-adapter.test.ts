@@ -295,7 +295,11 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
         input: { type: "message", content: [{ type: "text", text: "Say hello" }] },
       });
       expect(fake.requestsFor("agent.prompt")).toHaveLength(1);
-      expect(fake.requestsFor("agent.prompt")[0].params).toEqual({ target: "w1:p1", text: "Say hello" });
+      expect(fake.requestsFor("agent.prompt")[0].params).toEqual({
+        target: "w1:p1",
+        text: "Say hello",
+        expected_pid: process.pid,
+      });
 
       // Trigger reconcile so session adopts the lazily populated agent_session.
       fake.pushEvent({ event: "pane.updated", data: { pane_id: "w1:p1" } });

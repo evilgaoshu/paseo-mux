@@ -135,7 +135,11 @@ describe("agyAdapter contract & process identity", () => {
       { signal: ctrl.signal, request: mockBackendRequest(req1) },
     );
     expect(delivery1).toEqual({ type: "accepted" });
-    expect(req1).toHaveBeenCalledWith("agent.prompt", { target: "pane-agy-1", text: "hello turn 1" }, { signal: ctrl.signal });
+    expect(req1).toHaveBeenCalledWith(
+      "agent.prompt",
+      { target: "pane-agy-1", text: "hello turn 1", expected_pid: process.pid },
+      { signal: ctrl.signal },
+    );
 
     // Turn 2: ref is populated and verified against response.
     const ref = { kind: "id" as const, value: id };
@@ -164,7 +168,7 @@ describe("agyAdapter contract & process identity", () => {
     expect(deliverySteer).toEqual({ type: "accepted" });
     expect(reqSteer).toHaveBeenCalledWith(
       "agent.prompt",
-      { target: "pane-agy-1", text: "steer turn 2", allowWorking: true },
+      { target: "pane-agy-1", text: "steer turn 2", allowWorking: true, expected_pid: process.pid },
       { signal: ctrl.signal },
     );
 

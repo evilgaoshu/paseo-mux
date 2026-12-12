@@ -1741,4 +1741,55 @@ describe("TmuxClient (mocked tmux runner)", () => {
     });
     expect(altWriteCalls.filter((c) => c[0] === "send-keys").length).toBe(4);
   });
+
+  it("clears leftover shell line input with C-e + C-u (never C-c) before typing start command on pane reuse, and never sends keys to a busy pane (#154)", async () => {
+    const calls: string[][] = [];
+    let fgProcess = { pid: 400, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" };
+    let fgCmd = "zsh";
+
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(dir, "reuse-clear-hooks"), home: dir, env: {} },
+      execTmux: async (args) => {
+        calls.push([...args]);
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%4`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `400`, `/dev/pts/4`, fgCmd, `shell`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 400,
+        foreground_process_group_id: fgProcess.pid,
+        tty: seed.paneTty,
+        foreground_processes: [fgProcess],
+      }),
+    });
+
+    await client.request("agent.start", {
+      name: "claude-reused",
+      kind: "claude",
+      pane_id: "tmux:%4",
+      args: ["--resume", "sess-123"],
+    });
+
+    const sendKeyCalls = calls.filter((c) => c[0] === "send-keys");
+    expect(sendKeyCalls).toEqual([
+      ["send-keys", "-t", "%4", "--", "C-e", "C-u"],
+      ["send-keys", "-l", "-t", "%4", "--", "env 'PASEO_MUX_TMUX_PANE=%4' 'claude' '--resume' 'sess-123'"],
+      ["send-keys", "-t", "%4", "Enter"],
+    ]);
+    expect(sendKeyCalls.flat()).not.toContain("C-c");
+
+    // Busy pane with a running non-shell process -> refused before sending any keys.
+    calls.length = 0;
+    fgProcess = { pid: 555, name: "vim", argv0: "vim", argv: ["vim", "file.ts"], cmdline: "vim file.ts", cwd: "/repo" };
+    fgCmd = "vim";
+    await expect(
+      client.request("agent.start", { name: "claude-busy", kind: "claude", pane_id: "tmux:%4" }),
+    ).rejects.toMatchObject({ code: "agent_pane_busy" });
+    expect(calls.filter((c) => c[0] === "send-keys")).toEqual([]);
+  });
 });

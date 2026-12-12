@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
+import { isPlainShellForeground } from "../shell.js";
 import { toHcPaneId } from "./ids.js";
 
 export const DEFAULT_SPACE_ID = "default";
@@ -161,9 +162,8 @@ export function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProc
 }
 
 export function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo, probes: AgentProbeTable): string | null {
-  const fromApp = probes.mapAppHint(term.status?.app);
-  if (fromApp) return fromApp;
-  return probes.detectFromProcess(proc);
+  if (isPlainShellForeground(proc)) return null;
+  return probes.detectFromProcess(proc) ?? probes.mapAppHint(term.status?.app);
 }
 
 export function mapKeyNameForHc(key: string): string {
