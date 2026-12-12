@@ -48,6 +48,8 @@ describe("matchSubmittedText", () => {
     expect(match("hello\nworld", "hello\nworld")).toBe("exact");
     expect(match("hello\nworld", wrap("hello\nworld"))).toBe("equivalent");
     expect(match("hello\nworld\n", wrap("hello\nworld\n"))).toBe("equivalent");
+    // Claude Code 2.1.345 puts a blank line before the wrapper even when nothing precedes the paste.
+    expect(match("hello\nworld", `\n\n${wrap("hello\nworld")}`)).toBe("equivalent");
     expect(match("explain", "[Image #1] explain", 1)).toBe("equivalent");
   });
 

@@ -22,7 +22,7 @@ export interface RecordedUserRow {
  * operators, BOM. Not all of `\p{Cf}`: that also covers visible Arabic number signs, and the tag characters that alone
  * tell one regional flag emoji from another.
  */
-const INVISIBLE_RE = /­|[​-‏]|[‪-‮]|[⁠-⁤]|[⁦-⁯]|﻿/g;
+const INVISIBLE_RE = /\u00ad|[\u200b-\u200f]|[\u202a-\u202e]|[\u2060-\u2064]|[\u2066-\u206f]|\ufeff/g;
 
 /**
  * Comparison form of a prompt; never display or store it. It drops only what cannot change the message: line-ending
