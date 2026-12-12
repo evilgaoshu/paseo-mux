@@ -891,6 +891,15 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       expect(parsedOrdered.key).not.toContain("yes, proceed");
     });
 
+    it("changes the hash when another dialog is drawn below the approved one, and when that dialog changes (#215)", () => {
+      const approved = claudeScreen();
+      const withDialogBelow = (action: string) =>
+        [approved, "", "────────────────────────────────────────", ` ${action}`, "", " Press Enter to delete · Esc to cancel"].join("\n");
+      const hash = (screen: string) => hashGuardedScreen(screen, "approval_dialog");
+      expect(hash(withDialogBelow("Delete remote branch main"))).not.toBe(hash(approved));
+      expect(hash(withDialogBelow("Delete remote branch main"))).not.toBe(hash(withDialogBelow("Delete remote branch dev")));
+    });
+
     it("enforces identical approval_dialog hash parity across TmuxClient, HerdrCoreClient, RexClient, and CompositeBackendClient", async () => {
       const frameA = claudeScreen({ topLog: "⠋ Running (1s)", footer: "tab to amend · esc to cancel\n◐ 1s" });
       const frameASpinnerTick = claudeScreen({ topLog: "⠙ Running (2s)\n[bg] log line", footer: "tab to amend · esc to cancel\n◓ 2s" });

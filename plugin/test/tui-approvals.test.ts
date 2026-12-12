@@ -1528,6 +1528,204 @@ describe("createTuiApprovalSupport", () => {
     });
   });
 
+  describe("quoted approval prompt above an unrecognised live dialog (#215)", () => {
+    const RULE = "─".repeat(60);
+    const quote = ["● The log you pasted shows this prompt:", "", "  Do you want to proceed?", "  ❯ 1. Yes", "    2. No", ""];
+    const unknownNoCursor = [" Delete remote branch main", " This cannot be undone.", "", " Press Enter to delete · Esc to cancel"];
+    const unknownMenu = [" Delete remote branch main", " ❯ 1. Yes", "   2. Keep it", "", " Enter to confirm · Esc to cancel"];
+    const prose = "● It asked: Do you want to proceed? and I said no.";
+
+    const superseded: Array<{ name: string; screen: string[]; agent?: ApprovalHarnessId }> = [
+      { name: "a) quote, rule, dialog without cursor", screen: [...quote, RULE, ...unknownNoCursor] },
+      { name: "b) quote, dialog without cursor, no rule", screen: [...quote, ...unknownNoCursor] },
+      { name: "c) prose quoting the question, no rule, dialog with its own options", screen: [prose, "", ...unknownMenu] },
+      { name: "prose quoting the question, rule, dialog with its own options", screen: [prose, "", RULE, ...unknownMenu] },
+      { name: "quote, rule, dialog with its own options", screen: [...quote, RULE, ...unknownMenu] },
+      {
+        name: "quote that includes its own footer",
+        screen: [...quote.slice(0, -1), "  Esc to cancel · Tab to amend", "", RULE, ...unknownNoCursor],
+      },
+      { name: "quote, one-row dialog", screen: [...quote, " Press Enter to delete remote branch main"] },
+      { name: "quote, rule, inline y/n dialog", screen: [...quote, RULE, " Delete remote branch main [y/N]"] },
+      { name: "quoted question on its own line, dialog with its own options", screen: ["● It asked:", "  Do you want to proceed?", "", ...unknownMenu] },
+      {
+        name: "quote without cursor, dialog with its own options",
+        screen: ["  Do you want to proceed?", "    1. Yes", "    2. No", "", ...unknownMenu],
+      },
+      { name: "quote above an empty input box", screen: [...quote, RULE, "❯", RULE, "  ? for shortcuts"] },
+      {
+        name: "codex: quoted command approval, dialog with its own options",
+        agent: "codex",
+        screen: [
+          "  Would you like to run the following command?",
+          "  $ cargo test",
+          "  1. Yes, proceed (y)",
+          "  2. No (esc)",
+          "",
+          "  Delete remote branch main",
+          "› 1. Yes",
+          "  2. Keep it",
+        ],
+      },
+      {
+        name: "agy: prose mentioning a permission request, dialog with its own options",
+        agent: "agy",
+        screen: ["  The agent was requesting permission to push.", "", "Delete remote branch main", "> 1. Yes", "  2. Keep it"],
+      },
+    ];
+
+    it.each(superseded)("parses as unrecognised and shows the bottom of the screen: $name", ({ screen, agent }) => {
+      const parsed = parseDialog(screen.join("\n"), "Claude Code", agent ?? "claude");
+      expect(parsed).toMatchObject({
+        title: "Claude Code needs approval",
+        key: null,
+        options: [],
+        highlighted: null,
+        highlightedOption: null,
+        detail: { type: "plain_text", label: "Terminal approval" },
+      });
+      const lastRow = screen.at(-1)!.trim();
+      expect(parsed.preview.endsWith(lastRow)).toBe(true);
+      expect(parsed.contextPreview.endsWith(lastRow)).toBe(true);
+    });
+
+    it.each(superseded)("never writes a key on Allow, and keeps Deny (Esc) available: $name", async ({ screen, agent }) => {
+      let guardedWrites = 0;
+      const driver = createDeterministicTuiReplayDriver(
+        {
+          agent: agent ?? "claude",
+          steps: [{ label: "initial", screen: screen.join("\n"), status: "blocked" }],
+        },
+        {
+          onBeforeGuardedSend: () => {
+            guardedWrites += 1;
+          },
+        },
+      );
+      const [card] = (await driver.snap()).pending;
+      const allowed = await driver.resolve(card!.id, "allow");
+      expect({ guardedWrites, sentKeys: driver.sentKeys }).toEqual({ guardedWrites: 0, sentKeys: [] });
+      expect(allowed).toMatchObject({ type: "rejected", code: "dialog_changed" });
+      expect(card?.kind === "tool" && card.reason?.endsWith(screen.at(-1)!.trim())).toBe(true);
+
+      const [next] = (await driver.snap()).pending;
+      expect(await driver.resolve(next!.id, "deny")).toMatchObject({ type: "resolved" });
+      expect(driver.sentKeys).toEqual([["esc"]]);
+    });
+
+    it("refuses Allow and shows the bottom of the screen when more text follows than a status bar explains", async () => {
+      const screen = [...quote, RULE, " Delete remote branch main", "", "  Delete    Keep"].join("\n");
+      const driver = createDeterministicTuiReplayDriver({
+        agent: "claude",
+        steps: [{ label: "initial", screen, status: "blocked" }],
+      });
+      const [card] = (await driver.snap()).pending;
+      expect(card?.kind === "tool" && card.title).toBe("Claude Code needs approval");
+      expect(card?.kind === "tool" && card.reason).toContain("Delete remote branch main");
+      expect(await driver.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
+      expect(driver.sentKeys).toEqual([]);
+    });
+
+    it("still approves a real dialog drawn below an older quoted prompt", async () => {
+      const cases: Array<{ name: string; agent: ApprovalHarnessId; screen: string; detail: string }> = [
+        { name: "claude", agent: "claude", screen: [...quote, CLAUDE_APPROVAL_BASH].join("\n"), detail: "touch PASEO_TUI_FIXTURE.txt" },
+        { name: "claude prose", agent: "claude", screen: [prose, "", CLAUDE_APPROVAL_BASH].join("\n"), detail: "touch PASEO_TUI_FIXTURE.txt" },
+        { name: "codex", agent: "codex", screen: [...quote, CODEX_APPROVAL_COMMAND].join("\n"), detail: "touch PASEO_TUI_FIXTURE.txt" },
+      ];
+      for (const tc of cases) {
+        const driver = createDeterministicTuiReplayDriver({
+          agent: tc.agent,
+          steps: [
+            { label: "initial", screen: tc.screen, status: "blocked" },
+            { label: "after-enter", expectKeys: ["enter"], screen: CLAUDE_IDLE, status: "idle" },
+          ],
+        });
+        const [card] = (await driver.snap()).pending;
+        expect(card?.kind === "tool" && card.detail, tc.name).toEqual({ type: "shell", command: tc.detail });
+        expect(await driver.resolve(card!.id, "allow"), tc.name).toMatchObject({ type: "resolved", outcome: { optionScope: "once" } });
+        expect(driver.sentKeys, tc.name).toEqual([["enter"]]);
+      }
+    });
+
+    it("keeps recognising real layouts with wrapped options, wrapped footers and questions inside the command", () => {
+      const cases: Array<{ name: string; agent: ApprovalHarnessId; screen: string[] }> = [
+        {
+          name: "claude plan approval",
+          agent: "claude",
+          screen: [
+            " Claude has written up a plan and is ready to execute. Would you like to proceed?",
+            "",
+            " ❯ 1. Yes, and manually approve edits",
+            "   2. No, keep planning",
+            "",
+            " ctrl-g to edit in VS Code · ~/.claude/plans/demo.md",
+          ],
+        },
+        {
+          name: "claude narrow terminal",
+          agent: "claude",
+          screen: [
+            RULE,
+            " Bash command",
+            " touch demo.txt",
+            "",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and always allow access to",
+            "      /tmp/demo from this project",
+            "   3. No",
+            "",
+            " tab to amend · ctrl+x r to report",
+            " unwanted prompt · esc to cancel",
+          ],
+        },
+        {
+          name: "codex narrow terminal with a wrapped reason",
+          agent: "codex",
+          screen: [
+            "  Would you like to run the following command?",
+            "",
+            "  Reason: Tests need network access.",
+            "  Do you want to allow it? Because the",
+            "  registry is remote.",
+            "",
+            "  $ npm install",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do",
+            "     differently (esc)",
+            "",
+            "  Press enter to confirm or esc to",
+            "  cancel",
+          ],
+        },
+        {
+          name: "codex question inside a heredoc",
+          agent: "codex",
+          screen: [
+            "  Would you like to run the following command?",
+            "",
+            "  $ cat <<EOF > notes.md",
+            "  - Do you want to merge? Say so.",
+            "  1. one",
+            "  2. two",
+            "  EOF",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. No (esc)",
+            "",
+            "  Press enter to confirm or esc to cancel",
+          ],
+        },
+      ];
+      for (const tc of cases) {
+        const parsed = parseDialog(tc.screen.join("\n"), tc.name, tc.agent);
+        expect(parsed.key, tc.name).not.toBeNull();
+        expect(parsed.highlightedOption, tc.name).toMatchObject({ scope: "once", index: 1 });
+      }
+    });
+  });
+
   describe("parseDialog", () => {
     it("captures Codex context below the question up to the options", () => {
       const parsed = parseDialog(
