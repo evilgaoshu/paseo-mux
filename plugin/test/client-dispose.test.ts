@@ -173,6 +173,62 @@ describe("client dispose lifecycle (#25 D)", () => {
     expect(spawned).toHaveLength(1);
   });
 
+  it("RexClient.subscribe() never leaks activeSubscriptions on pre-aborted signals, abort-before-next, or early iterator return (#154)", async () => {
+    const spawned: Array<ReturnType<typeof makeFakeRexChild>> = [];
+    const client = createRexClient({
+      includeRemoteHosts: false,
+      execRex: async () => ({ stdout: "[]", stderr: "" }),
+      spawnRex: () => {
+        const child = makeFakeRexChild();
+        spawned.push(child);
+        return child;
+      },
+      debounceMs: 10,
+    });
+    cleanups.push(() => client.dispose());
+
+    // 1. Pre-aborted signal: registers nothing, spawns nothing, completes immediately.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preSub = client.subscribe([{ type: "pane.updated" }], { signal: preAborted.signal });
+    expect(client.activeSubscriptionCount).toBe(0);
+    expect(spawned).toHaveLength(0);
+    expect((await preSub[Symbol.asyncIterator]().next()).done).toBe(true);
+
+    // 2a. Signal aborts synchronously BEFORE upstream spawns and BEFORE consumer calls `.next()`.
+    const syncAbort = new AbortController();
+    const syncSub = client.subscribe([{ type: "pane.updated" }], { signal: syncAbort.signal });
+    expect(client.activeSubscriptionCount).toBe(1);
+    syncAbort.abort();
+    expect(client.activeSubscriptionCount).toBe(0);
+    expect((await syncSub[Symbol.asyncIterator]().next()).done).toBe(true);
+
+    // 2b. Signal aborts AFTER upstream spawns, still BEFORE consumer ever calls `.next()` or `sub.close()`.
+    const earlyAbort = new AbortController();
+    const earlySub = client.subscribe([{ type: "pane.updated" }], { signal: earlyAbort.signal });
+    expect(client.activeSubscriptionCount).toBe(1);
+    await vi.waitFor(() => expect(spawned).toHaveLength(1));
+    earlyAbort.abort();
+    expect(client.activeSubscriptionCount).toBe(0);
+    expect(spawned[0]!.killCalls).toBeGreaterThanOrEqual(1);
+    expect((await earlySub[Symbol.asyncIterator]().next()).done).toBe(true);
+
+    // 3. Consumer calls `iterator.return()` BEFORE ever calling `.next()`.
+    const earlyReturnSub = client.subscribe([{ type: "pane.updated" }]);
+    expect(client.activeSubscriptionCount).toBe(1);
+    const earlyReturnIter = earlyReturnSub[Symbol.asyncIterator]();
+    expect((await earlyReturnIter.return!()).done).toBe(true);
+    expect(client.activeSubscriptionCount).toBe(0);
+
+    // 4. Repeated abort-before-next cycles stay bounded at 0 retained handles.
+    for (let i = 0; i < 20; i++) {
+      const ac = new AbortController();
+      client.subscribe([{ type: "pane.updated" }], { signal: ac.signal });
+      ac.abort();
+    }
+    expect(client.activeSubscriptionCount).toBe(0);
+  });
+
   it("TmuxClient.dispose() stops active subscriptions and rejects subsequent commands", async () => {
     let calls = 0;
     const client = createTmuxClient({

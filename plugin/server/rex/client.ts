@@ -17,6 +17,7 @@ import {
   type BackendSubscription,
   type RequestOptions,
   type SubscriptionDescriptor,
+  type SubscriptionEventEnvelope,
 } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -142,6 +143,14 @@ export interface RexStatusInfo {
   diagnostic?: string;
 }
 
+function emptySubscription(): BackendSubscription {
+  const empty: AsyncIterator<SubscriptionEventEnvelope> = {
+    next: () => Promise.resolve({ value: undefined, done: true }),
+    return: () => Promise.resolve({ value: undefined, done: true }),
+  };
+  return { [Symbol.asyncIterator]: () => empty, close: () => {} };
+}
+
 /**
  * Superlogical `Rex` CLI backend implementing `PaneBackendClient`.
  * Enforces `--autostart=false` + `REX_AUTOSTART=0` on every call and validates `rex version --json`
@@ -193,6 +202,11 @@ export class RexClient implements PaneBackend {
       // `rex capture --format=vt` preserves ANSI/VT attributes when `stripAnsi` is false.
       ansiScreenRead: true,
     };
+  }
+
+  /** Number of currently tracked active subscriptions. */
+  get activeSubscriptionCount(): number {
+    return this.activeSubscriptions.size;
   }
 
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */
@@ -337,11 +351,13 @@ export class RexClient implements PaneBackend {
     subscriptions: SubscriptionDescriptor[],
     options: { signal?: AbortSignal } = {},
   ): BackendSubscription {
-    if (this.scope.disposed) {
-      const empty = (async function* () {})();
-      return { [Symbol.asyncIterator]: () => empty, close: () => {} };
+    if (this.scope.disposed || options.signal?.aborted) {
+      return emptySubscription();
     }
     const signal = this.scope.effectiveSignal(options.signal);
+    if (signal.aborted) {
+      return emptySubscription();
+    }
     const byHost = new Map<string | null, SubscriptionDescriptor[]>();
     const unscoped: SubscriptionDescriptor[] = [];
     for (const sub of subscriptions) {
@@ -359,18 +375,43 @@ export class RexClient implements PaneBackend {
     if (byHost.size === 0) byHost.set(null, []);
     const streams = [...byHost].map(([server, scoped]) => this.observeHost(server, [...scoped, ...unscoped], signal));
     const merged = mergeSubscriptions(streams, signal);
+    let closed = false;
     const close = () => {
+      if (closed) return;
+      closed = true;
+      signal.removeEventListener("abort", close);
       this.activeSubscriptions.delete(close);
       merged.close();
     };
     this.activeSubscriptions.add(close);
-    const iterator = (async function* () {
-      try {
-        yield* merged;
-      } finally {
+    if (signal.aborted) {
+      close();
+    } else {
+      signal.addEventListener("abort", close, { once: true });
+    }
+    const mergedIter = merged[Symbol.asyncIterator]();
+    const iterator: AsyncIterator<SubscriptionEventEnvelope> = {
+      async next() {
+        try {
+          const result = await mergedIter.next();
+          if (result.done) close();
+          return result;
+        } catch (error) {
+          close();
+          throw error;
+        }
+      },
+      async return(value?: unknown) {
         close();
-      }
-    })();
+        if (mergedIter.return) return mergedIter.return(value);
+        return { value: undefined, done: true };
+      },
+      async throw(error?: unknown) {
+        close();
+        if (mergedIter.throw) return mergedIter.throw(error);
+        throw error;
+      },
+    };
     return { [Symbol.asyncIterator]: () => iterator, close };
   }
 
