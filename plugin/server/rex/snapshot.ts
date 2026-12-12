@@ -11,8 +11,8 @@ import { rollupStatus } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
-import { isValidRexBlockId, isValidRexSessionId, isValidRexWindowId, toRexTabId, toRexWorkspaceId } from "./ids.js";
-import type { RexObserverSnapshot } from "./observer.js";
+import { isValidRexBlockId, isValidRexSessionId, isValidRexWindowId, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
+import type { RexIncrementalEventResult, RexObserverSnapshot } from "./observer.js";
 import { isEnoentBinaryError, isRexServerUnreachable, MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
 import {
   asNumber,
@@ -20,19 +20,41 @@ import {
   asString,
   emptyHostSnapshot,
   type HostSnapshot,
+  type ParsedRexEvent,
   parseJsonSafe,
   parseRexHostsJson,
   type RawRexBlock,
   type RawRexSession,
   type RawRexWindow,
+  type RexBlockInspectState,
+  type RexBlockRefreshRequest,
+  type RexBlockRefreshScope,
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
+import type { InspectedRexBlock, RexBlockEventPatchResult } from "./session-resolve.js";
 
-/** Inspects one block into its pane, agent and process info (`RexInspector.inspectBlock`). */
+/** Inspects one block into its pane, agent, process info, and raw inspect state (`RexInspector.inspectBlock`). */
 export type RexBlockInspectFn = (
   block: RawRexBlock,
   options: RequestOptions,
-) => Promise<{ pane: PaneInfo; agent: AgentInfo | null; proc: PaneProcessInfo }>;
+) => Promise<InspectedRexBlock>;
+
+export type RexBlockRefreshInspectFn = (
+  block: RawRexBlock,
+  options: RequestOptions,
+) => Promise<InspectedRexBlock | null>;
+
+export type RexBlockApplyEventFn = (
+  state: RexBlockInspectState,
+  event: ParsedRexEvent,
+  options: RequestOptions,
+) => Promise<RexBlockEventPatchResult>;
+
+export type RexBlockRefreshStateFn = (
+  state: RexBlockInspectState,
+  scopes: ReadonlySet<RexBlockRefreshScope>,
+  options: RequestOptions,
+) => Promise<InspectedRexBlock | null>;
 
 /** Host snapshot caching and raw `rex` list queries of `RexClient`. */
 export class RexHostSnapshots {
@@ -41,6 +63,8 @@ export class RexHostSnapshots {
    * fetch that started before the write never caches its pre-write result.
    */
   private readonly hosts = new Map<string, SnapshotCache<HostSnapshot>>();
+  /** Latest full/incrementally-maintained snapshot per host (`""` = local), retained even when TTL caching is 0. */
+  private readonly observedState = new Map<string, HostSnapshot>();
   readonly remoteFailureCount = new Map<string, number>();
   cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
   remoteHostsInFlight: Promise<string[]> | null = null;
@@ -49,6 +73,9 @@ export class RexHostSnapshots {
   private readonly transport: RexTransport;
   private readonly blocks: RexBlockRegistry;
   private readonly inspectBlock: RexBlockInspectFn;
+  private readonly inspectBlockForRefresh?: RexBlockRefreshInspectFn;
+  private readonly applyBlockEvent?: RexBlockApplyEventFn;
+  private readonly refreshBlockState?: RexBlockRefreshStateFn;
 
   constructor(deps: {
     config: RexCoreConfig;
@@ -57,12 +84,18 @@ export class RexHostSnapshots {
     blocks: RexBlockRegistry;
     /** Bound late: the inspector itself lists blocks through this class. */
     inspectBlock: RexBlockInspectFn;
+    inspectBlockForRefresh?: RexBlockRefreshInspectFn;
+    applyBlockEvent?: RexBlockApplyEventFn;
+    refreshBlockState?: RexBlockRefreshStateFn;
   }) {
     this.config = deps.config;
     this.scope = deps.scope;
     this.transport = deps.transport;
     this.blocks = deps.blocks;
     this.inspectBlock = deps.inspectBlock;
+    this.inspectBlockForRefresh = deps.inspectBlockForRefresh;
+    this.applyBlockEvent = deps.applyBlockEvent;
+    this.refreshBlockState = deps.refreshBlockState;
   }
 
   private hostCache(key: string): SnapshotCache<HostSnapshot> {
@@ -94,9 +127,13 @@ export class RexHostSnapshots {
     return out;
   }
 
-  invalidateHostCache(host: string | null): void {
+  invalidateHostCache(host: string | null, options: { structural?: boolean } = {}): void {
     // Callers arriving after a write must not join a fetch that started before it.
-    this.hostCache(host ?? "").invalidate();
+    const key = host ?? "";
+    this.hostCache(key).invalidate();
+    if (options.structural) {
+      this.observedState.delete(key);
+    }
     if (host) this.remoteFailureCount.delete(host);
   }
 
@@ -107,6 +144,9 @@ export class RexHostSnapshots {
   private pruneRemovedRemoteHosts(liveHosts: ReadonlySet<string>): void {
     for (const [key, cache] of this.hosts) {
       if (key && !liveHosts.has(key) && !cache.hasInFlight()) this.hosts.delete(key);
+    }
+    for (const key of this.observedState.keys()) {
+      if (key && !liveHosts.has(key)) this.observedState.delete(key);
     }
     for (const key of this.remoteFailureCount.keys()) {
       if (key && !liveHosts.has(key)) this.remoteFailureCount.delete(key);
@@ -129,6 +169,7 @@ export class RexHostSnapshots {
   /** Dispose: drop every cached and in-flight host snapshot and the remote host list. */
   clear(): void {
     this.hosts.clear();
+    this.observedState.clear();
     this.remoteFailureCount.clear();
     this.cachedRemoteHosts = null;
     this.remoteHostsInFlight = null;
@@ -201,6 +242,7 @@ export class RexHostSnapshots {
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
+    const blockStateByPaneId = new Map<string, RexBlockInspectState>();
     for (const snap of [localSnap, ...remoteSnaps]) {
       sessions.push(...snap.sessions);
       windows.push(...snap.windows);
@@ -208,6 +250,7 @@ export class RexHostSnapshots {
       panes.push(...snap.panes);
       agents.push(...snap.agents);
       for (const [k, v] of snap.processByPaneId) processByPaneId.set(k, v);
+      for (const [k, v] of snap.blockStateByPaneId) blockStateByPaneId.set(k, v);
     }
     return {
       host: null,
@@ -217,6 +260,7 @@ export class RexHostSnapshots {
       panes,
       agents,
       processByPaneId,
+      blockStateByPaneId,
       fetchedAt: Date.now(),
     };
   }
@@ -305,6 +349,270 @@ export class RexHostSnapshots {
     return raceAbort(this.hostCache("").start(this.fetchLocalShared), effective, REX_ABORT_MESSAGE);
   }
 
+  /**
+   * Live snapshot for a push observer (local or remote): refreshes `observedState` and publishes into the host's
+   * TTL cache so overview polls arriving right after reuse the fresh snapshot instead of re-scanning.
+   */
+  fetchObservedHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
+    if (host === null) {
+      return this.fetchLocalSnapshotLive(options);
+    }
+    const effective = this.scope.effectiveSignal(options.signal);
+    if (effective.aborted) {
+      return Promise.reject(new BackendError("aborted", "rex request aborted"));
+    }
+    return this.hostCache(host).bypass(
+      () => this.fetchHostSnapshot(host, { signal: effective }),
+      effective,
+    );
+  }
+
+  private replacePaneInSnapshot(
+    snap: HostSnapshot,
+    inspected: InspectedRexBlock,
+    createdBlock?: RawRexBlock,
+  ): HostSnapshot {
+    const paneId = inspected.pane.pane_id;
+    const blockId = inspected.state.block.id;
+
+    let blocks = snap.blocks;
+    if (createdBlock) {
+      const existingIdx = snap.blocks.findIndex((b) => b.id === blockId);
+      blocks =
+        existingIdx >= 0
+          ? snap.blocks.map((b, i) => (i === existingIdx ? inspected.state.block : b))
+          : [...snap.blocks, inspected.state.block];
+    } else {
+      const existingIdx = snap.blocks.findIndex((b) => b.id === blockId);
+      if (existingIdx >= 0 && snap.blocks[existingIdx] !== inspected.state.block) {
+        blocks = snap.blocks.map((b, i) => (i === existingIdx ? inspected.state.block : b));
+      }
+    }
+
+    const paneIdx = snap.panes.findIndex((p) => p.pane_id === paneId);
+    const panes =
+      paneIdx >= 0
+        ? snap.panes.map((p, i) => (i === paneIdx ? inspected.pane : p))
+        : [...snap.panes, inspected.pane];
+
+    const agentIdx = snap.agents.findIndex((a) => a.pane_id === paneId);
+    let agents: AgentInfo[];
+    if (inspected.agent) {
+      agents =
+        agentIdx >= 0
+          ? snap.agents.map((a, i) => (i === agentIdx ? inspected.agent! : a))
+          : [...snap.agents, inspected.agent];
+    } else {
+      agents = agentIdx >= 0 ? snap.agents.filter((_, i) => i !== agentIdx) : snap.agents;
+    }
+
+    const processByPaneId = new Map(snap.processByPaneId);
+    processByPaneId.set(paneId, inspected.proc);
+    const blockStateByPaneId = new Map(snap.blockStateByPaneId);
+    blockStateByPaneId.set(paneId, inspected.state);
+
+    return {
+      ...snap,
+      blocks,
+      panes,
+      agents,
+      processByPaneId,
+      blockStateByPaneId,
+      fetchedAt: Date.now(),
+    };
+  }
+
+  private removePaneFromSnapshot(snap: HostSnapshot, paneId: string, blockId: string): HostSnapshot {
+    const processByPaneId = new Map(snap.processByPaneId);
+    processByPaneId.delete(paneId);
+    const blockStateByPaneId = new Map(snap.blockStateByPaneId);
+    blockStateByPaneId.delete(paneId);
+    return {
+      ...snap,
+      blocks: snap.blocks.filter((b) => b.id !== blockId),
+      panes: snap.panes.filter((p) => p.pane_id !== paneId),
+      agents: snap.agents.filter((a) => a.pane_id !== paneId),
+      processByPaneId,
+      blockStateByPaneId,
+      fetchedAt: Date.now(),
+    };
+  }
+
+  private async publishObservedSnapshot(
+    host: string | null,
+    snap: HostSnapshot,
+    expectedGeneration: number,
+  ): Promise<void> {
+    if (this.scope.disposed) return;
+    const hostKey = host ?? "";
+    this.observedState.set(hostKey, snap);
+    if (this.generationOf(hostKey) === expectedGeneration) {
+      await this.hostCache(hostKey).bypass(() => Promise.resolve(snap), undefined);
+    }
+  }
+
+  /**
+   * Apply a parsed Rex push event directly against the observed host snapshot (zero `rex` CLI subprocesses when
+   * the event payload carries the state change), or return a targeted block refresh / full reconcile request.
+   */
+  async applyObservedEvent(
+    host: string | null,
+    event: ParsedRexEvent,
+    options: RequestOptions,
+  ): Promise<RexIncrementalEventResult> {
+    if (event.kind === "ignore") return { kind: "noop" };
+    if (event.kind === "resync" || event.kind === "full_reconcile") {
+      return { kind: "full_reconcile" };
+    }
+    const hostKey = host ?? "";
+    const currentSnap = this.observedState.get(hostKey);
+    if (!currentSnap) {
+      return { kind: "full_reconcile" };
+    }
+
+    if (event.kind === "block_closed") {
+      const paneId = toRexPaneId(event.blockId, host);
+      if (!currentSnap.blockStateByPaneId.has(paneId)) {
+        return { kind: "noop" };
+      }
+      const startGen = this.generationOf(hostKey);
+      const nextSnap = this.removePaneFromSnapshot(currentSnap, paneId, event.blockId);
+      this.blocks.evictBlock(paneId);
+      await this.publishObservedSnapshot(host, nextSnap, startGen);
+      return { kind: "patched", snapshot: { panes: nextSnap.panes, agents: nextSnap.agents } };
+    }
+
+    if (event.kind === "block_created") {
+      if (
+        event.sessionId &&
+        event.windowId &&
+        currentSnap.sessions.some((s) => s.id === event.sessionId) &&
+        currentSnap.windows.some((w) => w.id === event.windowId && w.sessionId === event.sessionId)
+      ) {
+        return {
+          kind: "refresh_block",
+          request: {
+            blockId: event.blockId,
+            sessionId: event.sessionId,
+            scopes: new Set<RexBlockRefreshScope>(["all"]),
+            created: { windowId: event.windowId, label: event.label, focused: event.focused },
+          },
+        };
+      }
+      return { kind: "full_reconcile" };
+    }
+
+    if (event.kind === "block_refresh") {
+      const paneId = toRexPaneId(event.blockId, host);
+      if (!currentSnap.blockStateByPaneId.has(paneId)) {
+        return { kind: "full_reconcile" };
+      }
+      return {
+        kind: "refresh_block",
+        request: {
+          blockId: event.blockId,
+          sessionId: event.sessionId,
+          scopes: new Set<RexBlockRefreshScope>([event.scope]),
+        },
+      };
+    }
+
+    if (!this.applyBlockEvent) {
+      return { kind: "full_reconcile" };
+    }
+
+    const paneId = toRexPaneId(event.blockId, host);
+    const blockState = currentSnap.blockStateByPaneId.get(paneId);
+    if (!blockState) {
+      return { kind: "full_reconcile" };
+    }
+
+    const startGen = this.generationOf(hostKey);
+    const patch = await this.applyBlockEvent(blockState, event, options);
+    if (patch.kind === "noop") return { kind: "noop" };
+    if (patch.kind === "refresh") {
+      return {
+        kind: "refresh_block",
+        request: {
+          blockId: event.blockId,
+          sessionId: event.sessionId ?? blockState.block.sessionId,
+          scopes: new Set<RexBlockRefreshScope>([patch.scope]),
+        },
+      };
+    }
+
+    const latestSnap = this.observedState.get(hostKey);
+    if (!latestSnap) {
+      return { kind: "full_reconcile" };
+    }
+    const nextSnap = this.replacePaneInSnapshot(latestSnap, patch.inspected);
+    await this.publishObservedSnapshot(host, nextSnap, startGen);
+    return { kind: "patched", snapshot: { panes: nextSnap.panes, agents: nextSnap.agents } };
+  }
+
+  /**
+   * Targeted single-block (or small batch) refresh: inspects only the changed block(s) without scanning
+   * sessions, windows, or unchanged blocks. Returns `null` when any block is unknown/missing or host state
+   * was structurally invalidated so the observer falls back to a full reconcile.
+   */
+  async refreshObservedBlocks(
+    host: string | null,
+    requests: readonly RexBlockRefreshRequest[],
+    options: RequestOptions,
+  ): Promise<RexObserverSnapshot | null> {
+    if (!this.refreshBlockState) return null;
+    const hostKey = host ?? "";
+    const currentSnap = this.observedState.get(hostKey);
+    if (!currentSnap || requests.length === 0) return null;
+    const startGen = this.generationOf(hostKey);
+
+    const results = await mapConcurrent(requests, host ? 2 : 8, async (req) => {
+      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
+      const paneId = toRexPaneId(req.blockId, host);
+      const existing = currentSnap.blockStateByPaneId.get(paneId);
+      if (existing) {
+        const refreshed = await this.refreshBlockState!(existing, req.scopes, options);
+        return refreshed ? { inspected: refreshed, createdBlock: undefined } : null;
+      }
+      if (req.created && req.sessionId) {
+        const hasSession = currentSnap.sessions.some((s) => s.id === req.sessionId);
+        const hasWindow = currentSnap.windows.some(
+          (w) => w.id === req.created!.windowId && w.sessionId === req.sessionId,
+        );
+        if (!hasSession || !hasWindow) return null;
+        const winBlockCount = currentSnap.blocks.filter((b) => b.windowId === req.created!.windowId).length;
+        const newBlock: RawRexBlock = {
+          host,
+          id: req.blockId,
+          sessionId: req.sessionId,
+          windowId: req.created.windowId,
+          label: req.created.label,
+          index: winBlockCount,
+          focused: req.created.focused,
+        };
+        const inspected = this.inspectBlockForRefresh
+          ? await this.inspectBlockForRefresh(newBlock, options)
+          : await this.inspectBlock(newBlock, options);
+        return inspected ? { inspected, createdBlock: newBlock } : null;
+      }
+      return null;
+    });
+
+    if (results.some((r) => r === null)) {
+      return null;
+    }
+
+    let nextSnap = this.observedState.get(hostKey);
+    if (!nextSnap) return null;
+    for (const item of results) {
+      if (item) {
+        nextSnap = this.replacePaneInSnapshot(nextSnap, item.inspected, item.createdBlock);
+      }
+    }
+    await this.publishObservedSnapshot(host, nextSnap, startGen);
+    return { panes: nextSnap.panes, agents: nextSnap.agents };
+  }
+
   /** Shared local fetch without a caller-specific signal, so one caller aborting cannot cancel another. */
   private readonly fetchLocalShared = (): Promise<HostSnapshot> =>
     this.fetchHostSnapshot(null, { signal: this.scope.signal });
@@ -336,15 +644,14 @@ export class RexHostSnapshots {
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
+    const blockStateByPaneId = new Map<string, RexBlockInspectState>();
     for (const item of inspected) {
       panes.push(item.pane);
       if (item.agent) agents.push(item.agent);
       processByPaneId.set(item.pane.pane_id, item.proc);
+      blockStateByPaneId.set(item.pane.pane_id, item.state);
     }
-    if (listingState.ok && this.generationOf(hostKey) === generation) {
-      this.blocks.pruneHost(host, new Set(panes.map((p) => p.pane_id)));
-    }
-    return {
+    const snap: HostSnapshot = {
       host,
       sessions,
       windows,
@@ -352,8 +659,16 @@ export class RexHostSnapshots {
       panes,
       agents,
       processByPaneId,
+      blockStateByPaneId,
       fetchedAt: Date.now(),
     };
+    if (listingState.ok && this.generationOf(hostKey) === generation) {
+      this.blocks.pruneHost(host, new Set(panes.map((p) => p.pane_id)));
+      if (!this.scope.disposed) {
+        this.observedState.set(hostKey, snap);
+      }
+    }
+    return snap;
   }
 
   async rawListRemoteHosts(options: RequestOptions): Promise<string[]> {
