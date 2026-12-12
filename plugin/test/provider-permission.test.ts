@@ -122,6 +122,20 @@ it("advertises permission only for an adapter that supports approvals and always
   expect(permissions(off.events)).toEqual([]);
 });
 
+it("emits the card of an agent already blocked at open before session.ready, where Paseo cannot miss it", async () => {
+  const rig = await setup({ status: "blocked", open: false });
+  rig.approvals.add(tool());
+  await rig.session.open(config, "skip");
+  const at = (type: ProviderEvent["type"]) => rig.events.findIndex((event) => event.type === type);
+  expect(at("session.opened")).toBeGreaterThanOrEqual(0);
+  expect(at("session.permission")).toBeGreaterThan(at("session.opened"));
+  expect(at("session.ready")).toBeGreaterThan(at("session.permission"));
+  // The live loop sees the same blocked agent and must not show the card twice.
+  await rig.session.live.reconcile();
+  await rig.release(2);
+  expect(permissions(rig.events).map((request) => request.id)).toEqual(["t1"]);
+});
+
 it("polls on open and emits a native tool card on entering blocked, on the 250/500/1000 ms schedule", async () => {
   const rig = await setup();
   expect(rig.approvals.snapshotCalls).toEqual([null]);
