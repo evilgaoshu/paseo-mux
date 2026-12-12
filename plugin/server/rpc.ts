@@ -100,7 +100,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     agentIdToTerminalId,
     terminalIdToAgentId,
     backend,
-    attach: createAttachCommands(deps, now),
+    attach: createAttachCommands(deps, now, home),
     statePoll: createStatePoller({
       deps,
       now,

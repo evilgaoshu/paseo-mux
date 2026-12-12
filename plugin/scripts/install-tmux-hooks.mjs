@@ -206,35 +206,53 @@ now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 # the record only while one of these is still the pane foreground job, so a record left by an exited agent is ignored.
 def parent_chain():
     chain = []
+    cmds = []
     table = None
     pid = os.getppid()
     while pid > 1 and pid not in chain and len(chain) < 32:
         chain.append(pid)
         ppid = None
+        cmd = ""
         try:
             with open(f"/proc/{pid}/stat", "r") as fh:
                 stat = fh.read()
             ppid = int(stat[stat.rindex(")") + 1:].split()[1])
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as cfh:
+                    cmd = " ".join(p.decode("utf-8", "replace") for p in cfh.read().split(b"\\x00") if p)
+            except Exception:
+                cmd = ""
         except Exception:
             if table is None:
                 table = {}
                 try:
                     import subprocess
                     ps = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
-                    out = subprocess.run([ps, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=2).stdout
+                    out = subprocess.run([ps, "-A", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=2).stdout
                     for line in out.splitlines():
-                        cols = line.split()
-                        if len(cols) == 2 and cols[0].isdigit() and cols[1].isdigit():
-                            table[int(cols[0])] = int(cols[1])
+                        cols = line.split(None, 2)
+                        if len(cols) >= 2 and cols[0].isdigit() and cols[1].isdigit():
+                            table[int(cols[0])] = (int(cols[1]), cols[2] if len(cols) > 2 else "")
                 except Exception:
                     pass
-            ppid = table.get(pid)
+            entry = table.get(pid)
+            if entry is not None:
+                ppid, cmd = entry
+        cmds.append(cmd)
         if ppid is None:
             break
         pid = ppid
-    return chain
+    return chain, cmds
 
-ancestors = parent_chain()
+ancestors, ancestor_cmds = parent_chain()
+# Codex shared background daemon (codex app-server --managed-daemon) runs SessionStart hooks for all connected TUIs
+# under the daemon process rather than the foreground TUI; if the daemon was auto-started from pane A, its inherited
+# TMUX_PANE / HC_TERMINAL_ID / REX_BLOCK would overwrite pane A with another pane session. Skip daemon-spawned hooks.
+if agent == "codex":
+    for cmd in ancestor_cmds:
+        tokens = cmd.split()
+        if "--managed-daemon" in tokens or ("app-server" in tokens and "codex" in cmd.lower()):
+            raise SystemExit(0)
 xdg = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state")
 
 def write_record(state_dir, filename, record):

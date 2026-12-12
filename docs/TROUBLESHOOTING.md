@@ -69,6 +69,24 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 Hooks are optional; without them Mux matches transcripts by process and folder. Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it also updates outdated hooks), then restart the agent.
 
+## Codex replies are hidden in this chat
+
+> Codex is running against its shared background daemon without reporting a session ID to this terminal, so Paseo cannot locate its transcript file. Launch Codex via Mux (+ New) or restart it with `codex --no-daemon` to show replies here.
+
+Starting with newer `codex-cli` releases (`daemon_auto_start` enabled by default), plain `codex` connects to a shared background `codex app-server --managed-daemon` process. That shared daemon holds every rollout JSONL file and `thread-writer-locks/*.lock` FD, and spawns `SessionStart` hooks under the daemon itself rather than the foreground TUI process — so Mux cannot map a foreground `codex` PID to its rollout file via open FDs, SQLite, or `SessionStart` hooks.
+
+Mux still resolves daemon-mode Codex deterministically on turn 1 when Codex emits an **OSC 7577** resume sequence (`OSC7577_TOKEN`), which works on local `herdr-core` and default `Rex` (`--restore=true`) for standard launches (`codex`, `codex -m …`, `codex resume <id>`). No deterministic session ID is available when:
+
+- Codex runs in **`tmux`** without `--no-daemon` (tmux does not set `OSC7577_TOKEN` or capture OSC 7577).
+- Codex is launched with approval/sandbox bypass flags (`--dangerously-bypass-approvals-and-sandbox` or `-a never`), for which `codex` suppresses OSC 7577.
+- `Rex` runs with `--restore=false` (leaves `OSC7577_TOKEN` unset) or `herdr-core` runs on a remote host (`terminals.json` is local-only).
+
+Mux never guesses transcripts by folder or timestamp. To show replies in Paseo Chat:
+
+1. Start Codex from Mux **+ New** (Mux passes `--no-daemon` so the foreground process owns its rollout FD), or
+2. Start Codex manually with `codex --no-daemon` (or `codex resume <id>`), or
+3. Run standard `codex` (without bypass flags) in local `herdr-core` or default `Rex` (replies appear once turn 1 starts).
+
 ## Agent is read-only
 
 On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without exact dialog guards, native abort, or live model/thinking controls. A row shows **read-only** when a loaded companion fails handshake (for example outdated) or pane validation fails.
@@ -130,12 +148,14 @@ The button runs the backend's own attach command (`herdr-core attach`, `tmux att
 
 ## Remote host chats can't attach
 
-Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and `Rex` (`rex:<host>/block:…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by exact host label.
+Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and `Rex` (`rex:<host>/block:…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by an explicit **remote host alias** or exact host label.
 
 | Message | Fix |
 |---|---|
-| No online Paseo host named `<machine>` matched. … | Connect the remote machine's Paseo daemon in Paseo, and set its **host label** (or `serverId`) to match `<machine>` **exactly (case-sensitive)** — for example `homelab` ≠ `Homelab` and `user@10.0.0.5` ≠ `homelab`. |
-| Multiple Paseo hosts match `<machine>`, so Mux won't guess … | Rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
+| No online Paseo host named `<machine>` matched. … | Connect the remote machine's Paseo daemon in Paseo, then either map `<machine>` to that host using **Map host** / **Map to Paseo host** (or **Settings → Plugins → paseo-mux → Remote host aliases**), or set its **host label** to match `<machine>` **exactly (case-sensitive)** — for example `homelab` ≠ `Homelab` and `user@10.0.0.5` ≠ `homelab`. |
+| `<machine>` is aliased to Paseo host `<serverId>`, which is not configured here. … | That saved alias points to a Paseo host that is no longer configured on this client (Mux never falls back to guessing). Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in **Settings → Plugins → paseo-mux → Remote host aliases**. |
+| Saved alias for `<machine>` points to this host (`<serverId>`), which isn't allowed. … | A remote machine cannot be mapped to the current local Paseo host. Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in Mux settings. |
+| Multiple Paseo hosts match `<machine>`, so Mux won't guess … | Map `<machine>` to the intended Paseo host via **Map host** / **Map to Paseo host** (saved by `serverId`), or rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
 | Paseo host `<label>` is offline … | Bring that host online in Paseo. |
 | Paseo host `<label>` is online, but paseo-mux is not installed on it yet. … | Install Paseo + `paseo-mux` on the remote machine (`npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin`) and enable plugins there. |
 | paseo-mux on Paseo host `<label>` has no terminal backend available … | Ensure `herdr-core`, `rex`, or `tmux` is running and reachable by the remote Paseo daemon's user. |

@@ -1279,4 +1279,112 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const emptyIn = collectElements(empty.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
     expect(collectElements(emptyIn, (el) => el.type === Chip).map((c) => c.props?.label)).toEqual(["New folder…"]);
   });
+
+  it("omits raw Markdown backticks from the folder hint text (QA-17)", async () => {
+    const rendered = await renderNewSheet({ initialWorkspaceId: null });
+    const texts = collectElements(rendered.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
+    const hint = texts.find((t) => t.includes("is expanded on the daemon host"));
+    expect(hint).toBe("A new workspace opens in this folder. ~ is expanded on the daemon host.");
+    expect(hint).not.toContain("`");
+  });
+
+  it("keeps Terminal creation enabled on remote and local Rex with accurate Rex copy, while leaving remote herdr-core and tmux unchanged (QA-17)", async () => {
+    const mixedWorkspaces = [
+      { id: "rex:homelab/session:s1", number: 1, label: "remote-rex", cwd: "/srv/app", backend: "rex" as const, remoteMachines: ["homelab"] },
+      { id: "rex:session:s2", number: 2, label: "local-rex", cwd: "/local/app", backend: "rex" as const, remoteMachines: [] },
+      { id: "hc:homelab/ws:sp1", number: 3, label: "remote-hc", cwd: "/srv/hc", backend: "herdr-core" as const, remoteMachines: ["homelab"] },
+      { id: "tmux:ws:$1", number: 4, label: "local-tmux", cwd: "/local/tmux", backend: "tmux" as const, remoteMachines: [] },
+    ];
+    const backends: BackendsHealth = {
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, error: null },
+      rex: { enabled: true, available: true, version: "1.0.0", sessions: 1, error: null },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+    };
+
+    // 1. Remote Rex workspace -> defaults to Terminal, button stays enabled with accurate "Create pane" label & Rex hint.
+    const remoteRex = await renderNewSheet({
+      instance: createHookInstance(),
+      initialWorkspaceId: "rex:homelab/session:s1",
+      workspaces: mixedWorkspaces,
+      backends,
+    });
+    const remoteRexBtn = collectElements(remoteRex.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(remoteRexBtn.props?.disabled).toBe(false);
+    expect(remoteRexBtn.props?.label).toBe("Create pane in remote-rex");
+    const remoteRexTexts = collectElements(remoteRex.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
+    expect(remoteRexTexts.some((t) => t.includes("Creates a new terminal pane in Rex on homelab") && t.includes("Rex app"))).toBe(true);
+    expect(remoteRexTexts.some((t) => t.includes("opened here as a terminal"))).toBe(false);
+
+    // Invoking mutation creates the remote Rex pane and returns the Rex info note (never tries openMuxTerminal).
+    mockCreatePaneRpc.mockResolvedValueOnce({
+      workspaceId: "rex:homelab/session:s1",
+      tabId: "rex:homelab/window:w9",
+      paneId: "rex:homelab/block:b9",
+      terminalId: "rex:homelab/block:b9",
+      cwd: null,
+      attach: null,
+    });
+    const mutationFn = capturedMutations.at(-1)!.mutationFn as () => Promise<{ agentId: null; note: string | null }>;
+    const created = await mutationFn();
+    expect(mockCreatePaneRpc).toHaveBeenCalledExactlyOnceWith({ workspaceId: "rex:homelab/session:s1" });
+    expect(created).toEqual({
+      agentId: null,
+      note: "Created a new pane in remote-rex. Rex panes can't be attached in Paseo — open it in the Rex app.",
+    });
+
+    // 2. Local Rex workspace + Terminal -> accurate local Rex hint and "Create pane" button.
+    const localRexInst = createHookInstance();
+    const localRexFirst = await renderNewSheet({
+      instance: localRexInst,
+      initialWorkspaceId: "rex:session:s2",
+      workspaces: mixedWorkspaces,
+      backends,
+    });
+    const termChip = collectElements(localRexFirst.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
+    (termChip.props!.onPress as () => void)();
+    const localRex = await renderNewSheet({
+      instance: localRexInst,
+      initialWorkspaceId: "rex:session:s2",
+      workspaces: mixedWorkspaces,
+      backends,
+    });
+    const localRexBtn = collectElements(localRex.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(localRexBtn.props?.disabled).toBe(false);
+    expect(localRexBtn.props?.label).toBe("Create pane in local-rex");
+    const localRexTexts = collectElements(localRex.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
+    expect(localRexTexts.some((t) => t.startsWith("Creates a new terminal pane in Rex.") && t.includes("Rex app"))).toBe(true);
+
+    // 3. Remote herdr-core workspace -> untouched: still opens here as a terminal ("Open terminal in remote-hc").
+    const remoteHc = await renderNewSheet({
+      instance: createHookInstance(),
+      initialWorkspaceId: "hc:homelab/ws:sp1",
+      workspaces: mixedWorkspaces,
+      backends,
+    });
+    const remoteHcBtn = collectElements(remoteHc.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(remoteHcBtn.props?.disabled).toBe(false);
+    expect(remoteHcBtn.props?.label).toBe("Open terminal in remote-hc");
+    const remoteHcTexts = collectElements(remoteHc.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
+    expect(remoteHcTexts).toContain("An empty pane, opened here as a terminal. Start anything you like in it.");
+
+    // 4. Local tmux workspace + Terminal -> untouched ("Open terminal in local-tmux").
+    const tmuxInst = createHookInstance();
+    const tmuxFirst = await renderNewSheet({
+      instance: tmuxInst,
+      initialWorkspaceId: "tmux:ws:$1",
+      workspaces: mixedWorkspaces,
+      backends,
+    });
+    (collectElements(tmuxFirst.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!.props!.onPress as () => void)();
+    const localTmux = await renderNewSheet({
+      instance: tmuxInst,
+      initialWorkspaceId: "tmux:ws:$1",
+      workspaces: mixedWorkspaces,
+      backends,
+    });
+    const tmuxBtn = collectElements(localTmux.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(tmuxBtn.props?.disabled).toBe(false);
+    expect(tmuxBtn.props?.label).toBe("Open terminal in local-tmux");
+  });
 });

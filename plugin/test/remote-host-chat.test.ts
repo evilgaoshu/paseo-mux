@@ -1,8 +1,12 @@
 import type { getPaseoClient, PluginHostSummary } from "@getpaseo/plugin/client";
 import { describe, expect, it } from "vitest";
 import {
+  configuredRemoteHostAlias,
+  filterAliasTargetHosts,
+  formatRemoteHostOptionLabel,
   localTerminalIdOnRemote,
   matchRemoteHost,
+  normalizeRemoteHostAliases,
   pickRemoteBoundChat,
   primaryRowAction,
   remoteBoundIndex,
@@ -10,12 +14,14 @@ import {
   remoteMuxProviders,
   resolveRemoteHost,
   rowActions,
+  validateRemoteHostAlias,
   type RemoteAgentListEntry,
   type RemoteHostSummary,
   type RemoteHostTargetState,
 } from "../client/helpers.js";
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
 import { MUX_PERSISTENCE_VERSION, summarizeRemoteMuxProviders } from "../shared/remote.js";
+import { muxSettings } from "../shared/settings.js";
 import { PERSISTENCE_VERSION } from "../server/binding.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import { boundChats } from "./remote-fixtures.js";
@@ -937,5 +943,199 @@ describe("rowActions with cross-host herdr-core targets", () => {
     expect(typeof acceptHosts).toBe("function");
     expect(typeof acceptEntries).toBe("function");
     expect(typeof acceptProviders).toBe("function");
+  });
+});
+
+describe("remoteHostAliases matching, validation, and settings persistence (#248)", () => {
+  const hostLocal: RemoteHostSummary = { serverId: "srv_local", label: "MacBook Pro", status: "online" };
+  const hostBox: RemoteHostSummary = { serverId: "srv_box", label: "My Home Server", status: "online" };
+  const hostOther: RemoteHostSummary = { serverId: "srv_other", label: "homelab", status: "online" };
+  const hostOffline: RemoteHostSummary = { serverId: "srv_off", label: "Sleeping Box", status: "offline" };
+
+  it("gives user-configured aliases precedence over exact label/serverId matches and resolves ambiguity", () => {
+    // Alias overrides exact label match (`hostOther` has label "homelab", alias points to `srv_box`).
+    const aliases = { homelab: "srv_box" };
+    expect(resolveRemoteHost("homelab", [hostLocal, hostOther, hostBox], "srv_local", aliases)).toEqual({
+      status: "matched",
+      host: hostBox,
+    });
+    expect(matchRemoteHost("homelab", [hostLocal, hostOther, hostBox], "srv_local", aliases)).toBe(hostBox);
+
+    // Alias resolves an otherwise ambiguous duplicate-label collision deterministically by serverId.
+    const dup1: RemoteHostSummary = { serverId: "srv_dup_1", label: "homelab", status: "online" };
+    const dup2: RemoteHostSummary = { serverId: "srv_dup_2", label: "homelab", status: "online" };
+    expect(resolveRemoteHost("homelab", [hostLocal, dup1, dup2], "srv_local")).toEqual({ status: "ambiguous" });
+    expect(resolveRemoteHost("homelab", [hostLocal, dup1, dup2], "srv_local", { homelab: "srv_dup_2" })).toEqual({
+      status: "matched",
+      host: dup2,
+    });
+
+    // Alias survives Paseo host label rename because it stores immutable serverId.
+    const renamedBox: RemoteHostSummary = { ...hostBox, label: "Renamed Lab Box" };
+    expect(resolveRemoteHost("homelab", [hostLocal, renamedBox], "srv_local", aliases)).toEqual({
+      status: "matched",
+      host: renamedBox,
+    });
+  });
+
+  it("allows herdr-core and Rex to match the same Paseo host under different machine names while keeping remote IDs untouched", () => {
+    const aliases = {
+      homelab: "srv_box",
+      "yue@100.112.26.64": "srv_box",
+    };
+    expect(resolveRemoteHost("homelab", [hostLocal, hostBox], "srv_local", aliases)).toEqual({
+      status: "matched",
+      host: hostBox,
+    });
+    expect(resolveRemoteHost("yue@100.112.26.64", [hostLocal, hostBox], "srv_local", aliases)).toEqual({
+      status: "matched",
+      host: hostBox,
+    });
+
+    const hcPane = makePane({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3" });
+    const rexPane = makePane({
+      backend: "rex",
+      terminalId: "rex:yue@100.112.26.64/block:b-1",
+      paneId: "rex:yue@100.112.26.64/block:b-1",
+      attach: null,
+    });
+    const remoteTargets: Record<string, RemoteHostTargetState> = {
+      srv_box: {
+        muxCapable: true,
+        muxProviders: new Set(["mux-agy"]),
+        boundAgents: boundChats([["hc:t3", "remote-hc-chat"]], "agy"),
+      },
+    };
+
+    expect(
+      rowActions(hcPane, {
+        canNavigate: true,
+        hosts: [hostLocal, hostBox],
+        currentServerId: "srv_local",
+        remoteHostAliases: aliases,
+        remoteTargets,
+      }),
+    ).toEqual({
+      openAgent: "open",
+      openTerminal: true,
+      restart: false,
+      closePane: false,
+      serverId: "srv_box",
+      remoteAgentId: "remote-hc-chat",
+    });
+
+    expect(
+      rowActions(rexPane, {
+        canNavigate: true,
+        hosts: [hostLocal, hostBox],
+        currentServerId: "srv_local",
+        remoteHostAliases: aliases,
+        remoteTargets,
+      }),
+    ).toEqual({
+      openAgent: "bind",
+      openTerminal: false,
+      restart: false,
+      closePane: false,
+      serverId: "srv_box",
+      remoteAgentId: null,
+    });
+
+    // Machine names inside remote IDs are untouched.
+    expect(remoteHostOf(hcPane.terminalId)).toBe("homelab");
+    expect(remoteHostOf(rexPane.terminalId)).toBe("yue@100.112.26.64");
+    expect(localTerminalIdOnRemote(hcPane.terminalId)).toBe("hc:t3");
+    expect(localTerminalIdOnRemote(rexPane.terminalId)).toBe("rex:block:b-1");
+  });
+
+  it("treats an alias pointing to a missing host or to the current host as unmatched without falling back to exact match", () => {
+    // Missing host: even though `hostOther` has label === "homelab", must NOT fall back!
+    expect(
+      resolveRemoteHost("homelab", [hostLocal, hostOther, hostBox], "srv_local", { homelab: "srv_deleted" }),
+    ).toEqual({ status: "unmatched" });
+    expect(
+      matchRemoteHost("homelab", [hostLocal, hostOther, hostBox], "srv_local", { homelab: "srv_deleted" }),
+    ).toBeNull();
+
+    // Alias pointing to currentServerId: rejected as unmatched, must NOT map remote pane onto local host or fall back.
+    expect(
+      resolveRemoteHost("homelab", [hostLocal, hostOther, hostBox], "srv_local", { homelab: "srv_local" }),
+    ).toEqual({ status: "unmatched" });
+    expect(
+      matchRemoteHost("homelab", [hostLocal, hostOther, hostBox], "srv_local", { homelab: "srv_local" }),
+    ).toBeNull();
+  });
+
+  it("keeps alias lookup strictly case-sensitive, handles offline aliased hosts, and ignores prototype keys", () => {
+    const aliases = { homelab: "srv_box", sleepy: "srv_off" };
+    // Case mismatch: no fuzzy matching.
+    expect(resolveRemoteHost("Homelab", [hostLocal, hostBox], "srv_local", aliases)).toEqual({ status: "unmatched" });
+    expect(resolveRemoteHost("HOMELAB", [hostLocal, hostBox], "srv_local", aliases)).toEqual({ status: "unmatched" });
+
+    // Offline aliased host reports offline with the aliased host summary.
+    expect(resolveRemoteHost("sleepy", [hostLocal, hostOffline], "srv_local", aliases)).toEqual({
+      status: "offline",
+      host: hostOffline,
+    });
+    expect(matchRemoteHost("sleepy", [hostLocal, hostOffline], "srv_local", aliases)).toBeNull();
+
+    // Prototype keys never resolve as aliases.
+    expect(configuredRemoteHostAlias("toString", aliases)).toBeNull();
+    expect(configuredRemoteHostAlias("constructor", aliases)).toBeNull();
+    expect(resolveRemoteHost("toString", [hostLocal, hostBox], "srv_local", aliases)).toEqual({ status: "unmatched" });
+  });
+
+  it("validates alias edits, excludes current host from candidate targets, and parses legacy muxSettings cleanly", () => {
+    expect(filterAliasTargetHosts([hostLocal, hostBox, hostOffline, hostBox], "srv_local")).toEqual([
+      hostBox,
+      hostOffline,
+    ]);
+    expect(validateRemoteHostAlias("homelab", "srv_local", [hostLocal, hostBox], "srv_local")).toEqual({
+      ok: false,
+      error: "Cannot map a remote machine to the current host.",
+    });
+    expect(validateRemoteHostAlias("homelab", "srv_missing", [hostLocal, hostBox], "srv_local")).toEqual({
+      ok: false,
+      error: "Selected Paseo host is not configured.",
+    });
+    expect(validateRemoteHostAlias("  ", "srv_box", [hostLocal, hostBox], "srv_local").ok).toBe(false);
+    expect(validateRemoteHostAlias("  homelab ", " srv_box ", [hostLocal, hostBox], "srv_local")).toEqual({
+      ok: true,
+      machine: "homelab",
+      serverId: "srv_box",
+    });
+
+    expect(formatRemoteHostOptionLabel(hostBox, [hostBox, hostOffline])).toBe("My Home Server (srv_box)");
+    expect(formatRemoteHostOptionLabel(hostOffline, [hostBox, hostOffline])).toBe("Sleeping Box (srv_off) · offline");
+
+    // Existing persisted settings metadata stays untouched.
+    expect(muxSettings.id).toBe("mux-connection");
+    expect(muxSettings.scope).toBe("host");
+    expect(muxSettings.version).toBe(1);
+
+    // Old persisted data without `remoteHostAliases` reads cleanly with empty default.
+    const legacyParsed = muxSettings.schema.parse({
+      backendMode: "auto",
+      enableClaude: true,
+    });
+    expect(legacyParsed.remoteHostAliases).toEqual({});
+
+    // Valid alias map normalizes deterministically (sorted keys, trimmed, case preserved, empty/proto keys dropped).
+    const parsed = muxSettings.schema.parse({
+      remoteHostAliases: {
+        "yue@100.112.26.64": " srv_box ",
+        Homelab: "srv_upper",
+        homelab: "srv_lower",
+        emptyVal: "   ",
+        "   ": "srv_ignored",
+      },
+    });
+    expect(Object.keys(parsed.remoteHostAliases)).toEqual(["Homelab", "homelab", "yue@100.112.26.64"]);
+    expect(parsed.remoteHostAliases).toEqual({
+      Homelab: "srv_upper",
+      homelab: "srv_lower",
+      "yue@100.112.26.64": "srv_box",
+    });
+    expect(normalizeRemoteHostAliases({ constructor: "srv_x", valid: "srv_ok" })).toEqual({ valid: "srv_ok" });
   });
 });

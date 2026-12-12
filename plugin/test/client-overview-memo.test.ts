@@ -119,6 +119,7 @@ const ClosePaneSheetStub = vi.fn(() => null);
 const NewSheetStub = vi.fn(() => null);
 const BackendsSheetStub = vi.fn(() => null);
 const SortSheetStub = vi.fn((_props: Record<string, unknown>) => null);
+const RemoteHostAliasSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 
 vi.mock("../client/ui/pane-sheet.js", () => ({
   PaneSheet: (props: Record<string, unknown>) => PaneSheetStub(props),
@@ -127,6 +128,9 @@ vi.mock("../client/ui/pane-sheet.js", () => ({
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet: () => NewSheetStub() }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet: () => BackendsSheetStub() }));
 vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet: (props: Record<string, unknown>) => SortSheetStub(props) }));
+vi.mock("../client/ui/remote-host-alias-picker.js", () => ({
+  RemoteHostAliasSheet: (props: Record<string, unknown>) => RemoteHostAliasSheetStub(props),
+}));
 
 const THEME = {
   colors: {

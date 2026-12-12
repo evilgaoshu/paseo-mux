@@ -102,6 +102,8 @@ export interface HerdrCoreStatusInfo {
   socketPath: string;
   version: string | null;
   liveTerminals: number;
+  /** Remote live terminal count from the already-cached snapshot, when available. */
+  remoteTerminals?: number;
   diagnostic?: string;
 }
 
@@ -173,11 +175,20 @@ export class HerdrCoreClient implements PaneBackend {
         version?: string;
         live?: number;
       };
+      const cached = this.snapshots.peek();
+      let remoteTerminals: number | undefined;
+      if (cached !== null) {
+        remoteTerminals = 0;
+        for (const term of cached.terminalsByPaneId.values()) {
+          if (isRemoteHcAddress(term.address)) remoteTerminals += 1;
+        }
+      }
       return {
         available: true,
         socketPath: this.socketPath,
         version: typeof status?.version === "string" ? status.version : null,
         liveTerminals: typeof status?.live === "number" ? status.live : 0,
+        ...(remoteTerminals !== undefined ? { remoteTerminals } : {}),
       };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
@@ -206,6 +217,7 @@ export class HerdrCoreClient implements PaneBackend {
         backend: "herdr-core",
         hcVersion: status.version,
         liveTerminals: status.liveTerminals,
+        ...(status.remoteTerminals !== undefined ? { remoteTerminals: status.remoteTerminals } : {}),
         socketPath: this.socketPath,
       },
     };

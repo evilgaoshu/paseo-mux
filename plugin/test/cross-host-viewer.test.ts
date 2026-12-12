@@ -1134,4 +1134,74 @@ describe("cross-host viewer push subscription & mixed-version fallback (#194 P2)
       vi.useRealTimers();
     }
   });
+
+  it("honors remoteHostAliases before overview mounts via lazy reader and avoids falling back to an aliased label (#248)", async () => {
+    const rpcCalls: CrossHostPaneSeenInput[] = [];
+    const hostB = createParticipant();
+    const hostA = createParticipant();
+    hostA.setLocalHostId("srv_local");
+    hostA.registerRpc((input) => {
+      rpcCalls.push(input);
+    });
+    const readAliases = vi.fn(async () => ({
+      homelab: "srv_box",
+      "yue@100.112.26.64": "srv_box",
+    }));
+    hostA.registerAliasesReader(readAliases);
+
+    // Host B's label ("My Home Server") doesn't match either backend machine name.
+    hostB.publishView("heartbeat", {
+      hostId: "srv_box",
+      hostLabel: "My Home Server",
+      agentId: "remote-chat-hc",
+      localTerminalId: "hc:t3",
+      viewerId: "v-hc-1",
+      settled: false,
+    });
+    // Wait for async alias load + reconcile.
+    await vi.waitFor(() => {
+      expect(readAliases).toHaveBeenCalledTimes(1);
+      expect(rpcCalls).toContainEqual(
+        expect.objectContaining({ terminalId: "hc:homelab/t3", viewing: true }),
+      );
+    });
+    // Rex machine name ("yue@100.112.26.64") is not valid for an `hc:` local terminal ID, so only `hc:homelab/t3` is leased.
+    expect(rpcCalls.some((c) => c.terminalId === "hc:srv_box/t3" && c.viewing)).toBe(true);
+    // And once aliases load, the fallback `hc:srv_box/t3` is released cleanly!
+    expect(rpcCalls).toContainEqual(
+      expect.objectContaining({ terminalId: "hc:srv_box/t3", viewing: false }),
+    );
+
+    // A Rex view on the same Paseo host resolves to `rex:yue@100.112.26.64/block:b-9` immediately using cached aliases.
+    rpcCalls.length = 0;
+    hostB.publishView("heartbeat", {
+      hostId: "srv_box",
+      hostLabel: "My Home Server",
+      agentId: "remote-chat-rex",
+      localTerminalId: "rex:block:b-9",
+      viewerId: "v-rex-1",
+      settled: false,
+    });
+    expect(readAliases).toHaveBeenCalledTimes(1);
+    expect(rpcCalls).toContainEqual(
+      expect.objectContaining({ terminalId: "rex:yue@100.112.26.64/block:b-9", viewing: true }),
+    );
+
+    // Another host labeled "homelab" (srv_other) must NOT claim `hc:homelab/t3` because "homelab" is aliased to `srv_box`.
+    rpcCalls.length = 0;
+    const hostOther = createParticipant();
+    hostOther.publishView("heartbeat", {
+      hostId: "srv_other",
+      hostLabel: "homelab",
+      agentId: "other-chat",
+      localTerminalId: "hc:t3",
+      viewerId: "v-other-1",
+      settled: false,
+    });
+    expect(rpcCalls.some((c) => c.terminalId === "hc:homelab/t3")).toBe(false);
+
+    hostB.releaseView("remote-chat-hc", "v-hc-1");
+    hostB.releaseView("remote-chat-rex", "v-rex-1");
+    hostOther.releaseView("other-chat", "v-other-1");
+  });
 });
