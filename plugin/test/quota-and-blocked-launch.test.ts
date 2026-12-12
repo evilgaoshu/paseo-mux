@@ -308,7 +308,11 @@ describe("blocked startup launch + immediate TUI approval card", () => {
         { agentId: "44444444-5555-4666-8777-888888888888", force: true },
         { paseo },
       );
-      expect(replacedRes).toEqual({ reconnected: [], skipped: ["44444444-5555-4666-8777-888888888888"] });
+      expect(replacedRes).toEqual({
+        reconnected: [],
+        skipped: ["44444444-5555-4666-8777-888888888888"],
+        skipReasons: { "44444444-5555-4666-8777-888888888888": "pane_unavailable" },
+      });
     } finally {
       stop();
     }
