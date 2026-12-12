@@ -708,7 +708,16 @@ esac
         return hasPrompt ? true : undefined;
       },
       20_000,
-    );
+    ).catch(async (error) => {
+      // Tell a missing server-side permission apart from a card the page did not render.
+      await desktopPage.screenshot({ path: shot("02-tui-approval-card-1280-FAILED.png") }).catch(() => {});
+      const agent = await client.fetchAgent({ agentId: trustAgentId }).catch((e) => ({ fetchError: String(e) }));
+      const screen = await tmux(["capture-pane", "-p", "-t", claudeTrustPaneId.slice("tmux:".length)]).catch((e) => String(e));
+      throw new Error(
+        `${(error as Error).message}\n--- agent ---\n${JSON.stringify(agent, null, 2)}\n--- pane ---\n${JSON.stringify(screen)}` +
+          `\n--- page ---\n${await readPageText(desktopPage).catch(String)}`,
+      );
+    });
     await desktopPage.screenshot({ path: shot("02-tui-approval-card-1280.png") });
   }, 60_000);
 
