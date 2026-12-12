@@ -7,7 +7,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { readCodexLatestQuota } from "./quota.js";
-import { codexLaunchArgs, readCodexCatalog } from "./models.js";
+import { codexCatalogCacheKey, codexLaunchArgs, readCodexCatalog } from "./models.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
 import { listCodexCommands } from "./commands.js";
@@ -140,6 +140,8 @@ export const codexAdapter: CodexAdapter = {
   label: "Codex",
   settingKey: "enableCodex",
   icon: "assets/codex-mux.svg",
+  docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
+  installation: { installUrl: "https://github.com/openai/codex#installing-and-running-codex-cli" },
   nativeKinds: ["codex"],
   readPidSessionId: (pid, ctx) => readCodexPidSessionId(pid, ctx),
   pidSessionStrategy: "fg-first",
@@ -152,6 +154,7 @@ export const codexAdapter: CodexAdapter = {
     args: codexLaunchArgs,
   },
   readCatalog: (ctx) => readCodexCatalog({ host: ctx?.host }),
+  getCatalogCacheKey: (options) => codexCatalogCacheKey(options),
   inProcessResetCommand: "/new",
   cliVersion: { command: "codex", args: ["--version"] },
   resumeArgs,

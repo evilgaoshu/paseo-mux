@@ -97,7 +97,8 @@ export class HerdrCoreObserver {
     });
   }
 
-  private disposeMuxAppDocSubscription(): void {
+  /** Close the dedicated `mux-app` document subscription (overview-only) without disrupting active pane subscriptions. */
+  disposeMuxAppDocSubscription(): void {
     if (this.docSubState === "disposed") return;
     this.docSubState = "disposed";
     this.docSubGeneration++;

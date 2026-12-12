@@ -14,6 +14,8 @@ export interface DiscoveryOptions {
    * `signal` is discovery-scoped; it is aborted once this pane's snapshot has been taken.
    */
   observe?: (agent: AgentInfo, signal: AbortSignal) => PaneObservation;
+  /** Optional abort signal for canceling an in-flight discovery request. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -29,6 +31,8 @@ export async function discoverSessions(
   input: Extract<ProviderInput, { type: "sessions" }>,
   options: DiscoveryOptions,
 ): Promise<ProviderSessionSummary[]> {
+  const signal = options.signal;
+  signal?.throwIfAborted();
   const filtered = agents.filter(
     (agent) =>
       remoteHostOf(agent.terminal_id) === null &&
@@ -42,15 +46,22 @@ export async function discoverSessions(
 
   return Promise.all(
     limited.map(async (agent) => {
+      signal?.throwIfAborted();
       const binding = bindingOf(agent, adapter);
       // A pane-mode adapter reads the pane itself, so it gets a discovery-scoped observation
       // whose signal dies with this snapshot; adapters must not persist the locator.
       const paneScope = paneMode ? new AbortController() : null;
+      const onAbort = paneScope && signal ? () => paneScope.abort(signal.reason) : null;
+      if (onAbort && signal) {
+        if (signal.aborted) paneScope!.abort(signal.reason);
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
       try {
         const locator = await adapter.resolveTranscript(binding.sessionRef, {
           cwd: binding.cwd,
           ...(paneScope && options.observe ? { pane: options.observe(agent, paneScope.signal) } : {}),
         });
+        signal?.throwIfAborted();
         let updatedAt = observedAt;
         let history = "history unavailable";
         let lastPrompt: string | undefined;
@@ -58,17 +69,20 @@ export async function discoverSessions(
         if (locator) {
           const reader = adapter.openTranscript(locator);
           try {
-            const snapshot = await reader.snapshot();
+            const snapshot = await reader.snapshot(signal);
+            signal?.throwIfAborted();
             updatedAt = snapshot.updatedAt ?? observedAt;
             transcriptTitle = snapshot.title;
             lastPrompt = [...snapshot.items].reverse().find((item) => item.type === "user_message")?.text;
             history = "";
-          } catch {
+          } catch (error) {
+            if (signal?.aborted) throw error;
             // History stays unavailable; the summary still identifies the agent.
           } finally {
             reader.close();
           }
         }
+        signal?.throwIfAborted();
         // Same naming as the plugin's Mux screen, so the user can match rows across the two.
         // Skip live terminal titles on plain shell panes so preexec commands are not exposed as chat titles.
         const title = chatTitle({ terminalTitle: agent.agent ? (agent.terminal_title_stripped ?? agent.terminal_title) : undefined, transcriptTitle,
@@ -83,6 +97,7 @@ export async function discoverSessions(
           updatedAt,
         };
       } finally {
+        if (onAbort && signal) signal.removeEventListener("abort", onAbort);
         paneScope?.abort();
       }
     }),

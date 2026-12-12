@@ -12,7 +12,14 @@ import { DisposeScope } from "../backend/dispose-scope.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
-import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
+import {
+  BackendError,
+  isAbortedOrRetiredError,
+  type AgentPromptParams,
+  type BackendSubscription,
+  type RequestOptions,
+  type SubscriptionDescriptor,
+} from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -143,6 +150,7 @@ export class TmuxClient implements PaneBackend {
       tmuxBin: options.tmuxBin ?? "tmux",
       execTmux: options.execTmux,
       effectiveSignal: (signal) => this.scope.effectiveSignal(signal),
+      abortError: (fallbackMessage, signal) => this.scope.abortError(fallbackMessage, signal),
     });
     const inspectProcess = options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
     this.hookStore = options.hookStore ?? {};
@@ -155,6 +163,7 @@ export class TmuxClient implements PaneBackend {
       inspectProcess,
       hookStore: this.hookStore,
       getProbes,
+      scope: this.scope,
       ttlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS),
       now: options.now ?? Date.now,
     });
@@ -168,6 +177,7 @@ export class TmuxClient implements PaneBackend {
     this.layout = new TmuxLayout({
       execTmux: this.execTmux,
       snapshots: this.snapshots,
+      scope: this.scope,
       now: options.now,
       sleep: (ms, signal) => sleepFn(ms, this.scope.effectiveSignal(signal)),
       realpath: options.realpath,
@@ -201,9 +211,9 @@ export class TmuxClient implements PaneBackend {
   }
 
   /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
-  dispose(): void {
+  dispose(reason?: BackendError): void {
     if (this.scope.disposed) return;
-    this.scope.dispose(new BackendError("aborted", "tmux client disposed"));
+    this.scope.dispose(reason ?? new BackendError("aborted", "tmux client disposed"));
     this.observerHub.dispose();
     // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
     this.snapshots.invalidate();
@@ -216,7 +226,7 @@ export class TmuxClient implements PaneBackend {
       const { stdout } = await this.execTmux(["-V"], { signal: options.signal });
       versionText = stdout.trim();
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       return {
         installed: false,
         running: false,
@@ -235,6 +245,7 @@ export class TmuxClient implements PaneBackend {
       const sessions = await rawListSessions(this.execTmux, options);
       return { installed: true, running: sessions.length > 0, version, sessions: sessions.length };
     } catch (error) {
+      if (isAbortedOrRetiredError(error)) throw error;
       if (isNoServerError(error)) {
         return {
           installed: true,
@@ -407,8 +418,9 @@ export class TmuxClient implements PaneBackend {
     keys: readonly string[],
     options: GuardedSendKeysOptions = {},
   ): Promise<GuardedSendKeysResult> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "guardedSendKeys aborted before verification");
+    const effective = this.scope.effectiveSignal(options.signal);
+    if (effective.aborted) {
+      throw this.scope.abortError("guardedSendKeys aborted before verification", effective);
     }
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) {
@@ -426,7 +438,7 @@ export class TmuxClient implements PaneBackend {
       pane = rawPanes.find((p) => p.id === rawPane);
     } catch (error) {
       if (
-        (error instanceof BackendError && error.code === "aborted") ||
+        isAbortedOrRetiredError(error) ||
         (error instanceof Error && error.name === "AbortError")
       ) {
         throw error;

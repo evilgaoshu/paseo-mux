@@ -1,7 +1,8 @@
 import { realpath as defaultRealpath } from "node:fs/promises";
 import { normalize, sep } from "node:path";
 import { sleep as defaultSleep } from "../backend/async.js";
-import { BackendError, type RequestOptions } from "../backend/types.js";
+import type { DisposeScope } from "../backend/dispose-scope.js";
+import { BackendError, isAbortedOrRetiredError, type RequestOptions } from "../backend/types.js";
 import type { PaneListResult, TabCreatedResult, TabListResult, WorkspaceCreatedResult, WorkspaceListResult } from "../backend/protocol.js";
 import { rollupStatus } from "../backend/shell-quote.js";
 import { parseTmuxPaneId, parseTmuxTabId, parseTmuxWorkspaceId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
@@ -29,6 +30,7 @@ export function sanitizeSessionLabel(label: string | undefined): string {
 export interface TmuxLayoutDeps {
   execTmux: TmuxExecFn;
   snapshots: TmuxSnapshotStore;
+  scope?: DisposeScope;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   realpath?: (path: string) => Promise<string>;
@@ -40,6 +42,7 @@ export interface TmuxLayoutDeps {
 export class TmuxLayout {
   private readonly execTmux: TmuxExecFn;
   private readonly snapshots: TmuxSnapshotStore;
+  private readonly scope?: DisposeScope;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly realpath: (path: string) => Promise<string>;
@@ -49,11 +52,17 @@ export class TmuxLayout {
   constructor(deps: TmuxLayoutDeps) {
     this.execTmux = deps.execTmux;
     this.snapshots = deps.snapshots;
+    this.scope = deps.scope;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
     this.realpath = deps.realpath ?? defaultRealpath;
     this.cwdSettleTimeoutMs = Math.max(0, deps.cwdSettleTimeoutMs ?? DEFAULT_TMUX_CWD_SETTLE_TIMEOUT_MS);
     this.cwdPollIntervalMs = Math.max(1, deps.cwdPollIntervalMs ?? DEFAULT_TMUX_CWD_POLL_INTERVAL_MS);
+  }
+
+  private abortError(fallbackMessage: string, signal?: AbortSignal): BackendError {
+    if (this.scope) return this.scope.abortError(fallbackMessage, signal);
+    return signal?.reason instanceof BackendError ? signal.reason : new BackendError("aborted", fallbackMessage);
   }
 
   /**
@@ -101,8 +110,8 @@ export class TmuxLayout {
       if (poll > 0) {
         await this.sleep(Math.min(this.cwdPollIntervalMs, remaining), options.signal);
       }
-      if (options.signal?.aborted) {
-        throw new BackendError("aborted", "tmux command aborted");
+      if (this.scope?.disposed || options.signal?.aborted) {
+        throw this.abortError("tmux command aborted", options.signal);
       }
       let observed: string;
       try {
@@ -111,8 +120,8 @@ export class TmuxLayout {
         });
         observed = stdout.replace(/\r?\n$/, "");
       } catch (error) {
-        if ((error instanceof BackendError && error.code === "aborted") || options.signal?.aborted) {
-          throw error instanceof BackendError ? error : new BackendError("aborted", "tmux command aborted");
+        if (isAbortedOrRetiredError(error) || this.scope?.disposed || options.signal?.aborted) {
+          throw isAbortedOrRetiredError(error) ? error : this.abortError("tmux command aborted", options.signal);
         }
         break;
       }

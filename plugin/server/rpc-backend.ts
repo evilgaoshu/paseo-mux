@@ -49,6 +49,10 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
     if (!deps.rexClient) return null;
     return typeof deps.rexClient === "function" ? await deps.rexClient() : deps.rexClient;
   };
+  const resolveTmuxClient = async (): Promise<PaneBackendClient | null> => {
+    if (!deps.tmuxClient) return null;
+    return typeof deps.tmuxClient === "function" ? await deps.tmuxClient() : deps.tmuxClient;
+  };
 
   let cachedComposite: {
     mode: BackendMode;
@@ -76,11 +80,11 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
     const useHerdrCore = effectiveMode === "auto" || effectiveMode === "herdr-core";
     const useRex = effectiveMode === "auto" || effectiveMode === "rex";
     const useTmux = effectiveMode === "auto" || effectiveMode === "tmux";
-    const [herdrCoreClient, rexClient] = await Promise.all([
+    const [herdrCoreClient, rexClient, tmuxClient] = await Promise.all([
       useHerdrCore ? resolveHerdrCoreClient() : Promise.resolve(null),
       useRex ? resolveRexClient() : Promise.resolve(null),
+      useTmux ? resolveTmuxClient() : Promise.resolve(null),
     ]);
-    const tmuxClient = useTmux ? (deps.tmuxClient ?? null) : null;
     let composite: CompositeBackendClient;
     if (
       cachedComposite &&

@@ -16,7 +16,7 @@ import {
 } from "./approval-anchor.js";
 import type { GuardedSendKeysResult, PaneProcessInfoResult, PaneReadResult } from "./protocol.js";
 import type { GuardedSendKeysOptions, PaneReadOptions } from "./pane-backend.js";
-import { BackendError, type RequestOptions } from "./types.js";
+import { BackendError, isAbortedOrRetiredError, type RequestOptions } from "./types.js";
 
 /**
  * Screen hashing mode for pre-write TOCTOU verification in `guardedSendKeys`:
@@ -212,7 +212,7 @@ export interface BestEffortGuardedWriteBackend {
 
 function isAbortError(error: unknown): boolean {
   return (
-    (error instanceof BackendError && error.code === "aborted") ||
+    isAbortedOrRetiredError(error) ||
     (error instanceof Error && error.name === "AbortError")
   );
 }

@@ -11,7 +11,14 @@ import {
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
 import { listHookIntegrations } from "../backend/hook-store.js";
-import { BackendError, type AgentPromptParams, type BackendSubscription, type RequestOptions, type SubscriptionDescriptor } from "../backend/types.js";
+import {
+  BackendError,
+  isAbortedOrRetiredError,
+  type AgentPromptParams,
+  type BackendSubscription,
+  type RequestOptions,
+  type SubscriptionDescriptor,
+} from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -124,10 +131,10 @@ export class HerdrCoreClient implements PaneBackend {
     this.socketPath = config.socketPath;
     this.bin = config.bin;
     this.rpc = new HerdrCoreRpc({ socketPath: config.socketPath, maxBufferBytes: config.maxBufferBytes, scope: this.scope });
-    this.snapshots = new HerdrCoreSnapshots({ config, rpc: this.rpc, addresses: this.addresses });
+    this.snapshots = new HerdrCoreSnapshots({ config, rpc: this.rpc, addresses: this.addresses, scope: this.scope });
     this.observer = new HerdrCoreObserver({ config, scope: this.scope, snapshots: this.snapshots, addresses: this.addresses });
     this.snapshots.setEnsureDocSubscription(() => this.observer.ensureMuxAppDocSubscription());
-    this.agents = new HerdrCoreAgents({ config, rpc: this.rpc, snapshots: this.snapshots, addresses: this.addresses });
+    this.agents = new HerdrCoreAgents({ config, rpc: this.rpc, snapshots: this.snapshots, addresses: this.addresses, scope: this.scope });
   }
 
   capabilities(_paneId?: string): BackendCapabilities {
@@ -142,10 +149,15 @@ export class HerdrCoreClient implements PaneBackend {
     };
   }
 
+  /** Close overview-only resources (the `mux-app` doc subscription) while keeping pinned chat subscriptions alive. */
+  retireOverviewResources(): void {
+    this.observer.disposeMuxAppDocSubscription();
+  }
+
   /** Close all active subscriptions, the persistent RPC socket, and abort any in-flight requests. Idempotent. */
-  dispose(): void {
+  dispose(reason?: BackendError): void {
     if (this.scope.disposed) return;
-    const disposeError = new BackendError("aborted", "herdr-core client disposed");
+    const disposeError = reason ?? new BackendError("aborted", "herdr-core client disposed");
     this.scope.dispose(disposeError);
     this.rpc.closeConnection(disposeError);
     this.observer.dispose();
@@ -168,7 +180,7 @@ export class HerdrCoreClient implements PaneBackend {
         liveTerminals: typeof status?.live === "number" ? status.live : 0,
       };
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       return {
         available: false,
         socketPath: this.socketPath,

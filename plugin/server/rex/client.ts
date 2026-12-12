@@ -13,6 +13,7 @@ import { mergeSubscriptions } from "../backend/observer.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import {
   BackendError,
+  isAbortedOrRetiredError,
   type AgentPromptParams,
   type BackendSubscription,
   type RequestOptions,
@@ -241,9 +242,9 @@ export class RexClient implements PaneBackend {
   }
 
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */
-  dispose(): void {
+  dispose(reason?: BackendError): void {
     if (this.scope.disposed) return;
-    this.scope.dispose(new BackendError("aborted", "rex client disposed"));
+    this.scope.dispose(reason ?? new BackendError("aborted", "rex client disposed"));
     this.observerHub.dispose();
     for (const close of [...this.activeSubscriptions]) {
       close();
@@ -273,7 +274,7 @@ export class RexClient implements PaneBackend {
         };
       }
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       return {
         installed: false,
         running: false,
@@ -308,7 +309,7 @@ export class RexClient implements PaneBackend {
         blocks: localBlocks + cachedRemoteBlocks,
       };
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       if (isRexServerUnreachable(error)) {
         return {
           installed: true,
@@ -551,8 +552,9 @@ export class RexClient implements PaneBackend {
     keys: readonly string[],
     options: GuardedSendKeysOptions = {},
   ): Promise<GuardedSendKeysResult> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "guardedSendKeys aborted before verification");
+    const effective = this.scope.effectiveSignal(options.signal);
+    if (effective.aborted) {
+      throw this.scope.abortError("guardedSendKeys aborted before verification", effective);
     }
     const target = parseRexPaneTarget(paneId);
     if (!target) {
@@ -578,7 +580,7 @@ export class RexClient implements PaneBackend {
       }
     } catch (error) {
       if (
-        (error instanceof BackendError && error.code === "aborted") ||
+        isAbortedOrRetiredError(error) ||
         (error instanceof Error && error.name === "AbortError")
       ) {
         throw error;

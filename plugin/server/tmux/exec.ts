@@ -14,6 +14,10 @@ export type TmuxExecFn = (
   options?: { signal?: AbortSignal; timeoutMs?: number },
 ) => Promise<{ stdout: string; stderr: string }>;
 
+function abortErrorForSignal(signal: AbortSignal | undefined): BackendError {
+  return signal?.reason instanceof BackendError ? signal.reason : new BackendError("aborted", TMUX_ABORT_MESSAGE);
+}
+
 /**
  * The tmux command runner every client operation goes through: `execTmux` (tests) or `execFile(tmuxBin)`, with each
  * call's signal combined by `effectiveSignal` (the client's dispose signal) so a disposed client runs nothing.
@@ -22,16 +26,20 @@ export function createTmuxExec({
   tmuxBin,
   execTmux,
   effectiveSignal,
+  abortError,
 }: {
   tmuxBin: string;
   execTmux?: TmuxExecFn;
   effectiveSignal: (signal?: AbortSignal) => AbortSignal;
+  abortError?: (fallbackMessage: string, signal?: AbortSignal) => BackendError;
 }): TmuxExecFn {
+  const toAbortError = (signal?: AbortSignal): BackendError =>
+    abortError ? abortError(TMUX_ABORT_MESSAGE, signal) : abortErrorForSignal(signal);
   const baseExec: TmuxExecFn =
     execTmux ??
     (async (args, execOpts) => {
       if (execOpts?.signal?.aborted) {
-        throw new BackendError("aborted", "tmux request aborted");
+        throw toAbortError(execOpts.signal);
       }
       try {
         const { stdout, stderr } = await execFileAsync(tmuxBin, [...args], {
@@ -42,16 +50,24 @@ export function createTmuxExec({
         });
         return { stdout: stdout ?? "", stderr: stderr ?? "" };
       } catch (error) {
-        if (isAbortError(error)) throw new BackendError("aborted", "tmux request aborted");
+        if (isAbortError(error)) throw toAbortError(execOpts?.signal);
         throw error;
       }
     });
   return (args, execOpts) => {
     const signal = effectiveSignal(execOpts?.signal);
     if (signal.aborted) {
-      return Promise.reject(new BackendError("aborted", "tmux request aborted"));
+      return Promise.reject(toAbortError(signal));
     }
-    return baseExec(args, { ...execOpts, signal });
+    return baseExec(args, { ...execOpts, signal }).catch((error) => {
+      if (
+        signal.aborted &&
+        ((error instanceof BackendError && error.code === "aborted") || isAbortError(error))
+      ) {
+        throw toAbortError(signal);
+      }
+      throw error;
+    });
   };
 }
 

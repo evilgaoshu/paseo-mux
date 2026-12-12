@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
+import { type BackendError, ClientRetiredError } from "../server/backend/types.js";
 import { createHerdrCoreClient, HerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient, RexClient } from "../server/rex/client.js";
 import type { RexChildProcess } from "../server/rex/observer.js";
@@ -306,7 +307,7 @@ describe("client dispose lifecycle (#25 D)", () => {
     expect(listPanesCalls).toBe(2);
   });
 
-  it("index.server.ts retires replaced/disabled hc/rex clients and disposes every live one on plugin stop", async () => {
+  it("index.server.ts immediately disposes unpinned replaced/disabled hc/rex/tmux clients and disposes remaining active ones on plugin stop", async () => {
     let currentSettings = muxSettings.schema.parse({
       backendMode: "auto",
       herdrCoreSocketPath: "/tmp/paseo-dispose-hc-1.sock",
@@ -314,39 +315,34 @@ describe("client dispose lifecycle (#25 D)", () => {
     });
 
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-    const hcDisposed: string[] = [];
-    const rexDisposed: RexClient[] = [];
-    let tmuxDisposeCount = 0;
+    const hcDisposed: Array<{ socketPath: string; reason: BackendError | undefined }> = [];
+    const rexDisposed: Array<{ client: RexClient; reason: BackendError | undefined }> = [];
+    const tmuxDisposed: Array<BackendError | undefined> = [];
 
     const origHcDispose = HerdrCoreClient.prototype.dispose;
-    vi.spyOn(HerdrCoreClient.prototype, "dispose").mockImplementation(function (this: HerdrCoreClient) {
-      hcDisposed.push(this.socketPath);
-      return origHcDispose.call(this);
+    vi.spyOn(HerdrCoreClient.prototype, "dispose").mockImplementation(function (
+      this: HerdrCoreClient,
+      reason?: BackendError,
+    ) {
+      hcDisposed.push({ socketPath: this.socketPath, reason });
+      return origHcDispose.call(this, reason);
     });
 
     const origRexDispose = RexClient.prototype.dispose;
-    vi.spyOn(RexClient.prototype, "dispose").mockImplementation(function (this: RexClient) {
-      rexDisposed.push(this);
-      return origRexDispose.call(this);
+    vi.spyOn(RexClient.prototype, "dispose").mockImplementation(function (this: RexClient, reason?: BackendError) {
+      rexDisposed.push({ client: this, reason });
+      return origRexDispose.call(this, reason);
     });
 
     const origTmuxDispose = TmuxClient.prototype.dispose;
-    vi.spyOn(TmuxClient.prototype, "dispose").mockImplementation(function (this: TmuxClient) {
-      tmuxDisposeCount += 1;
-      return origTmuxDispose.call(this);
+    vi.spyOn(TmuxClient.prototype, "dispose").mockImplementation(function (this: TmuxClient, reason?: BackendError) {
+      tmuxDisposed.push(reason);
+      return origTmuxDispose.call(this, reason);
     });
 
     // Keep probes fast and offline so RPC calls resolve immediately without spawning real processes.
-    // Probed clients are held here, like an open chat pins the client it opened on, so a retired client stays alive.
-    const pinned = new Set<HerdrCoreClient | RexClient>();
-    vi.spyOn(HerdrCoreClient.prototype, "ping").mockImplementation(async function (this: HerdrCoreClient) {
-      pinned.add(this);
-      throw new Error("offline");
-    });
-    vi.spyOn(RexClient.prototype, "ping").mockImplementation(async function (this: RexClient) {
-      pinned.add(this);
-      throw new Error("offline");
-    });
+    vi.spyOn(HerdrCoreClient.prototype, "ping").mockRejectedValue(new Error("offline"));
+    vi.spyOn(RexClient.prototype, "ping").mockRejectedValue(new Error("offline"));
     vi.spyOn(TmuxClient.prototype, "ping").mockRejectedValue(new Error("offline"));
 
     const stop = contribute({
@@ -368,10 +364,11 @@ describe("client dispose lifecycle (#25 D)", () => {
     const runOverview = () =>
       checkOverview!({ noAutoStart: true }, { paseo: { listAgents: async () => [] } });
 
-    // 1. Initial call creates hc-1 and rex-1; nothing disposed yet.
+    // 1. Initial call creates hc-1, rex-1, and tmux; nothing disposed yet.
     await runOverview();
     expect(hcDisposed).toEqual([]);
     expect(rexDisposed).toHaveLength(0);
+    expect(tmuxDisposed).toHaveLength(0);
 
     // 2. Same settings (with whitespace) reuse cached clients; nothing disposed.
     currentSettings = {
@@ -382,38 +379,62 @@ describe("client dispose lifecycle (#25 D)", () => {
     await runOverview();
     expect(hcDisposed).toEqual([]);
     expect(rexDisposed).toHaveLength(0);
+    expect(tmuxDisposed).toHaveLength(0);
 
-    // 3-5. Changing herdrCoreSocketPath or rexBin, or disabling a backend, retires the old client without disposing
-    // it: an open chat pinned to it keeps working (P3.7A).
+    // 3. Changing herdrCoreSocketPath immediately disposes unpinned hc-1 with ClientRetiredError.
     currentSettings = { ...currentSettings, herdrCoreSocketPath: "/tmp/paseo-dispose-hc-2.sock" };
     await runOverview();
+    expect(hcDisposed).toHaveLength(1);
+    expect(hcDisposed[0]!.socketPath).toBe("/tmp/paseo-dispose-hc-1.sock");
+    expect(hcDisposed[0]!.reason).toBeInstanceOf(ClientRetiredError);
+    expect(rexDisposed).toHaveLength(0);
+    expect(tmuxDisposed).toHaveLength(0);
+
+    // 4. Changing rexBin immediately disposes unpinned rex-1 with ClientRetiredError.
     currentSettings = { ...currentSettings, rexBin: "/nonexistent/paseo-dispose-rex-2" };
     await runOverview();
+    expect(rexDisposed).toHaveLength(1);
+    expect(rexDisposed[0]!.reason).toBeInstanceOf(ClientRetiredError);
+
+    // 5. Switching to tmux-only immediately disposes unpinned hc-2 and rex-2 while keeping tmux alive.
     currentSettings = { ...currentSettings, backendMode: "tmux" };
     await runOverview();
-    expect(hcDisposed).toEqual([]);
-    expect(rexDisposed).toHaveLength(0);
-    expect(tmuxDisposeCount).toBe(0);
+    expect(hcDisposed.map((d) => d.socketPath)).toEqual([
+      "/tmp/paseo-dispose-hc-1.sock",
+      "/tmp/paseo-dispose-hc-2.sock",
+    ]);
+    expect(hcDisposed[1]!.reason).toBeInstanceOf(ClientRetiredError);
+    expect(rexDisposed).toHaveLength(2);
+    expect(rexDisposed[1]!.reason).toBeInstanceOf(ClientRetiredError);
+    expect(tmuxDisposed).toHaveLength(0);
 
-    // 6. Re-enabling auto creates hc-3 and rex-3; plugin stop() disposes the current and all live retired clients, and tmux.
+    // 6. Re-enabling auto creates hc-3 and rex-3; plugin stop() disposes active hc-3, rex-3, and tmux.
     currentSettings = {
       ...currentSettings,
       backendMode: "auto",
       herdrCoreSocketPath: "/tmp/paseo-dispose-hc-3.sock",
     };
     await runOverview();
-    expect(hcDisposed).toEqual([]);
-    expect(pinned.size).toBe(6);
+    expect(hcDisposed).toHaveLength(2);
+    expect(rexDisposed).toHaveLength(2);
+    expect(tmuxDisposed).toHaveLength(0);
+
     stop();
-    expect([...hcDisposed].sort()).toEqual([
+    expect(hcDisposed.map((d) => d.socketPath)).toEqual([
       "/tmp/paseo-dispose-hc-1.sock",
       "/tmp/paseo-dispose-hc-2.sock",
       "/tmp/paseo-dispose-hc-3.sock",
     ]);
+    expect(hcDisposed[2]!.reason).toBeUndefined();
     expect(rexDisposed).toHaveLength(3);
-    expect(tmuxDisposeCount).toBe(1);
+    expect(rexDisposed[2]!.reason).toBeUndefined();
+    expect(tmuxDisposed).toHaveLength(1);
+    expect(tmuxDisposed[0]).toBeUndefined();
+
     // A second stop is a no-op.
     stop();
     expect(hcDisposed).toHaveLength(3);
+    expect(rexDisposed).toHaveLength(3);
+    expect(tmuxDisposed).toHaveLength(1);
   });
 });
