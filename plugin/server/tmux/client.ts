@@ -94,6 +94,8 @@ export interface TmuxClientOptions {
   now?: () => number;
   /** Injectable sleep for tests. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Injectable realpath for tests (used when comparing observed pane cwd against requested cwd). */
+  realpath?: (path: string) => Promise<string>;
   /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
   probes?: AgentProbeTable;
 }
@@ -153,7 +155,14 @@ export class TmuxClient implements PaneBackend {
       readProcessInstanceId: options.readProcessInstanceId,
       snapshots: this.snapshots,
     });
-    this.layout = new TmuxLayout({ execTmux: this.execTmux, snapshots: this.snapshots });
+    const sleepFn = options.sleep ?? sleep;
+    this.layout = new TmuxLayout({
+      execTmux: this.execTmux,
+      snapshots: this.snapshots,
+      now: options.now,
+      sleep: (ms, signal) => sleepFn(ms, this.scope.effectiveSignal(signal)),
+      realpath: options.realpath,
+    });
     this.paneIo = new TmuxPaneIo({
       execTmux: this.execTmux,
       tracker: this.tracker,
@@ -163,7 +172,7 @@ export class TmuxClient implements PaneBackend {
       inspectProcess,
       getProbes,
       promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
-      sleep: options.sleep ?? sleep,
+      sleep: sleepFn,
     });
   }
 

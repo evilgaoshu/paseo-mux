@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -18,6 +18,7 @@ import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
+import { launchAgent } from "../server/launch.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 import {
   launchTmuxReplayPane,
@@ -546,4 +547,80 @@ describe("TmuxClient real tmux integration smoke", () => {
       codexClient.dispose();
     }
   }, 25_000);
+
+  it("rejects non-enterable (chmod 000) directories via invalid_cwd and detects real tmux $HOME fallback via cwd_mismatch (#193)", async () => {
+    if (process.getuid?.() === 0) return;
+    const noExecDir = join(smokeRoot, "noexec-dir");
+    await mkdir(noExecDir, { recursive: true });
+    await chmod(noExecDir, 0o000);
+
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-noexec"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+    });
+
+    let validWorkspaceId: string | null = null;
+    try {
+      // 1. Default directory check fails early with `invalid_cwd` without touching tmux.
+      await expect(
+        launchAgent(
+          { request: (method, params, opts) => client.request(method, params, opts) },
+          claudeAdapter,
+          { cwd: noExecDir, env: {}, mcpServers: {}, settings: {}, persist: false },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_cwd" });
+      expect((await client.listWorkspaces()).workspaces).toEqual([]);
+
+      // 2. Even if checkDirectory is bypassed (e.g. TOCTOU race), real tmux silently falls back to $HOME while
+      //    echoing `noExecDir` in `#{session_path}`. TmuxLayout must observe `#{pane_current_path}` so launchAgent
+      //    raises `cwd_mismatch` and closes the leaked workspace.
+      await expect(
+        launchAgent(
+          {
+            request: (method, params, opts) => client.request(method, params, opts),
+            checkDirectory: async () => undefined,
+          },
+          claudeAdapter,
+          { cwd: noExecDir, env: {}, mcpServers: {}, settings: {}, persist: false },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: "cwd_mismatch" });
+      expect((await client.listWorkspaces()).workspaces).toEqual([]);
+
+      // 3. Same fallback detection for `createTab` inside an existing workspace: `cwd_mismatch` fires and closes
+      //    only the leaked tab while keeping the existing workspace intact.
+      const ws = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: workDir, label: "valid-ws" }));
+      validWorkspaceId = ws.workspace.workspace_id;
+      expect((await client.listTabs()).tabs).toHaveLength(1);
+
+      await expect(
+        launchAgent(
+          {
+            request: (method, params, opts) => client.request(method, params, opts),
+            checkDirectory: async () => undefined,
+          },
+          claudeAdapter,
+          {
+            cwd: noExecDir,
+            env: {},
+            mcpServers: {},
+            settings: {},
+            persist: false,
+            providerOptions: { muxWorkspaceId: validWorkspaceId },
+          },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: "cwd_mismatch" });
+      expect((await client.listTabs()).tabs).toHaveLength(1);
+    } finally {
+      if (validWorkspaceId) {
+        await client.closeWorkspace(validWorkspaceId).catch(() => undefined);
+      }
+      client.dispose();
+      await chmod(noExecDir, 0o700).catch(() => undefined);
+      await rm(noExecDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 20_000);
 });
