@@ -9,8 +9,13 @@ import type {
   TabCreatedResult,
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
-import { mapAgentExecutable, posixQuote, sanitizeBracketedText, stripAnsi } from "../backend/shell-quote.js";
-import { isShellForeground } from "../shell.js";
+import {
+  DISALLOWED_CONTROL_CHAR_RE,
+  mapAgentExecutable,
+  posixQuote,
+  sanitizeBracketedText,
+  stripAnsi,
+} from "../backend/shell-quote.js";
 import { clearRexSessionHook } from "./hooks.js";
 import {
   parseRexPaneTarget,
@@ -25,7 +30,7 @@ import { CAPTURE_MAX_BUFFER_BYTES, DEFAULT_CAPTURE_MAX_LINES } from "./transport
 import { asRecord, asString, mapRexKeyName, parseJsonSafe } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
-import type { RexInspector } from "./session-resolve.js";
+import { isPlainShellForeground, type RexInspector } from "./session-resolve.js";
 
 /** Workspace/tab/pane writes and agent interaction of `RexClient`. */
 export class RexAgents {
@@ -246,23 +251,41 @@ export class RexAgents {
     options: RequestOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
-    const block = await this.inspector.resolveBlockTarget(paneId, options);
+    if (!parseRexPaneTarget(paneId)) {
+      throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
+    }
     if (!text) return { type: "ok" };
-    const payload = bracketed ? sanitizeBracketedText(text) : text;
-    if (!payload) return { type: "ok" };
     if (bracketed) {
+      const safeText = sanitizeBracketedText(text);
+      if (!safeText) return { type: "ok" };
+      // Paste markers and NUL are stripped above; refuse any remaining disallowed control characters so they cannot
+      // reach the TUI raw if bracketed-paste mode is not active.
+      if (DISALLOWED_CONTROL_CHAR_RE.test(safeText)) {
+        throw new BackendError(
+          "invalid_params",
+          "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
+        );
+      }
+      const block = await this.inspector.resolveBlockTarget(paneId, options);
       // `block.event` with `type: "paste"` delivers a genuine bracketed paste (without Enter) when the TUI enables mode 2004.
       const eventJson = JSON.stringify({
         block_id: block.id,
-        event: { type: "paste", payload: { text: payload } },
+        event: { type: "paste", payload: { text: safeText } },
       });
       await this.transport.callBlockEvent(block, eventJson, options.signal);
       this.snapshots.invalidateHostCache(block.host);
       return { type: "ok" };
     }
+    if (DISALLOWED_CONTROL_CHAR_RE.test(text)) {
+      throw new BackendError(
+        "invalid_params",
+        "Literal pane text must not contain control characters; use pane.send_keys for keys",
+      );
+    }
+    const block = await this.inspector.resolveBlockTarget(paneId, options);
     // `rex send` sends exact UTF-8 text from stdin without adding a newline.
     await this.transport.runServerFor(block.host, ["send", "-s", block.sessionId, "-b", block.id], {
-      stdin: payload,
+      stdin: text,
       signal: options.signal,
     });
     this.snapshots.invalidateHostCache(block.host);
@@ -334,7 +357,7 @@ export class RexAgents {
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     const extraArgs = params.args ?? [];
-    if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
+    if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg) || DISALLOWED_CONTROL_CHAR_RE.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
     const argv = mapAgentExecutable(params.kind, extraArgs, {
@@ -347,7 +370,7 @@ export class RexAgents {
     if (params.paneId) {
       const block = await this.inspector.resolveBlockTarget(params.paneId, options);
       const { pane, proc } = await this.inspector.inspectBlock(block, options);
-      if (pane.agent !== null || !isShellForeground(proc)) {
+      if (pane.agent !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
       }
       const paneId = toRexPaneId(block.id, block.host);
@@ -478,9 +501,8 @@ export class RexAgents {
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
-    // Refuse rather than ignore: a caller passing `expected_pid` relies on it being verified before the write.
-    if (params.expectedPid !== undefined) {
-      throw new BackendError("invalid_params", "Rex agent.prompt does not support expected_pid");
+    if (DISALLOWED_CONTROL_CHAR_RE.test(params.text)) {
+      throw new BackendError("invalid_params", "agent prompt must not contain control characters");
     }
     const { agent } = await this.agentGet(params.target, options);
     if (!agent.agent) {
@@ -492,7 +514,22 @@ export class RexAgents {
     if (agent.agent_status === "working" && !allowWorking) {
       throw new BackendError("agent_not_ready", `Rex agent ${params.target} is currently working`);
     }
-    const block = await this.inspector.resolveBlockTarget(agent.pane_id, options);
+    // Always re-verify the live foreground process and status right before writing (bypassing snapshot cache)
+    // so a stale snapshot, forged/stale OSC 7501 status, exited agent, or PID change never types into a shell.
+    const block = await this.inspector.resolveBlockTarget(agent.pane_id, options, true);
+    const live = await this.inspector.inspectLiveForeground(block, options);
+    if (isPlainShellForeground(live.proc) || !live.agentKind || live.agentKind !== agent.agent) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
+    if (params.expectedPid !== undefined && live.proc.foreground_process_group_id !== params.expectedPid) {
+      throw new BackendError("process_changed", "The foreground process in the terminal changed");
+    }
+    if (live.status === "blocked") {
+      throw new BackendError("agent_blocked", `Rex agent ${params.target} is blocked and requires interactive approval`);
+    }
+    if (live.status === "working" && !allowWorking) {
+      throw new BackendError("agent_not_ready", `Rex agent ${params.target} is currently working`);
+    }
     const eventJson = JSON.stringify({
       block_id: block.id,
       event: { type: "paste", payload: { text: sanitizeBracketedText(params.text) } },
