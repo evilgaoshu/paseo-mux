@@ -19,7 +19,7 @@ on:
       - ".github/workflows/ci-macos.yml"
       - "plugin/package.json"
       - "plugin/package-lock.json"
-      - "plugin/tsconfig.json"
+      - "plugin/tsconfig*.json"
       - "plugin/vitest*.config.ts"
       - "plugin/index.server.ts"
       - "plugin/scripts/**"

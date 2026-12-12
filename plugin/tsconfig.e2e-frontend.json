@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"]
+  },
+  "include": [
+    "test/frontend-e2e*.integration.ts",
+    "test/e2e-frontend/**/*.ts"
+  ],
+  "exclude": []
+}

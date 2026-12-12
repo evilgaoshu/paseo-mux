@@ -176,7 +176,7 @@ jobs:
           echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
       - name: Install Paseo CLI
-        run: npm install -g @getpaseo/cli@0.20.3 && paseo --version
+        run: npm install -g @getpaseo/cli@0.21.1 && paseo --version
       - run: npm ci
       - run: npm run test:e2e:daemon
 
@@ -211,7 +211,7 @@ jobs:
           echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
       - name: Install Paseo CLI (bundles matching web-ui)
-        run: npm install -g @getpaseo/cli@0.20.3 && paseo --version
+        run: npm install -g @getpaseo/cli@0.21.1 && paseo --version
       - run: npm ci
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
