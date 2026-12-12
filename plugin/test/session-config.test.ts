@@ -63,7 +63,7 @@ it("advertises session.configure only for an adapter that can read and change co
 it("emits the current selection after open validation and before ready", async () => {
   const { events, live } = await setup();
   expect(live.reads).toBeGreaterThan(0);
-  expect(configs(events)).toEqual([{ model: "fake/reasoner", thinkingOption: "medium", models: [], modes: [], thinkingOptions: [], settings: [] }]);
+  expect(configs(events)).toEqual([{ model: "fake/reasoner", thinkingOption: "medium", models: [], modes: [], thinkingOptions: [] }]);
   const types = events.map((event) => event.type);
   expect(types.indexOf("session.config")).toBeLessThan(types.indexOf("session.ready"));
 });
@@ -78,7 +78,7 @@ it("omits the thinking option for a model without reasoning and maps cleared thi
   plain.live.thinkingLevel = null;
   await plain.session.open(config, "skip");
   expect(configs(plain.events)).toHaveLength(1);
-  expect(configs(plain.events)[0]).toEqual({ model: "fake/plain", models: [], modes: [], thinkingOptions: [], settings: [] });
+  expect(configs(plain.events)[0]).toEqual({ model: "fake/plain", models: [], modes: [], thinkingOptions: [] });
 });
 
 it("a failing config read emits nothing and does not freeze the session", async () => {

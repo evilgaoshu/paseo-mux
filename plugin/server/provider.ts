@@ -77,13 +77,6 @@ export interface ProviderHooks {
   approvalSleep?: SessionDeps["approvalSleep"];
 }
 
-/** Paseo 0.19+ optional protocol capabilities absent from @getpaseo/plugin@0.11.2 types. */
-const CAN_STOP_RUNTIME_CAPABILITY = "session.can_stop_runtime";
-const SESSION_METRICS_CAPABILITY = "session.metrics";
-const EXTRA_PROTOCOL_CAPABILITIES = [CAN_STOP_RUNTIME_CAPABILITY, SESSION_METRICS_CAPABILITY] as const;
-type CanStopRuntimeInput = { type: typeof CAN_STOP_RUNTIME_CAPABILITY; requestId: string; sessionId: string };
-type CanStopRuntimeEvent = { type: typeof CAN_STOP_RUNTIME_CAPABILITY; requestId: string; sessionId: string; canStop: boolean };
-
 const BindOptionSchema = z.object({ terminalId: z.string().min(1), paneId: z.string().optional() });
 const OriginOptionSchema = z.object({
   terminalId: z.string().min(1),
@@ -165,17 +158,7 @@ export function createMuxProvider(
     },
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("Provider protocol version 1 is required");
-      const supportedCapabilities = capabilitiesFor(adapter);
-      const negotiated = negotiateProviderCapabilities(request.capabilities, supportedCapabilities);
-      const capabilities: readonly string[] = [
-        ...negotiated,
-        ...EXTRA_PROTOCOL_CAPABILITIES.filter(
-          (cap) =>
-            request.capabilities.includes(cap) &&
-            supportedCapabilities.includes(cap) &&
-            !(negotiated as readonly string[]).includes(cap),
-        ),
-      ];
+      const capabilities = negotiateProviderCapabilities(request.capabilities, capabilitiesFor(adapter));
       const listeners = new Set<(event: ProviderEvent) => void>();
       const sessions = new Map<string, MuxHarnessSession>();
       const claims = new Map<MuxHarnessSession, () => void>();
@@ -274,20 +257,18 @@ export function createMuxProvider(
 
       const dispatch = async (input: ProviderInput): Promise<void> => {
         if (closed) return;
-        if ((input as ProviderInput | CanStopRuntimeInput).type === CAN_STOP_RUNTIME_CAPABILITY) {
-          const req = input as unknown as CanStopRuntimeInput;
-          const session = sessions.get(req.sessionId);
-          const canStop = !session || session.isAborted || session.state.outcome !== "active";
-          const reply: CanStopRuntimeEvent = {
-            type: CAN_STOP_RUNTIME_CAPABILITY,
-            requestId: req.requestId,
-            sessionId: req.sessionId,
-            canStop,
-          };
-          emit(reply as unknown as ProviderEvent);
-          return;
-        }
         switch (input.type) {
+          case "session.can_stop_runtime": {
+            const session = sessions.get(input.sessionId);
+            const canStop = !session || session.isAborted || session.state.outcome !== "active";
+            emit({
+              type: "session.can_stop_runtime",
+              requestId: input.requestId,
+              sessionId: input.sessionId,
+              canStop,
+            });
+            return;
+          }
           case "catalog": {
             if (modelCache.stale) {
               // Any live, validated session can list the install-wide models; a failure never fails the catalog.
@@ -405,7 +386,6 @@ export function createMuxProvider(
                       models: [],
                       modes: [],
                       thinkingOptions: [],
-                      settings: [],
                       ...(controls.length > 0 ? { controls } : {}),
                       ...(Object.keys(clearOptions).length > 0 ? { providerOptions: clearOptions } : {}),
                     },
