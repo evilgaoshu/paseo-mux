@@ -45,10 +45,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  HERDR_CORE_VERSION: "0.1.23"
   HERDR_CORE_SHA256_ARM64: "42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09"
   HERDR_CORE_SHA256_X86_64: "e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33"
-  REX_COMMIT: "fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"
   REX_SHA256_ARM64: "66ffcdd147bd639cdf863b9cce2a3241091cba13080577c12000475673bb5d9f"
   REX_SHA256_AMD64: "e498e372388ac7008e465d16c1301290e291727241ed66f32d87daeeda574258"
 
@@ -108,9 +106,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: plugin/package-lock.json
-      - name: Install herdr-core 0.1.23 (macOS, SHA256-verified)
+      - name: Install herdr-core (macOS, SHA256-verified)
         run: |
           set -euo pipefail
+          hc_version="$(node scripts/read-compat.mjs herdrCore.version)"
           arch="$(uname -m)"
           case "${arch}" in
             arm64)
@@ -127,7 +126,7 @@ jobs:
               ;;
           esac
           mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
-          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${HERDR_CORE_VERSION}/herdr-core-macos-${hc_arch}.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
+          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${hc_version}/herdr-core-macos-${hc_arch}.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
           echo "${hc_sha256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | shasum -a 256 -c -
           tar -xzf "${RUNNER_TEMP}/herdr-core.tar.gz" -C "${RUNNER_TEMP}/herdr-core-bin" herdr-core
           chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
@@ -137,7 +136,7 @@ jobs:
       - run: npm run test:herdr-core-smoke
 
   e2e-daemon:
-    name: Isolated paseo daemon + real herdr-core & tmux e2e (macos-latest)
+    name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 15
     defaults:
@@ -156,9 +155,10 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: (command -v tmux || brew install tmux) && tmux -V
-      - name: Install herdr-core 0.1.23 (macOS, SHA256-verified)
+      - name: Install herdr-core (macOS, SHA256-verified)
         run: |
           set -euo pipefail
+          hc_version="$(node scripts/read-compat.mjs herdrCore.version)"
           arch="$(uname -m)"
           case "${arch}" in
             arm64)
@@ -175,7 +175,7 @@ jobs:
               ;;
           esac
           mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
-          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${HERDR_CORE_VERSION}/herdr-core-macos-${hc_arch}.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
+          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${hc_version}/herdr-core-macos-${hc_arch}.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
           echo "${hc_sha256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | shasum -a 256 -c -
           tar -xzf "${RUNNER_TEMP}/herdr-core.tar.gz" -C "${RUNNER_TEMP}/herdr-core-bin" herdr-core
           chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
@@ -183,9 +183,10 @@ jobs:
           "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
       # Pinned by release commit (listed with sha256 at https://blob.superlogical.com/api/releases/rex/stable);
       # required by test:e2e:daemon under PASEO_MUX_E2E_REQUIRED=1.
-      - name: Install Rex 1.0.1 (macOS, SHA256-verified)
+      - name: Install Rex (macOS, SHA256-verified)
         run: |
           set -euo pipefail
+          rex_commit="$(node scripts/read-compat.mjs rex.commit)"
           arch="$(uname -m)"
           case "${arch}" in
             arm64)
@@ -202,14 +203,15 @@ jobs:
               ;;
           esac
           mkdir -p "${RUNNER_TEMP}/rex-bin"
-          curl -fsSL --retry 3 "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-darwin-${rex_arch}.zip" -o "${RUNNER_TEMP}/rex.zip"
+          curl -fsSL --retry 3 "https://blob.superlogical.com/download/rex/stable/${rex_commit}/rex-darwin-${rex_arch}.zip" -o "${RUNNER_TEMP}/rex.zip"
           echo "${rex_sha256}  ${RUNNER_TEMP}/rex.zip" | shasum -a 256 -c -
           unzip -q -o "${RUNNER_TEMP}/rex.zip" rex -d "${RUNNER_TEMP}/rex-bin"
           chmod +x "${RUNNER_TEMP}/rex-bin/rex"
           echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
-      # TODO(#215): read from plugin/server/compat.ts once landed
       - name: Install Paseo CLI
-        run: npm install -g @getpaseo/cli@0.21.1 && paseo --version
+        run: |
+          PASEO_VERSION="$(node scripts/read-compat.mjs paseo.version)"
+          npm install -g "@getpaseo/cli@${PASEO_VERSION}" && paseo --version
       - run: npm ci
       - run: npm run test:e2e:daemon
