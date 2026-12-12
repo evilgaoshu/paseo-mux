@@ -18,7 +18,7 @@ import {
   trimCapturedScreen,
 } from "../scripts/capture-tui-fixtures.mjs";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
-import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import { stripAnsi } from "../server/backend/shell-quote.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
 import { parseInputBox, verifyPastedInput } from "../server/harness/prompt-guards.js";
@@ -163,7 +163,8 @@ function makeApprovalHarness(
         };
       }
       if (method === "pane.guarded_send_keys") {
-        if (params.expected_screen_hash !== hashGuardedScreen(screen)) {
+        const hashMode = isGuardedScreenHashMode(params.screen_hash_mode) ? params.screen_hash_mode : "raw";
+        if (params.expected_screen_hash !== hashGuardedScreen(screen, hashMode)) {
           return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
         }
         const keys = params.keys as string[];
@@ -563,6 +564,106 @@ describe("real captured TUI screen fixtures", () => {
         outcome: { outcome: "denied", optionScope: "deny" },
       });
       expect(d.sentKeys).toEqual([["esc"]]);
+    });
+
+    it("approves real Claude Bash and Codex command fixtures even when command previews contain ---, ===, unified diffs, and live spinner ticks (#154)", async () => {
+      const claudeBase = find("claude", "approval-bash").screen;
+      const claudeWithDiff = claudeBase.replace(
+        " touch PASEO_TUI_FIXTURE.txt",
+        [
+          " git apply <<'EOF'",
+          " ---",
+          " ===",
+          " --- a/file.txt",
+          " +++ b/file.txt",
+          " @@ -1,2 +1,3 @@",
+          " -old",
+          " +new",
+          " EOF",
+        ].join("\n"),
+      );
+      const parsedClaude = parseDialog(claudeWithDiff, "Claude Code", "claude");
+      expect(parsedClaude.options).toHaveLength(4);
+      expect(parsedClaude.highlightedOption).toMatchObject({ index: 1, scope: "once", label: "Yes" });
+
+      let claudeFrame = 0;
+      const claudeSpinner = ["⠋", "⠙", "⠹", "⠸"] as const;
+      const claudeDriver = createDeterministicTuiReplayDriver(
+        {
+          agent: "claude",
+          label: "Claude Code",
+          steps: [{ label: "claude-diff-spin", screen: `${claudeSpinner[0]} working\n${claudeWithDiff}`, status: "blocked" }],
+        },
+        {
+          onBeforeGuardedSend: (_n, _params, api) => {
+            claudeFrame += 1;
+            api.setScreen(`${claudeSpinner[claudeFrame % claudeSpinner.length]} working\n${claudeWithDiff}`);
+          },
+        },
+      );
+      const claudeSnap = await claudeDriver.snap();
+      expect(await claudeDriver.resolve(claudeSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes", optionScope: "once" },
+      });
+      expect(claudeDriver.sentKeys).toEqual([["enter"]]);
+
+      const codexBase = find("codex", "approval-command").screen;
+      const codexWithDiff = codexBase.replace(
+        "  $ touch PASEO_TUI_FIXTURE.txt",
+        [
+          "  $ git apply <<'EOF'",
+          "  ---",
+          "  ===",
+          "  --- a/file.txt",
+          "  +++ b/file.txt",
+          "  @@ -1,2 +1,3 @@",
+          "  -old",
+          "  +new",
+          "  EOF",
+        ].join("\n"),
+      );
+      const parsedCodex = parseDialog(codexWithDiff, "Codex", "codex");
+      expect(parsedCodex.options).toHaveLength(3);
+      expect(parsedCodex.highlightedOption).toMatchObject({ index: 1, scope: "once", label: "Yes, proceed (y)" });
+
+      let codexFrame = 0;
+      const codexDriver = createDeterministicTuiReplayDriver(
+        {
+          agent: "codex",
+          label: "Codex",
+          steps: [{ label: "codex-diff-spin", screen: codexWithDiff.replace("• Running", "⠋ Running"), status: "blocked" }],
+        },
+        {
+          onBeforeGuardedSend: (_n, _params, api) => {
+            codexFrame += 1;
+            api.setScreen(codexWithDiff.replace("• Running", `${claudeSpinner[codexFrame % claudeSpinner.length]} Running`));
+          },
+        },
+      );
+      const codexSnap = await codexDriver.snap();
+      expect(await codexDriver.resolve(codexSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, proceed (y)", optionScope: "once" },
+      });
+      expect(codexDriver.sentKeys).toEqual([["enter"]]);
+
+      // Cutting off the real Codex fixture right before the options block must still refuse Allow cleanly.
+      const codexCutOff = codexWithDiff.slice(0, codexWithDiff.indexOf("› 1. Yes, proceed (y)"));
+      const parsedCutOff = parseDialog(codexCutOff, "Codex", "codex");
+      expect(parsedCutOff.options).toEqual([]);
+      expect(parsedCutOff.highlightedOption).toBeNull();
+      const cutDriver = createDeterministicTuiReplayDriver({
+        agent: "codex",
+        label: "Codex",
+        steps: [{ label: "codex-cutoff", screen: codexCutOff, status: "blocked" }],
+      });
+      const cutSnap = await cutDriver.snap();
+      expect(await cutDriver.resolve(cutSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "rejected",
+        code: "unsafe_selection",
+      });
+      expect(cutDriver.sentKeys).toEqual([]);
     });
   });
 

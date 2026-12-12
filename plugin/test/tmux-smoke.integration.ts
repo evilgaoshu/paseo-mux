@@ -25,6 +25,7 @@ import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
 import {
   launchTmuxReplayPane,
   loadRecordedTuiSequence,
+  loadStaticTuiFixture,
   sequenceToReplayScript,
 } from "./support/tui-replay.js";
 
@@ -547,6 +548,96 @@ describe("TmuxClient real tmux integration smoke", () => {
     } finally {
       await codexReplay.close();
       codexClient.dispose();
+    }
+
+    // 3. Real tmux PTY with live animated spinner + ---/===/unified diff preview: approves cleanly without dialog_changed livelock (#154).
+    const spinClient = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-replay-spin"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+      probes: replayProbes("claude"),
+    });
+    const claudeIdle = loadStaticTuiFixture("claude", "idle").screen;
+    const renderSpinningDiffDialog = (spinner: string, tick: number) =>
+      [
+        `${spinner} Running background status check (${tick}s)`,
+        "────────────────────────────────────────────────────────────────────────────────",
+        " Bash command",
+        "   git apply <<'EOF'",
+        "   ---",
+        "   ===",
+        "   --- a/src/app.ts",
+        "   +++ b/src/app.ts",
+        "   @@ -1,2 +1,3 @@",
+        "   +console.log('ok');",
+        "   EOF",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. Yes, and always allow",
+        "   3. No",
+        " tab to amend · esc to cancel",
+      ].join("\n");
+    const spinFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"].map((glyph, i) => renderSpinningDiffDialog(glyph, i + 1));
+    const spinReplay = await launchTmuxReplayPane(
+      spinClient,
+      {
+        agent: "claude",
+        label: "Claude Code",
+        steps: [
+          {
+            label: "spinning-diff-approval",
+            screen: spinFrames[0]!,
+            backgroundFrames: spinFrames,
+            backgroundIntervalMs: 35,
+            status: "blocked",
+          },
+          {
+            label: "after-enter",
+            expectKeys: ["enter"],
+            redrawDelayMs: 120,
+            screen: claudeIdle,
+            status: "idle",
+          },
+        ],
+      },
+      {
+        workDir,
+        readyNeedle: "Do you want to proceed?",
+        label: "replay-spin",
+      },
+    );
+    try {
+      const controller = new AbortController();
+      const pane: PaneObservation = {
+        terminalId: spinReplay.paneId,
+        paneId: () => spinReplay.paneId,
+        request: spinClient.request.bind(spinClient),
+        signal: controller.signal,
+      };
+      const support = createTuiApprovalSupport({ label: "Claude Code", harness: "claude" });
+      const blockedCtx: ApprovalContext = { pane, status: "blocked" };
+
+      const snap = await support.snapshotApprovals!(spinReplay.target, null, controller.signal, blockedCtx);
+      expect(snap).not.toBe("unsupported");
+      if (snap === "unsupported") return;
+      expect(snap.pending).toHaveLength(1);
+      // Let the live PTY spinner tick several frames before resolving.
+      await new Promise((r) => setTimeout(r, 120));
+      expect(
+        await support.resolveApproval!(spinReplay.target, snap.pending[0]!.id, { type: "allow" }, controller.signal, blockedCtx),
+      ).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes", optionScope: "once" },
+      });
+
+      const idleScreen = await waitForOutput(spinReplay.readVisible, "? for shortcuts");
+      expect(idleScreen).toContain("? for shortcuts");
+      const keyEvents = (await spinReplay.readKeyLog()).filter((e) => e.type === "key").map((e) => e.key);
+      expect(keyEvents).toEqual(["enter"]);
+    } finally {
+      await spinReplay.close();
+      spinClient.dispose();
     }
   }, 25_000);
 

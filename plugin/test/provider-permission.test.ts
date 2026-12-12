@@ -11,7 +11,7 @@ import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { formatApprovalOptions, supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
-import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import type { PermissionResponder } from "../server/host.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { ApprovalOptionDescriptor, PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
@@ -904,7 +904,8 @@ it("emits a clean Antigravity TUI approval card with shell detail, no history/fo
         };
       }
       if (method === "pane.guarded_send_keys") {
-        if (params.expected_screen_hash !== hashGuardedScreen(screenText)) {
+        const hashMode = isGuardedScreenHashMode(params.screen_hash_mode) ? params.screen_hash_mode : "raw";
+        if (params.expected_screen_hash !== hashGuardedScreen(screenText, hashMode)) {
           return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
         }
         return { type: "ok", mode: "best-effort" };

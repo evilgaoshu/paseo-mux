@@ -2,7 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { hashGuardedScreen } from "../../server/backend/guarded-write.js";
+import { hashGuardedScreen, isGuardedScreenHashMode } from "../../server/backend/guarded-write.js";
 import {
   PaneProcessInfoResultSchema,
   PaneReadResultSchema,
@@ -127,6 +127,10 @@ export interface ReplayStep {
   statusDelayMs?: number;
   /** Drop the first N incoming key writes before matching `expectKeys` (for fail-closed tests). */
   dropKeyCount?: number;
+  /** Optional cyclic screens rendered repeatedly on `backgroundIntervalMs` while staying on this step (e.g. animated spinner). */
+  backgroundFrames?: readonly string[];
+  /** Interval (ms) between `backgroundFrames` redraws in the real PTY driver. */
+  backgroundIntervalMs?: number;
   /** For the real PTY process: exit cleanly once this step has rendered. */
   exitAfter?: boolean;
 }
@@ -138,7 +142,19 @@ export interface ReplayScript {
 }
 
 export type StepOverride = Partial<
-  Pick<ReplayStep, "expectKeys" | "redrawDelayMs" | "transientScreens" | "status" | "statusDelayMs" | "dropKeyCount" | "exitAfter" | "screen">
+  Pick<
+    ReplayStep,
+    | "expectKeys"
+    | "redrawDelayMs"
+    | "transientScreens"
+    | "status"
+    | "statusDelayMs"
+    | "dropKeyCount"
+    | "backgroundFrames"
+    | "backgroundIntervalMs"
+    | "exitAfter"
+    | "screen"
+  >
 >;
 
 /**
@@ -180,6 +196,12 @@ export interface DeterministicReplayOptions {
   initialStatus?: AgentStatus;
   /** Optional callback invoked right before each `pane.read` reply (e.g. for TOCTOU mutation tests). */
   onRead?: (readCount: number, api: { setScreen: (screen: string) => void; setStatus: (status: AgentStatus) => void }) => void;
+  /** Optional callback invoked right before each `pane.guarded_send_keys` hash check (simulates live redraws/TOCTOU between read and write). */
+  onBeforeGuardedSend?: (
+    sendCount: number,
+    params: Record<string, unknown>,
+    api: { setScreen: (screen: string) => void; setStatus: (status: AgentStatus) => void },
+  ) => void;
 }
 
 /**
@@ -202,6 +224,7 @@ export function createDeterministicTuiReplayDriver(script: ReplayScript, opts: D
   let currentStatus: AgentStatus =
     opts.initialStatus ?? script.steps[0]!.status ?? detectTmuxScreenStatus(script.agent, currentScreen);
   let readCount = 0;
+  let guardedSendCount = 0;
   let droppedForNext = 0;
   let pendingKeys: string[] = [];
   const sentKeys: string[][] = [];
@@ -346,10 +369,28 @@ export function createDeterministicTuiReplayDriver(script: ReplayScript, opts: D
         };
       }
       if (method === "pane.guarded_send_keys") {
+        guardedSendCount += 1;
+        opts.onBeforeGuardedSend?.(guardedSendCount, params, {
+          setScreen: (screen) => {
+            currentScreen = screen;
+          },
+          setStatus: (status) => {
+            currentStatus = status;
+          },
+        });
         if (typeof params.expected_pid === "number" && params.expected_pid !== livePid) {
           return { type: "rejected", mode: "best-effort", code: "process_changed", message: "PID changed" };
         }
-        if (params.expected_screen_hash !== hashGuardedScreen(currentScreen)) {
+        if (params.screen_hash_mode !== undefined && !isGuardedScreenHashMode(params.screen_hash_mode)) {
+          return {
+            type: "rejected",
+            mode: "best-effort",
+            code: "unavailable",
+            message: `Invalid screen_hash_mode: ${String(params.screen_hash_mode)}`,
+          };
+        }
+        const hashMode = params.screen_hash_mode ?? "raw";
+        if (params.expected_screen_hash !== hashGuardedScreen(currentScreen, hashMode)) {
           return {
             type: "rejected",
             mode: "best-effort",
@@ -473,6 +514,8 @@ export async function launchTmuxReplayPane(
         ...(step.redrawDelayMs !== undefined ? { redrawDelayMs: step.redrawDelayMs } : {}),
         ...(step.transientScreens ? { transientScreens: [...step.transientScreens] } : {}),
         ...(step.dropKeyCount !== undefined ? { dropKeyCount: step.dropKeyCount } : {}),
+        ...(step.backgroundFrames ? { backgroundFrames: [...step.backgroundFrames] } : {}),
+        ...(step.backgroundIntervalMs !== undefined ? { backgroundIntervalMs: step.backgroundIntervalMs } : {}),
         ...(step.exitAfter ? { exitAfter: true } : {}),
       })),
     }),

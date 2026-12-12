@@ -17,6 +17,7 @@ import type {
   WorkspaceListResult,
 } from "./protocol.js";
 import type { BackendKind } from "../../shared/rpc.js";
+import { isGuardedScreenHashMode, type GuardedScreenHashMode } from "./guarded-write.js";
 import { BackendError, type RequestOptions } from "./types.js";
 
 /**
@@ -51,6 +52,8 @@ export interface BackendParams {
     expected_pid?: number;
     /** Screen read options matching how `expected_screen_hash` was computed. */
     screen?: { source?: string; lines?: number; strip_ansi?: boolean };
+    /** Screen hashing mode matching how `expected_screen_hash` was computed (defaults to `"raw"`). */
+    screen_hash_mode?: GuardedScreenHashMode;
     /** When true and the guarded write succeeds, record prompt submission in backend state tracking (e.g. tmux). */
     mark_prompt_submitted?: boolean;
   };
@@ -128,6 +131,8 @@ export interface GuardedSendKeysOptions extends RequestOptions {
   expectedPid?: number;
   /** Screen read options matching how `expectedScreenHash` was computed. */
   screen?: PaneReadOptions;
+  /** Screen hashing mode matching how `expectedScreenHash` was computed (defaults to `"raw"`). */
+  screenHashMode?: GuardedScreenHashMode;
   /** When true and the guarded write succeeds, mark the pane as having submitted a prompt. */
   markPromptSubmitted?: boolean;
 }
@@ -282,6 +287,12 @@ export function dispatchBackendRequest<M extends BackendMethod>(
           : undefined;
         const expectedPid =
           typeof raw.expected_pid === "number" && Number.isFinite(raw.expected_pid) ? raw.expected_pid : undefined;
+        const rawHashMode = raw.screen_hash_mode;
+        if (rawHashMode !== undefined && !isGuardedScreenHashMode(rawHashMode)) {
+          return Promise.reject(
+            new BackendError("invalid_params", `Invalid screen_hash_mode: ${String(rawHashMode)}`),
+          );
+        }
         return backend.guardedSendKeys(
           String(raw.pane_id ?? ""),
           String(raw.expected_screen_hash ?? ""),
@@ -290,6 +301,7 @@ export function dispatchBackendRequest<M extends BackendMethod>(
             ...options,
             ...(expectedPid !== undefined ? { expectedPid } : {}),
             ...(screen ? { screen } : {}),
+            ...(rawHashMode !== undefined ? { screenHashMode: rawHashMode } : {}),
             ...(raw.mark_prompt_submitted === true ? { markPromptSubmitted: true } : {}),
           },
         );
