@@ -1,4 +1,4 @@
-import type { PaneProcessInfo } from "./protocol.js";
+import type { AgentSessionRef, PaneProcessInfo } from "./protocol.js";
 
 /** Host path/env context passed to local Layer-3 PID session readers. */
 export interface AgentPidSessionContext {
@@ -21,7 +21,9 @@ export interface AgentProcessProbe {
   isProcess(proc: PaneProcessInfo): boolean;
   /** Optional local Layer-3 PID-to-session-ID reader (e.g. PID session file or open lock FD). */
   readPidSessionId?(pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
-  /** Which PID from `PaneProcessInfo` to pass to `readPidSessionId` (`"pgrp-first"` default, or `"fg-first"`). */
+  /** Optional local Layer-3 PID-to-session-ref reader when a harness can supply a typed ref (`path` or `id`). */
+  readPidSessionRef?(pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null>;
+  /** Which PID from `PaneProcessInfo` to pass to `readPidSessionId` / `readPidSessionRef` (`"pgrp-first"` default, or `"fg-first"`). */
   readonly pidStrategy?: "pgrp-first" | "fg-first";
 }
 
@@ -38,6 +40,8 @@ export interface AgentProbeTable {
   resolvePidForKind(kind: string, proc: PaneProcessInfo): number | null;
   /** Invoke `kind`'s local PID session reader, returning `null` if none is registered. */
   readPidSessionId(kind: string, pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
+  /** Invoke `kind`'s local typed PID session ref reader (falling back to `readPidSessionId` as `kind: "id"`). */
+  readPidSessionRef?(kind: string, pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null>;
 }
 
 /** Build a neutral `AgentProbeTable` from an ordered list of `AgentProcessProbe` entries. */
@@ -69,7 +73,8 @@ export function createAgentProbeTable(entries: readonly AgentProcessProbe[]): Ag
       return hintToKind.get(normalized) ?? null;
     },
     hasPidSessionReader(kind: string): boolean {
-      return typeof byKind.get(kind)?.readPidSessionId === "function";
+      const entry = byKind.get(kind);
+      return typeof entry?.readPidSessionRef === "function" || typeof entry?.readPidSessionId === "function";
     },
     resolvePidForKind(kind: string, proc: PaneProcessInfo): number | null {
       const entry = byKind.get(kind);
@@ -81,6 +86,15 @@ export function createAgentProbeTable(entries: readonly AgentProcessProbe[]): Ag
       const reader = byKind.get(kind)?.readPidSessionId;
       if (!reader) return null;
       return reader(pid, ctx);
+    },
+    async readPidSessionRef(kind: string, pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null> {
+      const entry = byKind.get(kind);
+      if (entry?.readPidSessionRef) return entry.readPidSessionRef(pid, ctx);
+      if (entry?.readPidSessionId) {
+        const id = await entry.readPidSessionId(pid, ctx);
+        return id ? { kind: "id", value: id } : null;
+      }
+      return null;
     },
   };
 }

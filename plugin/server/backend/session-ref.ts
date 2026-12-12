@@ -278,14 +278,18 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
           ? probes.resolvePidForKind(opts.agentKind, opts.proc)
           : null;
     if (targetPid !== null && probes.hasPidSessionReader(opts.agentKind)) {
-      const pidSessionId = await probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext);
-      if (pidSessionId) {
+      const pidRef = probes.readPidSessionRef
+        ? await probes.readPidSessionRef(opts.agentKind, targetPid, opts.pidContext)
+        : await probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext).then((id) =>
+            id ? ({ kind: "id", value: id } as const) : null,
+          );
+      if (pidRef) {
         const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
         return {
           source: `${pidPrefix}:${opts.agentKind}-pid`,
           agent: opts.agentKind,
-          kind: "id",
-          value: pidSessionId,
+          kind: pidRef.kind,
+          value: pidRef.value,
         };
       }
     }

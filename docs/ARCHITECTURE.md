@@ -48,7 +48,7 @@ Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `requ
 
 | Adapter | Kinds | Binding | Turn evidence | Input |
 |---|---|---|---|---|
-| `pi/` | `pi` | native session ref | transcript | companion socket (or degraded backend fallback) |
+| `pi/` | `pi` | native ref (companion at turn 0, or adopted lazily on turn 1) | status until ref, then transcript | companion socket (or degraded backend fallback) |
 | `claude/`, `codex/`, `agy/` | `claude`, `codex`, `agy` | native ref, adopted lazily on turn 1 | status, then transcript once idle | backend `agent.prompt` / `send_*` |
 | `generic/` | any other | pane | status | backend `agent.prompt` |
 

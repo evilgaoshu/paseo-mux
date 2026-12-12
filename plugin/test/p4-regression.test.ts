@@ -573,18 +573,18 @@ describe("4C create: reopening before the first transcript arrives", () => {
     expect(rig.launches()).toBe(1);
   });
 
-  it("no session ref reported yet: the reopened chat stays read-only, records its import title, and never launches", async () => {
+  it("no session ref reported yet: the reopened chat stays read-only, never injects a synthetic import title, and never launches", async () => {
     const rig = await providerRig("create", { sessionRef: false });
     await rig.fresh("first", "create");
     const early = latestPersistence(rig.events, "first");
-    expect(early.data).toMatchObject({ sessionRef: null, terminalId: "terminal" });
+    expect(early.data).toMatchObject({ sessionRef: null, terminalId: "terminal", importTitled: true });
     await rig.close("first");
     await rig.open("second", "reopen", early);
     await rig.ready("second");
     const reopened = latestPersistence(rig.events, "second");
     const adapter = makeFakeAdapter();
-    expect(parseBinding(reopened, adapter)).toEqual({ ...parseBinding(early, adapter), importTitled: true });
-    expect(rig.idsOf("second")).toEqual(["mux-import-title:terminal"]);
+    expect(parseBinding(reopened, adapter)).toEqual(parseBinding(early, adapter));
+    expect(rig.idsOf("second")).toEqual([]);
     await rig.send("second", "m1", "hello");
     await vi.waitFor(() => expect(rig.events.some((event) => event.type === "session.prompt_result" && event.clientMessageId === "m1" && event.result.type === "failed")).toBe(true));
     expect(rig.prompts()).toEqual([]);

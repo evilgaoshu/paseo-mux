@@ -5,6 +5,7 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import type { BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
+import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import { createProcessMatcher } from "../kit/process-match.js";
@@ -22,7 +23,7 @@ import type {
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
-import { abortPi, configurePi, inspectPiInput, piInputReachable, probePiCompanion, readPiConfig, steerPiInput, submitPiInput, type PiCompanionProbe } from "./input.js";
+import { abortPi, configurePi, defaultSocketBases, discoverPiSessionRef, inspectPiInput, piInputReachable, probePiCompanion, procEnvironSocketBases, readPiConfig, steerPiInput, submitPiInput, type PiCompanionProbe } from "./input.js";
 import {
   MAX_PI_HEADER_BYTES,
   MAX_PI_TRANSCRIPT_BYTES,
@@ -884,9 +885,22 @@ export const piAdapter: PiAdapter = {
   docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
   installation: { installUrl: "https://github.com/earendil-works/pi" },
   nativeKinds: ["pi"],
+  readPidSessionRef: (pid, ctx) =>
+    discoverPiSessionRef(
+      pid,
+      undefined,
+      ctx?.env
+        ? {
+            socketBases: [...new Set([...defaultSocketBases(ctx.env), ...defaultSocketBases()])],
+            ...(process.platform === "linux" ? { processSocketBases: (targetPid: number) => procEnvironSocketBases(targetPid) } : {}),
+            processIdentity: processInstanceId,
+          }
+        : undefined,
+    ),
   muxIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
   binding: "native-ref",
+  sessionRefTiming: "lazy",
   turnEvidence: "transcript",
   sessionRoots: ({ home, env }) => [join(piAgentDir({ cwd: home, env, home }), "sessions")],
   resolveSessionFile: async (ref, ctx) =>
@@ -1018,7 +1032,7 @@ export const piAdapter: PiAdapter = {
         },
       };
     }
-    if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
+    const localDegradedIdentity = async () => {
       const localInstanceId =
         processIdentity?.supported && !processIdentity.remote && processIdentity.instanceId && processIdentity.pid === pid
           ? processIdentity.instanceId
@@ -1034,6 +1048,21 @@ export const piAdapter: PiAdapter = {
             "Ensure the companion is installed, run /reload in a Pi TUI inside herdr-core, Rex, or tmux (or restart it), and reopen this chat from the Mux screen.",
         },
       };
+    };
+    if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
+      return localDegradedIdentity();
+    }
+    if (!ref) {
+      const probe = await probePiCompanion(pid, null, signal);
+      if (!probe.reachable && isBackendFallbackPane(paneId)) {
+        // Stale unlistening socket left on disk: no live companion is listening, so degrade instead of freezing.
+        return localDegradedIdentity();
+      }
+      if (probe.reachable && !probe.current) {
+        throw new Error(
+          `The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen.`,
+        );
+      }
     }
     const { instanceId } = await inspectPiInput(pid, requireRef(ref), signal);
     return { pid, instanceId };

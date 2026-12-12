@@ -86,7 +86,7 @@ describe("mux-generic import title", () => {
     expect(tabTitle(await open(genericAdapter, bindingOf(bare, genericAdapter), [bare]))).toBe("Generic · pane w3N:p1");
   });
 
-  it("still names a chat whose pane is gone, and does not re-emit the title row on a later resume without an occupant", async () => {
+  it("still names a chat whose pane is gone, and re-emits the persisted title row identically on resume without querying listAgents again", async () => {
     const events = await open(genericAdapter, bindingOf(pane(), genericAdapter), []);
     expect(tabTitle(events)).toBe("Generic agent");
     const opened = events.find((e) => e.type === "session.opened");
@@ -95,7 +95,12 @@ describe("mux-generic import title", () => {
     const persisted = parseBinding(opened.persistence, genericAdapter);
     expect(persisted.occupant).toBeUndefined();
     expect(persisted.importTitled).toBe(true);
-    // Resuming with the persisted binding must not re-emit the synthetic title row or query listAgents for it.
+    expect(persisted.importTitle).toEqual({
+      id: "mux-import-title:t1",
+      text: `Generic agent\n${NOTE}`,
+    });
+    // Resuming with the persisted binding re-emits the exact persisted synthetic title row so Paseo's
+    // provider-history reconciliation stays consistent (no `agent.provider_history.diverged`), without calling listAgents again.
     let listCalls = 0;
     const resumeEvents: ProviderEvent[] = [];
     const resumed = new MuxHarnessSession("s2", persisted, {
@@ -108,8 +113,8 @@ describe("mux-generic import title", () => {
     });
     sessions.push(resumed);
     await resumed.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
-    expect(userRows(resumeEvents)).toEqual([]);
-    // Only validateAgent calls listAgents once; importTitleRow must not add a second call.
+    expect(userRows(resumeEvents)).toEqual([`Generic agent\n${NOTE}`]);
+    // Only validateAgent calls listAgents once; persisted importTitle must not add a second call.
     expect(listCalls).toBe(1);
   });
 

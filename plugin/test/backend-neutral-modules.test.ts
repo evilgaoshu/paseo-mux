@@ -286,7 +286,7 @@ describe("shared neutral backend modules (#25 F)", () => {
       expect(table.mapAppHint("   ")).toBeNull();
       expect(table.hasPidSessionReader("claude")).toBe(true);
       expect(table.hasPidSessionReader("agy")).toBe(true);
-      expect(table.hasPidSessionReader("pi")).toBe(false);
+      expect(table.hasPidSessionReader("pi")).toBe(true);
 
       const customTable = createAgentProbeTable([
         {

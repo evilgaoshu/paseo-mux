@@ -376,7 +376,9 @@ export interface HarnessAdapter {
   readonly appHints?: readonly string[];
   /** Optional: local Layer-3 PID-to-session-ID reader injected into backend drivers via `AgentProbeTable`. */
   readPidSessionId?(pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
-  /** Optional: which foreground PID from `PaneProcessInfo` to pass to `readPidSessionId` (`"pgrp-first"` default, or `"fg-first"`). */
+  /** Optional: local Layer-3 PID-to-session-ref reader when a harness supplies a typed ref (`path` or `id`). */
+  readPidSessionRef?(pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null>;
+  /** Optional: which foreground PID from `PaneProcessInfo` to pass to `readPidSessionId` / `readPidSessionRef` (`"pgrp-first"` default, or `"fg-first"`). */
   readonly pidSessionStrategy?: "pgrp-first" | "fg-first";
   /** The backend integration this adapter requires; null = no integration required. */
   readonly muxIntegration: string | null;

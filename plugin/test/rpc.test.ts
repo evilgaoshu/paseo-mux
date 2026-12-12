@@ -483,7 +483,7 @@ describe("mux.duplicates.archive (server compare-and-archive)", () => {
 it("a saved fallback chat keeps its provider after the pane is detected as a specific kind", async () => {
   seed();
   fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", "tab1", "fake", null)] });
-  const generic = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any" });
+  const generic = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any", binding: "pane" });
   const specific = makeFakeAdapter(undefined, { id: "fake", nativeKinds: ["fake"] });
   const { call } = setup({ harnesses: [generic, specific], resolver: createResolver([generic, specific]) });
   const [row] = (await call(muxOverviewRpc, {}, list([chatWith("saved", "generic", "t-p1")]))).workspaces[0].tabs[0].agents;
