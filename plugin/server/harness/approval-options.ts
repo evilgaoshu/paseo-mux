@@ -1,4 +1,21 @@
 import type { ApprovalOptionDescriptor, ApprovalOptionScope } from "../../shared/decision.js";
+import {
+  BOX_BOTTOM_BORDER_RE,
+  BOX_INNER_SEPARATOR_RE,
+  BOX_TOP_BORDER_RE,
+  HORIZONTAL_RULE_RE,
+  hasMatchingBoxBottom,
+  isDialogFrameBoundary,
+} from "../backend/approval-anchor.js";
+
+export {
+  BOX_BOTTOM_BORDER_RE,
+  BOX_INNER_SEPARATOR_RE,
+  BOX_TOP_BORDER_RE,
+  HORIZONTAL_RULE_RE,
+  hasMatchingBoxBottom,
+  isDialogFrameBoundary as isDialogBoundary,
+};
 
 export type ApprovalHarnessId = "claude" | "codex" | "agy" | "pi";
 
@@ -17,30 +34,6 @@ export interface ParseHarnessOptionsContext {
   questionLine?: string;
   /** Additional cursor-marker lines observed outside `lines` (e.g. past a box border). */
   extraCursorCount?: number;
-}
-
-/** Framed Unicode box top border, e.g. `╭──────╮`, `┌──────┐`, `╔══════╗`. */
-export const BOX_TOP_BORDER_RE = /^\s*[╭┌┏╔][─━═┬┳╦┴┻╩┼╋╬]+[╮┐┓╗]\s*$/;
-/** Framed Unicode box bottom border, e.g. `╰──────╯`, `└──────┘`, `╚══════╝`. */
-export const BOX_BOTTOM_BORDER_RE = /^\s*[╰└┗╚][─━═┬┳╦┴┻╩┼╋╬]+[╯┘┛╝]\s*$/;
-/** Framed Unicode box interior horizontal divider, e.g. `├──────┤`, `╠══════╣`, or `│ ──── │`. */
-export const BOX_INNER_SEPARATOR_RE = /^\s*(?:[├┣╠][─━═┬┳╦┴┻╩┼╋╬]+[┤┫╣]|[│┃║]\s*[─━═]{4,}\s*[│┃║])\s*$/;
-/**
- * Unicode horizontal rule (`─`, `━`, `═`, at least 4 wide), optionally prefixed by a split-pane
- * divider (`│ ────`). Intentionally excludes ASCII `-`, `=`, `_` (markdown HRs, YAML frontmatter
- * `---`, unified diff separators, merge conflicts `=======`), lone punctuation/pipes (`-`, `│`, `·`),
- * and Claude's inner dashed dividers (`╌`).
- */
-export const HORIZONTAL_RULE_RE = /^\s*(?:[│┃║]\s*)?[─━═]{4,}\s*$/;
-
-/** True when `line` is a real Unicode TUI dialog/box border rather than command or diff content. */
-export function isDialogBoundary(line: string): boolean {
-  return (
-    HORIZONTAL_RULE_RE.test(line) ||
-    BOX_TOP_BORDER_RE.test(line) ||
-    BOX_BOTTOM_BORDER_RE.test(line) ||
-    BOX_INNER_SEPARATOR_RE.test(line)
-  );
 }
 
 /** Any selection-cursor glyph across all supported harnesses; used for cross-cursor ambiguity detection. */
@@ -104,23 +97,6 @@ interface ScannedRegion {
   entries: Array<{ line: string; afterBlank: boolean }>;
   totalCursorCount: number;
   ambiguousCursor: boolean;
-}
-
-/** True when a box top border at `topIdx` has a matching bottom border later in `lines` before any outer rule. */
-export function hasMatchingBoxBottom(lines: readonly string[], topIdx: number): boolean {
-  let depth = 1;
-  for (let j = topIdx + 1; j < lines.length; j++) {
-    const candidate = lines[j]!;
-    if (BOX_TOP_BORDER_RE.test(candidate)) {
-      depth += 1;
-    } else if (BOX_BOTTOM_BORDER_RE.test(candidate)) {
-      depth -= 1;
-      if (depth === 0) return true;
-    } else if (isDialogBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
-      return false;
-    }
-  }
-  return false;
 }
 
 interface Classified {
@@ -189,7 +165,7 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (isDialogBoundary(line)) {
+    if (isDialogFrameBoundary(line)) {
       if (BOX_TOP_BORDER_RE.test(line) && hasMatchingBoxBottom(lines, i)) {
         nestedBoxDepth += 1;
         sawBlank = true;

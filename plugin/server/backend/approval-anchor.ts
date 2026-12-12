@@ -11,11 +11,20 @@ export const APPROVAL_PROMPT_TITLE_RE =
  */
 export const APPROVAL_SPINNER_GLYPHS_RE = /[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]/g;
 
-// Mirror the real Unicode box-drawing border predicates from `harness/approval-options.ts` here so
-// `server/backend/*` never reverse-imports `server/harness/*` while both layers agree identically.
+// Single source of truth for Unicode box-drawing border predicates; imported by
+// `harness/approval-options.ts` so `server/backend/*` never reverse-imports `server/harness/*`.
+/** Framed Unicode box top border, e.g. `╭──────╮`, `┌──────┐`, `╔══════╗`. */
 export const BOX_TOP_BORDER_RE = /^\s*[╭┌┏╔][─━═┬┳╦┴┻╩┼╋╬]+[╮┐┓╗]\s*$/;
+/** Framed Unicode box bottom border, e.g. `╰──────╯`, `└──────┘`, `╚══════╝`. */
 export const BOX_BOTTOM_BORDER_RE = /^\s*[╰└┗╚][─━═┬┳╦┴┻╩┼╋╬]+[╯┘┛╝]\s*$/;
+/** Framed Unicode box interior horizontal divider, e.g. `├──────┤`, `╠══════╣`, or `│ ──── │`. */
 export const BOX_INNER_SEPARATOR_RE = /^\s*(?:[├┣╠][─━═┬┳╦┴┻╩┼╋╬]+[┤┫╣]|[│┃║]\s*[─━═]{4,}\s*[│┃║])\s*$/;
+/**
+ * Unicode horizontal rule (`─`, `━`, `═`, at least 4 wide), optionally prefixed by a split-pane
+ * divider (`│ ────`). Intentionally excludes ASCII `-`, `=`, `_` (markdown HRs, YAML frontmatter
+ * `---`, unified diff separators, merge conflicts `=======`), lone punctuation/pipes (`-`, `│`, `·`),
+ * and Claude's inner dashed dividers (`╌`).
+ */
 export const HORIZONTAL_RULE_RE = /^\s*(?:[│┃║]\s*)?[─━═]{4,}\s*$/;
 
 export const COMMAND_QUESTION_RE =
@@ -26,6 +35,7 @@ export const SPINNER_STATUS_LINE_RE = /^\s*[\u2800-\u28FF◐◓◑◒✢✳✶�
 export const FOOTER_OR_STATUS_LINE_RE =
   /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|ctrl\+[a-z]\s+(?:to\s+)?(?:edit|expand|review|report|cancel|exit|abort)\b|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]|(?:auto|plan|manual|normal)\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
 
+/** True when `line` is a real Unicode TUI dialog/box border rather than command or diff content. */
 export function isDialogFrameBoundary(line: string): boolean {
   return (
     HORIZONTAL_RULE_RE.test(line) ||
@@ -35,6 +45,7 @@ export function isDialogFrameBoundary(line: string): boolean {
   );
 }
 
+/** True when a box top border at `topIdx` has a matching bottom border later in `lines` before any outer rule. */
 export function hasMatchingBoxBottom(lines: readonly string[], topIdx: number): boolean {
   let depth = 1;
   for (let j = topIdx + 1; j < lines.length; j++) {

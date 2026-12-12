@@ -1,4 +1,8 @@
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import * as approvalAnchor from "../server/backend/approval-anchor.js";
+import * as approvalOptions from "../server/harness/approval-options.js";
 import {
   inferApprovalHarness,
   isDialogBoundary,
@@ -821,5 +825,37 @@ describe("dialog border discrimination and content separators (issue #154)", () 
       "◐ 1 background task",
     ]);
     expect(agy.options.map((o) => o.label)).toEqual(["Yes, allow once", "No, exit"]);
+  });
+});
+
+describe("single-source dialog box-border contract (#271)", () => {
+  it("re-exports the exact box-border regexes and predicates from server/backend/approval-anchor.ts", () => {
+    expect(approvalOptions.BOX_TOP_BORDER_RE).toBe(approvalAnchor.BOX_TOP_BORDER_RE);
+    expect(approvalOptions.BOX_BOTTOM_BORDER_RE).toBe(approvalAnchor.BOX_BOTTOM_BORDER_RE);
+    expect(approvalOptions.BOX_INNER_SEPARATOR_RE).toBe(approvalAnchor.BOX_INNER_SEPARATOR_RE);
+    expect(approvalOptions.HORIZONTAL_RULE_RE).toBe(approvalAnchor.HORIZONTAL_RULE_RE);
+    expect(approvalOptions.isDialogBoundary).toBe(approvalAnchor.isDialogFrameBoundary);
+    expect(approvalOptions.hasMatchingBoxBottom).toBe(approvalAnchor.hasMatchingBoxBottom);
+  });
+
+  it("does not re-declare box-border regexes or helpers inside server/harness/approval-options.ts", async () => {
+    const source = await readFile(
+      fileURLToPath(new URL("../server/harness/approval-options.ts", import.meta.url)),
+      "utf8",
+    );
+    const localDeclPatterns = [
+      /\b(?:const|let|var)\s+BOX_TOP_BORDER_RE\b/,
+      /\b(?:const|let|var)\s+BOX_BOTTOM_BORDER_RE\b/,
+      /\b(?:const|let|var)\s+BOX_INNER_SEPARATOR_RE\b/,
+      /\b(?:const|let|var)\s+HORIZONTAL_RULE_RE\b/,
+      /\bfunction\s+isDialog(?:Frame)?Boundary\b/,
+      /\bfunction\s+hasMatchingBoxBottom\b/,
+    ];
+    for (const pattern of localDeclPatterns) {
+      expect(
+        source.match(pattern),
+        `approval-options.ts must import from approval-anchor.ts instead of matching ${pattern}`,
+      ).toBeNull();
+    }
   });
 });
