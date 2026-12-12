@@ -48,6 +48,10 @@ function generateHcTabId(): string {
   return `tb${randomBytes(16).toString("hex")}`;
 }
 
+function matchesAgentTarget(agent: AgentInfo, target: string, nsTarget: string): boolean {
+  return agent.pane_id === nsTarget || agent.terminal_id === nsTarget || agent.name === target;
+}
+
 export class HerdrCoreAgents {
   private readonly config: HerdrCoreConfig;
   private readonly rpc: HerdrCoreRpc;
@@ -323,21 +327,53 @@ export class HerdrCoreAgents {
     return { type: "agent_list", agents };
   }
 
+  private isAgentTargetCandidate(term: HcTerminal, target: string, nsTarget: string): boolean {
+    if (toHcPaneId(term.address) === nsTarget) return true;
+    const termName = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;
+    if (termName === target) return true;
+    const pending = this.addresses.pendingLaunches.get(term.address);
+    return pending !== undefined && pending.name === target;
+  }
+
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "herdr-core request aborted");
+    }
     const hcAddr = isHerdrCoreId(target) ? parseHcPaneId(target) : null;
     if (hcAddr) {
       const agent = await this.getTargetedAgent(hcAddr, options);
       if (!agent) throw new BackendError("agent_not_found", `herdr-core agent not found: ${target}`);
       return { type: "agent_info", agent };
     }
-    const { agents } = await this.snapshots.buildSnapshot(options, true);
+
     const addr = parseHcPaneId(target);
     const nsTarget = addr ? toHcPaneId(addr) : target;
-    const found = agents.find(
-      (a) => a.pane_id === nsTarget || a.terminal_id === nsTarget || a.name === target,
-    );
-    if (!found) throw new BackendError("agent_not_found", `herdr-core agent not found: ${target}`);
-    return { type: "agent_info", agent: found };
+
+    // If a recent snapshot already tells us which terminal address holds this target, probe that
+    // single terminal live via `terminal.get` instead of listing and scanning the whole cluster.
+    const cachedSnap = this.snapshots.fresh();
+    if (cachedSnap) {
+      const cached = cachedSnap.agents.find((a) => matchesAgentTarget(a, target, nsTarget));
+      const cachedAddr = cached ? parseHcPaneId(cached.pane_id) : null;
+      if (cachedAddr) {
+        const live = await this.getTargetedAgent(cachedAddr, options);
+        if (live && matchesAgentTarget(live, target, nsTarget)) {
+          return { type: "agent_info", agent: live };
+        }
+      }
+    }
+
+    // Cold cache or stale address mapping: list live terminals once and only run `mapTerminal`
+    // (session hook / PID resolution) on candidate terminals that can match `target`.
+    const terminals = await this.snapshots.fetchLiveTerminals(options);
+    for (const term of terminals) {
+      if (!this.isAgentTargetCandidate(term, target, nsTarget)) continue;
+      const { agent } = await this.snapshots.mapTerminal(term);
+      if (agent && matchesAgentTarget(agent, target, nsTarget)) {
+        return { type: "agent_info", agent };
+      }
+    }
+    throw new BackendError("agent_not_found", `herdr-core agent not found: ${target}`);
   }
 
   async renameAgent(target: string, name: string | null, options: RequestOptions = {}): Promise<AgentInfoResult> {
