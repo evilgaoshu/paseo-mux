@@ -29,6 +29,14 @@ import { muxPendingSteersRpc } from "../shared/pending-steers.js";
 import { muxOverviewRpc, muxPaneCreateRpc, muxPaneSeenRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
 import { UPSTREAM_BASELINES } from "../server/compat.js";
 import { loadRecordedTuiSequence, TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
+import {
+  assertDaemonLogClean,
+  assertPluginLogsClean,
+  auditDaemonLogFiles,
+  type BrowserLogCollector,
+  createBrowserLogCollector,
+  formatLogViolations,
+} from "./support/e2e-log-gate.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -274,13 +282,12 @@ interface WsRpcCounter {
 async function preparePage(
   context: BrowserContext,
   origin: string,
-  pageErrors: string[],
+  browserLogs: BrowserLogCollector,
+  pageLabel: string,
 ): Promise<{ page: Page; wsCounter: WsRpcCounter }> {
   const page = await context.newPage();
   const sentFrames: string[] = [];
-  page.on("pageerror", (error) => {
-    pageErrors.push(error.message);
-  });
+  browserLogs.attachPage(page, pageLabel);
   page.on("websocket", (ws) => {
     ws.on("framesent", (frame) => {
       if (typeof frame.payload === "string") {
@@ -561,7 +568,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
   let daemon: ChildProcess | undefined;
   let client: DaemonClient;
   let browser: Browser | undefined;
-  const pageErrors: string[] = [];
+  const browserLogs = createBrowserLogCollector();
   const trackedHcPids = new Set<number>();
 
   let tmuxWorkspaceId: string;
@@ -614,7 +621,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       hasTouch: profile.hasTouch,
     });
     try {
-      const { page, wsCounter } = await preparePage(context, origin, pageErrors);
+      const { page, wsCounter } = await preparePage(context, origin, browserLogs, profile.name);
       await approvePluginIfPrompted(page);
       await openMuxOverview(page, "mob-ws");
       // Wait for both tmux and herdr-core workspaces + Needs you banner to settle.
@@ -1195,6 +1202,12 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       problems.push(`fake-claude processes survived teardown: ${fakeSurvivors.join(", ")}`);
     }
 
+    // Audit flushed daemon.log + daemon.out after daemon exit and before removing sandbox files.
+    if (paseoHome) {
+      const logViolations = await auditDaemonLogFiles({ paseoHome, daemonOutPath: daemonLog });
+      if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
+    }
+
     if (root) {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       if (existsSync(root)) problems.push(`sandbox ${root} was not removed`);
@@ -1233,8 +1246,18 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       hasTouch: true,
     });
     try {
-      const { page: desktopPage, wsCounter: desktopWs } = await preparePage(desktopContext, origin, pageErrors);
-      const { page: mobilePage, wsCounter: mobileWs } = await preparePage(mobileContext, origin, pageErrors);
+      const { page: desktopPage, wsCounter: desktopWs } = await preparePage(
+        desktopContext,
+        origin,
+        browserLogs,
+        "desktop-1440",
+      );
+      const { page: mobilePage, wsCounter: mobileWs } = await preparePage(
+        mobileContext,
+        origin,
+        browserLogs,
+        "mobile-dual-393",
+      );
       await approvePluginIfPrompted(desktopPage);
       await approvePluginIfPrompted(mobilePage);
 
@@ -1511,15 +1534,9 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
   }, 180_000);
 
   it("logged zero uncaught page errors or plugin runtime/schema failures across all mobile & dual-context sessions", async () => {
-    expect(pageErrors).toEqual([]);
-    const logs = await client.getPluginLogs(PLUGIN_ID);
-    expect(logs.some((entry) => entry.message.includes("Plugin ready"))).toBe(true);
-    const bad = logs.filter(
-      (entry) =>
-        entry.stream === "stderr" ||
-        /uncaught|unhandled|ZodError|TypeError|ReferenceError|SyntaxError|Plugin failed/i.test(entry.message),
-    );
-    expect(bad).toEqual([]);
+    browserLogs.assertClean();
+    assertPluginLogsClean(await client.getPluginLogs(PLUGIN_ID));
+    await assertDaemonLogClean({ paseoHome, daemonOutPath: daemonLog });
     expect([fakeClaudePaneId, approvalPaneId, piPaneId].every((id) => id.startsWith("tmux:%"))).toBe(true);
   }, 30_000);
 });

@@ -5,6 +5,7 @@ import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import { expandHome, suggestFolders } from "./folders.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { RestartError, restartAgent } from "./restart.js";
+import { paneClaims } from "./pane-claims.js";
 import { listPaneTargets } from "./backend/targets.js";
 import { BackendError } from "./backend/types.js";
 import { type AgentInfo, type PaneProcessIdentityResult, PaneProcessIdentityResultSchema, PaneListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema } from "./backend/protocol.js";
@@ -113,7 +114,11 @@ export function registerAgentRestartRpc(server: Pick<PluginServerContext, "handl
       // The overview hides a disabled adapter's restart; a stale row or a direct call must not bypass that.
       if (!(enabledFor?.(adapter.id) ?? true)) throw new Error(`${adapter.label} is turned off in the Mux plugin settings`);
       // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
-      return (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
+      // Freeze the old session synchronously on confirmed replacement PID so the client's immediate
+      // rebind does not race against the old session's 2s reconcile poll.
+      const restarted = await (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
+      paneClaims.freezeRestarted(terminalId, restarted.pid);
+      return restarted;
     });
     restartInFlight.set(terminalId, run);
     try {

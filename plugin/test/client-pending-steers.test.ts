@@ -176,6 +176,9 @@ function collectText(node: unknown): string[] {
 
 let mockProvider: string | null = "mux-pi";
 let mockArchivedAt: string | null = null;
+let mockAgentCwd: string | null = null;
+let mockAgentMetadata: Record<string, unknown> | undefined;
+let mockWorkspaceCwd: string | null = null;
 let mockSubscriptionSupported = true;
 let mockSubscriptionState: { status: "connecting" } | { status: "live" } | { status: "closed" } | { status: "error"; error: Error } = {
   status: "live",
@@ -273,12 +276,23 @@ vi.mock("react-native", () => ({
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: (
     _agentId: string,
-    selector?: (agent: { provider: string; archivedAt?: string | null }) => unknown,
+    selector?: (agent: {
+      provider: string;
+      archivedAt?: string | null;
+      cwd?: string | null;
+      metadata?: Record<string, unknown>;
+    }) => unknown,
   ) => {
     if (mockProvider === null) return null;
-    const snap = { provider: mockProvider, archivedAt: mockArchivedAt };
+    const snap = {
+      provider: mockProvider,
+      archivedAt: mockArchivedAt,
+      ...(mockAgentCwd !== null ? { cwd: mockAgentCwd } : {}),
+      ...(mockAgentMetadata ? { metadata: mockAgentMetadata } : {}),
+    };
     return selector ? selector(snap) : snap;
   },
+  useWorkspace: (_workspaceId: string) => (mockWorkspaceCwd !== null ? { cwd: mockWorkspaceCwd } : null),
   get useSubscription() {
     return mockSubscriptionSupported ? mockUseSubscription : undefined;
   },
@@ -372,6 +386,9 @@ function makePillProps(overrides: Record<string, unknown> = {}) {
 beforeEach(() => {
   mockProvider = "mux-pi";
   mockArchivedAt = null;
+  mockAgentCwd = null;
+  mockAgentMetadata = undefined;
+  mockWorkspaceCwd = null;
   mockSubscriptionSupported = true;
   mockSubscriptionState = { status: "live" };
   mockPaseoSupported = false;
@@ -1036,5 +1053,54 @@ describe("MuxPendingSteersPill", () => {
     } finally {
       unregisterLayout();
     }
+  });
+
+  it("resolves Open in terminal from useAgent metadata and cwd even when paseo.agents.ref lacks current()", async () => {
+    const { MuxPendingSteersPill } = await loadModule();
+    mockProvider = "mux-claude";
+    mockAgentCwd = "/Users/yue/work";
+    mockAgentMetadata = { mux: { version: 1, terminalId: "tmux:%7", harness: "claude" } };
+    mockPaseoSupported = true;
+    const terminalCreate = vi.fn(async () => ({ id: "term-hook-1" }));
+    const workspacesOpen = vi.fn(async () => ({
+      id: "ws-hook",
+      terminals: { create: terminalCreate },
+    }));
+    // Real Paseo 0.21.x `paseo.agents.ref()` exposes command methods, not `.current()`.
+    mockPaseo = {
+      agents: { ref: () => ({ refresh: vi.fn() }) },
+      workspaces: { open: workspacesOpen },
+    };
+
+    const openPopover = vi.fn();
+    const pill = createInstance(MuxPendingSteersPill, makePillProps({ agentId: "agent-hook", openPopover }));
+    renderInstance(pill);
+    subscriptionCalls[0]!.onEvent({
+      agentId: "agent-hook",
+      harness: "claude",
+      harnessLabel: "Claude Code",
+      terminalEditHint: null,
+      items: [{ id: "steer-hook-1", text: "queued via hook", queuedAt: "2026-12-12T00:00:00.000Z" }],
+    });
+    const pillTree = renderInstance(pill);
+    const pillEl = collectElements(pillTree, (el) => el.type === "ComposerPill")[0]!;
+    (pillEl.props!.onPress as () => void)();
+    const PopoverComponent = openPopover.mock.calls[0]![0] as (props: Record<string, unknown>) => unknown;
+
+    const popover = createInstance(PopoverComponent, {
+      agentId: "agent-hook",
+      workspaceId: "ws-hook",
+      theme: darkTheme,
+      host: { id: "local", label: "Local" },
+      layout: { compact: false, platform: "web" },
+      close: vi.fn(),
+      openScreen: vi.fn(),
+    });
+    const tree = renderInstance(popover);
+    const openBtn = collectElements(tree, (el) => el.type === "Pressable").find(
+      (el) => el.props?.accessibilityLabel === "Open in terminal",
+    );
+    expect(openBtn).toBeDefined();
+    expect(collectText(openBtn)).toContain("Open in terminal");
   });
 });

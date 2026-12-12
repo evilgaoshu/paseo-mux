@@ -40,6 +40,25 @@ import {
   muxWorkspaceCreateRpc,
   type OverviewAgent,
 } from "../shared/rpc.js";
+import {
+  assertDaemonLogClean,
+  assertPluginLogsClean,
+  auditDaemonLogFiles,
+  type DaemonLogGateOptions,
+  formatLogViolations,
+} from "./support/e2e-log-gate.js";
+
+const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
+  allowlist: [
+    {
+      id: "intentional_frozen_chat_write",
+      pattern:
+        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only; import the current native session separately to continue)).*$/,
+      reason:
+        "Test 7 intentionally sends a message to a frozen bound chat after foreground process replacement and asserts refusal.",
+    },
+  ],
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -564,6 +583,18 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         problems.push(`rex server survived teardown: ${rexSurvivors.join(", ")}`);
       }
 
+      // Audit flushed daemon.log + daemon.out after daemon exit and before removing sandbox files.
+      if (ctx.paseoHome) {
+        const logViolations = await auditDaemonLogFiles(
+          {
+            paseoHome: ctx.paseoHome,
+            daemonOutPath: ctx.daemonLog,
+          },
+          DAEMON_LOG_GATE_OPTIONS,
+        );
+        if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
+      }
+
       if (ctx.root) {
         await rm(ctx.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
         if (existsSync(ctx.root)) problems.push(`sandbox ${ctx.root} was not removed`);
@@ -961,6 +992,11 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(eventsAfterFreeze.filter((e) => e.event === "prompt_received" && e.text === forbiddenText)).toEqual([]);
       expect(eventsAfterFreeze.filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
     }, 60_000);
+
+    it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {
+      assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));
+      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, DAEMON_LOG_GATE_OPTIONS);
+    }, 30_000);
   });
 }
 

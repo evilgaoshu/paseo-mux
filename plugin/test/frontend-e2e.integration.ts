@@ -15,7 +15,7 @@
  */
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, openSync, readdirSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -26,8 +26,19 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import { type Browser, type BrowserContext, chromium, type Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
+import { MUX_BIND_OPTION } from "../shared/model.js";
+import { muxPendingSteersRpc } from "../shared/pending-steers.js";
 import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
 import { UPSTREAM_BASELINES } from "../server/compat.js";
+import {
+  assertDaemonLogClean,
+  assertPluginLogsClean,
+  auditDaemonLogFiles,
+  type BrowserLogCollector,
+  createBrowserLogCollector,
+  type DaemonLogGateOptions,
+  formatLogViolations,
+} from "./support/e2e-log-gate.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,10 +47,21 @@ type DaemonClient = ReturnType<typeof createHostClient>;
 const PLUGIN_ID = "paseo-mux";
 const SETTINGS_ID = "mux-connection";
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const FAKE_CLAUDE_SRC = join(PLUGIN_DIR, "test", "support", "fake-claude.cjs");
 const TRUST_FIXTURE_PATH = join(PLUGIN_DIR, "test", "fixtures", "tui", "claude", "trust-prompt-allow.00-initial.screen.txt");
 const SCREENSHOT_DIR = resolve(
   process.env.PASEO_MUX_E2E_SCREENSHOT_DIR?.trim() || join(PLUGIN_DIR, "test-results", "e2e-frontend-screenshots"),
 );
+const FRONTEND_DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
+  allowlist: [
+    {
+      id: "intentional_nonexistent_folder_toast_test",
+      pattern: /Error handling message.*does-not-exist-e2e is not an existing folder/,
+      reason:
+        "Intentional negative test submits a non-existent folder in NewSheet to verify user-visible error toasts strip requestType=/code=handler_error.",
+    },
+  ],
+};
 const PINNED_PASEO_VERSION = process.env.PASEO_MUX_E2E_PASEO_VERSION?.trim() || UPSTREAM_BASELINES.paseo.version;
 const PASEO_BIN = process.env.PASEO_MUX_E2E_PASEO_BIN?.trim() || "paseo";
 const STRICT_VERSION = process.env.PASEO_MUX_E2E_STRICT_VERSION === "1";
@@ -134,7 +156,7 @@ if (!runnable && REQUIRED) {
 }
 
 /** Env prefixes and names that could point the daemon, backends, or agent stubs at real user state. */
-const LEAKY_ENV_PREFIXES = ["PASEO_", "HC_", "HERDR_", "REX_", "TMUX", "CLAUDE_CODE_", "ANTIGRAVITY_"];
+const LEAKY_ENV_PREFIXES = ["PASEO_", "HC_", "HERDR_", "REX_", "TMUX", "CLAUDE_CODE_", "ANTIGRAVITY_", "FAKE_CLAUDE_"];
 const LEAKY_ENV_NAMES = [
   "CLAUDE_CONFIG_DIR",
   "CODEX_HOME",
@@ -143,7 +165,14 @@ const LEAKY_ENV_NAMES = [
   "ANTHROPIC_MODEL",
 ];
 
-function buildSandboxEnv(root: string, paseoHome: string, port: number, binDir: string): NodeJS.ProcessEnv {
+function buildSandboxEnv(
+  root: string,
+  paseoHome: string,
+  port: number,
+  binDir: string,
+  eventLogPath: string,
+  gateDir: string,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (LEAKY_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) || LEAKY_ENV_NAMES.includes(key)) continue;
@@ -169,6 +198,10 @@ function buildSandboxEnv(root: string, paseoHome: string, port: number, binDir: 
     XDG_CACHE_HOME: join(root, "k"),
     TMUX_TMPDIR: root,
     HC_SESSION: "s",
+    FAKE_CLAUDE_EVENT_LOG: eventLogPath,
+    FAKE_CLAUDE_GATE_DIR: gateDir,
+    FAKE_CLAUDE_TURN_MS: "250",
+    FAKE_CLAUDE_STEER_DRAIN_MS: "400",
   };
 }
 
@@ -220,15 +253,94 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+interface FakeClaudeEvent {
+  ts: string;
+  pid: number;
+  sessionId: string;
+  event: string;
+  text?: string;
+  reason?: string;
+  signal?: string;
+  oldSessionId?: string | null;
+  newSessionId?: string;
+}
+
+async function readFakeClaudeEvents(eventLogPath: string): Promise<FakeClaudeEvent[]> {
+  if (!existsSync(eventLogPath)) return [];
+  const raw = await readFile(eventLogPath, "utf8").catch(() => "");
+  const out: FakeClaudeEvent[] = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      out.push(JSON.parse(trimmed) as FakeClaudeEvent);
+    } catch {
+      // Ignore partial line during concurrent append.
+    }
+  }
+  return out;
+}
+
+function extractAgentStatus(snapshot: unknown): string | undefined {
+  const rec = snapshot as { agent?: { status?: string }; status?: string } | null;
+  return rec?.agent?.status ?? rec?.status;
+}
+
+function extractTimelineTexts(payload: unknown): Array<{ type: string; text: string }> {
+  const entries = (payload as { entries?: Array<{ item?: { type?: string; text?: string } }> })?.entries ?? [];
+  const items: Array<{ type: string; text: string }> = [];
+  for (const entry of entries) {
+    const item = entry?.item;
+    if (item && typeof item.type === "string" && typeof item.text === "string") {
+      items.push({ type: item.type, text: item.text });
+    }
+  }
+  return items;
+}
+
 async function readPageText(page: Page): Promise<string> {
   return await page.evaluate<string>("document.body ? document.body.innerText : ''");
 }
 
-async function preparePage(context: BrowserContext, origin: string, pageErrors: string[]): Promise<Page> {
+async function readObservedAlerts(page: Page): Promise<string[]> {
+  return await page.evaluate<string[]>("Array.isArray(window.__pmxObservedAlerts) ? [...window.__pmxObservedAlerts] : []");
+}
+
+const OBSERVE_ALERTS_INIT_SCRIPT = `(() => {
+  const recorded = [];
+  window.__pmxObservedAlerts = recorded;
+  const recordNode = (el) => {
+    if (!el || typeof el.innerText !== "string") return;
+    const text = el.innerText.replace(/\\s+/g, " ").trim();
+    if (!text) return;
+    if (recorded[recorded.length - 1] !== text) recorded.push(text);
+  };
+  const scan = () => {
+    for (const el of document.querySelectorAll("[data-testid='app-toast'], [role='alert']")) {
+      recordNode(el);
+    }
+  };
+  const attach = () => {
+    if (!document.documentElement) return;
+    scan();
+    const obs = new MutationObserver(() => scan());
+    obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", attach, { once: true });
+  } else {
+    attach();
+  }
+})();`;
+
+async function preparePage(
+  context: BrowserContext,
+  origin: string,
+  browserLogs: BrowserLogCollector,
+  label: string,
+): Promise<Page> {
   const page = await context.newPage();
-  page.on("pageerror", (error) => {
-    pageErrors.push(error.message);
-  });
+  browserLogs.attachPage(page, label);
   // Hard guardrail: block any attempt to reach a developer's default Paseo daemon on :6767.
   await page.route(/:(6767)\b/, (route) => route.abort());
   await page.routeWebSocket(/:(6767)\b/, async (ws) => {
@@ -240,6 +352,7 @@ async function preparePage(context: BrowserContext, origin: string, pageErrors: 
       storage.setItem("@paseo:onboarding", JSON.stringify({ completedAt: new Date(0).toISOString() }));
     }
   });
+  await page.addInitScript(OBSERVE_ALERTS_INIT_SCRIPT);
   await page.goto(origin, { waitUntil: "domcontentloaded" });
   return page;
 }
@@ -282,7 +395,12 @@ async function openMuxOverview(page: Page, expectedWorkspaceLabel: string): Prom
       }
     }
   }
-  await page.getByText(expectedWorkspaceLabel, { exact: false }).first().waitFor({ state: "visible", timeout: 20_000 });
+  await page.locator("input[aria-label='Search panes']:visible").first().waitFor({ state: "visible", timeout: 20_000 });
+  await waitFor(
+    `Mux overview showing ${expectedWorkspaceLabel}`,
+    async () => ((await readPageText(page)).includes(expectedWorkspaceLabel) ? true : undefined),
+    20_000,
+  );
 }
 
 interface ActionButtonGeometry {
@@ -307,6 +425,11 @@ describe.skipIf(!runnable)("real Paseo frontend Playwright E2E (test:e2e:fronten
   let root: string;
   let paseoHome: string;
   let workDir: string;
+  let mergedDir: string;
+  let binDir: string;
+  let claudeBin: string;
+  let eventLogPath: string;
+  let gateDir: string;
   let daemonLog: string;
   let env: NodeJS.ProcessEnv;
   let port: number;
@@ -316,16 +439,19 @@ describe.skipIf(!runnable)("real Paseo frontend Playwright E2E (test:e2e:fronten
   let browser: Browser | undefined;
   let desktopContext: BrowserContext | undefined;
   let desktopPage: Page;
-  const pageErrors: string[] = [];
+  const browserLogs = createBrowserLogCollector();
   const trackedHcPids = new Set<number>();
 
   let tmuxWorkspaceId: string;
+  let paseoWorkspaceId: string | undefined;
   let agyPaneId: string;
   let piPaneId: string;
   let claudeTrustPaneId: string;
   let shellPaneId: string;
+  let fakeClaudePaneId = "";
   let agyAgentId: string;
   let trustAgentId: string;
+  let fakeClaudeAgentId = "";
 
   const invoke = (method: string, input: unknown) => client.invokePluginRpc(PLUGIN_ID, method, input);
   const call = async <I extends ZodType, O extends ZodType>(contract: PluginRpcContract<I, O>, input: z.input<I>): Promise<z.output<O>> =>
@@ -369,13 +495,18 @@ describe.skipIf(!runnable)("real Paseo frontend Playwright E2E (test:e2e:fronten
     root = await realpath(await mkdtemp("/tmp/pmx-fe-"));
     paseoHome = join(root, "paseo");
     workDir = join(root, "work");
-    const binDir = join(root, "bin");
+    mergedDir = join(root, "merged");
+    binDir = join(root, "bin");
+    eventLogPath = join(root, "events.jsonl");
+    gateDir = join(root, "gates");
     daemonLog = join(root, "daemon.out");
 
     for (const dir of [
       paseoHome,
       workDir,
+      mergedDir,
       binDir,
+      gateDir,
       join(root, "h", ".codex"),
       join(root, "h", ".claude"),
       join(root, "r"),
@@ -433,9 +564,17 @@ esac
     );
     chmodSync(agyStub, 0o755);
 
+    // Deterministic zero-LLM `claude` stub (`fake-claude.cjs`) for desktop steer & in-place restart loops (#192).
+    const nodeLink = join(binDir, "node");
+    await symlink(process.execPath, nodeLink);
+    const fakeClaudeSource = await readFile(FAKE_CLAUDE_SRC, "utf8");
+    claudeBin = join(binDir, "claude");
+    await writeFile(claudeBin, `#!${nodeLink}\n${fakeClaudeSource}`, "utf8");
+    await chmod(claudeBin, 0o755);
+
     port = await allocateFreePort();
     origin = `http://127.0.0.1:${port}`;
-    env = buildSandboxEnv(root, paseoHome, port, binDir);
+    env = buildSandboxEnv(root, paseoHome, port, binDir, eventLogPath, gateDir);
 
     await writeFile(
       join(paseoHome, "config.json"),
@@ -575,6 +714,7 @@ esac
       providerOptions: { muxBind: { terminalId: agyPaneId } },
     });
     agyAgentId = agyAgent.id;
+    paseoWorkspaceId = agyAgent.workspaceId;
     const trustAgent = await client.createAgent({
       provider: "mux-claude",
       cwd: workDir,
@@ -590,11 +730,14 @@ esac
       args: ["--no-sandbox"],
     });
     desktopContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    desktopPage = await preparePage(desktopContext, origin, pageErrors);
+    desktopPage = await preparePage(desktopContext, origin, browserLogs, "desktop-1280");
   }, 180_000);
 
   afterAll(async () => {
     const problems: string[] = [];
+    const fakePids = eventLogPath
+      ? new Set((await readFakeClaudeEvents(eventLogPath)).map((e) => e.pid).filter((p) => p > 0))
+      : new Set<number>();
     await desktopContext?.close().catch(() => {});
     await browser?.close().catch(() => {});
     await client?.close().catch(() => {});
@@ -630,6 +773,34 @@ esac
             // Already exited.
           }
         }
+      }
+    }
+
+    if (fakePids.size > 0) {
+      const fakeDeadline = Date.now() + 3_000;
+      while ([...fakePids].some(pidAlive) && Date.now() < fakeDeadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const fakeSurvivors = [...fakePids].filter(pidAlive);
+      for (const pid of fakeSurvivors) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      if (fakeSurvivors.length > 0) {
+        problems.push(`fake-claude processes survived teardown: ${fakeSurvivors.join(", ")}`);
+      }
+    }
+
+    if (paseoHome) {
+      const logViolations = await auditDaemonLogFiles(
+        { paseoHome, daemonOutPath: daemonLog },
+        FRONTEND_DAEMON_LOG_GATE_OPTIONS,
+      );
+      if (logViolations.length > 0) {
+        problems.push(formatLogViolations(logViolations));
       }
     }
 
@@ -964,7 +1135,7 @@ esac
     // Dedicated fresh 390×844 BrowserContext so compact layout mounts cleanly from initial render.
     const mobileContext = await browser!.newContext({ viewport: { width: 390, height: 844 } });
     try {
-      const mobilePage = await preparePage(mobileContext, origin, pageErrors);
+      const mobilePage = await preparePage(mobileContext, origin, browserLogs, "mobile-390");
       await approvePluginIfPrompted(mobilePage);
 
       // Open the mobile sidebar drawer and verify both Mux attention badges render cleanly before entering Mux overview (#194).
@@ -1108,16 +1279,408 @@ esac
     }
   }, 90_000);
 
-  it("logged zero uncaught page errors or plugin runtime/schema failures", async () => {
-    expect(pageErrors).toEqual([]);
-    const logs = await client.getPluginLogs(PLUGIN_ID);
-    expect(logs.some((entry) => entry.message.includes("Plugin ready"))).toBe(true);
-    const bad = logs.filter(
-      (entry) =>
-        entry.stream === "stderr" ||
-        /uncaught|unhandled|ZodError|TypeError|ReferenceError|SyntaxError|Plugin failed/i.test(entry.message),
+  it("sends a steer via Send and steer on a working pane and renders Queued (1) pill + PendingSteersPopover (Issue #192)", async () => {
+    const createdPane = await call(muxPaneCreateRpc, { workspaceId: tmuxWorkspaceId });
+    fakeClaudePaneId = createdPane.terminalId;
+    const rawPane = fakeClaudePaneId.slice("tmux:".length);
+    await tmux(["select-pane", "-t", rawPane, "-T", "E2E Steer Claude"]);
+    // Prepend sandbox `binDir` inside this pane's shell so macOS `/etc/profile` (`path_helper`)
+    // cannot reorder host `/opt/homebrew/bin/claude` ahead of our deterministic `fake-claude.cjs`
+    // when `mux.agent.restart` later invokes bare `claude --resume <id>` in this pane.
+    await tmux(["send-keys", "-t", rawPane, `export PATH="${binDir}:$PATH"; cd "${workDir}" && "${claudeBin}"`, "Enter"]);
+
+    await waitFor(
+      "fake-claude pane detected as idle claude in mux.overview",
+      async () => {
+        const overview = await call(muxOverviewRpc, {});
+        const agents = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
+        const fake = agents.find(
+          (a) => a.terminalId === fakeClaudePaneId && a.kind === "claude" && (a.status === "idle" || a.status === "done"),
+        );
+        return fake ? true : undefined;
+      },
+      25_000,
     );
-    expect(bad).toEqual([]);
+
+    const bound = await client.createAgent({
+      provider: "mux-claude",
+      cwd: workDir,
+      workspaceId: paseoWorkspaceId,
+      title: "E2E Steer Claude",
+      providerOptions: { [MUX_BIND_OPTION]: { terminalId: fakeClaudePaneId, paneId: fakeClaudePaneId } },
+    });
+    fakeClaudeAgentId = bound.id;
+
+    // Navigate desktop page to the bound `E2E Steer Claude` chat tab.
+    const wsRow = desktopPage.getByTestId("sidebar-project-workspace-list-scroll").getByText("work", { exact: true }).last();
+    await wsRow.waitFor({ state: "visible", timeout: 15_000 });
+    await wsRow.click();
+    const steerTab = desktopPage.getByTestId(`workspace-tab-agent_${fakeClaudeAgentId}`);
+    await steerTab.waitFor({ state: "visible", timeout: 15_000 });
+    await steerTab.click();
+    await desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().waitFor({ state: "visible", timeout: 15_000 });
+
+    const gateName = "fe-desktop-steer";
+    const primaryPrompt = `HOLD:${gateName} desktop-primary-turn`;
+    const steerPrompt = "desktop-steer-followup";
+    const startedFile = join(gateDir, `${gateName}.started`);
+    const releaseFile = join(gateDir, `${gateName}.release`);
+    let holdSent = false;
+    let steerClicked = false;
+
+    try {
+      holdSent = true;
+      await client.sendMessage(fakeClaudeAgentId, primaryPrompt, { messageId: "fe-desktop-hold-1" });
+      await waitFor("desktop held turn started", () => (existsSync(startedFile) ? true : undefined), 20_000);
+      await waitFor(
+        "desktop fake-claude agent running",
+        async () => (extractAgentStatus(await client.fetchAgent(fakeClaudeAgentId)) === "running" ? true : undefined),
+        15_000,
+      );
+
+      // Type follow-up into the desktop composer and click the real Paseo `Send and steer` button.
+      const composer = desktopPage.locator("textarea:visible").first();
+      await composer.waitFor({ state: "visible", timeout: 15_000 });
+      await composer.click();
+      await composer.fill(steerPrompt);
+
+      const sendAndSteerBtn = desktopPage.getByRole("button", { name: "Send and steer", exact: true }).first();
+      await sendAndSteerBtn.waitFor({ state: "visible", timeout: 15_000 });
+      steerClicked = true;
+      await sendAndSteerBtn.click();
+
+      await waitFor(
+        "backend pending steer present after clicking Send and steer",
+        async () => {
+          const snap = await call(muxPendingSteersRpc, { agentId: fakeClaudeAgentId });
+          return snap.items.some((item) => item.text === steerPrompt) ? snap : undefined;
+        },
+        15_000,
+      );
+
+      const queuedPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-pending-steers']:visible").first();
+      await queuedPill.waitFor({ state: "visible", timeout: 15_000 });
+      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+      expect((await queuedPill.innerText()).trim()).toBe("Queued (1)");
+
+      await queuedPill.click();
+      await desktopPage.getByText("Queued in Claude Code (1)", { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
+      await desktopPage.getByText(steerPrompt, { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
+      await desktopPage.getByRole("button", { name: "Copy queued message #1", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+      await desktopPage.getByRole("button", { name: "Open in terminal", exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+      const popoverPageText = await readPageText(desktopPage);
+      expect(popoverPageText).toContain("#1");
+      expect(popoverPageText).toContain("Tip: Set Paseo Settings → Send behavior to Queue");
+
+      await desktopPage.keyboard.press("Escape");
+      await desktopPage.getByText("Queued in Claude Code (1)", { exact: false }).first().waitFor({ state: "detached", timeout: 10_000 });
+    } finally {
+      const backdrop = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-pending-steers-popover-backdrop']").first();
+      if (await backdrop.isVisible().catch(() => false)) {
+        await backdrop.click({ force: true }).catch(() => desktopPage.keyboard.press("Escape").catch(() => {}));
+      }
+      if (holdSent) {
+        await writeFile(releaseFile, "go\n", "utf8").catch(() => {});
+        if (steerClicked) {
+          await waitFor(
+            "desktop steer drained and agent idle",
+            async () => {
+              const tl = await client.fetchAgentTimeline(fakeClaudeAgentId);
+              const hasSteerReply = extractTimelineTexts(tl).some((t) => t.text.includes(`echo: ${steerPrompt}`));
+              if (!hasSteerReply) return undefined;
+              return extractAgentStatus(await client.fetchAgent(fakeClaudeAgentId)) === "idle" ? true : undefined;
+            },
+            25_000,
+          );
+          await desktopPage
+            .locator("[data-testid='plugin-composer-pill-paseo-mux-mux-pending-steers']:visible")
+            .waitFor({ state: "detached", timeout: 15_000 });
+        }
+      }
+    }
+  }, 90_000);
+
+  it("restarts a bound agent in place from PaneSheet Restart agent and keeps the chat bound (Issue #192)", async () => {
+    const initialEvents = await readFakeClaudeEvents(eventLogPath);
+    // Use the latest startup event (from the `E2E Steer Claude` pane launched in the previous test, not any earlier cold-start probe).
+    const startupEvent = [...initialEvents].reverse().find((e) => e.event === "session_init" && e.reason === "startup");
+    expect(startupEvent).toBeDefined();
+    const pidBefore = startupEvent!.pid;
+    const sessionIdBefore = startupEvent!.newSessionId ?? startupEvent!.sessionId;
+
+    const listTmuxPaneIds = async () => {
+      const { stdout } = await tmux(["list-panes", "-a", "-F", "#{pane_id}"]);
+      return stdout
+        .trim()
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+    };
+    const panesBefore = await listTmuxPaneIds();
+
+    // Open Mux Overview, force a fresh overview read so `E2E Steer Claude` carries its bound `paseoAgentId`
+    // (rather than a stale cached snapshot from before `client.createAgent` ran in the previous test), and open PaneSheet.
+    await openMuxOverview(desktopPage, "e2e-ws");
+    const refreshBeforeRestart = desktopPage
+      .locator("button[aria-label='Refresh']:visible, [role='button'][aria-label='Refresh']:visible")
+      .first();
+    if (await refreshBeforeRestart.isVisible().catch(() => false)) {
+      await refreshBeforeRestart.click();
+    }
+    const moreSteerBtn = desktopPage
+      .locator("button[aria-label='More for E2E Steer Claude']:visible, [role='button'][aria-label='More for E2E Steer Claude']:visible")
+      .first();
+    await moreSteerBtn.waitFor({ state: "visible", timeout: 15_000 });
+    await moreSteerBtn.click();
+
+    const paneDialog = desktopPage.locator("[role='dialog']").first();
+    await paneDialog.waitFor({ state: "visible", timeout: 10_000 });
+    // `Open chat` (vs `Attach a chat`) proves PaneSheet has hydrated the bound `paseoAgentId` before we trigger Restart.
+    await paneDialog.locator("button, [role='button']").filter({ hasText: /^Open chat$/ }).first().waitFor({ state: "visible", timeout: 15_000 });
+    const restartTrigger = paneDialog.locator("button, [role='button']").filter({ hasText: /^Restart agent$/ }).first();
+    await restartTrigger.waitFor({ state: "visible", timeout: 10_000 });
+    await restartTrigger.click();
+
+    await paneDialog.getByText("Restart E2E Steer Claude?", { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
+    const confirmRestartBtn = paneDialog.locator("button, [role='button']").filter({ hasText: /^Restart$/ }).last();
+    await confirmRestartBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await confirmRestartBtn.click();
+
+    // Wait for old process to exit via SIGTERM and a new process to start with `--resume <sessionIdBefore>`.
+    const resumedEvent = await waitFor(
+      "fake-claude SIGTERM + resumed session_init with new PID",
+      async () => {
+        const events = await readFakeClaudeEvents(eventLogPath);
+        const sawSigterm = events.some((e) => e.event === "signal" && e.signal === "SIGTERM" && e.pid === pidBefore);
+        const resumed = events.find(
+          (e) => e.event === "session_init" && e.reason === "resume" && e.pid !== pidBefore && (e.newSessionId ?? e.sessionId) === sessionIdBefore,
+        );
+        if (sawSigterm && resumed) return resumed;
+        throw new Error(
+          `sawSigterm=${String(sawSigterm)} resumed=${String(Boolean(resumed))} pidBefore=${pidBefore} sessionIdBefore=${sessionIdBefore} events=${JSON.stringify(events)}`,
+        );
+      },
+      30_000,
+    );
+    const pidAfter = resumedEvent.pid;
+    expect(pidAfter).not.toBe(pidBefore);
+
+    // Strictly in-place restart: exact same pane set, zero extra tmux panes spawned.
+    expect(await listTmuxPaneIds()).toEqual(panesBefore);
+
+    // PaneSheet rebinds a live chat on the same pane, archives the frozen old chat, and opens the live chat.
+    const reboundAgentId = await waitFor(
+      "restarted pane bound to an active Paseo chat in mux.overview",
+      async () => {
+        const overview = await call(muxOverviewRpc, {});
+        const row = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === fakeClaudePaneId);
+        if (row?.paseoAgentId && row.paseoAgentId !== fakeClaudeAgentId) return row.paseoAgentId;
+        const alerts = await readObservedAlerts(desktopPage).catch(() => []);
+        throw new Error(
+          `oldAgentId=${fakeClaudeAgentId} row=${JSON.stringify(row ? { terminalId: row.terminalId, kind: row.kind, status: row.status, paseoAgentId: row.paseoAgentId, inputMode: row.inputMode } : null)} alerts=${JSON.stringify(alerts.slice(-5))}`,
+        );
+      },
+      25_000,
+    );
+    fakeClaudeAgentId = reboundAgentId;
+
+    await waitFor(
+      "rebound chat tab selected after PaneSheet restart",
+      async () => {
+        const selected = await desktopPage
+          .getByTestId(`workspace-tab-agent_${reboundAgentId}`)
+          .getAttribute("aria-selected")
+          .catch(() => null);
+        return selected === "true" ? true : undefined;
+      },
+      20_000,
+    );
+
+    // Send a follow-up message through the active chat composer and confirm the NEW process handles it.
+    const followUp = "after-restart-followup";
+    const composer = desktopPage.locator("textarea:visible").first();
+    await composer.waitFor({ state: "visible", timeout: 15_000 });
+    await composer.click();
+    await composer.fill(followUp);
+    const sendBtn = desktopPage.getByRole("button", { name: "Send message", exact: true }).first();
+    await sendBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await sendBtn.click();
+
+    await waitFor(
+      "new PID received follow-up prompt and completed turn",
+      async () => {
+        const events = await readFakeClaudeEvents(eventLogPath);
+        const handledByNewPid = events.some((e) => e.event === "prompt_received" && e.pid === pidAfter && e.text === followUp);
+        if (!handledByNewPid) return undefined;
+        const tl = await client.fetchAgentTimeline(reboundAgentId);
+        const hasReply = extractTimelineTexts(tl).some((t) => t.text.includes(`echo: ${followUp}`));
+        if (!hasReply) return undefined;
+        return extractAgentStatus(await client.fetchAgent(reboundAgentId)) === "idle" ? true : undefined;
+      },
+      25_000,
+    );
+  }, 90_000);
+
+  it("opens a pane in the right workspace/dir from group header + and prefills merged project groups (Issue #192, #239)", async () => {
+    // --- Part C1: Single-workspace group header `+` (`mux.pane.create`) ---
+    await openMuxOverview(desktopPage, "e2e-ws");
+    const overviewBeforeSingle = await call(muxOverviewRpc, {});
+    const singleWsBefore = overviewBeforeSingle.workspaces.find((w) => w.workspaceId === tmuxWorkspaceId);
+    expect(singleWsBefore).toBeDefined();
+    const existingSingleIds = new Set(singleWsBefore!.tabs.flatMap((t) => t.agents.map((a) => a.terminalId)));
+
+    const singlePlusBtn = desktopPage
+      .locator("button[aria-label='New in e2e-ws']:visible, [role='button'][aria-label='New in e2e-ws']:visible")
+      .first();
+    await singlePlusBtn.waitFor({ state: "visible", timeout: 15_000 });
+    await singlePlusBtn.click();
+
+    const singleDialog = desktopPage.locator("[role='dialog']").first();
+    try {
+      await singleDialog.waitFor({ state: "visible", timeout: 10_000 });
+      // NewSheet displays the selected workspace's cwd directly underneath the workspace chips.
+      await singleDialog.getByText(workDir, { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
+
+      await singleDialog.locator("button, [role='button']").filter({ hasText: /^Terminal$/ }).first().click();
+      const openInSingleBtn = singleDialog.locator("button, [role='button']").filter({ hasText: /^Open terminal in e2e-ws$/ }).first();
+      await openInSingleBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await openInSingleBtn.click();
+      await singleDialog.waitFor({ state: "detached", timeout: 15_000 });
+    } finally {
+      if (await singleDialog.isVisible().catch(() => false)) {
+        await desktopPage.keyboard.press("Escape").catch(() => {});
+        await singleDialog.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+      }
+    }
+    await desktopPage.locator(".xterm:visible, .xterm-screen:visible, .xterm-rows:visible").first().waitFor({ state: "visible", timeout: 20_000 });
+
+    const createdSinglePane = await waitFor(
+      "new pane created in e2e-ws workspace via group header +",
+      async () => {
+        const ov = await call(muxOverviewRpc, {});
+        const ws = ov.workspaces.find((w) => w.workspaceId === tmuxWorkspaceId);
+        const added = ws?.tabs.flatMap((t) => t.agents).find((a) => !existingSingleIds.has(a.terminalId));
+        return added ?? undefined;
+      },
+      15_000,
+    );
+    expect(createdSinglePane.cwd).toBe(workDir);
+
+    // --- Part C2: Merged multi-backend Project group header `+` prefill (#239) ---
+    await call(muxWorkspaceCreateRpc, { cwd: mergedDir, label: "merged-proj", backend: "tmux" });
+    await call(muxWorkspaceCreateRpc, { cwd: mergedDir, label: "merged-proj", backend: "herdr-core" });
+    const countMergedPanes = async () => {
+      const ov = await call(muxOverviewRpc, {});
+      return ov.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).filter((a) => a.cwd === mergedDir).length;
+    };
+    const mergedPanesBefore = await waitFor(
+      "both merged-proj workspaces visible in mux.overview",
+      async () => {
+        const count = await countMergedPanes();
+        return count >= 2 ? count : undefined;
+      },
+      15_000,
+    );
+
+    await openMuxOverview(desktopPage, "e2e-ws");
+    const refreshBtn = desktopPage.locator("button[aria-label='Refresh']:visible, [role='button'][aria-label='Refresh']:visible").first();
+    if (await refreshBtn.isVisible().catch(() => false)) {
+      await refreshBtn.click();
+    }
+    const mergedPlusBtn = desktopPage
+      .locator("button[aria-label='New in merged-proj']:visible, [role='button'][aria-label='New in merged-proj']:visible")
+      .first();
+    await mergedPlusBtn.waitFor({ state: "visible", timeout: 20_000 });
+    await mergedPlusBtn.click();
+
+    const mergedDialog = desktopPage.locator("[role='dialog']").first();
+    try {
+      await mergedDialog.waitFor({ state: "visible", timeout: 10_000 });
+
+      // PR #239: merged group sharing one local directory prefills `New folder…` (the `Folder` field only
+      // renders when `where.kind === "folder"`) with that directory and exposes Backend choices.
+      const folderInput = mergedDialog.getByLabel("Folder", { exact: true });
+      await folderInput.waitFor({ state: "visible", timeout: 10_000 });
+      expect(await folderInput.inputValue()).toBe(mergedDir);
+      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+      const mergedDialogText = await mergedDialog.innerText();
+      expect(mergedDialogText).toContain("Auto");
+      expect(mergedDialogText).toContain("herdr-core");
+      expect(mergedDialogText).toContain("tmux");
+
+      await mergedDialog.locator("button, [role='button']").filter({ hasText: /^Terminal$/ }).first().click();
+      await mergedDialog.locator("button, [role='button']").filter({ hasText: /^tmux$/ }).first().click();
+      const openMergedBtn = mergedDialog.locator("button, [role='button']").filter({ hasText: /^Open terminal in / }).first();
+      await openMergedBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await openMergedBtn.click();
+      await mergedDialog.waitFor({ state: "detached", timeout: 15_000 });
+    } finally {
+      if (await mergedDialog.isVisible().catch(() => false)) {
+        await desktopPage.keyboard.press("Escape").catch(() => {});
+        await mergedDialog.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+      }
+    }
+    await desktopPage.locator(".xterm:visible, .xterm-screen:visible, .xterm-rows:visible").first().waitFor({ state: "visible", timeout: 20_000 });
+
+    await waitFor(
+      "new pane opened in mergedDir from merged-group + prefill",
+      async () => ((await countMergedPanes()) >= mergedPanesBefore + 1 ? true : undefined),
+      15_000,
+    );
+  }, 90_000);
+
+  it("never leaks requestType= or code=handler_error in user-visible error toasts or alerts (Issue #192)", async () => {
+    await openMuxOverview(desktopPage, "e2e-ws");
+    await desktopPage.locator("button:visible, [role='button']:visible").filter({ hasText: /^\+\s*New$/ }).first().click();
+    const dialog = desktopPage.locator("[role='dialog']").first();
+    await dialog.waitFor({ state: "visible", timeout: 10_000 });
+
+    await dialog.locator("button, [role='button']").filter({ hasText: /^Terminal$/ }).first().click();
+    await dialog.locator("button, [role='button']").filter({ hasText: /^New folder…$/ }).first().click();
+    const badFolder = join(root, "does-not-exist-e2e");
+    const folderInput = dialog.getByLabel("Folder", { exact: true });
+    await folderInput.waitFor({ state: "visible", timeout: 10_000 });
+    await folderInput.fill(badFolder);
+
+    const submitBtn = dialog.locator("button, [role='button']").filter({ hasText: /^Open terminal in / }).first();
+    await submitBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await submitBtn.click();
+
+    // Server `mux.workspace.create` throws `<badFolder> is not an existing folder` via `plugin.rpc.invoke.request` (`handler_error`).
+    const toastText = await waitFor(
+      "human-readable error toast for non-existent folder",
+      async () => {
+        const toast = desktopPage.locator("[data-testid='app-toast']").first();
+        if (!(await toast.isVisible().catch(() => false))) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = (await toast.innerText()).replace(/\s+/g, " ").trim();
+        return text.includes("is not an existing folder") ? text : undefined;
+      },
+      15_000,
+    );
+    expect(toastText).toContain("is not an existing folder");
+    expect(toastText).not.toMatch(/requestType=|code=handler_error/i);
+
+    const dialogAlertTexts = await dialog.locator("[role='alert']").allInnerTexts();
+    expect(dialogAlertTexts.some((t) => t.includes("is not an existing folder"))).toBe(true);
+    for (const alertText of dialogAlertTexts) {
+      expect(alertText).not.toMatch(/requestType=|code=handler_error/i);
+    }
+
+    await desktopPage.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached", timeout: 10_000 });
+
+    const observedAlerts = await readObservedAlerts(desktopPage);
+    expect(observedAlerts.some((text) => text.includes("is not an existing folder"))).toBe(true);
+    for (const text of observedAlerts) {
+      expect(text, `leaked RPC protocol metadata in alert/toast: ${text}`).not.toMatch(/requestType=|code=handler_error/i);
+    }
+  }, 60_000);
+
+  it("logged zero uncaught page errors, browser console violations, or daemon/plugin runtime failures", async () => {
+    browserLogs.assertClean();
+    assertPluginLogsClean(await client.getPluginLogs(PLUGIN_ID));
+    await assertDaemonLogClean({ paseoHome, daemonOutPath: daemonLog }, FRONTEND_DAEMON_LOG_GATE_OPTIONS);
     // Sanity-check every pane ID we set up was referenced.
     expect([agyPaneId, piPaneId, claudeTrustPaneId, shellPaneId].every((id) => id.startsWith("tmux:%"))).toBe(true);
   }, 30_000);

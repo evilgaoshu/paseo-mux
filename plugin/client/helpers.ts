@@ -331,9 +331,28 @@ export function statusFilterIconTone(filter: PaneFilter): StatusTone | null {
   }
 }
 
+const RPC_ERROR_META_SUFFIX = /(?:^|\s+)(?:requestType|code)=\S+(?:\s+(?:requestType|code)=\S+)*$/;
+
+function cleanErrorText(raw: string): string {
+  return raw.replace(RPC_ERROR_META_SUFFIX, "").trim();
+}
+
 export function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message;
-  if (typeof error === "string" && error) return error;
+  if (typeof error === "object" && error !== null && "userMessage" in error) {
+    const userMessage = (error as { userMessage?: unknown }).userMessage;
+    if (typeof userMessage === "string") {
+      const cleaned = cleanErrorText(userMessage);
+      if (cleaned) return cleaned;
+    }
+  }
+  if (error instanceof Error && error.message) {
+    const cleaned = cleanErrorText(error.message);
+    if (cleaned) return cleaned;
+  }
+  if (typeof error === "string" && error) {
+    const cleaned = cleanErrorText(error);
+    if (cleaned) return cleaned;
+  }
   return "Something went wrong";
 }
 

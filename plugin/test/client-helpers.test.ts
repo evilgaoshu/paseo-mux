@@ -1,6 +1,6 @@
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, backendIconSvg, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, paneCloseToast, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusFilterIconName, statusFilterIconTone, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, backendIconSvg, companionNotice, duplicateArchiveSkippedMessage, duplicateChatsToArchive, errorMessage, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, paneCloseToast, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusFilterIconName, statusFilterIconTone, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
 
 describe("client helpers", () => {
   it("labels, tones, and text-selector glyphs for statuses", () => {
@@ -327,5 +327,34 @@ describe("primary row action", () => {
     expect(agentSpeech(flat({ inputReady: false }), "Old Pi", hidden, now)).toContain("read-only, input unavailable");
     expect(agentSpeech(flat({ inputReady: true, inputMode: "companion" }), "Live Pi", hidden, now)).not.toMatch(/read-only|degraded/);
     expect(agentSpeech(flat({ inputReady: null }), "Shell", hidden, now)).not.toMatch(/read-only|degraded/);
+  });
+});
+
+describe("errorMessage", () => {
+  it("prefers DaemonRpcError-shaped userMessage over raw protocol metadata", () => {
+    const rpcErr = Object.assign(
+      new Error("Folder does not exist requestType=plugin.rpc.invoke.request code=handler_error"),
+      {
+        name: "DaemonRpcError",
+        requestType: "plugin.rpc.invoke.request",
+        code: "handler_error",
+        userMessage: "Folder does not exist",
+      },
+    );
+    expect(errorMessage(rpcErr)).toBe("Folder does not exist");
+  });
+
+  it("strips trailing requestType=/code= metadata suffixes from plain Errors and strings", () => {
+    expect(errorMessage(new Error("Pane not found requestType=plugin.rpc.invoke.request code=handler_error"))).toBe("Pane not found");
+    expect(errorMessage(new Error("Backend unavailable requestType=plugin.rpc.invoke.request"))).toBe("Backend unavailable");
+    expect(errorMessage("Not allowed code=handler_error")).toBe("Not allowed");
+    expect(errorMessage("requestType=plugin.rpc.invoke.request code=handler_error")).toBe("Something went wrong");
+  });
+
+  it("preserves clean error messages and falls back when empty or unknown", () => {
+    expect(errorMessage(new Error("Couldn't connect to tmux"))).toBe("Couldn't connect to tmux");
+    expect(errorMessage("Try again")).toBe("Try again");
+    expect(errorMessage(new Error(""))).toBe("Something went wrong");
+    expect(errorMessage(null)).toBe("Something went wrong");
   });
 });

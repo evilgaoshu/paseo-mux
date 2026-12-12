@@ -1,4 +1,4 @@
-const { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { homedir } = require("node:os");
 const { join, resolve } = require("node:path");
 
@@ -70,13 +70,53 @@ function writePidSession(sessionId) {
   renameSync(tmp, target);
 }
 
-function initSession(reason) {
+function parseResumeSessionId(argv) {
+  for (let i = 2; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--resume" && typeof argv[i + 1] === "string" && argv[i + 1].trim()) {
+      return argv[i + 1].trim();
+    }
+    if (typeof arg === "string" && arg.startsWith("--resume=")) {
+      const val = arg.slice("--resume=".length).trim();
+      if (val) return val;
+    }
+  }
+  return null;
+}
+
+function readLastUuid(filePath) {
+  if (!existsSync(filePath)) return null;
+  try {
+    const lines = readFileSync(filePath, "utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed.uuid === "string" && parsed.uuid) {
+          return parsed.uuid;
+        }
+      } catch {
+        // Skip malformed trailing line.
+      }
+    }
+  } catch {
+    // Ignore unreadable transcript.
+  }
+  return null;
+}
+
+function initSession(reason, resumeSessionId = null) {
   sessionSeq += 1;
   const oldSessionId = currentSessionId || null;
-  currentSessionId = `fake-claude-${process.pid}-s${sessionSeq}`;
+  currentSessionId = resumeSessionId || `fake-claude-${process.pid}-s${sessionSeq}`;
   transcriptPath = join(projectDir, `${currentSessionId}.jsonl`);
-  lastUuid = null;
-  writeFileSync(transcriptPath, "", "utf8");
+  if (resumeSessionId && existsSync(transcriptPath)) {
+    lastUuid = readLastUuid(transcriptPath);
+  } else {
+    lastUuid = null;
+    writeFileSync(transcriptPath, "", "utf8");
+  }
   writePidSession(currentSessionId);
   logEvent({ event: "session_init", reason, oldSessionId, newSessionId: currentSessionId });
 }
@@ -324,7 +364,8 @@ process.on("SIGINT", () => {
   cleanupAndExit(0);
 });
 
-initSession("startup");
+const resumeSessionId = parseResumeSessionId(process.argv);
+initSession(resumeSessionId ? "resume" : "startup", resumeSessionId);
 if (process.stdin.isTTY) {
   process.stdin.setRawMode(true);
 }
