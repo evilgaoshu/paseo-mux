@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createCrossHostViewerParticipant,
   CROSS_HOST_VIEWER_RENEW_MS,
+  CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS,
   type CrossHostPaneSeenInput,
   type CrossHostPaneViewingSubInput,
   type CrossHostViewerParticipant,
@@ -995,5 +996,142 @@ describe("cross-host viewer push subscription & mixed-version fallback (#194 P2)
     hostB.releaseView("remote-chat-startup", "v-startup-1");
     expect(subHarness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
     expect(rpcCalls).toHaveLength(2);
+  });
+
+  it("retries with backoff to upgrade degraded cross-host viewer back to mux.pane.viewing with zero lease gap and zero double-hold (#251)", async () => {
+    vi.useFakeTimers();
+    try {
+      const localDaemon = createLocalDaemonPaneSeenHarness();
+      const opens: Array<{
+        input: CrossHostPaneViewingSubInput;
+        resolveReady: () => void;
+        rejectReady: (error: Error) => void;
+        closeFromServer: (error?: Error) => void;
+        releaseSpy: ReturnType<typeof vi.fn>;
+      }> = [];
+      const subscribeFn = vi.fn(
+        (
+          input: CrossHostPaneViewingSubInput,
+          _onEvent: (event: { cleared: boolean }) => void,
+          options?: { onClosed?: (closed: { error?: Error }) => void },
+        ) => {
+          let resolveReady!: () => void;
+          let rejectReady!: (error: Error) => void;
+          const ready = new Promise<void>((res, rej) => {
+            resolveReady = res;
+            rejectReady = rej;
+          });
+          let closed = false;
+          let lease: { release: () => void } | null = null;
+          const releaseSpy = vi.fn(() => {
+            if (closed) return;
+            closed = true;
+            lease?.release();
+            lease = null;
+          });
+          const handle = Object.assign(
+            () => {
+              releaseSpy();
+            },
+            {
+              ready,
+              release: async () => {
+                releaseSpy();
+              },
+            },
+          );
+          opens.push({
+            input,
+            resolveReady: () => {
+              if (!closed) {
+                lease = localDaemon.finishedUnseen.acquireViewingLease({
+                  terminalId: input.terminalId,
+                  settled: input.settled,
+                  leaseId: `xh-sub-${opens.length}`,
+                });
+              }
+              resolveReady();
+            },
+            rejectReady,
+            closeFromServer: (error) => {
+              if (closed) return;
+              closed = true;
+              lease?.release();
+              lease = null;
+              options?.onClosed?.(error ? { error } : {});
+            },
+            releaseSpy,
+          });
+          return handle;
+        },
+      );
+
+      const hostA = createParticipant();
+      hostA.registerRpc(localDaemon.callPaneSeen);
+      hostA.registerSubscribe(subscribeFn);
+      hostA.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-up", "hc:homelab/t30"]]),
+      });
+
+      const hostB = createParticipant();
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-up",
+        localTerminalId: "hc:t30",
+        viewerId: "v-up-1",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      opens[0]!.resolveReady();
+      await Promise.resolve();
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t30")).toBe(true);
+      expect(localDaemon.calls).toHaveLength(0);
+
+      // Transient "Plugin subscription closed" degrades to RPC fallback (zero gap!) and schedules 5s upgrade retry.
+      opens[0]!.closeFromServer(new Error("Plugin subscription closed"));
+      await Promise.resolve();
+      expect(localDaemon.calls).toHaveLength(1);
+      expect(localDaemon.calls[0]).toMatchObject({ terminalId: "hc:homelab/t30", viewing: true });
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t30")).toBe(true);
+
+      // 5s backoff -> upgrade attempt #1 opens and rejects transiently -> keeps RPC lease & 20s timer, backs off to 15s.
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[0]!);
+      expect(subscribeFn).toHaveBeenCalledTimes(2);
+      opens[1]!.rejectReady(new Error("Plugin process exited: paseo-mux"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(localDaemon.calls).toHaveLength(1);
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t30")).toBe(true);
+
+      // 15s later (t=20s): 20s RPC renewal fires AND upgrade attempt #2 opens (zero gap while connecting!).
+      localDaemon.advance(CROSS_HOST_VIEWER_RENEW_MS);
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[1]!);
+      await Promise.resolve();
+      expect(subscribeFn).toHaveBeenCalledTimes(3);
+      expect(localDaemon.calls).toHaveLength(2);
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t30")).toBe(true);
+
+      // Upgrade attempt #2 resolves ready -> stops 20s timer AND immediately sends viewing: false to release RPC lease!
+      opens[2]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(localDaemon.calls).toHaveLength(3);
+      expect(localDaemon.calls[2]).toMatchObject({ terminalId: "hc:homelab/t30", viewing: false });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t30")).toBe(true);
+
+      // Closing the view closes the upgraded subscription with ZERO remaining lease (proving zero double-hold) and ZERO extra RPCs!
+      hostB.releaseView("remote-chat-up", "v-up-1");
+      expect(opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t30")).toBe(false);
+      expect(localDaemon.calls).toHaveLength(3);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

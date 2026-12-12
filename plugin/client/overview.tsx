@@ -98,6 +98,26 @@ function useOptionalActionHandler(
   if (typeof hook === "function") hook(action, handler, options);
 }
 
+function useOptionalTick(intervalMs: number | null): number {
+  const hook = optionalExport(overviewHooks, "useTick");
+  return typeof hook === "function" ? hook(intervalMs) : 0;
+}
+
+/**
+ * Foreground-gated 1-minute clock mounted ONLY when `sort.by === "activity"` so recency buckets
+ * (`Active now` / `Last hour` / `Today` / `Earlier`) age while idle with zero wire pushes and zero
+ * screen-level `useTick` calls under non-activity groupings.
+ */
+const ACTIVITY_BUCKET_TICK_MS = 60_000;
+
+function ActivityBucketClock({ onTick }: { onTick: (tick: number) => void }) {
+  const tick = useOptionalTick(ACTIVITY_BUCKET_TICK_MS);
+  useEffect(() => {
+    if (tick > 0) onTick(tick);
+  }, [tick, onTick]);
+  return null;
+}
+
 /** A section's stable list key: keeps its cell (and scroll place) across refetches and filter changes. */
 function sectionKey(section: PaneSection): string {
   return section.key ?? section.workspace.id;
@@ -219,15 +239,28 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   );
   const perHostCounts = chips.hosts;
   const perBackendCounts = chips.backends;
+  // Daemon clock offset passed down to leaf clocks so ticking never re-renders the screen or unchanged sections.
+  // Dead-banded (±1 s) so per-poll network/event-loop jitter does not invalidate React.memo on WorkspaceSection / PaneRow.
+  const prevSkewRef = useRef<number | null>(null);
+  const skew = useMemo(() => {
+    const next = stabilizeSkewMs(prevSkewRef.current, rawClockSkewMs(data?.serverNow, query.dataUpdatedAt));
+    prevSkewRef.current = next;
+    return next ?? 0;
+  }, [data?.serverNow, query.dataUpdatedAt]);
+
   // When all panes close and only empty workspaces remain, the sort bar is hidden; fall back to `project` so empty workspaces stay reachable.
   const activeSort: OverviewSort = items.length > 0 ? sort : DEFAULT_OVERVIEW_SORT;
-  const referenceNowMs = useMemo(
-    () =>
-      activeSort.by === "activity"
-        ? (parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined))
-        : undefined,
-    [activeSort.by, data?.serverNow, query.dataUpdatedAt],
-  );
+  const [activityTick, setActivityTick] = useState(0);
+  useEffect(() => {
+    if (activeSort.by !== "activity") setActivityTick(0);
+  }, [activeSort.by]);
+  const referenceNowMs = useMemo(() => {
+    if (activeSort.by !== "activity") return undefined;
+    const snapshotNow = parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined);
+    if (activityTick === 0) return snapshotNow;
+    const liveNow = Date.now() + skew;
+    return snapshotNow !== undefined ? Math.max(snapshotNow, liveNow) : liveNow;
+  }, [activeSort.by, data?.serverNow, query.dataUpdatedAt, activityTick, skew]);
   const prevSectionsRef = useRef<readonly PaneSection[]>(EMPTY_SECTIONS);
   const sections = useMemo(() => {
     const next = groupedSectionsOf(index, filter, search, activeHost, activeBackend, activeSort, { referenceNowMs });
@@ -252,15 +285,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     [workspaces],
   );
   const launchAgents = useMemo(() => availableLaunchAgents(data?.enabledHarnesses, data?.piEnabled), [data?.enabledHarnesses, data?.piEnabled]);
-
-  // Daemon clock offset passed down to leaf clocks so ticking never re-renders the screen or unchanged sections.
-  // Dead-banded (±1 s) so per-poll network/event-loop jitter does not invalidate React.memo on WorkspaceSection / PaneRow.
-  const prevSkewRef = useRef<number | null>(null);
-  const skew = useMemo(() => {
-    const next = stabilizeSkewMs(prevSkewRef.current, rawClockSkewMs(data?.serverNow, query.dataUpdatedAt));
-    prevSkewRef.current = next;
-    return next ?? 0;
-  }, [data?.serverNow, query.dataUpdatedAt]);
 
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
@@ -688,6 +712,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
 
   return (
     <View style={styles.screen}>
+      {activeSort.by === "activity" ? <ActivityBucketClock onTick={setActivityTick} /> : null}
       <FlatList
         style={styles.overviewList}
         contentContainerStyle={styles.overviewContent}
