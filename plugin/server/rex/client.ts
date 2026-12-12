@@ -208,7 +208,7 @@ export class RexClient implements PaneBackend {
   async rexStatus(options: RequestOptions = {}): Promise<RexStatusInfo> {
     let version: string | null = null;
     try {
-      const { stdout } = await this.transport.execRex(["version", "--json"], {
+      const { stdout } = await this.transport.execRex(["--autostart=false", "version", "--json"], {
         signal: options.signal,
         env: this.config.baseEnv,
       });

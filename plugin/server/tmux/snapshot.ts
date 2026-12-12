@@ -32,8 +32,17 @@ function paneTitleName(title: string): string | null {
   return title && /^[a-z][a-z0-9_-]{0,31}$/.test(title) ? title : null;
 }
 
+export interface TmuxPaneState {
+  paneInMode: boolean;
+  alternateOn: boolean;
+  paneDead: boolean;
+  width: number;
+  height: number;
+}
+
 export interface TmuxCachedSnapshot extends TmuxObserverSnapshot {
   processByPaneId: Map<string, PaneProcessInfo>;
+  paneStateByPaneId: Map<string, TmuxPaneState>;
   fetchedAt: number;
 }
 
@@ -244,7 +253,8 @@ export class TmuxSnapshotStore {
       pane_id: nsPaneId,
       focused: raw.active,
       launch_pending: state.launchPending,
-      interactive_ready: !state.launchPending && (state.status === "idle" || state.status === "done"),
+      interactive_ready:
+        !state.launchPending && !raw.paneInMode && !raw.paneDead && (state.status === "idle" || state.status === "done"),
       state_change_seq: state.stateChangeSeq,
       completion_seq: state.completionSeq,
       cwd: raw.cwd || null,
@@ -271,13 +281,21 @@ export class TmuxSnapshotStore {
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
+    const paneStateByPaneId = new Map<string, TmuxPaneState>();
     for (const entry of enriched) {
       processByPaneId.set(entry.nsPaneId, entry.proc);
+      paneStateByPaneId.set(entry.nsPaneId, {
+        paneInMode: entry.raw.paneInMode,
+        alternateOn: entry.raw.alternateOn,
+        paneDead: entry.raw.paneDead,
+        width: entry.raw.width,
+        height: entry.raw.height,
+      });
       const { pane, agent } = this.buildPane(entry);
       panes.push(pane);
       if (agent) agents.push(agent);
     }
 
-    return { panes, agents, processByPaneId, fetchedAt: this.now() };
+    return { panes, agents, processByPaneId, paneStateByPaneId, fetchedAt: this.now() };
   }
 }

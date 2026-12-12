@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import {
   AgentInfoResultSchema,
@@ -28,6 +28,8 @@ import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
 import { toLiteralTerminalText } from "../server/herdr-core/agents.js";
+import { HC_SEND_TIMEOUT_MS, PROMPT_REQUEST_TIMEOUT_MS } from "../server/herdr-core/transport.js";
+import { classifyPromptDelivery } from "../server/prompt.js";
 
 interface RpcCall {
   id: number | string;
@@ -1370,6 +1372,158 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       await expect(client.closePane("hc:ws:sp1")).rejects.toMatchObject({ code: "pane_not_found" });
     } finally {
       client.dispose();
+    }
+  });
+
+  it("allows terminal.send to exceed 15s draft_wait up to HC_SEND_TIMEOUT_MS without timing out as delivery_uncertain (#193)", async () => {
+    expect(PROMPT_REQUEST_TIMEOUT_MS).toBe(15_000);
+    expect(HC_SEND_TIMEOUT_MS).toBeGreaterThan(60_000);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const delayedDir = await mkdtemp(join(tmpdir(), "fake-hc-send-timeout-"));
+    const delayedSocket = join(delayedDir, "default.sock");
+    const openSockets: Socket[] = [];
+    let sendDelayMs: number | null = 65_000;
+    let sendReceived = 0;
+    let agentMode: "claude" | "shell" = "claude";
+
+    const server = createServer((sock) => {
+      openSockets.push(sock);
+      let buf = "";
+      sock.setEncoding("utf8");
+      sock.on("error", () => {});
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          nl = buf.indexOf("\n");
+          if (!line.trim()) continue;
+          const req = JSON.parse(line) as RpcCall;
+          const reply = (payload: { result?: unknown; error?: unknown }) => {
+            if (!sock.destroyed) {
+              sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, ...payload }) + "\n");
+            }
+          };
+          if (req.method === "hello") {
+            reply({ result: { generation: 1, version: "0.1.23", framed: false, features: ["events", "status"] } });
+          } else if (req.method === "terminal.get") {
+            reply({
+              result:
+                agentMode === "claude"
+                  ? {
+                      address: "t6",
+                      pid: 200,
+                      cwd: "/repo",
+                      state: "live",
+                      turn: 5,
+                      reported: true,
+                      title: "claude",
+                      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+                      status: { app: "claude-code", state: "idle" },
+                      foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
+                    }
+                  : {
+                      address: "t6",
+                      pid: 200,
+                      cwd: "/repo",
+                      state: "live",
+                      turn: 0,
+                      reported: false,
+                      title: "zsh",
+                      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+                      status: null,
+                      foreground: { pid: 200, name: "zsh", argv: ["-zsh"], cwd: "/repo" },
+                    },
+            });
+          } else if (req.method === "terminal.label") {
+            reply({ result: { ok: true } });
+          } else if (req.method === "terminal.send") {
+            sendReceived += 1;
+            const delay = sendDelayMs;
+            if (delay !== null) {
+              setTimeout(() => {
+                reply({ result: { turn: 6, started: true } });
+              }, delay);
+            }
+          } else {
+            reply({ error: { code: -32601, message: `unknown method: ${req.method}`, data: { kind: "unknown_method" } } });
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(delayedSocket, resolve));
+    const client = createHerdrCoreClient({ socketPath: delayedSocket, home: tempDir, env: {} });
+    const waitForSendCount = async (expected: number) => {
+      for (let i = 0; i < 50 && sendReceived < expected; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(sendReceived).toBe(expected);
+    };
+
+    try {
+      // 1. agentPrompt succeeds when herdr-core waits 65s (past old 15s timeout & 60s draft_wait) before replying.
+      sendDelayMs = 65_000;
+      agentMode = "claude";
+      const promptPromise = client.agentPrompt({ target: "hc:t6", text: "hello after draft wait" });
+      await waitForSendCount(1);
+      await vi.advanceTimersByTimeAsync(20_000);
+      await vi.advanceTimersByTimeAsync(45_000);
+      const prompted = AgentPromptedResultSchema.parse(await promptPromise);
+      expect(prompted.agent.agent_status).toBe("working");
+      expect(prompted.agent.state_change_seq).toBe(6);
+      expect(
+        classifyPromptDelivery(prompted, undefined, {
+          terminalId: "hc:t6",
+          sessionRef: null,
+          accepts: (kind) => kind === "claude",
+        }),
+      ).toEqual({ type: "accepted" });
+
+      // 2. startAgent (in-pane terminal.send) also uses HC_SEND_TIMEOUT_MS and succeeds after 35s (> 15s).
+      sendDelayMs = 35_000;
+      agentMode = "shell";
+      const startPromise = client.startAgent({ name: "delayed-claude", kind: "claude", paneId: "hc:t6" });
+      await waitForSendCount(2);
+      await vi.advanceTimersByTimeAsync(35_000);
+      const started = AgentStartedResultSchema.parse(await startPromise);
+      expect(started.agent.name).toBe("delayed-claude");
+      expect(started.agent.pane_id).toBe("hc:t6");
+
+      // 3. A stalled terminal.send still times out cleanly past HC_SEND_TIMEOUT_MS (classifying as uncertain).
+      sendDelayMs = null;
+      agentMode = "claude";
+      const stalledPromise = client.agentPrompt({ target: "hc:t6", text: "stalled forever" });
+      const stalledErrPromise = stalledPromise.then(() => null, (err: unknown) => err);
+      await waitForSendCount(3);
+      await vi.advanceTimersByTimeAsync(HC_SEND_TIMEOUT_MS - 1);
+      // Still pending just before HC_SEND_TIMEOUT_MS.
+      let settledEarly = false;
+      void stalledErrPromise.then(() => {
+        settledEarly = true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(settledEarly).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(10);
+      const stalledErr = await stalledErrPromise;
+      expect(stalledErr).toBeInstanceOf(Error);
+      expect((stalledErr as Error).message).toBe(`herdr-core request timed out after ${HC_SEND_TIMEOUT_MS} ms (terminal.send)`);
+      expect(
+        classifyPromptDelivery(undefined, stalledErr, {
+          terminalId: "hc:t6",
+          sessionRef: null,
+          accepts: (kind) => kind === "claude",
+        }),
+      ).toMatchObject({ type: "uncertain" });
+    } finally {
+      client.dispose();
+      for (const sock of openSockets) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(delayedDir, { recursive: true, force: true });
+      vi.useRealTimers();
     }
   });
 });

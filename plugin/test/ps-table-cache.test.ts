@@ -4,11 +4,16 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { processInstanceId, type ProcessIdentityDeps } from "../server/backend/process-instance.js";
 import {
+  canonicalTtyDevicePath,
   parsePsTableOutput,
   PS_TABLE_ARGS,
   PsTableCache,
+  resolveLocalProcessTty,
+  sharedPsTableCache,
   type PsTableCacheLike,
 } from "../server/backend/ps-table-cache.js";
+import { defaultResolveTty } from "../server/herdr-core/parse.js";
+import { defaultReadProcArgv, defaultReadProcTty } from "../server/rex/transport.js";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
 import { inspectPiInput, type PiInputDeps } from "../server/harness/pi/input.js";
 import { createTmuxProcessInspector } from "../server/tmux/process.js";
@@ -559,5 +564,176 @@ describe("PsTableCache startedAfter & inspectPiInput post-handshake freshness", 
         server.close();
       }
     }
+  });
+});
+
+describe("canonicalTtyDevicePath, defaultResolveTty (herdr-core), and Rex ps/proc enrichment (#193 item 4)", () => {
+  it("normalizes macOS and Linux tty names to canonical /dev/... paths matching tmux and composite dedup", () => {
+    expect(canonicalTtyDevicePath("s003")).toBe("/dev/ttys003");
+    expect(canonicalTtyDevicePath("ttys003")).toBe("/dev/ttys003");
+    expect(canonicalTtyDevicePath("/dev/ttys003")).toBe("/dev/ttys003");
+    expect(canonicalTtyDevicePath("pts/12")).toBe("/dev/pts/12");
+    expect(canonicalTtyDevicePath("/dev/pts/12")).toBe("/dev/pts/12");
+    expect(canonicalTtyDevicePath("tty1")).toBe("/dev/tty1");
+    expect(canonicalTtyDevicePath("/dev/tty1")).toBe("/dev/tty1");
+    expect(canonicalTtyDevicePath("?")).toBeNull();
+    expect(canonicalTtyDevicePath("??")).toBeNull();
+    expect(canonicalTtyDevicePath("-")).toBeNull();
+    expect(canonicalTtyDevicePath("")).toBeNull();
+    expect(canonicalTtyDevicePath(null)).toBeNull();
+  });
+
+  it("shares one macOS PsTableCache scan across herdr-core defaultResolveTty, Rex defaultReadProcTty/defaultReadProcArgv, and processInstanceId", async () => {
+    let clock = 50_000;
+    let scans = 0;
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    let includeNewPid = false;
+
+    const cache = new PsTableCache({
+      now: () => clock,
+      execFile: async () => {
+        scans++;
+        const rows = [
+          psRow(500, lstart, { pgid: 500, tpgid: 501, stat: "Ss", tty: "ttys007", ucomm: "zsh", args: "-zsh" }),
+          psRow(501, lstart, {
+            pgid: 501,
+            tpgid: 501,
+            stat: "S+",
+            tty: "s007",
+            ucomm: "node",
+            args: "node /opt/lib/@anthropic-ai/claude-code/cli.js --resume 11111111-2222-4333-8444-555555555555",
+          }),
+          psRow(900, lstart, { pgid: 900, tpgid: 0, stat: "Ss", tty: "??", ucomm: "node", args: "node daemon.js" }),
+        ];
+        if (includeNewPid) {
+          rows.push(psRow(600, lstart, { pgid: 600, tpgid: 600, stat: "S+", tty: "ttys008", ucomm: "claude", args: "claude --bare" }));
+        }
+        return { stdout: rows.join("\n") };
+      },
+    });
+
+    // Concurrent herdr-core TTY, Rex TTY, Rex argv, and processInstanceId share a single ps scan.
+    const [hcTty, rexTty, rexArgv, procId] = await Promise.all([
+      defaultResolveTty(500, { platform: "darwin", psTableCache: cache }),
+      defaultReadProcTty(501, { platform: "darwin", psTableCache: cache }),
+      defaultReadProcArgv(501, { platform: "darwin", psTableCache: cache }),
+      processInstanceId(501, { platform: "darwin", processAlive: alive, psTableCache: cache }),
+    ]);
+
+    expect(scans).toBe(1);
+    expect(hcTty).toBe("/dev/ttys007");
+    expect(rexTty).toBe("/dev/ttys007");
+    expect(rexArgv).toEqual([
+      "node",
+      "/opt/lib/@anthropic-ai/claude-code/cli.js",
+      "--resume",
+      "11111111-2222-4333-8444-555555555555",
+    ]);
+    expect(procId).toBe(`501@${lstart}`);
+
+    // Detached process (`??`) is known in lstartByPid -> returns null without triggering a rescan.
+    expect(await defaultResolveTty(900, { platform: "darwin", psTableCache: cache })).toBeNull();
+    expect(await defaultReadProcArgv(900, { platform: "darwin", psTableCache: cache })).toBeNull();
+    expect(scans).toBe(1);
+
+    // Freshly started process missing from cached snapshot triggers one fresh scan and resolves cleanly.
+    includeNewPid = true;
+    clock += 50;
+    expect(await defaultResolveTty(600, { platform: "darwin", psTableCache: cache })).toBe("/dev/ttys008");
+    expect(await defaultReadProcArgv(600, { platform: "darwin", psTableCache: cache })).toEqual(["claude", "--bare"]);
+    expect(scans).toBe(2);
+  });
+
+  it("uses Linux /proc/<pid>/fd/0 and /proc/<pid>/cmdline first, falling back to PsTableCache only for non-tty or non-ENOENT errors", async () => {
+    const lstart = "Thu Oct 30 22:13:44 2026";
+    let psScans = 0;
+    const cache = new PsTableCache({
+      now: () => 1_000,
+      execFile: async () => {
+        psScans++;
+        return {
+          stdout: [
+            psRow(701, lstart, { tty: "pts/9", ucomm: "claude", args: "claude" }),
+            psRow(702, lstart, { tty: "??", ucomm: "node", args: "node bg.js" }),
+          ].join("\n"),
+        };
+      },
+    });
+
+    // 1. Direct Linux /proc/<pid>/fd/0 tty symlink -> never queries PsTableCache.
+    expect(
+      await resolveLocalProcessTty(701, {
+        platform: "linux",
+        readlink: async () => "/dev/pts/4",
+        psTableCache: cache,
+      }),
+    ).toBe("/dev/pts/4");
+    expect(psScans).toBe(0);
+
+    // 2. Linux /proc/<pid>/cmdline reads NUL-separated argv directly without PsTableCache.
+    expect(
+      await defaultReadProcArgv(701, {
+        platform: "linux",
+        readFile: async () => Buffer.from("node\0/usr/local/bin/claude\0--resume\0abc\0"),
+        psTableCache: cache,
+      }),
+    ).toEqual(["node", "/usr/local/bin/claude", "--resume", "abc"]);
+    expect(psScans).toBe(0);
+
+    // 3. ENOENT / ESRCH short-circuits to null without spawning ps.
+    const enoent = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    expect(
+      await resolveLocalProcessTty(9999, {
+        platform: "linux",
+        readlink: async () => {
+          throw enoent;
+        },
+        psTableCache: cache,
+      }),
+    ).toBeNull();
+    expect(psScans).toBe(0);
+
+    // 4. Non-tty fd/0 (e.g. pipe or /dev/null) falls back safely to PsTableCache controlling tty.
+    expect(
+      await resolveLocalProcessTty(701, {
+        platform: "linux",
+        readlink: async () => "pipe:[123456]",
+        psTableCache: cache,
+      }),
+    ).toBe("/dev/pts/9");
+    expect(psScans).toBe(1);
+
+    // 5. Detached process with non-tty fd/0 returns null cleanly.
+    expect(
+      await resolveLocalProcessTty(702, {
+        platform: "linux",
+        readlink: async () => "/dev/null",
+        psTableCache: cache,
+      }),
+    ).toBeNull();
+
+    // 6. EACCES on /proc/<pid>/fd/0 falls back to PsTableCache.
+    const eacces = Object.assign(new Error("EACCES"), { code: "EACCES" });
+    expect(
+      await defaultResolveTty(701, {
+        platform: "linux",
+        readlink: async () => {
+          throw eacces;
+        },
+        psTableCache: cache,
+      }),
+    ).toBe("/dev/pts/9");
+  });
+
+  it.runIf(process.platform === "darwin")("resolves real TTY-attached processes via live macOS sharedPsTableCache", async () => {
+    const { table } = await sharedPsTableCache.get({ fresh: true });
+    expect(table).not.toBeNull();
+    const sample = [...(table?.byPid.values() ?? [])][0];
+    if (!sample) return; // Headless runner with zero controlling-TTY processes
+    const tty = await defaultResolveTty(sample.pid);
+    expect(tty).toBe(canonicalTtyDevicePath(sample.ttyKey));
+    expect(tty).toMatch(/^\/dev\//);
+    const argv = await defaultReadProcArgv(sample.pid);
+    expect(argv).toEqual(sample.process.argv);
   });
 });

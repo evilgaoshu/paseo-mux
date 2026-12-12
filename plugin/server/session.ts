@@ -1,6 +1,6 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import { homedir } from "node:os";
-import type { ProviderCommand, ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
+import type { ProviderCommand, ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderMetric, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import {
@@ -177,9 +177,6 @@ function formatTokenCount(tokens: number): string {
   return `${Math.round(tokens)}`;
 }
 
-type SessionMetric = { label: string; value: string; tone?: "default" | "ok" | "warning" | "danger" };
-
-
 export function backendOfTerminalId(terminalId: string): MuxAgentMetadata["backend"] | null {
   if (isHerdrCoreBackendId(terminalId)) return "herdr-core";
   if (isRexBackendId(terminalId)) return "rex";
@@ -243,7 +240,7 @@ export class MuxHarnessSession {
   private passiveQuotaReading = false;
   private passiveQuotaRereadQueued = false;
   /** Base rows (Model/Thinking/Context) of the latest metrics that show the passive quota; `null` when they show another source. */
-  private passiveMetricsBase: SessionMetric[] | null = null;
+  private passiveMetricsBase: ProviderMetric[] | null = null;
   private lastPassiveSnapshot: TranscriptSnapshot | null = null;
   private commandsEmitted = false;
   private degradedNoticeEmitted = false;
@@ -360,7 +357,7 @@ export class MuxHarnessSession {
       }
     }
     if (this.deps.negotiatedCapabilities?.includes("session.metrics")) {
-      const baseMetrics: SessionMetric[] = [];
+      const baseMetrics: ProviderMetric[] = [];
       if (snapshot?.model) baseMetrics.push({ label: "Model", value: shortModelName(snapshot.model) });
       if (snapshot?.thinkingLevel !== undefined) {
         baseMetrics.push({ label: "Thinking", value: snapshot.thinkingLevel === null ? "off" : snapshot.thinkingLevel });
@@ -371,7 +368,7 @@ export class MuxHarnessSession {
         usage.contextWindowMaxTokens > 0
       ) {
         const pct = Math.min(100, Math.round((usage.contextWindowUsedTokens / usage.contextWindowMaxTokens) * 100));
-        const tone: SessionMetric["tone"] = pct >= 90 ? "danger" : pct >= 75 ? "warning" : "default";
+        const tone: ProviderMetric["tone"] = pct >= 90 ? "danger" : pct >= 75 ? "warning" : "default";
         baseMetrics.push({
           label: "Context",
           value: `${formatTokenCount(usage.contextWindowUsedTokens)} / ${formatTokenCount(usage.contextWindowMaxTokens)} (${pct}%)`,
@@ -443,25 +440,25 @@ export class MuxHarnessSession {
     else store.clear(agentId, this);
   }
 
-  private fallbackQuotaRows(): SessionMetric[] {
+  private fallbackQuotaRows(): ProviderMetric[] {
     if (this.quotaError) return [{ label: "Quota", value: this.quotaError, tone: "warning" }];
     return this.adapter.quotaEmptyHint ? [{ label: "Quota", value: this.adapter.quotaEmptyHint }] : [];
   }
 
   /** Rows for the last passive read, re-formatted now so expired windows drop out; none before the first read. */
-  private passiveQuotaRows(): SessionMetric[] {
+  private passiveQuotaRows(): ProviderMetric[] {
     if (!this.passiveQuota) return [];
     const rows = formatQuotaMetrics(this.passiveQuota.quota);
     return rows.length > 0 ? rows : this.fallbackQuotaRows();
   }
 
-  private emitMetrics(baseMetrics: SessionMetric[], quotaRows: SessionMetric[]): void {
+  private emitMetrics(baseMetrics: ProviderMetric[], quotaRows: ProviderMetric[]): void {
     const metrics = [...baseMetrics, ...quotaRows];
     if (metrics.length === 0) return;
     const metricsKey = JSON.stringify(metrics);
     if (metricsKey !== this.emittedMetricsKey) {
       this.emittedMetricsKey = metricsKey;
-      this.emit({ type: "session.metrics", sessionId: this.sessionId, metrics } as unknown as ProviderEvent);
+      this.emit({ type: "session.metrics", sessionId: this.sessionId, metrics });
     }
   }
 
@@ -513,7 +510,7 @@ export class MuxHarnessSession {
       const listed = await this.adapter.listCommands({ cwd, host: { home: homedir(), env: process.env } });
       if (this.isAborted) return;
       const seen = new Set<string>();
-      const commands: Array<ProviderCommand & { kind?: "command" | "skill" }> = [];
+      const commands: ProviderCommand[] = [];
       for (const cmd of listed) {
         const name = cmd.name.trim().replace(/^\/+/, "");
         const description = cmd.description.trim();
@@ -528,7 +525,7 @@ export class MuxHarnessSession {
       }
       if (commands.length > 0) {
         this.commandsEmitted = true;
-        this.emit({ type: "session.commands", sessionId: this.sessionId, commands: commands as ProviderCommand[] });
+        this.emit({ type: "session.commands", sessionId: this.sessionId, commands });
       }
     } catch {
       // Command discovery is best-effort UX and must never block session open.

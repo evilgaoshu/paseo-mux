@@ -48,7 +48,16 @@ import {
 } from "./ids.js";
 import { createTmuxObserver, DEFAULT_TMUX_POLL_MS, type TmuxObserverSnapshot } from "./observer.js";
 import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxProcessInspector } from "./process.js";
-import { createTmuxExec, isEnoentBinaryError, isNoServerError, rawListSessions, type TmuxExecFn } from "./exec.js";
+import {
+  createTmuxExec,
+  isEnoentBinaryError,
+  isNoServerError,
+  rawListSessions,
+  safeRawListPanes,
+  tmuxPaneWriteBlockReason,
+  type RawTmuxPane,
+  type TmuxExecFn,
+} from "./exec.js";
 import { DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS, TmuxSnapshotStore } from "./snapshot.js";
 import { TmuxPaneProcesses } from "./pane-process.js";
 import { TmuxLayout } from "./layout.js";
@@ -94,6 +103,8 @@ export interface TmuxClientOptions {
   now?: () => number;
   /** Injectable sleep for tests. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Injectable realpath for tests (used when comparing observed pane cwd against requested cwd). */
+  realpath?: (path: string) => Promise<string>;
   /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
   probes?: AgentProbeTable;
 }
@@ -153,7 +164,14 @@ export class TmuxClient implements PaneBackend {
       readProcessInstanceId: options.readProcessInstanceId,
       snapshots: this.snapshots,
     });
-    this.layout = new TmuxLayout({ execTmux: this.execTmux, snapshots: this.snapshots });
+    const sleepFn = options.sleep ?? sleep;
+    this.layout = new TmuxLayout({
+      execTmux: this.execTmux,
+      snapshots: this.snapshots,
+      now: options.now,
+      sleep: (ms, signal) => sleepFn(ms, this.scope.effectiveSignal(signal)),
+      realpath: options.realpath,
+    });
     this.paneIo = new TmuxPaneIo({
       execTmux: this.execTmux,
       tracker: this.tracker,
@@ -163,7 +181,7 @@ export class TmuxClient implements PaneBackend {
       inspectProcess,
       getProbes,
       promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
-      sleep: options.sleep ?? sleep,
+      sleep: sleepFn,
     });
   }
 
@@ -386,6 +404,54 @@ export class TmuxClient implements PaneBackend {
     keys: readonly string[],
     options: GuardedSendKeysOptions = {},
   ): Promise<GuardedSendKeysResult> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "guardedSendKeys aborted before verification");
+    }
+    const rawPane = parseTmuxPaneId(paneId);
+    if (!rawPane) {
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: `Invalid tmux pane_id: ${paneId}`,
+      };
+    }
+    const reqOptions: RequestOptions = options.signal ? { signal: options.signal } : {};
+    let pane: RawTmuxPane | undefined;
+    try {
+      const rawPanes = await safeRawListPanes(this.execTmux, reqOptions);
+      pane = rawPanes.find((p) => p.id === rawPane);
+    } catch (error) {
+      if (
+        (error instanceof BackendError && error.code === "aborted") ||
+        (error instanceof Error && error.name === "AbortError")
+      ) {
+        throw error;
+      }
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: `Could not verify tmux pane state before sending keys: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!pane) {
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: `tmux pane not found: ${paneId}`,
+      };
+    }
+    const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(pane.id), pane);
+    if (blockReason) {
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: blockReason,
+      };
+    }
     const result = await runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
     if (result.type === "ok" && options.markPromptSubmitted) {
       this.tracker.markPromptSubmitted(paneId);

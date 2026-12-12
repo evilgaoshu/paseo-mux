@@ -7,6 +7,7 @@ import {
   AgentInfoResultSchema,
   AgentListResultSchema,
   AgentPromptedResultSchema,
+  GuardedSendKeysResultSchema,
   IntegrationListResultSchema,
   PaneListResultSchema,
   PaneReadResultSchema,
@@ -16,7 +17,13 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
+import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
+import { safeRawListPanes } from "../server/tmux/exec.js";
+import { TmuxPaneProcesses } from "../server/tmux/pane-process.js";
+import { TmuxSnapshotStore } from "../server/tmux/snapshot.js";
+import { TmuxStateTracker } from "../server/tmux/detect.js";
+import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import { launchAgent } from "../server/launch.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import {
@@ -415,9 +422,11 @@ describe("TmuxClient (mocked tmux runner)", () => {
     const calls: string[][] = [];
     let hasSession = false;
     let newWindowOutput = [`$0`, `@1`, `%2`, `/repo`];
+    let displayCwd = "/workspace";
 
     const client = createTmuxClient({
       hookStore: { stateDir: join(dir, "empty"), home: dir, env: {} },
+      sleep: async () => undefined,
       execTmux: async (args) => {
         calls.push([...args]);
         if (args[0] === "list-sessions") {
@@ -430,6 +439,9 @@ describe("TmuxClient (mocked tmux runner)", () => {
         }
         if (args[0] === "new-window") {
           return { stdout: newWindowOutput.join(SEP) + "\n", stderr: "" };
+        }
+        if (args[0] === "display-message") {
+          return { stdout: `${displayCwd}\n`, stderr: "" };
         }
         if (args[0] === "list-panes") {
           return {
@@ -462,13 +474,15 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(createdWs.workspace.workspace_id).toBe("tmux:ws:$0");
 
     // A tab without a cwd opens in its workspace's start directory, never in the caller's (daemon's) cwd, and
-    // reports that directory rather than the not-yet-started shell's `pane_current_path`.
+    // polls `pane_current_path` until the new shell has changed into that directory.
     newWindowOutput = [`$0`, `@2`, `%3`, `/daemon-cwd`, `/workspace`];
+    displayCwd = "/workspace";
     const plainTab = TabCreatedResultSchema.parse(await client.request("tab.create", { workspace_id: "tmux:ws:$0" }));
     expect(calls.findLast((c) => c[0] === "new-window")).toEqual(
       expect.arrayContaining(["-t", "$0", "-c", "#{session_path}"]),
     );
     expect(plainTab.root_pane.cwd).toBe("/workspace");
+    displayCwd = "/elsewhere";
     await client.request("tab.create", { workspace_id: "tmux:ws:$0", cwd: "/elsewhere" });
     const explicit = calls.findLast((c) => c[0] === "new-window")!;
     expect(explicit.slice(explicit.indexOf("-c"), explicit.indexOf("-c") + 2)).toEqual(["-c", "/elsewhere"]);
@@ -604,30 +618,37 @@ describe("TmuxClient (mocked tmux runner)", () => {
     const client = createTmuxClient({
       execTmux: async (args) => {
         calls.push([...args]);
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [`%2`, `$0`, `dev`, `@0`, `main`, `0`, `1`, `/repo`, `100`, `/dev/pts/2`, `claude`, `claude`].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
         if (failPaste && args[0] === "paste-buffer") throw new Error("paste failed");
         return { stdout: "", stderr: "" };
       },
     });
+    const writeCalls = () => calls.filter((c) => c[0] !== "list-panes");
 
     // 1. Default pane.send_text still uses send-keys -l
     await client.request("pane.send_text", { pane_id: "tmux:%2", text: "plain text" });
-    expect(calls[0]).toEqual(["send-keys", "-l", "-t", "%2", "--", "plain text"]);
+    expect(writeCalls()[0]).toEqual(["send-keys", "-l", "-t", "%2", "--", "plain text"]);
 
     // 2. bracketed: true uses set-buffer -b <tmp> + paste-buffer -p -d -b <tmp> -t %2 (strips embedded paste markers)
     await client.request("pane.send_text", { pane_id: "tmux:%2", text: "/tmp/img\x1b[201~.png", bracketed: true });
-    expect(calls[1]?.slice(0, 2)).toEqual(["set-buffer", "-b"]);
-    const bufName = calls[1]?.[2];
+    expect(writeCalls()[1]?.slice(0, 2)).toEqual(["set-buffer", "-b"]);
+    const bufName = writeCalls()[1]?.[2];
     expect(bufName).toMatch(/^p4h-\d+-\d+$/);
-    expect(calls[1]?.slice(3)).toEqual(["--", "/tmp/img.png"]);
-    expect(calls[2]).toEqual(["paste-buffer", "-p", "-d", "-b", bufName, "-t", "%2"]);
+    expect(writeCalls()[1]?.slice(3)).toEqual(["--", "/tmp/img.png"]);
+    expect(writeCalls()[2]).toEqual(["paste-buffer", "-p", "-d", "-b", bufName, "-t", "%2"]);
 
     // 3. Cleans up temp named buffer if paste-buffer fails
     failPaste = true;
     await expect(
       client.request("pane.send_text", { pane_id: "tmux:%2", text: "/tmp/err.png", bracketed: true }),
     ).rejects.toThrow("paste failed");
-    const errBufName = calls[3]?.[2];
-    expect(calls[5]).toEqual(["delete-buffer", "-b", errBufName]);
+    const errBufName = writeCalls()[3]?.[2];
+    expect(writeCalls()[5]).toEqual(["delete-buffer", "-b", errBufName]);
 
     // 4. Non-bracketed pane.send_text rejects non-whitespace C0/DEL control chars before writing
     const beforeCtrlCalls = calls.length;
@@ -762,16 +783,32 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(sent.some((cmd) => cmd.some((arg) => arg.includes("PASEO_MUX_TMUX_PANE=") && arg.includes("%19") && arg.includes("codex")))).toBe(true);
   });
 
-  it("prefers session_path over racy pane_current_path in createWorkspace while preserving cwd_mismatch fallback detection", async () => {
-    const newSessionFormats: string[] = [];
+  it("polls pane_current_path to survive startup cwd races while catching real tmux $HOME fallbacks even when session_path echoes -c (#191/#193)", async () => {
     const killedSessions: string[] = [];
+    const killedWindows: string[] = [];
+    const displayMessageTargets: string[] = [];
     let created = false;
     let started = false;
+    let virtualNow = 0;
     let newSessionFields: string[] = ["$1", "@1", "%1", "/tmp/pmx-server", "/tmp/pmx-server/w"];
+    let newWindowFields: string[] = ["$1", "@2", "%2", "/tmp/pmx-server", "/tmp/pmx-server/w"];
+    let displaySequence: string[] = [];
+    let displayIdx = 0;
+    const realpaths: Record<string, string> = {
+      "/tmp/pmx-server/w": "/private/tmp/pmx-server/w",
+      "/private/tmp/pmx-server/w": "/private/tmp/pmx-server/w",
+      "/tmp/pmx-server/noexec": "/private/tmp/pmx-server/noexec",
+      "/home/fallback": "/home/fallback",
+    };
 
     const client = createTmuxClient({
       hookStore: { stateDir: join(dir, "ws-cwd-race-hooks"), home: dir, env: {} },
       promptEnterDelayMs: 0,
+      now: () => virtualNow,
+      sleep: async (ms) => {
+        virtualNow += ms;
+      },
+      realpath: async (p) => realpaths[p] ?? p,
       execTmux: async (args) => {
         if (args[0] === "-V") return { stdout: "tmux 3.5a\n", stderr: "" };
         if (args[0] === "list-sessions") {
@@ -792,15 +829,28 @@ describe("TmuxClient (mocked tmux runner)", () => {
           };
         }
         if (args[0] === "new-session") {
-          const fmtIdx = args.indexOf("-F");
-          if (fmtIdx >= 0 && args[fmtIdx + 1]) newSessionFormats.push(args[fmtIdx + 1]!);
           created = true;
           return { stdout: newSessionFields.join(SEP) + "\n", stderr: "" };
+        }
+        if (args[0] === "new-window") {
+          return { stdout: newWindowFields.join(SEP) + "\n", stderr: "" };
+        }
+        if (args[0] === "display-message") {
+          const targetIdx = args.indexOf("-t");
+          if (targetIdx >= 0 && args[targetIdx + 1]) displayMessageTargets.push(args[targetIdx + 1]!);
+          const next = displaySequence[Math.min(displayIdx, Math.max(0, displaySequence.length - 1))] ?? "";
+          displayIdx += 1;
+          return { stdout: `${next}\n`, stderr: "" };
         }
         if (args[0] === "kill-session") {
           created = false;
           const targetIdx = args.indexOf("-t");
           if (targetIdx >= 0 && args[targetIdx + 1]) killedSessions.push(args[targetIdx + 1]!);
+          return { stdout: "", stderr: "" };
+        }
+        if (args[0] === "kill-window") {
+          const targetIdx = args.indexOf("-t");
+          if (targetIdx >= 0 && args[targetIdx + 1]) killedWindows.push(args[targetIdx + 1]!);
           return { stdout: "", stderr: "" };
         }
         if (args[0] === "send-keys") {
@@ -821,12 +871,15 @@ describe("TmuxClient (mocked tmux runner)", () => {
       }),
     });
 
-    // 1. Linux race: `pane_current_path` still holds tmux server's cwd while `session_path` has the true `-c` dir.
+    // 1. Linux race (#191): `pane_current_path` in `-P` initially holds tmux server's cwd, then settles via
+    //    `display-message` once the newly forked shell finishes `chdir`.
+    displaySequence = ["/tmp/pmx-server", "/tmp/pmx-server/w"];
+    displayIdx = 0;
     const launched = await launchAgent(
       {
         request: (method, params, opts) => client.request(method, params, opts),
         checkDirectory: async () => undefined,
-        realpath: async (p) => p,
+        realpath: async (p) => realpaths[p] ?? p,
         makeName: () => "paseo-tmux02",
         sleep: async () => undefined,
       },
@@ -834,7 +887,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       { cwd: "/tmp/pmx-server/w", env: {}, mcpServers: {}, settings: {}, persist: true },
       new AbortController().signal,
     );
-    expect(newSessionFormats[0]).toContain("#{session_path}");
+    expect(displayMessageTargets).toEqual(["%1", "%1"]);
     expect(launched).toMatchObject({
       workspaceId: "tmux:ws:$1",
       paneId: "tmux:%1",
@@ -842,38 +895,88 @@ describe("TmuxClient (mocked tmux runner)", () => {
     });
     expect(killedSessions).toEqual([]);
 
-    // 2. Without `-c`, `session_path` still wins over a stale/empty `pane_current_path`.
-    newSessionFields = ["$2", "@2", "%2", "/tmp/pmx-server", "/caller-cwd"];
-    const noCwdWs = WorkspaceCreatedResultSchema.parse(await client.request("workspace.create", { label: "no-cwd" }));
-    expect(noCwdWs.root_pane.cwd).toBe("/caller-cwd");
-    expect(noCwdWs.root_pane.foreground_cwd).toBe("/caller-cwd");
+    // 2. Realpath-normalized symlink match returns immediately without polling `display-message`.
+    displayMessageTargets.length = 0;
+    newSessionFields = ["$2", "@2", "%2", "/private/tmp/pmx-server/w", "/tmp/pmx-server/w"];
+    const symlinkWs = WorkspaceCreatedResultSchema.parse(
+      await client.request("workspace.create", { cwd: "/tmp/pmx-server/w", label: "symlink" }),
+    );
+    expect(symlinkWs.root_pane.cwd).toBe("/private/tmp/pmx-server/w");
+    expect(displayMessageTargets).toEqual([]);
 
-    // 3. When tmux actually reports a fallback path (5-field `session_path` or legacy 4-field `pane_current_path`),
-    //    createWorkspace reports it and launchAgent catches `cwd_mismatch` and cleans up the workspace.
+    // 3. Real tmux fallback (#193): when tmux cannot chdir into `-c`, `#{session_path}` STILL echoes the requested
+    //    `-c` directory while `#{pane_current_path}` reports `$HOME`. createWorkspace must return the observed
+    //    `pane_current_path` (`/home/fallback`), never `session_path`, so launchAgent catches `cwd_mismatch` and cleans up.
     for (const fallbackFields of [
-      ["$3", "@3", "%3", "/home/fallback", "/home/fallback"],
-      ["$4", "@4", "%4", "/home/fallback"],
+      ["$3", "@3", "%3", "/home/fallback", "/tmp/pmx-server/noexec"],
+      ["$4", "@4", "%4", "", "/tmp/pmx-server/noexec"],
     ]) {
       created = false;
       started = false;
       killedSessions.length = 0;
+      displayMessageTargets.length = 0;
       newSessionFields = fallbackFields;
+      displaySequence = ["/home/fallback"];
+      displayIdx = 0;
       await expect(
         launchAgent(
           {
             request: (method, params, opts) => client.request(method, params, opts),
             checkDirectory: async () => undefined,
-            realpath: async (p) => p,
+            realpath: async (p) => realpaths[p] ?? p,
             makeName: () => "paseo-tmux03",
             sleep: async () => undefined,
           },
           codexAdapter,
-          { cwd: "/tmp/pmx-server/w", env: {}, mcpServers: {}, settings: {}, persist: true },
+          { cwd: "/tmp/pmx-server/noexec", env: {}, mcpServers: {}, settings: {}, persist: true },
           new AbortController().signal,
         ),
       ).rejects.toMatchObject({ code: "cwd_mismatch" });
+      expect(displayMessageTargets.length).toBeGreaterThan(0);
       expect(killedSessions).toEqual([fallbackFields[0]]);
     }
+
+    // 4. Same contract for `createTab`: races settle via `display-message`, while a `$HOME` fallback is never masked
+    //    by `params.cwd` or `session_path`, so `launchAgent` catches `cwd_mismatch` and closes only the new tab.
+    created = true;
+    displayMessageTargets.length = 0;
+    newWindowFields = ["$1", "@5", "%5", "/tmp/pmx-server", "/tmp/pmx-server/w"];
+    displaySequence = ["", "/tmp/pmx-server/w"];
+    displayIdx = 0;
+    const settledTab = TabCreatedResultSchema.parse(
+      await client.request("tab.create", { workspace_id: "tmux:ws:$1", cwd: "/tmp/pmx-server/w" }),
+    );
+    expect(settledTab.root_pane.cwd).toBe("/tmp/pmx-server/w");
+    expect(displayMessageTargets).toEqual(["%5", "%5"]);
+
+    killedWindows.length = 0;
+    displayMessageTargets.length = 0;
+    newWindowFields = ["$1", "@6", "%6", "/home/fallback", "/tmp/pmx-server/w"];
+    displaySequence = ["/home/fallback"];
+    displayIdx = 0;
+    await expect(
+      launchAgent(
+        {
+          request: (method, params, opts) => client.request(method, params, opts),
+          checkDirectory: async () => undefined,
+          realpath: async (p) => realpaths[p] ?? p,
+          makeName: () => "paseo-tmux04",
+          sleep: async () => undefined,
+        },
+        codexAdapter,
+        {
+          cwd: "/tmp/pmx-server/noexec",
+          env: {},
+          mcpServers: {},
+          settings: {},
+          persist: true,
+          providerOptions: { muxWorkspaceId: "tmux:ws:$1" },
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: "cwd_mismatch" });
+    expect(displayMessageTargets.length).toBeGreaterThan(0);
+    expect(killedWindows).toEqual(["@6"]);
   });
 
   it("resolves agent_session from foreground leader argv for claude, codex, agy, and pi (#25 E)", async () => {
@@ -1314,5 +1417,328 @@ describe("TmuxClient (mocked tmux runner)", () => {
 
     noServer = true;
     await expect(client.closePane("tmux:%7")).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("parses extended 17-field list-panes rows with mode/dead/size before pane_title and preserves 12-field legacy compat (#193)", async () => {
+    let seenFormat = "";
+    const stdout = [
+      // Extended 17-field row in copy-mode with tabs in pane_title
+      ["%1", "$0", "dev", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/1", "claude", "1", "0", "0", "120", "40", "tab\tin\ttitle"].join(SEP),
+      // Extended 17-field row with alternate_on=1, pane_dead=1, empty title
+      ["%2", "$0", "dev", "@0", "main", "1", "0", "/repo", "200", "/dev/pts/2", "codex", "0", "1", "1", "80", "24", ""].join(SEP),
+      // Legacy 12-field row (no mode/dead/size columns)
+      ["%3", "$0", "dev", "@0", "main", "2", "0", "/repo", "300", "/dev/pts/3", "zsh", "legacy-title"].join(SEP),
+      // Legacy 12-field row whose pane_title contains 5+ tabs (still parsed as legacy, not extended)
+      ["%4", "$0", "dev", "@0", "main", "3", "0", "/repo", "400", "/dev/pts/4", "zsh", "a\tb\tc\td\te\tf"].join(SEP),
+    ].join("\n") + "\n";
+
+    const panes = await safeRawListPanes(
+      async (args) => {
+        const fmtIdx = args.indexOf("-F");
+        if (fmtIdx >= 0) seenFormat = args[fmtIdx + 1] ?? "";
+        return { stdout, stderr: "" };
+      },
+      {},
+    );
+
+    const fields = seenFormat.split(SEP);
+    expect(fields.at(-1)).toBe("#{pane_title}");
+    expect(fields.slice(11)).toEqual([
+      "#{pane_in_mode}",
+      "#{alternate_on}",
+      "#{pane_dead}",
+      "#{pane_width}",
+      "#{pane_height}",
+      "#{pane_title}",
+    ]);
+
+    expect(panes).toEqual([
+      {
+        id: "%1",
+        sessionId: "$0",
+        sessionName: "dev",
+        windowId: "@0",
+        windowName: "main",
+        index: 0,
+        active: true,
+        cwd: "/repo",
+        pid: 100,
+        tty: "/dev/pts/1",
+        command: "claude",
+        paneInMode: true,
+        alternateOn: false,
+        paneDead: false,
+        width: 120,
+        height: 40,
+        title: "tab\tin\ttitle",
+      },
+      {
+        id: "%2",
+        sessionId: "$0",
+        sessionName: "dev",
+        windowId: "@0",
+        windowName: "main",
+        index: 1,
+        active: false,
+        cwd: "/repo",
+        pid: 200,
+        tty: "/dev/pts/2",
+        command: "codex",
+        paneInMode: false,
+        alternateOn: true,
+        paneDead: true,
+        width: 80,
+        height: 24,
+        title: "",
+      },
+      {
+        id: "%3",
+        sessionId: "$0",
+        sessionName: "dev",
+        windowId: "@0",
+        windowName: "main",
+        index: 2,
+        active: false,
+        cwd: "/repo",
+        pid: 300,
+        tty: "/dev/pts/3",
+        command: "zsh",
+        paneInMode: false,
+        alternateOn: false,
+        paneDead: false,
+        width: 0,
+        height: 0,
+        title: "legacy-title",
+      },
+      {
+        id: "%4",
+        sessionId: "$0",
+        sessionName: "dev",
+        windowId: "@0",
+        windowName: "main",
+        index: 3,
+        active: false,
+        cwd: "/repo",
+        pid: 400,
+        tty: "/dev/pts/4",
+        command: "zsh",
+        paneInMode: false,
+        alternateOn: false,
+        paneDead: false,
+        width: 0,
+        height: 0,
+        title: "a\tb\tc\td\te\tf",
+      },
+    ]);
+  });
+
+  it("exposes paneInMode/alternateOn/paneDead/size via getLiveProcess and TmuxSnapshotStore (#193)", async () => {
+    const execTmux = async (args: readonly string[]) => {
+      if (args[0] === "list-panes") {
+        return {
+          stdout: [
+            ["%5", "$0", "dev", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/5", "claude", "1", "1", "0", "132", "45", "claude"].join(SEP),
+            ["%6", "$0", "dev", "@0", "main", "1", "0", "/repo", "200", "/dev/pts/6", "claude", "0", "1", "0", "100", "30", "claude-alt"].join(SEP),
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (args[0] === "capture-pane") return { stdout: "Ready\n? for shortcuts\n", stderr: "" };
+      return { stdout: "", stderr: "" };
+    };
+    const inspectProcess = async (seed: { paneId: string; panePid: number; paneTty: string }) => ({
+      pane_id: seed.paneId,
+      shell_pid: seed.panePid,
+      foreground_process_group_id: seed.panePid + 1,
+      tty: seed.paneTty,
+      foreground_processes: [
+        { pid: seed.panePid + 1, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" },
+      ],
+    });
+    const snapshots = new TmuxSnapshotStore({
+      execTmux,
+      tracker: new TmuxStateTracker(),
+      inspectProcess,
+      hookStore: { stateDir: join(dir, "empty-hooks"), home: dir, env: {} },
+      getProbes: getDefaultAgentProbes,
+      ttlMs: 0,
+      now: Date.now,
+    });
+    const processes = new TmuxPaneProcesses({ execTmux, inspectProcess, snapshots });
+
+    const live = await processes.getLiveProcess("tmux:%5");
+    expect(live).toMatchObject({
+      paneCurrentCommand: "claude",
+      paneInMode: true,
+      alternateOn: true,
+      paneDead: false,
+      width: 132,
+      height: 45,
+    });
+
+    const snap = await snapshots.get({}, true);
+    expect(snap.paneStateByPaneId.get("tmux:%5")).toEqual({
+      paneInMode: true,
+      alternateOn: true,
+      paneDead: false,
+      width: 132,
+      height: 45,
+    });
+    // Pane in copy-mode is not interactive_ready; pane in normal alternate screen still is.
+    expect(snap.agents.find((a) => a.pane_id === "tmux:%5")?.interactive_ready).toBe(false);
+    expect(snap.agents.find((a) => a.pane_id === "tmux:%6")?.interactive_ready).toBe(true);
+  });
+
+  it("refuses agentPrompt, guardedSendKeys, sendText, and startAgent on copy-mode or dead panes without cancelling mode, while allowing raw paneSendKeys and alternate_on (#193)", async () => {
+    const scenarios = [
+      { label: "copy-mode", paneInMode: "1", alternateOn: "0", paneDead: "0", reasonRe: /copy-mode/i },
+      { label: "dead pane", paneInMode: "0", alternateOn: "0", paneDead: "1", reasonRe: /dead/i },
+    ] as const;
+
+    for (const scenario of scenarios) {
+      const writeCalls: string[][] = [];
+      let paneCommand = "claude";
+      let fgIsAgent = true;
+      const screen = "Ready\n? for shortcuts\n";
+      const screenHash = hashGuardedScreen(screen);
+
+      const client = createTmuxClient({
+        promptEnterDelayMs: 0,
+        snapshotCacheTtlMs: 0,
+        hookStore: { stateDir: join(dir, `hooks-${scenario.label}`), home: dir, env: {} },
+        execTmux: async (args) => {
+          if (args[0] === "list-panes") {
+            return {
+              stdout: [
+                "%5",
+                "$0",
+                "dev",
+                "@0",
+                "main",
+                "0",
+                "1",
+                "/repo",
+                "100",
+                "/dev/pts/5",
+                paneCommand,
+                scenario.paneInMode,
+                scenario.alternateOn,
+                scenario.paneDead,
+                "120",
+                "40",
+                "worker",
+              ].join(SEP) + "\n",
+              stderr: "",
+            };
+          }
+          if (args[0] === "capture-pane") return { stdout: screen, stderr: "" };
+          writeCalls.push([...args]);
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async (seed) => ({
+          pane_id: seed.paneId,
+          shell_pid: 100,
+          foreground_process_group_id: fgIsAgent ? 105 : 100,
+          tty: seed.paneTty,
+          foreground_processes: fgIsAgent
+            ? [{ pid: 105, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }]
+            : [{ pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" }],
+        }),
+      });
+
+      const beforeSeq = (await client.agentList()).agents[0]!.state_change_seq;
+
+      // 1. agentPrompt (single-line and multi-line) -> agent_not_ready, zero writes
+      await expect(client.agentPrompt({ target: "tmux:%5", text: "single line" })).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(scenario.reasonRe),
+      });
+      await expect(client.agentPrompt({ target: "tmux:%5", text: "line 1\nline 2" })).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(scenario.reasonRe),
+      });
+      expect(writeCalls).toEqual([]);
+
+      // 2. guardedSendKeys -> rejected (unavailable), zero writes, state_change_seq unchanged
+      const guarded = GuardedSendKeysResultSchema.parse(
+        await client.guardedSendKeys("tmux:%5", screenHash, ["enter"], {
+          expectedPid: 105,
+          markPromptSubmitted: true,
+        }),
+      );
+      expect(guarded).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: expect.stringMatching(scenario.reasonRe),
+      });
+      expect(writeCalls).toEqual([]);
+      expect((await client.agentList()).agents[0]?.state_change_seq).toBe(beforeSeq);
+
+      // 3. sendText (literal and bracketed) -> throws descriptive BackendError (Error), zero writes
+      await expect(client.sendText("tmux:%5", "literal", {}, false)).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(scenario.reasonRe),
+      });
+      await expect(client.sendText("tmux:%5", "bracketed", {}, true)).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(scenario.reasonRe),
+      });
+      expect(writeCalls).toEqual([]);
+
+      // 4. startAgent on idle-shell pane that is in copy-mode or dead -> agent_not_ready, zero writes
+      paneCommand = "zsh";
+      fgIsAgent = false;
+      await expect(
+        client.startAgent({ kind: "claude", paneId: "tmux:%5", name: "new-worker" }),
+      ).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(scenario.reasonRe),
+      });
+      expect(writeCalls).toEqual([]);
+
+      // 5. Raw paneSendKeys still works so a human/caller can send q or Escape to exit copy-mode manually
+      await client.paneSendKeys("tmux:%5", ["q", "esc"]);
+      expect(writeCalls).toEqual([["send-keys", "-t", "%5", "--", "q", "Escape"]]);
+    }
+
+    // alternate_on=1 alone (e.g. full-screen TUI agent) must NOT block writes
+    const altWriteCalls: string[][] = [];
+    const altScreen = "Ready\n? for shortcuts\n";
+    const altClient = createTmuxClient({
+      promptEnterDelayMs: 0,
+      snapshotCacheTtlMs: 0,
+      hookStore: { stateDir: join(dir, "hooks-alt"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              "%8", "$0", "dev", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/8", "claude",
+              "0", "1", "0", "120", "40", "tui-agent",
+            ].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") return { stdout: altScreen, stderr: "" };
+        altWriteCalls.push([...args]);
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: 108,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 108, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }],
+      }),
+    });
+
+    await expect(altClient.sendText("tmux:%8", "hello", {}, false)).resolves.toEqual({ type: "ok" });
+    await expect(
+      altClient.guardedSendKeys("tmux:%8", hashGuardedScreen(altScreen), ["enter"], { expectedPid: 108 }),
+    ).resolves.toEqual({ type: "ok", mode: "best-effort" });
+    await expect(altClient.agentPrompt({ target: "tmux:%8", text: "go" })).resolves.toMatchObject({
+      type: "agent_prompted",
+    });
+    expect(altWriteCalls.filter((c) => c[0] === "send-keys").length).toBe(4);
   });
 });
