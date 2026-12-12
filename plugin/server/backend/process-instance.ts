@@ -11,6 +11,17 @@ import {
   type PsTableGetOptions,
 } from "./ps-table-cache.js";
 
+export type ProcessInstanceErrorCode = "process_exited" | "probe_failed" | "invalid_pid" | "unsupported";
+
+export class ProcessInstanceError extends Error {
+  readonly code: ProcessInstanceErrorCode;
+  constructor(code: ProcessInstanceErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ProcessInstanceError";
+    this.code = code;
+  }
+}
+
 /** Live local process metadata read directly from `/proc` (Linux) or targeted `ps -p` (macOS/POSIX). */
 export interface LiveLocalProcess {
   pid: number;
@@ -68,25 +79,58 @@ const defaultDeps: ProcessIdentityDeps = {
   platform: process.platform,
 };
 
+function isMissingProcError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ESRCH";
+}
+
+function isTimeoutOrSignalError(error: unknown): boolean {
+  const err = error as { killed?: unknown; signal?: unknown; code?: unknown } | null;
+  return Boolean(err?.killed || err?.signal || err?.code === "ETIMEDOUT");
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** `/proc/<pid>/stat` field 22 (starttime, clock ticks since boot). `comm` (field 2) is parenthesised and may hold spaces or parens. */
 function linuxStartTime(stat: string): string {
   const close = stat.lastIndexOf(")");
-  if (close < 0) throw new Error("malformed /proc stat: no comm terminator");
+  if (close < 0) throw new ProcessInstanceError("probe_failed", "malformed /proc stat: no comm terminator");
   // After the comm field: state is field 3, so starttime (field 22) is index 19.
   const fields = stat.slice(close + 1).trim().split(/\s+/);
   const start = fields[19];
-  if (!start || !/^\d+$/.test(start)) throw new Error("malformed /proc stat: no start time");
+  if (!start || !/^\d+$/.test(start)) throw new ProcessInstanceError("probe_failed", "malformed /proc stat: no start time");
   return start;
 }
 
-async function readPerPidLstart(pid: number, run: ProcessIdentityDeps["execFile"]): Promise<string> {
-  const { stdout } = await run(PS_PATH, ["-o", "lstart=", "-p", String(pid)], {
-    timeout: PS_TIMEOUT_MS,
-    env: { ...process.env, LC_ALL: "C" },
-  });
+async function readPerPidLstart(
+  pid: number,
+  run: ProcessIdentityDeps["execFile"],
+  explicitProcessAlive?: (pid: number) => boolean,
+): Promise<string> {
+  let stdout: string;
+  try {
+    ({ stdout } = await run(PS_PATH, ["-o", "lstart=", "-p", String(pid)], {
+      timeout: PS_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: "C" },
+    }));
+  } catch (error) {
+    const code: ProcessInstanceErrorCode =
+      explicitProcessAlive && !isTimeoutOrSignalError(error) && !explicitProcessAlive(pid)
+        ? "process_exited"
+        : "probe_failed";
+    throw new ProcessInstanceError(code, errorMessageOf(error), { cause: error });
+  }
   const start = stdout.trim();
-  if (!start) throw new Error(`ps returned no start time for pid ${pid}`);
-  if (!LSTART_RE.test(start)) throw new Error(`ps returned an unrecognised start time for pid ${pid}`);
+  if (!start) {
+    const code: ProcessInstanceErrorCode =
+      explicitProcessAlive && !explicitProcessAlive(pid) ? "process_exited" : "probe_failed";
+    throw new ProcessInstanceError(code, `ps returned no start time for pid ${pid}`);
+  }
+  if (!LSTART_RE.test(start)) {
+    throw new ProcessInstanceError("probe_failed", `ps returned an unrecognised start time for pid ${pid}`);
+  }
   return start;
 }
 
@@ -108,11 +152,21 @@ async function readPerPidLstart(pid: number, run: ProcessIdentityDeps["execFile"
  *   "the process was replaced".
  */
 export async function processInstanceId(pid: number, deps: Partial<ProcessIdentityDeps> = {}): Promise<string> {
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`invalid pid: ${pid}`);
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new ProcessInstanceError("invalid_pid", `invalid pid: ${pid}`);
   const platform = deps.platform ?? defaultDeps.platform;
   if (platform === "linux") {
     const read = deps.readFile ?? defaultDeps.readFile;
-    const start = linuxStartTime(await read(`/proc/${pid}/stat`, "utf8"));
+    let statRaw: string;
+    try {
+      statRaw = await read(`/proc/${pid}/stat`, "utf8");
+    } catch (error) {
+      throw new ProcessInstanceError(
+        isMissingProcError(error) ? "process_exited" : "probe_failed",
+        errorMessageOf(error),
+        { cause: error },
+      );
+    }
+    const start = linuxStartTime(statRaw);
     return `${pid}@${start}`;
   }
 
@@ -134,17 +188,24 @@ export async function processInstanceId(pid: number, deps: Partial<ProcessIdenti
     const cachedStart = table?.lstartByPid.get(pid);
     // The parser only stores validated lstarts; this guards injected PsTableCacheLike implementations.
     if (cachedStart !== undefined && LSTART_RE.test(cachedStart)) {
-      if (!(deps.processAlive ?? pidExists)(pid)) throw new Error(`process ${pid} is no longer running`);
+      if (!(deps.processAlive ?? pidExists)(pid)) {
+        throw new ProcessInstanceError("process_exited", `process ${pid} is no longer running`);
+      }
       return `${pid}@${cachedStart}`;
     }
     if (!fallbackExec) {
-      if (!table) throw new Error(`ps table scan failed for pid ${pid}`);
-      if (cachedStart === undefined || !cachedStart.trim()) throw new Error(`ps returned no start time for pid ${pid}`);
-      throw new Error(`ps returned an unrecognised start time for pid ${pid}`);
+      if (!table) throw new ProcessInstanceError("probe_failed", `ps table scan failed for pid ${pid}`);
+      if (cachedStart === undefined || !cachedStart.trim()) {
+        const code: ProcessInstanceErrorCode =
+          deps.processAlive && !deps.processAlive(pid) ? "process_exited" : "probe_failed";
+        throw new ProcessInstanceError(code, `ps returned no start time for pid ${pid}`);
+      }
+      throw new ProcessInstanceError("probe_failed", `ps returned an unrecognised start time for pid ${pid}`);
     }
   }
 
-  const start = await readPerPidLstart(pid, fallbackExec ?? defaultDeps.execFile);
+  const processAlive = deps.processAlive ?? (deps.execFile === undefined ? pidExists : undefined);
+  const start = await readPerPidLstart(pid, fallbackExec ?? defaultDeps.execFile, processAlive);
   return `${pid}@${start}`;
 }
 
@@ -156,40 +217,50 @@ export async function readLiveLocalProcess(
   pid: number,
   deps: Partial<ProcessIdentityDeps> = {},
 ): Promise<LiveLocalProcess> {
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`invalid pid: ${pid}`);
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new ProcessInstanceError("invalid_pid", `invalid pid: ${pid}`);
   const platform = deps.platform ?? defaultDeps.platform;
   if (platform === "win32") {
-    throw new Error(`live local process inspection is unsupported on win32 (pid ${pid})`);
+    throw new ProcessInstanceError("unsupported", `live local process inspection is unsupported on win32 (pid ${pid})`);
   }
 
   if (platform === "linux") {
     const read = deps.readFile ?? defaultDeps.readFile;
-    const [stat, rawCmdline] = await Promise.all([
-      read(`/proc/${pid}/stat`, "utf8"),
-      read(`/proc/${pid}/cmdline`, "utf8"),
-    ]);
+    let stat: string;
+    let rawCmdline: string;
+    try {
+      [stat, rawCmdline] = await Promise.all([
+        read(`/proc/${pid}/stat`, "utf8"),
+        read(`/proc/${pid}/cmdline`, "utf8"),
+      ]);
+    } catch (error) {
+      throw new ProcessInstanceError(
+        isMissingProcError(error) ? "process_exited" : "probe_failed",
+        errorMessageOf(error),
+        { cause: error },
+      );
+    }
     const open = stat.indexOf("(");
     const close = stat.lastIndexOf(")");
     if (open < 0 || close <= open) {
-      throw new Error(`malformed /proc stat for pid ${pid}: missing comm`);
+      throw new ProcessInstanceError("probe_failed", `malformed /proc stat for pid ${pid}: missing comm`);
     }
     const comm = stat.slice(open + 1, close);
     if (!comm) {
-      throw new Error(`malformed /proc stat for pid ${pid}: empty comm`);
+      throw new ProcessInstanceError("probe_failed", `malformed /proc stat for pid ${pid}: empty comm`);
     }
     const fields = stat.slice(close + 1).trim().split(/\s+/);
     const state = fields[0];
     if (!state || state === "Z" || state === "X" || state === "x") {
-      throw new Error(`process ${pid} is not alive (state ${state ?? "missing"})`);
+      throw new ProcessInstanceError("process_exited", `process ${pid} is not alive (state ${state ?? "missing"})`);
     }
     const starttime = fields[19];
     if (!starttime || !/^\d+$/.test(starttime)) {
-      throw new Error(`malformed /proc stat for pid ${pid}: no start time`);
+      throw new ProcessInstanceError("probe_failed", `malformed /proc stat for pid ${pid}: no start time`);
     }
     const argv = rawCmdline.split("\0");
     while (argv.length > 0 && argv[argv.length - 1] === "") argv.pop();
     if (argv.length === 0) {
-      throw new Error(`empty /proc cmdline for pid ${pid}`);
+      throw new ProcessInstanceError("probe_failed", `empty /proc cmdline for pid ${pid}`);
     }
     return {
       pid,
@@ -201,30 +272,39 @@ export async function readLiveLocalProcess(
   }
 
   const run = deps.execFile ?? defaultDeps.execFile;
-  const { stdout } = await run(PS_PATH, ["-ww", "-p", String(pid), "-o", "stat=,lstart=,ucomm=,args="], {
-    timeout: PS_TIMEOUT_MS,
-    env: { ...process.env, LC_ALL: "C" },
-  });
+  let stdout: string;
+  try {
+    ({ stdout } = await run(PS_PATH, ["-ww", "-p", String(pid), "-o", "stat=,lstart=,ucomm=,args="], {
+      timeout: PS_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: "C" },
+    }));
+  } catch (error) {
+    const code: ProcessInstanceErrorCode =
+      deps.processAlive && !isTimeoutOrSignalError(error) && !deps.processAlive(pid)
+        ? "process_exited"
+        : "probe_failed";
+    throw new ProcessInstanceError(code, errorMessageOf(error), { cause: error });
+  }
   const lines = stdout
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   if (lines.length !== 1) {
-    throw new Error(`ps returned unexpected output for pid ${pid}`);
+    throw new ProcessInstanceError("probe_failed", `ps returned unexpected output for pid ${pid}`);
   }
   const match = PS_LIVE_PROCESS_LINE_RE.exec(lines[0]!);
   if (!match) {
-    throw new Error(`ps returned an unrecognised process line for pid ${pid}`);
+    throw new ProcessInstanceError("probe_failed", `ps returned an unrecognised process line for pid ${pid}`);
   }
   const stat = match[1]!;
   const lstart = match[2]!;
   const ucomm = match[3]!;
   const cmdline = (match[4] ?? "").trim();
   if (stat.startsWith("Z")) {
-    throw new Error(`process ${pid} is a zombie (stat ${stat})`);
+    throw new ProcessInstanceError("process_exited", `process ${pid} is a zombie (stat ${stat})`);
   }
   if (!cmdline) {
-    throw new Error(`ps returned empty args for pid ${pid}`);
+    throw new ProcessInstanceError("probe_failed", `ps returned empty args for pid ${pid}`);
   }
   return {
     pid,

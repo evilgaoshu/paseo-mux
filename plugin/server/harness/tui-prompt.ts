@@ -113,6 +113,9 @@ async function verifyOccupantBeforeWrite(
       message: "Could not verify the terminal process before writing: unexpected pane.process_info reply",
     };
   }
+  if (parsedProcess.data.process_info.foreground_unknown) {
+    return { code: "unavailable", message: "Could not verify the terminal process before writing" };
+  }
   if (parsedProcess.data.process_info.foreground_process_group_id !== target.pid) {
     return { code: "process_changed", message: "The foreground process in the terminal changed" };
   }

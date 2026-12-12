@@ -1,6 +1,7 @@
 import type {
   ProviderCatalog, ProviderConfigChanges, ProviderConfigState, ProviderModel,
 } from "@getpaseo/plugin/server/provider";
+import { InputValidationFreezeError } from "./backend/types.js";
 import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
@@ -340,6 +341,11 @@ export class ConfigController {
         if (fresh) { this.adopt(fresh); this.publish(); }
       }
     } catch (error) {
+      if (error instanceof InputValidationFreezeError && !session.isAborted && state.outcome === "active") {
+        session.freeze(error.title, error.message);
+        fail(error.message, "read_only");
+        return;
+      }
       fail(session.isAborted ? "The conversation was closed" : error instanceof Error ? error.message : String(error),
         session.isAborted ? "closed" : "failed");
     } finally {

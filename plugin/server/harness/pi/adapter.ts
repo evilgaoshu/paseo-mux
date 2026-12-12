@@ -10,15 +10,16 @@ import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import { createProcessMatcher } from "../kit/process-match.js";
 import { StatWatch, type StatPollResult, type StatWatchOptions } from "../../stat-watch.js";
-import type {
-  HarnessAdapter,
-  InputMode,
-  PaneObservation,
-  PromptDelivery,
-  TranscriptLocator,
-  TranscriptReader,
-  TranscriptSnapshot,
-  TranscriptUnreadableReason,
+import {
+  InputValidationFreezeError,
+  type HarnessAdapter,
+  type InputMode,
+  type PaneObservation,
+  type PromptDelivery,
+  type TranscriptLocator,
+  type TranscriptReader,
+  type TranscriptSnapshot,
+  type TranscriptUnreadableReason,
 } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
@@ -1001,10 +1002,18 @@ export const piAdapter: PiAdapter = {
       // Never read local /proc, ps, or local companion socket with a remote pid (#16).
       if (processIdentity) {
         if (!processIdentity.supported || !processIdentity.instanceId || processIdentity.pid !== pid) {
-          throw new Error(processIdentity.reason ?? "Remote Pi pane cannot be validated without remote process identity");
+          throw new InputValidationFreezeError(
+            "remote_unsupported",
+            "Remote pane cannot be validated locally",
+            processIdentity.reason ?? "Remote Pi pane cannot be validated without remote process identity",
+          );
         }
         if (!isBackendFallbackPane(paneId)) {
-          throw new Error("Remote Pi pane requires a local input companion, which is unavailable on remote hosts");
+          throw new InputValidationFreezeError(
+            "remote_unsupported",
+            "Input companion unavailable",
+            "Remote Pi pane requires a local input companion, which is unavailable on remote hosts",
+          );
         }
         return {
           pid,
@@ -1018,7 +1027,11 @@ export const piAdapter: PiAdapter = {
         };
       }
       if (!isBackendFallbackPane(paneId)) {
-        throw new Error("Remote Pi pane requires a local input companion, which is unavailable on remote hosts");
+        throw new InputValidationFreezeError(
+          "remote_unsupported",
+          "Input companion unavailable",
+          "Remote Pi pane requires a local input companion, which is unavailable on remote hosts",
+        );
       }
       const host = remoteHostOf(pane?.terminalId ?? "") ?? remoteHostOf(pane?.paneId ?? "");
       return {
@@ -1054,17 +1067,27 @@ export const piAdapter: PiAdapter = {
     }
     if (!ref) {
       const probe = await probePiCompanion(pid, null, signal);
+      if (probe.transientFailure) {
+        throw new Error(probe.errorMessage ?? "Pi input companion probe failed transiently.");
+      }
       if (!probe.reachable && isBackendFallbackPane(paneId)) {
         // Stale unlistening socket left on disk: no live companion is listening, so degrade instead of freezing.
         return localDegradedIdentity();
       }
       if (probe.reachable && !probe.current) {
-        throw new Error(
+        throw new InputValidationFreezeError(
+          "companion_incompatible",
+          "Input companion unavailable",
           `The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen.`,
         );
       }
+      throw new InputValidationFreezeError(
+        probe.reachable ? "session_mismatch" : "companion_unavailable",
+        "Input companion unavailable",
+        "Pi requires a native session ref.",
+      );
     }
-    const { instanceId } = await inspectPiInput(pid, requireRef(ref), signal);
+    const { instanceId } = await inspectPiInput(pid, ref, signal);
     return { pid, instanceId };
   },
   submitPrompt: async (target, text, { signal, request, delivery }): Promise<PromptDelivery> => {

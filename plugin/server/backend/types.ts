@@ -80,6 +80,26 @@ export const DEFINITE_PRE_WRITE_ERRORS: ReadonlySet<string> = new Set([
   "unknown_method",
 ]);
 
+export type InputValidationFreezeReason =
+  | "companion_unavailable"
+  | "companion_incompatible"
+  | "session_mismatch"
+  | "process_replaced"
+  | "remote_unsupported"
+  | "non_interactive";
+
+/** Definitive input/process validation failure that should freeze a chat read-only (as opposed to transient timeouts/blips). */
+export class InputValidationFreezeError extends Error {
+  readonly reason: InputValidationFreezeReason;
+  readonly title: string;
+  constructor(reason: InputValidationFreezeReason, title: string, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "InputValidationFreezeError";
+    this.reason = reason;
+    this.title = title;
+  }
+}
+
 /** `agent.prompt` wait options. */
 export interface AgentPromptWaitOptions {
   until?: Array<"idle" | "working" | "blocked" | "done" | "unknown">;

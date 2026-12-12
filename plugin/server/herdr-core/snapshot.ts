@@ -335,7 +335,10 @@ export class HerdrCoreSnapshots {
           options.signal,
         )) as HcTerminal;
       }
-      const pid = term.foreground?.pid ?? term.pid ?? null;
+      if (!cached && !term.foreground && term.state !== "finished") {
+        throw new BackendError("unavailable", `Could not verify foreground process identity for herdr-core terminal ${paneId}`);
+      }
+      const pid = term.foreground?.pid ?? (cached ? term.pid : null) ?? null;
       return buildRemoteProcessIdentity({
         host: remoteHost,
         pid,
@@ -344,7 +347,10 @@ export class HerdrCoreSnapshots {
       });
     }
     const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
-    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    if (!cached && proc.foreground_unknown) {
+      throw new BackendError("unavailable", `Could not verify foreground process identity for herdr-core terminal ${paneId}`);
+    }
+    const pid = proc.foreground_process_group_id ?? (cached ? proc.shell_pid : null) ?? null;
     return buildLocalProcessIdentity({
       pid,
       tty: proc.tty ?? null,

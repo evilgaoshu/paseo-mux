@@ -961,7 +961,8 @@ esac
       expect(popoverText).toContain("Live terminal session");
       expect(popoverText).toContain("claude-opus-4-6");
       expect(popoverText).toContain("Pane");
-      expect(popoverText).toContain("Use Paseo’s model picker below to change models.");
+      expect(popoverText).toContain("Reported by the live TUI. Change models in the terminal.");
+      expect(popoverText).not.toContain("model picker");
       expect(await modelPopover.locator("[aria-disabled='true'], [role='menuitem']").count()).toBe(0);
     } finally {
       await desktopPage.keyboard.press("Escape").catch(() => {});

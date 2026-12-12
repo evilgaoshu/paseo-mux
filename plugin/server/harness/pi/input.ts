@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
 import { monotonicNow } from "../../backend/ps-table-cache.js";
-import type { ConfigureResult, HarnessConfig, HarnessModel, InterruptResult, PromptDelivery } from "../types.js";
+import { InputValidationFreezeError, type ConfigureResult, type HarnessConfig, type HarnessModel, type InterruptResult, type PromptDelivery } from "../types.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
 import { COMPANION_SHA256 } from "./companion-hash.js";
@@ -110,6 +110,8 @@ export async function piInputReachable(pid: number, deps: PiInputDeps = defaultD
 export interface PiCompanionProbe {
   reachable: boolean;
   current: boolean;
+  transientFailure?: boolean;
+  errorMessage?: string;
   idle?: boolean;
   hasDraft?: boolean | null;
   dialogActive?: boolean;
@@ -171,7 +173,18 @@ export async function probePiCompanion(
 ): Promise<PiCompanionProbe> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return { reachable: false, current: false };
   const outcome = await call(pid, "inspect", { ...(ref ? { ref } : {}), models: false }, signal, deps);
-  if (outcome.type !== "reply") return { reachable: false, current: false };
+  if (outcome.type !== "reply") {
+    const transientFailure =
+      outcome.kind === "timeout" ||
+      outcome.kind === "io_error" ||
+      outcome.kind === "aborted" ||
+      outcome.kind === "malformed_reply";
+    return {
+      reachable: false,
+      current: false,
+      ...(transientFailure ? { transientFailure: true, errorMessage: outcome.message } : {}),
+    };
+  }
   const { reply } = outcome;
   const current = reply.companionSha256 === COMPANION_SHA256;
   if (reply.type === "inspected") {
@@ -187,14 +200,28 @@ export async function probePiCompanion(
   return { reachable: true, current };
 }
 
-interface RoundTrip { wrote: boolean; line?: string; message?: string; }
+type CallFailureKind =
+  | "no_socket"
+  | "connect_refused"
+  | "timeout"
+  | "io_error"
+  | "aborted"
+  | "protocol_mismatch"
+  | "malformed_reply";
+
+interface RoundTrip {
+  wrote: boolean;
+  line?: string;
+  kind?: Exclude<CallFailureKind, "no_socket" | "protocol_mismatch" | "malformed_reply">;
+  message?: string;
+}
 
 function exchange(socketPath: string, payload: string, timeoutMs: number, signal?: AbortSignal): Promise<RoundTrip> {
   return new Promise((resolve) => {
-    if (signal?.aborted) { resolve({ wrote: false, message: "Pi input was aborted before sending." }); return; }
+    if (signal?.aborted) { resolve({ wrote: false, kind: "aborted", message: "Pi input was aborted before sending." }); return; }
     let socket: net.Socket;
     try { socket = net.createConnection({ path: socketPath }); }
-    catch (error) { resolve({ wrote: false, message: `Pi input socket could not connect: ${String(error)}` }); return; }
+    catch (error) { resolve({ wrote: false, kind: "io_error", message: `Pi input socket could not connect: ${String(error)}` }); return; }
     let wrote = false;
     let settled = false;
     let buffer = "";
@@ -206,11 +233,14 @@ function exchange(socketPath: string, payload: string, timeoutMs: number, signal
       socket.destroy();
       resolve({ ...result, wrote });
     };
-    const abort = () => finish({ message: "Pi input was aborted." });
-    const timer = setTimeout(() => finish({ message: "Pi input companion reply timed out." }), timeoutMs);
+    const abort = () => finish({ kind: "aborted", message: "Pi input was aborted." });
+    const timer = setTimeout(() => finish({ kind: "timeout", message: "Pi input companion reply timed out." }), timeoutMs);
     signal?.addEventListener("abort", abort, { once: true });
     socket.setEncoding("utf8");
-    socket.on("error", (error) => finish({ message: `Pi input socket failed: ${error.message}` }));
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      const kind = !wrote && (error.code === "ECONNREFUSED" || error.code === "ENOENT") ? "connect_refused" : "io_error";
+      finish({ kind, message: `Pi input socket failed: ${error.message}` });
+    });
     socket.on("connect", () => {
       if (settled) return;
       // Set before the write: even a failing write may have delivered bytes.
@@ -219,24 +249,25 @@ function exchange(socketPath: string, payload: string, timeoutMs: number, signal
     });
     socket.on("data", (chunk: string) => {
       buffer += chunk;
-      if (buffer.length > MAX_REPLY_CHARS) { finish({ message: "Pi input companion reply was too large." }); return; }
+      if (buffer.length > MAX_REPLY_CHARS) { finish({ kind: "io_error", message: "Pi input companion reply was too large." }); return; }
       const newline = buffer.indexOf("\n");
       if (newline >= 0) finish({ line: buffer.slice(0, newline) });
     });
-    socket.on("close", () => finish({ message: "Pi input companion closed without a complete reply." }));
+    socket.on("close", () => finish({ kind: "io_error", message: "Pi input companion closed without a complete reply." }));
   });
 }
 
 type Outcome =
   | { type: "reply"; reply: Record<string, unknown> }
   /** `wrote` false = the request certainly did not reach Pi. */
-  | { type: "failed"; wrote: boolean; message: string };
+  | { type: "failed"; wrote: boolean; kind: CallFailureKind; message: string };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 async function call(pid: number, op: Op, fields: Record<string, unknown>, signal: AbortSignal | undefined, deps: PiInputDeps): Promise<Outcome> {
   const nonce = randomUUID();
   const payload = `${JSON.stringify({ ...fields, v: PROTOCOL, op, nonce, pid })}\n`;
+  let kind: CallFailureKind = "no_socket";
   let message = "No private Pi input socket was found for this process.";
   for (const base of await socketBasesFor(pid, deps)) {
     const socket = await secureSocket(base, pid);
@@ -245,18 +276,22 @@ async function call(pid: number, op: Op, fields: Record<string, unknown>, signal
     if (result.line !== undefined) {
       let reply: unknown;
       try { reply = JSON.parse(result.line); } catch { reply = undefined; }
-      if (!isRecord(reply) || reply.v !== PROTOCOL || reply.nonce !== nonce || reply.pid !== pid ||
+      if (isRecord(reply) && reply.v !== PROTOCOL) {
+        return { type: "failed", wrote: true, kind: "protocol_mismatch", message: "Pi input companion reply was malformed or did not match the request." };
+      }
+      if (!isRecord(reply) || reply.nonce !== nonce || reply.pid !== pid ||
           typeof reply.instanceId !== "string" || !reply.instanceId ||
           (fields.instanceId !== undefined && reply.instanceId !== fields.instanceId && !(reply.type === "rejected" && reply.code === "identity_mismatch"))) {
-        return { type: "failed", wrote: true, message: "Pi input companion reply was malformed or did not match the request." };
+        return { type: "failed", wrote: true, kind: "malformed_reply", message: "Pi input companion reply was malformed or did not match the request." };
       }
       return { type: "reply", reply };
     }
     message = result.message ?? message;
+    kind = result.kind ?? "io_error";
     // Only a socket that never accepted the request (a stale leftover) lets the next location be tried.
-    if (result.wrote || signal?.aborted) return { type: "failed", wrote: result.wrote, message };
+    if (result.wrote || signal?.aborted || kind === "timeout") return { type: "failed", wrote: result.wrote, kind, message };
   }
-  return { type: "failed", wrote: false, message };
+  return { type: "failed", wrote: false, kind, message };
 }
 
 const refusal = (reply: Record<string, unknown>): { code: string; message: string } | null =>
@@ -303,21 +338,49 @@ export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?:
   const started = await deps.processIdentity(pid);
   const handshakeStartedAt = (deps.now ?? monotonicNow)();
   const outcome = await call(pid, "inspect", { ref, models: false }, signal, deps);
-  if (outcome.type === "failed") throw new Error(await unavailableMessage(outcome.message));
+  if (outcome.type === "failed") {
+    if (outcome.kind === "no_socket" || outcome.kind === "connect_refused") {
+      throw new InputValidationFreezeError("companion_unavailable", "Input companion unavailable", await unavailableMessage(outcome.message));
+    }
+    if (outcome.kind === "protocol_mismatch") {
+      throw new InputValidationFreezeError("companion_incompatible", "Input companion unavailable", await unavailableMessage(outcome.message));
+    }
+    throw new Error(outcome.message);
+  }
   const { reply } = outcome;
   const refused = refusal(reply);
-  if (refused) throw new Error(refused.message);
+  if (refused) {
+    if (refused.code === "state_unavailable") throw new Error(refused.message);
+    if (refused.code === "ref_mismatch") {
+      throw new InputValidationFreezeError("session_mismatch", "The native session changed", refused.message);
+    }
+    if (refused.code === "identity_mismatch") {
+      throw new InputValidationFreezeError("process_replaced", "The bound agent was replaced", refused.message);
+    }
+    if (refused.code === "bad_request") {
+      throw new InputValidationFreezeError("companion_incompatible", "Input companion unavailable", refused.message);
+    }
+    throw new InputValidationFreezeError("non_interactive", "Input companion unavailable", refused.message);
+  }
   if (reply.companionSha256 !== COMPANION_SHA256) {
-    throw new Error(`The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen.`);
+    throw new InputValidationFreezeError(
+      "companion_incompatible",
+      "Input companion unavailable",
+      `The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen.`,
+    );
   }
   if (reply.type !== "inspected" || reply.mode !== "tui" || !sameSession(ref, reply) || typeof reply.idle !== "boolean" ||
       (reply.leafId !== null && typeof reply.leafId !== "string")) {
-    throw new Error("Pi input companion did not confirm this interactive session; this session is read-only.");
+    throw new InputValidationFreezeError(
+      "non_interactive",
+      "Input companion unavailable",
+      "Pi input companion did not confirm this interactive session; this session is read-only.",
+    );
   }
   // Post-handshake check MUST be fresh (never reuse the pre-handshake snapshot) and may only join an
   // in-flight ps scan that started strictly after this handshake began.
   if (await deps.processIdentity(pid, { fresh: true, startedAfter: handshakeStartedAt }) !== started) {
-    throw new Error("The Pi process changed during the handshake.");
+    throw new InputValidationFreezeError("process_replaced", "The bound agent was replaced", "The Pi process changed during the handshake.");
   }
   return {
     pid, instanceId: `${started}${SEPARATOR}${reply.instanceId as string}`,

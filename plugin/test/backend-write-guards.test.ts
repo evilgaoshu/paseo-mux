@@ -16,7 +16,7 @@ import { createRexClient } from "../server/rex/client.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 import { TMUX_FIELD_SEP } from "../server/tmux/exec.js";
-import { createTmuxProcessInspector, isFallbackProcessInfo, type TmuxProcessInspector } from "../server/tmux/process.js";
+import { createTmuxProcessInspector, type TmuxProcessInspector } from "../server/tmux/process.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
 const SEP = TMUX_FIELD_SEP;
@@ -138,13 +138,12 @@ describe("tmux startAgent plain-shell and probe-failure write guards (#271 P0-3)
         }),
       },
       {
-        label: "failed OS process probe (synthesized fallbackProcessInfo)",
+        label: "failed OS process probe (foreground_unknown fallbackProcessInfo)",
         paneCommand: "sh",
         inspectProcess: async (seed, opts) => {
           const info = await failingOsInspector(seed, opts);
-          // Prove that the fallback indeed synthesized a shell-looking record that would fool plain checks without tagging.
-          expect(isFallbackProcessInfo(info)).toBe(true);
-          expect(info.foreground_processes[0]?.argv).toEqual(["sh"]);
+          expect(info.foreground_unknown).toBe(true);
+          expect(info.foreground_processes).toEqual([]);
           return info;
         },
       },

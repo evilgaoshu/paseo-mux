@@ -861,6 +861,13 @@ export function createTuiApprovalSupport(
         };
       }
       if (!isStillActive()) return notPending();
+      if (procInfo.foreground_unknown) {
+        return {
+          type: "rejected",
+          code: "unavailable",
+          message: "Could not verify terminal process identity.",
+        };
+      }
       if (procInfo.foreground_process_group_id !== target.pid) {
         clearIfActive();
         return {

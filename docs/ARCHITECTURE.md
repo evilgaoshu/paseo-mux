@@ -64,7 +64,7 @@ A chat is bound to a backend **terminal** and persisted with the Paseo chat: `ha
 
 Chats are **created** (`launchAgent`, then open), **bound** (`muxBind` option: attach to a running agent, replay history once the client calls `mux.chat.ready`), or **reopened** from persistence.
 
-`validateAgent` runs before every prompt and on every reconcile: it re-lists agents and checks the terminal, agent kind, native session, foreground process and its identity (`processInstanceId`: pid + start time). Any mismatch calls `freeze`: the chat goes read-only, open cards are withdrawn, one notice is emitted, and no input is ever sent again. A vanished terminal is recovered only if exactly one agent has the same session ref and the chat holds an `occupant`.
+`validateAgent` runs on open, before every prompt, and on every reconcile: it re-lists agents and checks the terminal, agent kind, native session, foreground process and its identity (`processInstanceId`: pid + start time). Only definitive mismatches, confirmed missing agents, or non-recoverable validation errors (`InputValidationFreezeError`, unsupported remote panes) call `freeze`: the chat goes read-only, open cards are withdrawn, one notice is emitted, and no input is ever sent again. Transient failures (backend timeouts, unreadable foreground process info marked `foreground_unknown`, `/proc` or `ps` probe errors, or companion socket timeouts — including during `open()`) never freeze the chat: they leave it `active` with `connected = false` (input paused, zero bytes written) and complete initial validation and resume automatically on the next successful reconcile. A vanished terminal is recovered only if exactly one agent has the same session ref and the chat holds an `occupant`.
 
 ## Turn lifecycle
 

@@ -184,15 +184,21 @@ export class RexInspector {
         procRes.status === "ok" ? procRes.value : null,
         null,
       );
+      if (!cached && proc.foreground_unknown) {
+        throw new BackendError("unavailable", `Could not verify foreground process identity for Rex pane ${paneId}`);
+      }
       return buildRemoteProcessIdentity({
         host: target.host,
-        pid: proc.foreground_process_group_id ?? proc.shell_pid ?? null,
+        pid: proc.foreground_process_group_id ?? (cached ? proc.shell_pid : null) ?? null,
         tty: proc.tty ?? null,
         unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
       });
     }
     const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
-    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    if (!cached && proc.foreground_unknown) {
+      throw new BackendError("unavailable", `Could not verify foreground process identity for Rex pane ${paneId}`);
+    }
+    const pid = proc.foreground_process_group_id ?? (cached ? proc.shell_pid : null) ?? null;
     return buildLocalProcessIdentity({
       pid,
       tty: proc.tty ?? null,
@@ -748,8 +754,10 @@ export class RexInspector {
 
     if (event.kind === "block_child_exited") {
       const nextProc: PaneProcessInfo = {
-        ...state.proc,
+        pane_id: state.proc.pane_id,
+        shell_pid: state.proc.shell_pid,
         foreground_process_group_id: null,
+        tty: state.proc.tty,
         foreground_processes: [],
       };
       this.blocks.pendingLaunches.delete(paneId);

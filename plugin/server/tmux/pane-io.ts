@@ -1,6 +1,5 @@
-import type { SendKeysOptions } from "../backend/pane-backend.js";
+import type { SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { SendTextOptions } from "../backend/pane-backend.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import {
@@ -13,7 +12,7 @@ import {
 import { isPlainShellForeground, isShellProcess } from "../shell.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
-import { isFallbackProcessInfo, type TmuxProcessInspector } from "./process.js";
+import type { TmuxProcessInspector } from "./process.js";
 import { isNoServerError, safeRawListPanes, tmuxPaneWriteBlockReason, type TmuxExecFn } from "./exec.js";
 import type { TmuxLayout } from "./layout.js";
 import type { TmuxPaneProcesses } from "./pane-process.js";
@@ -172,6 +171,9 @@ export class TmuxPaneIo {
             throw new BackendError("agent_not_ready", blockReason);
           }
         }
+        if (live.proc.foreground_unknown) {
+          throw new BackendError("unavailable", `Could not verify the foreground process for tmux pane ${paneId}`);
+        }
         if (live.proc.foreground_process_group_id !== options.expectedPid) {
           throw new BackendError("process_changed", "The foreground process in the terminal changed");
         }
@@ -294,7 +296,7 @@ export class TmuxPaneIo {
     const probes = this.getProbes();
 
     // When `startAgent` created a fresh pane itself (`!reusingPane`), there is no caller-side `agent_pane_busy`
-    // retry loop and the new shell's initial process probe can briefly be empty or unavailable. Re-probe live
+    // retry loop and the new shell's initial process probe can briefly be empty or unknown. Re-probe live
     // within a short bounded window, still refusing to write unless a genuine plain interactive shell is verified.
     // Existing-pane callers (`launchAgent`, `restartAgent`, `resetAgentInPane`) already retry `agent_pane_busy`.
     const startedProbeAt = Date.now();
@@ -316,13 +318,14 @@ export class TmuxPaneIo {
           paneTty: pane.tty,
           paneCurrentCommand: pane.command,
           paneCurrentPath: pane.cwd,
+          paneDead: pane.paneDead,
         },
         { fresh: true },
       );
-      if (detectTmuxAgentKind(proc, probes) !== null) {
+      if (!proc.foreground_unknown && detectTmuxAgentKind(proc, probes) !== null) {
         throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
       }
-      if (!isFallbackProcessInfo(proc) && isPlainShellForeground(proc)) {
+      if (!proc.foreground_unknown && isPlainShellForeground(proc)) {
         break;
       }
       const canRetryNewPane =
@@ -330,6 +333,9 @@ export class TmuxPaneIo {
         attempt + 1 < NEW_PANE_SHELL_MAX_ATTEMPTS &&
         Date.now() - startedProbeAt < NEW_PANE_SHELL_READY_TIMEOUT_MS;
       if (!canRetryNewPane) {
+        if (proc.foreground_unknown) {
+          throw new BackendError("agent_pane_busy", `tmux pane ${paneId} foreground process could not be verified`);
+        }
         throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
       }
       await this.sleep(NEW_PANE_SHELL_POLL_MS, options.signal);
@@ -434,6 +440,12 @@ export class TmuxPaneIo {
     // agent has exited, whatever the process scan says.
     if (isShellProcess({ name: paneCurrentCommand })) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+    }
+    if (proc.foreground_unknown) {
+      if (params.expectedPid !== undefined) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+      throw new BackendError("agent_not_ready", `Could not verify the foreground process for agent ${params.target}`);
     }
     const liveKind = detectTmuxAgentKind(proc, probes);
     if (!liveKind || liveKind !== agent.agent) {

@@ -175,8 +175,9 @@ export function createStatusProbes({
       const info = await fetchCachedPaneProcess(req, agent.pane_id, processCache);
       if (!info) return null;
       const leader = info.foreground_processes.find((candidate) => candidate.pid === info.foreground_process_group_id) ?? info.foreground_processes[0];
-      const name = leader?.name?.replace(/^-/, "").trim();
-      return name ? [agent.terminal_id, { name: name.slice(0, 80), isShell: isShellProcess({ name: leader!.name }) }] : null;
+      const rawName = leader?.name ?? (info.foreground_unknown ? info.foreground_command_hint ?? undefined : undefined);
+      const name = rawName?.replace(/^-/, "").trim();
+      return name ? [agent.terminal_id, { name: name.slice(0, 80), isShell: isShellProcess({ name: rawName! }) }] : null;
     }));
     return new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null));
   };

@@ -27,15 +27,17 @@ describe("external plugin contracts", () => {
       "harness",
       "outcome",
       "sessionRef",
+      "canConfigureModel",
     ]);
     expect(muxAgentMetadataSchema.shape.version.value).toBe(1);
     expect(muxAgentMetadataSchema.shape.backend.options).toEqual(["herdr-core", "rex", "tmux"]);
     expect(muxAgentMetadataSchema.shape.outcome.options).toEqual(["active", "readonly"]);
     expect(Object.keys(muxAgentMetadataSchema.shape.sessionRef.unwrap().shape)).toEqual(["kind", "value"]);
+    expect(muxAgentMetadataSchema.shape.canConfigureModel.isOptional()).toBe(true);
   });
 
-  it("accepts valid active and readonly payloads (including nullable fields) and fits JsonValue", () => {
-    const active: MuxAgentMetadata = {
+  it("accepts valid active and readonly payloads (including nullable and optional fields) and fits JsonValue", () => {
+    const active = {
       version: 1,
       backend: "herdr-core",
       terminalId: "hc:t1",
@@ -44,8 +46,21 @@ describe("external plugin contracts", () => {
       harness: "claude",
       outcome: "active",
       sessionRef: { kind: "claude-session-id", value: "sess-123" },
-    };
-    const readonlyNullable: MuxAgentMetadata = {
+      canConfigureModel: false,
+    } as const satisfies MuxAgentMetadata;
+    const activeLivePi = {
+      version: 1,
+      backend: "tmux",
+      terminalId: "tmux:%2",
+      paneId: "tmux:%2",
+      workspaceId: "tmux:ws:$0",
+      harness: "pi",
+      outcome: "active",
+      sessionRef: { kind: "path", value: "/tmp/pi.jsonl" },
+      canConfigureModel: true,
+    } as const satisfies MuxAgentMetadata;
+    // Older-server payload omitting optional `canConfigureModel` still parses cleanly.
+    const readonlyNullable = {
       version: 1,
       backend: "tmux",
       terminalId: "tmux:%1",
@@ -54,8 +69,8 @@ describe("external plugin contracts", () => {
       harness: "generic",
       outcome: "readonly",
       sessionRef: null,
-    };
-    const rexActive: MuxAgentMetadata = {
+    } as const satisfies MuxAgentMetadata;
+    const rexActive = {
       version: 1,
       backend: "rex",
       terminalId: "rex:pane-9",
@@ -64,11 +79,17 @@ describe("external plugin contracts", () => {
       harness: "codex",
       outcome: "active",
       sessionRef: { kind: "codex-thread-id", value: "thr-9" },
-    };
+      canConfigureModel: false,
+    } as const satisfies MuxAgentMetadata;
 
     const jsonCheck: JsonValue = active;
+    const jsonCheckLivePi: JsonValue = activeLivePi;
+    const jsonCheckLegacy: JsonValue = readonlyNullable;
     expect(jsonCheck).toEqual(active);
+    expect(jsonCheckLivePi).toEqual(activeLivePi);
+    expect(jsonCheckLegacy).toEqual(readonlyNullable);
     expect(muxAgentMetadataSchema.parse(active)).toEqual(active);
+    expect(muxAgentMetadataSchema.parse(activeLivePi)).toEqual(activeLivePi);
     expect(muxAgentMetadataSchema.parse(readonlyNullable)).toEqual(readonlyNullable);
     expect(muxAgentMetadataSchema.parse(rexActive)).toEqual(rexActive);
   });
@@ -91,6 +112,8 @@ describe("external plugin contracts", () => {
     expect(muxAgentMetadataSchema.safeParse({ ...base, outcome: "frozen" }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, sessionRef: { kind: "k" } }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, sessionRef: "abc" }).success).toBe(false);
+    expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureModel: "yes" }).success).toBe(false);
+    expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureModel: null }).success).toBe(false);
     const { terminalId: _missing, ...withoutTerminalId } = base;
     expect(muxAgentMetadataSchema.safeParse(withoutTerminalId).success).toBe(false);
   });

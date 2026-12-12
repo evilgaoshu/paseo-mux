@@ -153,6 +153,7 @@ export interface MuxBindingMeta {
   readonly terminalId: string;
   readonly paneId: string | null;
   readonly workspaceId: string | null;
+  readonly canConfigureModel: boolean | null;
 }
 
 interface AgentSnapshotLike {
@@ -212,7 +213,13 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
   if (!metadata || typeof metadata !== "object" || !("mux" in metadata)) return null;
   const mux = (metadata as { mux?: unknown }).mux;
   if (!mux || typeof mux !== "object") return null;
-  const record = mux as { backend?: unknown; terminalId?: unknown; paneId?: unknown; workspaceId?: unknown };
+  const record = mux as {
+    backend?: unknown;
+    terminalId?: unknown;
+    paneId?: unknown;
+    workspaceId?: unknown;
+    canConfigureModel?: unknown;
+  };
   const parsedBackend = backendKindSchema.safeParse(record.backend);
   if (!parsedBackend.success || typeof record.terminalId !== "string" || !record.terminalId.trim()) return null;
   return {
@@ -220,7 +227,31 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     terminalId: record.terminalId.trim(),
     paneId: typeof record.paneId === "string" && record.paneId.trim() ? record.paneId.trim() : null,
     workspaceId: typeof record.workspaceId === "string" && record.workspaceId.trim() ? record.workspaceId.trim() : null,
+    canConfigureModel: typeof record.canConfigureModel === "boolean" ? record.canConfigureModel : null,
   };
+}
+
+/**
+ * Resolve whether this live Mux chat can switch models from Paseo (`true`), must switch in the terminal
+ * (`false`), or is unknown (`null`, e.g. older server or missing `metadata.mux`).
+ */
+export function resolveCanConfigureModel(
+  meta: Pick<MuxBindingMeta, "terminalId" | "canConfigureModel"> | null | undefined,
+): boolean | null {
+  if (!meta) return null;
+  if (remoteHostOf(meta.terminalId) !== null) return false;
+  return meta.canConfigureModel;
+}
+
+/** Footer hint for `MuxModelPopover`, accurate to the session's live model-switching capability. */
+export function formatModelPopoverHint(canConfigureModel: boolean | null | undefined): string {
+  if (canConfigureModel === true) {
+    return "Reported by the live TUI. Use Paseo’s model picker below to change models.";
+  }
+  if (canConfigureModel === false) {
+    return "Reported by the live TUI. Change models in the terminal.";
+  }
+  return "Reported by the live TUI.";
 }
 
 /** Concise terminal pane + host context formatted for `MuxModelPopover` (e.g. `tmux:%0 · local`). */
@@ -270,7 +301,8 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     (a.muxMeta?.backend ?? null) === (b.muxMeta?.backend ?? null) &&
     (a.muxMeta?.terminalId ?? null) === (b.muxMeta?.terminalId ?? null) &&
     (a.muxMeta?.paneId ?? null) === (b.muxMeta?.paneId ?? null) &&
-    (a.muxMeta?.workspaceId ?? null) === (b.muxMeta?.workspaceId ?? null)
+    (a.muxMeta?.workspaceId ?? null) === (b.muxMeta?.workspaceId ?? null) &&
+    (a.muxMeta?.canConfigureModel ?? null) === (b.muxMeta?.canConfigureModel ?? null)
   );
 }
 
@@ -587,6 +619,7 @@ export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverPro
   const model = detail?.runtimeInfo?.model?.trim() || null;
   const thinking = detail?.runtimeInfo?.thinkingOptionId?.trim() || null;
   const paneContext = detail?.muxMeta ? formatMuxPaneContext(detail.muxMeta) : null;
+  const modelHint = formatModelPopoverHint(resolveCanConfigureModel(detail?.muxMeta));
 
   return (
     <View
@@ -677,7 +710,7 @@ export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverPro
       )}
 
       <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-        Reported by the live TUI. Use Paseo’s model picker below to change models.
+        {modelHint}
       </Text>
     </View>
   );

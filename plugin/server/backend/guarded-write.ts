@@ -253,6 +253,14 @@ export async function runBestEffortGuardedSendKeys(
         message: `Could not verify foreground process before sending keys: ${errorMessage(error)}`,
       };
     }
+    if (proc.process_info.foreground_unknown) {
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+        message: "Could not verify foreground process before sending keys.",
+      };
+    }
     if (proc.process_info.foreground_process_group_id !== options.expectedPid) {
       return {
         type: "rejected",

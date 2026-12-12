@@ -63,6 +63,7 @@ export class TmuxPaneProcesses {
         paneTty: match.tty,
         paneCurrentCommand: match.command,
         paneCurrentPath: match.cwd,
+        paneDead: match.paneDead,
       },
       { fresh: true },
     );
@@ -105,7 +106,10 @@ export class TmuxPaneProcesses {
 
   async inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
     const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
-    const pid = proc.foreground_process_group_id ?? proc.shell_pid ?? null;
+    if (!cached && proc.foreground_unknown) {
+      throw new BackendError("unavailable", `Could not verify foreground process identity for tmux pane ${paneId}`);
+    }
+    const pid = proc.foreground_process_group_id ?? (cached ? proc.shell_pid : null) ?? null;
     return buildLocalProcessIdentity({
       pid,
       tty: proc.tty ?? null,

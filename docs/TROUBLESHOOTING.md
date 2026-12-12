@@ -12,7 +12,7 @@ The Mux screen or a provider status lists each enabled backend with its error, f
 | Rex | `rex --autostart=false server status` succeeds. Mux never starts Rex. |
 | tmux | `tmux ls` works and `tmux` is on the daemon's `PATH` |
 
-The daemon uses its own environment, not your shell's. "Lost connection to the terminal backend" in a chat is not a freeze: input resumes when the backend answers.
+The daemon uses its own environment, not your shell's. "Disconnected from …" (for example `Disconnected from herdr-core`, `Disconnected from Rex`, `Disconnected from tmux`, or `Disconnected from terminal backend`) in a chat is not a freeze — including when a backend, process-check, or companion timeout happens while opening a chat: input is paused with nothing sent and resumes automatically when the backend answers.
 
 ## A chat went read-only
 
@@ -90,7 +90,7 @@ Mux never guesses transcripts by folder or timestamp. To show replies in Paseo C
 
 ## Agent is read-only
 
-On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without exact dialog guards, native abort, or live model/thinking controls. A row shows **read-only** when a loaded companion fails handshake (for example outdated) or pane validation fails.
+On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without exact dialog guards, native abort, or live model/thinking controls. A row or chat goes **read-only** only on a definitive mismatch, missing agent, or non-recoverable companion/validation failure (for example an outdated companion or an unsupported remote pane) — never because a backend or process check timed out.
 
 1. Make sure the companion is current ([below](#pi-input-companion)).
 2. Run `/reload` in Pi (or click **Reload** in the row's **⋯** sheet when idle), then reopen the agent from the Mux screen. An already-open chat stays in its previous mode.
