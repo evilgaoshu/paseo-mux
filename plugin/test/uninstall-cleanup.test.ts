@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { main as runTmuxHooks } from "../scripts/install-tmux-hooks.mjs";
+import { cleanupStateDirs } from "../server/uninstall-cleanup-core.mjs";
 import {
   cleanupHooksIfPluginRemoved,
   isPluginRemovedFromPaseoConfig,
@@ -433,6 +434,57 @@ describe("uninstall-cleanup", () => {
     for (const file of lookalikes) fs.unlinkSync(file);
     const again = cleanupHooksIfPluginRemoved({ paseoHome: sb.paseoHome, env: sb.env, home: sb.home });
     expect(again.cleaned).toBe(true);
+    expect(fs.existsSync(sb.stateBase)).toBe(false);
+  });
+
+  it("cleanupStateDirs scope='hooks' cleans only hook state, preserves plugin runtime state, and rejects unknown scopes", () => {
+    const sb = makeSandbox();
+    fs.unlinkSync(path.join(sb.stateBase, "hooks"));
+
+    const tmuxRecord = path.join(sb.stateBase, "tmux-sessions", "pane-5.json");
+    const rexDir = path.join(sb.stateBase, "rex-sessions");
+    fs.mkdirSync(rexDir, { recursive: true });
+    const rexRecord = path.join(rexDir, "block-b5.json");
+    const claudeQuota = path.join(sb.stateBase, "claude-quota.json");
+    const agyQuota = path.join(sb.stateBase, "agy-quota.json");
+    const finishedUnseen = path.join(sb.stateBase, "finished-unseen.json");
+    const attachmentsDir = path.join(sb.stateBase, "attachments");
+    fs.mkdirSync(attachmentsDir, { recursive: true });
+    const attachment = path.join(attachmentsDir, "12345678-1234-4234-8234-1234567890ab.png");
+    for (const file of [tmuxRecord, rexRecord, claudeQuota, agyQuota, finishedUnseen, attachment]) {
+      fs.writeFileSync(file, "{}\n");
+    }
+
+    // Invalid scope fails closed instead of widening to full cleanup
+    expect(() =>
+      cleanupStateDirs({
+        env: sb.env,
+        home: sb.home,
+        scope: "hook" as unknown as "hooks",
+      }),
+    ).toThrow(RangeError);
+    expect(fs.existsSync(attachment)).toBe(true);
+
+    // scope='hooks' removes only hook-written records and preserves attachments/agy-quota/finished-unseen
+    const hookRes = cleanupStateDirs({ env: sb.env, home: sb.home, scope: "hooks" });
+    expect(hookRes.removedFiles).toContain(tmuxRecord);
+    expect(hookRes.removedFiles).toContain(path.join(sb.stateBase, "hc-sessions", "addr-t6.json"));
+    expect(hookRes.removedFiles).toContain(rexRecord);
+    expect(hookRes.removedFiles).toContain(claudeQuota);
+    expect(fs.existsSync(path.join(sb.stateBase, "tmux-sessions"))).toBe(false);
+    expect(fs.existsSync(path.join(sb.stateBase, "hc-sessions"))).toBe(false);
+    expect(fs.existsSync(rexDir)).toBe(false);
+    expect(fs.existsSync(claudeQuota)).toBe(false);
+
+    expect(fs.existsSync(attachment)).toBe(true);
+    expect(fs.existsSync(agyQuota)).toBe(true);
+    expect(fs.existsSync(finishedUnseen)).toBe(true);
+
+    // Default scope ('all') removes the remaining plugin runtime state and empty stateBase
+    const fullRes = cleanupStateDirs({ env: sb.env, home: sb.home });
+    expect(fullRes.removedFiles).toContain(attachment);
+    expect(fullRes.removedFiles).toContain(agyQuota);
+    expect(fullRes.removedFiles).toContain(finishedUnseen);
     expect(fs.existsSync(sb.stateBase)).toBe(false);
   });
 });
