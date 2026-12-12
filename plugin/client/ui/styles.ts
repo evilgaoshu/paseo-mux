@@ -17,16 +17,22 @@ export const SPACE = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 } as const;
 const RADIUS = { sm: 6, md: 8, lg: 12, pill: 9999 } as const;
 /** Smallest comfortable touch target. */
 export const HIT = 44;
-/** Wide layouts center a readable column instead of stretching rows across the window. */
-const MAX_WIDTH = 880;
+/** Wide layouts center a readable column aligned with Paseo's `contentMaxWidth`. */
+export const MAX_WIDTH = 820;
+
+/** Web monospace font stack aligned with Paseo's native theme. */
+export const WEB_MONO_FONT_FAMILY =
+  'SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
 
 const paletteCache = new WeakMap<Theme["colors"], DerivedPalette>();
 
 export function monoFontFamily(): string {
   if (typeof Platform?.select === "function") {
-    return Platform.select({ ios: "Menlo", default: "monospace" }) ?? "monospace";
+    return Platform.select({ ios: "Menlo", web: WEB_MONO_FONT_FAMILY, default: "monospace" }) ?? "monospace";
   }
-  return Platform?.OS === "ios" ? "Menlo" : "monospace";
+  if (Platform?.OS === "ios") return "Menlo";
+  if (Platform?.OS === "web") return WEB_MONO_FONT_FAMILY;
+  return "monospace";
 }
 
 export function paletteFor(theme: Theme): DerivedPalette {
@@ -255,15 +261,68 @@ export function useStyles(theme: Theme, compact: boolean) {
       badgeTextWarning: { color: p.statusWarning },
       badgeTextDanger: { color: p.statusDanger },
 
-      // Banners
-      banner: {
-        backgroundColor: c.surface1,
-        borderColor: c.border,
-        borderWidth: 1,
-        borderLeftWidth: 3,
-        borderRadius: RADIUS.md,
-        padding: SPACE.md,
-        gap: SPACE.xs,
+      // Bounded relative host for Paseo's `<Loading />` (which fills its container via `absoluteFillObject`).
+      loadingState: { position: "relative" as const, minHeight: 160, width: "100%" as const },
+
+      // Banners (compact horizontal notice on wide screens; stacked full-width actions on compact screens)
+      banner: compact
+        ? {
+            flexDirection: "column" as const,
+            gap: SPACE.sm,
+            backgroundColor: c.surface1,
+            borderColor: c.border,
+            borderWidth: 1,
+            borderRadius: RADIUS.lg,
+            padding: SPACE.md,
+          }
+        : {
+            flexDirection: "row" as const,
+            alignItems: "center" as const,
+            gap: SPACE.md,
+            backgroundColor: c.surface1,
+            borderColor: c.border,
+            borderWidth: 1,
+            borderRadius: RADIUS.lg,
+            paddingHorizontal: SPACE.md,
+            paddingVertical: SPACE.sm + 2,
+          },
+      bannerLead: {
+        flexDirection: "row" as const,
+        alignItems: "flex-start" as const,
+        gap: SPACE.sm + 2,
+        minWidth: 0,
+        ...(compact ? {} : { flex: 1 }),
+      },
+      bannerLeadCentered: {
+        alignItems: "center" as const,
+      },
+      bannerIcon: {
+        width: 24,
+        height: 24,
+        borderRadius: RADIUS.pill,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexShrink: 0,
+      },
+      bannerIconMuted: { backgroundColor: p.surface3 },
+      bannerIconAccent: { backgroundColor: p.accentTint },
+      bannerIconSuccess: { backgroundColor: p.successTint },
+      bannerIconWarning: { backgroundColor: p.warningTint },
+      bannerIconDanger: { backgroundColor: p.dangerTint },
+      bannerBody: {
+        flex: 1,
+        minWidth: 0,
+        gap: 2,
+      },
+      bannerTitle: {
+        color: c.foreground,
+        fontSize: 13,
+        fontWeight: "600" as const,
+      },
+      bannerText: {
+        color: c.foregroundMuted,
+        fontSize: 12,
+        lineHeight: 17,
       },
       noticeRow: {
         flexDirection: "row" as const,

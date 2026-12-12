@@ -93,6 +93,7 @@ vi.mock("react-native", () => ({
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   FlatList: "FlatList",
+  Loading: "Loading",
   ScrollView: "ScrollView",
   TextInput: "TextInput",
 }));
@@ -1262,7 +1263,13 @@ describe("MuxOverviewScreen virtualized list", () => {
   it("keeps the loading, no-workspaces and nothing-matches states as the list's empty component", async () => {
     const empty = (tree: unknown) => overviewList(tree).props?.ListEmptyComponent;
 
-    expect(textContent(empty(await renderOverview(undefined)))).toContain("Loading…");
+    const loadingEmpty = empty(await renderOverview(undefined)) as ElementNode;
+    expect(loadingEmpty.type).toBe("View");
+    expect(loadingEmpty.props?.style).toBe(mockStyles.loadingState);
+    expect(loadingEmpty.props?.accessibilityLabel).toBe("Loading Mux");
+    expect(loadingEmpty.props?.accessibilityState).toEqual({ busy: true });
+    expect(collectElements(loadingEmpty, (el) => el.type === "Loading")).toHaveLength(1);
+    expect(textContent(loadingEmpty)).not.toContain("Loading…");
     expect(empty(await renderOverview(undefined, new Error("down")))).toBeNull();
 
     resetHooks();
@@ -1447,17 +1454,36 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(initialSections.map((el) => (el.props!.section as { title?: string }).title)).toEqual(["alpha", "paseo-mux"]);
     expect(initialSections[0]!.props?.multiBackend).toBe(true);
 
-    // Compact sort trigger sits on the same row as the search input, opens SortSheet (mounted outside FlatList).
+    // Desktop (non-compact) trigger shows sort icon, visible dimension label, and direction icon.
     const trigger = collectElements(
       initial,
       (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
     )[0];
     expect(trigger).toBeDefined();
     expect(trigger!.props?.accessibilityLabel).toBe("Sort and group: Project, A → Z");
+    expect(textContent(trigger)).toBe("Project");
+    expect(collectElements(trigger, (el) => el.type === SortIcon)).toHaveLength(1);
+    expect(collectElements(trigger, (el) => el.type === SortDirectionIcon && el.props?.dir === "asc")).toHaveLength(1);
     const sortSheets = collectElements(initial, (el) => el.type === SortSheet);
     expect(sortSheets).toHaveLength(1);
     expect(sortSheets[0]!.props?.open).toBe(false);
     expect(collectElements(flatListContent(overviewList(initial).props!), (el) => el.type === SortSheet)).toEqual([]);
+
+    // Compact (mobile 390px) trigger shrinks to an icon-only button so the search box gets full width,
+    // while keeping the full spoken accessibilityLabel and hover/focus states intact.
+    const compactDefaultTree = await renderOverview(data, undefined, { compact: true });
+    const compactDefaultTrigger = collectElements(
+      compactDefaultTree,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
+    )[0]!;
+    expect(compactDefaultTrigger.props?.accessibilityLabel).toBe("Sort and group: Project, A → Z");
+    expect(collectElements(compactDefaultTrigger, (el) => el.type === "Text")).toEqual([]);
+    expect(collectElements(compactDefaultTrigger, (el) => el.type === SortIcon)[0]!.props?.color).toBe(theme.colors.foregroundMuted);
+    expect(collectElements(compactDefaultTrigger, (el) => el.type === SortDirectionIcon)[0]!.props).toMatchObject({ dir: "asc", color: theme.colors.foregroundMuted });
+    const compactSortStyle = compactDefaultTrigger.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    expect(compactSortStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([mockStyles.sortTrigger, mockStyles.controlHovered, mockStyles.focused]),
+    );
 
     // Tap trigger -> opens SortSheet.
     (trigger!.props!.onPress as () => void)();
@@ -1478,6 +1504,18 @@ describe("MuxOverviewScreen virtualized list", () => {
       (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
     )[0];
     expect(hostTrigger!.props?.accessibilityLabel).toBe("Sort and group: Host, Local first (A → Z)");
+    expect(textContent(hostTrigger)).toBe("Host");
+
+    // In compact mode with a non-default sort active, the icon-only trigger highlights with accent tone and keeps the updated spoken label.
+    const compactHostTree = await renderOverview(data, undefined, { compact: true });
+    const compactHostTrigger = collectElements(
+      compactHostTree,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
+    )[0]!;
+    expect(compactHostTrigger.props?.accessibilityLabel).toBe("Sort and group: Host, Local first (A → Z)");
+    expect(collectElements(compactHostTrigger, (el) => el.type === "Text")).toEqual([]);
+    expect(collectElements(compactHostTrigger, (el) => el.type === SortIcon)[0]!.props?.color).toBe("accent");
+    expect(collectElements(compactHostTrigger, (el) => el.type === SortDirectionIcon)[0]!.props?.color).toBe("accent");
 
     // When all panes close leaving only empty workspace(s) while a non-project sort is active,
     // the screen falls back to default project grouping so empty workspaces stay reachable instead of showing an empty dead-end.
@@ -1512,13 +1550,12 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(freshTrigger!.props?.accessibilityLabel).toBe("Sort and group: Project, A → Z");
   });
 
-  it("renders dimension-specific WorkspaceSection headers, omits + on non-project dimensions, and avoids redundant PaneRow badges", async () => {
+  it("renders unified h2 accessible WorkspaceSection headers across all 5 grouping modes, omits + on non-project dimensions, and avoids redundant PaneRow badges", async () => {
     const wsModPath = "../client/ui/workspace-section.js";
     const actualMod = (await vi.importActual(wsModPath)) as {
       WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
     };
     const RealWorkspaceSection = actualMod.WorkspaceSection;
-    const styles = new Proxy({}, { get: () => ({}) });
 
     const workspaces: OverviewWorkspace[] = [
       {
@@ -1564,8 +1601,8 @@ describe("MuxOverviewScreen virtualized list", () => {
       },
     ];
 
-    const renderGroup = (by: "project" | "host" | "agent" | "backend" | "activity") => {
-      const section = paneSections(workspaces, "all", "", "all", "all", { by }, { referenceNowMs: Date.parse("2026-12-12T12:00:00Z") })[0]!;
+    const renderGroup = (by: "project" | "host" | "agent" | "backend" | "activity", sectionIndex = 0) => {
+      const section = paneSections(workspaces, "all", "", "all", "all", { by }, { referenceNowMs: Date.parse("2026-12-12T12:00:00Z") })[sectionIndex]!;
       const onNew = vi.fn();
       const tree = RealWorkspaceSection.type({
         section,
@@ -1575,7 +1612,7 @@ describe("MuxOverviewScreen virtualized list", () => {
         canEnablePiInput: false,
         compact: false,
         theme,
-        styles,
+        styles: mockStyles,
         navigation: {},
         onChanged: vi.fn(),
         onMore: vi.fn(),
@@ -1584,8 +1621,25 @@ describe("MuxOverviewScreen virtualized list", () => {
       return { tree, section, onNew };
     };
 
-    // Project: shows "+", hides row project tag, shows row host & backend because merged section is mixed.
+    const assertUnifiedAccessibleHeader = (tree: unknown, expectedTitle: string, expectedA11yLabel: string) => {
+      const headers = collectElements(tree, (el) => el.props?.accessibilityRole === "header");
+      expect(headers).toHaveLength(1);
+      const headerEl = headers[0]!;
+      expect(headerEl.type).toBe("View");
+      expect(headerEl.props?.accessible).toBe(true);
+      expect(headerEl.props?.accessibilityLabel).toBe(expectedA11yLabel);
+      const h2Texts = collectElements(
+        headerEl,
+        (el) => el.type === "Text" && Array.isArray(el.props?.style) && el.props.style.includes(mockStyles.h2),
+      );
+      expect(h2Texts).toHaveLength(1);
+      expect(textContent(h2Texts[0])).toBe(expectedTitle);
+      return headerEl;
+    };
+
+    // Project: unified h2 title + decorative HostBadge & xs backend Badges, shows "+", hides row project tag.
     const project = renderGroup("project");
+    assertUnifiedAccessibleHeader(project.tree, "paseo-mux", "local, homelab / paseo-mux, herdr-core, tmux");
     const plusBtn = collectElements(project.tree, (el) => el.type === IconButton && el.props?.icon === "Plus");
     expect(plusBtn).toHaveLength(1);
     (plusBtn[0]!.props!.onPress as () => void)();
@@ -1593,27 +1647,67 @@ describe("MuxOverviewScreen virtualized list", () => {
     const projectRow = collectElements(project.tree, (el) => el.type === PaneRow)[0]!;
     expect(projectRow.props).toMatchObject({ showRowProject: false, showRowHost: true, showRowBackend: true, hideRowHarness: false });
 
-    // Host: HostBadge header, no "+", row shows project & backend but hides host.
-    const host = renderGroup("host");
-    expect(collectElements(host.tree, (el) => el.type === HostBadge)).toHaveLength(1);
-    expect(collectElements(host.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
-    expect(collectElements(host.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: false, showRowBackend: true, hideRowHarness: false });
+    // Host (local & remote): unified h2 title with HostIcon (not 12px HostBadge pill), no "+", row hides host.
+    const localHost = renderGroup("host", 0);
+    const localHeader = assertUnifiedAccessibleHeader(localHost.tree, "local", "local");
+    expect(collectElements(localHeader, (el) => el.type === HostBadge)).toEqual([]);
+    expect(collectElements(localHeader, (el) => el.type === HostIcon)[0]!.props).toEqual({
+      remote: false,
+      color: theme.colors.foregroundMuted,
+      size: 14,
+    });
+    expect(collectElements(localHost.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
+    expect(collectElements(localHost.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: false, showRowBackend: true, hideRowHarness: false });
 
-    // Agent: AgentGroupBadge header, no "+", row hides harness text and shows project/host/backend.
+    const remoteHost = renderGroup("host", 1);
+    const remoteHeader = assertUnifiedAccessibleHeader(remoteHost.tree, "homelab", "homelab");
+    expect(collectElements(remoteHeader, (el) => el.type === HostIcon)[0]!.props).toEqual({
+      remote: true,
+      color: "accent",
+      size: 14,
+    });
+
+    // Agent: unified h2 title with AgentGroupBadge, no "+", row hides harness text and shows project/host/backend.
     const agentGroup = renderGroup("agent");
-    expect(collectElements(agentGroup.tree, (el) => el.type === AgentGroupBadge)).toHaveLength(1);
+    const agentHeader = assertUnifiedAccessibleHeader(agentGroup.tree, "Pi", "Pi");
+    expect(collectElements(agentHeader, (el) => el.type === AgentGroupBadge)).toHaveLength(1);
     expect(collectElements(agentGroup.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(agentGroup.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: true });
 
-    // Backend: Badge header with BackendIcon, no "+", row hides backend and shows project/host.
+    // Backend: unified h2 title with BackendIcon (not 12px Badge pill), no "+", row hides backend and shows project/host.
     const backend = renderGroup("backend");
-    expect(collectElements(backend.tree, (el) => el.type === Badge && el.props?.label === "herdr-core")).toHaveLength(1);
+    const backendHeader = assertUnifiedAccessibleHeader(backend.tree, "herdr-core", "herdr-core");
+    expect(collectElements(backendHeader, (el) => el.type === Badge)).toEqual([]);
+    expect(collectElements(backendHeader, (el) => el.type === BackendIcon)[0]!.props).toEqual({
+      backend: "herdr-core",
+      color: theme.colors.foregroundMuted,
+      size: 14,
+    });
     expect(collectElements(backend.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(backend.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: false, hideRowHarness: false });
 
-    // Activity: GroupByIcon("activity") header, no "+", row shows project/host/backend.
+    // Backend fallback (unknown backendKind): still renders unified h2 title with GroupByIcon("backend").
+    const unknownBackendTree = RealWorkspaceSection.type({
+      section: { ...backend.section, title: "Other", backendKind: null },
+      skewMs: 0,
+      multiHost: true,
+      multiBackend: true,
+      canEnablePiInput: false,
+      compact: false,
+      theme,
+      styles: mockStyles,
+      navigation: {},
+      onChanged: vi.fn(),
+      onMore: vi.fn(),
+      onNew: vi.fn(),
+    });
+    const unknownBackendHeader = assertUnifiedAccessibleHeader(unknownBackendTree, "Other", "Other");
+    expect(collectElements(unknownBackendHeader, (el) => el.type === GroupByIcon && el.props?.groupBy === "backend")).toHaveLength(1);
+
+    // Activity: unified h2 title with GroupByIcon("activity"), no "+", row shows project/host/backend.
     const activity = renderGroup("activity");
-    expect(collectElements(activity.tree, (el) => el.type === GroupByIcon && el.props?.groupBy === "activity")).toHaveLength(1);
+    const activityHeader = assertUnifiedAccessibleHeader(activity.tree, "Active now", "Active now");
+    expect(collectElements(activityHeader, (el) => el.type === GroupByIcon && el.props?.groupBy === "activity")).toHaveLength(1);
     expect(collectElements(activity.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(activity.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: false });
   });

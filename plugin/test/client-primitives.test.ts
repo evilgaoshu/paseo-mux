@@ -56,8 +56,8 @@ function collectElements(node: unknown, predicate: (el: ElementNode) => boolean,
   return out;
 }
 
-describe("Banner action layout", () => {
-  it("uses styles.actions so compact banners stack action buttons vertically full-width and wide banners lay them out in a row", async () => {
+describe("Banner layout and tone icons", () => {
+  it("renders a compact horizontal notice on wide screens and stacks full-width actions on compact screens", async () => {
     // Computed specifiers: keep react-native ambient types out of server tsconfig.json.
     const stylesPath = "../client/ui/styles.js";
     const primitivesPath = "../client/ui/primitives.js";
@@ -74,6 +74,25 @@ describe("Banner action layout", () => {
     // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const wideStyles = useStyles(THEME, false);
 
+    // Compact horizontal notice geometry: 12-16px radius, no 3px left accent bar.
+    expect(wideStyles.banner).toMatchObject({
+      flexDirection: "row",
+      alignItems: "center",
+      borderWidth: 1,
+      borderRadius: 12,
+    });
+    expect(wideStyles.banner.borderLeftWidth).toBeUndefined();
+    expect(wideStyles.bannerLead).toMatchObject({ flexDirection: "row", flex: 1, minWidth: 0 });
+
+    expect(compactStyles.banner).toMatchObject({
+      flexDirection: "column",
+      borderWidth: 1,
+      borderRadius: 12,
+    });
+    expect(compactStyles.banner.borderLeftWidth).toBeUndefined();
+    // In column layout, bannerLead must not set flex: 1 (which would collapse height in Yoga).
+    expect(compactStyles.bannerLead.flex).toBeUndefined();
+
     const action = Button({ label: "Retry", onPress: vi.fn(), styles: compactStyles });
 
     const compactBanner = Banner({
@@ -84,6 +103,8 @@ describe("Banner action layout", () => {
       styles: compactStyles,
       theme: THEME,
     });
+    expect(compactBanner.props?.accessibilityRole).toBe("alert");
+    expect(compactBanner.props?.style).toBe(compactStyles.banner);
     const compactActionRow = collectElements(
       compactBanner,
       (el) => el.type === "View" && el.props?.children === action,
@@ -105,6 +126,7 @@ describe("Banner action layout", () => {
       styles: wideStyles,
       theme: THEME,
     });
+    expect(wideBanner.props?.style).toBe(wideStyles.banner);
     const wideActionRow = collectElements(
       wideBanner,
       (el) => el.type === "View" && el.props?.children === action,
@@ -124,6 +146,48 @@ describe("Banner action layout", () => {
       theme: THEME,
     });
     expect(collectElements(noActionBanner, (el) => el.type === "View" && el.props?.style === compactStyles.actions)).toEqual([]);
+  });
+
+  it("maps every Banner tone to a leading Lucide Icon with theme-derived tint and readable contrast", async () => {
+    const stylesPath = "../client/ui/styles.js";
+    const primitivesPath = "../client/ui/primitives.js";
+    const { toneColor, useStyles } = (await import(stylesPath)) as {
+      toneColor: (theme: typeof THEME, tone: string) => string;
+      useStyles: (theme: typeof THEME, compact: boolean) => Record<string, Record<string, unknown>>;
+    };
+    const { Banner } = (await import(primitivesPath)) as {
+      Banner: (props: Record<string, unknown>) => ElementNode;
+    };
+
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const styles = useStyles(THEME, false);
+    const cases = [
+      { tone: "danger", icon: "CircleAlert", tintKey: "bannerIconDanger" },
+      { tone: "warning", icon: "TriangleAlert", tintKey: "bannerIconWarning" },
+      { tone: "success", icon: "CircleCheck", tintKey: "bannerIconSuccess" },
+      { tone: "accent", icon: "Info", tintKey: "bannerIconAccent" },
+      { tone: "muted", icon: "Info", tintKey: "bannerIconMuted" },
+    ] as const;
+
+    for (const c of cases) {
+      const el = Banner({ tone: c.tone, title: "Notice title", children: "Details", styles, theme: THEME });
+      const icons = collectElements(el, (node) => node.type === "Icon");
+      expect(icons).toHaveLength(1);
+      expect(icons[0]!.props).toEqual({
+        name: c.icon,
+        size: 14,
+        color: toneColor(THEME, c.tone),
+      });
+      const iconWrappers = collectElements(
+        el,
+        (node) => node.type === "View" && node.props?.accessibilityElementsHidden === true,
+      );
+      expect(iconWrappers).toHaveLength(1);
+      expect(iconWrappers[0]!.props?.style).toEqual([styles.bannerIcon, styles[c.tintKey]]);
+      const titleNodes = collectElements(el, (node) => node.type === "Text" && node.props?.children === "Notice title");
+      expect(titleNodes).toHaveLength(1);
+      expect(titleNodes[0]!.props?.style).toBe(styles.bannerTitle);
+    }
   });
 });
 

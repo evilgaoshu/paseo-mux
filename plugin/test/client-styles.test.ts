@@ -58,6 +58,8 @@ async function loadStyles() {
   const stylesPath = "../client/ui/styles.js";
   return (await import(stylesPath)) as {
     HIT: number;
+    MAX_WIDTH: number;
+    WEB_MONO_FONT_FAMILY: string;
     monoFontFamily: () => string;
     useStyles: (theme: typeof THEME, compact: boolean) => Record<string, Record<string, unknown>>;
   };
@@ -83,8 +85,10 @@ beforeEach(() => {
 });
 
 describe("client styles & primitives (Issue #21 P3)", () => {
-  it("uses Menlo monospace font on iOS and monospace on Android and Web", async () => {
-    const { monoFontFamily, useStyles } = await loadStyles();
+  it("uses Menlo on iOS, monospace on Android, and Paseo's monospace stack on Web", async () => {
+    const { WEB_MONO_FONT_FAMILY, monoFontFamily, useStyles } = await loadStyles();
+    const expectedWebStack = 'SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
+    expect(WEB_MONO_FONT_FAMILY).toBe(expectedWebStack);
 
     mockPlatform.OS = "ios";
     expect(monoFontFamily()).toBe("Menlo");
@@ -97,9 +101,24 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     expect(useStyles(THEME, true).mono.fontFamily).toBe("monospace");
 
     mockPlatform.OS = "web";
-    expect(monoFontFamily()).toBe("monospace");
+    expect(monoFontFamily()).toBe(expectedWebStack);
     // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
-    expect(useStyles(THEME, false).mono.fontFamily).toBe("monospace");
+    expect(useStyles(THEME, false).mono.fontFamily).toBe(expectedWebStack);
+  });
+
+  it("aligns overview content MAX_WIDTH to Paseo's 820px contentMaxWidth and bounds Loading with loadingState", async () => {
+    const { MAX_WIDTH, useStyles } = await loadStyles();
+    expect(MAX_WIDTH).toBe(820);
+
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const wideStyles = useStyles(THEME, false);
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const compactStyles = useStyles(THEME, true);
+
+    expect(wideStyles.overviewContent.maxWidth).toBe(820);
+    expect(compactStyles.overviewContent.maxWidth).toBe(820);
+    expect(wideStyles.loadingState).toMatchObject({ position: "relative", width: "100%" });
+    expect(wideStyles.loadingState.minHeight).toBeGreaterThanOrEqual(120);
   });
 
   it("sizes compact search box and IconButton touch targets to >= 44pt", async () => {
