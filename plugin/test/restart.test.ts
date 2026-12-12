@@ -11,7 +11,7 @@ const agentInfo = (over: object = {}) => ({ terminal_id: "t1", name: null, agent
 const proc = (pid: number, name: string, argv0?: string) => ({ type: "pane_process_info", process_info: { pane_id: "w1:p1", foreground_process_group_id: pid, foreground_processes: [{ pid, name, argv0 }] } });
 
 /** Scripted backend: Pi (pid 10) until SIGTERM, then the shell, then Pi again (pid 20) once started. */
-function rig(options: { name?: string; status?: string; exits?: boolean; startErrors?: Error[]; restartedRef?: typeof SESSION | null; ready?: boolean; kind?: string } = {}) {
+function rig(options: { name?: string; status?: string; exits?: boolean; afterExitProc?: ReturnType<typeof proc>; startErrors?: Error[]; restartedRef?: typeof SESSION | null; ready?: boolean; kind?: string } = {}) {
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const signals: number[] = [];
   let phase: "old" | "shell" | "new" = "old";
@@ -26,10 +26,13 @@ function rig(options: { name?: string; status?: string; exits?: boolean; startEr
       if (method === "agent.list") return { type: "agent_list", agents: phase === "shell" ? [] : [agentInfo({ agent: options.kind ?? "pi", name: options.name ?? null,
         ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
         agent_status: phase === "old" ? options.status ?? "idle" : "idle" })] };
-      if (method === "pane.process_info") return phase === "old" ? proc(10, "node", "pi") : phase === "shell" ? proc(5, "zsh") : proc(20, "node", "pi");
+      if (method === "pane.process_info") return phase === "old" ? proc(10, "node", "pi") : phase === "shell" ? (options.afterExitProc ?? proc(5, "zsh")) : proc(20, "node", "pi");
       if (method === "pane.process_identity") {
         return { type: "pane_process_identity", supported: true, remote: false, host: null,
           pid: phase === "old" ? 10 : phase === "shell" ? 5 : 20, instanceId: null, tty: null };
+      }
+      if (method === "pane.send_keys") {
+        return { type: "ok" };
       }
       if (method === "agent.start") {
         if (typeof params?.name !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(params.name)) {
@@ -145,4 +148,23 @@ it("allows null restarted agent_session for sessionRefTiming='lazy' adapters whi
   // Immediate (non-lazy) adapter: restarted agent_session null -> still rejected.
   const immediateNull = rig({ restartedRef: null });
   await expect(restartAgent(immediateNull.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
+});
+
+it("clears leftover shell line input with ctrl+e + ctrl+u (never ctrl+c) before agent.start, and skips clearing if a non-shell process is foreground (#154)", async () => {
+  const shellRig = rig();
+  await expect(restartAgent(shellRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  const clearIdx = shellRig.calls.findIndex((c) => c.method === "pane.send_keys");
+  const startIdx = shellRig.calls.findIndex((c) => c.method === "agent.start");
+  expect(clearIdx).toBeGreaterThan(-1);
+  expect(startIdx).toBeGreaterThan(clearIdx);
+  expect(shellRig.calls[clearIdx]?.params).toEqual({ pane_id: "w1:p1", keys: ["ctrl+e", "ctrl+u"] });
+  expect(shellRig.calls.filter((c) => c.method === "pane.send_keys").flatMap((c) => (c.params?.keys as string[]) ?? [])).not.toContain("ctrl+c");
+
+  // If another non-shell process (e.g. vim) took over instead of a shell, never send ctrl+e/ctrl+u into it.
+  const busyRig = rig({
+    afterExitProc: proc(77, "vim"),
+    startErrors: Array.from({ length: 25 }, () => new BackendError("agent_pane_busy", "pane is busy")),
+  });
+  await expect(restartAgent(busyRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(RestartError);
+  expect(busyRig.calls.some((c) => c.method === "pane.send_keys")).toBe(false);
 });

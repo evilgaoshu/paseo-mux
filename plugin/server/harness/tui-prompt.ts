@@ -452,7 +452,7 @@ export function createTuiPromptSupport(
                 target: target.paneId,
                 text,
                 ...(isSteer ? { allowWorking: true } : {}),
-                ...(isTmux ? { expected_pid: target.pid } : {}),
+                ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
               },
               { signal: ctx.signal },
             ),
@@ -461,8 +461,8 @@ export function createTuiPromptSupport(
           ),
         );
       } catch (error) {
-        // tmux refused `expected_pid` before writing anything: same outcome as the occupant check above.
-        if (isTmux && error instanceof BackendError && error.code === "process_changed") {
+        // Backend refused `expected_pid` before writing anything: same outcome as the occupant check above.
+        if (error instanceof BackendError && error.code === "process_changed") {
           return refuseOccupant({ code: "process_changed", message: error.message }, hasAttachments);
         }
         return wrapFallbackDelivery(classifyPromptDelivery(undefined, error, expectation));

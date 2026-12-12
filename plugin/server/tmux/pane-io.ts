@@ -229,10 +229,11 @@ export class TmuxPaneIo {
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     const extraArgs = params.args ?? [];
     const argv = mapAgentExecutable(params.kind, extraArgs, { backendLabel: "tmux" });
-    if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg))) {
+    if (extraArgs.some((arg) => /[\x00-\x1f\x7f\u0080-\u009f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
     }
 
+    const reusingPane = Boolean(params.paneId);
     let paneId = params.paneId;
     if (!paneId) {
       const created = await this.layout.createTab(
@@ -278,6 +279,10 @@ export class TmuxPaneIo {
     await this.execTmux(["select-pane", "-t", rawPane, "-T", agentName], { signal: options.signal }).catch(
       () => undefined,
     );
+    if (reusingPane) {
+      // Clear any leftover buffered shell line input before typing the start command (never send C-c).
+      await this.execTmux(["send-keys", "-t", rawPane, "--", "C-e", "C-u"], { signal: options.signal });
+    }
     await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", commandLine], { signal: options.signal });
     await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
     this.snapshots.invalidate();

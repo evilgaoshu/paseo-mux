@@ -792,7 +792,7 @@ export async function reloadPiCompanion(
         {
           target: target.paneId,
           text: "/reload",
-          ...(target.paneId.startsWith("tmux:") ? { expected_pid: target.pid } : {}),
+          ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
         },
         { signal: ctx.signal },
       ),
@@ -946,7 +946,7 @@ export const piAdapter: PiAdapter = {
           {
             target: target.paneId,
             text: "/new",
-            ...(target.paneId.startsWith("tmux:") ? { expected_pid: target.pid } : {}),
+            ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
           },
           { signal: ctx.signal },
         ),
@@ -1058,7 +1058,12 @@ export const piAdapter: PiAdapter = {
         return classifyPromptDelivery(
           await request(
             "agent.prompt",
-            { target: target.paneId, text, ...(delivery === "steer" ? { allowWorking: true } : {}) },
+            {
+              target: target.paneId,
+              text,
+              ...(delivery === "steer" ? { allowWorking: true } : {}),
+              ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
+            },
             { signal },
           ),
           undefined,

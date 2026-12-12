@@ -48,7 +48,19 @@ export const genericAdapter: HarnessAdapter = {
     const expectation = { terminalId: target.terminalId, sessionRef: null, accepts: (kind: string | null | undefined) => (kind ?? null) === (target.agentKind ?? null) };
     let delivery: PromptDelivery;
     try {
-      delivery = classifyPromptDelivery(await request("agent.prompt", { target: target.paneId, text }, { signal }), undefined, expectation);
+      delivery = classifyPromptDelivery(
+        await request(
+          "agent.prompt",
+          {
+            target: target.paneId,
+            text,
+            ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
+          },
+          { signal },
+        ),
+        undefined,
+        expectation,
+      );
     } catch (error) {
       // A timeout or any error not proven to precede the write is `uncertain` and is never resent.
       delivery = classifyPromptDelivery(undefined, error, expectation);
