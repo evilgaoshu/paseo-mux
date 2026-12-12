@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { assertPluginCompatibility, validatePluginRequirements } from "@getpaseo/protocol/plugin-requirements";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { PaseoHost, type PermissionResponder } from "../server/host.js";
@@ -57,29 +59,6 @@ describe("index.server.ts lifecycle hooks", () => {
     }
   });
 
-  it("falls back to the legacy server.on names on a host without addHook (Paseo < 0.20)", async () => {
-    const captureSpy = vi.spyOn(PaseoHost.prototype, "capture");
-    const noteArchivedSpy = vi.spyOn(PaseoHost.prototype, "noteArchived");
-    const handlers = new Map<string, HookHandler>();
-    const { stop } = contributeWith({
-      on: vi.fn((name: string, handler: HookHandler) => { handlers.set(name, handler); return () => {}; }),
-    });
-    try {
-      expect([...handlers.keys()]).toEqual([
-        "agent.permission_requested",
-        "agent.turn_started",
-        "agent.created",
-        "agent.archived",
-      ]);
-      await handlers.get("agent.created")!({}, { paseo: fakePaseo, signal });
-      expect(captureSpy).toHaveBeenLastCalledWith(fakePaseo);
-      await handlers.get("agent.archived")!({ agent: { id: "legacy-arch-1" } }, { paseo: fakePaseo, signal });
-      expect(noteArchivedSpy).toHaveBeenCalledWith("legacy-arch-1");
-    } finally {
-      stop();
-    }
-  });
-
   it("captures PaseoHost from management RPC calls too", async () => {
     const captureSpy = vi.spyOn(PaseoHost.prototype, "capture");
     const { rpcs, stop } = contributeWith({ addHook: vi.fn(() => () => {}) });
@@ -91,5 +70,19 @@ describe("index.server.ts lifecycle hooks", () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe("paseo-plugin.json requirements", () => {
+  it("declares valid daemon and app semver requirements matching current Paseo SDK usage", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"),
+    ) as { id: string; requirements?: { paseo?: string; app?: string } };
+    expect(manifest.requirements).toEqual({ paseo: ">=0.19.0", app: ">=0.20.0" });
+    expect(() => validatePluginRequirements(manifest.requirements)).not.toThrow();
+    expect(() => assertPluginCompatibility({ id: manifest.id, requirements: manifest.requirements, version: "0.19.0", runtime: "daemon" })).not.toThrow();
+    expect(() => assertPluginCompatibility({ id: manifest.id, requirements: manifest.requirements, version: "0.18.2", runtime: "daemon" })).toThrow();
+    expect(() => assertPluginCompatibility({ id: manifest.id, requirements: manifest.requirements, version: "0.20.0", runtime: "app" })).not.toThrow();
+    expect(() => assertPluginCompatibility({ id: manifest.id, requirements: manifest.requirements, version: "0.19.3", runtime: "app" })).toThrow();
   });
 });

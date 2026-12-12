@@ -127,7 +127,6 @@ export class ConfigController {
       models: [],
       modes: [],
       thinkingOptions: [],
-      settings: [],
       ...(providerOptions ? { providerOptions } : {}),
     };
   }

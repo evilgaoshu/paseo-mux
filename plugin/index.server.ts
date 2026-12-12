@@ -156,19 +156,10 @@ export default function contribute(server: PluginServerContext) {
       pendingSteers.clear(event.agent.id);
     }
   };
-  const lifecycle = server as Partial<Pick<PluginServerContext, "addHook" | "on">>;
-  if (typeof lifecycle.addHook === "function") {
-    for (const name of ["agent.permission.before", "agent.turn.before", "agent.create.after"] as const) {
-      lifecycle.addHook(name, capture);
-    }
-    lifecycle.addHook("agent.archive.after", captureArchive);
-  } else if (typeof lifecycle.on === "function") {
-    // Legacy fallback for hosts without addHook (Paseo < 0.15).
-    for (const name of ["agent.permission_requested", "agent.turn_started", "agent.created"] as const) {
-      lifecycle.on(name, capture);
-    }
-    lifecycle.on("agent.archived", captureArchive);
+  for (const name of ["agent.permission.before", "agent.turn.before", "agent.create.after"] as const) {
+    server.addHook(name, capture);
   }
+  server.addHook("agent.archive.after", captureArchive);
   for (const adapter of harnesses) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
       createClient,
