@@ -190,6 +190,7 @@ beforeEach(() => {
       enableAgy: true,
       enablePi: true,
       compactTimeline: true,
+      notificationsEnabled: true,
     },
     save: vi.fn(async () => true),
     reload: vi.fn(),
@@ -448,6 +449,56 @@ describe("MuxSettings Timeline compactTimeline toggle", () => {
     );
     expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
     expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+  });
+});
+
+describe("MuxSettings Notifications toggle (Issue #194)", () => {
+  it("renders Notifications section defaulting to enabled, saves updates, and rebases dirty path drafts", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    mockSettingsState.revision = "rev-1";
+    // Even if an older payload omits notificationsEnabled, the toggle defaults to on.
+    const { notificationsEnabled: _omitted, ...withoutNotifications } = mockSettingsState.values as Record<string, unknown>;
+    mockSettingsState.values = withoutNotifications;
+
+    const tree = await renderSettings();
+    const section = collectElements(tree, (el) => el.type === "SettingsSection" && el.props?.title === "Notifications")[0];
+    expect(section).toBeDefined();
+    const toggle = collectElements(
+      section,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Native notifications",
+    )[0];
+    expect(toggle).toBeDefined();
+    expect(toggle!.props?.value).toBe(true);
+    expect(toggle!.props?.disabled).toBe(false);
+
+    // Edit a path input so the draft is dirty before toggling notifications.
+    const hcInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    (hcInput.props!.onChangeText as (v: string) => void)("/draft.sock");
+
+    const dirtyTree = await renderSettings();
+    const dirtyToggle = collectElements(
+      dirtyTree,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Native notifications",
+    )[0]!;
+
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-2";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (dirtyToggle.props!.onValueChange as (next: boolean) => Promise<void>)(false);
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ notificationsEnabled: false }),
+      "rev-1",
+    );
+    expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+
+    // Dirty path draft rebased cleanly onto rev-2 without showing a stale conflict banner.
+    const afterToggle = await renderSettings();
+    expect(collectElements(afterToggle, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    const applyAction = collectElements(afterToggle, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
+    expect(applyAction.props?.disabled).toBe(false);
   });
 });
 

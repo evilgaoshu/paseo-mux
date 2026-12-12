@@ -7,14 +7,17 @@ import {
   stripAnsi,
 } from "../backend/shell-quote.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type {
-  AgentInfo,
-  AgentInfoResult,
-  AgentListResult,
-  AgentPromptedResult,
-  PaneReadResult,
-  TabCreatedResult,
-  WorkspaceCreatedResult,
+import type { InterruptPaneOptions } from "../backend/pane-backend.js";
+import {
+  PaneInterruptOutcomeSchema,
+  type AgentInfo,
+  type AgentInfoResult,
+  type AgentListResult,
+  type AgentPromptedResult,
+  type PaneInterruptResult,
+  type PaneReadResult,
+  type TabCreatedResult,
+  type WorkspaceCreatedResult,
 } from "../backend/protocol.js";
 import { isPlainShellForeground } from "../shell.js";
 import {
@@ -27,7 +30,12 @@ import {
   toHcTabId,
   toHcWorkspaceId,
 } from "./ids.js";
-import { DEFAULT_REQUEST_TIMEOUT_MS, HC_SEND_TIMEOUT_MS } from "./transport.js";
+import {
+  DEFAULT_HC_INTERRUPT_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  HC_ABORT_MESSAGE,
+  HC_SEND_TIMEOUT_MS,
+} from "./transport.js";
 import {
   buildProcessInfo,
   DEFAULT_SPACE_ID,
@@ -249,6 +257,54 @@ export class HerdrCoreAgents {
     );
     this.snapshots.invalidate();
     return { type: "ok" };
+  }
+
+  /**
+   * Native `herdr-core` `terminal.interrupt`: automatically selects `esc` for OSC 7501 status-reporting
+   * programs or `ctrl+c` otherwise, watches up to `timeout` seconds, and reports the observed outcome.
+   * When `expectedPid` is provided, re-verifies the live foreground process group PID immediately before
+   * interrupting so an interrupt never lands on a replacement process.
+   */
+  async interruptPane(paneId: string, options: InterruptPaneOptions = {}): Promise<PaneInterruptResult> {
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", HC_ABORT_MESSAGE);
+    }
+    const addr = parseHcPaneId(paneId);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+
+    if (options.expectedPid !== undefined) {
+      const liveTerm = await this.fetchLiveTerminal(addr, options);
+      if (!liveTerm) {
+        throw new BackendError("agent_not_found", `herdr-core terminal not found: ${paneId}`);
+      }
+      const liveProc = buildProcessInfo(liveTerm, null);
+      if (liveProc.foreground_process_group_id !== options.expectedPid) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+    }
+
+    const watchTimeoutMs =
+      options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : DEFAULT_HC_INTERRUPT_TIMEOUT_MS;
+    const watchTimeoutSec = watchTimeoutMs / 1000;
+    const rpcTimeoutMs = Math.max(DEFAULT_REQUEST_TIMEOUT_MS, Math.ceil(watchTimeoutMs) + DEFAULT_REQUEST_TIMEOUT_MS);
+
+    const raw = (await this.rpc.rpcCall(
+      "terminal.interrupt",
+      { terminal: addr, timeout: watchTimeoutSec },
+      rpcTimeoutMs,
+      options.signal,
+    )) as { key?: unknown; outcome?: unknown } | null;
+    this.snapshots.invalidate();
+
+    const key = typeof raw?.key === "string" ? raw.key : "";
+    const parsedOutcome = PaneInterruptOutcomeSchema.safeParse(raw?.outcome);
+    return {
+      type: "pane_interrupted",
+      key,
+      outcome: parsedOutcome.success ? parsedOutcome.data : "unknown",
+    };
   }
 
   async sendText(

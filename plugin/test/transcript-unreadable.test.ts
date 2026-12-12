@@ -7,7 +7,8 @@ import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { bindingOf } from "../server/binding.js";
 import { MuxHarnessSession } from "../server/session.js";
-import { openJsonlTranscript, parseJsonlRecords } from "../server/harness/jsonl-tail.js";
+import { openJsonlTranscript, parseJsonlRecords, type IncrementalJsonlParser } from "../server/harness/jsonl-tail.js";
+import { DEFAULT_MAX_LINE_BYTES } from "../server/file-tail.js";
 import { openPiTranscript } from "../server/harness/pi/adapter.js";
 import { MAX_PI_TRANSCRIPT_BYTES } from "../server/harness/pi/session-path.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -85,13 +86,57 @@ function makeAgent(): AgentInfo {
   };
 }
 
-async function openSession(file: string) {
+function createIncrementalSimpleJsonl(): IncrementalJsonlParser<{
+  items: ReturnType<typeof parseSimpleJsonl>["items"];
+  chainIds: string[];
+  lastRole?: string;
+  lastId?: string;
+}> {
+  return {
+    createState: () => ({ items: [], chainIds: [] }),
+    fold(state, batch, startLineIndex) {
+      for (const rec of parseJsonlRecords(batch, startLineIndex)) {
+        const id = String(rec.value.id);
+        state.items.push({
+          id: `t:${id}`,
+          type: rec.value.role === "user" ? "user_message" : "assistant_message",
+          text: String(rec.value.text ?? ""),
+        });
+        state.chainIds.push(id);
+        state.lastRole = String(rec.value.role ?? "");
+        state.lastId = id;
+      }
+    },
+    chainGeneration: () => 0,
+    toSnapshot(state, { updatedAt }) {
+      return {
+        items: [...state.items],
+        timestamps: {},
+        updatedAt,
+        chainHead: state.chainIds.at(-1) ?? null,
+        chainIds: [...state.chainIds],
+        turnState: state.lastRole === "user" ? "working" : "idle",
+        lastTurnEnd: state.lastRole === "assistant" ? "completed" : undefined,
+        lastTurnEndId: state.lastRole === "assistant" ? state.lastId : undefined,
+      };
+    },
+  };
+}
+
+async function openSession(file: string, options: { incremental?: boolean; maxLineBytes?: number } = {}) {
   const base = makeFakeAdapter();
   const adapter: HarnessAdapter = {
     ...base,
     resolveTranscript: async () => ({ path: file, nativeSessionKey: "unreadable-session-1" }),
     openTranscript: (locator) =>
-      openJsonlTranscript({ path: locator.path, parseSnapshot: parseSimpleJsonl, pollMs: 60_000, ...CAPS }),
+      options.incremental
+        ? openJsonlTranscript({
+            path: locator.path,
+            incremental: createIncrementalSimpleJsonl(),
+            pollMs: 60_000,
+            ...(options.maxLineBytes !== undefined ? { maxLineBytes: options.maxLineBytes } : {}),
+          })
+        : openJsonlTranscript({ path: locator.path, parseSnapshot: parseSimpleJsonl, pollMs: 60_000, ...CAPS }),
   };
   const agent = makeAgent();
   const events: ProviderEvent[] = [];
@@ -242,5 +287,25 @@ describe("LiveSession reports an unreadable transcript accurately (#154)", () =>
     expect(events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "cm-unreadable")).toMatchObject({
       result: { type: "failed", error: { message: expect.stringContaining("too large for Mux to follow") } },
     });
+  });
+
+  it("freezes an incremental session on a single over-long line (> DEFAULT_MAX_LINE_BYTES) as too large, never branched", async () => {
+    const dir = await sandbox();
+    const file = join(dir, "session-incremental.jsonl");
+    await writeFile(file, HISTORY);
+    const { session, events } = await openSession(file, { incremental: true });
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.snapshot?.chainIds).toEqual(["u1", "a1"]);
+
+    // Append a single line exceeding the default 4 MiB maxLineBytes cap (without any maxBytes/maxLines cap set).
+    await appendFile(file, line("u2", "user", "z".repeat(DEFAULT_MAX_LINE_BYTES + 1)));
+    await session.live.reconcile();
+
+    expect(session.state.outcome).toBe("readonly");
+    // Session preserves the last readable history snapshot while freezing with the oversized notice.
+    expect(session.state.snapshot?.chainIds).toEqual(["u1", "a1"]);
+    const titles = noticeTitles(events);
+    expect(titles).toContainEqual(expect.stringContaining("too large for Mux to follow"));
+    expect(titles).not.toContain("The native conversation branched");
   });
 });

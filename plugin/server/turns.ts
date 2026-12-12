@@ -643,11 +643,11 @@ export class TurnTracker {
 
   /** Record an interrupt request (P2B); no repeated keys. Also valid on an uncertain reservation, whose turn may
    *  have started without an observation yet: the interrupt stays armed through the eventual acceptance. */
-  interruptRequested(): void {
+  interruptRequested(options?: { noticed?: boolean }): void {
     if (this.phase.kind !== "active" && this.phase.kind !== "ending" &&
         !(this.phase.kind === "pending" && this.phase.responseReported)) return;
     this.interruptedAt = this.now();
-    this.interruptNoticed = false;
+    this.interruptNoticed = Boolean(options?.noticed);
     this.earlyAbort = null;
     this.tickInterrupt(this.now());
   }

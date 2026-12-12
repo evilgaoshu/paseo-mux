@@ -196,6 +196,7 @@ export class TmuxClient implements PaneBackend {
       guardedWrite: "best-effort",
       terminalAttach: true,
       ansiScreenRead: true,
+      nativeInterrupt: false,
     };
   }
 

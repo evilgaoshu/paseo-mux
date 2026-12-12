@@ -231,6 +231,7 @@ export class RexClient implements PaneBackend {
       terminalAttach: false,
       // `com.superlogical.terminal.format` (`vt`, fallback `rex capture --format=vt`) preserves ANSI/VT attributes.
       ansiScreenRead: true,
+      nativeInterrupt: false,
     };
   }
 

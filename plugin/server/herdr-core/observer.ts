@@ -20,6 +20,21 @@ import {
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreSnapshots } from "./snapshot.js";
 
+const MUX_APP_DOC_NAME = "mux-app";
+/** Bounded wait for the initial local UDS `events.subscribe({ docs: ["mux-app"] })` handshake before falling through to `doc.get`. */
+const DOC_SUB_HANDSHAKE_WAIT_MS = 250;
+/** Stop background reconnect backoff after this many consecutive failed attempts when unconnected; next `fetchSpaces()` restarts it. */
+const MAX_IDLE_DOC_SUB_RECONNECT_ATTEMPTS = 3;
+
+class DocSubscribeRpcError extends Error {
+  readonly backendError: BackendError;
+  constructor(backendError: BackendError) {
+    super(backendError.message);
+    this.name = "DocSubscribeRpcError";
+    this.backendError = backendError;
+  }
+}
+
 /** `events.subscribe` upstream subscription and notification translation of `HerdrCoreClient`. */
 export class HerdrCoreObserver {
   private readonly config: HerdrCoreConfig;
@@ -27,6 +42,13 @@ export class HerdrCoreObserver {
   private readonly snapshots: HerdrCoreSnapshots;
   private readonly addresses: HcAddressState;
   private readonly observerHub = new SharedObserverHub();
+  private docSubState: "idle" | "connecting" | "connected" | "unsupported" | "disposed" = "idle";
+  private docSubSocket: Socket | null = null;
+  private docSubRetryTimer: NodeJS.Timeout | undefined;
+  private docSubWakeRetry: (() => void) | undefined;
+  private docSubReadyPromise: Promise<void> | null = null;
+  private docSubReadyResolve: (() => void) | null = null;
+  private docSubGeneration = 0;
 
   constructor(deps: { config: HerdrCoreConfig; scope: DisposeScope; snapshots: HerdrCoreSnapshots; addresses: HcAddressState }) {
     this.config = deps.config;
@@ -35,9 +57,290 @@ export class HerdrCoreObserver {
     this.addresses = deps.addresses;
   }
 
-  /** Closes every shared upstream subscription (client dispose). */
+  /** Closes every shared upstream subscription and the dedicated `mux-app` document subscription (client dispose). */
   dispose(): void {
     this.observerHub.dispose();
+    this.disposeMuxAppDocSubscription();
+  }
+
+  /**
+   * Lazily establish a dedicated `events.subscribe({ docs: ["mux-app"] })` subscription on its own UDS socket.
+   *
+   * CRITICAL: `herdr-core` narrows a subscription when `docs` is specified, so this MUST remain completely
+   * separate from the terminal `events.subscribe({})` stream managed by `observerHub`.
+   */
+  ensureMuxAppDocSubscription(): Promise<void> {
+    if (
+      this.scope.disposed ||
+      this.docSubState === "disposed" ||
+      this.docSubState === "unsupported" ||
+      this.docSubState === "connected"
+    ) {
+      return Promise.resolve();
+    }
+    if (this.docSubState === "idle") {
+      this.startMuxAppDocSubscription();
+    }
+    const pending = this.docSubReadyPromise;
+    if (!pending) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, DOC_SUB_HANDSHAKE_WAIT_MS);
+      timer.unref?.();
+      pending.then(done, done);
+    });
+  }
+
+  private disposeMuxAppDocSubscription(): void {
+    if (this.docSubState === "disposed") return;
+    this.docSubState = "disposed";
+    this.docSubGeneration++;
+    if (this.docSubSocket) {
+      this.docSubSocket.destroy();
+      this.docSubSocket = null;
+    }
+    if (this.docSubRetryTimer) {
+      clearTimeout(this.docSubRetryTimer);
+      this.docSubRetryTimer = undefined;
+    }
+    this.docSubWakeRetry?.();
+    this.docSubWakeRetry = undefined;
+    const resolveReady = this.docSubReadyResolve;
+    this.docSubReadyResolve = null;
+    this.docSubReadyPromise = null;
+    resolveReady?.();
+    this.snapshots.setMuxAppDocSubscriptionActive(false);
+  }
+
+  private startMuxAppDocSubscription(): void {
+    const gen = ++this.docSubGeneration;
+    this.docSubState = "connecting";
+    this.docSubReadyPromise = new Promise<void>((resolve) => {
+      this.docSubReadyResolve = resolve;
+    });
+    void this.runMuxAppDocSubscription(gen);
+  }
+
+  private async runMuxAppDocSubscription(gen: number): Promise<void> {
+    const isCurrent = (): boolean =>
+      !this.scope.disposed && this.docSubState !== "disposed" && this.docSubGeneration === gen;
+    const resolveReady = (): void => {
+      const fn = this.docSubReadyResolve;
+      this.docSubReadyResolve = null;
+      this.docSubReadyPromise = null;
+      fn?.();
+    };
+    const waitDocBackoff = (ms: number): Promise<void> => {
+      if (!isCurrent()) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(this.docSubRetryTimer);
+          this.docSubRetryTimer = undefined;
+          this.docSubWakeRetry = undefined;
+          resolve();
+        };
+        this.docSubWakeRetry = done;
+        this.docSubRetryTimer = setTimeout(done, ms);
+        this.docSubRetryTimer.unref?.();
+      });
+    };
+
+    let attempt = 0;
+    try {
+      while (isCurrent()) {
+        let wasConnected = false;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            if (!isCurrent()) {
+              resolve();
+              return;
+            }
+            const s = connect({ path: this.config.socketPath });
+            this.docSubSocket = s;
+            let finished = false;
+            let subscribed = false;
+            let buf = "";
+            let bufBytes = 0;
+
+            const finish = (err?: unknown) => {
+              if (finished) return;
+              finished = true;
+              buf = "";
+              bufBytes = 0;
+              if (this.docSubSocket === s) this.docSubSocket = null;
+              s.destroy();
+              if (err) reject(err);
+              else resolve();
+            };
+
+            const handleLine = (line: string) => {
+              let msg: JsonRpcResponse;
+              try {
+                msg = JSON.parse(line) as JsonRpcResponse;
+              } catch {
+                return;
+              }
+              if (!subscribed) {
+                if (msg.id === 1 && msg.error) {
+                  finish(new DocSubscribeRpcError(mapHcRpcError(msg.error)));
+                  return;
+                }
+                if (msg.id === 2) {
+                  if (msg.error) {
+                    finish(new DocSubscribeRpcError(mapHcRpcError(msg.error)));
+                    return;
+                  }
+                  subscribed = true;
+                  wasConnected = true;
+                  attempt = 0;
+                  if (isCurrent()) {
+                    this.docSubState = "connected";
+                    s.unref();
+                    this.snapshots.setMuxAppDocSubscriptionActive(true);
+                  }
+                  resolveReady();
+                }
+                return;
+              }
+              if (!isCurrent()) {
+                finish();
+                return;
+              }
+              if (msg.method === "heartbeat") return;
+              if (msg.method === "missed") {
+                this.snapshots.invalidateSpaces();
+                return;
+              }
+              if (msg.method === "event" && msg.params) {
+                this.handleDocNotification(msg.params);
+              }
+            };
+
+            s.setEncoding("utf8");
+            s.on("data", (chunk: string) => {
+              if (finished) return;
+              let offset = 0;
+              while (offset < chunk.length) {
+                const nl = chunk.indexOf("\n", offset);
+                if (nl === -1) {
+                  const tail = chunk.slice(offset);
+                  const tailBytes = Buffer.byteLength(tail, "utf8");
+                  if (bufBytes + tailBytes > this.config.maxBufferBytes) {
+                    finish(
+                      new BackendError(
+                        "hc_buffer_overflow",
+                        `herdr-core doc subscription line exceeded ${this.config.maxBufferBytes} bytes`,
+                      ),
+                    );
+                    return;
+                  }
+                  buf += tail;
+                  bufBytes += tailBytes;
+                  return;
+                }
+                const part = chunk.slice(offset, nl);
+                offset = nl + 1;
+                const partBytes = Buffer.byteLength(part, "utf8");
+                if (bufBytes + partBytes > this.config.maxBufferBytes) {
+                  finish(
+                    new BackendError(
+                      "hc_buffer_overflow",
+                      `herdr-core doc subscription line exceeded ${this.config.maxBufferBytes} bytes`,
+                    ),
+                  );
+                  return;
+                }
+                const line = buf + part;
+                buf = "";
+                bufBytes = 0;
+                if (line.trim()) {
+                  handleLine(line);
+                  if (finished) return;
+                }
+              }
+            });
+            s.on("error", (err) => finish(err));
+            s.on("close", () => finish(new Error("herdr-core doc subscription socket closed")));
+            s.once("connect", () => {
+              if (finished || !isCurrent()) {
+                finish();
+                return;
+              }
+              s.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1 } }) + "\n");
+              s.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "events.subscribe",
+                  params: { docs: [MUX_APP_DOC_NAME] },
+                }) + "\n",
+              );
+            });
+          });
+        } catch (error) {
+          if (!isCurrent()) {
+            resolveReady();
+            return;
+          }
+          if (error instanceof DocSubscribeRpcError && error.backendError.code !== "unavailable") {
+            // Server rejected `events.subscribe({ docs: ["mux-app"] })`; stop retrying and fall back to TTL `doc.get`.
+            this.docSubState = "unsupported";
+            this.snapshots.setMuxAppDocSubscriptionActive(false);
+            resolveReady();
+            return;
+          }
+          this.snapshots.setMuxAppDocSubscriptionActive(false);
+          resolveReady();
+          attempt++;
+          if (!wasConnected && attempt >= MAX_IDLE_DOC_SUB_RECONNECT_ATTEMPTS) {
+            this.docSubState = "idle";
+            return;
+          }
+          this.docSubState = "connecting";
+          const delay = Math.min(this.config.reconnectBaseDelayMs * 2 ** (attempt - 1), this.config.reconnectMaxDelayMs);
+          await waitDocBackoff(delay);
+        }
+      }
+    } finally {
+      resolveReady();
+    }
+  }
+
+  private handleDocNotification(params: Record<string, unknown>): void {
+    const type =
+      typeof params.type === "string"
+        ? params.type
+        : typeof params.kind === "string"
+          ? params.kind
+          : typeof params.event === "string"
+            ? params.event
+            : "";
+    if (type !== "doc") return;
+    const dataObj =
+      params.data && typeof params.data === "object" && !Array.isArray(params.data)
+        ? (params.data as Record<string, unknown>)
+        : null;
+    const docName =
+      typeof dataObj?.name === "string"
+        ? dataObj.name
+        : typeof params.name === "string"
+          ? params.name
+          : null;
+    if (docName && docName !== MUX_APP_DOC_NAME) return;
+    const versionRaw =
+      typeof dataObj?.version === "number"
+        ? dataObj.version
+        : typeof params.version === "number"
+          ? params.version
+          : null;
+    const version = versionRaw !== null && Number.isSafeInteger(versionRaw) && versionRaw >= 0 ? versionRaw : null;
+    this.snapshots.onMuxAppDocChanged(version);
   }
 
   /**

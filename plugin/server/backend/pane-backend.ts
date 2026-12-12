@@ -6,6 +6,7 @@ import type {
   GuardedSendKeysResult,
   IntegrationListResult,
   OkResult,
+  PaneInterruptResult,
   PaneListResult,
   PaneProcessIdentityResult,
   PaneProcessInfoResult,
@@ -43,6 +44,17 @@ export interface BackendParams {
   "pane.process_identity": { pane_id: string; cached?: boolean };
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
   "pane.send_keys": { pane_id: string; keys: readonly string[] };
+  /**
+   * Native backend interrupt (e.g. `herdr-core` `terminal.interrupt`, which chooses `esc` for
+   * status-reporting programs or `ctrl+c` otherwise and reports the observed outcome).
+   * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process
+   * group matches this PID immediately before interrupting.
+   */
+  "pane.interrupt": {
+    pane_id: string;
+    expected_pid?: number;
+    timeout_ms?: number;
+  };
   "pane.guarded_send_keys": {
     pane_id: string;
     keys: readonly string[];
@@ -104,6 +116,7 @@ export interface BackendResults {
   "pane.process_identity": PaneProcessIdentityResult;
   "pane.read": PaneReadResult;
   "pane.send_keys": OkResult;
+  "pane.interrupt": PaneInterruptResult;
   "pane.guarded_send_keys": GuardedSendKeysResult;
   "pane.send_text": OkResult;
   "agent.list": AgentListResult;
@@ -124,6 +137,13 @@ export interface PaneReadOptions {
   source?: string;
   lines?: number;
   stripAnsi: boolean;
+}
+
+export interface InterruptPaneOptions extends RequestOptions {
+  /** Optional expected foreground process group PID to re-verify immediately before interrupting. */
+  expectedPid?: number;
+  /** Optional observation timeout in ms forwarded to backends with native interrupt observation. */
+  timeoutMs?: number;
 }
 
 export interface GuardedSendKeysOptions extends RequestOptions {
@@ -175,6 +195,12 @@ export interface BackendCapabilities {
    * distinction and split post-paste screen verification before guarded Enter.
    */
   readonly ansiScreenRead: boolean;
+  /**
+   * Backend implements native structured interrupt (`pane.interrupt`, e.g. `herdr-core`
+   * `terminal.interrupt`), which picks the stop key based on OSC 7501 status reporting and
+   * returns an observed outcome instead of blind raw keystrokes.
+   */
+  readonly nativeInterrupt?: boolean;
 }
 
 /**
@@ -203,6 +229,8 @@ export interface PaneBackend {
   inspectProcessIdentity(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessIdentityResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
   paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<OkResult>;
+  /** Optional: backends without a native interrupt primitive reject `pane.interrupt` as unknown. */
+  interruptPane?(paneId: string, options?: InterruptPaneOptions): Promise<PaneInterruptResult>;
   guardedSendKeys(
     paneId: string,
     expectedScreenHash: string,
@@ -281,6 +309,20 @@ export function dispatchBackendRequest<M extends BackendMethod>(
           Array.isArray(raw.keys) ? raw.keys.map(String) : [],
           options,
         );
+      case "pane.interrupt": {
+        if (!backend.interruptPane) break;
+        const expectedPid =
+          typeof raw.expected_pid === "number" && Number.isFinite(raw.expected_pid) ? raw.expected_pid : undefined;
+        const timeoutMs =
+          typeof raw.timeout_ms === "number" && Number.isFinite(raw.timeout_ms) && raw.timeout_ms > 0
+            ? raw.timeout_ms
+            : undefined;
+        return backend.interruptPane(String(raw.pane_id ?? ""), {
+          ...options,
+          ...(expectedPid !== undefined ? { expectedPid } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+      }
       case "pane.guarded_send_keys": {
         const screenParam =
           raw.screen && typeof raw.screen === "object" && !Array.isArray(raw.screen)

@@ -309,6 +309,12 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
     },
     [saveImmediate],
   );
+  const toggleNotifications = useCallback(
+    async (notificationsEnabled: boolean) => {
+      await saveImmediate({ notificationsEnabled });
+    },
+    [saveImmediate],
+  );
   const changeBackendMode = useCallback(
     async (backendMode: BackendMode) => {
       await saveImmediate({ backendMode });
@@ -478,6 +484,17 @@ function MuxSettingsForm({ settings, theme, compact }: { settings: Ready; theme:
             value={settings.values.compactTimeline ?? true}
             disabled={settings.saving}
             onValueChange={(enabled) => void toggleCompactTimeline(enabled)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title="Notifications">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Native notifications"
+            hint="Notify when a Mux agent needs approval or finishes a turn while you aren't viewing its chat."
+            value={settings.values.notificationsEnabled ?? true}
+            disabled={settings.saving}
+            onValueChange={(enabled) => void toggleNotifications(enabled)}
           />
         </SettingsCard>
       </SettingsSection>
