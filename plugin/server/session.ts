@@ -146,7 +146,7 @@ export interface SessionState {
   staleWorking: { endId: string | undefined; echoed: boolean } | null;
   tracker: TurnTracker;
 }
-const CAPABILITIES = ["prompt.message", "prompt.image", "session.can_stop_runtime", "session.list", "session.metrics", "session.persistence", "timeline.plugin"] as const;
+const CAPABILITIES = ["prompt.message", "prompt.image", "request.cancel", "session.can_stop_runtime", "session.list", "session.metrics", "session.persistence", "timeline.plugin"] as const;
 /** Capabilities a session of this adapter supports; provider-level negotiation uses the same list. */
 export function capabilitiesFor(adapter: HarnessAdapter): readonly string[] {
   return [
@@ -630,7 +630,7 @@ export class MuxHarnessSession {
     if (!this.current(generation)) { this.deferred = null; return; }
     if (locator) {
       this.state.reader = this.adapter.openTranscript(locator);
-      const snapshot = await this.state.reader.snapshot();
+      const snapshot = await this.state.reader.snapshot(this.signal);
       if (!this.current(generation)) { this.deferred = null; return; }
       this.state.snapshot = snapshot;
       this.state.turnBaselineEndId = snapshot.lastTurnEndId ?? null;

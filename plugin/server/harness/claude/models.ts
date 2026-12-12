@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
@@ -209,4 +210,30 @@ export async function readClaudeCatalog(ctx?: { cwd?: string; host?: HarnessHost
     configuredEffort: envEffort ?? settings.effortLevel,
     availableModels: settings.availableModels,
   });
+}
+
+async function fileStatKey(path: string): Promise<string> {
+  try {
+    const info = await lstat(path);
+    return `${info.size}:${info.mtimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/** Compute a deterministic cache key for Claude Code's local catalog inputs. */
+export async function claudeCatalogCacheKey(options: {
+  scope: "global" | "workspace";
+  cwd?: string;
+  host?: HarnessHostContext;
+}): Promise<string> {
+  const env = options.host?.env ?? process.env;
+  const cwd = options.scope === "workspace" ? options.cwd : undefined;
+  const configDir = claudeConfigDir({ cwd, home: options.host?.home, env });
+  const envModel = typeof env.ANTHROPIC_MODEL === "string" ? env.ANTHROPIC_MODEL.trim() : "";
+  const envEffort = typeof env.CLAUDE_CODE_EFFORT_LEVEL === "string" ? env.CLAUDE_CODE_EFFORT_LEVEL.trim() : "";
+  const settingsStat = await fileStatKey(join(configDir, "settings.json"));
+  return createHash("sha256")
+    .update(JSON.stringify(["claude/1", configDir, envModel, envEffort, settingsStat]))
+    .digest("hex");
 }

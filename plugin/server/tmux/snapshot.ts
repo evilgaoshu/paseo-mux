@@ -1,4 +1,5 @@
 import { mapConcurrent } from "../backend/async.js";
+import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
@@ -61,6 +62,7 @@ export interface TmuxSnapshotStoreDeps {
   inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
   hookStore: TmuxHookStoreOptions;
   getProbes: () => AgentProbeTable;
+  scope?: DisposeScope;
   /** TTL in ms for cached snapshots (`0` disables caching). */
   ttlMs: number;
   now: () => number;
@@ -76,6 +78,7 @@ export class TmuxSnapshotStore {
   private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
   private readonly hookStore: TmuxHookStoreOptions;
   private readonly getProbes: () => AgentProbeTable;
+  private readonly scope?: DisposeScope;
   readonly ttlMs: number;
   private readonly now: () => number;
   private readonly cache: SnapshotCache<TmuxCachedSnapshot>;
@@ -87,9 +90,20 @@ export class TmuxSnapshotStore {
     this.inspectProcess = deps.inspectProcess;
     this.hookStore = deps.hookStore;
     this.getProbes = deps.getProbes;
+    this.scope = deps.scope;
     this.ttlMs = deps.ttlMs;
     this.now = deps.now;
-    this.cache = new SnapshotCache({ ttlMs: deps.ttlMs, now: deps.now, abortMessage: TMUX_ABORT_MESSAGE });
+    this.cache = new SnapshotCache({
+      ttlMs: deps.ttlMs,
+      now: deps.now,
+      abortMessage: TMUX_ABORT_MESSAGE,
+      canStore: () => !this.scope?.disposed,
+    });
+  }
+
+  private abortError(signal?: AbortSignal): BackendError {
+    if (this.scope) return this.scope.abortError(TMUX_ABORT_MESSAGE, signal);
+    return signal?.reason instanceof BackendError ? signal.reason : new BackendError("aborted", TMUX_ABORT_MESSAGE);
   }
 
   /** Whether a shared snapshot fetch is currently running. */
@@ -120,12 +134,13 @@ export class TmuxSnapshotStore {
 
   /** `force` bypasses the cache and the shared in-flight fetch (a live capture with the caller's own signal). */
   async get(options: RequestOptions, force: boolean): Promise<TmuxCachedSnapshot> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "tmux request aborted");
+    const effective = this.scope ? this.scope.effectiveSignal(options.signal) : options.signal;
+    if (effective?.aborted) {
+      throw this.abortError(effective);
     }
     // The shared fetch runs without a caller-specific signal so one caller aborting cannot cancel another.
-    if (!force) return this.cache.get(() => this.captureSnapshot({}), options.signal);
-    return this.cache.bypass(() => this.captureSnapshot(options), options.signal);
+    if (!force) return this.cache.get(() => this.captureSnapshot({}), effective);
+    return this.cache.bypass(() => this.captureSnapshot(options), effective);
   }
 
   /**
@@ -134,8 +149,8 @@ export class TmuxSnapshotStore {
    * every agent pane. Leaves the snapshot cache and other panes' tracker state untouched.
    */
   async getAgent(target: string, options: RequestOptions = {}): Promise<AgentInfo | undefined> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "tmux request aborted");
+    if (this.scope?.disposed || options.signal?.aborted) {
+      throw this.abortError(options.signal);
     }
     const rawPanes = await safeRawListPanes(this.execTmux, options);
     const rawTarget = parseTmuxPaneId(target);
@@ -156,7 +171,7 @@ export class TmuxSnapshotStore {
   }
 
   private async inspectPane(raw: RawTmuxPane, probes: AgentProbeTable, options: RequestOptions): Promise<InspectedPane> {
-    if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
+    if (this.scope?.disposed || options.signal?.aborted) throw this.abortError(options.signal);
     const nsPaneId = toTmuxPaneId(raw.id);
     const proc = await this.inspectProcess({
       paneId: nsPaneId,
@@ -169,7 +184,7 @@ export class TmuxSnapshotStore {
   }
 
   private async enrichPane(entry: InspectedPane, probes: AgentProbeTable, options: RequestOptions): Promise<EnrichedPane> {
-    if (options.signal?.aborted) throw new BackendError("aborted", "tmux request aborted");
+    if (this.scope?.disposed || options.signal?.aborted) throw this.abortError(options.signal);
     const { raw, proc, detectedKind } = entry;
     if (detectedKind === null) {
       return { ...entry, screenText: null, agentSession: null };

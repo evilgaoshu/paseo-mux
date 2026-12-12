@@ -1,4 +1,4 @@
-import { BackendError, type RequestOptions } from "../backend/types.js";
+import { isAbortedOrRetiredError, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
   PaneInfo,
@@ -294,7 +294,7 @@ export class RexHostSnapshots {
   private async getHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
     const effective = this.scope.effectiveSignal(options.signal);
     if (effective.aborted) {
-      throw new BackendError("aborted", "rex request aborted");
+      throw this.scope.abortError(REX_ABORT_MESSAGE, effective);
     }
     const cache = this.hostCache(host ?? "");
     const fresh = cache.fresh();
@@ -344,7 +344,7 @@ export class RexHostSnapshots {
   fetchLocalSnapshotLive(options: RequestOptions): Promise<HostSnapshot> {
     const effective = this.scope.effectiveSignal(options.signal);
     if (effective.aborted) {
-      return Promise.reject(new BackendError("aborted", "rex request aborted"));
+      return Promise.reject(this.scope.abortError(REX_ABORT_MESSAGE, effective));
     }
     return raceAbort(this.hostCache("").start(this.fetchLocalShared), effective, REX_ABORT_MESSAGE);
   }
@@ -359,7 +359,7 @@ export class RexHostSnapshots {
     }
     const effective = this.scope.effectiveSignal(options.signal);
     if (effective.aborted) {
-      return Promise.reject(new BackendError("aborted", "rex request aborted"));
+      return Promise.reject(this.scope.abortError(REX_ABORT_MESSAGE, effective));
     }
     return this.hostCache(host).bypass(
       () => this.fetchHostSnapshot(host, { signal: effective }),
@@ -567,7 +567,7 @@ export class RexHostSnapshots {
     const startGen = this.generationOf(hostKey);
 
     const results = await mapConcurrent(requests, host ? 2 : 8, async (req) => {
-      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
+      if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
       const paneId = toRexPaneId(req.blockId, host);
       const existing = currentSnap.blockStateByPaneId.get(paneId);
       if (existing) {
@@ -637,7 +637,7 @@ export class RexHostSnapshots {
     }
 
     const inspected = await mapConcurrent(blocks, host ? 2 : 8, async (block) => {
-      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
+      if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
       return this.inspectBlock(block, options);
     });
 
@@ -674,7 +674,7 @@ export class RexHostSnapshots {
   async rawListRemoteHosts(options: RequestOptions): Promise<string[]> {
     const effective = this.scope.effectiveSignal(options.signal);
     if (effective.aborted) {
-      throw new BackendError("aborted", "rex request aborted");
+      throw this.scope.abortError(REX_ABORT_MESSAGE, effective);
     }
     if (this.cachedRemoteHosts && this.config.hostListCacheTtlMs > 0) {
       // A negative age (the clock stepped back) is stale, like the host snapshots.
@@ -734,7 +734,7 @@ export class RexHostSnapshots {
       }
       return out;
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null) {
         if (behavior.throwOnRemoteError) throw error;
@@ -822,12 +822,12 @@ export class RexHostSnapshots {
     options: RequestOptions,
     behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
   ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
-    if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
+    if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
     try {
       const winRes = await this.transport.runServerFor(host, ["window", "ls", "-s", sessionId, "--json"], {
         signal: options.signal,
       }).catch((error) => {
-        if (error instanceof BackendError && error.code === "aborted") throw error;
+        if (isAbortedOrRetiredError(error)) throw error;
         if (behavior.listingState) behavior.listingState.ok = false;
         if (host !== null && behavior.throwOnRemoteError) throw error;
         return { stdout: "", stderr: "" };
@@ -874,7 +874,7 @@ export class RexHostSnapshots {
       }
       return { windows, blocks: fallbackBlocks };
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       if (behavior.listingState) behavior.listingState.ok = false;
       if (host !== null && behavior.throwOnRemoteError) throw error;
       if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
@@ -888,14 +888,14 @@ export class RexHostSnapshots {
     const sessions = await this.rawListSessionsFor(host, options);
     const out: RawRexWindow[] = [];
     for (const session of sessions) {
-      if (options.signal?.aborted) throw new BackendError("aborted", "rex request aborted");
+      if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
       try {
         const { stdout } = await this.transport.runServerFor(host, ["window", "ls", "-s", session.id, "--json"], {
           signal: options.signal,
         });
         out.push(...this.parseWindowsAndEmbeddedBlocks(host, session.id, stdout).windows);
       } catch (error) {
-        if (error instanceof BackendError && error.code === "aborted") throw error;
+        if (isAbortedOrRetiredError(error)) throw error;
         if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
       }
     }

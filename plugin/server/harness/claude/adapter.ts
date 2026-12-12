@@ -6,7 +6,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
-import { claudeLaunchArgs, readClaudeCatalog } from "./models.js";
+import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
 import type {
   HarnessAdapter,
   HarnessHostContext,
@@ -241,6 +241,8 @@ export const claudeAdapter: ClaudeAdapter = {
   label: "Claude Code",
   settingKey: "enableClaude",
   icon: "assets/claude-mux.svg",
+  docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
+  installation: { installUrl: "https://docs.anthropic.com/en/docs/claude-code/setup" },
   nativeKinds: ["claude"],
   appHints: ["claude-code"],
   readPidSessionId: (pid, ctx) => readClaudePidSessionId(pid, ctx),
@@ -254,6 +256,7 @@ export const claudeAdapter: ClaudeAdapter = {
     args: (config: ProviderSessionConfig): string[] => claudeLaunchArgs(config),
   },
   readCatalog: (ctx) => readClaudeCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
+  getCatalogCacheKey: (options) => claudeCatalogCacheKey(options),
   inProcessResetCommand: "/clear",
   cliVersion: { command: "claude", args: ["--version"], verifiedBaseline: "2.1.332" },
   resumeArgs,

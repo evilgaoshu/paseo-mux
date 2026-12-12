@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { HarnessAdapter, PromptDelivery, TranscriptLocator, TranscriptReader } from "../types.js";
 import type { PaneProcessInfo } from "../../backend/protocol.js";
 import { classifyPromptDelivery } from "../../prompt.js";
@@ -20,14 +21,18 @@ const NOT_AGENTS: Record<string, true> = Object.fromEntries(["login", "tmux", "s
 const isNotAgent = (process: { name: string; argv0?: string | null }): boolean =>
   looksLikeShell(process) || [process.name, process.argv0].some((value) => Object.hasOwn(NOT_AGENTS, programName(value)));
 
+const GENERIC_CATALOG_CACHE_KEY = createHash("sha256").update("generic/1").digest("hex");
+
 export const genericAdapter: HarnessAdapter = {
   id: "generic",
   label: "Generic",
   icon: "assets/generic-mux.svg",
+  docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
   nativeKinds: "any",
   muxIntegration: null,
   binding: "pane",
   turnEvidence: "status",
+  getCatalogCacheKey: () => GENERIC_CATALOG_CACHE_KEY,
   // No `launch`, `resumeArgs`, `readConfig`, `configure`, approvals or forks: import/bind only.
   /** Pane-bound: the locator needs the live pane. Without one the pane can't be read and the chat opens read-only. */
   resolveTranscript: async (_ref, ctx) => ctx.pane
