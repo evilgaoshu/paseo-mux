@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 /**
@@ -237,6 +237,39 @@ export const paseoUsageGuardSchema = z.object({
 });
 export type PaseoUsageGuard = z.infer<typeof paseoUsageGuardSchema>;
 
+export const muxOverviewOutputSchema = z.object({
+  piEnabled: z.boolean(),
+  connection: connectionSchema,
+  /**
+   * Pi input companion install state; the client warns on anything but `current` while Pi is enabled.
+   * The server always sends it. The client parses every overview against this schema, so a field the running daemon
+   * lacks fails the whole call unless it is optional or defaulted. Only `companion`, `serverNow`, `statePollMs`, each
+   * agent's `duplicateChatIds` and each agent's time, pane, model and cache fields are tolerant here (a daemon without
+   * them still shows the overview, without a banner, duplicate cleanup or times);
+   * any other newer required field still breaks a client against an older daemon.
+   */
+  companion: companionStatusSchema.optional(),
+  /** Per-adapter companion install states, keyed by adapter id (for adapters that use a companion). */
+  companions: z.record(z.string(), companionStatusSchema).optional(),
+  /** Per-adapter enable flags keyed by adapter id. */
+  enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
+  /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
+  paseoUsageGuard: paseoUsageGuardSchema.optional(),
+  /** Per-backend health (herdr-core, Rex, tmux) under the configured `backendMode`. */
+  backends: backendsHealthSchema.optional(),
+  /** Configured default target backend for new panes/workspaces (effective only when `backendMode === "auto"`). */
+  defaultLaunchBackend: launchBackendSchema.optional(),
+  /** ISO, the daemon's clock when it built this answer; the client corrects its own clock skew with it. */
+  serverNow: z.string().optional(),
+  /** How often the plugin samples the backend for state changes; state times are only accurate to about this. */
+  statePollMs: z.number().int().optional(),
+  /** Empty when the connection is unavailable. */
+  workspaces: z.array(overviewWorkspaceSchema),
+  /** Linking the backend agents to Paseo chats failed; agents still show, but "Open chat" may be missing. */
+  chatError: z.string().nullable(),
+});
+export type MuxOverview = z.infer<typeof muxOverviewOutputSchema>;
+
 export const muxOverviewRpc = defineRpc({
   name: "mux.overview",
   input: z.object({
@@ -246,37 +279,21 @@ export const muxOverviewRpc = defineRpc({
      */
     noAutoStart: z.boolean().optional(),
   }),
-  output: z.object({
-    piEnabled: z.boolean(),
-    connection: connectionSchema,
-    /**
-     * Pi input companion install state; the client warns on anything but `current` while Pi is enabled.
-     * The server always sends it. The client parses every overview against this schema, so a field the running daemon
-     * lacks fails the whole call unless it is optional or defaulted. Only `companion`, `serverNow`, `statePollMs`, each
-     * agent's `duplicateChatIds` and each agent's time, pane, model and cache fields are tolerant here (a daemon without
-     * them still shows the overview, without a banner, duplicate cleanup or times);
-     * any other newer required field still breaks a client against an older daemon.
-     */
-    companion: companionStatusSchema.optional(),
-    /** Per-adapter companion install states, keyed by adapter id (for adapters that use a companion). */
-    companions: z.record(z.string(), companionStatusSchema).optional(),
-    /** Per-adapter enable flags keyed by adapter id. */
-    enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
-    /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
-    paseoUsageGuard: paseoUsageGuardSchema.optional(),
-    /** Per-backend health (herdr-core, Rex, tmux) under the configured `backendMode`. */
-    backends: backendsHealthSchema.optional(),
-    /** Configured default target backend for new panes/workspaces (effective only when `backendMode === "auto"`). */
-    defaultLaunchBackend: launchBackendSchema.optional(),
-    /** ISO, the daemon's clock when it built this answer; the client corrects its own clock skew with it. */
-    serverNow: z.string().optional(),
-    /** How often the plugin samples the backend for state changes; state times are only accurate to about this. */
-    statePollMs: z.number().int().optional(),
-    /** Empty when the connection is unavailable. */
-    workspaces: z.array(overviewWorkspaceSchema),
-    /** Linking the backend agents to Paseo chats failed; agents still show, but "Open chat" may be missing. */
-    chatError: z.string().nullable(),
+  output: muxOverviewOutputSchema,
+});
+
+/**
+ * Live overview push subscription: pushes an initial snapshot on subscribe, coalesced updates when backend,
+ * chat, settings, or unseen state changes, and a periodic full snapshot as a safety net. Holds the server's
+ * state-poll lease for the lifetime of the subscription instead of relying on periodic `mux.overview` polling.
+ */
+export const muxOverviewSub = defineSubscription({
+  name: "mux.overview.subscribe",
+  input: z.object({
+    /** Optional per-client identifier used to enforce per-client subscription caps on the server. */
+    clientId: z.string().min(1).max(128).optional(),
   }),
+  event: muxOverviewOutputSchema,
 });
 
 /**
@@ -581,6 +598,25 @@ export const muxPaneSeenRpc = defineRpc({
     settled: z.boolean().optional(),
   }),
   output: z.object({
+    cleared: z.boolean(),
+  }),
+});
+
+/**
+ * Connection-bound active-viewer lease subscription replacing the 20 s `mux.pane.seen` heartbeat.
+ * Clears `finishedUnseen` for the target pane/chat on subscribe and holds the lease until released
+ * or the client disconnects (`context.signal` abort).
+ */
+export const muxPaneViewingSub = defineSubscription({
+  name: "mux.pane.viewing",
+  input: z.object({
+    terminalId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+    settled: z.boolean().optional(),
+    /** Optional per-client identifier used to enforce per-client subscription caps on the server. */
+    clientId: z.string().min(1).max(128).optional(),
+  }),
+  event: z.object({
     cleared: z.boolean(),
   }),
 });

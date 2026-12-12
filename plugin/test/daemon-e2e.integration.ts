@@ -21,7 +21,15 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import type { z, ZodType } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DECISION_ROW_KIND } from "../shared/decision.js";
-import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
+import {
+  muxOverviewRpc,
+  muxOverviewSub,
+  muxPaneCloseRpc,
+  muxPaneCreateRpc,
+  muxPaneViewingSub,
+  muxWorkspaceCreateRpc,
+  type MuxOverview,
+} from "../shared/rpc.js";
 import { harnesses } from "../server/harness/registry.js";
 import {
   assertDaemonLogClean,
@@ -375,6 +383,124 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
     // Plain shells are listed but never mistaken for agents.
     for (const agent of listed.tabs.flatMap((tab) => tab.agents)) {
       expect(agent).toMatchObject({ plain: true, kind: null, provider: null, finishedUnseen: false });
+    }
+  }, 60_000);
+
+  it("pushes live overview snapshots over mux.overview.subscribe and holds/releases mux.pane.viewing", async () => {
+    const overviewEvents: Array<{ at: number; snapshot: MuxOverview }> = [];
+    const overviewErrors: unknown[] = [];
+    const overviewClosed: unknown[] = [];
+    const overviewAbort = new AbortController();
+    const overviewSub = client.observePluginRpc(
+      PLUGIN_ID,
+      muxOverviewSub.name,
+      muxOverviewSub.input.parse({ clientId: "daemon-e2e" }),
+      { signal: overviewAbort.signal },
+    );
+    const unsubOverview = overviewSub.subscribe({
+      snapshot() {},
+      update(message) {
+        if (message.type === "plugin.rpc.event") {
+          overviewEvents.push({ at: Date.now(), snapshot: muxOverviewSub.event.parse(message.payload.event) });
+        } else if (message.type === "plugin.rpc.closed") {
+          overviewClosed.push(message.payload);
+        }
+      },
+      error(err) {
+        overviewErrors.push(err);
+      },
+    });
+
+    let tempPaneId: string | null = null;
+    try {
+      await overviewSub.ready;
+      const initial = await waitFor("initial mux.overview.subscribe snapshot", () => overviewEvents[0], 10_000);
+      expect(initial.snapshot.connection.status).toBe("connected");
+      expect(initial.snapshot.workspaces).toHaveLength(1);
+      const workspace = initial.snapshot.workspaces[0]!;
+      expect(workspace.label).toBe("e2e");
+      const initialTerminals = workspace.tabs.flatMap((tab) => tab.agents.map((agent) => agent.terminalId));
+      expect(initialTerminals.length).toBeGreaterThanOrEqual(2);
+
+      // Creating a pane pushes an updated overview snapshot well under the legacy 10s polling cadence.
+      const createStartedAt = Date.now();
+      const created = await call(muxPaneCreateRpc, { workspaceId: workspace.workspaceId });
+      tempPaneId = created.terminalId;
+      const afterCreate = await waitFor(
+        "pushed overview event containing newly created pane",
+        () =>
+          overviewEvents.find((ev) =>
+            ev.snapshot.workspaces.some((w) => w.tabs.some((t) => t.agents.some((a) => a.terminalId === tempPaneId))),
+          ),
+        5_000,
+      );
+      expect(afterCreate.at - createStartedAt).toBeLessThan(3_000);
+
+      // Closing the transient pane via `mux.pane.close` pushes an overview snapshot dropping it in < 3_000 ms.
+      const eventsBeforeClose = overviewEvents.length;
+      const closeStartedAt = Date.now();
+      const removedId = tempPaneId;
+      await call(muxPaneCloseRpc, { terminalId: removedId, paneId: created.paneId });
+      tempPaneId = null;
+      const afterClose = await waitFor(
+        "pushed overview event removing closed pane",
+        () =>
+          overviewEvents
+            .slice(eventsBeforeClose)
+            .find(
+              (ev) =>
+                !ev.snapshot.workspaces.some((w) => w.tabs.some((t) => t.agents.some((a) => a.terminalId === removedId))),
+            ),
+        5_000,
+      );
+      expect(afterClose.at - closeStartedAt).toBeLessThan(3_000);
+      expect(overviewErrors).toEqual([]);
+      expect(overviewClosed).toEqual([]);
+    } finally {
+      if (tempPaneId) {
+        await tmux(["kill-pane", "-t", tempPaneId.slice("tmux:".length)]).catch(() => {});
+      }
+      unsubOverview();
+      overviewAbort.abort();
+      await overviewSub.release();
+    }
+
+    // Exercise `mux.pane.viewing`: emits `{ cleared: boolean }` and releases cleanly on abort.
+    const currentOverview = await call(muxOverviewRpc, {});
+    const targetTerminalId = currentOverview.workspaces[0]!.tabs[0]!.agents[0]!.terminalId;
+    const viewingEvents: Array<z.output<typeof muxPaneViewingSub.event>> = [];
+    const viewingErrors: unknown[] = [];
+    const viewingClosed: unknown[] = [];
+    const viewingAbort = new AbortController();
+    const viewingSub = client.observePluginRpc(
+      PLUGIN_ID,
+      muxPaneViewingSub.name,
+      muxPaneViewingSub.input.parse({ terminalId: targetTerminalId, clientId: "daemon-e2e" }),
+      { signal: viewingAbort.signal },
+    );
+    const unsubViewing = viewingSub.subscribe({
+      snapshot() {},
+      update(message) {
+        if (message.type === "plugin.rpc.event") {
+          viewingEvents.push(muxPaneViewingSub.event.parse(message.payload.event));
+        } else if (message.type === "plugin.rpc.closed") {
+          viewingClosed.push(message.payload);
+        }
+      },
+      error(err) {
+        viewingErrors.push(err);
+      },
+    });
+    try {
+      await viewingSub.ready;
+      const firstViewing = await waitFor("initial mux.pane.viewing event", () => viewingEvents[0], 10_000);
+      expect(firstViewing).toEqual({ cleared: false });
+      expect(viewingErrors).toEqual([]);
+      expect(viewingClosed).toEqual([]);
+    } finally {
+      unsubViewing();
+      viewingAbort.abort();
+      await viewingSub.release();
     }
   }, 60_000);
 

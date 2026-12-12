@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { environmentManager, focusManager, QueryClient, QueryObserver } from "@tanstack/query-core";
 import { OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS } from "../client/helpers.js";
+import {
+  acquireOverviewSubscription,
+  getOverviewSubscriptionStatus,
+  OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS,
+  registerOverviewSubscriber,
+  resetOverviewSubscriptionState,
+} from "../client/overview-subscription.js";
 import { DEFAULT_STATE_POLL_LEASE_MS } from "../server/rpc-state-poll.js";
-import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
+import { muxOverviewOutputSchema, overviewAgentSchema, type MuxOverview, type OverviewAgent } from "../shared/rpc.js";
 
 type EffectEntry = {
   deps: readonly unknown[] | undefined;
@@ -67,6 +74,7 @@ const appStateMock: {
 
 let lastUseQueryOptions: Record<string, unknown> | null = null;
 let mockRefetch: ReturnType<typeof vi.fn> = vi.fn(async () => ({ data: undefined }));
+const mockSetQueryData = vi.fn();
 
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
@@ -146,6 +154,11 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   useToast: () => ({ show: vi.fn(), error: vi.fn() }),
 }));
 
+const mockQueryClient = {
+  invalidateQueries: vi.fn(async () => {}),
+  setQueryData: mockSetQueryData,
+};
+
 vi.mock("@tanstack/react-query", () => ({
   useMutation: () => ({ mutate: vi.fn(), isPending: false }),
   useQuery: (options: Record<string, unknown>) => {
@@ -158,7 +171,7 @@ vi.mock("@tanstack/react-query", () => ({
       refetch: mockRefetch,
     };
   },
-  useQueryClient: () => ({ invalidateQueries: vi.fn(async () => {}) }),
+  useQueryClient: () => mockQueryClient,
 }));
 
 const rowTextsSpy = vi.fn((...args: unknown[]) => ({
@@ -186,17 +199,20 @@ vi.mock("../client/ui/primitives.js", () => ({
 
 beforeEach(() => {
   resetHookRuntime();
+  resetOverviewSubscriptionState();
   mockPlatformOS = undefined;
   appStateListeners.clear();
   appStateMock.currentState = "active";
   appStateMock.addEventListener.mockClear();
   lastUseQueryOptions = null;
   mockRefetch = vi.fn(async () => ({ data: undefined }));
+  mockSetQueryData.mockClear();
   rowTextsSpy.mockClear();
 });
 
 afterEach(() => {
   resetHookRuntime();
+  resetOverviewSubscriptionState();
   Reflect.deleteProperty(globalThis, "document");
   Reflect.deleteProperty(globalThis, "window");
 });
@@ -210,7 +226,7 @@ async function loadHooks() {
     WINDOW_ATTENTION_CHECK_MS: number;
     overviewErrorRefetchMs: (consecutiveErrors: number) => number;
     isForegroundState: (appState?: string, visibilityState?: string) => boolean;
-    overviewQueryOptions: (foreground: boolean, active?: boolean) => {
+    overviewQueryOptions: (foreground: boolean, active?: boolean, subscriptionLive?: boolean) => {
       queryKey: readonly string[];
       enabled: boolean;
       retry: number;
@@ -858,5 +874,379 @@ describe("WorkspaceSection memoization", () => {
     expect(paneRows).toHaveLength(1);
     expect(paneRows[0]!.props?.skewMs).toBe(2500);
     expect("nowMs" in (paneRows[0]!.props ?? {})).toBe(false);
+  });
+});
+
+describe("overview push subscription (#194 P2)", () => {
+  function sampleOverview(serverNow = "2026-12-12T10:00:00.000Z"): MuxOverview {
+    return muxOverviewOutputSchema.parse({
+      piEnabled: true,
+      connection: { status: "connected", version: "0.21.1" },
+      serverNow,
+      workspaces: [],
+      chatError: null,
+    });
+  }
+
+  function createDeferred<T = void>() {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function makeFakeSubHarness() {
+    const opens: Array<{
+      input: { clientId?: string };
+      emit: (snapshot: MuxOverview) => void;
+      closeFromServer: (error?: Error) => void;
+      resolveReady: () => void;
+      rejectReady: (error: Error) => void;
+      releaseSpy: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    const subscribeFn = vi.fn(
+      (
+        input: { clientId?: string },
+        onEvent: (snapshot: MuxOverview) => void,
+        options?: { onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        const ready = createDeferred<void>();
+        let closed = false;
+        const releaseSpy = vi.fn(() => {
+          closed = true;
+        });
+        const handle = Object.assign(
+          () => {
+            releaseSpy();
+          },
+          {
+            ready: ready.promise,
+            release: async () => {
+              releaseSpy();
+            },
+          },
+        );
+        opens.push({
+          input,
+          emit: (snapshot) => {
+            if (!closed) onEvent(snapshot);
+          },
+          closeFromServer: (error) => {
+            if (closed) return;
+            closed = true;
+            options?.onClosed?.(error ? { error } : {});
+          },
+          resolveReady: () => ready.resolve(),
+          rejectReady: (error) => ready.reject(error),
+          releaseSpy,
+        });
+        return handle;
+      },
+    );
+
+    return { opens, subscribeFn };
+  }
+
+  it("disables mount and interval polling when subscriptionManaged is true while keeping 2-arg calls backward compatible", async () => {
+    const { overviewQueryOptions } = await loadHooks();
+    expect(typeof overviewQueryOptions(true).refetchInterval).toBe("function");
+    expect(typeof overviewQueryOptions(true, true).refetchInterval).toBe("function");
+    expect(overviewQueryOptions(true, true, true)).toMatchObject({
+      queryKey: OVERVIEW_QUERY_KEY,
+      enabled: false,
+      refetchInterval: false,
+    });
+    expect(overviewQueryOptions(true, false, true)).toMatchObject({
+      queryKey: OVERVIEW_QUERY_KEY,
+      enabled: true,
+      refetchInterval: false,
+    });
+    expect(typeof overviewQueryOptions(true, true, false).refetchInterval).toBe("function");
+    expect(overviewQueryOptions(true, true, false).enabled).toBe(true);
+    expect(overviewQueryOptions(true, false, false).refetchInterval).toBe(false);
+    expect(overviewQueryOptions(false, false, true)).toMatchObject({
+      enabled: false,
+      refetchInterval: false,
+    });
+  });
+
+  it("ref-counts a single subscription across multiple callers, pushes snapshots into OVERVIEW_QUERY_KEY, and suppresses unary mount/interval polling while managed", async () => {
+    const harness = makeFakeSubHarness();
+    const unregister = registerOverviewSubscriber(harness.subscribeFn);
+
+    try {
+      const { useOverview } = await loadHooks();
+
+      // Three simultaneous consumers (sidebar, badge, overview screen) share ONE subscription.
+      renderHook(() => {
+        useOverview();
+        useOverview();
+        useOverview();
+      });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(harness.opens[0]!.input.clientId).toMatch(/^mux-c-/);
+      expect(getOverviewSubscriptionStatus()).toBe("connecting");
+      // While managed by the subscription ("connecting"), unary mount/interval polling stays disabled so it cannot race or pin statePoll.
+      expect(lastUseQueryOptions).toMatchObject({ enabled: false, refetchInterval: false });
+
+      // Ack -> status becomes "live" and 10s polling stays disabled.
+      harness.opens[0]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getOverviewSubscriptionStatus()).toBe("live");
+      renderHook(() => {
+        useOverview();
+        useOverview();
+        useOverview();
+      });
+      expect(lastUseQueryOptions).toMatchObject({ enabled: false, refetchInterval: false });
+
+      // Pushed snapshot writes straight to OVERVIEW_QUERY_KEY once (deduped across same QueryClient, not 3x).
+      const snap = sampleOverview("2026-12-12T10:00:01.000Z");
+      harness.opens[0]!.emit(snap);
+      expect(mockSetQueryData).toHaveBeenCalledTimes(1);
+      expect(mockSetQueryData).toHaveBeenCalledWith(OVERVIEW_QUERY_KEY, snap);
+
+      // Direct acquire/release with a distinct QueryClient updates BOTH caches on push and stays open until last consumer leaves.
+      const secondSetQueryData = vi.fn();
+      const extraRelease = acquireOverviewSubscription({ setQueryData: secondSetQueryData });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+      const snap2 = sampleOverview("2026-12-12T10:00:02.000Z");
+      harness.opens[0]!.emit(snap2);
+      expect(mockSetQueryData).toHaveBeenCalledTimes(2);
+      expect(secondSetQueryData).toHaveBeenCalledTimes(1);
+      expect(secondSetQueryData).toHaveBeenCalledWith(OVERVIEW_QUERY_KEY, snap2);
+
+      resetHookRuntime(); // drops the 3 hook consumers; 1 direct consumer remains
+      expect(harness.opens[0]!.releaseSpy).not.toHaveBeenCalled();
+
+      extraRelease();
+      extraRelease(); // idempotent
+      expect(harness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(getOverviewSubscriptionStatus()).toBe("idle");
+    } finally {
+      unregister();
+    }
+  });
+
+  it("releases subscription on blur, 5m idle, and background, and re-acquires on wake without redundant unary refetch", async () => {
+    vi.useFakeTimers();
+    try {
+      mockPlatformOS = "web";
+      let hasFocus = true;
+      let visibilityState: "visible" | "hidden" = "visible";
+      const docListeners = new Map<string, Set<() => void>>();
+      const winListeners = new Map<string, Set<() => void>>();
+      Object.defineProperty(globalThis, "document", {
+        value: {
+          get visibilityState() {
+            return visibilityState;
+          },
+          hasFocus: () => hasFocus,
+          addEventListener: vi.fn((type: string, cb: () => void) => {
+            const set = docListeners.get(type) ?? new Set<() => void>();
+            set.add(cb);
+            docListeners.set(type, set);
+          }),
+          removeEventListener: vi.fn((type: string, cb: () => void) => {
+            docListeners.get(type)?.delete(cb);
+          }),
+        },
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          addEventListener: vi.fn((type: string, cb: () => void) => {
+            const set = winListeners.get(type) ?? new Set<() => void>();
+            set.add(cb);
+            winListeners.set(type, set);
+          }),
+          removeEventListener: vi.fn((type: string, cb: () => void) => {
+            winListeners.get(type)?.delete(cb);
+          }),
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      const dispatchWin = (type: string) => {
+        for (const cb of winListeners.get(type) ?? []) cb();
+      };
+      const dispatchDoc = (type: string) => {
+        for (const cb of docListeners.get(type) ?? []) cb();
+      };
+
+      const harness = makeFakeSubHarness();
+      const unregister = registerOverviewSubscriber(harness.subscribeFn);
+
+      try {
+        const { useOverview, WINDOW_IDLE_MS } = await loadHooks();
+
+        renderHook(() => useOverview());
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+        harness.opens[0]!.resolveReady();
+        await Promise.resolve();
+        await Promise.resolve();
+        renderHook(() => useOverview());
+        expect(lastUseQueryOptions?.refetchInterval).toBe(false);
+
+        // Blur -> releases subscription immediately (1 -> 0).
+        hasFocus = false;
+        dispatchWin("blur");
+        renderHook(() => useOverview());
+        expect(harness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+        // Focus returns -> opens fresh subscription (0 -> 1) without redundant unary refetch.
+        hasFocus = true;
+        dispatchWin("focus");
+        renderHook(() => useOverview());
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+        expect(mockRefetch).not.toHaveBeenCalled();
+
+        // 5m idle -> releases subscription; input wakes and re-opens subscription cleanly.
+        harness.opens[1]!.resolveReady();
+        await Promise.resolve();
+        vi.advanceTimersByTime(WINDOW_IDLE_MS);
+        renderHook(() => useOverview());
+        expect(harness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+        dispatchWin("keydown");
+        renderHook(() => useOverview());
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(3);
+        expect(mockRefetch).not.toHaveBeenCalled();
+
+        // Hidden tab (background) -> releases subscription; visible re-opens it.
+        visibilityState = "hidden";
+        dispatchDoc("visibilitychange");
+        renderHook(() => useOverview());
+        expect(harness.opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+        visibilityState = "visible";
+        dispatchDoc("visibilitychange");
+        renderHook(() => useOverview());
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(4);
+        expect(mockRefetch).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to 10s polling on transient close/reject, retries with exponential backoff (5s -> 15s -> 30s), and stops retrying on permanent unsupported-host error", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeFakeSubHarness();
+      const unregister = registerOverviewSubscriber(harness.subscribeFn);
+
+      try {
+        const { useOverview } = await loadHooks();
+
+        renderHook(() => useOverview());
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+        harness.opens[0]!.resolveReady();
+        await Promise.resolve();
+        await Promise.resolve();
+        renderHook(() => useOverview());
+        expect(lastUseQueryOptions?.refetchInterval).toBe(false);
+
+        // Server closes stream (e.g. plugin reload) -> immediately falls back to polling + schedules 5s retry.
+        harness.opens[0]!.closeFromServer(new Error("plugin stopped"));
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        renderHook(() => useOverview());
+        expect(typeof lastUseQueryOptions?.refetchInterval).toBe("function");
+
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[0] - 1);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(1);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+
+        // Second attempt rejects -> 15s backoff.
+        harness.opens[1]!.rejectReady(new Error("temporary overload"));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[1] - 1);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+        vi.advanceTimersByTime(1);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(3);
+
+        // Third attempt rejects -> 30s backoff.
+        harness.opens[2]!.rejectReady(new Error("still reloading"));
+        await Promise.resolve();
+        await Promise.resolve();
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[2] - 1);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(3);
+        vi.advanceTimersByTime(1);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(4);
+
+        // Fourth attempt succeeds -> live again, backoff reset!
+        harness.opens[3]!.resolveReady();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("live");
+        renderHook(() => useOverview());
+        expect(lastUseQueryOptions?.refetchInterval).toBe(false);
+
+        // Transient "Plugin ... not found" / "Host ... not found" errors MUST NOT permanently disable subscriptions.
+        harness.opens[3]!.closeFromServer(new Error("Plugin paseo-mux not found"));
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[0]);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(5);
+        harness.opens[4]!.rejectReady(new Error("Host homelab not found"));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[1]);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(6);
+        harness.opens[5]!.resolveReady();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("live");
+
+        // Next transient close restarts backoff at 5s (not 30s), and releasing cancels the timer + wake retries immediately.
+        harness.opens[5]!.closeFromServer();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        appStateMock.currentState = "background";
+        for (const listener of appStateListeners) listener("background");
+        renderHook(() => useOverview());
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[2] * 2);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(6);
+
+        // Returning to foreground retries immediately without waiting for backoff.
+        appStateMock.currentState = "active";
+        for (const listener of appStateListeners) listener("active");
+        renderHook(() => useOverview());
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(7);
+
+        // Permanent unsupported-host error -> stops retrying forever and resumes unary wake-up refetches.
+        harness.opens[6]!.rejectReady(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[2] * 3);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(7);
+
+        appStateMock.currentState = "background";
+        for (const listener of appStateListeners) listener("background");
+        renderHook(() => useOverview());
+        appStateMock.currentState = "active";
+        for (const listener of appStateListeners) listener("active");
+        renderHook(() => useOverview());
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(7);
+        expect(mockRefetch).toHaveBeenCalledWith({ cancelRefetch: false });
+      } finally {
+        unregister();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

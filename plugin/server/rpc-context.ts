@@ -6,7 +6,7 @@ import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
-import type { PaneBackendClient } from "./backend/composite.js";
+import type { CompositeBackendClient, PaneBackendClient } from "./backend/composite.js";
 import type { StateStamper, TranscriptSummaryCache } from "./activity.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { MuxNotifier } from "./notifications.js";
@@ -31,7 +31,11 @@ export interface ManagementDeps {
    * One backend used as-is instead of composing the configured ones (tests). `connect` resolves its version, or
    * throws when it is unreachable. Production leaves it out and supplies the clients below.
    */
-  backend?: { connect(): Promise<{ version: string }>; request: BackendRequestFn };
+  backend?: {
+    connect(): Promise<{ version: string }>;
+    request: BackendRequestFn;
+    subscribe?: CompositeBackendClient["subscribe"];
+  };
   /** Optional `herdr-core` (`hc`) backend client or lazy factory; when supplied, `auto`/`herdr-core` modes include it. */
   herdrCoreClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
   /** Absolute path of the `herdr-core` CLI, or null. Defaults to a PATH lookup when `herdrCoreClient` is configured. */
@@ -46,6 +50,10 @@ export interface ManagementDeps {
   tmuxClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
   /** Optional invalidation subscription fired when backend settings change so cached composites/health are dropped immediately. */
   subscribeBackendInvalidation?(listener: () => void): () => void;
+  /** Optional subscription fired whenever any plugin setting changes (including harness flags, default launch backend, and notifications). */
+  subscribeSettingsChange?(listener: () => void): () => void;
+  /** Optional external overview-dirty notification source (e.g. Paseo agent lifecycle hooks). */
+  subscribeOverviewDirty?(listener: () => void): () => void;
   /** Absolute path of the `tmux` CLI, or null. Defaults to a PATH lookup when `tmuxClient` is configured. */
   findTmux?(): Promise<string | null>;
   /** Safe argv builder for attaching to a tmux pane (`tmux <args...>`). */
@@ -110,6 +118,18 @@ export interface ManagementDeps {
   quotaRefreshCooldownMs?: number;
   /** Tests: a reconnect cooldown map to inspect; defaults to a fresh one. */
   reconnectLastAttempt?: Map<string, number>;
+  /** Coalesce window (ms) for `mux.overview.subscribe` pushes. Defaults to `DEFAULT_OVERVIEW_PUSH_COALESCE_MS` (250ms). */
+  overviewPushCoalesceMs?: number;
+  /** Periodic full-snapshot safety-net interval (ms) for `mux.overview.subscribe`. Defaults to `DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS` (30s). */
+  overviewSafetySnapshotMs?: number;
+  /** Maximum concurrent `mux.overview.subscribe` subscriptions globally. Defaults to `MAX_OVERVIEW_SUBSCRIPTIONS` (32). */
+  maxOverviewSubscriptions?: number;
+  /** Maximum concurrent `mux.overview.subscribe` subscriptions per client. Defaults to `MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT` (4). */
+  maxOverviewSubscriptionsPerClient?: number;
+  /** Maximum concurrent `mux.pane.viewing` subscriptions globally. Defaults to `MAX_VIEWER_SUBSCRIPTIONS` (128). */
+  maxViewerSubscriptions?: number;
+  /** Maximum concurrent `mux.pane.viewing` subscriptions per client. Defaults to `MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT` (32). */
+  maxViewerSubscriptionsPerClient?: number;
 }
 
 /** Per-registration state and collaborators shared by the management RPC handlers. */
@@ -136,4 +156,8 @@ export interface ManagementContext {
   paneSeenCache: PaneSeenNegativeCache;
   reconnects: Reconnector;
   probes: StatusProbes;
+  /** Tracks last observed `requiresAttention` state per Paseo agent id so clearing attention clears unseen dots. */
+  lastRequiresAttention: Map<string, boolean>;
+  /** Marks the overview subscription hub dirty so subscribed clients receive a coalesced snapshot push. */
+  notifyOverviewDirty: () => void;
 }

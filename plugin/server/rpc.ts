@@ -11,6 +11,7 @@ import { createAttachCommands } from "./rpc-attach.js";
 import { createActiveBackendResolver } from "./rpc-backend.js";
 import type { ManagementContext, ManagementDeps } from "./rpc-context.js";
 import { registerDiagnosticsRpc, registerOverviewRpc } from "./rpc-overview.js";
+import { createOverviewSubscriptionHub, type OverviewSubscriptionHub } from "./rpc-overview-sub.js";
 import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "./rpc-pane-seen.js";
 import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersSuggestRpc, registerPaneCloseRpc, registerPaneCreateRpc, registerWorkspaceCreateRpc } from "./rpc-panes.js";
 import { createStatusProbes } from "./rpc-probes.js";
@@ -25,6 +26,15 @@ export { DEFAULT_FIND_ON_PATH_TTL_MS, clearFindOnPathCache, findOnPath, withDead
 export { FACTS_DEADLINE_MS } from "./rpc-probes.js";
 export { DEFAULT_STATE_POLL_LEASE_MS } from "./rpc-state-poll.js";
 export {
+  DEFAULT_OVERVIEW_PUSH_COALESCE_MS,
+  DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS,
+  MAX_OVERVIEW_SUBSCRIPTIONS,
+  MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT,
+  canonicalOverviewKey,
+} from "./rpc-overview-sub.js";
+export {
+  MAX_VIEWER_SUBSCRIPTIONS,
+  MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT,
   PANE_SEEN_NEGATIVE_CACHE_INITIAL_TTL_MS,
   PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES,
   PANE_SEEN_NEGATIVE_CACHE_TTL_MS,
@@ -56,9 +66,17 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const enabledMap = (enabled: (adapterId: string) => boolean): Record<string, boolean> =>
     Object.fromEntries(deps.harnesses.map((adapter) => [adapter.id, enabled(adapter.id)]));
   const backend = createActiveBackendResolver(deps, now);
+  const lastRequiresAttention = new Map<string, boolean>();
+  let overviewHub: OverviewSubscriptionHub | null = null;
+  const notifyOverviewDirty = (): void => {
+    overviewHub?.markDirty();
+  };
   const unsubscribeBackendInvalidation = deps.subscribeBackendInvalidation?.(() => {
     backend.reset();
+    overviewHub?.onBackendInvalidated();
   });
+  const unsubscribeSettingsChange = deps.subscribeSettingsChange?.(notifyOverviewDirty);
+  const unsubscribeOverviewDirty = deps.subscribeOverviewDirty?.(notifyOverviewDirty);
 
   const ctx: ManagementContext = {
     deps,
@@ -76,19 +94,33 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     terminalIdToAgentId,
     backend,
     attach: createAttachCommands(deps, now),
-    statePoll: createStatePoller({ deps, now, backend, resolver, stamper, finishedUnseen, notifier, terminalIdToAgentId, isStopped }),
+    statePoll: createStatePoller({
+      deps,
+      now,
+      backend,
+      resolver,
+      stamper,
+      finishedUnseen,
+      notifier,
+      terminalIdToAgentId,
+      isStopped,
+      onSampled: notifyOverviewDirty,
+    }),
     paneSeenCache: createPaneSeenNegativeCache(now),
     reconnects: createReconnector({ deps, now, isStopped }),
     probes: createStatusProbes({ deps, resolver, now, home, hostContext, transcripts }),
+    lastRequiresAttention,
+    notifyOverviewDirty,
   };
 
   registerFoldersSuggestRpc(server, ctx);
   registerOverviewRpc(server, ctx);
+  overviewHub = createOverviewSubscriptionHub(server, ctx, { isStopped });
   registerDiagnosticsRpc(server, ctx);
   registerDuplicatesArchiveRpc(server, ctx);
   registerAgentRestartRpc(server, ctx);
   registerChatReadyRpc(server, ctx);
-  registerPaneSeenRpc(server, ctx);
+  const stopPaneViewing = registerPaneSeenRpc(server, ctx, { isStopped });
   registerChatReconnectRpc(server, ctx);
   registerWorkspaceCreateRpc(server, ctx);
   registerPaneCreateRpc(server, ctx);
@@ -129,14 +161,19 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     });
   });
 
-  /** Stops the state-change loop (plugin shutdown). */
+  /** Stops the state-change loop and tears down active subscriptions (plugin shutdown). */
   return () => {
     stopped = true;
     unsubscribeBackendInvalidation?.();
+    unsubscribeSettingsChange?.();
+    unsubscribeOverviewDirty?.();
+    overviewHub?.stop();
+    stopPaneViewing();
     for (const cleanup of [...activeSteerSubscriptions]) cleanup();
     activeSteerSubscriptions.clear();
     ctx.statePoll.stop();
     backend.reset();
     ctx.reconnects.clear();
+    lastRequiresAttention.clear();
   };
 }

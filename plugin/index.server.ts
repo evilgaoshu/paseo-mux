@@ -66,17 +66,32 @@ export default function contribute(server: PluginServerContext) {
   // non-blocking hooks: a waiting hook (`agent.open.before`) would delay every agent open in Paseo. Sessions that
   // open before a capture keep their `agent.metadata.mux` write pending and retry (see metadata-mirror.ts).
   const host = new PaseoHost();
+  const overviewDirtyListeners = new Set<() => void>();
+  const notifyOverviewDirty = () => {
+    for (const listener of [...overviewDirtyListeners]) {
+      try {
+        listener();
+      } catch {
+        // Ignore overview dirty listener failures inside Paseo hooks.
+      }
+    }
+  };
   const capture = async (_event: unknown, context: { paseo: PaseoSessionApi }) => { host.capture(context.paseo); };
+  const captureAndDirty = async (_event: unknown, context: { paseo: PaseoSessionApi }) => {
+    host.capture(context.paseo);
+    notifyOverviewDirty();
+  };
   const captureArchive = async (event: { agent?: { id?: string } }, context: { paseo: PaseoSessionApi }) => {
     host.capture(context.paseo);
     if (typeof event?.agent?.id === "string" && event.agent.id) {
       host.noteArchived(event.agent.id);
       pendingSteers.clear(event.agent.id);
     }
+    notifyOverviewDirty();
   };
-  for (const name of ["agent.permission.before", "agent.turn.before", "agent.create.after"] as const) {
-    server.addHook(name, capture);
-  }
+  server.addHook("agent.permission.before", captureAndDirty);
+  server.addHook("agent.turn.before", capture);
+  server.addHook("agent.create.after", captureAndDirty);
   server.addHook("agent.archive.after", captureArchive);
   for (const adapter of harnesses) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
@@ -115,6 +130,13 @@ export default function contribute(server: PluginServerContext) {
     tmuxClient: () => registry.getTmuxClient(),
     tmuxAttachArgs,
     subscribeBackendInvalidation: (listener) => registry.onInvalidate(listener),
+    subscribeSettingsChange: (listener) => registry.onSettingsChange(listener),
+    subscribeOverviewDirty: (listener) => {
+      overviewDirtyListeners.add(listener);
+      return () => {
+        overviewDirtyListeners.delete(listener);
+      };
+    },
     harnesses,
     boundSessions,
     openSessions,

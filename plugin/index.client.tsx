@@ -9,12 +9,14 @@ import { MuxHomePill, MuxModelPill, MuxReconnectPill } from "./client/home";
 import { handleNotificationOpen } from "./client/notifications";
 import { registerMuxActionsAndKeybindings } from "./client/shortcuts";
 import { registerWorkspaceLayout } from "./client/terminal-focus";
-import { registerCrossHostViewerRpc } from "./client/cross-host-viewer";
+import { registerCrossHostViewerRpc, registerCrossHostViewerSubscribe } from "./client/cross-host-viewer";
+import { registerOverviewSubscriber } from "./client/overview-subscription";
+import { registerViewerSubscriber } from "./client/viewer-subscription";
 import { ActivityGroupRow } from "./client/activity-group-row";
 import { DecisionRow } from "./client/decision-row";
 import { ACTIVITY_GROUP_KIND, ACTIVITY_GROUP_VERSION, ActivityGroupDataSchema } from "./shared/activity-group";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
-import { muxPaneSeenRpc, muxQuotaRefreshRpc } from "./shared/rpc";
+import { muxOverviewSub, muxPaneSeenRpc, muxPaneViewingSub, muxQuotaRefreshRpc } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -73,6 +75,23 @@ export default function contribute(client: PluginClientContext) {
   }
   if (typeof client.rpc === "function") {
     cleanups.push(registerCrossHostViewerRpc((input) => client.rpc(muxPaneSeenRpc, input)));
+  }
+  if (typeof client.subscribe === "function") {
+    cleanups.push(
+      registerOverviewSubscriber((input, onEvent, options) =>
+        client.subscribe(muxOverviewSub, input, onEvent, options),
+      ),
+    );
+    cleanups.push(
+      registerViewerSubscriber((input, onEvent, options) =>
+        client.subscribe(muxPaneViewingSub, input, onEvent, options),
+      ),
+    );
+    cleanups.push(
+      registerCrossHostViewerSubscribe((input, onEvent, options) =>
+        client.subscribe(muxPaneViewingSub, input, onEvent, options),
+      ),
+    );
   }
   return () => {
     for (const cleanup of cleanups) cleanup();

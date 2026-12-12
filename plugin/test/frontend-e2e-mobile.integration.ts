@@ -1336,6 +1336,13 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         20_000,
       );
       await desktopPage.getByTestId("mux-sidebar-badge-blocked").waitFor({ state: "detached", timeout: 20_000 });
+      // With live overview pushes, the blocked badge clears within ~250ms while `approvalAgentId`'s TurnTracker still
+      // holds its post-approval idle settle window; wait for the agent turn to settle while viewed so Part B starts clean.
+      await waitFor(
+        "approval agent turn settled to idle before starting Part B",
+        async () => (extractAgentStatus(await client.fetchAgent(approvalAgentId)) === "idle" ? true : undefined),
+        15_000,
+      );
 
       // --- Part B: Finished Unread Green Dot Bidirectional Sync (Mobile -> Desktop, then Desktop -> Mobile) ---
       // Put BOTH Desktop and Mobile on Mux Overview and start from a clean `seen` baseline (0 unseen dots).
@@ -1356,6 +1363,14 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         20_000,
       );
 
+      // Both Desktop and Mobile must use live push subscriptions (`mux.overview.subscribe` + `mux.pane.viewing`).
+      const hasSubscribeRequest = (ws: WsRpcCounter, method: string): boolean =>
+        ws.matching(method).some((frame) => frame.includes("plugin.rpc.subscribe.request"));
+      expect(hasSubscribeRequest(desktopWs, "mux.overview.subscribe"), "Desktop subscribed to mux.overview.subscribe").toBe(true);
+      expect(hasSubscribeRequest(mobileWs, "mux.overview.subscribe"), "Mobile subscribed to mux.overview.subscribe").toBe(true);
+      expect(hasSubscribeRequest(desktopWs, "mux.pane.viewing"), "Desktop subscribed to mux.pane.viewing").toBe(true);
+      expect(hasSubscribeRequest(mobileWs, "mux.pane.viewing"), "Mobile subscribed to mux.pane.viewing").toBe(true);
+
       // Direction 1: Background turn 1 completes -> BOTH show green dot -> Mobile taps row -> Desktop green dot clears!
       await client.sendMessage(fakeClaudeAgentId, "sync-turn-mobile-views", { messageId: "dual-sync-turn-1" });
       await waitFor(
@@ -1367,9 +1382,11 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
           return extractAgentStatus(await client.fetchAgent(fakeClaudeAgentId)) === "idle" ? true : undefined;
         },
         20_000,
+        100,
       );
+      const turnDoneAt = Date.now();
 
-      // Both Desktop and Mobile Overview automatically surface the `Finished` green dot (`mux-unseen-dot`).
+      // Both Desktop and Mobile Overview automatically surface the `Finished` green dot (`mux-unseen-dot`) via push.
       await waitFor(
         "Desktop & Mobile Overview both show Finished green dot after background turn 1",
         async () => {
@@ -1378,6 +1395,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
           return dDots >= 1 && mDots >= 1 ? true : undefined;
         },
         25_000,
+        100,
       ).catch(async (error) => {
         const overview = await call(muxOverviewRpc, {}).catch(() => null);
         const fakeRow = overview?.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === fakeClaudePaneId);
@@ -1409,6 +1427,11 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
             `mobileSeenFrames=${JSON.stringify(mobileWs.matching("mux.pane.seen"))}`,
         );
       });
+      const turn1DotElapsedMs = Date.now() - turnDoneAt;
+      expect(
+        turn1DotElapsedMs,
+        `Desktop & Mobile Finished dot push latency (${turn1DotElapsedMs}ms) must stay well under 10s polling`,
+      ).toBeLessThan(5_000);
       await desktopPage.screenshot({ path: shot("17-dual-sync-desktop-1440.png") });
       await mobilePage.screenshot({ path: shot("18-dual-sync-mobile-393.png") });
 
@@ -1419,13 +1442,33 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await mobileFakeRow.waitFor({ state: "visible", timeout: 10_000 });
       await mobileFakeRow.tap();
       await mobilePage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().waitFor({ state: "visible", timeout: 15_000 });
+      const mobileOpenedAt = Date.now();
 
-      // Desktop (untouched, still on Overview) automatically clears its `mux-unseen-dot` in real time!
+      // Desktop (untouched, still on Overview) automatically clears its `mux-unseen-dot` in real time via push!
       await waitFor(
         "Desktop green dot cleared in real time after Mobile viewed the chat",
         async () => ((await desktopPage.getByTestId("mux-unseen-dot").count()) === 0 ? true : undefined),
         25_000,
-      );
+        100,
+      ).catch(async (error) => {
+        const overview = await call(muxOverviewRpc, {}).catch(() => null);
+        const fakeRow = overview?.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === fakeClaudePaneId);
+        const dotRows = await desktopPage.evaluate<string[]>(
+          `[...document.querySelectorAll("[data-testid='mux-unseen-dot']")].map((el) => (el.parentElement?.innerText || "").trim())`,
+        );
+        throw new Error(
+          `${(error as Error).message}\n` +
+            `serverFakeRow=${JSON.stringify({ status: fakeRow?.status, finishedUnseen: fakeRow?.finishedUnseen })}\n` +
+            `desktopDotRows=${JSON.stringify(dotRows)}\n` +
+            `desktopOverviewSubs=${JSON.stringify(desktopWs.matching("mux.overview.subscribe"))}\n` +
+            `mobileViewingSubs=${JSON.stringify(mobileWs.matching("mux.pane.viewing"))}`,
+        );
+      });
+      const desktopClearElapsedMs = Date.now() - mobileOpenedAt;
+      expect(
+        desktopClearElapsedMs,
+        `Desktop Finished dot clear latency (${desktopClearElapsedMs}ms) must stay well under 10s polling`,
+      ).toBeLessThan(5_000);
 
       // Direction 2 (Reverse): Mobile returns to Overview -> background turn 2 -> BOTH show green dot -> Desktop views -> Mobile green dot clears!
       await mobilePage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().tap();
@@ -1443,7 +1486,9 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
           return extractAgentStatus(await client.fetchAgent(fakeClaudeAgentId)) === "idle" ? true : undefined;
         },
         20_000,
+        100,
       );
+      const turn2DoneAt = Date.now();
 
       await waitFor(
         "Desktop & Mobile Overview both show Finished green dot after background turn 2",
@@ -1453,7 +1498,13 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
           return dDots >= 1 && mDots >= 1 ? true : undefined;
         },
         25_000,
+        100,
       );
+      const turn2DotElapsedMs = Date.now() - turn2DoneAt;
+      expect(
+        turn2DotElapsedMs,
+        `Desktop & Mobile turn 2 Finished dot push latency (${turn2DotElapsedMs}ms) must stay well under 10s polling`,
+      ).toBeLessThan(5_000);
 
       // Desktop clicks the `E2E Fake Claude` row to open/view its chat.
       const desktopFakeRow = desktopPage
@@ -1462,13 +1513,20 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await desktopFakeRow.waitFor({ state: "visible", timeout: 10_000 });
       await desktopFakeRow.click();
       await desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().waitFor({ state: "visible", timeout: 15_000 });
+      const desktopOpenedAt = Date.now();
 
-      // Mobile (untouched, still on Overview) automatically clears its `mux-unseen-dot` in real time!
+      // Mobile (untouched, still on Overview) automatically clears its `mux-unseen-dot` in real time via push!
       await waitFor(
         "Mobile green dot cleared in real time after Desktop viewed the chat",
         async () => ((await mobilePage.getByTestId("mux-unseen-dot").count()) === 0 ? true : undefined),
         25_000,
+        100,
       );
+      const mobileClearElapsedMs = Date.now() - desktopOpenedAt;
+      expect(
+        mobileClearElapsedMs,
+        `Mobile Finished dot clear latency (${mobileClearElapsedMs}ms) must stay well under 10s polling`,
+      ).toBeLessThan(5_000);
     } finally {
       await mobileContext.close().catch(() => {});
       await desktopContext.close().catch(() => {});

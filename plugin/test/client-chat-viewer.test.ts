@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OVERVIEW_QUERY_KEY } from "../client/helpers.js";
+import { registerViewerSubscriber, resetViewerSubscriptionState } from "../client/viewer-subscription.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 
 type EffectEntry = {
@@ -331,6 +332,7 @@ const makeAgent = (id: string, extra: Partial<OverviewAgent> = {}): OverviewAgen
 
 beforeEach(() => {
   vi.useFakeTimers();
+  resetViewerSubscriptionState();
   mockProvider = "mux-claude";
   mockArchivedAt = null;
   mockForeground = true;
@@ -348,6 +350,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetHookRuntime();
+  resetViewerSubscriptionState();
   vi.useRealTimers();
 });
 
@@ -1184,6 +1187,226 @@ describe("MuxChatViewer Web hidden tab / frozen route visibility (#192)", () => 
     } finally {
       (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = prevIO;
       (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+});
+
+describe("MuxChatViewer push viewer lease subscription (#194 P2)", () => {
+  function makeViewerSubHarness() {
+    const opens: Array<{
+      input: { agentId?: string; terminalId?: string; settled?: boolean; clientId?: string };
+      resolveReady: () => void;
+      rejectReady: (error: Error) => void;
+      closeFromServer: (error?: Error) => void;
+      releaseSpy: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    const subscribeFn = vi.fn(
+      (
+        input: { agentId?: string; terminalId?: string; settled?: boolean; clientId?: string },
+        _onEvent: (event: { cleared: boolean }) => void,
+        options?: { onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        let resolveReady!: () => void;
+        let rejectReady!: (error: Error) => void;
+        const ready = new Promise<void>((res, rej) => {
+          resolveReady = res;
+          rejectReady = rej;
+        });
+        let closed = false;
+        const releaseSpy = vi.fn(() => {
+          closed = true;
+        });
+        const handle = Object.assign(
+          () => {
+            releaseSpy();
+          },
+          {
+            ready,
+            release: async () => {
+              releaseSpy();
+            },
+          },
+        );
+        opens.push({
+          input,
+          resolveReady,
+          rejectReady,
+          closeFromServer: (error) => {
+            if (closed) return;
+            closed = true;
+            options?.onClosed?.(error ? { error } : {});
+          },
+          releaseSpy,
+        });
+        return handle;
+      },
+    );
+
+    return { opens, subscribeFn };
+  }
+
+  it("holds viewer lease via mux.pane.viewing with zero 20s heartbeat timer and zero mux.pane.seen RPCs", async () => {
+    const harness = makeViewerSubHarness();
+    const unregister = registerViewerSubscriber(harness.subscribeFn);
+
+    try {
+      const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
+      mockPlatformOS = "ios";
+      renderComponent(MuxChatViewer, { agentId: "agent-sub-1", workspaceId: "ws-1" });
+
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(harness.opens[0]!.input.agentId).toBe("agent-sub-1");
+      expect(harness.opens[0]!.input.clientId).toMatch(/^mux-c-/);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      harness.opens[0]!.resolveReady();
+      await Promise.resolve();
+
+      // Advancing past multiple 20s renewal windows keeps zero timers and sends zero RPCs.
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 4);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(harness.opens[0]!.releaseSpy).not.toHaveBeenCalled();
+
+      // Backgrounding releases the subscription imperatively without calling mux.pane.seen(viewing: false).
+      mockForeground = false;
+      renderComponent(MuxChatViewer, { agentId: "agent-sub-1", workspaceId: "ws-1" });
+      expect(harness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      // Returning to foreground re-opens the subscription; unmount releases it.
+      mockForeground = true;
+      renderComponent(MuxChatViewer, { agentId: "agent-sub-1", workspaceId: "ws-1" });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+
+      resetHookRuntime();
+      expect(harness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("imperatively closes and re-opens mux.pane.viewing on IntersectionObserver hide/show under react-freeze without React re-render", async () => {
+    const harness = makeViewerSubHarness();
+    const unregister = registerViewerSubscriber(harness.subscribeFn);
+    const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
+    const viewedPath = "../client/viewed-agents.js";
+    const { viewedAgentIds } = (await import(viewedPath)) as { viewedAgentIds: () => ReadonlySet<string> };
+
+    let visible = true;
+    let observerCallback: ((entries: readonly { isIntersecting: boolean }[]) => void) | null = null;
+    const disconnect = vi.fn();
+    const fakeEl = {
+      getClientRects: () => (visible ? [{ width: 1, height: 1 }] : []),
+    };
+
+    const prevIO = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = class MockIntersectionObserver {
+      constructor(cb: (entries: readonly { isIntersecting: boolean }[]) => void) {
+        observerCallback = cb;
+      }
+      observe() {}
+      disconnect() {
+        disconnect();
+      }
+    };
+    (globalThis as { document?: unknown }).document = {
+      visibilityState: "visible",
+      hasFocus: () => true,
+      querySelector: () => fakeEl,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    try {
+      renderComponent(MuxChatViewer, { agentId: "chat-sub-frozen", workspaceId: "ws-1" });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(viewedAgentIds().has("chat-sub-frozen")).toBe(true);
+      // Only the web window-attention check timer (zero 20s heartbeat renewal timer; RPC mode has 2).
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Tab hidden via display:none + react-freeze: NO React re-render occurs; handle() is called immediately.
+      visible = false;
+      observerCallback!([{ isIntersecting: false }]);
+      expect(harness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(viewedAgentIds().has("chat-sub-frozen")).toBe(false);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 3);
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      // Tab becomes visible again: re-opens subscription imperatively with zero React re-render.
+      visible = true;
+      observerCallback!([{ isIntersecting: true }]);
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+      expect(viewedAgentIds().has("chat-sub-frozen")).toBe(true);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      resetHookRuntime();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(harness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+      (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = prevIO;
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it("falls back to mux.pane.seen + 20s timer on ready reject or onClosed, and remembers permanent unsupported hosts", async () => {
+    const harness = makeViewerSubHarness();
+    const unregister = registerViewerSubscriber(harness.subscribeFn);
+
+    try {
+      const { CHAT_VIEWER_RENEW_MS, MuxChatViewer } = await loadChatViewer();
+      mockPlatformOS = "ios";
+
+      // Case 1: transient onClosed while holding -> immediate RPC fallback + 20s timer + viewing:false on unmount.
+      renderComponent(MuxChatViewer, { agentId: "agent-fallback-1", workspaceId: "ws-1" });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      harness.opens[0]!.closeFromServer(new Error("plugin stopped"));
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-fallback-1", viewing: true });
+      expect(vi.getTimerCount()).toBe(1);
+
+      vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toMatchObject({ agentId: "agent-fallback-1", viewing: true });
+
+      resetHookRuntime();
+      expect(mockMarkSeen).toHaveBeenCalledTimes(3);
+      expect(mockMarkSeen.mock.calls[2]![0]).toMatchObject({ agentId: "agent-fallback-1", viewing: false });
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Case 2: permanent unsupported error on ready -> immediate RPC fallback, and next mount skips subscribe entirely.
+      mockMarkSeen.mockClear();
+      renderComponent(MuxChatViewer, { agentId: "agent-fallback-2", workspaceId: "ws-1" });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+      harness.opens[1]!.rejectReady(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-fallback-2", viewing: true });
+      resetHookRuntime();
+      expect(mockMarkSeen).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen.mock.calls[1]![0]).toMatchObject({ agentId: "agent-fallback-2", viewing: false });
+
+      // Next mount goes straight to RPC without attempting subscribe again.
+      mockMarkSeen.mockClear();
+      renderComponent(MuxChatViewer, { agentId: "agent-fallback-3", workspaceId: "ws-1" });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-fallback-3", viewing: true });
+    } finally {
+      unregister();
     }
   });
 });

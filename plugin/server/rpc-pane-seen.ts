@@ -1,7 +1,12 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxPaneSeenRpc } from "../shared/rpc.js";
+import { muxPaneSeenRpc, muxPaneViewingSub } from "../shared/rpc.js";
 import { muxChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
+
+/** Maximum concurrent `mux.pane.viewing` subscriptions across all clients. */
+export const MAX_VIEWER_SUBSCRIPTIONS = 128;
+/** Maximum concurrent `mux.pane.viewing` subscriptions per `clientId`. */
+export const MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT = 32;
 
 /**
  * TTL (ms) for negatively caching a missed `mux.pane.seen` agent ID during its first
@@ -96,9 +101,17 @@ export function createPaneSeenNegativeCache(now: () => number): PaneSeenNegative
   };
 }
 
-export function registerPaneSeenRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+export function registerPaneSeenRpc(
+  server: Pick<PluginServerContext, "handle">,
+  ctx: ManagementContext,
+  options: { isStopped?: () => boolean } = {},
+): () => void {
   const { deps, finishedUnseen, agentIdToTerminalId, terminalIdToAgentId, paneSeenCache } = ctx;
+  const isStopped = options.isStopped ?? (() => false);
   let paneSeenMuxChatsInFlight: Promise<MuxChat[]> | null = null;
+  let nextLeaseSeq = 0;
+  const activeViewerSubscriptions = new Set<() => void>();
+  const viewerCountsByClient = new Map<string, number>();
 
   const loadPaneSeenMuxChats = async (paseo: PaseoApi): Promise<{ chats: MuxChat[]; joined: boolean }> => {
     if (paneSeenMuxChatsInFlight) {
@@ -163,4 +176,122 @@ export function registerPaneSeenRpc(server: Pick<PluginServerContext, "handle">,
     const cleared = resolvedTerminalId ? finishedUnseen.clearTerminal(resolvedTerminalId) : false;
     return { cleared };
   });
+
+  // Synchronous handler returning `void` so Paseo keeps the subscription open until `context.signal` aborts.
+  server.handle(muxPaneViewingSub, (input, context) => {
+    const { terminalId, agentId, settled, clientId } = input;
+    if (!terminalId && !agentId) {
+      throw new Error("mux.pane.viewing requires terminalId or agentId");
+    }
+    if (isStopped() || context.signal.aborted) return;
+
+    const maxGlobal = Math.max(1, deps.maxViewerSubscriptions ?? MAX_VIEWER_SUBSCRIPTIONS);
+    const maxPerClient = Math.max(1, deps.maxViewerSubscriptionsPerClient ?? MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT);
+    const clientKey = clientId ?? "__anonymous__";
+    if (activeViewerSubscriptions.size >= maxGlobal) {
+      throw new Error(`Too many viewer subscriptions (limit ${maxGlobal})`);
+    }
+    if ((viewerCountsByClient.get(clientKey) ?? 0) >= maxPerClient) {
+      throw new Error(`Too many viewer subscriptions for this client (limit ${maxPerClient})`);
+    }
+
+    let resolvedTerminalId = terminalId;
+    let needsAsyncLookup = false;
+    if (!resolvedTerminalId && agentId) {
+      const open = deps.openSessions?.byAgentId(agentId).find((session) => session.state.binding.terminalId);
+      if (open) {
+        resolvedTerminalId = open.state.binding.terminalId;
+      }
+      if (!resolvedTerminalId) {
+        resolvedTerminalId = agentIdToTerminalId.get(agentId);
+      }
+      if (resolvedTerminalId) {
+        paneSeenCache.delete(agentId);
+        // A chat keeps its old binding after its agent exits; do not lease/clear a pane owned by another chat.
+        const owner = terminalIdToAgentId.get(resolvedTerminalId);
+        if (owner !== undefined && owner !== agentId) resolvedTerminalId = undefined;
+      } else if (!paneSeenCache.isCached(agentId)) {
+        needsAsyncLookup = true;
+      }
+    } else if (resolvedTerminalId && agentId) {
+      paneSeenCache.delete(agentId);
+    }
+
+    const leaseId = `viewer-sub-${++nextLeaseSeq}`;
+    const lease = finishedUnseen.acquireViewingLease({
+      ...(resolvedTerminalId ? { terminalId: resolvedTerminalId } : {}),
+      ...(agentId ? { agentId } : {}),
+      ...(settled !== undefined ? { settled } : {}),
+      leaseId,
+    });
+
+    let closed = false;
+    const release = () => {
+      if (closed) return;
+      closed = true;
+      activeViewerSubscriptions.delete(release);
+      const remaining = (viewerCountsByClient.get(clientKey) ?? 1) - 1;
+      if (remaining <= 0) viewerCountsByClient.delete(clientKey);
+      else viewerCountsByClient.set(clientKey, remaining);
+      lease.release();
+    };
+    activeViewerSubscriptions.add(release);
+    viewerCountsByClient.set(clientKey, (viewerCountsByClient.get(clientKey) ?? 0) + 1);
+    context.signal.addEventListener("abort", release, { once: true });
+
+    const pushCleared = (cleared: boolean) => {
+      if (closed || isStopped() || context.signal.aborted) return;
+      Promise.resolve()
+        .then(() => {
+          if (closed || isStopped() || context.signal.aborted) return;
+          return context.push({ cleared });
+        })
+        .catch(() => {});
+    };
+
+    if (!needsAsyncLookup) {
+      queueMicrotask(() => pushCleared(lease.cleared));
+      return;
+    }
+
+    void (async () => {
+      let cleared = lease.cleared;
+      try {
+        await finishedUnseen.load();
+        if (closed || isStopped() || context.signal.aborted) return;
+        const { chats, joined } = await loadPaneSeenMuxChats(context.paseo);
+        if (!isStopped()) {
+          for (const chat of chats) {
+            agentIdToTerminalId.set(chat.agentId, chat.terminalId);
+            paneSeenCache.delete(chat.agentId);
+          }
+        }
+        let lookedUp = chats.find((chat) => chat.agentId === agentId)?.terminalId;
+        if (!lookedUp && !joined && !isStopped()) {
+          paneSeenCache.recordMiss(agentId!);
+        }
+        if (closed || isStopped() || context.signal.aborted) return;
+        if (lookedUp) {
+          const owner = terminalIdToAgentId.get(lookedUp);
+          if (owner !== undefined && owner !== agentId) {
+            lookedUp = undefined;
+          }
+        }
+        if (lookedUp && !closed && !isStopped() && !context.signal.aborted) {
+          if (lease.attachTerminal(lookedUp, { ...(settled !== undefined ? { settled } : {}) })) {
+            cleared = true;
+          }
+        }
+      } catch {
+        // Best-effort lookup; `agent:${agentId}` lease is already held.
+      }
+      pushCleared(cleared);
+    })();
+  });
+
+  return () => {
+    for (const release of [...activeViewerSubscriptions]) release();
+    activeViewerSubscriptions.clear();
+    viewerCountsByClient.clear();
+  };
 }

@@ -128,7 +128,9 @@ export function registerChatReconnectRpc(server: Pick<PluginServerContext, "hand
       if (!chat || !liveChat(chat, live, resolver, processes)) {
         return { reconnected: [], skipped: [agentId] };
       }
-      return reconnects.candidates(paseo, [agentId], [], { force });
+      const result = await reconnects.candidates(paseo, [agentId], [], { force });
+      if (result.reconnected.length > 0) ctx.notifyOverviewDirty();
+      return result;
     }
     const liveOwners = new Set<string>();
     for (const entry of reconciled.values()) liveOwners.add(entry.owner.agentId);
@@ -138,6 +140,8 @@ export function registerChatReconnectRpc(server: Pick<PluginServerContext, "hand
       if (liveOwners.has(chat.agentId)) candidateIds.push(chat.agentId);
       else nonLiveSkipped.push(chat.agentId);
     }
-    return reconnects.candidates(paseo, candidateIds, nonLiveSkipped, { force });
+    const result = await reconnects.candidates(paseo, candidateIds, nonLiveSkipped, { force });
+    if (result.reconnected.length > 0) ctx.notifyOverviewDirty();
+    return result;
   });
 }

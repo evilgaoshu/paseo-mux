@@ -93,6 +93,25 @@ export interface SetViewingInput {
   settled?: boolean;
 }
 
+export interface AcquireViewingLeaseInput {
+  terminalId?: string;
+  agentId?: string;
+  settled?: boolean;
+  leaseId: string;
+}
+
+export interface ViewingLeaseHandle {
+  /** Whether acquiring the lease cleared any existing finished-unseen entry. */
+  readonly cleared: boolean;
+  /**
+   * Attaches a resolved `terminalId` after an initial `agent:<agentId>` lease was acquired synchronously.
+   * No-op (returns `false`) if the lease has already been released or the agent may not view this terminal.
+   */
+  attachTerminal(terminalId: string, options?: { settled?: boolean }): boolean;
+  /** Idempotent release: removes this lease and invalidates baseline signals on attached terminals. */
+  release(): void;
+}
+
 interface PaneBaseline {
   sessionRef: AgentSessionRef | null;
   agentKind: string | null;
@@ -232,6 +251,10 @@ export class FinishedUnseenStore {
   private readonly baselines = new Map<string, PaneBaseline>();
   /** Active viewing leases: targetKey (`terminal:<id>` or `agent:<id>`) -> (viewerId -> expiresAtMs). */
   private readonly viewerLeases = new Map<string, Map<string, number>>();
+  /** Connection-bound active viewing leases: targetKey (`terminal:<id>` or `agent:<id>`) -> Set<leaseId>. */
+  private readonly subscriptionLeases = new Map<string, Set<string>>();
+  /** Listeners notified whenever `this.entries` changes. */
+  private readonly changeListeners = new Set<() => void>();
   /** Best-effort link from `agentId` to `terminalId` observed during `setViewing`, so release clears both targets. */
   private readonly agentTerminalHint = new Map<string, string>();
   /** Live panes currently reported as plain: when they turned plain, and the session they last ran. */
@@ -273,6 +296,7 @@ export class FinishedUnseenStore {
         // Merge persisted entries beneath any mutations that happened before load resolved.
         const preExisting = new Map(this.entries);
         let droppedByPreLoadClear = false;
+        let loadedNewEntry = false;
         this.entries.clear();
         for (const entry of capped) {
           if (this.clearedTerminalsBeforeLoad.has(entry.terminalId)) {
@@ -280,6 +304,7 @@ export class FinishedUnseenStore {
             continue;
           }
           const key = paneSessionKey(entry.terminalId, entry.sessionRef);
+          if (!preExisting.has(key)) loadedNewEntry = true;
           this.entries.set(key, entry);
         }
         for (const [key, entry] of preExisting) {
@@ -295,6 +320,9 @@ export class FinishedUnseenStore {
         this.loaded = true;
         if (droppedByPreLoadClear) {
           this.schedulePersist();
+        }
+        if (loadedNewEntry) {
+          this.notifyChange();
         }
       } else {
         // Missing, symlink, or corrupt file: treat disk as empty until a real state change occurs.
@@ -327,6 +355,14 @@ export class FinishedUnseenStore {
   /** Snapshot of currently unseen entries (for inspection/tests). */
   listEntries(): FinishedUnseenEntry[] {
     return [...this.entries.values()];
+  }
+
+  /** Subscribe to changes in unseen entries (`observePane`, `markTurnCompleted`, `clearTerminal`, `prune`, `dropSessionlessEntries`). */
+  onChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
   }
 
   /**
@@ -601,6 +637,103 @@ export class FinishedUnseenStore {
     return false;
   }
 
+  /**
+   * Acquire a connection-bound active-viewer lease that stays active until `release()` is called (or the pane
+   * dies / switches session). Clears existing unseen entries and supports late terminal attachment via
+   * `attachTerminal()` when `agentId -> terminalId` resolves asynchronously.
+   */
+  acquireViewingLease(input: AcquireViewingLeaseInput): ViewingLeaseHandle {
+    const { terminalId, agentId, settled, leaseId } = input;
+    const currentNow = this.now();
+    const attachedKeys = new Set<string>();
+    const attachedTerminals = new Set<string>();
+    let released = false;
+
+    const addLeaseKey = (key: string): void => {
+      let leases = this.subscriptionLeases.get(key);
+      if (!leases) {
+        leases = new Set();
+        this.subscriptionLeases.set(key, leases);
+      }
+      leases.add(leaseId);
+      attachedKeys.add(key);
+    };
+
+    const advanceSettledBaseline = (tid: string): void => {
+      const baseline = this.baselines.get(tid);
+      if (baseline && (baseline.status === "working" || baseline.status === "blocked")) {
+        baseline.status = "done";
+      }
+    };
+
+    const matchedTerminals = new Set<string>();
+    const reachable = (tid: string): boolean => !agentId || this.agentMayViewTerminal(agentId, tid, currentNow);
+    if (terminalId && reachable(terminalId)) matchedTerminals.add(terminalId);
+    if (agentId) {
+      for (const tid of this.findTerminalIdsForAgent(agentId)) {
+        if (reachable(tid)) matchedTerminals.add(tid);
+      }
+    }
+    if (agentId && terminalId && matchedTerminals.has(terminalId)) {
+      this.agentTerminalHint.set(agentId, terminalId);
+    }
+
+    if (agentId) {
+      addLeaseKey(`agent:${agentId}`);
+    }
+    let cleared = false;
+    for (const tid of matchedTerminals) {
+      addLeaseKey(`terminal:${tid}`);
+      attachedTerminals.add(tid);
+      if (this.clearTerminal(tid)) cleared = true;
+      if (settled) advanceSettledBaseline(tid);
+    }
+
+    const attachTerminal = (tid: string, options?: { settled?: boolean }): boolean => {
+      if (released || !tid) return false;
+      const attachNow = this.now();
+      if (agentId && !this.agentMayViewTerminal(agentId, tid, attachNow)) return false;
+      if (agentId) {
+        this.agentTerminalHint.set(agentId, tid);
+      }
+      addLeaseKey(`terminal:${tid}`);
+      attachedTerminals.add(tid);
+      const didClear = this.clearTerminal(tid);
+      if (options?.settled) advanceSettledBaseline(tid);
+      return didClear;
+    };
+
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      const terminalsToInvalidate = new Set<string>();
+      for (const tid of attachedTerminals) {
+        if (this.subscriptionLeases.get(`terminal:${tid}`)?.has(leaseId)) {
+          terminalsToInvalidate.add(tid);
+        }
+      }
+      if (agentId) {
+        const releaseNow = this.now();
+        for (const tid of this.findTerminalIdsForAgent(agentId)) {
+          if (this.agentMayViewTerminal(agentId, tid, releaseNow)) {
+            terminalsToInvalidate.add(tid);
+          }
+        }
+      }
+      for (const key of attachedKeys) {
+        const leases = this.subscriptionLeases.get(key);
+        if (!leases) continue;
+        leases.delete(leaseId);
+        if (leases.size === 0) this.subscriptionLeases.delete(key);
+      }
+      for (const tid of terminalsToInvalidate) {
+        this.invalidateBaselineSignals(tid);
+      }
+    };
+
+    return { cleared, attachTerminal, release };
+  }
+
   /** True if any unexpired viewer lease matches `terminalId` or `paseoAgentId`. */
   isViewing(terminalId: string, paseoAgentId?: string | null): boolean {
     const currentNow = this.now();
@@ -624,7 +757,10 @@ export class FinishedUnseenStore {
         cleared = true;
       }
     }
-    if (cleared) this.schedulePersist();
+    if (cleared) {
+      this.schedulePersist();
+      this.notifyChange();
+    }
     return cleared;
   }
 
@@ -723,10 +859,20 @@ export class FinishedUnseenStore {
         this.viewerLeases.delete(targetKey);
       }
     }
+    for (const targetKey of [...this.subscriptionLeases.keys()]) {
+      if (!targetKey.startsWith("terminal:")) continue;
+      const terminalId = targetKey.slice("terminal:".length);
+      if (mayPrune(terminalId) && !keepsViewers(terminalId)) {
+        this.subscriptionLeases.delete(targetKey);
+      }
+    }
     for (const [viewerId, { at }] of this.viewerSeqs) {
       if (currentNow < at || currentNow - at >= VIEWER_SEQ_RETENTION_MS) this.viewerSeqs.delete(viewerId);
     }
-    if (removed > 0) this.schedulePersist();
+    if (removed > 0) {
+      this.schedulePersist();
+      this.notifyChange();
+    }
     return removed;
   }
 
@@ -739,7 +885,10 @@ export class FinishedUnseenStore {
         dropped = true;
       }
     }
-    if (dropped) this.schedulePersist();
+    if (dropped) {
+      this.schedulePersist();
+      this.notifyChange();
+    }
   }
 
   private isStalePlain(terminalId: string, currentNow: number): boolean {
@@ -774,6 +923,7 @@ export class FinishedUnseenStore {
    */
   private forgetTerminalViewers(terminalId: string, ownerAgentId: string | null): void {
     this.viewerLeases.delete(`terminal:${terminalId}`);
+    this.subscriptionLeases.delete(`terminal:${terminalId}`);
     for (const [agentId, hinted] of this.agentTerminalHint) {
       if (hinted !== terminalId || agentId === ownerAgentId) continue;
       this.agentTerminalHint.delete(agentId);
@@ -799,6 +949,8 @@ export class FinishedUnseenStore {
   }
 
   private hasActiveLease(targetKey: string, currentNow: number): boolean {
+    const subLeases = this.subscriptionLeases.get(targetKey);
+    if (subLeases && subLeases.size > 0) return true;
     const viewers = this.viewerLeases.get(targetKey);
     if (!viewers) return false;
     let active = false;
@@ -813,25 +965,41 @@ export class FinishedUnseenStore {
     return active;
   }
 
+  private notifyChange(): void {
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener();
+      } catch {
+        // Never allow a listener error to disrupt unseen state mutations.
+      }
+    }
+  }
+
   private markEntryUnseen(terminalId: string, sessionRef: AgentSessionRef | null, agentKind: string | null): boolean {
     const key = paneSessionKey(terminalId, sessionRef);
     const finishedAt = new Date(this.now()).toISOString();
     const existing = this.entries.get(key);
     this.entries.delete(key);
     this.entries.set(key, agentKind ? { terminalId, sessionRef, finishedAt, agentKind } : { terminalId, sessionRef, finishedAt });
-    this.evictOverflow();
+    const evicted = this.evictOverflow() > 0;
     if (!existing || existing.finishedAt !== finishedAt || existing.agentKind !== (agentKind ?? undefined)) {
       this.schedulePersist();
+    }
+    if (!existing || existing.agentKind !== (agentKind ?? undefined) || evicted) {
+      this.notifyChange();
     }
     return true;
   }
 
-  private evictOverflow(): void {
+  private evictOverflow(): number {
+    let evicted = 0;
     while (this.entries.size > this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined) break;
       this.entries.delete(oldestKey);
+      evicted += 1;
     }
+    return evicted;
   }
 
   private toPersistedData(): PersistedPayload {

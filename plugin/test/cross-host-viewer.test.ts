@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createCrossHostViewerParticipant,
+  CROSS_HOST_VIEWER_RENEW_MS,
   type CrossHostPaneSeenInput,
+  type CrossHostPaneViewingSubInput,
   type CrossHostViewerParticipant,
 } from "../client/cross-host-viewer.js";
 import { markTerminalViewed, viewedTerminalIds } from "../client/viewed-agents.js";
@@ -600,5 +602,398 @@ describe("cross-host viewer lease bridge (#154)", () => {
 
     r2();
     expect(viewedTerminalIds().has("hc:homelab/t3")).toBe(false);
+  });
+});
+
+describe("cross-host viewer push subscription & mixed-version fallback (#194 P2)", () => {
+  function makeSubHarness() {
+    const opens: Array<{
+      input: CrossHostPaneViewingSubInput;
+      resolveReady: () => void;
+      rejectReady: (error: Error) => void;
+      closeFromServer: (error?: Error) => void;
+      releaseSpy: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    const subscribeFn = vi.fn(
+      (
+        input: CrossHostPaneViewingSubInput,
+        _onEvent: (event: { cleared: boolean }) => void,
+        options?: { onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        let resolveReady!: () => void;
+        let rejectReady!: (error: Error) => void;
+        const ready = new Promise<void>((res, rej) => {
+          resolveReady = res;
+          rejectReady = rej;
+        });
+        let closed = false;
+        const releaseSpy = vi.fn(() => {
+          closed = true;
+        });
+        const handle = Object.assign(
+          () => {
+            releaseSpy();
+          },
+          {
+            ready,
+            release: async () => {
+              releaseSpy();
+            },
+          },
+        );
+        opens.push({
+          input,
+          resolveReady,
+          rejectReady,
+          closeFromServer: (error) => {
+            if (closed) return;
+            closed = true;
+            options?.onClosed?.(error ? { error } : {});
+          },
+          releaseSpy,
+        });
+        return handle;
+      },
+    );
+
+    return { opens, subscribeFn };
+  }
+
+  it("holds cross-host lease via mux.pane.viewing with zero timers on both hosts and upgrades settled: false -> true with zero unleased gap", async () => {
+    vi.useFakeTimers();
+    try {
+      const subHarness = makeSubHarness();
+      const localRpc = vi.fn(async () => ({ cleared: true }));
+      const viewedLocally = new Set<string>();
+
+      const hostA = createParticipant((tid) => {
+        viewedLocally.add(tid);
+        return () => viewedLocally.delete(tid);
+      });
+      const unregisterRpc = hostA.registerRpc(localRpc);
+      const unregisterSub = hostA.registerSubscribe(subHarness.subscribeFn);
+      hostA.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-42", "hc:homelab/t3"]]),
+      });
+
+      const hostB = createParticipant();
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-42",
+        localTerminalId: "hc:t3",
+        viewerId: "v-sub-1",
+        settled: false,
+        subscriptionBacked: true,
+      });
+
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(subHarness.opens[0]!.input).toMatchObject({ terminalId: "hc:homelab/t3" });
+      expect(subHarness.opens[0]!.input.settled).toBeUndefined();
+      expect(subHarness.opens[0]!.input.clientId).toMatch(/^mux-c-/);
+      expect(localRpc).not.toHaveBeenCalled();
+      expect(viewedLocally.has("hc:homelab/t3")).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      subHarness.opens[0]!.resolveReady();
+      await Promise.resolve();
+
+      // Remote chat settles while user is viewing -> opens new subscription with settled: true,
+      // keeping old subscription alive until the new one is ready (zero unleased gap!).
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-42",
+        localTerminalId: "hc:t3",
+        viewerId: "v-sub-1",
+        settled: true,
+        subscriptionBacked: true,
+      });
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(2);
+      expect(subHarness.opens[1]!.input).toMatchObject({ terminalId: "hc:homelab/t3", settled: true });
+      // Old handle is NOT released yet while new handle is still connecting!
+      expect(subHarness.opens[0]!.releaseSpy).not.toHaveBeenCalled();
+
+      subHarness.opens[1]!.resolveReady();
+      await Promise.resolve();
+      expect(subHarness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(subHarness.opens[1]!.releaseSpy).not.toHaveBeenCalled();
+      expect(localRpc).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Releasing view on Host B closes Host A's subscription immediately without calling mux.pane.seen.
+      hostB.releaseView("remote-chat-42", "v-sub-1");
+      expect(subHarness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(viewedLocally.has("hc:homelab/t3")).toBe(false);
+      expect(localRpc).not.toHaveBeenCalled();
+
+      unregisterSub();
+      unregisterRpc();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps Host A's 45s lease alive via Host A's own 20s fallback timer when Host B uses subscription (no heartbeats) and Host A is RPC-only or rejects subscribe", async () => {
+    vi.useFakeTimers();
+    try {
+      // Case 1: Host A has ONLY registerRpc (Paseo 0.20 host) while Host B is subscription-backed (no 20s heartbeats).
+      const localDaemon = createLocalDaemonPaneSeenHarness();
+      const hostA = createParticipant();
+      const unregisterA = hostA.registerRpc(localDaemon.callPaneSeen);
+      hostA.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-1", "hc:homelab/t3"]]),
+      });
+
+      const hostB = createParticipant();
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-1",
+        localTerminalId: "hc:t3",
+        viewerId: "v-mixed-1",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      await Promise.resolve();
+      expect(localDaemon.calls).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Advance 60s (> 45s daemon lease TTL) with ZERO heartbeats from Host B: Host A renews every 20s!
+      for (let i = 0; i < 3; i += 1) {
+        localDaemon.advance(CROSS_HOST_VIEWER_RENEW_MS);
+        vi.advanceTimersByTime(CROSS_HOST_VIEWER_RENEW_MS);
+        await Promise.resolve();
+        expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t3")).toBe(true);
+      }
+      expect(localDaemon.calls).toHaveLength(4);
+
+      // Release on Host B clears Host A's fallback timer and sends viewing: false.
+      hostB.releaseView("remote-chat-1", "v-mixed-1");
+      await Promise.resolve();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(localDaemon.calls.at(-1)).toMatchObject({ terminalId: "hc:homelab/t3", viewing: false });
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t3")).toBe(false);
+      unregisterA();
+
+      // Case 2: Host A has registerSubscribe, but Host A's daemon rejects with permanent unsupported error ->
+      // seamlessly falls back to RPC + 20s fallback timer.
+      const subHarness = makeSubHarness();
+      const fallbackRpc = vi.fn(async () => ({ cleared: true }));
+      const hostA2 = createParticipant();
+      hostA2.registerRpc(fallbackRpc);
+      hostA2.registerSubscribe(subHarness.subscribeFn);
+      hostA2.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-2", "hc:homelab/t4"]]),
+      });
+
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-2",
+        localTerminalId: "hc:t4",
+        viewerId: "v-mixed-2",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(fallbackRpc).not.toHaveBeenCalled();
+
+      subHarness.opens[0]!.rejectReady(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(fallbackRpc).toHaveBeenCalledTimes(1);
+      expect(fallbackRpc).toHaveBeenLastCalledWith({
+        terminalId: "hc:homelab/t4",
+        viewing: true,
+        viewerId: "xh-v-mixed-2",
+        seq: 1,
+      });
+      expect(vi.getTimerCount()).toBe(1);
+
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_RENEW_MS);
+      expect(fallbackRpc).toHaveBeenCalledTimes(2);
+
+      hostB.releaseView("remote-chat-2", "v-mixed-2");
+      expect(vi.getTimerCount()).toBe(0);
+      expect(fallbackRpc).toHaveBeenCalledTimes(3);
+      expect(fallbackRpc).toHaveBeenLastCalledWith({
+        terminalId: "hc:homelab/t4",
+        viewing: false,
+        viewerId: "xh-v-mixed-2",
+        seq: 3,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("tracks multi-turn settled transitions (false -> true -> false -> true) in subscription and mixed-version RPC fallback modes", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Subscription mode: turn 2 start (settled: true -> false) resets tracked settled state so turn 2 finish triggers a new settled: true upgrade.
+      const subHarness = makeSubHarness();
+      const hostA = createParticipant();
+      hostA.registerSubscribe(subHarness.subscribeFn);
+      hostA.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-mt", "hc:homelab/t10"]]),
+      });
+
+      const hostB = createParticipant();
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-mt",
+        localTerminalId: "hc:t10",
+        viewerId: "v-mt-1",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      subHarness.opens[0]!.resolveReady();
+      await Promise.resolve();
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(1);
+
+      // Turn 1 settles -> upgrades with settled: true.
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-mt",
+        localTerminalId: "hc:t10",
+        viewerId: "v-mt-1",
+        settled: true,
+        subscriptionBacked: true,
+      });
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(2);
+      expect(subHarness.opens[1]!.input).toMatchObject({ terminalId: "hc:homelab/t10", settled: true });
+      subHarness.opens[1]!.resolveReady();
+      await Promise.resolve();
+      expect(subHarness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+      // Turn 2 starts -> settled flips true -> false ("update").
+      hostB.publishView("update", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-mt",
+        localTerminalId: "hc:t10",
+        viewerId: "v-mt-1",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(2);
+
+      // Turn 2 finishes -> settled flips false -> true -> MUST trigger a fresh settled: true upgrade!
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-mt",
+        localTerminalId: "hc:t10",
+        viewerId: "v-mt-1",
+        settled: true,
+        subscriptionBacked: true,
+      });
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(3);
+      expect(subHarness.opens[2]!.input).toMatchObject({ terminalId: "hc:homelab/t10", settled: true });
+      subHarness.opens[2]!.resolveReady();
+      await Promise.resolve();
+      expect(subHarness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+      hostB.releaseView("remote-chat-mt", "v-mt-1");
+      expect(subHarness.opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Mixed-version RPC fallback: once turn 2 starts (settled: false), Host A's 20s fallback timer MUST NOT keep sending stale settled: true!
+      const rpcCalls: CrossHostPaneSeenInput[] = [];
+      const hostAOld = createParticipant();
+      hostAOld.registerRpc((input) => { rpcCalls.push(input); });
+      hostAOld.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-chat-mt2", "hc:homelab/t11"]]),
+      });
+
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-mt2",
+        localTerminalId: "hc:t11",
+        viewerId: "v-mt-2",
+        settled: true,
+        subscriptionBacked: true,
+      });
+      expect(rpcCalls.at(-1)).toMatchObject({ terminalId: "hc:homelab/t11", viewing: true, settled: true });
+
+      hostB.publishView("update", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-chat-mt2",
+        localTerminalId: "hc:t11",
+        viewerId: "v-mt-2",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_RENEW_MS);
+      expect(rpcCalls.at(-1)).toMatchObject({ terminalId: "hc:homelab/t11", viewing: true });
+      expect(rpcCalls.at(-1)?.settled).toBeUndefined();
+
+      hostB.releaseView("remote-chat-mt2", "v-mt-2");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("releases the startup RPC lease once registerSubscribe upgrades an active target to subscription mode", async () => {
+    const rpcCalls: CrossHostPaneSeenInput[] = [];
+    const subHarness = makeSubHarness();
+    const hostB = createParticipant();
+    const hostA = createParticipant();
+
+    // Host B already has an active view in the shared hub before Host A registers its transports.
+    hostB.publishView("heartbeat", {
+      hostId: "srv_homelab",
+      hostLabel: "homelab",
+      agentId: "remote-chat-startup",
+      localTerminalId: "hc:t20",
+      viewerId: "v-startup-1",
+      settled: false,
+      subscriptionBacked: true,
+    });
+
+    // Startup sequence matches index.client.tsx: registerRpc runs first, then registerSubscribe.
+    hostA.registerRpc((input) => { rpcCalls.push(input); });
+    expect(rpcCalls).toEqual([
+      expect.objectContaining({ terminalId: "hc:homelab/t20", viewing: true }),
+    ]);
+
+    hostA.registerSubscribe(subHarness.subscribeFn);
+    expect(subHarness.subscribeFn).toHaveBeenCalledTimes(1);
+    // Old RPC lease stays held until the new subscription is confirmed ready (zero unleased gap).
+    expect(rpcCalls).toHaveLength(1);
+
+    subHarness.opens[0]!.resolveReady();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Once subscription is ready, the prior startup RPC lease is immediately released (`viewing: false`)!
+    expect(rpcCalls).toHaveLength(2);
+    expect(rpcCalls[1]).toMatchObject({ terminalId: "hc:homelab/t20", viewing: false });
+
+    // Closing the view closes the subscription and does NOT send a duplicate RPC release.
+    hostB.releaseView("remote-chat-startup", "v-startup-1");
+    expect(subHarness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+    expect(rpcCalls).toHaveLength(2);
   });
 });

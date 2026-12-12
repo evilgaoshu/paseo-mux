@@ -1,6 +1,12 @@
 import { useEffect, useRef } from "react";
 import * as reactNative from "react-native";
-import { useAgent, usePaseo, useRpc, type PluginComposerPillItemProps } from "@getpaseo/plugin/client";
+import {
+  useAgent,
+  usePaseo,
+  useRpc,
+  type PluginComposerPillItemProps,
+  type PluginSubscriptionHandle,
+} from "@getpaseo/plugin/client";
 import { boundTerminalIdOf, remoteHostOf, type RemoteAgentSnapshot } from "../shared/remote.js";
 import { muxPaneSeenRpc } from "../shared/rpc.js";
 import { publishCrossHostView, releaseCrossHostView, setLocalHostId } from "./cross-host-viewer.js";
@@ -12,6 +18,11 @@ import {
   WINDOW_IDLE_MS,
 } from "./ui/window-focus.js";
 import { markAgentViewed } from "./viewed-agents.js";
+import {
+  isViewerSubscriptionAvailable,
+  noteViewerSubscriptionError,
+  openPaneViewingSubscription,
+} from "./viewer-subscription.js";
 
 interface WebSentinelElement {
   getClientRects?(): { readonly length: number };
@@ -176,6 +187,10 @@ function MuxChatViewerActive({
 
     const viewerId = viewerIdRef.current!;
     let holding = false;
+    let leaseGen = 0;
+    let usingRpcFallback = false;
+    let subscriptionBacked = false;
+    let subHandle: PluginSubscriptionHandle | null = null;
     let timer: ReturnType<typeof setInterval> | null = null;
     let releaseViewed: (() => void) | null = null;
     let unsubscribeAgent: (() => void) | null = null;
@@ -203,6 +218,7 @@ function MuxChatViewerActive({
         localTerminalId,
         viewerId,
         settled,
+        subscriptionBacked,
       });
     };
 
@@ -211,17 +227,54 @@ function MuxChatViewerActive({
       const nextTid = localTerminalIdFromSnapshot(snapshot);
       const nextSettled = snapshot.status === "idle";
       const tidChanged = nextTid !== null && nextTid !== localTerminalId;
+      const settledChanged = nextSettled !== settled;
       const becameSettled = nextSettled && !settled;
       if (tidChanged) localTerminalId = nextTid;
       settled = nextSettled;
       if (!notify) return;
       if (becameSettled) publishRemote("heartbeat");
-      else if (tidChanged) publishRemote("update");
+      else if (tidChanged || settledChanged) publishRemote("update");
+    };
+
+    const startRpcFallback = (gen: number, observedEl: WebSentinelElement | null) => {
+      if (gen !== leaseGen || !holding || usingRpcFallback) return;
+      usingRpcFallback = true;
+      subscriptionBacked = false;
+      send(true);
+      timer = setInterval(() => {
+        if (observedEl && !isDomElementVisible(observedEl)) {
+          releaseLease();
+          return;
+        }
+        send(true);
+      }, CHAT_VIEWER_RENEW_MS);
+    };
+
+    const fallbackFromSubscription = (gen: number, observedEl: WebSentinelElement | null, error: unknown) => {
+      if (gen !== leaseGen || !holding || usingRpcFallback) return;
+      noteViewerSubscriptionError(error);
+      const prev = subHandle;
+      subHandle = null;
+      if (prev) {
+        try {
+          prev();
+        } catch {
+          // Ignore teardown errors from host subscriptions.
+        }
+      }
+      if (observedEl && !isDomElementVisible(observedEl)) {
+        releaseLease();
+        return;
+      }
+      startRpcFallback(gen, observedEl);
     };
 
     const acquireLease = (observedEl: WebSentinelElement | null) => {
       if (holding) return;
       holding = true;
+      const gen = ++leaseGen;
+      usingRpcFallback = false;
+      subscriptionBacked = false;
       localTerminalId = null;
       settled = false;
       // The overview masks `finishedUnseen` for viewed agents at read time, so no stale overview response
@@ -253,19 +306,54 @@ function MuxChatViewerActive({
         // Best-effort snapshot/subscription: cross-host mapping still works via remote-open / useRemoteHosts.
       }
 
-      send(true);
-      timer = setInterval(() => {
-        if (observedEl && !isDomElementVisible(observedEl)) {
-          releaseLease();
+      if (isViewerSubscriptionAvailable()) {
+        const handle = openPaneViewingSubscription(
+          { agentId },
+          () => {},
+          {
+            onClosed: (closed) => {
+              fallbackFromSubscription(gen, observedEl, closed?.error);
+            },
+          },
+        );
+        if (handle) {
+          if (gen !== leaseGen || !holding || usingRpcFallback) {
+            try {
+              handle();
+            } catch {
+              // Ignore teardown errors.
+            }
+            return;
+          }
+          subHandle = handle;
+          subscriptionBacked = true;
+          publishRemote("heartbeat");
+          void Promise.resolve(handle.ready).catch((error) => {
+            fallbackFromSubscription(gen, observedEl, error);
+          });
           return;
         }
-        send(true);
-      }, CHAT_VIEWER_RENEW_MS);
+      }
+
+      startRpcFallback(gen, observedEl);
     };
 
     const releaseLease = () => {
       if (!holding) return;
       holding = false;
+      leaseGen += 1;
+      const wasRpcFallback = usingRpcFallback;
+      usingRpcFallback = false;
+      subscriptionBacked = false;
+      if (subHandle !== null) {
+        const prev = subHandle;
+        subHandle = null;
+        try {
+          prev();
+        } catch {
+          // Ignore teardown errors from host subscriptions.
+        }
+      }
       if (timer !== null) {
         clearInterval(timer);
         timer = null;
@@ -279,7 +367,9 @@ function MuxChatViewerActive({
       releaseViewed?.();
       releaseViewed = null;
       if (hostId) releaseCrossHostView(agentId, viewerId);
-      send(false);
+      if (wasRpcFallback) {
+        send(false);
+      }
     };
 
     let observer: WebIntersectionObserver | null = null;
