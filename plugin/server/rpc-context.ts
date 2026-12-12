@@ -44,6 +44,8 @@ export interface ManagementDeps {
   hcAttachArgs?(terminalId: string): string[];
   /** Optional `rex` backend client or lazy factory; when supplied, `auto`/`rex` modes include it. */
   rexClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
+  /** Absolute path of the `rex` CLI (including standard install locations), or null. Defaults to a PATH lookup when `rexClient` is configured. */
+  findRex?(rexBin?: string): Promise<string | null>;
   /** Safe argv builder for focusing a Rex block (`rex <args...>`). */
   rexFocusArgs?(terminalId: string, sessionId?: string): string[];
   /** Optional tmux backend client or lazy factory; when supplied, `auto`/`tmux` modes include it. */

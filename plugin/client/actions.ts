@@ -150,6 +150,12 @@ export async function openNewPane(
       throw new Error(`Opened a new terminal in ${title}, but couldn't open it here: ${errorMessage(error)}`);
     }
   }
+  if (pane.terminalId.startsWith("rex:")) {
+    return {
+      agentId: null,
+      note: `Created a new pane in ${title}. Rex panes can't be attached in Paseo — open it in the Rex app.`,
+    };
+  }
   return { agentId: null, note: `Opened a new terminal in ${title}. Open it from the list below.` };
 }
 

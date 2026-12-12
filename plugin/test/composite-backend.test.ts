@@ -1436,4 +1436,91 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       expect(await attach.terminalAttachFor("hc:t1", undefined, capsWithAttach(false))).toBeNull();
     }
   });
+
+  it("checkHealth propagates optional remoteTerminals and remoteSessions separately from local counts and stays backwards compatible (QA-19)", async () => {
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({
+        ping: async () => ({
+          type: "pong",
+          version: "0.2.0",
+          protocol: 1,
+          capabilities: { backend: "herdr-core", hcVersion: "0.2.0", liveTerminals: 7, remoteTerminals: 17 },
+        }),
+      }),
+      rex: mockBackend({
+        ping: async () => ({
+          type: "pong",
+          version: "1.0.1",
+          protocol: 1,
+          capabilities: { backend: "rex", rexVersion: "1.0.1", sessions: 2, remoteSessions: 4 },
+        }),
+      }),
+      tmux: mockBackend({
+        ping: async () => ({
+          type: "pong",
+          version: "3.4",
+          protocol: 1,
+          capabilities: { backend: "tmux", tmuxVersion: "3.4", sessions: 1 },
+        }),
+      }),
+    });
+
+    const health = await composite.checkHealth({ force: true });
+    expect(health.herdrCore).toEqual({
+      enabled: true,
+      available: true,
+      version: "0.2.0",
+      terminals: 7,
+      remoteTerminals: 17,
+      error: null,
+    });
+    expect(health.rex).toEqual({
+      enabled: true,
+      available: true,
+      version: "1.0.1",
+      sessions: 2,
+      remoteSessions: 4,
+      error: null,
+    });
+    expect(health.tmux).toEqual({
+      enabled: true,
+      available: true,
+      version: "3.4",
+      sessions: 1,
+      error: null,
+    });
+
+    // When remote counts are absent (older daemon or cold cache), fields stay omitted rather than coerced to 0.
+    const coldComposite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({
+        ping: async () => ({
+          type: "pong",
+          version: "0.2.0",
+          protocol: 1,
+          capabilities: { backend: "herdr-core", liveTerminals: 3 },
+        }),
+      }),
+      rex: mockBackend({
+        ping: async () => ({
+          type: "pong",
+          version: "1.0.1",
+          protocol: 1,
+          capabilities: { backend: "rex", sessions: 1 },
+        }),
+      }),
+      tmux: mockBackend({
+        ping: async () => ({
+          type: "pong",
+          version: "3.4",
+          protocol: 1,
+          capabilities: { backend: "tmux", sessions: 0 },
+        }),
+      }),
+    });
+    const coldHealth = await coldComposite.checkHealth({ force: true });
+    expect(coldHealth.herdrCore?.remoteTerminals).toBeUndefined();
+    expect(coldHealth.rex?.remoteSessions).toBeUndefined();
+  });
 });

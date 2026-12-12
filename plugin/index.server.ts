@@ -5,14 +5,14 @@ import { FINISHED_UNSEEN_STATE_FILE } from "./shared/persisted-names.js";
 import { defaultAgentProbes, harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
 import { createMuxProvider } from "./server/provider.js";
-import { registerManagementRpcs } from "./server/rpc.js";
+import { registerManagementRpcs, DEFAULT_FIND_ON_PATH_TTL_MS } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
 import { FinishedUnseenStore } from "./server/finished-unseen.js";
 import { PendingSteerStore } from "./server/pending-steers.js";
 import { pluginStateBase } from "./server/quota.js";
 import { createBackendRegistry } from "./server/backend-registry.js";
 import { hcAttachArgs } from "./server/herdr-core/client.js";
-import { rexFocusArgs } from "./server/rex/client.js";
+import { resolveRexBin, rexFocusArgs } from "./server/rex/client.js";
 import { tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost, type PaseoSessionApi } from "./server/host.js";
 import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
@@ -122,12 +122,32 @@ export default function contribute(server: PluginServerContext) {
         return handler(input, context);
       }) as never)) as unknown as PluginServerContext["handle"],
   };
+  let cachedRexBin: { key: string; value: string | null; fetchedAt: number } | null = null;
+  const clearCachedRexBin = registry.onInvalidate(() => {
+    cachedRexBin = null;
+  });
+  const findRex = async (rexBin?: string): Promise<string | null> => {
+    const key = rexBin?.trim() ?? "";
+    const nowMs = Date.now();
+    if (
+      cachedRexBin &&
+      cachedRexBin.key === key &&
+      nowMs - cachedRexBin.fetchedAt >= 0 &&
+      nowMs - cachedRexBin.fetchedAt < DEFAULT_FIND_ON_PATH_TTL_MS
+    ) {
+      return cachedRexBin.value;
+    }
+    const resolved = await resolveRexBin({ rexBin: key || undefined, env });
+    cachedRexBin = { key, value: resolved, fetchedAt: Date.now() };
+    return resolved;
+  };
   const stopRpcs = registerManagementRpcs(rpcServer, {
     statePollMs: STATE_POLL_MS,
     readSettings: readBackendSettings,
     herdrCoreClient: () => registry.getHerdrCoreClient(),
     hcAttachArgs,
     rexClient: () => registry.getRexClient(),
+    findRex,
     rexFocusArgs,
     tmuxClient: () => registry.getTmuxClient(),
     tmuxAttachArgs,
@@ -148,6 +168,7 @@ export default function contribute(server: PluginServerContext) {
     resolver,
   });
   return () => {
+    clearCachedRexBin();
     stopRpcs();
     registry.stop();
     if (!env.VITEST) cleanupHooksIfPluginRemoved({ env });

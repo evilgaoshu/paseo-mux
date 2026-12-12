@@ -42,6 +42,8 @@ export const backendsHealthSchema = z.object({
     available: z.boolean(),
     version: z.string().nullable().default(null),
     terminals: z.number().int().nonnegative().default(0),
+    /** Cached remote live terminal count when known; omitted when unknown. */
+    remoteTerminals: z.number().int().nonnegative().optional(),
     error: z.string().nullable().default(null),
   }).optional(),
   tmux: z.object({
@@ -56,6 +58,8 @@ export const backendsHealthSchema = z.object({
     available: z.boolean(),
     version: z.string().nullable().default(null),
     sessions: z.number().int().nonnegative().default(0),
+    /** Cached remote session count when known; omitted when unknown. */
+    remoteSessions: z.number().int().nonnegative().optional(),
     error: z.string().nullable().default(null),
   }).optional(),
 });

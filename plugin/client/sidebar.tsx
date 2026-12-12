@@ -10,6 +10,7 @@ import { setLocalHostId } from "./cross-host-viewer.js";
 import { OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { useOverview } from "./ui/hooks.js";
 import { paletteFor } from "./ui/styles.js";
+import { useRegisterToast } from "./ui/toast-hook.js";
 
 const workspaceDirGroupBy = (ws: PluginWorkspaceSnapshot) => ws.directory;
 
@@ -32,6 +33,7 @@ function useOptionalWorkspacesByDir(hostId: string | undefined) {
 }
 
 export function MuxSidebarItem({ host, theme, currentScreen, openScreen }: PluginSidebarItemProps) {
+  useRegisterToast();
   useEffect(() => {
     setLocalHostId(host?.id);
   }, [host?.id]);

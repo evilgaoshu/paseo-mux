@@ -218,6 +218,10 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
     if (formatted) lines.push({ label: "Running", value: formatted });
   }
   if (agent.cwd) lines.push({ label: "Folder", value: agent.cwd });
-  lines.push({ label: "Pane", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });
+  if (agent.paneId === agent.terminalId) {
+    lines.push({ label: "Pane", value: agent.paneId });
+  } else {
+    lines.push({ label: "Pane", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });
+  }
   return lines;
 }
