@@ -49,12 +49,13 @@ const MAX_REQUEST_CHARS = 1024 * 1024;
 const MAX_CONNECTIONS = 8;
 const MAX_MODELS = 4096;
 const REQUEST_READ_MS = 3000;
+const STALE_PROBE_MS = 200;
 const LEVELS: readonly PiThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** One endpoint per process: a newer instance (reload, double load) closes the older one first. */
 const ENDPOINT_KEY = Symbol.for("paseo-mux.pi-input.endpoint");
 
 export interface PiCompanionOptions {
-  /** Where `pi-input-<pid>/sock` may be created, in order. Not TMPDIR first: the daemon's TMPDIR can differ from the pane's. */
+  /** Where `pi-input-<pid>/sock` may be created, in order. Defaults to `$XDG_RUNTIME_DIR`, `os.tmpdir()`, then `/tmp`. */
   socketBases?: readonly string[];
   env?: Record<string, string | undefined>;
   /** How long a submit waits for Pi to record the user message before answering "uncertain". */
@@ -118,14 +119,108 @@ function managedPaneId(env: Record<string, string | undefined>): string | null {
   return null;
 }
 
-/** Candidate base directories for `pi-input-<pid>/sock`, preferring user-private `$XDG_RUNTIME_DIR`. */
-function defaultSocketBases(env: Record<string, string | undefined>): string[] {
+/** Candidate base directories for `pi-input-<pid>/sock`, preferring `$XDG_RUNTIME_DIR`, then `os.tmpdir()`, then `/tmp`. */
+function defaultSocketBases(
+  env: Record<string, string | undefined>,
+  tmpdir: string = env.TMPDIR?.trim() || env.TMP?.trim() || env.TEMP?.trim() || os.tmpdir(),
+): string[] {
   const xdg = env.XDG_RUNTIME_DIR?.trim();
+  const tmp = tmpdir.trim();
   return [...new Set([
-    ...(xdg && path.isAbsolute(xdg) ? [xdg] : []),
+    ...(xdg && path.isAbsolute(xdg) ? [path.resolve(xdg)] : []),
+    ...(tmp && path.isAbsolute(tmp) ? [path.resolve(tmp)] : []),
     "/tmp",
-    os.tmpdir(),
   ])];
+}
+
+function isPrivateOwned(stat: fs.Stats): boolean {
+  const uid = process.getuid?.();
+  return (uid === undefined || stat.uid === uid) && (stat.mode & 0o077) === 0;
+}
+
+type StaleCheck =
+  | { kind: "empty"; dirStat: fs.Stats }
+  | { kind: "socket"; dirStat: fs.Stats; sockStat: fs.Stats }
+  | { kind: "busy" };
+
+/**
+ * Inspect an existing `<base>/pi-input-<pid>` after `mkdir` returned `EEXIST`.
+ * Only a real (non-symlink), private (`0700`), current-user-owned directory that is either empty
+ * or holds solely a private, current-user-owned `sock` Unix socket is eligible for recovery.
+ */
+function inspectExistingDirectory(directory: string, socketPath: string): StaleCheck {
+  try {
+    const dirStat = fs.lstatSync(directory);
+    if (!dirStat.isDirectory() || !isPrivateOwned(dirStat)) return { kind: "busy" };
+    const entries = fs.readdirSync(directory);
+    if (entries.length === 0) return { kind: "empty", dirStat };
+    if (entries.length !== 1 || entries[0] !== "sock") return { kind: "busy" };
+    const sockStat = fs.lstatSync(socketPath);
+    if (!sockStat.isSocket() || !isPrivateOwned(sockStat)) return { kind: "busy" };
+    return { kind: "socket", dirStat, sockStat };
+  } catch {
+    return { kind: "busy" };
+  }
+}
+
+function removeStaleDirectory(directory: string, dirStat: fs.Stats, socketPath?: string, sockStat?: fs.Stats): boolean {
+  try {
+    const currentDir = fs.lstatSync(directory);
+    if (!currentDir.isDirectory() || currentDir.dev !== dirStat.dev || currentDir.ino !== dirStat.ino) return false;
+    if (socketPath && sockStat) {
+      try {
+        const currentSock = fs.lstatSync(socketPath);
+        if (!currentSock.isSocket() || currentSock.dev !== sockStat.dev || currentSock.ino !== sockStat.ino) return false;
+        fs.unlinkSync(socketPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      }
+    }
+    // Never recursive: unexpected files stay.
+    fs.rmdirSync(directory);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Probe whether a Unix socket has an active listener.
+ * Calls `onResult(true)` only when connecting fails with `ECONNREFUSED` or `ENOENT` (definitely stale);
+ * any live connection, timeout, or other error calls `onResult(false)` (fail-closed).
+ */
+function probeStaleSocket(socketPath: string, onResult: (stale: boolean) => void): () => void {
+  let settled = false;
+  let probe: net.Socket | undefined;
+  const finish = (stale: boolean) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    probe?.destroy();
+    onResult(stale);
+  };
+  const timer = setTimeout(() => finish(false), STALE_PROBE_MS);
+  timer.unref();
+  try {
+    probe = net.createConnection({ path: socketPath });
+  } catch {
+    finish(false);
+    return () => {};
+  }
+  probe.unref();
+  probe.on("connect", () => {
+    probe?.end();
+    finish(false);
+  });
+  probe.on("error", (error: NodeJS.ErrnoException) => {
+    finish(error.code === "ECONNREFUSED" || error.code === "ENOENT");
+  });
+  return () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    probe?.destroy();
+  };
 }
 
 export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: PiApi) => void {
@@ -404,40 +499,99 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
       }
     }
 
-    /** Create `<base>/pi-input-<pid>/sock`. Exclusive: an existing directory is never adopted or removed. */
+    /**
+     * Create `<base>/pi-input-<pid>/sock`. Recovers a stale directory from a reused PID only when it is
+     * a real, private (`0700`), current-user-owned directory that is empty or contains solely an unlistening `sock`.
+     */
     function openEndpoint(context: PiContext): void {
       const holder = globalThis as { [ENDPOINT_KEY]?: () => void };
       holder[ENDPOINT_KEY]?.();
       const started = generation;
       let stopped = false;
       let activeClose: (() => void) | null = null;
+      const onExit = () => stopAll();
+      const makeSignalHandler = (signal: "SIGTERM" | "SIGINT") => {
+        const handler = () => {
+          // If the host/Pi has its own handler for this signal, do not swallow, re-raise, or tear down prematurely;
+          // if the host chooses to exit, `onExit` / `session_shutdown` will clean up the endpoint.
+          if (process.listeners(signal).some((listener) => listener !== handler)) return;
+          stopAll();
+          try { process.kill(process.pid, signal); } catch { /* Best effort re-raise. */ }
+        };
+        return handler;
+      };
+      const onSigterm = makeSignalHandler("SIGTERM");
+      const onSigint = makeSignalHandler("SIGINT");
+      const detachProcessHandlers = () => {
+        process.off("exit", onExit);
+        process.off("SIGTERM", onSigterm);
+        process.off("SIGINT", onSigint);
+      };
       const stopAll = () => {
         if (stopped) return;
         stopped = true;
+        detachProcessHandlers();
         activeClose?.();
         activeClose = null;
         if (holder[ENDPOINT_KEY] === stopAll) delete holder[ENDPOINT_KEY];
       };
+      process.on("exit", onExit);
+      process.on("SIGTERM", onSigterm);
+      process.on("SIGINT", onSigint);
       closeEndpoint = stopAll;
       holder[ENDPOINT_KEY] = stopAll;
       const warn = () => {
+        detachProcessHandlers();
         if (stopped || generation !== started) return;
         try { context.ui.notify("Paseo Pi input companion could not create its private socket; this session is read-only in Paseo.", "warning"); }
         catch { /* The session may already be gone. */ }
       };
-      const tryNext = (startIndex: number): void => {
+      const tryNext = (startIndex: number, allowRecovery = true): void => {
         if (stopped || generation !== started) return;
         for (let i = startIndex; i < bases.length; i++) {
           const base = bases[i]!;
           const directory = path.join(base, `pi-input-${process.pid}`);
           const socketPath = path.join(directory, "sock");
-          let created: fs.Stats;
-          try {
-            fs.mkdirSync(directory, { mode: 0o700 });
-            fs.chmodSync(directory, 0o700);
-            created = fs.lstatSync(directory);
-            if (!created.isDirectory() || (process.getuid && created.uid !== process.getuid())) continue;
-          } catch { continue; }
+          const createDir = (): fs.Stats | "eexist" | null => {
+            try {
+              fs.mkdirSync(directory, { mode: 0o700 });
+              fs.chmodSync(directory, 0o700);
+              const stat = fs.lstatSync(directory);
+              if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid())) return null;
+              return stat;
+            } catch (error) {
+              return (error as NodeJS.ErrnoException).code === "EEXIST" ? "eexist" : null;
+            }
+          };
+          let result = createDir();
+          if (result === "eexist" && allowRecovery) {
+            const staleCheck = inspectExistingDirectory(directory, socketPath);
+            if (staleCheck.kind === "empty") {
+              if (removeStaleDirectory(directory, staleCheck.dirStat)) {
+                result = createDir();
+              }
+            } else if (staleCheck.kind === "socket") {
+              let probeDone = false;
+              const cancelProbe = probeStaleSocket(socketPath, (stale) => {
+                probeDone = true;
+                if (activeClose === cancelProbe) activeClose = null;
+                if (stopped || generation !== started) return;
+                if (stale && removeStaleDirectory(directory, staleCheck.dirStat, socketPath, staleCheck.sockStat)) {
+                  tryNext(i, false);
+                } else {
+                  tryNext(i + 1, true);
+                }
+              });
+              if (!probeDone && !stopped && generation === started) activeClose = cancelProbe;
+              return;
+            }
+          }
+          if (!result || result === "eexist") {
+            allowRecovery = true;
+            continue;
+          }
+          allowRecovery = true;
+          const created = result;
           let socketIdentity: fs.Stats | null = null;
           let ready = false;
           let closed = false;
@@ -478,7 +632,12 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
               if (current.dev !== created.dev || current.ino !== created.ino) return;
               try {
                 const socket = fs.lstatSync(socketPath);
-                if (socketIdentity && socket.dev === socketIdentity.dev && socket.ino === socketIdentity.ino) fs.unlinkSync(socketPath);
+                if (
+                  (socketIdentity && socket.dev === socketIdentity.dev && socket.ino === socketIdentity.ino) ||
+                  (!socketIdentity && socket.isSocket() && (!process.getuid || socket.uid === process.getuid()))
+                ) {
+                  fs.unlinkSync(socketPath);
+                }
               } catch { /* Already removed by close(). */ }
               // Never recursive: unexpected files stay.
               fs.rmdirSync(directory);
@@ -490,7 +649,7 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
             close();
             if (activeClose === close) activeClose = null;
             if (stopped || generation !== started) return;
-            if (!wasReady) tryNext(i + 1);
+            if (!wasReady) tryNext(i + 1, true);
             else warn();
           };
           server.on("error", onFailure);
