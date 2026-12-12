@@ -217,6 +217,8 @@ describe("Rex ids, helpers, and $REX_BLOCK hook store", () => {
         program: "pi",
         chosen: true,
         trusted: true,
+        ownerPid: 2429469,
+        ownerName: "node",
       },
     ]);
 
