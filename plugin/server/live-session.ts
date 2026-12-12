@@ -1,4 +1,4 @@
-import type { BackendSubscription, SubscriptionEventEnvelope } from "./backend/types.js";
+import { InputValidationFreezeError, type BackendSubscription, type SubscriptionEventEnvelope } from "./backend/types.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
 import { recordSubmittedMessage } from "./binding.js";
@@ -38,6 +38,8 @@ export class LiveSession {
   private running = false;
   /** At most one outstanding final screen; retries require a fresh read and never replay partial output. */
   private screenTurn: string | null = null;
+  /** Pane-bound session whose initial screen was deferred until first validation; emit once when fresh. */
+  private needsInitialScreen = false;
 
   observeTurn(turnId: string, state: string): void {
     if (state === "started") {
@@ -99,17 +101,23 @@ export class LiveSession {
       void this.reconcile();
     }, delayMs);
   }
-  start(): void {
+  start(options?: { initialDisconnectReason?: string }): void {
     if (this.running || this.session.isAborted) return;
     this.running = true;
     this.readerUnsubscribe = this.session.state.reader?.subscribe(() => { this.notify(); }) ?? null;
     this.subscribePane();
     this.armFallbackTimer();
     this.forks.start();
+    if (!this.session.state.connected) {
+      this.session.state.tracker.observeConnectivityLost(options?.initialDisconnectReason);
+      this.scheduleConnectivityNotice();
+      return;
+    }
     void this.reconcile();
   }
   stop(): void {
     this.running = false;
+    this.needsInitialScreen = false;
     this.streamEpoch++;
     this.streamController?.abort();
     this.streamController = null;
@@ -321,7 +329,7 @@ export class LiveSession {
           }
         }
         session.approvals.observeStatus(agent.agent_status);
-        await this.attachLazyReader(generation);
+        await this.attachDeferredReader(generation);
         if (!session.current(generation) || state.outcome !== "active") return;
         await this.doReadTranscript();
         if (!session.current(generation) || state.outcome !== "active") return;
@@ -350,9 +358,14 @@ export class LiveSession {
         // Early abort is a transcript-evidence heuristic; in status mode the tracker's own end rules apply.
         if (this.statusEvidence) this.armDeadline();
         else this.checkEarlyAbort(generation);
+        await session.completeInitialValidation(generation);
       } catch (error) {
-        if (session.current(generation)) {
-          this.disconnected(error instanceof Error ? error.message : String(error));
+        if (session.current(generation) && session.state.outcome === "active") {
+          if (error instanceof InputValidationFreezeError) {
+            session.freeze(error.title, error.message);
+          } else {
+            this.disconnected(error instanceof Error ? error.message : String(error));
+          }
         }
       }
     });
@@ -450,13 +463,46 @@ export class LiveSession {
   }
 
   /**
-   * Lazy-ref adapters (`sessionRefTiming: "lazy"`): once `validateAgent` adopts the first `agent_session`,
-   * resolve and attach the transcript reader lazily without freezing if the file is not yet on disk.
+   * Attach a transcript reader that was deferred during `open()`:
+   * - Pane-bound adapters (`binding: "pane"`): once `validateAgent` validates the pane (`state.paneId !== null`),
+   *   resolve and open the pane reader (freezing `"History unavailable"` if a validated pane-bound adapter still
+   *   returns no locator).
+   * - Lazy-ref adapters (`sessionRefTiming: "lazy"`): once `validateAgent` adopts the first `agent_session`,
+   *   resolve and attach the transcript reader lazily without freezing if the file is not yet on disk.
    */
-  private async attachLazyReader(generation: number): Promise<void> {
+  private async attachDeferredReader(generation: number): Promise<void> {
     const session = this.session;
     const state = session.state;
-    if (!session.lazySessionRef || state.reader || !state.binding.sessionRef || session.isAborted || state.outcome !== "active") return;
+    if (state.reader || session.isAborted || state.outcome !== "active") return;
+    if (session.adapter.binding === "pane") {
+      if (!state.paneId) return;
+      let locator;
+      try {
+        locator = await session.adapter.resolveTranscript(state.binding.sessionRef, {
+          cwd: state.binding.cwd,
+          pane: session.observation,
+        });
+      } catch {
+        return;
+      }
+      if (!session.current(generation) || state.reader || state.outcome !== "active") return;
+      if (!locator) {
+        session.freeze(
+          "History unavailable",
+          "This agent has no readable native history; the conversation is read-only.",
+        );
+        return;
+      }
+      const reader = session.adapter.openTranscript(locator);
+      state.reader = reader;
+      if (!state.snapshot) this.needsInitialScreen = true;
+      if (this.running) {
+        this.readerUnsubscribe?.();
+        this.readerUnsubscribe = reader.subscribe(() => { this.notify(); });
+      }
+      return;
+    }
+    if (!session.lazySessionRef || !state.binding.sessionRef) return;
     let locator;
     try {
       locator = await session.adapter.resolveTranscript(state.binding.sessionRef, { cwd: state.binding.cwd });
@@ -622,16 +668,18 @@ export class LiveSession {
       if (state.pendingSteers.length > 0) this.correlatePendingSteers(snapshot);
       if (state.pending) this.reconcilePending(snapshot, previous);
       const sampledScreen = snapshot.screen;
-      if (sampledScreen?.fresh && this.screenTurn && !state.tracker.activeTurn) {
+      const emitTurnScreen = Boolean(this.screenTurn && !state.tracker.activeTurn);
+      if (sampledScreen?.fresh && (this.needsInitialScreen || emitTurnScreen)) {
         const screen = snapshot.items.find((item) => item.id === sampledScreen.itemId);
         if (screen) {
           session.emit({
             type: "timeline.item",
             sessionId: session.sessionId,
-            item: { ...screen, id: `${screen.id}:turn:${this.screenTurn}` },
+            item: { ...screen, id: emitTurnScreen ? `${screen.id}:turn:${this.screenTurn}` : screen.id },
             timestamp: snapshot.timestamps[screen.id],
           });
-          this.screenTurn = null;
+          this.needsInitialScreen = false;
+          if (emitTurnScreen) this.screenTurn = null;
           state.tracker.noteConversationActivity();
         }
       }
@@ -674,11 +722,16 @@ export class LiveSession {
       excludeId: sampledScreen?.itemId,
       onEntry: (id, entry) => { updatedEntries.push({ id, entry }); },
     });
-    if (sampledScreen?.fresh && this.screenTurn && !state.tracker.activeTurn) {
+    const emitTurnScreen = Boolean(this.screenTurn && !state.tracker.activeTurn);
+    if (sampledScreen?.fresh && (this.needsInitialScreen || emitTurnScreen)) {
       const screen = snapshot.items.find((item) => item.id === sampledScreen.itemId);
       if (screen) {
-        rows.push({ item: { ...screen, id: `${screen.id}:turn:${this.screenTurn}` }, timestamp: snapshot.timestamps[screen.id] });
-        this.screenTurn = null;
+        rows.push({
+          item: { ...screen, id: emitTurnScreen ? `${screen.id}:turn:${this.screenTurn}` : screen.id },
+          timestamp: snapshot.timestamps[screen.id],
+        });
+        this.needsInitialScreen = false;
+        if (emitTurnScreen) this.screenTurn = null;
       }
     }
     for (const row of rows) {

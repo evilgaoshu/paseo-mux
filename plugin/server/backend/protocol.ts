@@ -108,6 +108,10 @@ export const PaneProcessInfoSchema = z.object({
   foreground_process_group_id: z.number().int().nonnegative().nullish(),
   tty: z.string().nullish(),
   foreground_processes: z.array(paneProcessInfoProcessSchema).default([]),
+  /** True when foreground process inspection failed or was unavailable for a live pane (distinct from a confirmed exit). */
+  foreground_unknown: z.boolean().optional(),
+  /** Best-effort command-name hint (e.g. tmux `pane_current_command`) for discovery/overview only; never trusted for validation or writes. */
+  foreground_command_hint: z.string().nullish(),
 });
 export type PaneProcessInfo = z.infer<typeof PaneProcessInfoSchema>;
 

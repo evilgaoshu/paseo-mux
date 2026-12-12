@@ -293,6 +293,9 @@ export class HerdrCoreAgents {
         throw new BackendError("agent_not_found", `herdr-core terminal not found: ${paneId}`);
       }
       const liveProc = buildProcessInfo(liveTerm, null);
+      if (liveProc.foreground_unknown) {
+        throw new BackendError("unavailable", `Could not verify the foreground process for herdr-core terminal ${paneId}`);
+      }
       if (liveProc.foreground_process_group_id !== options.expectedPid) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");
       }
@@ -427,8 +430,14 @@ export class HerdrCoreAgents {
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
     const addr = terminalId ? parseHcPaneId(terminalId) : null;
     if (addr) {
-      const agent = await this.getTargetedAgent(addr, options);
-      if (agent !== null) return { type: "agent_list", agents: [agent] };
+      const liveTerm = await this.fetchLiveTerminal(addr, options);
+      if (liveTerm) {
+        const mapped = await this.snapshots.mapTerminal(liveTerm);
+        if (mapped.agent !== null) return { type: "agent_list", agents: [mapped.agent] };
+        if (!liveTerm.foreground) {
+          throw new BackendError("unavailable", `Could not inspect foreground process for herdr-core terminal ${terminalId}`);
+        }
+      }
     }
     const { agents } = await this.snapshots.buildSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };
@@ -742,6 +751,12 @@ export class HerdrCoreAgents {
       throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
     const liveProc = buildProcessInfo(liveTerm, null);
+    if (liveProc.foreground_unknown) {
+      if (params.expectedPid !== undefined) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+      throw new BackendError("agent_not_ready", `Could not verify the foreground process for agent ${params.target}`);
+    }
     const liveKind = detectHcAgentKind(liveTerm, liveProc, probes);
     if (isPlainShellForeground(liveProc) || !liveKind || liveKind !== agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);

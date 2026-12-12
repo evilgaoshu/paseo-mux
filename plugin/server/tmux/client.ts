@@ -362,8 +362,20 @@ export class TmuxClient implements PaneBackend {
   }
 
   async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
-    const { agents } = await this.snapshots.get(options, Boolean(terminalId));
-    return { type: "agent_list", agents };
+    const snap = await this.snapshots.get(options, Boolean(terminalId));
+    if (terminalId) {
+      const rawTarget = parseTmuxPaneId(terminalId);
+      if (rawTarget) {
+        const nsTarget = toTmuxPaneId(rawTarget);
+        const targetProc = snap.processByPaneId.get(nsTarget);
+        const targetState = snap.paneStateByPaneId.get(nsTarget);
+        const targetAgent = snap.agents.find((a) => a.pane_id === nsTarget);
+        if (targetProc?.foreground_unknown && !targetState?.paneDead && (!targetAgent || targetAgent.stale)) {
+          throw new BackendError("unavailable", `Could not inspect foreground process for tmux pane ${nsTarget}`);
+        }
+      }
+    }
+    return { type: "agent_list", agents: snap.agents };
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {

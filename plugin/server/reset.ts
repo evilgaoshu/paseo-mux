@@ -246,7 +246,7 @@ export async function resetAgentInPane(
     if (signal.aborted) throw abortedError();
     return null;
   }
-  if (before.pane_id !== target.paneId) return null;
+  if (before.pane_id !== target.paneId || before.foreground_unknown) return null;
 
   // Remote safety check via process_identity contract before inspecting local PIDs or sending local signals.
   let identityCheck: PaneProcessIdentityResult | null = null;
@@ -447,6 +447,9 @@ export async function resetAgentInPane(
         : "; nothing was changed";
       const preKill = await foreground();
       if (signal.aborted) throw abortedError();
+      if (preKill.foreground_unknown) {
+        throw fail("not_ready", `Could not verify the foreground process in pane ${target.paneId} before restart${stage2OutcomeSuffix}`);
+      }
       if (adapter.isOccupant(preKill)) {
         if (preKill.pane_id !== target.paneId || preKill.foreground_process_group_id !== pid) {
           throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`);
@@ -518,7 +521,7 @@ export async function resetAgentInPane(
           await sleep(POLL_MS);
           if (signal.aborted) throw abortedError();
           const current = await foreground();
-          if (!adapter.isOccupant(current)) {
+          if (!current.foreground_unknown && !adapter.isOccupant(current)) {
             before = current;
             break;
           }
@@ -693,7 +696,7 @@ export async function resetAgentInPane(
         let idle = false;
         try {
           const info = await foreground();
-          idle = isIdleShell(info) && !adapter.isOccupant(info);
+          idle = !info.foreground_unknown && isIdleShell(info) && !adapter.isOccupant(info);
         } catch {
           if (signal.aborted) throw abortedError();
         }

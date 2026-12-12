@@ -115,6 +115,7 @@ export async function paneProcesses(
 
 /** The same replacement test the session applies on validation: not the harness, another pid, or another known tty. */
 function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<MuxChat["occupant"]>, info: PaneProcessInfo): boolean {
+  if (info.foreground_unknown) return false;
   const pid = info.foreground_process_group_id;
   const nextTty = info.tty?.trim() || null;
   const ttyChanged = occupant.tty !== null && nextTty !== null && occupant.tty !== nextTty;

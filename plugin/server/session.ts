@@ -14,7 +14,7 @@ import {
 } from "./backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
-import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
+import { BackendError, InputValidationFreezeError, type BackendSubscription, type SubscriptionDescriptor } from "./backend/types.js";
 import { capSubmittedMessages, MAX_SUBMITTED_MESSAGES, persistenceOf, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow, type TimelineState } from "./timeline.js";
 import { compactTimelineSnapshot } from "./compact-timeline.js";
@@ -255,6 +255,8 @@ export class MuxHarnessSession {
   /** `agent.metadata.mux` mirror; armed once `session.opened` has been sent, so Paseo has the agent by then. */
   private readonly metadata: MetadataMirror;
   private metadataArmed = false;
+  /** True once post-validation initial setup (`config.initialRead` + validated `muxOrigin`) has run. */
+  private initialValidated = false;
   /** Live view of this session's pane for pane-bound adapters; it follows terminal and pane moves. */
   readonly observation: PaneObservation;
 
@@ -622,14 +624,12 @@ export class MuxHarnessSession {
     // this session's own launch. Read before validation, which records the occupant; `importTitled` guards later
     // resumes of chats that never validated an occupant.
     const imported = history === "replay" && !this.launchedHere && !this.state.binding.occupant && !this.state.binding.importTitled;
+    let openValidation: { validated: boolean; disconnectReason?: string } = { validated: false };
     if (paneBound) {
       // A pane reader needs the validated pane, so validate first. Its events (a freeze notice, persistence) must
       // not reach the host before `session.opened`: hold them and replay them right after it.
       this.deferred = [];
-      try { await this.validateAgent(); }
-      catch (error) {
-        if (!this.isAborted) this.freeze("Input companion unavailable", messageOf(error));
-      }
+      openValidation = await this.validateOnOpen();
       if (this.isAborted) { this.deferred = null; return; }
     }
     const generation = this.state.generation;
@@ -643,8 +643,8 @@ export class MuxHarnessSession {
       this.metadataArmed = true;
       this.syncAgentMetadata();
     };
-    // A pane-bound session that failed validation has no pane to read.
-    const locator = paneBound && this.state.outcome !== "active" ? null
+    // A pane-bound session that failed validation (frozen or transiently disconnected) has no validated pane to read yet.
+    const locator = paneBound && !openValidation.validated ? null
       : await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, ...(paneBound ? { pane: this.observation } : {}) });
     if (!this.current(generation)) { this.deferred = null; return; }
     const persistedTitleRow = history === "replay" && this.state.binding.importTitle
@@ -681,7 +681,9 @@ export class MuxHarnessSession {
       emitOpened();
       if (titleRow) this.emit(titleRow);
       // A lazy-ref adapter may legitimately have no `agent_session` until turn 1: stay active and wait for it.
-      if (!(this.lazySessionRef && this.state.binding.sessionRef === null)) {
+      // A pane-bound adapter whose initial validation failed transiently also stays active until reconcile validates its pane.
+      const deferPaneReader = paneBound && this.state.outcome === "active" && !openValidation.validated;
+      if (!(this.lazySessionRef && this.state.binding.sessionRef === null) && !deferPaneReader) {
         const missingRef = this.adapter.binding === "native-ref" && this.state.binding.sessionRef === null;
         this.freeze(
           "History unavailable",
@@ -693,10 +695,7 @@ export class MuxHarnessSession {
     }
     if (history === "replay") this.approvals.replay();
     if (this.state.outcome === "active" && !paneBound) {
-      try { await this.validateAgent(); }
-      catch (error) {
-        if (!this.isAborted) this.freeze("Input companion unavailable", messageOf(error));
-      }
+      openValidation = await this.validateOnOpen();
     }
     if (this.isAborted) return;
     const clearMuxBind = config.providerOptions?.[MUX_BIND_OPTION] !== undefined && config.providerOptions?.[MUX_BIND_OPTION] !== null;
@@ -708,7 +707,7 @@ export class MuxHarnessSession {
       (!this.paseoAgentId ||
         typeof rawOrigin !== "object" ||
         (rawOrigin as { agentId?: unknown }).agentId !== this.paseoAgentId);
-    const originValue = this.originOptionValue();
+    const originValue = openValidation.validated ? this.originOptionValue() : null;
     const optionsPatch: Record<string, NonNullable<ProviderConfigState["providerOptions"]>[string]> = {};
     if (clearMuxBind) optionsPatch[MUX_BIND_OPTION] = null;
     if (clearMuxWorkspace) optionsPatch[MUX_WORKSPACE_OPTION] = null;
@@ -720,10 +719,10 @@ export class MuxHarnessSession {
     const hasOptionsPatch = Object.keys(optionsPatch).length > 0;
     let optionsPublished = false;
     // Only a validated occupant is asked for its live model/thinking state.
-    if (this.state.outcome === "active") {
+    if (this.state.outcome === "active" && openValidation.validated) {
       optionsPublished = await this.config.initialRead(hasOptionsPatch ? { providerOptions: optionsPatch } : undefined);
       if (this.isAborted) return;
-    } else {
+    } else if (this.state.outcome !== "active") {
       // Readonly sessions do not start `live.start()`, so emit any replayed snapshot usage/metrics now.
       this.publishSnapshotTelemetry(this.state.snapshot);
     }
@@ -736,21 +735,74 @@ export class MuxHarnessSession {
     await this.publishCommands(this.state.binding.cwd || config.cwd);
     if (this.isAborted) return;
     const active = this.state.outcome === "active";
-    if (active) {
+    if (active && openValidation.validated) {
       this.state.connected = true;
+      this.initialValidated = true;
       // Before `session.ready`: Paseo replays what a session emits while opening, but then copies the pending permissions
       // and subscribes a few awaits later, so a card sent right after ready can fall in between and never show.
       // Also before the live loop: it must know whether approvals are on when it first sees a blocked agent.
       await this.approvals.initialPoll();
       if (this.isAborted) return;
+    } else if (active) {
+      this.state.connected = false;
     }
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
     if (active) {
       // Live loop's initial reconcile emits `session.usage` / `session.metrics` after `session.ready`,
       // once Paseo's AgentManager has attached its live subscriber.
-      this.live.start();
+      this.live.start(
+        openValidation.validated
+          ? undefined
+          : { initialDisconnectReason: openValidation.disconnectReason },
+      );
     }
     if (live.length) this.replayLive(live);
+  }
+
+  /**
+   * Run `validateAgent()` during `open()`: only explicit permanent rejections (`InputValidationFreezeError`)
+   * freeze the session read-only; transient backend, timeout, or process-check errors leave it `active` and
+   * disconnected so `LiveSession` retries automatically.
+   */
+  private async validateOnOpen(): Promise<{ validated: boolean; disconnectReason?: string }> {
+    try {
+      const agent = await this.validateAgent();
+      if (agent) return { validated: true };
+      if (!this.isAborted && this.state.outcome === "active") {
+        return { validated: false, disconnectReason: "pane moved during validation" };
+      }
+      return { validated: false };
+    } catch (error) {
+      if (this.isAborted || this.state.outcome !== "active") return { validated: false };
+      if (error instanceof InputValidationFreezeError) {
+        this.freeze(error.title, error.message);
+        return { validated: false };
+      }
+      return { validated: false, disconnectReason: messageOf(error) };
+    }
+  }
+
+  /**
+   * Complete one-time post-validation setup (`config.initialRead` and `muxOrigin` with validated `paneId`)
+   * on the first successful `reconcile()` after an unverified/disconnected `open()`.
+   */
+  async completeInitialValidation(generation: number): Promise<void> {
+    if (
+      this.initialValidated ||
+      !this.current(generation) ||
+      this.state.outcome !== "active" ||
+      !this.state.connected
+    ) {
+      return;
+    }
+    this.initialValidated = true;
+    const originValue = this.originOptionValue();
+    const optionsPatch = originValue !== null ? { [MUX_ORIGIN_OPTION]: originValue } : undefined;
+    const published = await this.config.initialRead(optionsPatch ? { providerOptions: optionsPatch } : undefined);
+    if (!this.current(generation) || this.state.outcome !== "active") return;
+    if (optionsPatch && !published) {
+      this.config.publishProviderOptions(optionsPatch);
+    }
   }
 
   private persistedImportTitleRow(title: { id: string; text: string }): Extract<ProviderEvent, { type: "timeline.item" }> {
@@ -960,6 +1012,9 @@ export class MuxHarnessSession {
       this.live.scheduleConnectivityNotice();
       return null;
     }
+    if (process.foreground_unknown) {
+      throw new BackendError("unavailable", "Could not verify the foreground process in the terminal");
+    }
     if (!pid || !this.adapter.isOccupant(process)) {
       if (stale()) return this.committed;
       this.freeze("The bound agent was replaced", "The foreground process is not the bound harness; input is disabled.");
@@ -1003,33 +1058,38 @@ export class MuxHarnessSession {
       if (!this.current(generation) || this.state.outcome !== "active") return null;
     }
     let identity: { pid: number; instanceId: string; degraded?: { title?: string; description: string } };
-    if (isRemote && procIdentity?.supported && procIdentity.instanceId) {
-      // Lift #26's blanket remote freeze ONLY when the backend supplies a verified remote identity.
-      // Companion-backed adapters (e.g. Pi) still enforce adapter-level constraints with `processIdentity`
-      // without ever reading local `/proc`; non-companion adapters use the remote `instanceId` directly.
-      if (typeof this.adapter.inputCompanionStatus === "function") {
+    try {
+      if (isRemote && procIdentity?.supported && procIdentity.instanceId) {
+        // Lift #26's blanket remote freeze ONLY when the backend supplies a verified remote identity.
+        // Companion-backed adapters (e.g. Pi) still enforce adapter-level constraints with `processIdentity`
+        // without ever reading local `/proc`; non-companion adapters use the remote `instanceId` directly.
+        if (typeof this.adapter.inputCompanionStatus === "function") {
+          identity = await this.adapter.inspectInput(
+            {
+              pid,
+              ref: effectiveRef,
+              pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
+              processIdentity: procIdentity,
+            },
+            this.signal,
+          );
+        } else {
+          identity = { pid: procIdentity.pid ?? pid, instanceId: procIdentity.instanceId };
+        }
+      } else {
         identity = await this.adapter.inspectInput(
           {
             pid,
             ref: effectiveRef,
             pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
-            processIdentity: procIdentity,
+            ...(procIdentity ? { processIdentity: procIdentity } : {}),
           },
           this.signal,
         );
-      } else {
-        identity = { pid: procIdentity.pid ?? pid, instanceId: procIdentity.instanceId };
       }
-    } else {
-      identity = await this.adapter.inspectInput(
-        {
-          pid,
-          ref: effectiveRef,
-          pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
-          ...(procIdentity ? { processIdentity: procIdentity } : {}),
-        },
-        this.signal,
-      );
+    } catch (error) {
+      if (error instanceof InputValidationFreezeError && stale()) return this.committed;
+      throw error;
     }
     if (!this.current(generation) || this.state.outcome !== "active") return null;
     if (identity.pid !== pid || (previous && previous.instanceId !== identity.instanceId)) {
