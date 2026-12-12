@@ -1,21 +1,20 @@
 import { memo, useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { BackendKind } from "../../shared/rpc.js";
 import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
-import { BackendIcon, Badge, HostBadge, IconButton, RowButton } from "./primitives.js";
+import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, IconButton, RowButton } from "./primitives.js";
 import type { Navigation, Styles, Theme } from "./styles.js";
 
 function remoteWorkspaceFootnote(
   remoteMachines: readonly string[],
   isRemote: boolean,
-  backend: BackendKind | null,
+  supportsRemoteHosts: boolean,
   remoteHosts: RemoteHostsState | null | undefined,
 ): { readonly text: string; readonly showCopySetup: boolean } | null {
   if (remoteMachines.length === 0) return null;
-  if ((backend !== "herdr-core" && backend !== "rex") || !remoteHosts?.supported) {
+  if (!supportsRemoteHosts || !remoteHosts?.supported) {
     const machines = remoteMachines.join(", ");
     return {
       text: isRemote
@@ -117,13 +116,15 @@ function remoteWorkspaceFootnote(
 }
 
 /**
- * One backend workspace: its host badge (when multiple hosts or remote), name, backend tag, its panes as rows, and "+"
- * to start something new in it. A workspace with panes on another machine says so in its header and footer.
+ * One overview section: dynamically headed by the active grouping dimension (project name + host/backend summary,
+ * host badge, harness icon + name, backend badge, or activity bucket label), its panes as rows with non-redundant
+ * row badges, optional hidden-terminals toggle, remote host footnote, and "+" when grouped by project.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onShowTerminals }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onShowTerminals }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
+  multiBackend?: boolean;
   canEnablePiInput?: boolean;
   remoteHosts?: RemoteHostsState | null;
   compact: boolean;
@@ -133,48 +134,92 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   onChanged(): void;
   onMore(item: FlatAgent): void;
   onClosePane?(item: FlatAgent): void;
-  onNew(workspaceId: string): void;
+  onNew(workspaceId: string | null): void;
   onShowTerminals(): void;
 }) {
   const copyText = useCopyText();
   const { workspace, items, hiddenTerminals, remoteMachines, hosts } = section;
-  const name = workspaceText(workspace);
-  const backend = backendOf({ backend: workspace.backend, workspaceId: workspace.id });
-  // A workspace with a local pane is badged local, naming its remote machines too: "local, homelab".
+  const groupBy = section.groupBy ?? "project";
+  const title = section.title ?? workspaceText(workspace);
+  const legacyBackend = backendOf({ backend: workspace.backend, workspaceId: workspace.id });
+  const sectionBackends = section.backends ?? (legacyBackend ? [legacyBackend] : []);
+  const supportsRemoteHosts = sectionBackends.some((backend) => backend === "herdr-core" || backend === "rex");
+  // A section with a local pane is badged local, naming its remote machines too: "local, homelab".
   const isRemote = !hosts.includes(LOCAL_HOST);
-  const footnote = remoteWorkspaceFootnote(remoteMachines, isRemote, backend, remoteHosts);
-  const showHost = remoteMachines.length > 0 || multiHost;
+  const footnote = remoteWorkspaceFootnote(remoteMachines, isRemote, supportsRemoteHosts, remoteHosts);
+  const showProjectHost = groupBy === "project" && (remoteMachines.length > 0 || multiHost);
+  const showNew = Boolean(navigation) && groupBy === "project";
+  const targetWorkspaceId = "newWorkspaceId" in section ? (section.newWorkspaceId ?? null) : workspace.id;
+  const showRowProject = groupBy !== "project";
+  const showRowHost =
+    groupBy === "project"
+      ? hosts.length > 1
+      : groupBy !== "host" && (multiHost || hosts.length > 1 || remoteMachines.length > 0);
+  const showRowBackend =
+    groupBy === "project"
+      ? sectionBackends.length > 1
+      : groupBy !== "backend" && (multiBackend || sectionBackends.length > 1);
+  const hideRowHarness = groupBy === "agent";
   const terminals = `${hiddenTerminals} ${hiddenTerminals === 1 ? "terminal" : "terminals"}`;
-  const handleNew = useCallback(() => onNew(workspace.id), [onNew, workspace.id]);
+  const handleNew = useCallback(() => onNew(targetWorkspaceId), [onNew, targetWorkspaceId]);
   const handleCopySetup = useCallback(() => copyText(PASEO_MUX_INSTALL_COMMAND), [copyText]);
+
+  const headerTitle =
+    groupBy === "host" ? (
+      <View style={styles.headerTitleRow} accessibilityRole="header">
+        <HostBadge host={title} remote={isRemote} styles={styles} theme={theme} />
+      </View>
+    ) : groupBy === "agent" ? (
+      <View style={styles.headerTitleRow}>
+        <AgentGroupBadge spec={section.agentBadge ?? null} styles={styles} theme={theme} />
+        <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{title}</Text>
+      </View>
+    ) : groupBy === "backend" ? (
+      <View style={styles.headerTitleRow} accessibilityRole="header">
+        <Badge
+          label={title}
+          icon={section.backendKind ? <BackendIcon backend={section.backendKind} color={theme.colors.foregroundMuted} size={12} /> : undefined}
+          styles={styles}
+        />
+      </View>
+    ) : groupBy === "activity" ? (
+      <View style={styles.headerTitleRow}>
+        <GroupByIcon groupBy="activity" color={theme.colors.foregroundMuted} size={14} />
+        <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{title}</Text>
+      </View>
+    ) : (
+      <View style={styles.headerTitleRow}>
+        {showProjectHost ? (
+          <>
+            <HostBadge host={hosts.join(", ")} remote={isRemote} styles={styles} theme={theme} />
+            <Text style={styles.hostSlash}>/</Text>
+          </>
+        ) : null}
+        <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{title}</Text>
+        {sectionBackends.map((backend) => (
+          <Badge
+            key={backend}
+            label={backendLabel(backend)}
+            size="xs"
+            icon={<BackendIcon backend={backend} color={theme.colors.foregroundMuted} size={11} />}
+            styles={styles}
+            style={{ flexShrink: 0 }}
+          />
+        ))}
+      </View>
+    );
+
   return (
     <View style={styles.section}>
       <View style={styles.sectionHeader}>
-        <View style={styles.headerTitleRow}>
-          {showHost ? (
-            <>
-              <HostBadge host={hosts.join(", ")} remote={isRemote} styles={styles} theme={theme} />
-              <Text style={styles.hostSlash}>/</Text>
-            </>
-          ) : null}
-          <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{name}</Text>
-          {backend ? (
-            <Badge
-              label={backendLabel(backend)}
-              size="xs"
-              icon={<BackendIcon backend={backend} color={theme.colors.foregroundMuted} size={11} />}
-              styles={styles}
-              style={{ flexShrink: 0 }}
-            />
-          ) : null}
-        </View>
-        {navigation ? <IconButton glyph="+" label={`New in ${name}`} onPress={handleNew} styles={styles} /> : null}
+        {headerTitle}
+        {showNew ? <IconButton glyph="+" label={`New in ${title}`} onPress={handleNew} styles={styles} /> : null}
       </View>
       <View style={styles.card}>
-        {items.length === 0 ? (
+        {items.length === 0 && hiddenTerminals === 0 ? (
           <View style={[styles.footnote, styles.row, { borderTopWidth: 0 }]}>
             <Text style={[styles.muted, styles.grow]}>No agents running here.</Text>
-            {navigation ? <RowButton label="Open terminal" accessibilityLabel={`Open a terminal in ${name}`} onPress={handleNew} styles={styles} /> : null}
+            {showNew ? <RowButton label="Open terminal" accessibilityLabel={`Open a terminal in ${title}`} onPress={handleNew} styles={styles} /> : null}
           </View>
         ) : null}
         {items.map((item, index) => (
@@ -183,7 +228,10 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
             item={item}
             skewMs={skewMs}
             first={index === 0}
-            showRowHost={hosts.length > 1}
+            showRowHost={showRowHost}
+            showRowProject={showRowProject}
+            showRowBackend={showRowBackend}
+            hideRowHarness={hideRowHarness}
             canEnablePiInput={canEnablePiInput}
             remoteHosts={remoteHosts}
             compact={compact}

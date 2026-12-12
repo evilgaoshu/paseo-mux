@@ -1,0 +1,478 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  deriveProject,
+  isMeaningfulWorkspaceLabel,
+  projectNameFromPath,
+} from "../client/helpers.js";
+import {
+  DEFAULT_OVERVIEW_SORT,
+  defaultSortDirection,
+  groupedSections,
+  indexOverview,
+  LOCAL_HOST,
+  matchesQuery,
+  OVERVIEW_GROUP_OPTIONS,
+  paneSections,
+  type OverviewGroupBy,
+  type OverviewSort,
+} from "../client/view.js";
+import { overviewAgentSchema, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
+
+vi.mock("react", async () => {
+  const actual = await vi.importActual<typeof import("react")>("react");
+  return {
+    ...actual,
+    useCallback: <T,>(fn: T) => fn,
+    useMemo: <T,>(fn: () => T) => fn(),
+  };
+});
+
+vi.mock("react-native", () => ({
+  Platform: { OS: "ios", select: <T,>(spec: { ios?: T; default?: T }) => spec.ios ?? spec.default },
+  Pressable: "Pressable",
+  Text: "Text",
+  View: "View",
+}));
+
+const ModalContent = ({ children }: { children?: unknown }) => children;
+const Modal = Object.assign(
+  ({ children }: { children?: unknown }) => children,
+  { Content: ModalContent },
+);
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
+  Modal,
+  ProviderIcon: undefined,
+}));
+
+function agent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
+  return overviewAgentSchema.parse({
+    terminalId: id,
+    paneId: `p-${id}`,
+    name: null,
+    title: id,
+    kind: "claude",
+    harness: "Claude Code",
+    provider: "mux-claude",
+    status: "idle",
+    cwd: "/Users/yue/Repo/paseo-mux",
+    paseoAgentId: null,
+    attachCommand: "hc attach",
+    attach: null,
+    inputReady: true,
+    canRestart: false,
+    ...extra,
+  });
+}
+
+function plain(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
+  return agent(id, {
+    kind: null,
+    harness: null,
+    provider: null,
+    status: "unknown",
+    title: null,
+    plain: true,
+    isShell: true,
+    program: "zsh",
+    ...extra,
+  });
+}
+
+function tab(number: number, label: string, agents: OverviewAgent[]) {
+  return { tabId: `tab-${number}-${label}`, number, label, focused: false, status: "idle" as const, agents };
+}
+
+function ws(
+  workspaceId: string,
+  number: number,
+  label: string,
+  tabs: ReturnType<typeof tab>[],
+  extra: Partial<OverviewWorkspace> = {},
+): OverviewWorkspace {
+  return {
+    workspaceId,
+    number,
+    label,
+    focused: false,
+    cwd: null,
+    status: "idle",
+    tabs,
+    ...extra,
+  };
+}
+
+const ids = (items: readonly { agent: OverviewAgent }[]) => items.map((x) => x.agent.terminalId);
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("project name derivation and worktree normalization", () => {
+  it("distinguishes meaningful explicit workspace labels from generic/default/numeric/hash labels", () => {
+    expect(isMeaningfulWorkspaceLabel("paseo-mux")).toBe(true);
+    expect(isMeaningfulWorkspaceLabel("  My App  ")).toBe(true);
+    expect(isMeaningfulWorkspaceLabel("ws-1")).toBe(true);
+
+    expect(isMeaningfulWorkspaceLabel("")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("   ")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("default")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("Default")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("DEFAULT")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("0")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("12")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("sp0123456789abcdef")).toBe(false);
+    expect(isMeaningfulWorkspaceLabel("hc:ws:sp0123456789abcdef")).toBe(false);
+  });
+
+  it("extracts repo names from normal paths, trailing slashes, Windows backslashes, and .worktrees paths", () => {
+    expect(projectNameFromPath("/Users/yue/Repo/paseo-mux")).toBe("paseo-mux");
+    expect(projectNameFromPath("/Users/yue/Repo/paseo-mux///")).toBe("paseo-mux");
+    expect(projectNameFromPath("C:\\Users\\yue\\Repo\\paseo-mux\\")).toBe("paseo-mux");
+
+    expect(projectNameFromPath("/Users/yue/Repo/paseo-mux/.worktrees/fix-xxx")).toBe("paseo-mux");
+    expect(projectNameFromPath("/Users/yue/Repo/paseo-mux/.worktrees/fix-xxx/plugin/client/")).toBe("paseo-mux");
+    expect(projectNameFromPath("C:\\Users\\yue\\Repo\\paseo-mux\\.worktrees\\feat-sort\\plugin")).toBe("paseo-mux");
+    expect(projectNameFromPath("/Users/yue/Repo/quipu/.WORKTREES/sub/.worktrees/nested")).toBe("quipu");
+
+    expect(projectNameFromPath(null)).toBeNull();
+    expect(projectNameFromPath("")).toBeNull();
+    expect(projectNameFromPath("   ")).toBeNull();
+    expect(projectNameFromPath("/")).toBeNull();
+    expect(projectNameFromPath("///")).toBeNull();
+    expect(projectNameFromPath("\\")).toBeNull();
+    expect(projectNameFromPath("C:\\")).toBeNull();
+    expect(projectNameFromPath("C:/.worktrees/foo")).toBeNull();
+    expect(projectNameFromPath("/.worktrees/foo")).toBeNull();
+    expect(projectNameFromPath("/tmp/sp0123456789abcdef")).toBeNull();
+    expect(projectNameFromPath(".")).toBeNull();
+    expect(projectNameFromPath("..")).toBeNull();
+  });
+
+  it("applies Rule 1 (explicit workspace label -> agent.cwd -> workspace.cwd -> fallback)", () => {
+    expect(deriveProject({ number: 1, label: "paseo-mux", cwd: "/other/dir" }, "/Users/yue/Repo/different")).toEqual({
+      key: "named:paseo-mux",
+      name: "paseo-mux",
+      isFallback: false,
+    });
+    expect(deriveProject({ number: 0, label: "default", cwd: "/Users/yue/Repo/fallback-repo" }, "/Users/yue/Repo/paseo-mux/.worktrees/fix-1")).toEqual({
+      key: "named:paseo-mux",
+      name: "paseo-mux",
+      isFallback: false,
+    });
+    expect(deriveProject({ number: 0, label: "0", cwd: "/Users/yue/Repo/quipu/.worktrees/pr-2" }, null)).toEqual({
+      key: "named:quipu",
+      name: "quipu",
+      isFallback: false,
+    });
+    expect(deriveProject({ number: 0, label: "default", cwd: "/" }, "/")).toEqual({
+      key: "fallback:default",
+      name: "default",
+      isFallback: true,
+    });
+    expect(deriveProject({ number: 2, label: "2", cwd: null }, null)).toEqual({
+      key: "fallback:workspace 2",
+      name: "workspace 2",
+      isFallback: true,
+    });
+    expect(deriveProject({ number: 3, label: "sp0123456789abcdef", cwd: null }, null)).toEqual({
+      key: "fallback:workspace 3",
+      name: "workspace 3",
+      isFallback: true,
+    });
+  });
+});
+
+describe("dynamic Scheme A grouping and sorting", () => {
+  const NOW = Date.parse("2026-12-12T12:00:00Z");
+  const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+
+  it("groups by project A->Z / Z->A, merges duplicate explicit names, splits generic workspaces by cwd/worktree, and keeps fallbacks last", () => {
+    const workspaces: OverviewWorkspace[] = [
+      // Two separate workspaces sharing explicit project name "paseo-mux" across backends -> merge!
+      ws("hc:ws:1", 1, "paseo-mux", [
+        tab(1, "t", [
+          agent("hc:a1", { backend: "herdr-core", title: "Local work", status: "working", lastActivityAt: ago(5) }),
+          plain("hc:sh1", { backend: "herdr-core" }),
+        ]),
+      ], { backend: "herdr-core", cwd: "/Users/yue/Repo/paseo-mux" }),
+      ws("tmux:ws:2", 2, "paseo-mux", [
+        tab(1, "t", [
+          agent("tmux:%1", { backend: "tmux", title: "Urgent approval", status: "blocked", lastActivityAt: ago(20) }),
+        ]),
+      ], { backend: "tmux", cwd: "/Users/yue/Repo/paseo-mux" }),
+      // Generic "default" workspace with panes in worktree of paseo-mux, another repo "alpha", and one with no cwd (fallback).
+      ws("hc:ws:3", 3, "default", [
+        tab(1, "t", [
+          agent("hc:wt1", { backend: "herdr-core", title: "Worktree fix", status: "idle", cwd: "/Users/yue/Repo/paseo-mux/.worktrees/feat-sort/plugin", lastActivityAt: ago(2) }),
+          agent("hc:alpha", { backend: "herdr-core", title: "Alpha task", status: "idle", cwd: "/Users/yue/Repo/alpha/" }),
+          agent("hc:unrooted", { backend: "herdr-core", title: "Root task", status: "idle", cwd: "/" }),
+        ]),
+      ], { backend: "herdr-core", cwd: null }),
+      // Empty workspace with explicit name "zebra" -> visible in project mode under `all`.
+      ws("hc:ws:4", 4, "zebra", [], { backend: "herdr-core", cwd: "/Users/yue/Repo/zebra" }),
+    ];
+
+    const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "project", dir: "asc" });
+    expect(asc.map((s) => s.title)).toEqual(["alpha", "paseo-mux", "zebra", "default"]);
+    expect(asc.map((s) => s.key)).toEqual([
+      "project:named:alpha",
+      "project:named:paseo-mux",
+      "project:named:zebra",
+      "project:fallback:default",
+    ]);
+
+    // Merged paseo-mux section: 3 agents sorted by urgency (blocked -> working -> idle), 1 hidden terminal, both backends, ambiguous local workspaces -> newWorkspaceId null.
+    const paseo = asc[1]!;
+    expect(ids(paseo.items)).toEqual(["tmux:%1", "hc:a1", "hc:wt1"]);
+    expect(paseo.hiddenTerminals).toBe(1);
+    expect(paseo.backends).toEqual(["herdr-core", "tmux"]);
+    expect(paseo.newWorkspaceId).toBeNull();
+
+    // Single-workspace projects expose their workspace id for "+".
+    expect(asc[0]!.newWorkspaceId).toBe("hc:ws:3");
+    expect(asc[2]!.items).toEqual([]);
+    expect(asc[2]!.newWorkspaceId).toBe("hc:ws:4");
+
+    // Descending keeps named projects Z->A and fallback "default" last.
+    const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "project", dir: "desc" });
+    expect(desc.map((s) => s.title)).toEqual(["zebra", "paseo-mux", "alpha", "default"]);
+
+    // Search matches derived project name even for a pane inside a "default" workspace.
+    const index = indexOverview(workspaces);
+    const alphaPane = index.items.find((i) => i.agent.terminalId === "hc:alpha")!;
+    expect(matchesQuery(alphaPane, "alpha")).toBe(true);
+    expect(groupedSections(workspaces, "all", "alpha", "all", "all", DEFAULT_OVERVIEW_SORT).map((s) => s.title)).toEqual(["alpha"]);
+  });
+
+  it("groups by host (local first then remotes A->Z in asc; remotes Z->A then local in desc) and omits empty workspaces", () => {
+    const workspaces: OverviewWorkspace[] = [
+      ws("hc:ws:1", 1, "work", [
+        tab(1, "t", [
+          agent("hc:sgcc/t1", { title: "SGCC job" }),
+          agent("hc:t2", { title: "Local job" }),
+          agent("hc:homelab/t3", { title: "Homelab job" }),
+        ]),
+      ], { backend: "herdr-core" }),
+      ws("hc:ws:empty", 2, "empty-local", [], { backend: "herdr-core" }),
+    ];
+
+    const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "host", dir: "asc" });
+    expect(asc.map((s) => [s.title, s.key, s.newWorkspaceId, ids(s.items)])).toEqual([
+      [LOCAL_HOST, "host:local", null, ["hc:t2"]],
+      ["homelab", "host:homelab", null, ["hc:homelab/t3"]],
+      ["sgcc", "host:sgcc", null, ["hc:sgcc/t1"]],
+    ]);
+
+    const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "host", dir: "desc" });
+    expect(desc.map((s) => s.title)).toEqual(["sgcc", "homelab", LOCAL_HOST]);
+  });
+
+  it("groups by agent harness (Antigravity, Claude Code, Codex, Pi, generics, Terminals last) and collapses plain terminals when agents exist", () => {
+    const workspaces: OverviewWorkspace[] = [
+      ws("hc:ws:1", 1, "repo", [
+        tab(1, "t", [
+          agent("t-pi", { kind: "pi", harness: "Pi", provider: "mux-pi" }),
+          agent("t-codex", { kind: "codex", harness: "Codex", provider: "mux-codex" }),
+          agent("t-claude", { kind: "claude", harness: "Claude Code", provider: "mux-claude" }),
+          agent("t-agy", { kind: "agy", harness: "Antigravity", provider: "mux-agy" }),
+          agent("t-opencode", { kind: "opencode", harness: null, provider: "mux-generic" }),
+          agent("t-gemini", { kind: "Gemini", harness: null, provider: "mux-generic" }),
+          plain("t-zsh"),
+          plain("t-vim", { isShell: false, program: "vim" }),
+        ]),
+      ], { backend: "herdr-core" }),
+    ];
+
+    const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "agent", dir: "asc" });
+    expect(asc.map((s) => s.title)).toEqual(["Antigravity", "Claude Code", "Codex", "Pi", "Gemini", "opencode", "Terminals"]);
+    expect(asc.at(-1)).toMatchObject({ title: "Terminals", items: [], hiddenTerminals: 2, agentBadge: null, newWorkspaceId: null });
+
+    const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "agent", dir: "desc" });
+    expect(desc.map((s) => s.title)).toEqual(["opencode", "Gemini", "Pi", "Codex", "Claude Code", "Antigravity", "Terminals"]);
+
+    // Under `terminals` filter, Terminals expands directly with both plain panes.
+    const termOnly = groupedSections(workspaces, "terminals", "", "all", "all", { by: "agent", dir: "asc" });
+    expect(termOnly.map((s) => [s.title, ids(s.items), s.hiddenTerminals])).toEqual([["Terminals", ["t-vim", "t-zsh"], 0]]);
+
+    // When an overview has ONLY plain terminals (no agents anywhere), `all` expands Terminals so screen is not blank.
+    const shellsOnly = [ws("hc:ws:1", 1, "shells", [tab(1, "t", [plain("t-zsh")])])];
+    expect(groupedSections(shellsOnly, "all", "", "all", "all", { by: "agent", dir: "asc" }).map((s) => [s.title, ids(s.items)])).toEqual([
+      ["Terminals", ["t-zsh"]],
+    ]);
+  });
+
+  it("groups by backend in canonical order (herdr-core, Rex, tmux) and reverses in desc", () => {
+    const workspaces: OverviewWorkspace[] = [
+      ws("tmux:ws:1", 1, "a", [tab(1, "t", [agent("tmux:%1", { backend: "tmux" })])], { backend: "tmux" }),
+      ws("rex:ws:2", 2, "b", [tab(1, "t", [agent("rex:b1", { backend: "rex" })])], { backend: "rex" }),
+      ws("hc:ws:3", 3, "c", [tab(1, "t", [agent("hc:t1", { backend: "herdr-core" })])], { backend: "herdr-core" }),
+    ];
+
+    const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "backend", dir: "asc" });
+    expect(asc.map((s) => [s.title, s.backendKind])).toEqual([
+      ["herdr-core", "herdr-core"],
+      ["Rex", "rex"],
+      ["tmux", "tmux"],
+    ]);
+
+    const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "backend", dir: "desc" });
+    expect(desc.map((s) => s.title)).toEqual(["tmux", "Rex", "herdr-core"]);
+  });
+
+  it("groups by activity recency deterministically without Date.now() (newest first by default, no-activity last)", () => {
+    expect(defaultSortDirection("activity")).toBe("desc");
+    expect(defaultSortDirection("project")).toBe("asc");
+
+    const workspaces: OverviewWorkspace[] = [
+      ws("hc:ws:1", 1, "repo", [
+        tab(1, "t", [
+          agent("a-earlier", { status: "idle", lastActivityAt: ago(60 * 36) }),
+          agent("a-today", { status: "idle", lastActivityAt: ago(60 * 5) }),
+          agent("a-hour", { status: "idle", lastActivityAt: ago(40) }),
+          agent("a-recent", { status: "idle", lastActivityAt: ago(3) }),
+          agent("a-working-notime", { status: "working", lastActivityAt: null }),
+          agent("a-notime", { status: "idle", lastActivityAt: null }),
+          plain("p-shell", { lastActivityAt: null }),
+        ]),
+      ], { backend: "herdr-core" }),
+    ];
+
+    // System clock jumps 5 years into the future -> grouping with referenceNowMs is 100% unaffected!
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2031-06-01T00:00:00Z"));
+
+    const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "activity" }, { referenceNowMs: NOW });
+    expect(desc.map((s) => [s.title, ids(s.items), s.hiddenTerminals])).toEqual([
+      ["Active now", ["a-recent", "a-working-notime"], 0],
+      ["Last hour", ["a-hour"], 0],
+      ["Today", ["a-today"], 0],
+      ["Earlier", ["a-earlier"], 0],
+      ["No recent activity", ["a-notime"], 1],
+    ]);
+
+    const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "activity", dir: "asc" }, { referenceNowMs: NOW });
+    expect(asc.map((s) => s.title)).toEqual(["Earlier", "Today", "Last hour", "Active now", "No recent activity"]);
+
+    // Even when referenceNowMs is omitted, derives deterministically from max pane activity timestamp (never Date.now()).
+    const inferred = paneSections(workspaces, "all", "", "all", "all", { by: "activity" });
+    expect(inferred.map((s) => s.title)).toEqual(["Active now", "Last hour", "Today", "Earlier", "No recent activity"]);
+  });
+
+  it("orders rows inside a group by status urgency -> lastActivityAt desc -> title -> mux order", () => {
+    const workspaces: OverviewWorkspace[] = [
+      ws("hc:ws:1", 1, "paseo-mux", [
+        tab(1, "t", [
+          agent("idle-old", { status: "idle", title: "Zeta", lastActivityAt: ago(60) }),
+          agent("idle-new", { status: "idle", title: "Alpha", lastActivityAt: ago(10) }),
+          agent("working-1", { status: "working", title: "Build", lastActivityAt: ago(30) }),
+          agent("finished-1", { status: "done", finishedUnseen: true, title: "Done unseen", lastActivityAt: ago(50) }),
+          agent("blocked-1", { status: "blocked", title: "Needs input", lastActivityAt: ago(90) }),
+          agent("unknown-1", { status: "unknown", title: "Mystery", lastActivityAt: ago(1) }),
+        ]),
+      ]),
+    ];
+
+    const sections = groupedSections(workspaces, "all", "", "all", "all", { by: "project", dir: "asc" });
+    expect(ids(sections[0]!.items)).toEqual([
+      "blocked-1",
+      "finished-1",
+      "working-1",
+      "idle-new",
+      "idle-old",
+      "unknown-1",
+    ]);
+  });
+});
+
+interface ElementNode {
+  type: unknown;
+  props?: Record<string, unknown>;
+}
+
+function collectElements(node: unknown, predicate: (el: ElementNode) => boolean, out: ElementNode[] = []): ElementNode[] {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, predicate, out);
+    return out;
+  }
+  const el = node as ElementNode;
+  if ("type" in el) {
+    if (predicate(el)) out.push(el);
+    if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+  }
+  return out;
+}
+
+describe("SortSheet Paseo-native picker", () => {
+  const theme = {
+    colors: {
+      surface0: "#181B1A",
+      surface1: "#1E2120",
+      surface2: "#272A29",
+      border: "#252B2A",
+      foreground: "#fafafa",
+      foregroundMuted: "#A1A5A4",
+      accent: "#20744A",
+      accentForeground: "#ffffff",
+      statusSuccess: "#6cb17b",
+      statusWarning: "#c09664",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  async function renderSortSheet(sort: OverviewSort, onChange = vi.fn(), onClose = vi.fn()) {
+    const modPath = "../client/ui/sort-sheet.js";
+    const stylesPath = "../client/ui/styles.js";
+    const [{ SortSheet }, { useStyles }] = await Promise.all([
+      import(modPath) as Promise<{ SortSheet: (props: Record<string, unknown>) => unknown }>,
+      import(stylesPath) as Promise<{ useStyles: (t: typeof theme, compact: boolean) => Record<string, unknown> }>,
+    ]);
+    // biome-ignore lint/correctness/useHookAtTopLevel: invoked directly in unit test outside React.
+    const styles = useStyles(theme, true);
+    const tree = SortSheet({ open: true, sort, onChange, onClose, theme, styles });
+    return { tree, onChange, onClose };
+  }
+
+  it("lists all 5 dimensions, switches to a new dimension with its default direction, and toggles direction when tapping the active dimension", async () => {
+    const { tree, onChange, onClose } = await renderSortSheet({ by: "project", dir: "asc" });
+    const radios = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
+    expect(radios).toHaveLength(OVERVIEW_GROUP_OPTIONS.length);
+    expect(radios[0]!.props?.accessibilityState).toEqual({ checked: true });
+    expect(radios[4]!.props?.accessibilityState).toEqual({ checked: false });
+
+    // Tapping Activity switches to activity with its default direction ("desc" = newest first) and closes.
+    (radios[4]!.props!.onPress as () => void)();
+    expect(onChange).toHaveBeenCalledWith({ by: "activity", dir: "desc" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Tapping the already-selected Project option flips asc -> desc and closes.
+    onChange.mockClear();
+    onClose.mockClear();
+    (radios[0]!.props!.onPress as () => void)();
+    expect(onChange).toHaveBeenCalledWith({ by: "project", dir: "desc" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders contextual Order chips inside an aligned tablist/tab role and updates sort direction directly", async () => {
+    const checkDimension = async (by: OverviewGroupBy, expectedLabels: [string, string], clickIndex: number, expectedDir: "asc" | "desc") => {
+      const { tree, onChange, onClose } = await renderSortSheet({ by, dir: defaultSortDirection(by) });
+      const orderGroup = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityLabel === "Order")[0];
+      expect(orderGroup).toBeDefined();
+      expect(orderGroup!.props?.accessibilityRole).toBe("tablist");
+      const chips = collectElements(orderGroup, (el) => typeof el.type === "function" && (el.type as { name?: string }).name === "Chip");
+      expect(chips.map((c) => c.props?.label)).toEqual(expectedLabels);
+      for (const chip of chips) {
+        expect(chip.props?.accessibilityRole).toBe("tab");
+      }
+      (chips[clickIndex]!.props!.onPress as () => void)();
+      expect(onChange).toHaveBeenCalledWith({ by, dir: expectedDir });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    };
+
+    await checkDimension("project", ["A → Z", "Z → A"], 1, "desc");
+    await checkDimension("host", ["Local first (A → Z)", "Remote first (Z → A)"], 1, "desc");
+    await checkDimension("activity", ["Newest first", "Oldest first"], 1, "asc");
+  });
+});

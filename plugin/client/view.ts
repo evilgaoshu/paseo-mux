@@ -1,13 +1,68 @@
-import { agentLabel, backendOf, isFinishedUnseen, remoteHostOf, paneText, tabText, workspaceText } from "./helpers.js";
+import {
+  agentLabel,
+  backendLabel,
+  backendOf,
+  deriveProject,
+  harnessBadgeSpec,
+  isFinishedUnseen,
+  paneText,
+  remoteHostOf,
+  tabText,
+  workspaceText,
+  type DerivedProject,
+  type HarnessBadgeSpec,
+} from "./helpers.js";
 import { clockTextMs } from "./time.js";
 import type { RemoteHostResolution } from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
 /**
  * What the Mux screen shows, as pure functions of the overview: the panes flattened with their place, the filter chips and
- * their counts, the search, and the workspace sections. Nothing here reads the clock, so rows only move when new data
- * arrives, never on a timer tick, and they keep the backend's own order (workspace, tab, pane) so they stay where you saw them.
+ * their counts, the search, and the workspace / dynamic sections. Nothing here reads `Date.now()`, so rows only move when
+ * new data arrives or the user changes the sort/group mode, never on a timer tick.
  */
+
+export type OverviewGroupBy = "project" | "host" | "agent" | "backend" | "activity";
+export type SortDirection = "asc" | "desc";
+
+export interface OverviewSort {
+  by: OverviewGroupBy;
+  dir: SortDirection;
+}
+
+export interface OverviewGroupOption {
+  id: OverviewGroupBy;
+  label: string;
+  description: string;
+  defaultDir: SortDirection;
+  ascLabel: string;
+  descLabel: string;
+}
+
+export const OVERVIEW_GROUP_OPTIONS: readonly OverviewGroupOption[] = [
+  { id: "project", label: "Project", description: "Workspace or repo folder", defaultDir: "asc", ascLabel: "A → Z", descLabel: "Z → A" },
+  { id: "host", label: "Host", description: "Local machine and remote peers", defaultDir: "asc", ascLabel: "Local first (A → Z)", descLabel: "Remote first (Z → A)" },
+  { id: "agent", label: "Agent", description: "Harness or terminal", defaultDir: "asc", ascLabel: "A → Z", descLabel: "Z → A" },
+  { id: "backend", label: "Backend", description: "herdr-core, Rex, tmux", defaultDir: "asc", ascLabel: "Default order", descLabel: "Reverse order" },
+  { id: "activity", label: "Activity", description: "Recency of last activity", defaultDir: "desc", ascLabel: "Oldest first", descLabel: "Newest first" },
+];
+
+export const DEFAULT_OVERVIEW_SORT: OverviewSort = { by: "project", dir: "asc" };
+
+export function overviewGroupOption(by: OverviewGroupBy): OverviewGroupOption {
+  return OVERVIEW_GROUP_OPTIONS.find((option) => option.id === by) ?? OVERVIEW_GROUP_OPTIONS[0]!;
+}
+
+export function defaultSortDirection(by: OverviewGroupBy): SortDirection {
+  return overviewGroupOption(by).defaultDir;
+}
+
+/** Deterministic ISO timestamp parser (returns null for missing or invalid strings; never reads `Date.now()`). */
+export function parseTimestampMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? null : parsed;
+}
 
 export interface FlatAgent {
   agent: OverviewAgent;
@@ -145,13 +200,14 @@ export function matchesBackend(
   return backendFilter === "all" || paneBackend(agent, workspace) === backendFilter;
 }
 
-/** Case-insensitive match on what a row shows or could be looked up by: names, host, backend, place, harness, program, folder, pane id. */
+/** Case-insensitive match on what a row shows or could be looked up by: names, project, host, backend, place, harness, program, folder, pane id. */
 export function matchesQuery(item: FlatAgent, query: string): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   const { agent } = item;
   return [
     workspaceText(item.workspace),
+    deriveProject(item.workspace, agent.cwd).name,
     paneHost(agent),
     paneBackend(agent, item.workspace) ?? "",
     tabText(item.tab),
@@ -166,13 +222,27 @@ export function matchesQuery(item: FlatAgent, query: string): boolean {
 }
 
 export interface PaneSection {
+  /** Stable unique list key for this section (optional on legacy manually-constructed sections, falling back to `workspace.id`). */
+  key?: string;
+  /** Active grouping dimension that created this section (omitted on legacy workspace-only sections, which render as `"project"`). */
+  groupBy?: OverviewGroupBy;
+  /** Display title for the section header (project name, host name, harness name, backend label, or activity bucket label). */
+  title?: string;
   workspace: FlatAgent["workspace"];
+  /** Target workspace id for the section header's "+" button, or null when ambiguous / omitted (non-project dimensions). */
+  newWorkspaceId?: string | null;
+  /** Distinct backends present in this section, in canonical order (`herdr-core`, `rex`, `tmux`). */
+  backends?: BackendKind[];
+  /** Representative harness badge metadata when `groupBy === "agent"` (null for plain `Terminals`). */
+  agentBadge?: HarnessBadgeSpec | null;
+  /** Backend represented by this section when `groupBy === "backend"` (null if unknown). */
+  backendKind?: BackendKind | null;
   items: FlatAgent[];
-  /** Plain panes in this workspace that the `all` filter hides; shown as a count so an all-terminal workspace isn't blank. */
+  /** Plain panes in this section that the `all` filter hides; shown as a count so an all-terminal section isn't blank. */
   hiddenTerminals: number;
-  /** Machines that this workspace's remote `herdr-core` panes run on, including panes the filter hides. */
+  /** Machines that this section's remote `herdr-core` / `rex` panes run on, including panes the filter hides. */
   remoteMachines: string[];
-  /** Distinct hosts represented by this workspace's panes (`"local"` when empty or local-only). */
+  /** Distinct hosts represented by this section's panes (`"local"` when empty or local-only). */
   hosts: string[];
 }
 
@@ -249,17 +319,21 @@ export function availableBackends(workspaces: readonly OverviewWorkspace[], back
   return BACKEND_FILTERS.map((entry) => entry.id).filter((backend) => enabled[backend] || present.has(backend));
 }
 
-/** One pane with what the filters test, worked out once per overview. */
+/** One pane with what the filters and dynamic grouping test, worked out once per overview. */
 export interface IndexedPane {
   item: FlatAgent;
   host: string;
   backend: BackendKind | null;
   bucket: PaneFilter | null;
+  project: DerivedProject;
+  activityMs: number | null;
+  agentBadge: HarnessBadgeSpec | null;
 }
 
 /** One workspace with its panes in the backend's order and what its section header and the filters need. */
 export interface IndexedWorkspace {
   workspace: FlatAgent["workspace"];
+  project: DerivedProject;
   panes: IndexedPane[];
   remoteMachines: string[];
   hosts: string[];
@@ -270,8 +344,8 @@ export interface IndexedWorkspace {
 
 /**
  * The overview flattened, sorted and grouped once per data change, in section order: workspaces with a local pane above
- * purely remote ones, then by backend number. `paneSectionsOf` and `chipCounts` only filter it, so a refetch, a chip tap
- * or a keystroke never re-flattens, re-sorts or re-groups the panes.
+ * purely remote ones, then by backend number. `paneSectionsOf`, `groupedSectionsOf` and `chipCounts` only filter/group
+ * it, so a refetch, a chip tap or a keystroke never re-flattens or re-parses the panes.
  */
 export interface OverviewIndex {
   workspaces: IndexedWorkspace[];
@@ -283,25 +357,37 @@ export function indexOverview(workspaces: readonly OverviewWorkspace[]): Overvie
   const items = flattenOverview(workspaces);
   const byWorkspace = new Map<string, IndexedPane[]>();
   for (const item of [...items].sort(compareMuxOrder)) {
-    const pane: IndexedPane = { item, host: paneHost(item.agent), backend: paneBackend(item.agent, item.workspace), bucket: bucketOf(item.agent) };
+    const pane: IndexedPane = {
+      item,
+      host: paneHost(item.agent),
+      backend: paneBackend(item.agent, item.workspace),
+      bucket: bucketOf(item.agent),
+      project: deriveProject(item.workspace, item.agent.cwd),
+      activityMs: parseTimestampMs(item.agent.lastActivityAt),
+      agentBadge: harnessBadgeSpec(item.agent),
+    };
     const own = byWorkspace.get(item.workspace.id);
     if (own) own.push(pane);
     else byWorkspace.set(item.workspace.id, [pane]);
   }
-  const indexed = workspaces.map((workspace): IndexedWorkspace => ({
-    workspace: {
+  const indexed = workspaces.map((workspace): IndexedWorkspace => {
+    const ws = {
       id: workspace.workspaceId,
       number: workspace.number,
       label: workspace.label,
       cwd: workspace.cwd,
       ...(workspace.backend ? { backend: workspace.backend } : {}),
-    },
-    panes: byWorkspace.get(workspace.workspaceId) ?? [],
-    remoteMachines: workspaceMachines(workspace),
-    hosts: workspaceHosts(workspace),
-    backends: workspaceBackends(workspace),
-    isEmpty: workspace.tabs.every((tab) => tab.agents.length === 0),
-  }));
+    };
+    return {
+      workspace: ws,
+      project: deriveProject(ws, null),
+      panes: byWorkspace.get(workspace.workspaceId) ?? [],
+      remoteMachines: workspaceMachines(workspace),
+      hosts: workspaceHosts(workspace),
+      backends: workspaceBackends(workspace),
+      isEmpty: workspace.tabs.every((tab) => tab.agents.length === 0),
+    };
+  });
   indexed.sort((a, b) => Number(!a.hosts.includes(LOCAL_HOST)) - Number(!b.hosts.includes(LOCAL_HOST)) || a.workspace.number - b.workspace.number);
   return { workspaces: indexed, items };
 }
@@ -315,11 +401,397 @@ function inBucket(pane: IndexedPane, filter: PaneFilter): boolean {
   return filter === "all" ? !pane.item.agent.plain : pane.bucket === filter;
 }
 
+export interface GroupSectionsOptions {
+  /** Reference timestamp (ms) for activity recency buckets (derived from `serverNow` / `dataUpdatedAt`; never `Date.now()` on ticks). */
+  referenceNowMs?: number;
+}
+
+const ACTIVITY_NOW_MS = 15 * 60_000;
+const ACTIVITY_HOUR_MS = 60 * 60_000;
+const ACTIVITY_TODAY_MS = 24 * 60 * 60_000;
+
+const BACKEND_RANK: Record<BackendKind, number> = { "herdr-core": 0, rex: 1, tmux: 2 };
+const KNOWN_AGENT_LABELS: Record<"agy" | "claude" | "codex" | "pi", string> = {
+  agy: "Antigravity",
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "Pi",
+};
+
+function compareText(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }) || a.localeCompare(b);
+}
+
+/** Status urgency rank for secondary ordering inside dynamic groups: blocked -> finished -> working -> idle/done -> unknown -> plain. */
+function statusUrgencyRank(pane: IndexedPane): number {
+  const { agent } = pane.item;
+  if (agent.plain) return 5;
+  if (agent.status === "blocked") return 0;
+  if (isFinishedUnseen(agent)) return 1;
+  if (agent.status === "working") return 2;
+  if (agent.status === "idle" || agent.status === "done") return 3;
+  return 4;
+}
+
+/** Compare two optional activity timestamps, always placing missing timestamps last. */
+function compareActivityMs(aMs: number | null, bMs: number | null, dir: SortDirection): number {
+  if (aMs === null && bMs === null) return 0;
+  if (aMs === null) return 1;
+  if (bMs === null) return -1;
+  return dir === "desc" ? bMs - aMs : aMs - bMs;
+}
+
+function compareGroupPanes(a: IndexedPane, b: IndexedPane, by: OverviewGroupBy, dir: SortDirection): number {
+  if (by === "activity") {
+    return (
+      compareActivityMs(a.activityMs, b.activityMs, dir) ||
+      statusUrgencyRank(a) - statusUrgencyRank(b) ||
+      compareText(agentLabel(a.item.agent), agentLabel(b.item.agent)) ||
+      compareMuxOrder(a.item, b.item)
+    );
+  }
+  return (
+    statusUrgencyRank(a) - statusUrgencyRank(b) ||
+    compareActivityMs(a.activityMs, b.activityMs, "desc") ||
+    compareText(agentLabel(a.item.agent), agentLabel(b.item.agent)) ||
+    compareMuxOrder(a.item, b.item)
+  );
+}
+
+interface GroupDescriptor {
+  key: string;
+  title: string;
+  /** Primary ordering tier; groups with `alwaysLast` remain at the bottom in both asc and desc. */
+  tier: number;
+  alwaysLast: boolean;
+  /** Secondary sort string (for alphabetical dimensions). */
+  sortText: string;
+  /** Numeric rank within tier (for canonical backend/activity dimensions). */
+  sortRank: number;
+  agentBadge?: HarnessBadgeSpec | null;
+  backendKind?: BackendKind | null;
+}
+
+function groupDescriptorForPane(pane: IndexedPane, by: OverviewGroupBy, referenceNowMs: number): GroupDescriptor {
+  switch (by) {
+    case "project":
+      return {
+        key: pane.project.key,
+        title: pane.project.name,
+        tier: pane.project.isFallback ? 1 : 0,
+        alwaysLast: pane.project.isFallback,
+        sortText: pane.project.name,
+        sortRank: pane.project.isFallback ? pane.item.workspace.number : 0,
+      };
+    case "host": {
+      const isLocal = pane.host === LOCAL_HOST;
+      return {
+        key: pane.host,
+        title: pane.host,
+        tier: isLocal ? 0 : 1,
+        alwaysLast: false,
+        sortText: pane.host,
+        sortRank: isLocal ? 0 : 1,
+      };
+    }
+    case "agent": {
+      if (pane.item.agent.plain || !pane.agentBadge) {
+        return {
+          key: "plain",
+          title: "Terminals",
+          tier: 2,
+          alwaysLast: true,
+          sortText: "Terminals",
+          sortRank: 2,
+          agentBadge: null,
+        };
+      }
+      if (pane.agentBadge.id !== "generic") {
+        const label = KNOWN_AGENT_LABELS[pane.agentBadge.id];
+        return {
+          key: `known:${pane.agentBadge.id}`,
+          title: label,
+          tier: 0,
+          alwaysLast: false,
+          sortText: label,
+          sortRank: 0,
+          agentBadge: { ...pane.agentBadge, label },
+        };
+      }
+      const label = pane.agentBadge.label;
+      return {
+        key: `generic:${label.toLowerCase()}`,
+        title: label,
+        tier: 1,
+        alwaysLast: false,
+        sortText: label,
+        sortRank: 1,
+        agentBadge: pane.agentBadge,
+      };
+    }
+    case "backend": {
+      const kind = pane.backend;
+      if (!kind) {
+        return {
+          key: "unknown",
+          title: "Other",
+          tier: 1,
+          alwaysLast: true,
+          sortText: "Other",
+          sortRank: 99,
+          backendKind: null,
+        };
+      }
+      const label = backendLabel(kind);
+      return {
+        key: kind,
+        title: label,
+        tier: 0,
+        alwaysLast: false,
+        sortText: label,
+        sortRank: BACKEND_RANK[kind],
+        backendKind: kind,
+      };
+    }
+    case "activity": {
+      const { agent } = pane.item;
+      if (!agent.plain && agent.status === "working") {
+        return { key: "active-now", title: "Active now", tier: 0, alwaysLast: false, sortText: "Active now", sortRank: 0 };
+      }
+      if (pane.activityMs !== null) {
+        const delta = Math.max(0, referenceNowMs - pane.activityMs);
+        if (delta <= ACTIVITY_NOW_MS) {
+          return { key: "active-now", title: "Active now", tier: 0, alwaysLast: false, sortText: "Active now", sortRank: 0 };
+        }
+        if (delta <= ACTIVITY_HOUR_MS) {
+          return { key: "last-hour", title: "Last hour", tier: 0, alwaysLast: false, sortText: "Last hour", sortRank: 1 };
+        }
+        if (delta <= ACTIVITY_TODAY_MS) {
+          return { key: "today", title: "Today", tier: 0, alwaysLast: false, sortText: "Today", sortRank: 2 };
+        }
+        return { key: "earlier", title: "Earlier", tier: 0, alwaysLast: false, sortText: "Earlier", sortRank: 3 };
+      }
+      return { key: "no-activity", title: "No recent activity", tier: 1, alwaysLast: true, sortText: "No recent activity", sortRank: 4 };
+    }
+  }
+}
+
+function compareGroupDescriptors(a: GroupDescriptor, b: GroupDescriptor, by: OverviewGroupBy, dir: SortDirection): number {
+  if (a.alwaysLast !== b.alwaysLast) return Number(a.alwaysLast) - Number(b.alwaysLast);
+  if (a.alwaysLast && b.alwaysLast) {
+    return compareText(a.sortText, b.sortText) || a.sortRank - b.sortRank;
+  }
+  const factor = dir === "asc" ? 1 : -1;
+  switch (by) {
+    case "project":
+      return factor * compareText(a.sortText, b.sortText);
+    case "host":
+      return factor * (a.tier - b.tier || compareText(a.sortText, b.sortText));
+    case "agent":
+      return factor * (a.tier - b.tier || compareText(a.sortText, b.sortText));
+    case "backend":
+      return factor * (a.sortRank - b.sortRank);
+    case "activity":
+      // Activity ranks are ordered newest (0) -> oldest (3), so desc (newest first) sorts ascending by rank.
+      return (dir === "desc" ? 1 : -1) * (a.sortRank - b.sortRank);
+  }
+}
+
+function orderedHosts(panes: readonly IndexedPane[], workspaces: readonly IndexedWorkspace[]): { hosts: string[]; remoteMachines: string[] } {
+  let hasLocal = false;
+  const remotes: string[] = [];
+  const seenRemotes = new Set<string>();
+  const addHost = (host: string) => {
+    if (host === LOCAL_HOST) {
+      hasLocal = true;
+    } else if (!seenRemotes.has(host)) {
+      seenRemotes.add(host);
+      remotes.push(host);
+    }
+  };
+  if (panes.length > 0) {
+    for (const pane of panes) addHost(pane.host);
+  } else {
+    for (const ws of workspaces) {
+      for (const host of ws.hosts) addHost(host);
+    }
+  }
+  remotes.sort(compareText);
+  const hosts = !hasLocal && remotes.length === 0 ? [LOCAL_HOST] : hasLocal ? [LOCAL_HOST, ...remotes] : remotes;
+  return { hosts, remoteMachines: remotes };
+}
+
+function orderedBackends(panes: readonly IndexedPane[], workspaces: readonly IndexedWorkspace[]): BackendKind[] {
+  const seen = new Set<BackendKind>();
+  if (panes.length > 0) {
+    for (const pane of panes) {
+      if (pane.backend) seen.add(pane.backend);
+    }
+  } else {
+    for (const ws of workspaces) {
+      for (const backend of ws.backends) seen.add(backend);
+    }
+  }
+  return BACKEND_FILTERS.map((entry) => entry.id).filter((backend) => seen.has(backend));
+}
+
+interface GroupBucket {
+  descriptor: GroupDescriptor;
+  panes: IndexedPane[];
+  workspaces: Map<string, IndexedWorkspace>;
+  hasEmptyWorkspace: boolean;
+}
+
 /**
- * One section per workspace, in the index's order, holding the panes that pass the status filter, host filter, backend
- * filter, and search. With the `all` filter and no search every matching empty workspace is still listed (so it can still
- * offer "+"), and a workspace whose matching panes are all plain terminals lists those; otherwise a workspace with nothing
- * to show is left out.
+ * Dynamic Scheme A grouping & sorting: groups in-scope panes by `sort.by` (`project`, `host`, `agent`, `backend`,
+ * or `activity`) and orders both sections and rows deterministically without reading `Date.now()`.
+ */
+export function groupedSectionsOf(
+  index: OverviewIndex,
+  filter: PaneFilter,
+  query: string,
+  hostFilter: HostFilter = "all",
+  backendFilter: BackendFilter = "all",
+  sort: { by: OverviewGroupBy; dir?: SortDirection } = DEFAULT_OVERVIEW_SORT,
+  options?: GroupSectionsOptions,
+): PaneSection[] {
+  const by = sort.by;
+  const dir = sort.dir ?? defaultSortDirection(by);
+  const searching = query.trim().length > 0;
+  const showEmpty = filter === "all" && !searching;
+
+  // Deduplicate pane instances in case a malformed overview lists a workspace id twice.
+  const inScopePanes: Array<{ pane: IndexedPane; ws: IndexedWorkspace }> = [];
+  const seenPanes = new Set<IndexedPane>();
+  let maxActivityMs: number | null = null;
+  for (const ws of index.workspaces) {
+    for (const pane of ws.panes) {
+      if (seenPanes.has(pane)) continue;
+      seenPanes.add(pane);
+      if (pane.activityMs !== null && (maxActivityMs === null || pane.activityMs > maxActivityMs)) {
+        maxActivityMs = pane.activityMs;
+      }
+      if (inScope(pane, hostFilter, backendFilter)) {
+        inScopePanes.push({ pane, ws });
+      }
+    }
+  }
+
+  const referenceNowMs =
+    typeof options?.referenceNowMs === "number" && Number.isFinite(options.referenceNowMs)
+      ? options.referenceNowMs
+      : (maxActivityMs ?? 0);
+
+  const buckets = new Map<string, GroupBucket>();
+  const ensureBucket = (descriptor: GroupDescriptor): GroupBucket => {
+    let bucket = buckets.get(descriptor.key);
+    if (!bucket) {
+      bucket = { descriptor, panes: [], workspaces: new Map(), hasEmptyWorkspace: false };
+      buckets.set(descriptor.key, bucket);
+    }
+    return bucket;
+  };
+
+  let anyMatchedAgent = false;
+  for (const { pane, ws } of inScopePanes) {
+    if (inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query))) {
+      anyMatchedAgent = true;
+    }
+    const descriptor = groupDescriptorForPane(pane, by, referenceNowMs);
+    const bucket = ensureBucket(descriptor);
+    bucket.panes.push(pane);
+    if (!bucket.workspaces.has(ws.workspace.id)) bucket.workspaces.set(ws.workspace.id, ws);
+  }
+
+  // Empty workspace visibility is preserved under `project` mode (when filter is `all` and no search query).
+  if (by === "project" && showEmpty) {
+    for (const ws of index.workspaces) {
+      if (!ws.isEmpty) continue;
+      const hostMatches = hostFilter === "all" || ws.hosts.includes(hostFilter);
+      const backendMatches = backendFilter === "all" || ws.backends.includes(backendFilter);
+      if (!hostMatches || !backendMatches) continue;
+      const descriptor: GroupDescriptor = {
+        key: ws.project.key,
+        title: ws.project.name,
+        tier: ws.project.isFallback ? 1 : 0,
+        alwaysLast: ws.project.isFallback,
+        sortText: ws.project.name,
+        sortRank: ws.project.isFallback ? ws.workspace.number : 0,
+      };
+      const bucket = ensureBucket(descriptor);
+      bucket.hasEmptyWorkspace = true;
+      if (!bucket.workspaces.has(ws.workspace.id)) bucket.workspaces.set(ws.workspace.id, ws);
+    }
+  }
+
+  const orderedBuckets = [...buckets.values()].sort((a, b) => compareGroupDescriptors(a.descriptor, b.descriptor, by, dir));
+  const sections: PaneSection[] = [];
+  for (const bucket of orderedBuckets) {
+    const { descriptor, panes, workspaces, hasEmptyWorkspace } = bucket;
+    const matched = panes.filter((pane) => inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query)));
+    const plainMatching = panes.filter((pane) => pane.item.agent.plain && (!searching || matchesQuery(pane.item, query)));
+    // Under `project`/`host`/`backend`, an all-terminal group falls back to showing its plain terminals under `all`.
+    // Under `agent` and `activity`, plain terminals stay collapsed behind `hiddenTerminals` when agents exist elsewhere,
+    // and only expand directly if the overview has no agents at all (or the user picked the `Terminals` chip).
+    const allowPlainFallback =
+      showEmpty &&
+      matched.length === 0 &&
+      (by === "project" || by === "host" || by === "backend" || !anyMatchedAgent);
+    const fallbackTerminals = allowPlainFallback ? plainMatching : [];
+    const shown = (matched.length > 0 ? matched : fallbackTerminals).sort((a, b) => compareGroupPanes(a, b, by, dir));
+    const hiddenTerminals = filter === "all" && fallbackTerminals.length === 0 ? plainMatching.length : 0;
+    const keepEmptyProject = by === "project" && showEmpty && hasEmptyWorkspace;
+    const keepCollapsedTerminals = showEmpty && hiddenTerminals > 0;
+    if (shown.length === 0 && !keepEmptyProject && !keepCollapsedTerminals) continue;
+
+    const allWs = [...workspaces.values()];
+    const localWs = allWs.filter((ws) => ws.hosts.includes(LOCAL_HOST));
+    const newWorkspaceId =
+      by === "project"
+        ? localWs.length === 1
+          ? localWs[0]!.workspace.id
+          : allWs.length === 1
+            ? allWs[0]!.workspace.id
+            : null
+        : null;
+    const representativeWorkspace = shown[0]?.item.workspace ?? panes[0]?.item.workspace ?? allWs[0]!.workspace;
+    const { hosts, remoteMachines } = orderedHosts(panes, allWs);
+    const backends = orderedBackends(panes, allWs);
+
+    sections.push({
+      key: `${by}:${descriptor.key}`,
+      groupBy: by,
+      title: descriptor.title,
+      workspace: representativeWorkspace,
+      newWorkspaceId,
+      backends,
+      ...(by === "agent" ? { agentBadge: descriptor.agentBadge ?? null } : {}),
+      ...(by === "backend" ? { backendKind: descriptor.backendKind ?? null } : {}),
+      items: shown.map((pane) => pane.item),
+      hiddenTerminals,
+      remoteMachines,
+      hosts,
+    });
+  }
+  return sections;
+}
+
+/** `groupedSectionsOf` straight from the overview workspaces, for one-off callers and tests. */
+export function groupedSections(
+  workspaces: readonly OverviewWorkspace[],
+  filter: PaneFilter,
+  query: string,
+  hostFilter: HostFilter = "all",
+  backendFilter: BackendFilter = "all",
+  sort: { by: OverviewGroupBy; dir?: SortDirection } = DEFAULT_OVERVIEW_SORT,
+  options?: GroupSectionsOptions,
+): PaneSection[] {
+  return groupedSectionsOf(indexOverview(workspaces), filter, query, hostFilter, backendFilter, sort, options);
+}
+
+/**
+ * One section per workspace (legacy default when `sort` is omitted) or dynamically grouped via Scheme A when `sort` is
+ * provided, holding the panes that pass the status filter, host filter, backend filter, and search.
  */
 export function paneSectionsOf(
   index: OverviewIndex,
@@ -327,7 +799,12 @@ export function paneSectionsOf(
   query: string,
   hostFilter: HostFilter = "all",
   backendFilter: BackendFilter = "all",
+  sort?: { by: OverviewGroupBy; dir?: SortDirection },
+  options?: GroupSectionsOptions,
 ): PaneSection[] {
+  if (sort) {
+    return groupedSectionsOf(index, filter, query, hostFilter, backendFilter, sort, options);
+  }
   const searching = query.trim().length > 0;
   const showEmpty = filter === "all" && !searching;
   const sections: PaneSection[] = [];
@@ -360,8 +837,10 @@ export function paneSections(
   query: string,
   hostFilter: HostFilter = "all",
   backendFilter: BackendFilter = "all",
+  sort?: { by: OverviewGroupBy; dir?: SortDirection },
+  options?: GroupSectionsOptions,
 ): PaneSection[] {
-  return paneSectionsOf(indexOverview(workspaces), filter, query, hostFilter, backendFilter);
+  return paneSectionsOf(indexOverview(workspaces), filter, query, hostFilter, backendFilter, sort, options);
 }
 
 /** Row counts for the Host and Backend chips, each keyed by `"all"` plus every chip id. */

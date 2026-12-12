@@ -4,7 +4,8 @@ import type { PluginSvgIcon } from "@getpaseo/plugin";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { BackendKind, PaneAgentStatus } from "../../shared/rpc.js";
-import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusGlyph, statusTone, type StatusFilterId, type StatusTone } from "../helpers.js";
+import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusGlyph, statusTone, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
+import type { OverviewGroupBy } from "../view.js";
 import { toneColor, type Styles, type Theme } from "./styles.js";
 
 export function Button({ label, onPress, styles, kind = "secondary", disabled, accessibilityLabel }: {
@@ -215,6 +216,24 @@ export function BackendIcon({ backend, color, size = 12 }: { backend: BackendKin
   return <Icon icon={BACKEND_ICONS[backend]} size={size} color={color} />;
 }
 
+const GROUP_BY_ICONS: Record<OverviewGroupBy, string> = {
+  project: "Folder",
+  host: "Server",
+  agent: "Bot",
+  backend: "Layers",
+  activity: "Clock",
+};
+
+/** Lucide icon for a dynamic overview grouping dimension. */
+export function GroupByIcon({ groupBy, color, size = 14 }: { groupBy: OverviewGroupBy; color: string; size?: number }) {
+  return <Icon name={GROUP_BY_ICONS[groupBy]} size={size} color={color} />;
+}
+
+/** Lucide icon for the compact sort/group trigger next to the search box. */
+export function SortIcon({ color, size = 14 }: { color: string; size?: number }) {
+  return <Icon name="ArrowUpDown" size={size} color={color} />;
+}
+
 export function HostBadge({ host, remote, styles, theme }: { host: string; remote: boolean; styles: Styles; theme: Theme }) {
   const iconColor = remote ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
   return (
@@ -231,6 +250,21 @@ export function HostBadge({ host, remote, styles, theme }: { host: string; remot
 // draws its Lucide fallback.
 const ProviderIcon: typeof PaseoUi.ProviderIcon | undefined = (PaseoUi as Partial<typeof PaseoUi>).ProviderIcon;
 
+function renderHarnessBadgeSpec(spec: HarnessBadgeSpec, styles: Styles, theme: Theme) {
+  const color = spec.color ?? theme.colors.foregroundMuted;
+  return (
+    <View style={styles.harnessBadge} accessibilityLabel={spec.label}>
+      {ProviderIcon && spec.provider ? (
+        <ProviderIcon provider={spec.provider} size={14} color={theme.colors.foregroundMuted} />
+      ) : spec.glyph ? (
+        <Text style={[styles.harnessGlyph, { color }]} accessibilityElementsHidden importantForAccessibility="no">{spec.glyph}</Text>
+      ) : (
+        <Icon name={spec.icon ?? "Bot"} size={14} color={color} />
+      )}
+    </View>
+  );
+}
+
 /**
  * Framed 24pt harness icon shown between the status glyph and the session title: Paseo's official icon for the provider,
  * drawn muted as Paseo's own lists do, or a coloured Lucide icon where the host has no provider icons.
@@ -242,16 +276,19 @@ export function HarnessBadge({ agent, styles, theme }: {
 }) {
   const spec = harnessBadgeSpec(agent);
   if (!spec) return null;
-  const color = spec.color ?? theme.colors.foregroundMuted;
+  return renderHarnessBadgeSpec(spec, styles, theme);
+}
+
+/** Framed 24pt icon for an `agent` group section header (harness icon, or a terminal glyph for plain `Terminals`). */
+export function AgentGroupBadge({ spec, styles, theme }: {
+  spec: HarnessBadgeSpec | null;
+  styles: Styles;
+  theme: Theme;
+}) {
+  if (spec) return renderHarnessBadgeSpec(spec, styles, theme);
   return (
-    <View style={styles.harnessBadge} accessibilityLabel={spec.label}>
-      {ProviderIcon && spec.provider ? (
-        <ProviderIcon provider={spec.provider} size={14} color={theme.colors.foregroundMuted} />
-      ) : spec.glyph ? (
-        <Text style={[styles.harnessGlyph, { color }]} accessibilityElementsHidden importantForAccessibility="no">{spec.glyph}</Text>
-      ) : (
-        <Icon name={spec.icon ?? "Bot"} size={14} color={color} />
-      )}
+    <View style={styles.harnessBadge} accessibilityLabel="Terminals">
+      <Icon name="Terminal" size={14} color={theme.colors.foregroundMuted} />
     </View>
   );
 }

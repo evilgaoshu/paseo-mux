@@ -87,6 +87,7 @@ vi.mock("../client/ui/hooks.js", () => ({
   useTick: (intervalMs: number | null) => useTickMock(intervalMs),
 }));
 
+const BackendIcon = () => null;
 const Badge = () => null;
 const Button = () => null;
 const ErrorText = () => null;
@@ -96,6 +97,7 @@ const RowButton = () => null;
 const StatusGlyph = () => null;
 
 vi.mock("../client/ui/primitives.js", () => ({
+  BackendIcon,
   Badge,
   Button,
   ErrorText,
@@ -203,6 +205,9 @@ async function renderPaneRow(opts: {
   item?: FlatAgent;
   skewMs?: number;
   showRowHost?: boolean;
+  showRowProject?: boolean;
+  showRowBackend?: boolean;
+  hideRowHarness?: boolean;
   canEnablePiInput?: boolean;
   remoteHosts?: TestRemoteHostsState | null;
   compact?: boolean;
@@ -228,6 +233,9 @@ async function renderPaneRow(opts: {
     skewMs: opts.skewMs ?? 0,
     first: true,
     showRowHost: opts.showRowHost ?? false,
+    showRowProject: opts.showRowProject ?? false,
+    showRowBackend: opts.showRowBackend ?? false,
+    hideRowHarness: opts.hideRowHarness ?? false,
     canEnablePiInput: opts.canEnablePiInput ?? false,
     ...("remoteHosts" in opts ? { remoteHosts: opts.remoteHosts } : {}),
     compact,
@@ -471,6 +479,37 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
     expect(badges).toHaveLength(1);
     expect(badges[0]!.props?.label).toBe("homelab-production-01");
     expect(flattenStyle(badges[0]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+  });
+
+  it("renders non-redundant project and backend badges and hides duplicate harness text when requested", async () => {
+    const item: FlatAgent = {
+      ...makeItem({
+        terminalId: "hc:homelab/t1",
+        backend: "herdr-core",
+        title: "Investigate timeout",
+        kind: "claude",
+        harness: "Claude Code",
+        provider: "mux-claude",
+        cwd: "/Users/yue/Repo/paseo-mux/.worktrees/feat-sort",
+      }),
+      workspace: { id: "hc:ws:1", number: 1, label: "default", cwd: null, backend: "herdr-core" },
+    };
+
+    const { metaTree, styles } = await renderPaneRow({
+      item,
+      compact: true,
+      showRowProject: true,
+      showRowHost: true,
+      showRowBackend: true,
+      hideRowHarness: true,
+    });
+    const titleRow = collectElements(metaTree, (el) => el.type === "View" && el.props?.style === styles.paneTitleRow)[0]!;
+    const texts = collectElements(titleRow, (el) => el.type === "Text");
+    expect(texts.map((t) => textContent(t))).toEqual(["Investigate timeout"]);
+
+    const badges = collectElements(titleRow, (el) => el.type === Badge);
+    expect(badges.map((b) => b.props?.label)).toEqual(["paseo-mux", "homelab", "herdr-core"]);
+    expect((badges[2]!.props?.icon as ElementNode | undefined)?.type).toBe(BackendIcon);
   });
 });
 
