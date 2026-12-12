@@ -19,7 +19,30 @@ export interface ParseHarnessOptionsContext {
   extraCursorCount?: number;
 }
 
-const BOX_BORDER_RE = /^[\s─━═\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
+/** Framed Unicode box top border, e.g. `╭──────╮`, `┌──────┐`, `╔══════╗`. */
+export const BOX_TOP_BORDER_RE = /^\s*[╭┌┏╔][─━═┬┳╦┴┻╩┼╋╬]+[╮┐┓╗]\s*$/;
+/** Framed Unicode box bottom border, e.g. `╰──────╯`, `└──────┘`, `╚══════╝`. */
+export const BOX_BOTTOM_BORDER_RE = /^\s*[╰└┗╚][─━═┬┳╦┴┻╩┼╋╬]+[╯┘┛╝]\s*$/;
+/** Framed Unicode box interior horizontal divider, e.g. `├──────┤`, `╠══════╣`, or `│ ──── │`. */
+export const BOX_INNER_SEPARATOR_RE = /^\s*(?:[├┣╠][─━═┬┳╦┴┻╩┼╋╬]+[┤┫╣]|[│┃║]\s*[─━═]{4,}\s*[│┃║])\s*$/;
+/**
+ * Unicode horizontal rule (`─`, `━`, `═`, at least 4 wide), optionally prefixed by a split-pane
+ * divider (`│ ────`). Intentionally excludes ASCII `-`, `=`, `_` (markdown HRs, YAML frontmatter
+ * `---`, unified diff separators, merge conflicts `=======`), lone punctuation/pipes (`-`, `│`, `·`),
+ * and Claude's inner dashed dividers (`╌`).
+ */
+export const HORIZONTAL_RULE_RE = /^\s*(?:[│┃║]\s*)?[─━═]{4,}\s*$/;
+
+/** True when `line` is a real Unicode TUI dialog/box border rather than command or diff content. */
+export function isDialogBoundary(line: string): boolean {
+  return (
+    HORIZONTAL_RULE_RE.test(line) ||
+    BOX_TOP_BORDER_RE.test(line) ||
+    BOX_BOTTOM_BORDER_RE.test(line) ||
+    BOX_INNER_SEPARATOR_RE.test(line)
+  );
+}
+
 /** Any selection-cursor glyph across all supported harnesses; used for cross-cursor ambiguity detection. */
 export const ANY_CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
 
@@ -65,7 +88,7 @@ export function trustDialogKind(questionLine: string | undefined): "workspace" |
 
 /** Common navigation/footer/status hints drawn below interactive TUI menus. */
 const FOOTER_OR_STATUS_LINE_RE =
-  /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|ctrl\+[a-z]\s+(?:to\s+)?(?:edit|expand|review|report|cancel|exit|abort)\b|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[⠀-⣿]|(?:auto|plan|manual|normal)\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
+  /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|ctrl\+[a-z]\s+(?:to\s+)?(?:edit|expand|review|report|cancel|exit|abort)\b|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]|(?:auto|plan|manual|normal)\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
 
 /** True when `line` is a TUI navigation footer or status bar row rather than dialog content or an option. */
 export function isFooterOrStatusLine(line: string): boolean {
@@ -73,18 +96,31 @@ export function isFooterOrStatusLine(line: string): boolean {
   return trimmed.length > 0 && FOOTER_OR_STATUS_LINE_RE.test(trimmed);
 }
 
-/** Shell/code body markers that cannot be sibling unnumbered options before a cursor. */
-const COMMAND_BODY_LINE_RE = /^(?:\$\s|>\s|```|│|─|#|\/|~\/|\.\.?\/)|(?:&&|\|\||<<)/;
+/** Shell/code/diff body markers that cannot be sibling unnumbered options before a cursor. */
+const COMMAND_BODY_LINE_RE = /^(?:\$\s|>\s|```|│|─|#|\/|~\/|\.\.?\/|[-=_]{2,}\s*$|@@\s|[-+])|(?:&&|\|\||<<)/;
 
 interface ScannedRegion {
-  /** Non-empty lines before the first box boundary, paired with whether a blank line immediately preceded them. */
+  /** Non-empty lines before the first dialog box boundary, paired with whether a blank line immediately preceded them. */
   entries: Array<{ line: string; afterBlank: boolean }>;
   totalCursorCount: number;
   ambiguousCursor: boolean;
 }
 
-function isBoundary(line: string): boolean {
-  return line.trim().length > 0 && BOX_BORDER_RE.test(line);
+/** True when a box top border at `topIdx` has a matching bottom border later in `lines` before any outer rule. */
+export function hasMatchingBoxBottom(lines: readonly string[], topIdx: number): boolean {
+  let depth = 1;
+  for (let j = topIdx + 1; j < lines.length; j++) {
+    const candidate = lines[j]!;
+    if (BOX_TOP_BORDER_RE.test(candidate)) {
+      depth += 1;
+    } else if (BOX_BOTTOM_BORDER_RE.test(candidate)) {
+      depth -= 1;
+      if (depth === 0) return true;
+    } else if (isDialogBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
+      return false;
+    }
+  }
+  return false;
 }
 
 interface Classified {
@@ -149,10 +185,24 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
   let totalCursorCount = extraCursorCount;
   let boundaryIdx = -1;
   let sawBlank = false;
+  let nestedBoxDepth = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (isBoundary(line)) {
+    if (isDialogBoundary(line)) {
+      if (BOX_TOP_BORDER_RE.test(line) && hasMatchingBoxBottom(lines, i)) {
+        nestedBoxDepth += 1;
+        sawBlank = true;
+        continue;
+      }
+      if (BOX_BOTTOM_BORDER_RE.test(line) && nestedBoxDepth > 0) {
+        nestedBoxDepth -= 1;
+        sawBlank = true;
+        continue;
+      }
+      if (nestedBoxDepth > 0) {
+        continue;
+      }
       boundaryIdx = i;
       break;
     }
@@ -167,8 +217,8 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
     sawBlank = false;
   }
 
-  // A border-like line (e.g. `-----` inside a command body) can end the option scan early;
-  // any cursor marker drawn past it must still count toward ambiguity so we fail closed.
+  // If a real dialog border ends the option scan early, any cursor marker drawn past it must still
+  // count toward ambiguity so we fail closed rather than trusting a spoofed cursor above the border.
   if (boundaryIdx >= 0) {
     for (let i = boundaryIdx + 1; i < lines.length; i++) {
       const line = lines[i]!;
@@ -208,10 +258,12 @@ interface RawOption {
 function collectNumberedOptions(
   entries: ReadonlyArray<{ line: string; afterBlank: boolean }>,
   numberedRe: RegExp,
-): RawOption[] {
-  const out: RawOption[] = [];
+): { raw: RawOption[]; lastNumberedIdx: number } {
+  let out: RawOption[] = [];
   let open: RawOption | null = null;
-  for (const { line, afterBlank } of entries) {
+  let lastNumberedIdx = -1;
+  for (let i = 0; i < entries.length; i++) {
+    const { line, afterBlank } = entries[i]!;
     const trimmed = line.trim();
     if (FOOTER_OR_STATUS_LINE_RE.test(trimmed)) {
       open = null;
@@ -219,11 +271,20 @@ function collectNumberedOptions(
     }
     const match = line.match(numberedRe);
     if (match) {
+      const index = Number.parseInt(match[2]!, 10);
       const label = match[3]!.trim();
-      open = label
-        ? { index: Number.parseInt(match[2]!, 10), label, hasCursor: Boolean(match[1]), numbered: true }
-        : null;
-      if (open) out.push(open);
+      if (label) {
+        // If a fresh `1.` list starts below earlier numbered lines (e.g. an ordered list inside a
+        // command or diff preview above the approval menu), keep the bottom-most option block.
+        if (index === 1 && out.length > 0) {
+          out = [];
+        }
+        open = { index, label, hasCursor: Boolean(match[1]), numbered: true };
+        out.push(open);
+        lastNumberedIdx = i;
+      } else {
+        open = null;
+      }
       continue;
     }
     if (open && !afterBlank && !ANY_CURSOR_MARKER_RE.test(line)) {
@@ -232,7 +293,7 @@ function collectNumberedOptions(
     }
     open = null;
   }
-  return out;
+  return { raw: out, lastNumberedIdx };
 }
 
 interface DescriptorOptions {
@@ -349,6 +410,19 @@ function collectUnnumberedSiblingCandidates(
   return knownCandidates.length >= 2 ? toRaw(knownCandidates) : [];
 }
 
+function shouldFallbackToUnnumbered(
+  raw: readonly RawOption[],
+  lastNumberedIdx: number,
+  entries: ReadonlyArray<{ line: string; afterBlank: boolean }>,
+  cursorRe: RegExp,
+): boolean {
+  if (raw.length === 0) return true;
+  if (raw.some((item) => item.hasCursor)) return false;
+  // Only fall back when an unnumbered cursor option appears below the numbered lines
+  // (e.g. a markdown ordered list in the command body above an unnumbered approval menu).
+  return entries.some(({ line }, idx) => idx > lastNumberedIdx && cursorRe.test(line));
+}
+
 function finish(
   harness: ApprovalHarnessId,
   options: ApprovalOptionDescriptor[],
@@ -387,9 +461,13 @@ export function parseClaudeApprovalOptions(
   const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(CLAUDE_VOCABULARY, opts);
 
-  let raw = collectNumberedOptions(entries, CLAUDE_NUMBERED_OPTION_RE);
+  const numbered = collectNumberedOptions(entries, CLAUDE_NUMBERED_OPTION_RE);
+  let raw = numbered.raw;
   // Fallback for unnumbered Claude menus ONLY when Claude's strict `❯` cursor is explicitly present.
-  if (raw.length === 0 && entries.some(({ line }) => CLAUDE_CURSOR_RE.test(line))) {
+  if (
+    shouldFallbackToUnnumbered(raw, numbered.lastNumberedIdx, entries, CLAUDE_CURSOR_RE) &&
+    entries.some(({ line }) => CLAUDE_CURSOR_RE.test(line))
+  ) {
     raw = collectUnnumberedSiblingCandidates(entries, CLAUDE_CURSOR_RE, classify);
   }
   const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "digit", arrows: true });
@@ -413,7 +491,7 @@ export function parseCodexApprovalOptions(
 ): ParsedHarnessOptions {
   const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(CODEX_VOCABULARY, opts);
-  const raw = collectNumberedOptions(entries, CODEX_NUMBERED_OPTION_RE);
+  const { raw } = collectNumberedOptions(entries, CODEX_NUMBERED_OPTION_RE);
   const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "esc", arrows: false });
   return finish("codex", options, ambiguousCursor);
 }
@@ -436,8 +514,11 @@ export function parseAgyApprovalOptions(
 ): ParsedHarnessOptions {
   const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(AGY_VOCABULARY, opts);
-  let raw = collectNumberedOptions(entries, AGY_NUMBERED_OPTION_RE);
-  if (raw.length === 0) raw = collectUnnumberedSiblingCandidates(entries, AGY_CURSOR_RE, classify);
+  const numbered = collectNumberedOptions(entries, AGY_NUMBERED_OPTION_RE);
+  let raw = numbered.raw;
+  if (shouldFallbackToUnnumbered(raw, numbered.lastNumberedIdx, entries, AGY_CURSOR_RE)) {
+    raw = collectUnnumberedSiblingCandidates(entries, AGY_CURSOR_RE, classify);
+  }
   const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "esc", arrows: true });
   return finish("agy", options, ambiguousCursor);
 }
@@ -462,8 +543,11 @@ export function parsePiApprovalOptions(
   const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(PI_VOCABULARY, opts);
 
-  let raw = collectNumberedOptions(entries, PI_NUMBERED_OPTION_RE);
-  if (raw.length === 0) raw = collectUnnumberedSiblingCandidates(entries, PI_CURSOR_RE, classify);
+  const numbered = collectNumberedOptions(entries, PI_NUMBERED_OPTION_RE);
+  let raw = numbered.raw;
+  if (shouldFallbackToUnnumbered(raw, numbered.lastNumberedIdx, entries, PI_CURSOR_RE)) {
+    raw = collectUnnumberedSiblingCandidates(entries, PI_CURSOR_RE, classify);
+  }
   if (raw.length > 0) {
     return finish("pi", buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "esc", arrows: true }), ambiguousCursor);
   }

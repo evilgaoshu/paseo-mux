@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { sleep as defaultSleep } from "../backend/async.js";
-import { hashGuardedScreen } from "../backend/guarded-write.js";
+import {
+  APPROVAL_PROMPT_TITLE_RE,
+  APPROVAL_SPINNER_GLYPHS_RE,
+  hashGuardedScreen,
+} from "../backend/guarded-write.js";
 import {
   AgentInfoSchema,
   GuardedSendKeysResultSchema,
@@ -10,8 +14,14 @@ import {
   type GuardedSendKeysResult,
 } from "../backend/protocol.js";
 import {
+  BOX_BOTTOM_BORDER_RE,
+  BOX_INNER_SEPARATOR_RE,
+  BOX_TOP_BORDER_RE,
+  HORIZONTAL_RULE_RE,
   grantsBeyondOnce,
+  hasMatchingBoxBottom,
   inferApprovalHarness,
+  isDialogBoundary,
   isFooterOrStatusLine,
   parseHarnessApprovalOptions,
   trustDialogKind,
@@ -38,26 +48,22 @@ const MAX_RETAINED_OUTCOMES = 32;
 const WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS = [80, 120, 200, 300] as const;
 /** How far above / below the prompt question the dialog identity extends. */
 const MAX_CONTEXT_LINES = 12;
-const BOX_BORDER_RE = /^[\s─━═\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯·•]+$/;
 const DASHED_DIVIDER_RE = /^[\s╌╍┄┅┈┉]+$/;
-const BOX_TOP_BORDER_RE = /^\s*[╭┌][─━═\-_┬┴┼]+[╮┐]\s*$/;
-const BOX_BOTTOM_BORDER_RE = /^\s*[╰└][─━═\-_┬┴┼]+[╯┘]\s*$/;
-const BOX_INNER_SEPARATOR_RE = /^\s*[├╠][─━═\-_┬┴┼]+[┤╣]\s*$/;
-const HORIZONTAL_RULE_RE = /^\s*[─━═\-_=]{4,}\s*$/;
 const KNOWN_DIALOG_HEADER_RE =
   /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file)$/i;
+const UPPER_DIALOG_HEADER_RE =
+  /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file|folder access|accessing workspace:?)$/i;
 const COMMAND_HEADER_RE = /^(?:command|bash command|shell command|run command)$/i;
 const COMMAND_QUESTION_RE =
   /\b(?:run (?:this|the following) command|allow (?:this )?(?:\S+ )?command|execute (?:this|the following) command)\b[^?\n]*\?/i;
 const FOLLOWUP_QUESTION_RE = /^(?:run|execute|allow|proceed|do you|would you)\b.*\?$/i;
 const REQUESTING_INLINE_TARGET_RE = /requesting permission(?:\s+for)?:\s*(.+)$/i;
 const PATH_LINE_RE = /^\s*(?:~\/|\/|[A-Za-z]:\\)/;
-const PROMPT_TITLE_RE =
-  /(?:do you want to [^?\n]+\?|would you like to [^?\n]+\?|allow [^?\n]+\?|requesting permission[^\n]*|(?:do you )?trust [^?\n]+\?|is this a project [^?\n]*trust\?)/i;
+const PROMPT_TITLE_RE = APPROVAL_PROMPT_TITLE_RE;
 /** Selection cursor drawn in front of the highlighted option by Claude Code (❯), Codex (›) and Antigravity (>). */
 const CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
 const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
-const BRAILLE_SPINNER_RE = /[\u2800-\u28FF]/g;
+const SPINNER_STATUS_LINE_RE = /^\s*[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s+\S/;
 /** A highlighted option Allow may confirm: a one-time yes. ("trust" is never one-time: trusting is saved.) */
 const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
 
@@ -87,11 +93,12 @@ export interface ParsedDialog {
 }
 
 function normalizeKeyLine(line: string): string {
-  return line.replace(BRAILLE_SPINNER_RE, "").replace(CURSOR_MARKER_RE, "").replace(/\s+/g, " ").trim().toLowerCase();
-}
-
-function isBoundary(line: string): boolean {
-  return line.trim().length > 0 && BOX_BORDER_RE.test(line);
+  return line
+    .replace(APPROVAL_SPINNER_GLYPHS_RE, "")
+    .replace(CURSOR_MARKER_RE, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 function hashPreview(preview: string, label: string): string {
@@ -166,6 +173,7 @@ interface UpperDialogContext {
   upperLines: string[];
   upperRawLines: string[];
   headerAboveDivider: string | null;
+  anchoredUpper: boolean;
 }
 
 function hasMatchingBoxTop(lines: readonly string[], bottomIdx: number): boolean {
@@ -177,7 +185,7 @@ function hasMatchingBoxTop(lines: readonly string[], bottomIdx: number): boolean
     } else if (BOX_TOP_BORDER_RE.test(candidate)) {
       depth -= 1;
       if (depth === 0) return true;
-    } else if (isBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
+    } else if (isDialogBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
       return false;
     }
   }
@@ -188,10 +196,13 @@ function collectUpperDialogContext(lines: readonly string[], titleIdx: number): 
   const upperRawLines: string[] = [];
   let nestedBoxDepth = 0;
   let headerAboveDivider: string | null = null;
+  let anchoredUpper = false;
+  const titleIsReasonLine = /^\s*reason:/i.test(lines[titleIdx] ?? "");
   for (let i = titleIdx - 1; i >= 0; i--) {
     const line = lines[i]!;
-    if (!line.trim()) continue;
-    if (isBoundary(line)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (isDialogBoundary(line)) {
       if (BOX_BOTTOM_BORDER_RE.test(line) && hasMatchingBoxTop(lines, i)) {
         nestedBoxDepth += 1;
         continue;
@@ -203,18 +214,32 @@ function collectUpperDialogContext(lines: readonly string[], titleIdx: number): 
       if (nestedBoxDepth > 0) {
         continue;
       }
-      if (HORIZONTAL_RULE_RE.test(line) && i > 0) {
-        const candidate = lines[i - 1]!.trim();
-        if (KNOWN_DIALOG_HEADER_RE.test(candidate)) {
-          headerAboveDivider = candidate;
+      if (HORIZONTAL_RULE_RE.test(line) || BOX_TOP_BORDER_RE.test(line)) {
+        anchoredUpper = true;
+        if (HORIZONTAL_RULE_RE.test(line) && i > 0) {
+          const candidate = lines[i - 1]!.trim();
+          if (KNOWN_DIALOG_HEADER_RE.test(candidate)) {
+            headerAboveDivider = candidate;
+          }
         }
       }
       break;
     }
+    if (nestedBoxDepth === 0 && SPINNER_STATUS_LINE_RE.test(line)) {
+      break;
+    }
     upperRawLines.unshift(line);
+    if (
+      nestedBoxDepth === 0 &&
+      (UPPER_DIALOG_HEADER_RE.test(trimmed) ||
+        (titleIsReasonLine && COMMAND_QUESTION_RE.test(trimmed) && !/^reason:/i.test(trimmed)))
+    ) {
+      anchoredUpper = true;
+      break;
+    }
   }
   const upperLines = upperRawLines.filter((line) => !DASHED_DIVIDER_RE.test(line));
-  return { upperLines, upperRawLines, headerAboveDivider };
+  return { upperLines, upperRawLines, headerAboveDivider, anchoredUpper };
 }
 
 function formatDialogTitle(label: string, questionLine: string, below: readonly string[]): string {
@@ -231,12 +256,34 @@ function formatDialogTitle(label: string, questionLine: string, below: readonly 
   return `${label}: ${truncateHead(question, 100)}`;
 }
 
+function optionLineMatchesDescriptor(line: string, opt: ApprovalOptionDescriptor): boolean {
+  const normalizedOpt = opt.label.trim().toLowerCase();
+  if (!normalizedOpt) return false;
+  const stripped = line
+    .replace(CURSOR_MARKER_RE, "")
+    .replace(/^\s*\d+[.)]\s+/, "")
+    .trim()
+    .toLowerCase();
+  if (!stripped) return false;
+  return stripped === normalizedOpt || normalizedOpt.startsWith(`${stripped} `);
+}
+
 function findOptionStartIdx(
   lowerLines: readonly string[],
   firstOptionIdx: number,
   options: readonly ApprovalOptionDescriptor[],
 ): number {
   if (options.length === 0) return lowerLines.length;
+  // Match `options` bottom-up as a subsequence of `lowerLines` so an earlier ordered list inside a
+  // command/diff preview (e.g. `1. Step one`, `2. Step two`) does not truncate `effectiveBelow`,
+  // `detail.command`, `contextPreview`, or `dialog.key`.
+  let optIdx = options.length - 1;
+  for (let i = lowerLines.length - 1; i >= 1; i--) {
+    if (optionLineMatchesDescriptor(lowerLines[i]!, options[optIdx]!)) {
+      if (optIdx === 0) return i;
+      optIdx -= 1;
+    }
+  }
   let startIdx = firstOptionIdx >= 0 ? firstOptionIdx : lowerLines.length;
   const optionLabels = new Set(options.map((opt) => opt.label.trim().toLowerCase()));
   while (startIdx > 1) {
@@ -416,7 +463,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     }
   }
   if (titleIdx < 0) {
-    const meaningful = lines.filter((line) => line.trim().length > 0 && !BOX_BORDER_RE.test(line));
+    const meaningful = lines.filter((line) => line.trim().length > 0 && !isDialogBoundary(line));
     let preview = meaningful.slice(-MAX_DIALOG_LINES).join("\n").trim();
     if (preview.length > MAX_DIALOG_CHARS) {
       preview = preview.slice(-MAX_DIALOG_CHARS).trimStart();
@@ -439,28 +486,74 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     };
   }
 
-  const above: string[] = [];
-  for (let i = titleIdx - 1; i >= 0 && above.length < MAX_CONTEXT_LINES; i--) {
-    const line = lines[i]!;
-    if (isBoundary(line)) break;
-    if (line.trim()) above.unshift(line);
-  }
   const upper = collectUpperDialogContext(lines, titleIdx);
+  // Pre-scan below `titleIdx` up to the first outer dialog frame boundary so footer-like text
+  // inside a command preview (after a numbered line like `1. Step one`) cannot break `lowerLines`
+  // before the real option block at the bottom of the dialog.
+  let lowerEnd = lines.length;
+  let lastOptionOrCursorIdx = -1;
+  {
+    let scanNestedDepth = 0;
+    for (let i = titleIdx + 1; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (isDialogBoundary(line)) {
+        if (BOX_TOP_BORDER_RE.test(line) && hasMatchingBoxBottom(lines, i)) {
+          scanNestedDepth += 1;
+          continue;
+        }
+        if (BOX_BOTTOM_BORDER_RE.test(line) && scanNestedDepth > 0) {
+          scanNestedDepth -= 1;
+          continue;
+        }
+        if (scanNestedDepth > 0) {
+          continue;
+        }
+        lowerEnd = i;
+        break;
+      }
+      if (
+        scanNestedDepth === 0 &&
+        (NUMBERED_OPTION_RE.test(line) ||
+          (CURSOR_MARKER_RE.test(line) && line.replace(CURSOR_MARKER_RE, "").trim().length > 0))
+      ) {
+        lastOptionOrCursorIdx = i;
+      }
+    }
+  }
+
   const lowerLines: string[] = [lines[titleIdx]!];
   const below: string[] = [];
   let inOptions = false;
   let firstOptionIdx = -1;
-  for (let i = titleIdx + 1; i < lines.length; i++) {
+  let lowerNestedBoxDepth = 0;
+  for (let i = titleIdx + 1; i < lowerEnd; i++) {
     const line = lines[i]!;
-    if (isBoundary(line)) {
+    if (isDialogBoundary(line)) {
+      if (BOX_TOP_BORDER_RE.test(line) && hasMatchingBoxBottom(lines, i)) {
+        lowerNestedBoxDepth += 1;
+        continue;
+      }
+      if (BOX_BOTTOM_BORDER_RE.test(line) && lowerNestedBoxDepth > 0) {
+        lowerNestedBoxDepth -= 1;
+        continue;
+      }
+      if (lowerNestedBoxDepth > 0) {
+        continue;
+      }
       break;
     }
     if (!line.trim()) continue;
-    if (isFooterOrStatusLine(line)) {
-      if (inOptions) break;
-      continue;
+    if (lowerNestedBoxDepth === 0) {
+      if (i > lastOptionOrCursorIdx) {
+        if (isFooterOrStatusLine(line)) {
+          if (inOptions) break;
+          continue;
+        }
+      } else if (SPINNER_STATUS_LINE_RE.test(line)) {
+        continue;
+      }
     }
-    if (CURSOR_MARKER_RE.test(line) || NUMBERED_OPTION_RE.test(line)) {
+    if (lowerNestedBoxDepth === 0 && (CURSOR_MARKER_RE.test(line) || NUMBERED_OPTION_RE.test(line))) {
       if (!inOptions) firstOptionIdx = lowerLines.length;
       inOptions = true;
     }
@@ -472,17 +565,23 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     questionLine: lines[titleIdx],
   });
   const highlighted = parsedOptions.highlightedOption?.label ?? null;
-  const preview = buildAnchoredPreview(upper.upperLines, lowerLines, firstOptionIdx);
   const optionStartIdx = findOptionStartIdx(lowerLines, firstOptionIdx, parsedOptions.options);
+  const previewFirstOptionIdx = parsedOptions.options.length > 0 ? optionStartIdx : firstOptionIdx;
   const effectiveBelow =
     parsedOptions.options.length > 0
       ? lowerLines.slice(1, optionStartIdx).slice(0, MAX_CONTEXT_LINES)
       : below;
+  const effectiveUpper: UpperDialogContext =
+    effectiveBelow.length > 0 && COMMAND_QUESTION_RE.test(lines[titleIdx]!) && !upper.anchoredUpper
+      ? { upperLines: [], upperRawLines: [], headerAboveDivider: null, anchoredUpper: false }
+      : upper;
+  const above = effectiveUpper.upperLines.slice(-MAX_CONTEXT_LINES);
+  const preview = buildAnchoredPreview(effectiveUpper.upperLines, lowerLines, previewFirstOptionIdx);
   const contextPreview =
     parsedOptions.options.length > 0
-      ? buildAnchoredPreview(upper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
+      ? buildAnchoredPreview(effectiveUpper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
       : preview;
-  const detail = extractDialogDetail(upper, lines[titleIdx]!, effectiveBelow, contextPreview);
+  const detail = extractDialogDetail(effectiveUpper, lines[titleIdx]!, effectiveBelow, contextPreview);
   const fingerprint = hashPreview(preview, label);
   const key = [...above, lines[titleIdx]!, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
   return {
@@ -787,7 +886,7 @@ export function createTuiApprovalSupport(
         keysToSend: readonly string[],
         screenSnapshot: string,
       ): Promise<{ ok: true; result: Extract<GuardedSendKeysResult, { type: "ok" }> } | { ok: false; response: ResolveResult }> => {
-        const expectedScreenHash = hashGuardedScreen(screenSnapshot);
+        const expectedScreenHash = hashGuardedScreen(screenSnapshot, "approval_dialog");
         let writeResult: GuardedSendKeysResult;
         try {
           const raw = await ctx.pane.request(
@@ -798,6 +897,7 @@ export function createTuiApprovalSupport(
               expected_screen_hash: expectedScreenHash,
               expected_pid: target.pid,
               screen: { source: "visible", strip_ansi: true },
+              screen_hash_mode: "approval_dialog",
             },
             { signal },
           );

@@ -396,6 +396,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
             },
           }
         : {}),
+      ...(guardOptions?.screenHashMode !== undefined ? { screen_hash_mode: guardOptions.screenHashMode } : {}),
       ...(guardOptions?.markPromptSubmitted === true ? { mark_prompt_submitted: true } : {}),
     };
     const raw = await owner.request(

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   inferApprovalHarness,
+  isDialogBoundary,
+  isFooterOrStatusLine,
   parseAgyApprovalOptions,
   parseClaudeApprovalOptions,
   parseCodexApprovalOptions,
@@ -496,5 +498,328 @@ describe("scope classification against real harness labels", () => {
   it("fails closed on an unnumbered highlighted option followed by an unrecognised line (possible wrap)", () => {
     const parsed = parseAgyApprovalOptions(["> Yes, allow this command", "  for the rest of this session", "  No, exit"]);
     expect(parsed.highlightedOption).toMatchObject({ label: "Yes, allow this command", scope: null, readOnly: true, keySequence: null });
+  });
+});
+
+describe("dialog border discrimination and content separators (issue #154)", () => {
+  it("matches real Unicode box borders and rejects ASCII separators, diff lines, and dashed dividers", () => {
+    for (const border of [
+      "────────────────",
+      "━━━━━━━━━━━━━━━━",
+      "════════════════",
+      "  ────────────────────  ",
+      "╭──────────────────────╮",
+      "┌──────────────────────┐",
+      "╔══════════════════════╗",
+      "╰──────────────────────╯",
+      "└──────────────────────┘",
+      "╚══════════════════════╝",
+      "├──────────────────────┤",
+      "╠══════════════════════╣",
+      "│ ──────────────────── │",
+      "│ ────────────────────",
+    ]) {
+      expect(isDialogBoundary(border), `expected border: ${border}`).toBe(true);
+    }
+
+    for (const content of [
+      "",
+      "   ",
+      "-",
+      "--",
+      "---",
+      "-----",
+      "----------------------------------------",
+      "  ---  ",
+      "=",
+      "==",
+      "===",
+      "=======",
+      "========================================",
+      "_",
+      "___",
+      "________",
+      "--- a/src/foo.ts",
+      "+++ b/src/foo.ts",
+      "@@ -10,5 +10,7 @@",
+      "│ ---                              │",
+      "│ ===                              │",
+      "+----+----+",
+      "|---|---|",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      "·",
+      "•",
+      "│",
+      "───",
+    ]) {
+      expect(isDialogBoundary(content), `expected content: ${JSON.stringify(content)}`).toBe(false);
+    }
+  });
+
+  it("parses options past ---, ===, ___ rules and YAML frontmatter across Codex, Claude, Antigravity, and Pi", () => {
+    const codex = parseCodexApprovalOptions([
+      "  $ cat <<'EOF' > docs/guide.md",
+      "  ---",
+      "  title: Deployment Guide",
+      "  ---",
+      "  ===",
+      "  Section 1",
+      "  ___",
+      "  EOF",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for `cat`",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "",
+      "  Press enter to confirm or esc to cancel",
+    ]);
+    expect(codex.ambiguousCursor).toBe(false);
+    expect(codex.options.map((o) => [o.index, o.scope, o.highlighted])).toEqual([
+      [1, "once", true],
+      [2, "persistent", false],
+      [3, "deny", false],
+    ]);
+    expect(codex.highlightedOption?.label).toBe("Yes, proceed (y)");
+
+    const claude = parseClaudeApprovalOptions([
+      "  ---",
+      "  =======",
+      "  ___",
+      "❯ 1. Yes",
+      "  2. Yes, allow for this session",
+      "  3. No",
+      "Esc to cancel",
+    ]);
+    expect(claude.highlightedOption).toMatchObject({ index: 1, scope: "once", label: "Yes", highlighted: true });
+    expect(claude.options).toHaveLength(3);
+
+    const agyNumbered = parseAgyApprovalOptions([
+      "  cat <<'EOF'",
+      "  ---",
+      "  ===",
+      "  ___",
+      "  EOF",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. No, cancel",
+    ]);
+    expect(agyNumbered.highlightedOption).toMatchObject({ index: 1, scope: "once", label: "Yes, run command", highlighted: true });
+    expect(agyNumbered.options).toHaveLength(2);
+
+    const piYn = parsePiApprovalOptions(["  ---", "  ===", "  ___", "Apply patch? [y/n]"]);
+    expect(piYn.options.map((o) => [o.label, o.scope, o.keySequence])).toEqual([
+      ["Yes", "once", ["y", "enter"]],
+      ["No", "deny", ["n", "enter"]],
+    ]);
+  });
+
+  it("parses options past unified diffs (--- a/foo, +++ b/foo, @@ ... @@, deleted blank '-', pure '---') without absorbing diff lines", () => {
+    const codexDiff = parseCodexApprovalOptions([
+      "  $ git apply <<'PATCH'",
+      "  --- a/README.md",
+      "  +++ b/README.md",
+      "  @@ -1,5 +1,6 @@",
+      "  ---",
+      "  -old line",
+      "  -",
+      "  +new line",
+      "  ===",
+      "  ___",
+      "  PATCH",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. No, and tell Codex what to do differently (esc)",
+    ]);
+    expect(codexDiff.ambiguousCursor).toBe(false);
+    expect(codexDiff.highlightedOption).toMatchObject({ index: 1, scope: "once", label: "Yes, proceed (y)", highlighted: true });
+    expect(codexDiff.options).toHaveLength(2);
+
+    // Unnumbered Antigravity menu directly after diff/separator lines (even with no blank line)
+    // must NOT pull diff headers or ASCII separators into the option list.
+    const agyUnnumbered = parseAgyApprovalOptions([
+      "  --- a/src/auth.ts",
+      "  +++ b/src/auth.ts",
+      "  @@ -10,3 +10,4 @@",
+      "  -const allow = false;",
+      "  +const allow = true;",
+      "  ---",
+      "  ===",
+      "  ___",
+      "> Yes, allow once",
+      "  No, exit",
+    ]);
+    expect(agyUnnumbered.ambiguousCursor).toBe(false);
+    expect(agyUnnumbered.options.map((o) => [o.label, o.scope, o.highlighted])).toEqual([
+      ["Yes, allow once", "once", true],
+      ["No, exit", "deny", false],
+    ]);
+    expect(agyUnnumbered.highlightedOption?.label).toBe("Yes, allow once");
+
+    // Unnumbered menu below a command body containing a markdown ordered list + `---` still parses cleanly.
+    const agyUnnumberedAfterList = parseAgyApprovalOptions([
+      "  $ cat <<'EOF'",
+      "  1. Build project",
+      "  2. Run tests",
+      "  ---",
+      "  EOF",
+      "",
+      "> Yes, allow once",
+      "  No, exit",
+    ]);
+    expect(agyUnnumberedAfterList.ambiguousCursor).toBe(false);
+    expect(agyUnnumberedAfterList.options.map((o) => [o.label, o.scope, o.highlighted])).toEqual([
+      ["Yes, allow once", "once", true],
+      ["No, exit", "deny", false],
+    ]);
+    expect(agyUnnumberedAfterList.highlightedOption?.label).toBe("Yes, allow once");
+  });
+
+  it("keeps only the bottom option block when command body contains a numbered list before ---, while staying fail-closed on cursor spoofing", () => {
+    const withOrderedList = parseCodexApprovalOptions([
+      "  $ cat <<'EOF' > PLAN.md",
+      "  1. Run migrations",
+      "  2. Restart workers",
+      "  ---",
+      "  EOF",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. No, and tell Codex what to do differently (esc)",
+    ]);
+    expect(withOrderedList.ambiguousCursor).toBe(false);
+    expect(withOrderedList.options.map((o) => [o.index, o.label, o.scope])).toEqual([
+      [1, "Yes, proceed (y)", "once"],
+      [2, "No, and tell Codex what to do differently (esc)", "deny"],
+    ]);
+    expect(withOrderedList.highlightedOption?.label).toBe("Yes, proceed (y)");
+
+    // Spoofed cursor inside command body before `---` alongside a real cursor below MUST still fail closed.
+    const spoofed = parseCodexApprovalOptions([
+      "  $ cat <<'EOF'",
+      "  > 1. Yes",
+      "  ---",
+      "  EOF",
+      "  1. Yes, proceed (y)",
+      "› 2. Yes, and don't ask again",
+      "  3. No",
+    ]);
+    expect(spoofed.ambiguousCursor).toBe(true);
+    expect(spoofed.highlightedOption).toBeNull();
+    expect(spoofed.options.every((o) => !o.highlighted)).toBe(true);
+
+    // Spoofed `> Yes` ABOVE cursorless numbered options MUST NOT fall back to highlighting `> Yes`.
+    const spoofedAboveCursorlessNumbered = parseAgyApprovalOptions([
+      "  $ cat <<'EOF'",
+      "  > Yes",
+      "  ---",
+      "  EOF",
+      "  1. Yes, allow once",
+      "  2. No, cancel",
+    ]);
+    expect(spoofedAboveCursorlessNumbered.highlightedOption).toBeNull();
+    expect(spoofedAboveCursorlessNumbered.options.every((o) => !o.highlighted)).toBe(true);
+  });
+
+  it("traverses matched nested Unicode boxes before options while still stopping at real outer dialog borders", () => {
+    const nestedDiffBox = parseCodexApprovalOptions([
+      "╭────────────────────────╮",
+      "│ src/auth.ts            │",
+      "│ ---                    │",
+      "│  10 - allow = false;   │",
+      "│  11 + allow = true;    │",
+      "╰────────────────────────╯",
+      "› 1. Yes, proceed (y)",
+      "  2. No (esc)",
+      "────────────────────────",
+      "  status footer should not append",
+    ]);
+    expect(nestedDiffBox.ambiguousCursor).toBe(false);
+    expect(nestedDiffBox.options.map((o) => [o.index, o.label, o.scope])).toEqual([
+      [1, "Yes, proceed (y)", "once"],
+      [2, "No (esc)", "deny"],
+    ]);
+    expect(nestedDiffBox.highlightedOption?.label).toBe("Yes, proceed (y)");
+
+    // A real outer Unicode border before options separates a stale region from another widget below -> refuse to jump across.
+    const behindOuterBorder = parseClaudeApprovalOptions([
+      "  $ echo done",
+      "────────────────────────",
+      "❯ 1. Yes",
+      "  2. No",
+    ]);
+    expect(behindOuterBorder.options).toEqual([]);
+    expect(behindOuterBorder.highlightedOption).toBeNull();
+
+    // A spoofed cursor above a real Unicode border + real cursor past it still marks ambiguousCursor.
+    const postUnicodeBorderCursor = parseCodexApprovalOptions([
+      "  > Yes",
+      "────────────────────────",
+      "› 1. Yes, and don't ask again",
+      "  2. No",
+    ]);
+    expect(postUnicodeBorderCursor.ambiguousCursor).toBe(true);
+    expect(postUnicodeBorderCursor.highlightedOption).toBeNull();
+  });
+
+  it("refuses to guess when options are genuinely cut off or scrolled off below a command/diff preview", () => {
+    const cutOffDiff = [
+      "  $ git apply <<'PATCH'",
+      "  --- a/src/app.ts",
+      "  +++ b/src/app.ts",
+      "  @@ -1,4 +1,5 @@",
+      "  ---",
+      "  ===",
+      "  ___",
+      "  -old",
+      "  +new",
+    ];
+    for (const parse of [parseClaudeApprovalOptions, parseCodexApprovalOptions, parseAgyApprovalOptions, parsePiApprovalOptions]) {
+      const parsed = parse(cutOffDiff);
+      expect(parsed.options).toEqual([]);
+      expect(parsed.highlightedOption).toBeNull();
+    }
+
+    // Command body with an ordered list and `---` when real options scrolled off must never produce a highlighted option.
+    const cutOffWithList = parseCodexApprovalOptions([
+      "  $ cat <<'EOF'",
+      "  1. Build project",
+      "  2. Run tests",
+      "  ---",
+      "  EOF",
+    ]);
+    expect(cutOffWithList.highlightedOption).toBeNull();
+    expect(cutOffWithList.options.every((o) => o.scope === null && o.readOnly && o.keySequence === null)).toBe(true);
+
+    // Options visible past `---` but without any cursor glyph -> highlightedOption must stay null.
+    const noCursor = parseCodexApprovalOptions([
+      "  $ echo hi",
+      "  ---",
+      "  1. Yes, proceed (y)",
+      "  2. No (esc)",
+    ]);
+    expect(noCursor.options).toHaveLength(2);
+    expect(noCursor.highlightedOption).toBeNull();
+  });
+
+  it("treats non-Braille spinner status rows (◐, ✳, etc.) as footers without appending them to options", () => {
+    for (const statusRow of ["◐ 1 background task", "◓ working", "✳ Thinking...", "✽ Running"]) {
+      expect(isFooterOrStatusLine(statusRow), statusRow).toBe(true);
+    }
+
+    const claude = parseClaudeApprovalOptions([
+      "❯ 1. Yes",
+      "  2. No",
+      "◐ 1 background task",
+      "✳ Thinking...",
+    ]);
+    expect(claude.options.map((o) => o.label)).toEqual(["Yes", "No"]);
+    expect(claude.highlightedOption?.label).toBe("Yes");
+
+    const agy = parseAgyApprovalOptions([
+      "> Yes, allow once",
+      "  No, exit",
+      "◐ 1 background task",
+    ]);
+    expect(agy.options.map((o) => o.label)).toEqual(["Yes, allow once", "No, exit"]);
   });
 });

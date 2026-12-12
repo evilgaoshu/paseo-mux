@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { createTuiApprovalSupport, isOneTimeAllowOption, parseDialog } from "../server/harness/tui-approvals.js";
-import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -392,6 +392,467 @@ describe("createTuiApprovalSupport", () => {
       expect(driver.stepIndex).toBe(1);
       expect(driver.currentScreen).toContain("didn't start because this folder isn't");
     });
+
+    it("approves cleanly while animated spinners advance mid-approval across claude, codex, agy, and pi without dialog_changed livelock (#154)", async () => {
+      // 1. Claude Code Bash approval: Braille + starburst + footer quarter-circle spinners ticking on every read AND inside guarded_send_keys TOCTOU window.
+      const claudeSpinnerFrames = [
+        { braille: "⠋", star: "✢", footer: "◐" },
+        { braille: "⠙", star: "✳", footer: "◓" },
+        { braille: "⠹", star: "✶", footer: "◑" },
+        { braille: "⠸", star: "✻", footer: "◒" },
+      ] as const;
+      const renderClaudeSpin = (tick: number) => {
+        const f = claudeSpinnerFrames[tick % claudeSpinnerFrames.length]!;
+        return [
+          `${f.braille} Streaming background log line ${tick}`,
+          `${f.star} Running tool pre-check (${tick}s)`,
+          CLAUDE_APPROVAL_BASH,
+          `${f.footer} medium · /effort`,
+        ].join("\n");
+      };
+      let claudeTick = 0;
+      const claudeDriver = createDeterministicTuiReplayDriver(
+        {
+          agent: "claude",
+          label: "Claude Code",
+          steps: [
+            { label: "approval-bash-spinning", screen: renderClaudeSpin(0), status: "blocked" },
+            { label: "after-enter", expectKeys: ["enter"], screen: CLAUDE_IDLE, status: "idle" },
+          ],
+        },
+        {
+          onRead: (_n, api) => {
+            claudeTick += 1;
+            api.setScreen(renderClaudeSpin(claudeTick));
+          },
+          onBeforeGuardedSend: (_n, params, api) => {
+            expect(params.screen_hash_mode).toBe("approval_dialog");
+            claudeTick += 1;
+            api.setScreen(renderClaudeSpin(claudeTick));
+          },
+        },
+      );
+      const claudeSnap = await claudeDriver.snap();
+      expect(claudeSnap.pending).toHaveLength(1);
+      expect(await claudeDriver.resolve(claudeSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes", optionScope: "once" },
+      });
+      expect(claudeDriver.sentKeys).toEqual([["enter"]]);
+      expect(claudeDriver.stepIndex).toBe(1);
+
+      // 2. Claude Code two-step trust prompt (Down -> 150ms redraw -> Enter) with live spinner ticking across both steps.
+      const claudeTrustSpinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"] as const;
+      let claudeTrustTick = 0;
+      const withSpinnerFooter = (base: string, tick: number) =>
+        `${base}\n${claudeTrustSpinners[tick % claudeTrustSpinners.length]} status redraw ${tick}`;
+      const claudeTrustDriver = createDeterministicTuiReplayDriver(
+        sequenceToReplayScript(CLAUDE_TRUST_ALLOW_SEQ, {
+          0: { screen: withSpinnerFooter(CLAUDE_TRUST_ALLOW_SEQ.steps[0]!.screen, 0) },
+          1: { redrawDelayMs: 150, screen: withSpinnerFooter(CLAUDE_TRUST_ALLOW_SEQ.steps[1]!.screen, 1) },
+          2: { redrawDelayMs: 150 },
+        }),
+        {
+          onBeforeGuardedSend: (sendCount, params, api) => {
+            expect(params.screen_hash_mode).toBe("approval_dialog");
+            claudeTrustTick += 1;
+            const base =
+              sendCount === 1
+                ? CLAUDE_TRUST_ALLOW_SEQ.steps[0]!.screen
+                : CLAUDE_TRUST_ALLOW_SEQ.steps[1]!.screen;
+            api.setScreen(withSpinnerFooter(base, claudeTrustTick + 1));
+          },
+        },
+      );
+      const claudeTrustSnap = await claudeTrustDriver.snap();
+      expect(claudeTrustSnap.pending).toHaveLength(1);
+      expect(await claudeTrustDriver.resolve(claudeTrustSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
+      });
+      expect(claudeTrustDriver.sentKeys).toEqual([["down"], ["enter"]]);
+
+      // 3. Codex command approval with animated Braille spinner above the unframed dialog.
+      const codexSpinners = ["⠋", "⠙", "⠹", "⠸"] as const;
+      const renderCodexSpin = (tick: number) =>
+        CODEX_APPROVAL_COMMAND.replace(
+          "• Running touch PASEO_TUI_FIXTURE.txt",
+          `${codexSpinners[tick % codexSpinners.length]} Running touch PASEO_TUI_FIXTURE.txt (${tick}s)`,
+        );
+      let codexTick = 0;
+      const codexDriver = createDeterministicTuiReplayDriver(
+        {
+          agent: "codex",
+          label: "Codex",
+          steps: [
+            { label: "codex-spinning", screen: renderCodexSpin(0), status: "blocked" },
+            { label: "after-enter", expectKeys: ["enter"], screen: CODEX_TRUST_ALLOW_SEQ.steps[1]!.screen, status: "idle" },
+          ],
+        },
+        {
+          onRead: (_n, api) => {
+            codexTick += 1;
+            api.setScreen(renderCodexSpin(codexTick));
+          },
+          onBeforeGuardedSend: (_n, params, api) => {
+            expect(params.screen_hash_mode).toBe("approval_dialog");
+            codexTick += 1;
+            api.setScreen(renderCodexSpin(codexTick));
+          },
+        },
+      );
+      const codexSnap = await codexDriver.snap();
+      expect(codexSnap.pending).toHaveLength(1);
+      expect(await codexDriver.resolve(codexSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, proceed (y)", optionScope: "once" },
+      });
+      expect(codexDriver.sentKeys).toEqual([["enter"]]);
+      expect(codexDriver.stepIndex).toBe(1);
+
+      // 4. Antigravity Command approval with animated Braille spinner in the status bar footer.
+      const agyCommandBase = [
+        "Ran 11 commands",
+        "Command",
+        "────────────────────────────────────────",
+        "Reason: Switches active GitHub CLI account.",
+        "Requesting permission for:",
+        "  gh auth switch --user evilgaoshu",
+        "",
+        "Run this command?",
+        "> 1. Yes, run command",
+        "  2. No, cancel",
+        "  ↑/↓ Navigate · tab Amend · esc Skip",
+        "esc to cancel    ⠋ auto · Gemini 4 Neon · high",
+      ].join("\n");
+      const agySpinners = ["⠋", "⠙", "⠹", "⠸"] as const;
+      const renderAgySpin = (tick: number) =>
+        agyCommandBase.replace("⠋ auto · Gemini 4 Neon · high", `${agySpinners[tick % agySpinners.length]} auto · Gemini 4 Neon · high`);
+      let agyTick = 0;
+      const agyDriver = createDeterministicTuiReplayDriver(
+        {
+          agent: "agy",
+          label: "Antigravity",
+          steps: [
+            { label: "agy-spinning", screen: renderAgySpin(0), status: "blocked" },
+            { label: "after-enter", expectKeys: ["enter"], screen: AGY_IDLE_PLAIN, status: "idle" },
+          ],
+        },
+        {
+          onRead: (_n, api) => {
+            agyTick += 1;
+            api.setScreen(renderAgySpin(agyTick));
+          },
+          onBeforeGuardedSend: (_n, params, api) => {
+            expect(params.screen_hash_mode).toBe("approval_dialog");
+            agyTick += 1;
+            api.setScreen(renderAgySpin(agyTick));
+          },
+        },
+      );
+      const agySnap = await agyDriver.snap();
+      expect(agySnap.pending).toHaveLength(1);
+      expect(await agyDriver.resolve(agySnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, run command", optionScope: "once" },
+      });
+      expect(agyDriver.sentKeys).toEqual([["enter"]]);
+      expect(agyDriver.stepIndex).toBe(1);
+
+      // 5. Pi trust-prompt with animated Braille spinner outside the top/bottom solid rules.
+      const piSpinners = ["⠋", "⠙", "⠹", "⠸"] as const;
+      const renderPiSpin = (tick: number) =>
+        `${piSpinners[tick % piSpinners.length]} checking project extensions (${tick}s)\n${PI_TRUST_ALLOW_SEQ.steps[0]!.screen}\n${piSpinners[(tick + 1) % piSpinners.length]} waiting for input`;
+      let piTick = 0;
+      const piDriver = createDeterministicTuiReplayDriver(
+        sequenceToReplayScript(PI_TRUST_ALLOW_SEQ, {
+          0: { screen: renderPiSpin(0) },
+        }),
+        {
+          onRead: (_n, api) => {
+            piTick += 1;
+            api.setScreen(renderPiSpin(piTick));
+          },
+          onBeforeGuardedSend: (_n, params, api) => {
+            expect(params.screen_hash_mode).toBe("approval_dialog");
+            piTick += 1;
+            api.setScreen(renderPiSpin(piTick));
+          },
+        },
+      );
+      const piSnap = await piDriver.snap();
+      expect(piSnap.pending).toHaveLength(1);
+      expect(await piDriver.resolve(piSnap.pending[0]!.id, "allow")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Trust", optionScope: "persistent" },
+      });
+      expect(piDriver.sentKeys).toEqual([["enter"]]);
+      expect(piDriver.stepIndex).toBe(1);
+    });
+
+    it("refuses approval (dialog_changed, zero keys) when dialog text, options, or highlighted option mutates mid-approval (#154)", async () => {
+      const cases: Array<{
+        name: string;
+        agent: ApprovalHarnessId;
+        initial: string;
+        mutated: string;
+      }> = [
+        {
+          name: "claude: command text changes mid-approval",
+          agent: "claude",
+          initial: CLAUDE_APPROVAL_BASH,
+          mutated: CLAUDE_APPROVAL_BASH.replace("\n touch PASEO_TUI_FIXTURE.txt\n", "\n rm -rf /important\n"),
+        },
+        {
+          name: "claude: option label widens mid-approval",
+          agent: "claude",
+          initial: CLAUDE_APPROVAL_BASH,
+          mutated: CLAUDE_APPROVAL_BASH.replace(" ❯ 1. Yes\n", " ❯ 1. Yes, allow all commands forever\n"),
+        },
+        {
+          name: "claude: option order swaps mid-approval",
+          agent: "claude",
+          initial: CLAUDE_APPROVAL_BASH,
+          mutated: CLAUDE_APPROVAL_BASH.replace(
+            " ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/pmx-workspace from this project",
+            " ❯ 1. Yes, and always allow access to /tmp/pmx-workspace from this project\n   2. Yes",
+          ),
+        },
+        {
+          name: "claude: highlighted option moves to persistent option mid-approval",
+          agent: "claude",
+          initial: CLAUDE_APPROVAL_BASH,
+          mutated: CLAUDE_APPROVAL_BASH.replace(
+            " ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/pmx-workspace from this project",
+            "   1. Yes\n ❯ 2. Yes, and always allow access to /tmp/pmx-workspace from this project",
+          ),
+        },
+        {
+          name: "codex: command text changes mid-approval",
+          agent: "codex",
+          initial: CODEX_APPROVAL_COMMAND,
+          mutated: CODEX_APPROVAL_COMMAND.replace("$ touch PASEO_TUI_FIXTURE.txt", "$ rm -rf /srv"),
+        },
+        {
+          name: "codex: highlighted option moves to prefix-grant mid-approval",
+          agent: "codex",
+          initial: CODEX_APPROVAL_COMMAND,
+          mutated: CODEX_APPROVAL_COMMAND.replace(
+            "› 1. Yes, proceed (y)\n  2. Yes, and don't ask again",
+            "  1. Yes, proceed (y)\n› 2. Yes, and don't ask again",
+          ),
+        },
+        {
+          name: "agy: highlighted option moves from Yes to No mid-approval",
+          agent: "agy",
+          initial: AGY_TRUST_PROMPT,
+          mutated: AGY_TRUST_PROMPT.replace("> Yes, I trust this folder\n  No, exit", "  Yes, I trust this folder\n> No, exit"),
+        },
+        {
+          name: "pi: highlighted option moves from Trust to Trust parent folder mid-approval",
+          agent: "pi",
+          initial: PI_TRUST_PROMPT,
+          mutated: PI_TRUST_PROMPT.replace(
+            " → Trust\n   Trust parent folder (/tmp)",
+            "   Trust\n → Trust parent folder (/tmp)",
+          ),
+        },
+      ];
+
+      for (const tc of cases) {
+        expect(tc.mutated, tc.name).not.toBe(tc.initial);
+        const driver = createDeterministicTuiReplayDriver(
+          {
+            agent: tc.agent,
+            steps: [{ label: "initial", screen: tc.initial, status: "blocked" }],
+          },
+          {
+            onBeforeGuardedSend: (_n, _params, api) => {
+              // Exact TOCTOU window: screen mutates AFTER resolveApproval's pane.read and BEFORE guarded_send_keys verifies.
+              api.setScreen(tc.mutated);
+            },
+          },
+        );
+        const snap = await driver.snap();
+        expect(snap.pending, tc.name).toHaveLength(1);
+        const res = await driver.resolve(snap.pending[0]!.id, "allow");
+        expect(res, tc.name).toMatchObject({ type: "rejected", code: "dialog_changed" });
+        expect(driver.sentKeys, tc.name).toEqual([]);
+      }
+    });
+
+    it("parses options and approves commands containing ---, ===, and unified diffs (@@ / --- / +++) without truncation (#154)", async () => {
+      const codexDiffScreen = [
+        "  Would you like to run the following command?",
+        "",
+        "  Environment: local",
+        "",
+        "  $ git apply <<'EOF'",
+        "  ===",
+        "  --- a/src/auth.ts",
+        "  +++ b/src/auth.ts",
+        "  @@ -10,4 +10,5 @@ export function check() {",
+        "  ---",
+        "  -  return false;",
+        "  +  return true;",
+        "  ===",
+        "  EOF",
+        "",
+        "› 1. Yes, proceed (y)",
+        "  2. Yes, and don't ask again for commands that start with `git apply` (p)",
+        "  3. No, and tell Codex what to do differently (esc)",
+        "",
+        "  Press enter to confirm or esc to cancel",
+      ].join("\n");
+
+      const claudeDiffScreen = [
+        "────────────────────────────────────────────────────────────────────────────────────────────────────",
+        " Bash command",
+        " Apply patch and update frontmatter",
+        "",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " cat <<'EOF' > patch.diff",
+        " ---",
+        " title: release notes",
+        " ===",
+        " --- a/server/guard.ts",
+        " +++ b/server/guard.ts",
+        " @@ -1,3 +1,4 @@",
+        " -const oldFlag = false;",
+        " +const newFlag = true;",
+        " EOF",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. Yes, and always allow access to /tmp/pmx-workspace from this project",
+        "   3. No",
+        "",
+        " tab to amend · esc to cancel",
+      ].join("\n");
+
+      const agyDiffScreen = [
+        "Command",
+        "────────────────────────────────────────────────────────────────────────────────",
+        "Reason: Applies unified diff containing markdown and banner rules.",
+        "Requesting permission for:",
+        "  git apply <<'EOF'",
+        "  ---",
+        "  ===",
+        "  --- a/README.md",
+        "  +++ b/README.md",
+        "  @@ -1,2 +1,3 @@",
+        "  +added line",
+        "  EOF",
+        "",
+        "Run this command?",
+        "> 1. Yes, run command",
+        "  2. No, cancel",
+        "  ↑/↓ Navigate · tab Amend · esc Skip",
+      ].join("\n");
+
+      for (const tc of [
+        { agent: "codex" as const, label: "Codex", screen: codexDiffScreen, expectedHighlight: "Yes, proceed (y)", expectedCount: 3 },
+        { agent: "claude" as const, label: "Claude Code", screen: claudeDiffScreen, expectedHighlight: "Yes", expectedCount: 3 },
+        { agent: "agy" as const, label: "Antigravity", screen: agyDiffScreen, expectedHighlight: "Yes, run command", expectedCount: 2 },
+      ]) {
+        const parsed = parseDialog(tc.screen, tc.label, tc.agent);
+        expect(parsed.options, tc.agent).toHaveLength(tc.expectedCount);
+        expect(parsed.highlightedOption?.label, tc.agent).toBe(tc.expectedHighlight);
+        expect(parsed.highlightedOption?.scope, tc.agent).toBe("once");
+        expect(parsed.preview, tc.agent).toContain("@@");
+
+        const driver = createDeterministicTuiReplayDriver({
+          agent: tc.agent,
+          label: tc.label,
+          steps: [
+            { label: "diff-approval", screen: tc.screen, status: "blocked" },
+            { label: "after-enter", expectKeys: ["enter"], screen: CLAUDE_IDLE, status: "idle" },
+          ],
+        });
+        const snap = await driver.snap();
+        expect(snap.pending, tc.agent).toHaveLength(1);
+        expect(await driver.resolve(snap.pending[0]!.id, "allow"), tc.agent).toMatchObject({
+          type: "resolved",
+          outcome: { outcome: "approved", optionLabel: tc.expectedHighlight, optionScope: "once" },
+        });
+        expect(driver.sentKeys, tc.agent).toEqual([["enter"]]);
+        expect(driver.stepIndex, tc.agent).toBe(1);
+      }
+    });
+
+    it("refuses Allow (unsafe_selection, zero keys) when the options block is genuinely cut off while keeping Deny fail-safe (#154)", async () => {
+      const cutoffCases: Array<{ name: string; agent: ApprovalHarnessId; label: string; screen: string }> = [
+        {
+          name: "codex: long diff pushes entire options block off-screen",
+          agent: "codex",
+          label: "Codex",
+          screen: [
+            "  Would you like to run the following command?",
+            "",
+            "  $ git apply <<'EOF'",
+            "  --- a/src/server.ts",
+            "  +++ b/src/server.ts",
+            "  @@ -1,4 +1,4 @@",
+            "  ---",
+            "  ===",
+            "  +const patched = true;",
+          ].join("\n"),
+        },
+        {
+          name: "claude: screen ends right after question with options scrolled off",
+          agent: "claude",
+          label: "Claude Code",
+          screen: [
+            "────────────────────────────────────────",
+            " Bash command",
+            "   cat notes.md",
+            "   ---",
+            "   ===",
+            " Do you want to proceed?",
+          ].join("\n"),
+        },
+        {
+          name: "claude: options cut off before highlighted cursor row is visible",
+          agent: "claude",
+          label: "Claude Code",
+          screen: [
+            "────────────────────────────────────────",
+            " Bash command",
+            "   git diff",
+            " Do you want to proceed?",
+            "   1. Yes",
+            "   2. Yes, and always allow",
+          ].join("\n"),
+        },
+      ];
+
+      for (const tc of cutoffCases) {
+        const parsed = parseDialog(tc.screen, tc.label, tc.agent);
+        expect(parsed.highlightedOption, tc.name).toBeNull();
+        expect(parsed.highlighted, tc.name).toBeNull();
+
+        const driver = createDeterministicTuiReplayDriver({
+          agent: tc.agent,
+          label: tc.label,
+          steps: [{ label: "cutoff", screen: tc.screen, status: "blocked" }],
+        });
+        const snap = await driver.snap();
+        expect(snap.pending, tc.name).toHaveLength(1);
+        expect(await driver.resolve(snap.pending[0]!.id, "allow"), tc.name).toMatchObject({
+          type: "rejected",
+          code: "unsafe_selection",
+        });
+        expect(driver.sentKeys, tc.name).toEqual([]);
+
+        // Deny (Esc) remains fail-safe even when options are scrolled off.
+        expect(await driver.resolve(snap.pending[0]!.id, "deny"), tc.name).toMatchObject({
+          type: "resolved",
+          outcome: { outcome: "denied" },
+        });
+        expect(driver.sentKeys, tc.name).toEqual([["esc"]]);
+      }
+    });
   });
 
   describe("review regressions", () => {
@@ -425,7 +886,8 @@ describe("createTuiApprovalSupport", () => {
             return { type: "pane_process_info", process_info: { pane_id: "hc:t9", foreground_process_group_id: PID, tty: "/dev/pts/9", foreground_processes: [{ pid: PID, name: "claude" }] } };
           }
           if (method === "pane.guarded_send_keys") {
-            if (params.expected_screen_hash !== hashGuardedScreen(state.screen)) {
+            const hashMode = isGuardedScreenHashMode(params.screen_hash_mode) ? params.screen_hash_mode : "raw";
+            if (params.expected_screen_hash !== hashGuardedScreen(state.screen, hashMode)) {
               return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
             }
             const keys = params.keys as string[];
@@ -953,7 +1415,8 @@ describe("createTuiApprovalSupport", () => {
             };
           }
           if (method === "pane.guarded_send_keys") {
-            if (params.expected_screen_hash !== hashGuardedScreen(screen)) {
+            const hashMode = isGuardedScreenHashMode(params.screen_hash_mode) ? params.screen_hash_mode : "raw";
+            if (params.expected_screen_hash !== hashGuardedScreen(screen, hashMode)) {
               return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "The terminal screen changed before keys were sent." };
             }
             sentKeys.push(params.keys as string[]);

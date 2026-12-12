@@ -18,6 +18,8 @@ if (!scriptPath) {
  *   redrawDelayMs?: number;
  *   transientScreens?: string[];
  *   dropKeyCount?: number;
+ *   backgroundFrames?: string[];
+ *   backgroundIntervalMs?: number;
  *   exitAfter?: boolean;
  * }} PtyReplayStep
  *
@@ -57,6 +59,30 @@ let droppedForCurrentNext = 0;
 let transitioning = false;
 /** @type {Set<ReturnType<typeof setTimeout>>} */
 const timers = new Set();
+/** @type {ReturnType<typeof setInterval> | null} */
+let bgTimer = null;
+
+function stopBackgroundLoop() {
+  if (bgTimer !== null) {
+    clearInterval(bgTimer);
+    bgTimer = null;
+  }
+}
+
+/** @param {PtyReplayStep} step */
+function startBackgroundLoop(step) {
+  stopBackgroundLoop();
+  const frames = Array.isArray(step.backgroundFrames) ? step.backgroundFrames : [];
+  if (frames.length === 0) return;
+  const intervalMs = Math.max(15, step.backgroundIntervalMs ?? 50);
+  let frameIdx = 0;
+  bgTimer = setInterval(() => {
+    if (transitioning) return;
+    const screen = frames[frameIdx % frames.length];
+    frameIdx += 1;
+    renderScreen(screen);
+  }, intervalMs);
+}
 
 /** @param {() => void} fn @param {number} ms */
 function schedule(fn, ms) {
@@ -69,6 +95,7 @@ function schedule(fn, ms) {
 }
 
 function cleanupAndExit(code = 0) {
+  stopBackgroundLoop();
   for (const t of timers) clearTimeout(t);
   timers.clear();
   try {
@@ -116,6 +143,7 @@ function handleKey(key) {
   pendingKeys = [];
   droppedForCurrentNext = 0;
   transitioning = true;
+  stopBackgroundLoop();
 
   const delayMs = Math.max(0, nextStep.redrawDelayMs ?? 0);
   const transients = Array.isArray(nextStep.transientScreens) ? nextStep.transientScreens : [];
@@ -125,6 +153,7 @@ function handleKey(key) {
     transitioning = false;
     renderScreen(nextStep.screen);
     logEvent({ type: "frame", stepIndex: currentStepIdx, label: nextStep.label });
+    startBackgroundLoop(nextStep);
     if (nextStep.exitAfter) {
       schedule(() => cleanupAndExit(0), 50);
     }
@@ -150,6 +179,7 @@ function handleKey(key) {
 // Render initial frame immediately.
 renderScreen(script.steps[0].screen);
 logEvent({ type: "frame", stepIndex: 0, label: script.steps[0].label });
+startBackgroundLoop(script.steps[0]);
 
 if (process.stdin.isTTY) {
   process.stdin.setRawMode(true);

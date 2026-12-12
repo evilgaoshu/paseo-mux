@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import { hashGuardedScreen, normalizeGuardedApprovalScreen } from "../server/backend/guarded-write.js";
 import { createCompositeBackend } from "../server/backend/composite.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
-import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
+import { createTuiApprovalSupport, parseDialog } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { bindingOf } from "../server/binding.js";
 import { MuxHarnessSession } from "../server/session.js";
@@ -594,6 +594,378 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       });
       expect(tmux.commands.filter((c) => c[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "--", "Enter"]]);
       expect(session.state.pending?.text).toBe("[Attached image]");
+    });
+  });
+
+  describe("approval_dialog guarded screen hash mode (issue #154)", () => {
+    const claudeScreen = (opts: {
+      topLog?: string;
+      command?: string;
+      question?: string;
+      options?: string[];
+      footer?: string;
+    } = {}) =>
+      [
+        opts.topLog ?? "⠋ Working on background task (12s)",
+        "────────────────────────────────────────",
+        " Bash command",
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        ` ${opts.command ?? "git status"}`,
+        "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        ` ${opts.question ?? "Do you want to proceed?"}`,
+        ...(opts.options ?? [" ❯ 1. Yes", "   2. Yes, and always allow", "   3. No"]),
+        ` ${opts.footer ?? "tab to amend · esc to cancel"}`,
+      ].join("\n");
+
+    const codexScreen = (opts: {
+      topLog?: string;
+      reason?: string;
+      command?: string;
+      options?: string[];
+      footer?: string;
+    } = {}) =>
+      [
+        opts.topLog ?? "⠋ Running background job (4s)",
+        "",
+        "  Would you like to run the following command?",
+        "",
+        "  Environment: local",
+        ...(opts.reason ? ["", `  Reason: ${opts.reason}`] : []),
+        "",
+        `  $ ${opts.command ?? "cargo test"}`,
+        "",
+        ...(opts.options ?? ["› 1. Yes, proceed (y)", "  2. Yes, and don't ask again", "  3. No (esc)"]),
+        "",
+        `  ${opts.footer ?? "Press enter to confirm or esc to cancel"}`,
+      ].join("\n");
+
+    it("produces identical hashes across spinner frames and outside-dialog noise, while raw mode still detects them", () => {
+      const frame1 = claudeScreen({
+        topLog: "⠋ Compiling module A (12s)\n[log] line 1",
+        footer: "tab to amend · esc to cancel\n◐ 1 background task (12s)",
+      });
+      const frame2 = claudeScreen({
+        topLog: "⠙ Compiling module B (13s)\n[log] line 2\n✳ Thinking...",
+        footer: "tab to amend · esc to cancel\n◓ 1 background task (13s)",
+      });
+      const frame3 = claudeScreen({
+        topLog: "✽ Almost done (14s)",
+        question: "⠋ Do you want to proceed?",
+        footer: "esc to cancel\n⠋ auto · status updated",
+      });
+
+      // Default ("raw") mode preserves exact whole-screen sensitivity for prompt submission callers.
+      expect(hashGuardedScreen(frame1)).not.toBe(hashGuardedScreen(frame2));
+      expect(hashGuardedScreen(frame1, "raw")).toBe(hashGuardedScreen(frame1));
+
+      // "approval_dialog" mode keeps the exact same hash across spinner frames and outside-dialog noise.
+      const h1 = hashGuardedScreen(frame1, "approval_dialog");
+      expect(hashGuardedScreen(frame2, "approval_dialog")).toBe(h1);
+      expect(hashGuardedScreen(frame3, "approval_dialog")).toBe(h1);
+
+      // Codex unbordered command dialog: both plain Reason and question-like Reason ignore scrollback/spinners above.
+      const codex1 = codexScreen({ topLog: "⠋ Working (4s)\n• log line 1", footer: "Press enter to confirm\n⠋ status 1" });
+      const codex2 = codexScreen({ topLog: "⠹ Working (7s)\n• log line 2\n• log line 3", footer: "Press enter to confirm\n⠙ status 2" });
+      expect(hashGuardedScreen(codex1, "approval_dialog")).toBe(hashGuardedScreen(codex2, "approval_dialog"));
+
+      const codexReasonQ1 = codexScreen({
+        topLog: "⠋ Running (1s)",
+        reason: "Do you want to allow this touch command to run outside the sandbox?",
+      });
+      const codexReasonQ2 = codexScreen({
+        topLog: "⠸ Running (9s)\n• unrelated background output",
+        reason: "Do you want to allow this touch command to run outside the sandbox?",
+      });
+      expect(hashGuardedScreen(codexReasonQ1, "approval_dialog")).toBe(hashGuardedScreen(codexReasonQ2, "approval_dialog"));
+      expect(normalizeGuardedApprovalScreen(codexReasonQ1)).toContain("Would you like to run the following command?");
+      expect(normalizeGuardedApprovalScreen(codexReasonQ1)).not.toContain("Running (1s)");
+
+      // Unrecognized loading screen (PR #39 double-null Deny): spinner frame ticks keep the same hash.
+      expect(hashGuardedScreen("⠋ Loading approval...", "approval_dialog")).toBe(
+        hashGuardedScreen("⠙ Loading approval...", "approval_dialog"),
+      );
+      expect(hashGuardedScreen("✢ Loading approval...", "approval_dialog")).toBe(
+        hashGuardedScreen("✳ Loading approval...", "approval_dialog"),
+      );
+      expect(hashGuardedScreen("⠋ Loading approval...", "approval_dialog")).not.toBe(
+        hashGuardedScreen("Do you want to proceed?\n❯ 1. Yes\n  2. No", "approval_dialog"),
+      );
+    });
+
+    it("produces different hashes on ANY change to dialog text, options, option order, or highlighted cursor across all harnesses", () => {
+      const base = hashGuardedScreen(claudeScreen(), "approval_dialog");
+
+      // Command text changed
+      expect(hashGuardedScreen(claudeScreen({ command: "rm -rf /" }), "approval_dialog")).not.toBe(base);
+      // Question text changed
+      expect(hashGuardedScreen(claudeScreen({ question: "Do you want to delete this file?" }), "approval_dialog")).not.toBe(base);
+      // Option wording changed
+      expect(
+        hashGuardedScreen(
+          claudeScreen({ options: [" ❯ 1. Yes, always", "   2. Yes, and always allow", "   3. No"] }),
+          "approval_dialog",
+        ),
+      ).not.toBe(base);
+      // Option order changed
+      expect(
+        hashGuardedScreen(
+          claudeScreen({ options: [" ❯ 1. No", "   2. Yes", "   3. Yes, and always allow"] }),
+          "approval_dialog",
+        ),
+      ).not.toBe(base);
+      // Highlighted cursor moved (Claude ❯)
+      expect(
+        hashGuardedScreen(
+          claudeScreen({ options: ["   1. Yes", " ❯ 2. Yes, and always allow", "   3. No"] }),
+          "approval_dialog",
+        ),
+      ).not.toBe(base);
+      // Highlighted cursor disappeared or duplicated
+      expect(
+        hashGuardedScreen(
+          claudeScreen({ options: ["   1. Yes", "   2. Yes, and always allow", "   3. No"] }),
+          "approval_dialog",
+        ),
+      ).not.toBe(base);
+      expect(
+        hashGuardedScreen(
+          claudeScreen({ options: [" ❯ 1. Yes", " ❯ 2. Yes, and always allow", "   3. No"] }),
+          "approval_dialog",
+        ),
+      ).not.toBe(base);
+
+      // Codex cursor (›) moved
+      expect(hashGuardedScreen(codexScreen(), "approval_dialog")).not.toBe(
+        hashGuardedScreen(
+          codexScreen({ options: ["  1. Yes, proceed (y)", "› 2. Yes, and don't ask again", "  3. No (esc)"] }),
+          "approval_dialog",
+        ),
+      );
+
+      // Antigravity unnumbered cursor (>) moved + outside noise ignored
+      const agy1 = [
+        "⠋ Thinking...",
+        "Accessing workspace:",
+        "/tmp/pmx-workspace",
+        "Do you trust the contents of this project?",
+        "> Yes, I trust this folder",
+        "  No, exit",
+        "  ↑/↓ Navigate · enter Confirm",
+        "  ⠋ auto · Gemini 4 Neon · high",
+      ].join("\n");
+      const agy1SpinnerTick = agy1.replace("⠋ Thinking...", "⠙ Thinking...").replace("⠋ auto", "⠹ auto");
+      const agy2CursorMoved = agy1.replace("> Yes, I trust this folder\n  No, exit", "  Yes, I trust this folder\n> No, exit");
+      expect(hashGuardedScreen(agy1, "approval_dialog")).toBe(hashGuardedScreen(agy1SpinnerTick, "approval_dialog"));
+      expect(hashGuardedScreen(agy1, "approval_dialog")).not.toBe(hashGuardedScreen(agy2CursorMoved, "approval_dialog"));
+
+      // Pi unnumbered cursor (→) moved + outside borders ignored
+      const pi1 = [
+        "⠋ previous output",
+        "────────────────────────────────────────",
+        " Trust project folder?",
+        " /tmp/pmx-workspace",
+        " → Trust",
+        "   Do not trust",
+        " ↑↓ navigate  enter select  escape/ctrl+c cancel",
+        "────────────────────────────────────────",
+        "⠙ status bar 12:00:01",
+      ].join("\n");
+      const pi1SpinnerTick = pi1.replace("⠋ previous output", "⠹ next output").replace("12:00:01", "12:00:02");
+      const pi2CursorMoved = pi1.replace(" → Trust\n   Do not trust", "   Trust\n → Do not trust");
+      expect(hashGuardedScreen(pi1, "approval_dialog")).toBe(hashGuardedScreen(pi1SpinnerTick, "approval_dialog"));
+      expect(hashGuardedScreen(pi1, "approval_dialog")).not.toBe(hashGuardedScreen(pi2CursorMoved, "approval_dialog"));
+
+      // Command/diff containing `---`, `===`, `___`, `@@`: neither truncates the dialog hash!
+      const withDiff = (opts: { beforeRule?: string; afterRule?: string; cursorOn?: 1 | 2 } = {}) =>
+        [
+          "  Would you like to run the following command?",
+          "  $ git apply <<'EOF'",
+          `  --- a/${opts.beforeRule ?? "foo.ts"}`,
+          "  +++ b/foo.ts",
+          "  @@ -1,2 +1,2 @@",
+          "  ---",
+          `  ${opts.afterRule ?? "+const ok = true;"}`,
+          "  ===",
+          "  ___",
+          "  EOF",
+          opts.cursorOn === 2 ? "  1. Yes, proceed (y)" : "› 1. Yes, proceed (y)",
+          opts.cursorOn === 2 ? "› 2. No (esc)" : "  2. No (esc)",
+        ].join("\n");
+      const diffBase = hashGuardedScreen(withDiff(), "approval_dialog");
+      expect(hashGuardedScreen(withDiff({ beforeRule: "bar.ts" }), "approval_dialog")).not.toBe(diffBase);
+      expect(hashGuardedScreen(withDiff({ afterRule: "+const evil = true;" }), "approval_dialog")).not.toBe(diffBase);
+      expect(hashGuardedScreen(withDiff({ cursorOn: 2 }), "approval_dialog")).not.toBe(diffBase);
+
+      // Command preview containing a numbered list (`1. Step one`) followed by a footer-like line
+      // (`Press enter to continue`) BEFORE the real menu must NOT break early or omit the real
+      // options/cursor from the guard hash or truncate `parseDialog`'s command/key.
+      const withNumberedAndFooterInBody = (opts: { cursorOn?: 1 | 2; trailingSpinner?: string } = {}) =>
+        [
+          "  Would you like to run the following command?",
+          "  $ cat <<'EOF' > GUIDE.md",
+          "  1. Step one",
+          "  2. Step two",
+          "  Press enter to continue",
+          "  EOF",
+          opts.cursorOn === 2 ? "  1. Yes, proceed (y)" : "› 1. Yes, proceed (y)",
+          opts.cursorOn === 2 ? "› 2. Yes, and don't ask again" : "  2. Yes, and don't ask again",
+          "  3. No (esc)",
+          "  Press enter to confirm or esc to cancel",
+          `  ${opts.trailingSpinner ?? "⠋ status 1s"}`,
+        ].join("\n");
+
+      const bodyBase = hashGuardedScreen(withNumberedAndFooterInBody({ cursorOn: 1 }), "approval_dialog");
+      // Trailing spinner below real options stays invariant
+      expect(
+        hashGuardedScreen(withNumberedAndFooterInBody({ cursorOn: 1, trailingSpinner: "⠙ status 2s" }), "approval_dialog"),
+      ).toBe(bodyBase);
+      // Moving cursor below the command preview's footer-like line MUST change the guard hash!
+      expect(hashGuardedScreen(withNumberedAndFooterInBody({ cursorOn: 2 }), "approval_dialog")).not.toBe(bodyBase);
+
+      // `parseDialog` must also keep `1. Step one` / `2. Step two` / `EOF` in command, contextPreview, and key.
+      const parsedOrdered = parseDialog(withNumberedAndFooterInBody({ cursorOn: 1 }), "Codex", "codex");
+      expect(parsedOrdered.highlightedOption?.label).toBe("Yes, proceed (y)");
+      expect(parsedOrdered.detail).toEqual({
+        type: "shell",
+        command: ["cat <<'EOF' > GUIDE.md", "1. Step one", "2. Step two", "Press enter to continue", "EOF"].join("\n"),
+      });
+      expect(parsedOrdered.contextPreview).toContain("1. Step one");
+      expect(parsedOrdered.contextPreview).toContain("EOF");
+      expect(parsedOrdered.contextPreview).not.toContain("Yes, proceed (y)");
+      expect(parsedOrdered.key).toContain("1. step one");
+      expect(parsedOrdered.key).toContain("eof");
+      expect(parsedOrdered.key).not.toContain("yes, proceed");
+    });
+
+    it("enforces identical approval_dialog hash parity across TmuxClient, HerdrCoreClient, RexClient, and CompositeBackendClient", async () => {
+      const frameA = claudeScreen({ topLog: "⠋ Running (1s)", footer: "tab to amend · esc to cancel\n◐ 1s" });
+      const frameASpinnerTick = claudeScreen({ topLog: "⠙ Running (2s)\n[bg] log line", footer: "tab to amend · esc to cancel\n◓ 2s" });
+      const frameACursorMoved = claudeScreen({
+        topLog: "⠙ Running (2s)",
+        options: ["   1. Yes", " ❯ 2. Yes, and always allow", "   3. No"],
+      });
+
+      const expectedHash = hashGuardedScreen(frameA, "approval_dialog");
+
+      const tmux = makeTmuxHarness(frameA, 1234);
+      const rex = makeRexHarness(frameA, 5678);
+      let hcScreen = frameA;
+      const hcServer = await createFakeHerdrCoreServer({ getScreen: () => hcScreen, getPid: () => 4242 });
+      const hc = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
+      cleanups.push(() => hc.dispose());
+      const composite = createCompositeBackend({ mode: "auto", herdrCore: hc, rex: rex.client, tmux: tmux.client });
+
+      // 1. Highlighted cursor moved -> ALL THREE backends reject via composite without sending any key!
+      tmux.setScreen(frameACursorMoved);
+      rex.setScreen(frameACursorMoved);
+      hcScreen = frameACursorMoved;
+
+      for (const [paneId, pid] of [
+        ["tmux:%1", 1234],
+        ["rex:block:b1", 5678],
+        ["hc:t1", 4242],
+      ] as const) {
+        const res = await composite.request("pane.guarded_send_keys", {
+          pane_id: paneId,
+          keys: ["enter"],
+          expected_screen_hash: expectedHash,
+          expected_pid: pid,
+          screen: { source: "visible", strip_ansi: true },
+          screen_hash_mode: "approval_dialog",
+        });
+        expect(res, paneId).toMatchObject({ type: "rejected", mode: "best-effort", code: "screen_changed" });
+      }
+      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toEqual([]);
+      expect(rex.calls.filter((c) => c[0] === "send-key")).toEqual([]);
+      expect(hcServer.calls.filter((c) => c.method === "terminal.keys")).toEqual([]);
+
+      // 2. Only spinner/outside-dialog noise changed -> ALL THREE backends succeed and send Enter!
+      tmux.setScreen(frameASpinnerTick);
+      rex.setScreen(frameASpinnerTick);
+      hcScreen = frameASpinnerTick;
+
+      for (const [paneId, pid] of [
+        ["tmux:%1", 1234],
+        ["rex:block:b1", 5678],
+        ["hc:t1", 4242],
+      ] as const) {
+        const res = await composite.request("pane.guarded_send_keys", {
+          pane_id: paneId,
+          keys: ["enter"],
+          expected_screen_hash: expectedHash,
+          expected_pid: pid,
+          screen: { source: "visible", strip_ansi: true },
+          screen_hash_mode: "approval_dialog",
+        });
+        expect(res, paneId).toEqual({ type: "ok", mode: "best-effort" });
+      }
+      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toHaveLength(1);
+      expect(rex.calls.filter((c) => c[0] === "send-key")).toHaveLength(1);
+      expect(hcServer.calls.filter((c) => c.method === "terminal.keys")).toHaveLength(1);
+
+      // 3. Unknown screen_hash_mode is rejected cleanly with invalid_params.
+      await expect(
+        tmux.client.request("pane.guarded_send_keys", {
+          pane_id: "tmux:%1",
+          keys: ["enter"],
+          expected_screen_hash: expectedHash,
+          screen_hash_mode: "bogus" as unknown as "raw",
+        }),
+      ).rejects.toThrow(/Invalid screen_hash_mode/);
+    });
+
+    it("tui-approvals.ts over TmuxClient/HerdrCoreClient/RexClient: succeeds when spinner ticks between read and write, refuses when highlight moves", async () => {
+      const frame1 = claudeScreen({ topLog: "⠋ Running (1s)", footer: "tab to amend · esc to cancel\n◐ 1s" });
+      const frame2Spinner = claudeScreen({ topLog: "⠸ Running (5s)\n[log] new line", footer: "tab to amend · esc to cancel\n◑ 5s" });
+      const frame3HighlightMoved = claudeScreen({
+        topLog: "⠸ Running (5s)",
+        options: ["   1. Yes", " ❯ 2. Yes, and always allow", "   3. No"],
+      });
+
+      const tmux = makeTmuxHarness(frame1, 1234);
+      let readCalls = 0;
+      let nextSwap = frame2Spinner;
+      const controller = new AbortController();
+      const pane: PaneObservation = {
+        terminalId: "tmux:%1",
+        paneId: () => "tmux:%1",
+        request: mockBackendRequest(async (method, params, options) => {
+          if (method === "agent.get") {
+            return { type: "agent_info", agent: makeAgent({ agent_status: "blocked" }) };
+          }
+          const result = await tmux.client.request(method, params, options);
+          if (method === "pane.read") {
+            readCalls += 1;
+            if (readCalls === 2 || readCalls === 4) {
+              tmux.setScreen(nextSwap);
+            }
+          }
+          return result;
+        }),
+        signal: controller.signal,
+      };
+      const target: ConfigTarget = { pid: 1234, ref: { kind: "id", value: "s-spin" }, instanceId: "1234@1" };
+      const ctx: ApprovalContext = { pane, status: "blocked" };
+      const support = createTuiApprovalSupport({ label: "Claude Code" });
+
+      // 1. Spinner + outside-dialog noise mutate between resolveApproval's readVisibleScreen and guardedSendKeys -> MUST SUCCEED!
+      const snap1 = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+      const card1 = snap1 !== "unsupported" ? snap1.pending[0]! : null;
+      const ok = await support.resolveApproval!(target, card1!.id, { type: "allow" }, controller.signal, ctx);
+      expect(ok).toMatchObject({ type: "resolved", mode: "best-effort", outcome: { outcome: "approved" } });
+      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toEqual([["send-keys", "-t", "%1", "--", "Enter"]]);
+
+      // Reset blocked episode so we can test highlight-move TOCTOU rejection on the next card.
+      await support.snapshotApprovals!(target, null, controller.signal, { pane, status: "working" });
+      tmux.setScreen(frame1);
+      nextSwap = frame3HighlightMoved;
+
+      // 2. Highlighted option shifts to "always allow" between readVisibleScreen and guardedSendKeys -> MUST REFUSE!
+      const snap2 = await support.snapshotApprovals!(target, null, controller.signal, ctx);
+      const card2 = snap2 !== "unsupported" ? snap2.pending[0]! : null;
+      const refused = await support.resolveApproval!(target, card2!.id, { type: "allow" }, controller.signal, ctx);
+      expect(refused).toMatchObject({ type: "rejected", code: "dialog_changed", mode: "best-effort" });
+      expect(tmux.commands.filter((c) => c[0] === "send-keys")).toHaveLength(1);
     });
   });
 });

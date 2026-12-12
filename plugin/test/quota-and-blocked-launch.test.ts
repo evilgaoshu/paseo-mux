@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const execFileAsync = promisify(execFile);
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
-import { hashGuardedScreen } from "../server/backend/guarded-write.js";
+import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import {
   agyQuotaCachePath,
   buildAgyUsageEnv,
@@ -126,7 +126,8 @@ describe("blocked startup launch + immediate TUI approval card", () => {
         };
       }
       if (method === "pane.guarded_send_keys") {
-        const expectedHash = hashGuardedScreen("Trust this folder?\n/repo\n> 1. Yes, trust this folder\n  2. No, exit");
+        const hashMode = isGuardedScreenHashMode(params?.screen_hash_mode) ? params.screen_hash_mode : "raw";
+        const expectedHash = hashGuardedScreen("Trust this folder?\n/repo\n> 1. Yes, trust this folder\n  2. No, exit", hashMode);
         if (params?.expected_screen_hash !== expectedHash) {
           return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed" };
         }

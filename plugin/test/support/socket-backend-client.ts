@@ -164,6 +164,7 @@ export class SocketBackendClient {
         expected_screen_hash: expectedScreenHash,
         keys: [...keys],
         ...(options?.expectedPid !== undefined ? { expected_pid: options.expectedPid } : {}),
+        ...(options?.screenHashMode !== undefined ? { screen_hash_mode: options.screenHashMode } : {}),
         ...(options?.screen
           ? {
               screen: {
