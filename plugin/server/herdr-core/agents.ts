@@ -6,6 +6,7 @@ import {
   sanitizeBracketedText,
   stripAnsi,
 } from "../backend/shell-quote.js";
+import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type { InterruptPaneOptions } from "../backend/pane-backend.js";
 import {
@@ -65,12 +66,25 @@ export class HerdrCoreAgents {
   private readonly rpc: HerdrCoreRpc;
   private readonly snapshots: HerdrCoreSnapshots;
   private readonly addresses: HcAddressState;
+  private readonly scope?: DisposeScope;
 
-  constructor(deps: { config: HerdrCoreConfig; rpc: HerdrCoreRpc; snapshots: HerdrCoreSnapshots; addresses: HcAddressState }) {
+  constructor(deps: {
+    config: HerdrCoreConfig;
+    rpc: HerdrCoreRpc;
+    snapshots: HerdrCoreSnapshots;
+    addresses: HcAddressState;
+    scope?: DisposeScope;
+  }) {
     this.config = deps.config;
     this.rpc = deps.rpc;
     this.snapshots = deps.snapshots;
     this.addresses = deps.addresses;
+    this.scope = deps.scope;
+  }
+
+  private abortError(signal?: AbortSignal): BackendError {
+    if (this.scope) return this.scope.abortError(HC_ABORT_MESSAGE, signal);
+    return signal?.reason instanceof BackendError ? signal.reason : new BackendError("aborted", HC_ABORT_MESSAGE);
   }
 
   async createWorkspace(
@@ -266,8 +280,9 @@ export class HerdrCoreAgents {
    * interrupting so an interrupt never lands on a replacement process.
    */
   async interruptPane(paneId: string, options: InterruptPaneOptions = {}): Promise<PaneInterruptResult> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", HC_ABORT_MESSAGE);
+    const effective = this.scope ? this.scope.effectiveSignal(options.signal) : options.signal;
+    if (effective?.aborted) {
+      throw this.abortError(effective);
     }
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
@@ -392,8 +407,9 @@ export class HerdrCoreAgents {
   }
 
   async agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "herdr-core request aborted");
+    const effective = this.scope ? this.scope.effectiveSignal(options.signal) : options.signal;
+    if (effective?.aborted) {
+      throw this.abortError(effective);
     }
     const hcAddr = isHerdrCoreId(target) ? parseHcPaneId(target) : null;
     if (hcAddr) {

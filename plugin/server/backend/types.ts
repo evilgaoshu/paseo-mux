@@ -45,6 +45,20 @@ export class BackendError extends Error {
   }
 }
 
+/** A backend client was retired after a settings change; callers can distinguish this from normal aborts/outages. */
+export class ClientRetiredError extends BackendError {
+  declare readonly code: "client_retired";
+  constructor(message = "Backend client retired after settings change") {
+    super("client_retired", message);
+    this.name = "ClientRetiredError";
+  }
+}
+
+/** True when `error` is a `BackendError` representing either request/client abort or settings-driven client retirement. */
+export function isAbortedOrRetiredError(error: unknown): boolean {
+  return error instanceof BackendError && (error.code === "aborted" || error.code === "client_retired");
+}
+
 /** `agent.prompt` wait options. */
 export interface AgentPromptWaitOptions {
   until?: Array<"idle" | "working" | "blocked" | "done" | "unknown">;

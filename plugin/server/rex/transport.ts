@@ -194,15 +194,19 @@ export function defaultReadProcTty(pid: number, deps?: ResolveLocalTtyDeps): Pro
   return resolveLocalProcessTty(pid, deps);
 }
 
+function abortErrorForSignal(signal: AbortSignal | undefined): BackendError {
+  return signal?.reason instanceof BackendError ? signal.reason : new BackendError("aborted", REX_ABORT_MESSAGE);
+}
+
 export function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => void, baseEnv: NodeJS.ProcessEnv): RexExecFn {
   return async (args, options) => {
     if (options?.signal?.aborted) {
-      throw new BackendError("aborted", "rex request aborted");
+      throw abortErrorForSignal(options.signal);
     }
     const rexBin = await getBin();
     return new Promise((resolvePromise, reject) => {
       if (options?.signal?.aborted) {
-        reject(new BackendError("aborted", "rex request aborted"));
+        reject(abortErrorForSignal(options.signal));
         return;
       }
       const child = execFile(
@@ -218,7 +222,7 @@ export function defaultExecRex(getBin: () => Promise<string>, onEnoent: () => vo
         (error, stdout, stderr) => {
           if (error) {
             if (isAbortError(error)) {
-              reject(new BackendError("aborted", "rex request aborted"));
+              reject(abortErrorForSignal(options?.signal));
               return;
             }
             if (isEnoentBinaryError(error)) {

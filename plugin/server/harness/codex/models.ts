@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
@@ -234,4 +235,29 @@ export async function readCodexCatalog(ctx?: { host?: HarnessHostContext }): Pro
   ]);
   const defaults = rawConfig ? parseCodexConfigToml(rawConfig) : { model: null, reasoningEffort: null };
   return parseCodexModelsCache(rawCache, defaults);
+}
+
+async function fileStatKey(path: string): Promise<string> {
+  try {
+    const info = await lstat(path);
+    return `${info.size}:${info.mtimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/** Compute a deterministic cache key for Codex's local catalog inputs (`models_cache.json` + `config.toml`). */
+export async function codexCatalogCacheKey(options?: {
+  scope?: "global" | "workspace";
+  cwd?: string;
+  host?: HarnessHostContext;
+}): Promise<string> {
+  const base = codexHome(options?.host);
+  const [modelsCacheStat, configTomlStat] = await Promise.all([
+    fileStatKey(join(base, "models_cache.json")),
+    fileStatKey(join(base, "config.toml")),
+  ]);
+  return createHash("sha256")
+    .update(JSON.stringify(["codex/1", base, modelsCacheStat, configTomlStat]))
+    .digest("hex");
 }

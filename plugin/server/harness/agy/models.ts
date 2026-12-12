@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
@@ -267,4 +268,28 @@ export async function readAgyCatalog(options: {
   } catch {
     return null;
   }
+}
+
+async function fileStatKey(path: string): Promise<string> {
+  try {
+    const info = await lstat(path);
+    return `${info.size}:${info.mtimeMs}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/** Compute a deterministic cache key for Antigravity's resolved CLI binary and local settings file. */
+export async function agyCatalogCacheKey(options?: {
+  scope?: "global" | "workspace";
+  cwd?: string;
+  host?: HarnessHostContext;
+}): Promise<string> {
+  const [resolvedBin, settingsStat] = await Promise.all([
+    resolveAgyBinary(options?.host).catch(() => "missing"),
+    fileStatKey(join(agyDataDir(options?.host), "settings.json")),
+  ]);
+  return createHash("sha256")
+    .update(JSON.stringify(["agy/1", resolvedBin, settingsStat]))
+    .digest("hex");
 }

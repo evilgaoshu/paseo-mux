@@ -42,8 +42,10 @@ export interface ManagementDeps {
   rexClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
   /** Safe argv builder for focusing a Rex block (`rex <args...>`). */
   rexFocusArgs?(terminalId: string, sessionId?: string): string[];
-  /** Optional tmux backend client; when supplied, `auto`/`tmux` modes run herdr-core + Rex + tmux simultaneously. */
-  tmuxClient?: PaneBackendClient;
+  /** Optional tmux backend client or lazy factory; when supplied, `auto`/`tmux` modes include it. */
+  tmuxClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
+  /** Optional invalidation subscription fired when backend settings change so cached composites/health are dropped immediately. */
+  subscribeBackendInvalidation?(listener: () => void): () => void;
   /** Absolute path of the `tmux` CLI, or null. Defaults to a PATH lookup when `tmuxClient` is configured. */
   findTmux?(): Promise<string | null>;
   /** Safe argv builder for attaching to a tmux pane (`tmux <args...>`). */

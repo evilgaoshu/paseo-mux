@@ -363,6 +363,13 @@ export interface HarnessAdapter {
   readonly settingKey?: HarnessSettingKey;
   /** Plugin-directory-relative path to a self-contained SVG; Paseo shows it beside this harness's chats and import rows. */
   readonly icon?: string;
+  /** http(s) documentation URL surfaced on Paseo's provider metadata. */
+  readonly docsUrl?: string;
+  /** Optional installation links surfaced on Paseo's provider metadata (never performs network update checks or installs). */
+  readonly installation?: {
+    readonly installUrl?: string;
+    readonly updateUrl?: string;
+  };
   /** The backend `agent` values this adapter claims for new work; "any" = the fallback adapter. */
   readonly nativeKinds: readonly string[] | "any";
   /** Optional: extra OSC/status app names (e.g. `"claude-code"`, `"antigravity-cli"`) normalized to this adapter's native kind. */
@@ -480,6 +487,12 @@ export interface HarnessAdapter {
   configure?(target: ConfigTarget, changes: { model?: string; thinkingLevel?: string }, signal?: AbortSignal): Promise<ConfigureResult>;
   /** Optional: discover available models and defaults without requiring an already-open session. */
   readCatalog?(ctx?: { cwd?: string; host?: HarnessHostContext; signal?: AbortSignal }): Promise<HarnessConfig | null>;
+  /** Optional: compute a cache key for Paseo's catalog cache; return `undefined` to disable cross-scope caching. */
+  getCatalogCacheKey?(options: {
+    scope: "global" | "workspace";
+    cwd?: string;
+    host?: HarnessHostContext;
+  }): Promise<string | undefined> | string | undefined;
   /** Optional Paseo catalog refresh policy (`"on_demand"` recommended when `readCatalog` spawns a CLI / network probe). */
   readonly catalogRefresh?: "background" | "on_demand";
   /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */

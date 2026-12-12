@@ -5,7 +5,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
-import { agyLaunchArgs, readAgyCatalog } from "./models.js";
+import { agyCatalogCacheKey, agyLaunchArgs, readAgyCatalog } from "./models.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { listAgyCommands } from "./commands.js";
@@ -166,6 +166,8 @@ export const agyAdapter: AgyAdapter = {
   label: "Antigravity",
   settingKey: "enableAgy",
   icon: "assets/agy-mux.svg",
+  docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
+  installation: { installUrl: "https://antigravity.google/docs" },
   nativeKinds: ["agy"],
   appHints: ["antigravity", "antigravity-cli"],
   readPidSessionId: (pid, ctx) => readAgyPidSessionId(pid, ctx),
@@ -180,6 +182,7 @@ export const agyAdapter: AgyAdapter = {
   },
   catalogRefresh: "on_demand",
   readCatalog: (ctx) => readAgyCatalog({ host: ctx?.host, signal: ctx?.signal }),
+  getCatalogCacheKey: (options) => agyCatalogCacheKey(options),
   cliVersion: { command: "agy", args: ["--version"], verifiedBaseline: "1.5.25" },
   resumeArgs: agyResumeArgs,
   sessionRoots: (ctx) => agySessionRoots(ctx),
