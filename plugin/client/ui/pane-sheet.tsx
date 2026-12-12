@@ -12,6 +12,7 @@ import {
   backendLabel,
   backendOf,
   compactHomePath,
+  configuredRemoteHostAlias,
   duplicateArchiveSkippedMessage,
   duplicateChatsToArchive,
   errorMessage,
@@ -30,6 +31,7 @@ import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
 import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenAgentInFlight, useOpenTerminal, type RemoteHostsState, type RemoteMachineStatus } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
+import { RemoteHostAliasPicker } from "./remote-host-alias-picker.js";
 import { paletteFor, SPACE, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 interface RemotePaneBannerSpec {
@@ -146,8 +148,25 @@ function remotePaneBanner(
     case "unmatched":
     case undefined:
       if (remoteHosts?.supported) {
-        // Hosts match on their exact label (or server ID): a host added as e.g. `user@10.0.0.5` never matches
-        // `homelab`, and reinstalling paseo-mux there wouldn't fix that, so point at the label first.
+        const configuredAlias = configuredRemoteHostAlias(remoteMachine, remoteHosts.aliases);
+        if (configuredAlias && remoteHosts.currentServerId && configuredAlias === remoteHosts.currentServerId) {
+          return {
+            tone: "warning",
+            title,
+            text: andTerminal(`Saved alias for ${remoteMachine} points to this host (${configuredAlias}), which isn't allowed. Map ${remoteMachine} to another Paseo host or remove the alias`, "already"),
+            showInstallCommand: false,
+          };
+        }
+        if (configuredAlias) {
+          return {
+            tone: "warning",
+            title,
+            text: andTerminal(`${remoteMachine} is aliased to Paseo host ${configuredAlias}, which is not configured here. Pick another Paseo host or remove the alias to open or attach chats here`, "already"),
+            showInstallCommand: false,
+          };
+        }
+        // Hosts match on explicit alias or exact label (or server ID): a host added as e.g. `user@10.0.0.5` never
+        // matches `homelab` without an alias or matching label, so point at label/alias before setup.
         return {
           tone: "accent",
           title,
@@ -402,6 +421,49 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const installCompanion = useInstallCompanion();
 
   const remoteBanner = remotePaneBanner(agent, remoteMachine, Boolean(navigation), Boolean(actions.openAgent), actions.openTerminal, remoteHosts, remoteStatus);
+  const configuredAlias = remoteMachine ? configuredRemoteHostAlias(remoteMachine, remoteHosts?.aliases) : null;
+  const availableAliasHosts = remoteHosts?.availableHosts ?? [];
+  const canMapHost = Boolean(
+    remoteMachine &&
+    remoteHosts?.canEditAliases &&
+    remoteHosts.setAlias &&
+    availableAliasHosts.length > 0 &&
+    (remoteStatus?.kind === "unmatched" || remoteStatus?.kind === "ambiguous"),
+  );
+  const canRemoveAlias = Boolean(
+    remoteMachine &&
+    remoteHosts?.canEditAliases &&
+    remoteHosts.removeAlias &&
+    configuredAlias &&
+    remoteStatus?.kind === "unmatched",
+  );
+  const [mappingHost, setMappingHost] = useState(false);
+  useEffect(() => {
+    if (!canMapHost) setMappingHost(false);
+  }, [canMapHost]);
+  const handleSaveAlias = useCallback(
+    async (serverId: string): Promise<boolean> => {
+      if (!remoteMachine || !remoteHosts?.setAlias) return false;
+      const ok = await remoteHosts.setAlias(remoteMachine, serverId);
+      if (ok) {
+        const target = availableAliasHosts.find((host) => host.serverId === serverId);
+        const targetLabel = target?.label.trim() || serverId;
+        toast.show(`Mapped ${remoteMachine} to ${targetLabel}`, { variant: "success" });
+        setMappingHost(false);
+      }
+      return ok;
+    },
+    [remoteMachine, remoteHosts, availableAliasHosts, toast],
+  );
+  const handleRemoveAlias = useCallback(async (): Promise<boolean> => {
+    if (!remoteMachine || !remoteHosts?.removeAlias) return false;
+    const ok = await remoteHosts.removeAlias(remoteMachine);
+    if (ok) {
+      toast.show(`Removed alias for ${remoteMachine}`, { variant: "info" });
+      setMappingHost(false);
+    }
+    return ok;
+  }, [remoteMachine, remoteHosts, toast]);
   const localPi = isLocalPiAgent(agent);
   const piCompanion = localPi ? companion : null;
   const companionTarget = useMemo(() => ({ terminalId: agent.terminalId, paneId: agent.paneId }), [agent.terminalId, agent.paneId]);
@@ -498,7 +560,45 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
       {remoteBanner ? (
         <Banner tone={remoteBanner.tone} title={remoteBanner.title} styles={styles} theme={theme}>
           <Text style={styles.muted}>{remoteBanner.text}</Text>
-          {remoteBanner.showInstallCommand ? (
+          {canMapHost && mappingHost && remoteMachine ? (
+            <RemoteHostAliasPicker
+              machine={remoteMachine}
+              availableHosts={availableAliasHosts}
+              currentAliasServerId={configuredAlias}
+              saving={Boolean(remoteHosts?.savingAliases)}
+              saveError={remoteHosts?.aliasSaveError ?? null}
+              onSave={handleSaveAlias}
+              onRemove={canRemoveAlias ? handleRemoveAlias : undefined}
+              onCancel={() => setMappingHost(false)}
+              theme={theme}
+              styles={styles}
+            />
+          ) : canMapHost || canRemoveAlias ? (
+            <>
+              <View style={styles.actions}>
+                {canMapHost ? (
+                  <Button
+                    kind="secondary"
+                    label={configuredAlias ? "Change Paseo host" : "Map to Paseo host"}
+                    disabled={Boolean(remoteHosts?.savingAliases)}
+                    onPress={() => setMappingHost(true)}
+                    styles={styles}
+                  />
+                ) : null}
+                {canRemoveAlias ? (
+                  <Button
+                    kind="outline"
+                    label="Remove alias"
+                    disabled={Boolean(remoteHosts?.savingAliases)}
+                    onPress={() => void handleRemoveAlias()}
+                    styles={styles}
+                  />
+                ) : null}
+              </View>
+              <ErrorText error={remoteHosts?.aliasSaveError} styles={styles} />
+            </>
+          ) : null}
+          {remoteBanner.showInstallCommand && !mappingHost ? (
             <View style={styles.codeBox}>
               <Text style={[styles.mono, styles.grow]} selectable numberOfLines={2}>{PASEO_MUX_INSTALL_COMMAND}</Text>
               <Button label="Copy" accessibilityLabel="Copy setup command" onPress={() => copyText(PASEO_MUX_INSTALL_COMMAND)} styles={styles} />

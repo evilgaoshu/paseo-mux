@@ -148,12 +148,14 @@ The button runs the backend's own attach command (`herdr-core attach`, `tmux att
 
 ## Remote host chats can't attach
 
-Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and `Rex` (`rex:<host>/block:…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by exact host label.
+Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and `Rex` (`rex:<host>/block:…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by an explicit **remote host alias** or exact host label.
 
 | Message | Fix |
 |---|---|
-| No online Paseo host named `<machine>` matched. … | Connect the remote machine's Paseo daemon in Paseo, and set its **host label** (or `serverId`) to match `<machine>` **exactly (case-sensitive)** — for example `homelab` ≠ `Homelab` and `user@10.0.0.5` ≠ `homelab`. |
-| Multiple Paseo hosts match `<machine>`, so Mux won't guess … | Rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
+| No online Paseo host named `<machine>` matched. … | Connect the remote machine's Paseo daemon in Paseo, then either map `<machine>` to that host using **Map host** / **Map to Paseo host** (or **Settings → Plugins → paseo-mux → Remote host aliases**), or set its **host label** to match `<machine>` **exactly (case-sensitive)** — for example `homelab` ≠ `Homelab` and `user@10.0.0.5` ≠ `homelab`. |
+| `<machine>` is aliased to Paseo host `<serverId>`, which is not configured here. … | That saved alias points to a Paseo host that is no longer configured on this client (Mux never falls back to guessing). Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in **Settings → Plugins → paseo-mux → Remote host aliases**. |
+| Saved alias for `<machine>` points to this host (`<serverId>`), which isn't allowed. … | A remote machine cannot be mapped to the current local Paseo host. Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in Mux settings. |
+| Multiple Paseo hosts match `<machine>`, so Mux won't guess … | Map `<machine>` to the intended Paseo host via **Map host** / **Map to Paseo host** (saved by `serverId`), or rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
 | Paseo host `<label>` is offline … | Bring that host online in Paseo. |
 | Paseo host `<label>` is online, but paseo-mux is not installed on it yet. … | Install Paseo + `paseo-mux` on the remote machine (`npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin`) and enable plugins there. |
 | paseo-mux on Paseo host `<label>` has no terminal backend available … | Ensure `herdr-core`, `rex`, or `tmux` is running and reachable by the remote Paseo daemon's user. |

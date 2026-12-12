@@ -48,6 +48,7 @@ import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
 import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
 import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { RemoteHostAliasSheet } from "./ui/remote-host-alias-picker.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles, type WebPressableState } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
@@ -58,7 +59,8 @@ type Sheet =
   | { kind: "close"; item: FlatAgent }
   | { kind: "new"; workspaceId: string | null; target?: SectionNewTarget | null }
   | { kind: "backends" }
-  | { kind: "sort" };
+  | { kind: "sort" }
+  | { kind: "map-host"; machine: string };
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
@@ -168,6 +170,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setSheet({ kind: "new", workspaceId, target: target ?? null });
   }, []);
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
+  const openMapHost = useCallback((machine: string) => setSheet({ kind: "map-host", machine }), []);
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
   // chips and visible sections only filter that, and `items` is the same flat list (in the overview's order).
@@ -395,9 +398,10 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         onMore={openPane}
         onClosePane={openClosePane}
         onNew={openNew}
+        onMapHost={openMapHost}
       />
     ),
-    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew],
+    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, openMapHost],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -747,6 +751,13 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         open={sheet?.kind === "sort"}
         sort={sort}
         onChange={setSort}
+        onClose={closeSheet}
+        theme={theme}
+        styles={styles}
+      />
+      <RemoteHostAliasSheet
+        machine={sheet?.kind === "map-host" ? sheet.machine : null}
+        remoteHosts={remoteHosts}
         onClose={closeSheet}
         theme={theme}
         styles={styles}

@@ -1,5 +1,8 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { normalizeRemoteHostAliases, type RemoteHostAliases } from "./remote.js";
+
+export type { RemoteHostAliases };
 
 /**
  * Host-scoped plugin settings, shared by the server (registerSettings) and the client (useSettings).
@@ -40,9 +43,12 @@ export const muxSettings = defineSettings({
     compactTimeline: z.boolean().default(true),
     /** On: send Paseo native notifications when a Mux agent becomes blocked or finishes a turn while unseen. */
     notificationsEnabled: z.boolean().default(true),
-  }).transform(({ enablePi, enableOmp, ...values }) => ({
+    /** Explicit remote machine name -> Paseo host `serverId` aliases (case-sensitive keys; never stores mutable labels). */
+    remoteHostAliases: z.record(z.string(), z.string()).default({}),
+  }).transform(({ enablePi, enableOmp, remoteHostAliases, ...values }) => ({
     ...values,
     enablePi: enablePi ?? (enableOmp !== false),
+    remoteHostAliases: normalizeRemoteHostAliases(remoteHostAliases),
   })),
 });
 
