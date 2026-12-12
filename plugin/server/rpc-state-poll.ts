@@ -1,6 +1,8 @@
 import { sessionRefOf } from "./binding.js";
 import type { StateStamper } from "./activity.js";
 import { type FinishedUnseenStore, livePaneIdentities } from "./finished-unseen.js";
+import type { AdapterResolver } from "./harness/resolve.js";
+import type { MuxNotifier } from "./notifications.js";
 import { type ActiveBackendResolver, bothSucceeded } from "./rpc-backend.js";
 import type { ManagementDeps } from "./rpc-context.js";
 
@@ -23,16 +25,20 @@ export function createStatePoller({
   deps,
   now,
   backend,
+  resolver,
   stamper,
   finishedUnseen,
+  notifier,
   terminalIdToAgentId,
   isStopped,
 }: {
   deps: ManagementDeps;
   now: () => number;
   backend: ActiveBackendResolver;
+  resolver: AdapterResolver;
   stamper: StateStamper;
   finishedUnseen: FinishedUnseenStore;
+  notifier: MuxNotifier;
   terminalIdToAgentId: ReadonlyMap<string, string>;
   isStopped: () => boolean;
 }): StatePoller {
@@ -40,7 +46,8 @@ export function createStatePoller({
   const sampleStates = async (): Promise<void> => {
     try {
       await finishedUnseen.load();
-      const { backendMode } = await deps.readSettings();
+      const { backendMode, notificationsEnabled: notificationsSetting } = await deps.readSettings();
+      const notificationsEnabled = notificationsSetting ?? true;
       const { listAgents, listPanes } = await backend.resolve(backendMode);
       const listedAt = now();
       // `pane.list` tells a pane `agent.list` left out (failed detection) from a closed one; without it nothing is pruned.
@@ -49,25 +56,44 @@ export function createStatePoller({
       for (const agent of agents) {
         stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, at);
         if (agent.agent) {
-          finishedUnseen.observePane({
+          const sessionRef = sessionRefOf(agent);
+          const paseoAgentId = terminalIdToAgentId.get(agent.terminal_id) ?? null;
+          const newlyFinishedUnseen = finishedUnseen.observePane({
             terminalId: agent.terminal_id,
-            sessionRef: sessionRefOf(agent),
+            sessionRef,
             status: agent.agent_status,
             completionSeq: agent.completion_seq ?? null,
-            paseoAgentId: terminalIdToAgentId.get(agent.terminal_id) ?? null,
+            paseoAgentId,
             plain: false,
             agentKind: agent.agent,
             stateChangeSeq: agent.state_change_seq,
             observedAt: listedAt,
           });
+          notifier.observePane({
+            terminalId: agent.terminal_id,
+            paneId: agent.pane_id,
+            sessionRef,
+            status: agent.agent_status,
+            agentKind: agent.agent,
+            harness: resolver.select(agent.agent)?.label ?? agent.display_agent ?? null,
+            title: agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? null,
+            name: agent.name ?? null,
+            cwd: agent.cwd ?? agent.foreground_cwd ?? null,
+            paseoAgentId,
+            plain: false,
+            stateChangeSeq: agent.state_change_seq,
+            observedAt: listedAt,
+            newlyFinishedUnseen,
+            notificationsEnabled,
+          });
         }
       }
       stamper.retain(new Set(agents.map((agent) => agent.terminal_id)));
       if (paneListing) {
-        finishedUnseen.prune(
-          livePaneIdentities(agents, paneListing.panes),
-          bothSucceeded(succeededBackends, paneListing.succeededBackends),
-        );
+        const liveIdentities = livePaneIdentities(agents, paneListing.panes);
+        const healthyBackends = bothSucceeded(succeededBackends, paneListing.succeededBackends);
+        finishedUnseen.prune(liveIdentities, healthyBackends);
+        notifier.prune(liveIdentities, healthyBackends);
       }
     } catch {
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.

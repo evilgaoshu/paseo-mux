@@ -17,14 +17,15 @@ import { errorMessage } from "./rpc-support.js";
 
 export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
   const {
-    deps, resolver, now, enabledMap, stamper, finishedUnseen, agentIdToTerminalId, terminalIdToAgentId,
+    deps, resolver, now, enabledMap, stamper, finishedUnseen, notifier, agentIdToTerminalId, terminalIdToAgentId,
     attach, statePoll, paneSeenCache, reconnects, probes,
   } = ctx;
   const lastRequiresAttention = new Map<string, boolean>();
 
   server.handle(muxOverviewRpc, async ({ noAutoStart }, { paseo }) => {
     await finishedUnseen.load();
-    const { piEnabled, backendMode, defaultLaunchBackend, enabled: enabledFor } = await deps.readSettings();
+    const { piEnabled, backendMode, defaultLaunchBackend, enabled: enabledFor, notificationsEnabled: notificationsSetting } = await deps.readSettings();
+    const notificationsEnabled = notificationsSetting ?? true;
     if (!noAutoStart) await statePoll.ensure();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     const [chatResult, backendResult] = await Promise.allSettled([
@@ -105,17 +106,38 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
           if (isPlain(agent)) continue;
           const bound = reconciled.get(agent.terminal_id);
           const fact = facts.get(agent.terminal_id)!;
-          finishedUnseen.observePane({
+          const resolved = ownerAdapter(reconciled, agent, resolver);
+          const adapter = resolved && enabled(resolved.id) ? resolved : undefined;
+          const sessionRef = sessionRefOf(agent);
+          const paseoAgentId = bound?.owner.agentId ?? null;
+          const newlyFinishedUnseen = finishedUnseen.observePane({
             terminalId: agent.terminal_id,
-            sessionRef: sessionRefOf(agent),
+            sessionRef,
             status: agent.agent_status,
             completionSeq: agent.completion_seq ?? null,
             lastAssistantAt: fact.transcriptRead ? fact.summary.lastAssistantAt : undefined,
-            paseoAgentId: bound?.owner.agentId ?? null,
+            paseoAgentId,
             plain: false,
             agentKind: agent.agent ?? null,
             stateChangeSeq: agent.state_change_seq,
             observedAt: listedAt,
+          });
+          notifier.observePane({
+            terminalId: agent.terminal_id,
+            paneId: agent.pane_id,
+            sessionRef,
+            status: agent.agent_status,
+            agentKind: agent.agent ?? null,
+            harness: adapter?.label ?? agent.display_agent ?? null,
+            title: agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? null,
+            name: agent.name ?? null,
+            cwd: agent.cwd ?? agent.foreground_cwd ?? null,
+            paseoAgentId,
+            plain: false,
+            stateChangeSeq: agent.state_change_seq,
+            observedAt: listedAt,
+            newlyFinishedUnseen,
+            notificationsEnabled,
           });
         }
         if (chatResult.status === "fulfilled") {
@@ -135,10 +157,10 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
           }
         }
         // Only a pane gone from both listings, on a backend that answered both, is pruned.
-        finishedUnseen.prune(
-          livePaneIdentities(agents, panes),
-          bothSucceeded(agentListing.succeededBackends, paneListing.succeededBackends),
-        );
+        const liveIdentities = livePaneIdentities(agents, panes);
+        const healthyBackends = bothSucceeded(agentListing.succeededBackends, paneListing.succeededBackends);
+        finishedUnseen.prune(liveIdentities, healthyBackends);
+        notifier.prune(liveIdentities, healthyBackends);
       }
       const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
       // Pane numbers: the backend's own when it sends one, else the 1-based position among the tab's panes in list order.

@@ -95,6 +95,7 @@ export default function contribute(server: PluginServerContext) {
       defaultLaunchBackend: values.defaultLaunchBackend,
       herdrCoreSocketPath: values.herdrCoreSocketPath,
       rexBin: values.rexBin,
+      notificationsEnabled: values.notificationsEnabled,
       enabled: (adapterId: string) => harnessEnabled(values, adapterId),
     };
   };
@@ -199,6 +200,7 @@ export default function contribute(server: PluginServerContext) {
     boundSessions,
     openSessions,
     finishedUnseen,
+    notifications: server.notifications,
     pendingSteers,
     resolver,
   });

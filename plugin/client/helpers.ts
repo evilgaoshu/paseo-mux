@@ -51,7 +51,7 @@ export function availableLaunchAgents(
   });
 }
 
-export const OVERVIEW_SCREEN_ID = "mux-overview";
+export { OVERVIEW_SCREEN_ID } from "../shared/notifications.js";
 
 export const OVERVIEW_QUERY_KEY = ["mux", "overview"] as const;
 export const OVERVIEW_REFETCH_MS = 10_000;

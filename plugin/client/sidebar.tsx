@@ -1,20 +1,145 @@
-import { useCallback, useEffect } from "react";
-import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { setLocalHostId } from "./cross-host-viewer";
-import { OVERVIEW_SCREEN_ID } from "./helpers";
+import { useCallback, useEffect, useMemo } from "react";
+import { Text, View } from "react-native";
+import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import * as pluginClient from "@getpaseo/plugin/client";
+import type { PluginSidebarItemProps, PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
+import * as PaseoUi from "@getpaseo/plugin/client/ui";
+import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { overviewAttentionCounts, workspaceAttentionCounts } from "./badges.js";
+import { setLocalHostId } from "./cross-host-viewer.js";
+import { OVERVIEW_SCREEN_ID } from "./helpers.js";
+import { useOverview } from "./ui/hooks.js";
+import { paletteFor } from "./ui/styles.js";
 
-export function MuxSidebarItem({ host, currentScreen, openScreen }: PluginSidebarItemProps) {
+const workspaceDirGroupBy = (ws: PluginWorkspaceSnapshot) => ws.directory;
+
+function optionalExport<M extends object, K extends keyof M>(mod: M, key: K): M[K] | undefined {
+  return key in mod ? mod[key] : undefined;
+}
+
+function useOptionalWorkspace(workspaceId: string) {
+  const hook = optionalExport(pluginClient, "useWorkspace");
+  return typeof hook === "function" ? hook(workspaceId) : null;
+}
+
+function useOptionalWorkspacesByDir(hostId: string | undefined) {
+  const query = useMemo(
+    () => (hostId ? { hosts: [hostId], groupBy: workspaceDirGroupBy } : { groupBy: workspaceDirGroupBy }),
+    [hostId],
+  );
+  const hook = optionalExport(pluginClient, "useWorkspaces");
+  return typeof hook === "function" ? hook(query) : undefined;
+}
+
+export function MuxSidebarItem({ host, theme, currentScreen, openScreen }: PluginSidebarItemProps) {
   useEffect(() => {
     setLocalHostId(host?.id);
   }, [host?.id]);
   const open = useCallback(() => openScreen({ screenId: OVERVIEW_SCREEN_ID }), [openScreen]);
+  const { query } = useOverview();
+  const workspaces = query.data?.workspaces;
+  const { blocked, finished } = useMemo(
+    () => overviewAttentionCounts(workspaces ?? []),
+    [workspaces],
+  );
+  const palette = paletteFor(theme);
+  const trailing =
+    blocked > 0 || finished > 0 ? (
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {blocked > 0 ? (
+          <View
+            testID="mux-sidebar-badge-blocked"
+            accessible
+            accessibilityLabel={`${blocked} blocked`}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: 9999,
+              backgroundColor: palette.warningTint,
+            }}
+          >
+            <Icon name="CircleAlert" size={11} color={palette.statusWarning} />
+            <Text style={{ color: palette.statusWarning, fontSize: 11, fontWeight: "600" }}>{blocked}</Text>
+          </View>
+        ) : null}
+        {finished > 0 ? (
+          <View
+            testID="mux-sidebar-badge-finished"
+            accessible
+            accessibilityLabel={`${finished} finished`}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: 9999,
+              backgroundColor: palette.successTint,
+            }}
+          >
+            <Icon name="CircleCheck" size={11} color={palette.statusSuccess} />
+            <Text style={{ color: palette.statusSuccess, fontSize: 11, fontWeight: "600" }}>{finished}</Text>
+          </View>
+        ) : null}
+      </View>
+    ) : undefined;
   return (
     <SidebarRow
       icon="SquareTerminal"
       label="Mux"
       active={currentScreen?.screenId === OVERVIEW_SCREEN_ID}
       onPress={open}
+      trailing={trailing}
     />
+  );
+}
+
+export function MuxWorkspaceRowBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
+  const workspace = useOptionalWorkspace(workspaceId);
+  const rawWorkspaceGroups = useOptionalWorkspacesByDir(host?.id);
+  const allWorkspaceDirectories = useMemo(() => {
+    if (!Array.isArray(rawWorkspaceGroups)) return undefined;
+    const dirs: string[] = [];
+    for (const entry of rawWorkspaceGroups as readonly unknown[]) {
+      if (typeof entry === "string") {
+        if (entry) dirs.push(entry);
+      } else if (entry && typeof entry === "object") {
+        const record = entry as { key?: unknown; directory?: unknown };
+        if (typeof record.key === "string" && record.key) dirs.push(record.key);
+        else if (typeof record.directory === "string" && record.directory) dirs.push(record.directory);
+      }
+    }
+    return dirs.length > 0 ? dirs : undefined;
+  }, [rawWorkspaceGroups]);
+  const { query } = useOverview();
+  const workspaces = query.data?.workspaces;
+  const { blocked, finished } = useMemo(
+    () => workspaceAttentionCounts(workspaces ?? [], workspace?.directory, allWorkspaceDirectories),
+    [workspaces, workspace?.directory, allWorkspaceDirectories],
+  );
+  const WorkspaceRowBadge = optionalExport(PaseoUi, "WorkspaceRowBadge");
+  if (!WorkspaceRowBadge || (blocked === 0 && finished === 0)) return null;
+  return (
+    <>
+      {blocked > 0 ? (
+        <WorkspaceRowBadge
+          icon="CircleAlert"
+          label={String(blocked)}
+          tone="warning"
+          accessibilityLabel={`${blocked} Mux ${blocked === 1 ? "agent" : "agents"} blocked`}
+        />
+      ) : null}
+      {finished > 0 ? (
+        <WorkspaceRowBadge
+          icon="CircleCheck"
+          label={String(finished)}
+          tone="success"
+          accessibilityLabel={`${finished} Mux ${finished === 1 ? "agent" : "agents"} finished`}
+        />
+      ) : null}
+    </>
   );
 }

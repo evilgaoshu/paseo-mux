@@ -1,11 +1,13 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { MuxOverviewScreen } from "./client/overview";
 import { MuxSettings } from "./client/settings";
-import { MuxSidebarItem } from "./client/sidebar";
+import { MuxSidebarItem, MuxWorkspaceRowBadge } from "./client/sidebar";
 import { MuxChatViewer } from "./client/chat-viewer";
 import { MuxPendingSteersPill } from "./client/pending-steers-pill";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { MuxHomePill, MuxModelPill, MuxReconnectPill } from "./client/home";
+import { handleNotificationOpen } from "./client/notifications";
+import { registerMuxActionsAndKeybindings } from "./client/shortcuts";
 import { registerWorkspaceLayout } from "./client/terminal-focus";
 import { registerCrossHostViewerRpc } from "./client/cross-host-viewer";
 import { ActivityGroupRow } from "./client/activity-group-row";
@@ -24,14 +26,7 @@ export default function contribute(client: PluginClientContext) {
       icon: "SquareTerminal",
       Component: MuxSettings,
     }),
-    client.addCommandCenterItem({
-      id: "open-mux",
-      title: "Open Mux home",
-      icon: "House",
-      keywords: ["mux", "herdr-core", "rex", "tmux", "home", "agents", "claude", "codex", "agy", "pi", "chats", "workspaces", "panes"],
-      context: "global",
-      onSelect: ({ openScreen }) => openScreen({ screenId: OVERVIEW_SCREEN_ID }),
-    }),
+    ...registerMuxActionsAndKeybindings(client),
     client.addTimelineRenderer({ kind: DECISION_ROW_KIND, version: DECISION_ROW_VERSION, schema: DecisionRowSchema, Component: DecisionRow }),
     client.addTimelineRenderer({ kind: ACTIVITY_GROUP_KIND, version: ACTIVITY_GROUP_VERSION, schema: ActivityGroupDataSchema, Component: ActivityGroupRow }),
     client.addCommandCenterItem({
@@ -42,17 +37,18 @@ export default function contribute(client: PluginClientContext) {
       context: "global",
       onSelect: ({ openSettings }) => openSettings("mux"),
     }),
-    client.addCommandCenterItem({
-      id: "mux-refresh-agy-quota",
-      title: "Refresh Antigravity quota",
-      icon: "Gauge",
-      keywords: ["mux", "quota", "usage", "antigravity", "agy", "limit", "refresh"],
-      context: "global",
-      onSelect: async ({ rpc }) => {
-        await rpc(muxQuotaRefreshRpc, { adapterId: "agy" });
-      },
-    }),
   ];
+  if (typeof client.addWorkspaceRowBadgeItem === "function") {
+    cleanups.push(client.addWorkspaceRowBadgeItem({
+      id: "mux-attention",
+      title: "Mux agents",
+      icon: "SquareTerminal",
+      Component: MuxWorkspaceRowBadge,
+    }));
+  }
+  if (typeof client.onNotificationOpen === "function") {
+    cleanups.push(client.onNotificationOpen(handleNotificationOpen));
+  }
   if (typeof client.addSlashCommand === "function") {
     cleanups.push(client.addSlashCommand({
       name: "refresh-quota",
