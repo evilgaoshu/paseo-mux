@@ -33,6 +33,7 @@
     "test": "vitest run",
     "test:tmux-smoke": "vitest run -c vitest.tmux-smoke.config.ts",
     "test:herdr-core-smoke": "vitest run -c vitest.herdr-core-smoke.config.ts",
+    "test:rex-smoke": "vitest run -c vitest.rex-smoke.config.ts",
     "test:e2e:daemon": "vitest run -c vitest.e2e-daemon.config.ts",
     "test:e2e:real-cli": "vitest run -c vitest.e2e-real-cli.config.ts",
     "test:e2e:frontend": "vitest run -c vitest.e2e-frontend.config.ts",
