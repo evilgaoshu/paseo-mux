@@ -241,6 +241,7 @@ async function renderNewSheet(overrides: {
   launchAgents?: readonly LaunchAgentOption[];
   backends?: BackendsHealth;
   defaultLaunchBackend?: LaunchBackendWire;
+  styles?: Record<string, unknown>;
   navigation?: { openAgent: ReturnType<typeof vi.fn>; openWorkspace: ReturnType<typeof vi.fn> };
   onChanged?: ReturnType<typeof vi.fn>;
   onClose?: ReturnType<typeof vi.fn>;
@@ -266,7 +267,7 @@ async function renderNewSheet(overrides: {
       ...("defaultLaunchBackend" in overrides ? { defaultLaunchBackend: overrides.defaultLaunchBackend } : {}),
       onClose,
       theme,
-      styles,
+      styles: overrides.styles ?? styles,
       navigation,
       onChanged,
     }),
@@ -1101,5 +1102,29 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       (el) => el.type === Chip,
     );
     expect(backToRexChips.find((c) => c.props?.label === "Rex (unavailable)")?.props?.selected).toBe(true);
+  });
+
+  it("applies styles.inputFocused on the Name TextInput when focused and clears it on blur", async () => {
+    const inputStyle = { borderColor: "#252B2A" };
+    const inputFocusedStyle = { borderColor: "#4a9", outlineColor: "#4a9", outlineWidth: 2, outlineStyle: "solid" };
+    const taggedStyles = new Proxy(
+      { input: inputStyle, inputFocused: inputFocusedStyle } as Record<string, unknown>,
+      { get: (target, key) => (typeof key === "string" && key in target ? target[key] : {}) },
+    );
+
+    const instance = createHookInstance();
+    const initial = await renderNewSheet({ instance, styles: taggedStyles });
+    const nameInput = collectElements(initial.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
+    expect(nameInput.props?.style).toEqual([inputStyle, false]);
+
+    (nameInput.props!.onFocus as () => void)();
+    const focused = await renderNewSheet({ instance, styles: taggedStyles });
+    const focusedInput = collectElements(focused.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
+    expect(focusedInput.props?.style).toEqual([inputStyle, inputFocusedStyle]);
+
+    (focusedInput.props!.onBlur as () => void)();
+    const blurred = await renderNewSheet({ instance, styles: taggedStyles });
+    const blurredInput = collectElements(blurred.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
+    expect(blurredInput.props?.style).toEqual([inputStyle, false]);
   });
 });

@@ -5,14 +5,18 @@ import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { muxFoldersSuggestRpc } from "../shared/rpc.js";
 import { FOLDER_SOURCE_LABELS, FOLDER_SUGGEST_DEBOUNCE_MS, folderFieldValue, folderSuggestKey } from "./helpers.js";
+import type { WebPressableState } from "./ui/styles.js";
 
 /** Subset of the overview's styles the field needs (kept structural so overview.tsx owns the theme). */
 export interface FolderFieldStyles {
   input: object;
+  inputFocused?: object;
   text: object;
   muted: object;
   list: object;
   option: object;
+  optionHovered?: object;
+  optionFocused?: object;
   optionLine: object;
 }
 
@@ -40,6 +44,9 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
 }) {
   const suggest = useRpc(muxFoldersSuggestRpc);
   const [focused, setFocused] = useState(false);
+  // Tracks immediate visual focus for the input ring independently of `focused` (which stays true during the 200ms blur
+  // grace window and while scrolling suggestions on native).
+  const [inputFocused, setInputFocused] = useState(false);
   const query = useDebounced(value, FOLDER_SUGGEST_DEBOUNCE_MS);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (blurTimer.current) clearTimeout(blurTimer.current); }, []);
@@ -74,10 +81,12 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
     pressingRow.current = false;
     browsing.current = false;
     setFocused(true);
+    setInputFocused(true);
   }, [cancelHide]);
   // On web, mousedown on a suggestion row blurs the input before the row's onPress (on release), so the hide is
   // delayed, and a row held down keeps the list until it is released (see onRowPressIn/onRowPressOut).
   const onBlur = useCallback(() => {
+    setInputFocused(false);
     if (pressingRow.current || browsing.current) return;
     hideSoon();
   }, [hideSoon]);
@@ -131,7 +140,7 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
         autoCapitalize="none"
         autoCorrect={false}
         editable={editable}
-        style={styles.input}
+        style={inputFocused && editable !== false && styles.inputFocused ? [styles.input, styles.inputFocused] : styles.input}
       />
       {folders.length > 0 ? (
         <ScrollView
@@ -152,7 +161,12 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
                 onPressIn={onRowPressIn}
                 onPressOut={onRowPressOut}
                 onPress={() => pick(folder.path)}
-                style={({ pressed }) => [styles.option, pressed && { opacity: 0.75 }]}
+                style={({ pressed, hovered, focused: rowFocused }: WebPressableState) => [
+                  styles.option,
+                  hovered && !pressed && styles.optionHovered,
+                  rowFocused && styles.optionFocused,
+                  pressed && { opacity: 0.75 },
+                ]}
               >
                 <View style={styles.optionLine}>
                   <Text style={[styles.text, PATH_TEXT_STYLE]} numberOfLines={1} ellipsizeMode="head">

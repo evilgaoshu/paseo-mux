@@ -323,4 +323,21 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     const terminalGroup = AgentGroupBadge({ spec: null, styles: compactStyles, theme: THEME });
     expect(terminalGroup.props?.accessibilityLabel).toBe("Terminals");
   });
+
+  it("defines Paseo-aligned hover, focus ring, and input focus styles without inner browser focus double-ring", async () => {
+    const { useStyles } = await loadStyles();
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const styles = useStyles(THEME, false);
+
+    expect(styles.hovered).toMatchObject({ opacity: 0.92 });
+    expect(styles.surfaceHovered.backgroundColor).toEqual(expect.any(String));
+    expect(styles.controlHovered.backgroundColor).toEqual(expect.any(String));
+    expect(styles.focused).toMatchObject({ outlineWidth: 2, outlineStyle: "solid", outlineOffset: 1 });
+    expect(styles.focusedInset).toMatchObject({ outlineWidth: 2, outlineStyle: "solid", outlineOffset: -2 });
+    expect(styles.searchBoxFocused).toMatchObject({ borderColor: styles.focused.outlineColor, outlineWidth: 2, outlineStyle: "solid" });
+    expect(styles.search).toMatchObject({ outlineWidth: 0, outlineColor: "transparent" });
+    expect(styles.inputFocused).toMatchObject({ borderColor: styles.focused.outlineColor, outlineWidth: 2, outlineStyle: "solid" });
+    expect(styles.optionHovered.backgroundColor).toBe(styles.surfaceHovered.backgroundColor);
+    expect(styles.optionFocused).toMatchObject({ outlineWidth: 2, outlineStyle: "solid", outlineOffset: -2 });
+  });
 });

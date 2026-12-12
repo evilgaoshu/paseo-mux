@@ -9,7 +9,7 @@ import {
   type ActivityStepKind,
 } from "../shared/activity-group.js";
 import type { StatusTone } from "./helpers.js";
-import { monoFontFamily, paletteFor, toneColor } from "./ui/styles.js";
+import { monoFontFamily, paletteFor, toneColor, type WebPressableState } from "./ui/styles.js";
 
 /** Matches the server's keep-first-5-and-last-N step truncation split. */
 export const OMISSION_HEAD_COUNT = 5;
@@ -123,6 +123,17 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
   const stepSplit = useMemo(
     () => splitStepsForOmissionNotice(data.steps, data.omittedSteps),
     [data.steps, data.omittedSteps],
+  );
+
+  const hoverStyle = useMemo(() => ({ backgroundColor: palette.hoverSurface }), [palette.hoverSurface]);
+  const focusRingStyle = useMemo(
+    () => ({
+      outlineWidth: 2,
+      outlineStyle: "solid" as const,
+      outlineColor: palette.borderFocus,
+      outlineOffset: -1,
+    }),
+    [palette.borderFocus],
   );
 
   const toggleGroup = useCallback(() => {
@@ -286,7 +297,12 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
           accessibilityState={{ expanded: stepExpanded }}
           hitSlop={STEP_HIT_SLOP}
           onPress={() => toggleStep(step.id)}
-          style={({ pressed }) => [{ paddingVertical: 3 }, pressed && { opacity: 0.75 }]}
+          style={({ pressed, hovered, focused }: WebPressableState) => [
+            { paddingVertical: 3, borderRadius: 4 },
+            hovered && !pressed && hoverStyle,
+            focused && focusRingStyle,
+            pressed && { opacity: 0.75 },
+          ]}
         >
           {headerLine}
         </Pressable>
@@ -307,7 +323,7 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
         disabled={!hasExpandedContent}
         hitSlop={HEADER_HIT_SLOP}
         onPress={toggleGroup}
-        style={({ pressed }) => [
+        style={({ pressed, hovered, focused }: WebPressableState) => [
           {
             minHeight: 32,
             flexDirection: "row",
@@ -315,8 +331,11 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
             gap: 6,
             paddingVertical: 5,
             paddingHorizontal: 4,
+            borderRadius: 6,
             minWidth: 0,
           },
+          hasExpandedContent && hovered && !pressed && hoverStyle,
+          hasExpandedContent && focused && focusRingStyle,
           pressed && { opacity: 0.75 },
         ]}
       >

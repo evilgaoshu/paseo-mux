@@ -10,6 +10,12 @@ export interface DerivedPalette {
   readonly borderControl: string;
   /** Subtle 1px rim for elevated neutral pills/buttons on surface1 cards. */
   readonly pillBorder: string;
+  /** Focus border / outline color aligned with Paseo's readable accent. */
+  readonly borderFocus: string;
+  /** Subtle hover wash over flat surfaces (rows, ghost buttons, list options). */
+  readonly hoverSurface: string;
+  /** Subtle hover fill for elevated controls (unselected chips, bordered triggers). */
+  readonly hoverControl: string;
   /** Accent color lifted when needed to meet WCAG AA (>= 4.5:1) on dark/tinted surfaces. */
   readonly readableAccent: string;
   /** Calibrated semantic foreground colors meeting WCAG AA on surface1 and their own tints. */
@@ -209,12 +215,19 @@ export function derivePalette(colors: ThemeColors): DerivedPalette {
   const statusSuccess = deriveReadableTone(colors.statusSuccess, colors.surface1, colors.foreground, tintAlpha);
   const statusWarning = deriveReadableTone(colors.statusWarning, colors.surface1, colors.foreground, tintAlpha);
   const statusDanger = deriveReadableTone(colors.statusDanger, colors.surface1, colors.foreground, tintAlpha);
+  const hoverSurface = parseColor(colors.foreground)
+    ? withAlpha(colors.foreground, isDark ? 0.06 : 0.04)
+    : colors.surface2;
+  const hoverControl = mixHex(surface3, colors.foreground, isDark ? 0.08 : 0.05);
 
   return {
     isDark,
     surface3,
     borderControl,
     pillBorder,
+    borderFocus: readableAccent,
+    hoverSurface,
+    hoverControl,
     readableAccent,
     statusSuccess,
     statusWarning,
