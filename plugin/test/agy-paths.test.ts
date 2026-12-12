@@ -3,9 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  AGY_LSOF_CACHE_TTL_MS,
+  AGY_LSOF_MISS_TTL_MS,
+  AgyLsofCache,
   agyBrainRoot,
   agyDataDir,
   agyTranscriptCandidates,
+  clearAgyLsofCache,
   extractAgyConversationIdFromPath,
   normalizeAgyTranscriptPath,
   parseLsofNameLines,
@@ -263,5 +267,125 @@ describe("agy path helpers", () => {
         listOpenFiles: async () => parsed,
       }),
     ).toBe(liveId);
+  });
+
+  it("caches macOS lsof lookups with TTL, coalesces concurrent reads, supports shorter miss TTL, fresh bypass, and bounded capacity (#154)", async () => {
+    const dataDir = join(tempDir, "agy-macos-cache");
+    const presenceDir = join(dataDir, "presence");
+    await mkdir(presenceDir, { recursive: true });
+    const idA = "aaaaaaaa-1111-4111-8111-111111111111";
+    const idB = "bbbbbbbb-2222-4222-8222-222222222222";
+    const lockA = join(presenceDir, `${idA}.lock`);
+    const lockB = join(presenceDir, `${idB}.lock`);
+    await writeFile(lockA, "");
+    await writeFile(lockB, "");
+
+    let clock = 1000;
+    let lsofCalls = 0;
+    let currentFiles: string[] | null = ["/Users/alice/repo", `${lockB} (deleted)`, lockA];
+
+    const cache = new AgyLsofCache({
+      now: () => clock,
+      maxEntries: 3,
+      listOpenFiles: async () => {
+        lsofCalls += 1;
+        return currentFiles;
+      },
+    });
+    const baseCtx = {
+      home: tempDir,
+      env: { AGY_DATA_DIR: dataDir },
+      platform: "darwin" as const,
+      lsofCache: cache,
+    };
+
+    // Concurrent calls for the same PID coalesce into a single lsof invocation.
+    const concurrent = await Promise.all([
+      readAgyPidSessionId(5001, baseCtx),
+      readAgyPidSessionId(5001, baseCtx),
+      readAgyPidSessionId(5001, baseCtx),
+    ]);
+    expect(concurrent).toEqual([idA, idA, idA]);
+    expect(lsofCalls).toBe(1);
+
+    // Repeated polling within hit TTL uses cache (0 extra forks).
+    clock += AGY_LSOF_CACHE_TTL_MS - 1;
+    expect(await readAgyPidSessionId(5001, baseCtx)).toBe(idA);
+    expect(lsofCalls).toBe(1);
+
+    // Fresh bypass forces a live lookup and updates the cache immediately.
+    currentFiles = ["/Users/alice/repo", lockB];
+    expect(await readAgyPidSessionId(5001, { ...baseCtx, fresh: true })).toBe(idB);
+    expect(lsofCalls).toBe(2);
+    expect(await readAgyPidSessionId(5001, baseCtx)).toBe(idB);
+    expect(lsofCalls).toBe(2);
+
+    // After hit TTL expires, the next read refreshes.
+    clock += AGY_LSOF_CACHE_TTL_MS;
+    expect(await readAgyPidSessionId(5001, baseCtx)).toBe(idB);
+    expect(lsofCalls).toBe(3);
+
+    // Miss / empty lock uses the shorter miss TTL so newly started sessions appear promptly.
+    currentFiles = ["/Users/alice/repo", "/tmp/unrelated.lock"];
+    expect(await readAgyPidSessionId(5002, baseCtx)).toBeNull();
+    expect(lsofCalls).toBe(4);
+    clock += AGY_LSOF_MISS_TTL_MS - 1;
+    expect(await readAgyPidSessionId(5002, baseCtx)).toBeNull();
+    expect(lsofCalls).toBe(4);
+    currentFiles = ["/Users/alice/repo", lockA];
+    clock += 1;
+    expect(await readAgyPidSessionId(5002, baseCtx)).toBe(idA);
+    expect(lsofCalls).toBe(5);
+
+    // Bounded maxEntries (3) evicts oldest PIDs when exceeded.
+    await readAgyPidSessionId(5003, baseCtx);
+    await readAgyPidSessionId(5004, baseCtx);
+    await readAgyPidSessionId(5005, baseCtx);
+    expect(cache.size).toBe(3);
+
+    // clear() drops entries and clearAgyLsofCache() is safe to call.
+    cache.clear();
+    expect(cache.size).toBe(0);
+    clearAgyLsofCache();
+  });
+
+  it("caps macOS agy lsof forks for N=5 panes over 60s of 1.5s polling (#154)", async () => {
+    const dataDir = join(tempDir, "agy-macos-5-panes");
+    const presenceDir = join(dataDir, "presence");
+    await mkdir(presenceDir, { recursive: true });
+    const pids = [6001, 6002, 6003, 6004, 6005];
+    const locks = new Map<number, string>();
+    for (const pid of pids) {
+      const id = `11111111-2222-3333-4444-55555555${pid}`;
+      const lockPath = join(presenceDir, `${id}.lock`);
+      await writeFile(lockPath, "");
+      locks.set(pid, lockPath);
+    }
+
+    let clock = 0;
+    let lsofForks = 0;
+    const cache = new AgyLsofCache({
+      now: () => clock,
+      listOpenFiles: async (pid) => {
+        lsofForks += 1;
+        return ["/Users/alice/repo", locks.get(pid)!];
+      },
+    });
+    const polls = 40; // 60s / 1.5s
+    for (let i = 0; i < polls; i++) {
+      await Promise.all(
+        pids.map((pid) =>
+          readAgyPidSessionId(pid, {
+            home: tempDir,
+            env: { AGY_DATA_DIR: dataDir },
+            platform: "darwin",
+            lsofCache: cache,
+          }),
+        ),
+      );
+      clock += 1500;
+    }
+    // 60s / 10s TTL = 6 refreshes * 5 panes = 30 forks (vs 200 uncached).
+    expect(lsofForks).toBe(30);
   });
 });

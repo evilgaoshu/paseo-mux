@@ -343,7 +343,7 @@ describe("overview finishedUnseen integration", () => {
     const sessionPath = await writeSession("unseen-2.jsonl", [header]);
     seed([pane("p1")], [agent("p1", { ...sessionOf(sessionPath), agent_status: "working" })]);
     const paseo = paseoWith([boundChat("chat-1", "t-p1", sessionPath)]);
-    let clock = Date.parse("2026-11-12T12:00:00.000Z");
+    const clock = Date.parse("2026-11-12T12:00:00.000Z");
     const { overview, paneSeen } = setup({ now: () => clock });
 
     // Working -> idle sets finishedUnseen.

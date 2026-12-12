@@ -93,7 +93,7 @@ function inspectTarget(target) {
     throw error;
   }
   const content = stat.isFile() ? fs.readFileSync(target, "utf8") : undefined;
-  return { content, ours: content !== undefined && content.startsWith(MARKER), directory: stat.isDirectory() };
+  return { content, ours: Boolean(content?.startsWith(MARKER)), directory: stat.isDirectory() };
 }
 
 /**

@@ -1,261 +1,36 @@
+import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import type { FlatAgent, PaneSection } from "../client/view.js";
+import {
+  act,
+  collectText,
+  findHost,
+  renderTree,
+  spyMemoComponent,
+  type MountedTree,
+} from "./support/react-test-harness.js";
 
 /**
  * Real render-count and tick-isolation harness for issue #72:
- * mounts real `WorkspaceSection` -> `PaneRow` -> `PaneRowContent` -> `useTick` instances with per-instance hook state
- * and `React.memo` shallow-prop bailout, proving that leaf ticks update both visible times and VoiceOver
- * `accessibilityLabel` without re-rendering unchanged sections or parent rows, and that static / filtered / empty lists
- * schedule zero timers.
+ * mounts real `WorkspaceSection` -> `PaneRow` -> `PaneRowContent` -> `useTick` through `react-test-renderer`
+ * (real React Fiber, hooks, effects, and `React.memo` shallow-prop bailout), proving that leaf ticks update both
+ * visible times and VoiceOver `accessibilityLabel` without re-rendering unchanged sections or parent rows, and
+ * that static / filtered / empty lists schedule zero timers.
  */
-
-interface EffectSlot {
-  deps: readonly unknown[] | undefined;
-  effect: () => (() => void) | void;
-  cleanup?: (() => void) | void;
-}
-
-interface ComponentInstance {
-  type: unknown;
-  props: Record<string, unknown>;
-  states: unknown[];
-  refs: Array<{ current: unknown }>;
-  memos: Array<{ deps: readonly unknown[]; value: unknown }>;
-  effects: EffectSlot[];
-  children: Map<string, ComponentInstance>;
-  output: unknown;
-  renderCount: number;
-  unmounted: boolean;
-}
-
-let activeInstance: ComponentInstance | null = null;
-let stateIdx = 0;
-let refIdx = 0;
-let memoIdx = 0;
-let effectIdx = 0;
-let pendingEffects: number[] = [];
-
-function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
-  if (!prev || !next || prev.length !== next.length) return true;
-  return next.some((v, i) => !Object.is(v, prev[i]));
-}
-
-function shallowEqual(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  return keysA.every((k) => Object.is(a[k], b[k]));
-}
-
-interface ElementNode {
-  type: unknown;
-  key?: string | number | null;
-  props?: Record<string, unknown>;
-}
-
-const MEMO_TYPE = Symbol.for("react.memo");
-const FRAGMENT_TYPE = Symbol.for("react.fragment");
-
-function isComponentType(type: unknown): boolean {
-  if (typeof type === "function") return true;
-  return Boolean(type && typeof type === "object" && (type as { $$typeof?: symbol }).$$typeof === MEMO_TYPE);
-}
-
-function renderComponentFn(type: unknown): (props: Record<string, unknown>) => unknown {
-  if (typeof type === "function") return type as (props: Record<string, unknown>) => unknown;
-  return (type as { type: (props: Record<string, unknown>) => unknown }).type;
-}
-
-function unmountInstance(inst: ComponentInstance): void {
-  if (inst.unmounted) return;
-  inst.unmounted = true;
-  for (const child of inst.children.values()) unmountInstance(child);
-  inst.children.clear();
-  for (const slot of inst.effects) slot.cleanup?.();
-  inst.effects = [];
-}
-
-function reconcileNode(node: unknown, parent: ComponentInstance, path: string, seen: Set<string>): void {
-  if (!node || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (let index = 0; index < node.length; index++) {
-      reconcileNode(node[index], parent, `${path}[${index}]`, seen);
-    }
-    return;
-  }
-  const el = node as ElementNode;
-  if (!("type" in el)) return;
-  const key = el.key != null ? `${path}:${String(el.key)}` : path;
-  if (isComponentType(el.type)) {
-    seen.add(key);
-    const props = el.props ?? {};
-    const existing = parent.children.get(key);
-    if (existing && existing.type === el.type) {
-      const isMemo = typeof el.type === "object" && (el.type as { $$typeof?: symbol }).$$typeof === MEMO_TYPE;
-      if (isMemo && shallowEqual(existing.props, props)) return;
-      existing.props = props;
-      renderInstance(existing);
-    } else {
-      if (existing) unmountInstance(existing);
-      const child: ComponentInstance = {
-        type: el.type,
-        props,
-        states: [],
-        refs: [],
-        memos: [],
-        effects: [],
-        children: new Map(),
-        output: null,
-        renderCount: 0,
-        unmounted: false,
-      };
-      parent.children.set(key, child);
-      renderInstance(child);
-    }
-    return;
-  }
-  if (el.type === FRAGMENT_TYPE || typeof el.type === "string") {
-    if (el.props && "children" in el.props) {
-      reconcileNode(el.props.children, parent, `${key}.c`, seen);
-    }
-  }
-}
-
-function renderInstance(inst: ComponentInstance): void {
-  if (inst.unmounted) return;
-  const prevActive = activeInstance;
-  const prevState = stateIdx;
-  const prevRef = refIdx;
-  const prevMemo = memoIdx;
-  const prevEffect = effectIdx;
-  const prevPending = pendingEffects;
-
-  activeInstance = inst;
-  stateIdx = 0;
-  refIdx = 0;
-  memoIdx = 0;
-  effectIdx = 0;
-  pendingEffects = [];
-
-  inst.renderCount++;
-  const output = renderComponentFn(inst.type)(inst.props);
-  inst.output = output;
-  const toRun = pendingEffects;
-
-  activeInstance = prevActive;
-  stateIdx = prevState;
-  refIdx = prevRef;
-  memoIdx = prevMemo;
-  effectIdx = prevEffect;
-  pendingEffects = prevPending;
-
-  const seen = new Set<string>();
-  reconcileNode(output, inst, "r", seen);
-  for (const [key, child] of inst.children) {
-    if (!seen.has(key)) {
-      unmountInstance(child);
-      inst.children.delete(key);
-    }
-  }
-
-  for (const idx of toRun) {
-    const slot = inst.effects[idx]!;
-    slot.cleanup?.();
-    slot.cleanup = slot.effect();
-  }
-}
-
-function findInstances(root: ComponentInstance, targetType: unknown, out: ComponentInstance[] = []): ComponentInstance[] {
-  if (root.type === targetType) out.push(root);
-  for (const child of root.children.values()) findInstances(child, targetType, out);
-  return out;
-}
-
-function collectText(node: unknown): string[] {
-  if (typeof node === "string" || typeof node === "number") return [String(node)];
-  if (!node || typeof node !== "object") return [];
-  if (Array.isArray(node)) return node.flatMap(collectText);
-  const el = node as ElementNode;
-  return el.props && "children" in el.props ? collectText(el.props.children) : [];
-}
-
-function pressableA11yLabel(node: unknown): string {
-  const el = node as ElementNode | null;
-  return typeof el?.props?.accessibilityLabel === "string" ? el.props.accessibilityLabel : "";
-}
 
 const appStateListeners = new Set<(state: string) => void>();
 const appStateMock = {
   currentState: "active",
   addEventListener: vi.fn((_event: string, listener: (state: string) => void) => {
     appStateListeners.add(listener);
-    return { remove: vi.fn(() => { appStateListeners.delete(listener); }) };
+    return {
+      remove: vi.fn(() => {
+        appStateListeners.delete(listener);
+      }),
+    };
   }),
 };
-
-vi.mock("react", async () => {
-  const actual = await vi.importActual<typeof import("react")>("react");
-  return {
-    ...actual,
-    useState: <T,>(init: T | (() => T)) => {
-      const inst = activeInstance!;
-      const idx = stateIdx++;
-      if (!(idx in inst.states)) {
-        inst.states[idx] = typeof init === "function" ? (init as () => T)() : init;
-      }
-      const setState = (next: T | ((prev: T) => T)) => {
-        if (inst.unmounted) return;
-        const prev = inst.states[idx] as T;
-        const value = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-        if (Object.is(prev, value)) return;
-        inst.states[idx] = value;
-        renderInstance(inst);
-      };
-      return [inst.states[idx] as T, setState] as const;
-    },
-    useRef: <T,>(init: T) => {
-      const inst = activeInstance!;
-      const idx = refIdx++;
-      if (!(idx in inst.refs)) inst.refs[idx] = { current: init };
-      return inst.refs[idx] as { current: T };
-    },
-    useMemo: <T,>(factory: () => T, deps: readonly unknown[]) => {
-      const inst = activeInstance!;
-      const idx = memoIdx++;
-      const prev = inst.memos[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        const value = factory();
-        inst.memos[idx] = { deps, value };
-        return value;
-      }
-      return prev.value as T;
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(fn: T, deps: readonly unknown[]) => {
-      const inst = activeInstance!;
-      const idx = memoIdx++;
-      const prev = inst.memos[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        inst.memos[idx] = { deps, value: fn };
-        return fn;
-      }
-      return prev.value as T;
-    },
-    useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
-      const inst = activeInstance!;
-      const idx = effectIdx++;
-      const prev = inst.effects[idx];
-      if (!prev) {
-        inst.effects[idx] = { deps, effect };
-        pendingEffects.push(idx);
-      } else if (deps === undefined || depsChanged(prev.deps, deps)) {
-        prev.deps = deps;
-        prev.effect = effect;
-        pendingEffects.push(idx);
-      }
-    },
-  };
-});
 
 vi.mock("react-native", () => ({
   AppState: appStateMock,
@@ -329,34 +104,8 @@ function makeFlatAgent(wsId: string, wsNumber: number, extra: Partial<OverviewAg
   };
 }
 
-function HostRoot(props: Record<string, unknown>) {
-  const { sections, WorkspaceSection, useStyles, noop } = props as {
-    sections: PaneSection[];
-    WorkspaceSection: unknown;
-    useStyles: (theme: typeof THEME, compact: boolean) => Record<string, unknown>;
-    noop: () => void;
-  };
-  const styles = useStyles(THEME, true);
-  return sections.map((section) => ({
-    type: WorkspaceSection,
-    key: section.workspace.id,
-    props: {
-      section,
-      skewMs: 0,
-      multiHost: false,
-      canEnablePiInput: false,
-      compact: true,
-      theme: THEME,
-      styles,
-      navigation: undefined,
-      onChanged: noop,
-      onMore: noop,
-      onNew: noop,
-    },
-  }));
-}
-
-let mountedRoot: ComponentInstance | null = null;
+let mountedTree: MountedTree | null = null;
+const activeSpies: Array<{ restore(): void }> = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -364,14 +113,49 @@ beforeEach(() => {
   appStateListeners.clear();
   appStateMock.currentState = "active";
   appStateMock.addEventListener.mockClear();
-  mountedRoot = null;
+  mountedTree = null;
 });
 
 afterEach(() => {
-  if (mountedRoot) unmountInstance(mountedRoot);
-  mountedRoot = null;
+  mountedTree?.unmount();
+  mountedTree = null;
+  while (activeSpies.length > 0) activeSpies.pop()?.restore();
   vi.useRealTimers();
 });
+
+const noop = () => {};
+
+function HostRoot({
+  sections,
+  WorkspaceSection,
+  useStyles,
+}: {
+  sections: PaneSection[];
+  WorkspaceSection: React.ComponentType<Record<string, unknown>>;
+  useStyles: (theme: typeof THEME, compact: boolean) => Record<string, unknown>;
+}) {
+  const styles = useStyles(THEME, true);
+  return React.createElement(
+    React.Fragment,
+    null,
+    sections.map((section) =>
+      React.createElement(WorkspaceSection, {
+        key: section.workspace.id,
+        section,
+        skewMs: 0,
+        multiHost: false,
+        canEnablePiInput: false,
+        compact: true,
+        theme: THEME,
+        styles,
+        navigation: undefined,
+        onChanged: noop,
+        onMore: noop,
+        onNew: noop,
+      }),
+    ),
+  );
+}
 
 describe("leaf clock tick isolation and render counts (Issue #72)", () => {
   it("ticks only active PaneRowContent leaves (updating visible times and accessibilityLabel) without re-rendering WorkspaceSection, PaneRow, or static leaves", async () => {
@@ -379,13 +163,27 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
     const rowPath = "../client/ui/pane-row.js";
     const stylesPath = "../client/ui/styles.js";
     const [{ WorkspaceSection }, { PaneRow, PaneRowContent }, { useStyles }] = await Promise.all([
-      import(wsPath) as Promise<{ WorkspaceSection: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown } }>,
+      import(wsPath) as Promise<{ WorkspaceSection: React.ComponentType<Record<string, unknown>> }>,
       import(rowPath) as Promise<{
-        PaneRow: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
-        PaneRowContent: { $$typeof?: symbol; type: (props: Record<string, unknown>) => unknown };
+        PaneRow: React.ComponentType<Record<string, unknown>>;
+        PaneRowContent: React.ComponentType<Record<string, unknown>>;
       }>,
       import(stylesPath) as Promise<{ useStyles: (theme: typeof THEME, compact: boolean) => Record<string, unknown> }>,
     ]);
+
+    const sectionSpy = spyMemoComponent<{ section: PaneSection }>(
+      WorkspaceSection,
+      (props) => props.section.workspace.id,
+    );
+    const rowSpy = spyMemoComponent<{ item: FlatAgent }>(
+      PaneRow,
+      (props) => props.item.agent.terminalId,
+    );
+    const contentSpy = spyMemoComponent<{ item: FlatAgent }>(
+      PaneRowContent,
+      (props) => props.item.agent.terminalId,
+    );
+    activeSpies.push(sectionSpy, rowSpy, contentSpy);
 
     const coolingItem = makeFlatAgent("hc:ws:1", 1, {
       terminalId: "hc:t-cooling",
@@ -429,115 +227,118 @@ describe("leaf clock tick isolation and render counts (Issue #72)", () => {
       hosts: ["local"],
     };
 
-    const noop = () => {};
-    const makeRootProps = (sections: PaneSection[]) => ({
-      sections,
-      WorkspaceSection,
-      useStyles,
-      noop,
-    });
+    const renderSections = (sections: PaneSection[]) =>
+      React.createElement(HostRoot, { sections, WorkspaceSection, useStyles });
 
-    mountedRoot = {
-      type: HostRoot,
-      props: makeRootProps([sectionCooling, sectionUnchanged]),
-      states: [],
-      refs: [],
-      memos: [],
-      effects: [],
-      children: new Map(),
-      output: null,
-      renderCount: 0,
-      unmounted: false,
+    mountedTree = renderTree(renderSections([sectionCooling, sectionUnchanged]));
+
+    const leafNode = (terminalId: string) =>
+      mountedTree!.root.find(
+        (node) =>
+          node.type === contentSpy.innerType &&
+          (node.props as { item?: FlatAgent }).item?.agent.terminalId === terminalId,
+      );
+    const leafText = (terminalId: string) => collectText(leafNode(terminalId)).join("");
+    const leafA11yLabel = (terminalId: string) => {
+      const pressable = findHost(leafNode(terminalId), "Pressable");
+      return typeof pressable.props.accessibilityLabel === "string" ? pressable.props.accessibilityLabel : "";
     };
-    renderInstance(mountedRoot);
 
-    const sections = findInstances(mountedRoot, WorkspaceSection);
-    const rows = findInstances(mountedRoot, PaneRow);
-    const contents = findInstances(mountedRoot, PaneRowContent);
-    expect(sections).toHaveLength(2);
-    expect(rows).toHaveLength(3);
-    expect(contents).toHaveLength(3);
+    expect(sectionSpy.keys()).toEqual(["hc:ws:1", "hc:ws:2"]);
+    expect(rowSpy.keys()).toEqual(["hc:t-cooling", "hc:t-shell", "hc:t-idle"]);
+    expect(contentSpy.keys()).toEqual(["hc:t-cooling", "hc:t-shell", "hc:t-idle"]);
 
-    const coolingLeaf = contents.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-cooling")!;
-    const shellLeaf = contents.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-shell")!;
-    const idleLeaf = contents.find((m) => (m.props.item as FlatAgent).agent.terminalId === "hc:t-idle")!;
-
-    expect(collectText(coolingLeaf.output).join("")).toContain("cache 45s⚠\uFE0E est.");
-    expect(pressableA11yLabel(coolingLeaf.output)).toContain("cache estimated cold in less than a minute");
-    expect(pressableA11yLabel(idleLeaf.output)).toContain("active 1 minute ago");
+    expect(leafText("hc:t-cooling")).toContain("cache 45s⚠\uFE0E est.");
+    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold in less than a minute");
+    expect(leafA11yLabel("hc:t-idle")).toContain("active 1 minute ago");
     // Only 1 shared AppState listener across all mounted leaves (static shell didn't even subscribe).
     expect(appStateMock.addEventListener).toHaveBeenCalledTimes(1);
     expect(appStateListeners.size).toBe(1);
     // 2 timers total (1 per active row, never duplicated): 1s for coolingLeaf + 15s for idleLeaf (0 for static shellLeaf).
     expect(vi.getTimerCount()).toBe(2);
 
+    // Each timer callback arrives in its own macrotask in production, so step one tick per `act()` so React commits
+    // and flushes `useEffect` cadence changes between ticks instead of batching all fake ticks into a single commit.
+    const advanceBySteps = (totalMs: number, stepMs = 1_000) => {
+      for (let elapsed = 0; elapsed < totalMs; elapsed += stepMs) {
+        const delta = Math.min(stepMs, totalMs - elapsed);
+        act(() => {
+          vi.advanceTimersByTime(delta);
+        });
+      }
+    };
+
     // Advance 5 seconds: 5 1 Hz ticks on coolingLeaf ONLY.
-    vi.advanceTimersByTime(5_000);
-    expect(sections[0]!.renderCount).toBe(1);
-    expect(sections[1]!.renderCount).toBe(1);
-    for (const row of rows) expect(row.renderCount).toBe(1);
-    expect(shellLeaf.renderCount).toBe(1);
-    expect(idleLeaf.renderCount).toBe(1);
-    expect(coolingLeaf.renderCount).toBe(6);
-    expect(collectText(coolingLeaf.output).join("")).toContain("cache 40s⚠\uFE0E est.");
+    advanceBySteps(5_000);
+    expect(sectionSpy.count("hc:ws:1")).toBe(1);
+    expect(sectionSpy.count("hc:ws:2")).toBe(1);
+    for (const key of rowSpy.keys()) expect(rowSpy.count(key)).toBe(1);
+    expect(contentSpy.count("hc:t-shell")).toBe(1);
+    expect(contentSpy.count("hc:t-idle")).toBe(1);
+    expect(contentSpy.count("hc:t-cooling")).toBe(6);
+    expect(leafText("hc:t-cooling")).toContain("cache 40s⚠\uFE0E est.");
 
     // Advance another 10 seconds (15s total): idleLeaf ticks once, unchanged sections & PaneRows STILL never re-render.
-    vi.advanceTimersByTime(10_000);
-    expect(sections[0]!.renderCount).toBe(1);
-    expect(sections[1]!.renderCount).toBe(1);
-    for (const row of rows) expect(row.renderCount).toBe(1);
-    expect(shellLeaf.renderCount).toBe(1);
-    expect(idleLeaf.renderCount).toBe(2);
-    expect(coolingLeaf.renderCount).toBe(16);
-    expect(collectText(coolingLeaf.output).join("")).toContain("cache 30s⚠\uFE0E est.");
+    advanceBySteps(10_000);
+    expect(sectionSpy.count("hc:ws:1")).toBe(1);
+    expect(sectionSpy.count("hc:ws:2")).toBe(1);
+    for (const key of rowSpy.keys()) expect(rowSpy.count(key)).toBe(1);
+    expect(contentSpy.count("hc:t-shell")).toBe(1);
+    expect(contentSpy.count("hc:t-idle")).toBe(2);
+    expect(contentSpy.count("hc:t-cooling")).toBe(16);
+    expect(leafText("hc:t-cooling")).toContain("cache 30s⚠\uFE0E est.");
 
     // Advance past countdown expiry (30s more -> 45s elapsed): compact cache goes cold -> `1000 -> 60000` (speech cadence), dropping the 1 Hz timer with zero leaks.
-    vi.advanceTimersByTime(30_000);
-    expect(collectText(coolingLeaf.output).join("")).toContain("cache cold est.");
+    advanceBySteps(30_000);
+    expect(leafText("hc:t-cooling")).toContain("cache cold est.");
     expect(vi.getTimerCount()).toBe(2); // 1 slow 60s timer for coolingLeaf speech + 1 15s timer for idleLeaf
-    const coolingRendersAtCold = coolingLeaf.renderCount;
-    vi.advanceTimersByTime(5_000);
-    expect(coolingLeaf.renderCount).toBe(coolingRendersAtCold); // no leaked 1 Hz timer
+    const coolingRendersAtCold = contentSpy.count("hc:t-cooling");
+    advanceBySteps(5_000);
+    expect(contentSpy.count("hc:t-cooling")).toBe(coolingRendersAtCold); // no leaked 1 Hz timer
 
     // Advance 10s more (60s total elapsed): idleLeaf updates BOTH visible time and VoiceOver accessibilityLabel ("active 1 minute ago" -> "active 2 minutes ago") without re-rendering PaneRow or WorkspaceSection.
-    vi.advanceTimersByTime(10_000);
-    expect(collectText(idleLeaf.output).join("")).toContain("active 2m");
-    expect(pressableA11yLabel(idleLeaf.output)).toContain("active 2 minutes ago");
-    expect(sections[0]!.renderCount).toBe(1);
-    expect(sections[1]!.renderCount).toBe(1);
-    for (const row of rows) expect(row.renderCount).toBe(1);
-    expect(shellLeaf.renderCount).toBe(1);
+    advanceBySteps(10_000);
+    expect(leafText("hc:t-idle")).toContain("active 2m");
+    expect(leafA11yLabel("hc:t-idle")).toContain("active 2 minutes ago");
+    expect(sectionSpy.count("hc:ws:1")).toBe(1);
+    expect(sectionSpy.count("hc:ws:2")).toBe(1);
+    for (const key of rowSpy.keys()) expect(rowSpy.count(key)).toBe(1);
+    expect(contentSpy.count("hc:t-shell")).toBe(1);
 
     // Advance 45s more (105s total, 60s after cold): coolingLeaf fires its single 60s speech tick and updates accessibilityLabel to cold-ago wording.
-    vi.advanceTimersByTime(45_000);
-    expect(coolingLeaf.renderCount).toBe(coolingRendersAtCold + 1);
-    expect(pressableA11yLabel(coolingLeaf.output)).toContain("cache estimated cold less than a minute ago");
+    advanceBySteps(45_000, 15_000);
+    expect(contentSpy.count("hc:t-cooling")).toBe(coolingRendersAtCold + 1);
+    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold less than a minute ago");
 
     // Backgrounding the app pauses all remaining leaf timers; resuming catches up immediately and re-arms.
     appStateMock.currentState = "background";
-    for (const listener of appStateListeners) listener("background");
+    act(() => {
+      for (const listener of appStateListeners) listener("background");
+    });
     expect(vi.getTimerCount()).toBe(0);
-    const idleRendersWhileBg = idleLeaf.renderCount;
-    vi.advanceTimersByTime(60_000);
-    expect(idleLeaf.renderCount).toBe(idleRendersWhileBg);
+    const idleRendersWhileBg = contentSpy.count("hc:t-idle");
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(contentSpy.count("hc:t-idle")).toBe(idleRendersWhileBg);
 
     appStateMock.currentState = "active";
-    for (const listener of appStateListeners) listener("active");
-    expect(idleLeaf.renderCount).toBeGreaterThan(idleRendersWhileBg);
+    act(() => {
+      for (const listener of appStateListeners) listener("active");
+    });
+    expect(contentSpy.count("hc:t-idle")).toBeGreaterThan(idleRendersWhileBg);
     expect(vi.getTimerCount()).toBe(2);
-    expect(collectText(idleLeaf.output).join("")).toContain("active 3m");
-    expect(pressableA11yLabel(idleLeaf.output)).toContain("active 3 minutes ago");
-    expect(pressableA11yLabel(coolingLeaf.output)).toContain("cache estimated cold 1 minute ago");
+    expect(leafText("hc:t-idle")).toContain("active 3m");
+    expect(leafA11yLabel("hc:t-idle")).toContain("active 3 minutes ago");
+    expect(leafA11yLabel("hc:t-cooling")).toContain("cache estimated cold 1 minute ago");
 
     // Filter out active rows so only a static plain shell remains -> zero timers and zero listeners.
-    mountedRoot.props = makeRootProps([{ ...sectionUnchanged, items: [staticShell] }]);
-    renderInstance(mountedRoot);
+    mountedTree.rerender(renderSections([{ ...sectionUnchanged, items: [staticShell] }]));
     expect(vi.getTimerCount()).toBe(0);
     expect(appStateListeners.size).toBe(0);
 
     // Empty visible list -> still zero timers and zero listeners.
-    mountedRoot.props = makeRootProps([]);
-    renderInstance(mountedRoot);
+    mountedTree.rerender(renderSections([]));
     expect(vi.getTimerCount()).toBe(0);
     expect(appStateListeners.size).toBe(0);
   });

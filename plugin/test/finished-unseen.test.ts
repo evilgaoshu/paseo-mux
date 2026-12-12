@@ -829,7 +829,7 @@ describe("FinishedUnseenStore atomic persistence and safety", () => {
   it("persists entries atomically with 0600 permissions, reloads cleanly, and preserves persisted state on first sight", async () => {
     const dir = await makeTempDir();
     const filePath = join(dir, "finished-unseen.json");
-    let clock = Date.parse("2026-11-12T12:00:00.000Z");
+    const clock = Date.parse("2026-11-12T12:00:00.000Z");
 
     const store1 = new FinishedUnseenStore({ filePath, now: () => clock });
     await store1.load();

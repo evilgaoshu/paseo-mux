@@ -178,7 +178,7 @@ describe("CompositeBackendClient.checkHealth TTL caching (#17-2)", () => {
   });
 
   it("supports force: true and prevents an older slow probe from overwriting a fresher forced probe", async () => {
-    let clock = 10_000;
+    const clock = 10_000;
     let callNum = 0;
     let resolveSlow!: () => void;
 

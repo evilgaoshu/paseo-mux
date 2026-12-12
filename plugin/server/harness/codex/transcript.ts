@@ -107,7 +107,7 @@ export function readCodexQuota(records: readonly JsonlRecord[]): QuotaSnapshot |
     const entry = rec.value;
     if (entry.type !== "event_msg") continue;
     const payload = record(entry.payload);
-    if (!payload || payload.type !== "token_count") continue;
+    if (payload?.type !== "token_count") continue;
     const rateLimits = record(payload.rate_limits);
     if (!rateLimits) continue;
 

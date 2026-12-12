@@ -114,7 +114,7 @@ function PiCompanion({ theme, compact }: { theme: PluginSurfaceProps["theme"]; c
       row = <SettingsRow label="Installed and current" hint={status.data.path} />;
       break;
     case "missing":
-      row = <SettingsAction label="Not installed" hint={`Without it, Pi panes fall back to degraded backend input (no draft/dialog protection or live model switching) or stay read-only. Install copies this plugin's companion into Pi's extensions folder${where}. ${reload}`} actionLabel={busy ?? "Install"} disabled={install.isPending} onPress={() => install.mutate("install")} />;
+      row = <SettingsAction label="Not installed" hint={`Without it, Pi panes fall back to degraded backend input (best-effort screen draft check only; no dialog protection, native abort, or live model switching). Install copies this plugin's companion into Pi's extensions folder${where}. ${reload}`} actionLabel={busy ?? "Install"} disabled={install.isPending} onPress={() => install.mutate("install")} />;
       break;
     case "outdated":
       row = <SettingsAction label="Outdated" hint={`Update replaces the file${where} with this plugin's version. ${reload}`} actionLabel={busy ?? "Update"} disabled={install.isPending} onPress={() => install.mutate("install")} />;

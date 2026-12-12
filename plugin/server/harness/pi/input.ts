@@ -34,12 +34,16 @@ export interface PiInputDeps {
   timeoutMs?: number;
 }
 /** Candidate base directories for `pi-input-<pid>/sock`, synchronized with `harness-extension/pi.ts`. */
-export function defaultSocketBases(env: Readonly<Record<string, string | undefined>> = process.env, tmpdir: string = os.tmpdir()): string[] {
+export function defaultSocketBases(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  tmpdir: string = env.TMPDIR?.trim() || env.TMP?.trim() || env.TEMP?.trim() || os.tmpdir(),
+): string[] {
   const xdg = env.XDG_RUNTIME_DIR?.trim();
+  const tmp = tmpdir.trim();
   return [...new Set([
-    ...(xdg && path.isAbsolute(xdg) ? [xdg] : []),
+    ...(xdg && path.isAbsolute(xdg) ? [path.resolve(xdg)] : []),
+    ...(tmp && path.isAbsolute(tmp) ? [path.resolve(tmp)] : []),
     "/tmp",
-    ...(path.isAbsolute(tmpdir) ? [tmpdir] : []),
   ])];
 }
 
@@ -56,7 +60,7 @@ export async function procEnvironSocketBases(pid: number, read: (file: string) =
     const eq = entry.indexOf("=");
     if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
   }
-  return defaultSocketBases(env, env.TMPDIR || env.TMP || env.TEMP || "/tmp");
+  return defaultSocketBases(env, env.TMPDIR?.trim() || env.TMP?.trim() || env.TEMP?.trim() || "/tmp");
 }
 
 const defaultDeps = (): PiInputDeps => ({

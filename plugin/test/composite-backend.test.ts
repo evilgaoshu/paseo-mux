@@ -15,11 +15,10 @@ import { detectPiScreenDraft, piAdapter, reloadPiCompanion } from "../server/har
 import { installPiCompanion } from "../server/harness/pi/companion-install.js";
 import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient, TMUX_FIELD_SEP, tmuxAttachArgs } from "../server/tmux/client.js";
-import { type ManagementDeps } from "../server/rpc.js";
+import type { ManagementDeps } from "../server/rpc.js";
 import { harnesses } from "../server/harness/registry.js";
 import {
   diagnosticsSchema,
-  muxDiagnosticsRpc,
   muxOverviewRpc,
   muxPaneCreateRpc,
   muxWorkspaceCreateRpc,

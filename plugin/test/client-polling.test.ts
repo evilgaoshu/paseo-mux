@@ -6,8 +6,8 @@ import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 
 type EffectEntry = {
   deps: readonly unknown[] | undefined;
-  cleanup?: (() => void) | void;
-  effect: () => (() => void) | void;
+  cleanup?: (() => void) | undefined;
+  effect: () => (() => void) | undefined;
 };
 
 let stateValues: unknown[] = [];
@@ -107,7 +107,7 @@ vi.mock("react", async () => {
       }
       return prev.value as T;
     },
-    useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
+    useEffect: (effect: () => (() => void) | undefined, deps?: readonly unknown[]) => {
       const idx = effectIdx++;
       const prev = effectEntries[idx];
       if (!prev) {

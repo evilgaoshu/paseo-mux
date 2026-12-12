@@ -10,7 +10,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { diagnosticsSchema, muxDiagnosticsRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { diagnosticsSchema, muxOverviewRpc } from "../shared/rpc.js";
 import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "../shared/settings.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
 import { FakeBackend } from "./fake-backend.js";

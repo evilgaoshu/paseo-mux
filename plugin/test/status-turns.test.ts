@@ -189,7 +189,7 @@ describe("status-evidence turns (turnEvidence: status)", () => {
   });
 
   it("an uncertain delivery that never lands fails after continuous idle and frees the next prompt", async () => {
-    const { session, agent, events } = await setup({ stallFirstPrompt: true });
+    const { session, events } = await setup({ stallFirstPrompt: true });
     await session.prompt(prompt("p1"));
     expect(session.state.pending).not.toBeNull();
     let elapsed = 0;

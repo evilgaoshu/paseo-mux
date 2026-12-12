@@ -13,7 +13,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
 export function foldClaudeTranscriptLines(previous: TranscriptSummary, lines: Iterable<string>): TranscriptSummary {
   const next: TranscriptSummary = { ...previous };
   for (const line of lines) {
-    if (!line || !line.trim()) continue;
+    if (!line?.trim()) continue;
     let entry: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(line);

@@ -6,7 +6,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type {
   ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
-  PendingDecision, PendingQuestion, QuestionAnswer, ResolveResult,
+  PendingDecision, QuestionAnswer, ResolveResult,
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { sleep as defaultSleep } from "./backend/async.js";
@@ -33,6 +33,9 @@ const MAX_DESCRIPTION_CHARS = 2048;
 const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection"]);
 const GONE_REFUSALS = new Set(["unknown_request", "not_pending", "ref_mismatch", "identity_mismatch", "no_session"]);
 
+/** Maximum number of settled (`resolved` / `withdrawn`) cards retained in memory for dedup and late-ack handling. */
+export const MAX_SETTLED_CARDS = MAX_DECISIONS;
+
 type CardState = "open" | "resolving" | "resolved" | "withdrawn";
 interface Card {
   id: string;
@@ -46,6 +49,8 @@ interface Card {
   /** Polls to wait before an uncertain card is shown again. */
   hold: number;
   resolvedEmitted: boolean;
+  /** True while `answerPaseo` is in flight so eviction never drops the card before Paseo forwards `respond`. */
+  answering?: boolean;
   /** An outcome observed while our own decision was in flight. */
   outcomeSeen?: DecisionRecord;
 }
@@ -201,6 +206,9 @@ export class ApprovalController {
   constructor(private readonly session: MuxHarnessSession) {
     this.enabled = supportsApprovals(session.adapter) ? "unknown" : "off";
   }
+
+  /** Number of cards currently tracked in memory (active + retained settled window). */
+  get cardCount(): number { return this.cards.size; }
 
   private get adapter(): HarnessAdapter { return this.session.adapter; }
   private get decisions() { return this.session.state.binding.decisions ??= []; }
@@ -552,11 +560,37 @@ export class ApprovalController {
     }
   }
 
+  private settleCard(card: Card, state: "resolved" | "withdrawn"): void {
+    card.state = state;
+    card.hold = 0;
+    if (this.cards.get(card.id) === card) {
+      // Move settled cards to the newest end of the Map so pruning evicts the oldest-settled entries first.
+      this.cards.delete(card.id);
+      this.cards.set(card.id, card);
+    }
+    this.pruneSettledCards();
+  }
+
+  /** Evict oldest settled cards past {@link MAX_SETTLED_CARDS} while keeping every active or in-flight card intact. */
+  private pruneSettledCards(): void {
+    let settled = 0;
+    for (const card of this.cards.values()) {
+      if ((card.state === "resolved" || card.state === "withdrawn") && !card.answering) settled++;
+    }
+    let excess = settled - MAX_SETTLED_CARDS;
+    if (excess <= 0) return;
+    for (const [id, card] of this.cards) {
+      if ((card.state !== "resolved" && card.state !== "withdrawn") || card.answering) continue;
+      this.cards.delete(id);
+      if (--excess === 0) break;
+    }
+  }
+
   /** Decided in the terminal (or by the harness itself): record it, then tell Paseo the truth. */
   private async external(card: Card, record: DecisionRecord, options: { inHandler?: boolean } = {}): Promise<void> {
     if (card.state === "resolved" || card.state === "withdrawn") return;
-    card.state = "resolved";
-    card.hold = 0;
+    if (!options.inHandler) card.answering = true;
+    this.settleCard(card, "resolved");
     this.syncConfirmingNotice();
     this.record(card, this.rowOf(card, record.outcome as DecisionOutcome, record.source, {
       answer: record.answer,
@@ -572,8 +606,7 @@ export class ApprovalController {
   /** Our own decision landed but its reply was lost (uncertain write): the card is gone from Paseo already. */
   private async settleOwn(card: Card, record: DecisionRecord): Promise<void> {
     if (card.state === "resolved" || card.state === "withdrawn") return;
-    card.state = "resolved";
-    card.hold = 0;
+    this.settleCard(card, "resolved");
     this.syncConfirmingNotice();
     this.record(card, this.rowOf(card, record.outcome, record.source, {
       answer: record.answer,
@@ -588,11 +621,12 @@ export class ApprovalController {
   private async withdraw(card: Card, note: string, message: string, options: { inHandler?: boolean } = {}): Promise<void> {
     if (card.state === "resolved" || card.state === "withdrawn") return;
     const wasVisible = card.visible;
-    card.state = "withdrawn";
-    card.hold = 0;
+    const willAnswer = !(options.inHandler || !wasVisible);
+    if (willAnswer) card.answering = true;
+    this.settleCard(card, "withdrawn");
     this.syncConfirmingNotice();
     this.record(card, this.rowOf(card, "withdrawn", "system", { note }));
-    if (options.inHandler || !wasVisible) { this.emitResolved(card.id, card); return; }
+    if (!willAnswer) { this.emitResolved(card.id, card); return; }
     await this.answerPaseo(card, { behavior: "deny", message });
   }
 
@@ -601,18 +635,24 @@ export class ApprovalController {
    * the already-decided id. Without a handle (or on failure) the bare resolution still clears the card.
    */
   private async answerPaseo(card: Card, response: ProviderPermissionResponse): Promise<void> {
-    const paseo = this.session.deps.getPaseo?.() ?? null;
-    if (paseo && this.agentId) {
-      try {
-        await paseo.agents.ref(this.agentId).respondToPermission({ requestId: card.id, response });
-        // Normally the provider handler acknowledged it during the call; cover a path that never reached us.
-        this.emitResolved(card.id, card);
-        return;
-      } catch { /* fall through to the direct resolution */ }
+    card.answering = true;
+    try {
+      const paseo = this.session.deps.getPaseo?.() ?? null;
+      if (paseo && this.agentId) {
+        try {
+          await paseo.agents.ref(this.agentId).respondToPermission({ requestId: card.id, response });
+          // Normally the provider handler acknowledged it during the call; cover a path that never reached us.
+          this.emitResolved(card.id, card);
+          return;
+        } catch { /* fall through to the direct resolution */ }
+      }
+      this.emitResolved(card.id, card);
+      this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
+        "The conversation lists what was decided, but Paseo's own record of this permission may say it was denied.");
+    } finally {
+      card.answering = false;
+      this.pruneSettledCards();
     }
-    this.emitResolved(card.id, card);
-    this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
-      "The conversation lists what was decided, but Paseo's own record of this permission may say it was denied.");
   }
 
   // ---- Paseo's decision -----------------------------------------------------------------------------------------
@@ -646,7 +686,7 @@ export class ApprovalController {
   /** `session.permission` from Paseo: the user decided in Paseo (or Paseo is acknowledging a decision we made). */
   async respond(permissionId: string, response: ProviderPermissionResponse): Promise<void> {
     const card = this.cards.get(permissionId);
-    if (!card || card.state !== "open") { this.emitResolved(permissionId, card); return; }
+    if (card?.state !== "open") { this.emitResolved(permissionId, card); return; }
     const decision = this.decisionOf(card, response);
     if ("invalid" in decision) {
       this.notice("approval-answer-invalid", "warning", "That answer could not be used", `${decision.invalid} The question is shown again.`);
@@ -668,7 +708,7 @@ export class ApprovalController {
     if (card.state !== "resolving") { this.emitResolved(permissionId, card); return; }
     const seen = card.outcomeSeen;
     if (result.type === "resolved") {
-      card.state = "resolved";
+      this.settleCard(card, "resolved");
       this.record(card, this.rowOf(card, result.outcome.outcome, result.outcome.source, {
         answer: result.outcome.answer,
         optionLabel: result.outcome.optionLabel,

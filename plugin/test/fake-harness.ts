@@ -198,7 +198,7 @@ export function makeFakeAdapter(transcript?: FakeTranscript, options: FakeAdapte
   const paneReader = options.paneReader;
   const launch: LaunchSpec | undefined =
     options.launch === undefined ? { kind: id, args: (): string[] => [] } : options.launch ?? undefined;
-  const storeReader = (locator: TranscriptLocator): TranscriptReader & { notify(): void } => {
+  const storeReader = (_locator: TranscriptLocator): TranscriptReader & { notify(): void } => {
     const listeners = store.listeners;
     return {
       async snapshot(): Promise<TranscriptSnapshot> {

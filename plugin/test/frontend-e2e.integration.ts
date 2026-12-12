@@ -696,6 +696,7 @@ esac
     // Declarative `mux-home` pill renders on live Mux chats; `mux-model` stays hidden on `native-default` (#194).
     const agyHomePill = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-home");
     await agyHomePill.waitFor({ state: "visible", timeout: 15_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     expect((await agyHomePill.innerText()).trim()).toBe("Mux");
     expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model").count()).toBe(0);
 
@@ -761,6 +762,7 @@ esac
     const modelPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']:visible");
     await homePill.waitFor({ state: "visible", timeout: 15_000 });
     await modelPill.waitFor({ state: "visible", timeout: 15_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     expect((await modelPill.innerText()).trim()).toBe("claude-opus-4-6");
     const homeBox = await homePill.boundingBox();
     const modelBox = await modelPill.boundingBox();
@@ -772,6 +774,7 @@ esac
     await modelPill.click();
     const modelPopover = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model-popover");
     await modelPopover.waitFor({ state: "visible", timeout: 10_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     const popoverText = await modelPopover.innerText();
     expect(popoverText).toContain("Active model");
     expect(popoverText).toContain("claude-opus-4-6");
@@ -844,6 +847,7 @@ esac
     await waitFor(
       "Backend selector visible for existing workspace in NewSheet",
       async () => {
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
         const text = await dialog.innerText();
         return /backend/i.test(text) && text.includes("herdr-core") && text.includes("tmux") ? true : undefined;
       },
@@ -853,6 +857,7 @@ esac
     await waitFor(
       "NewSheet target updated after switching backend to herdr-core",
       async () => {
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
         const text = await dialog.innerText();
         return text.includes("on herdr-core instead of adding a tab to e2e-ws") ? true : undefined;
       },

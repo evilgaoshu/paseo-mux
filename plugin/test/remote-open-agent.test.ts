@@ -107,8 +107,8 @@ interface HooksModule {
 
 type EffectSlot = {
   deps: readonly unknown[] | undefined;
-  cleanup?: (() => void) | void;
-  effect: () => (() => void) | void;
+  cleanup?: (() => void) | undefined;
+  effect: () => (() => void) | undefined;
 };
 
 interface HookRuntime {
@@ -170,7 +170,7 @@ const reactHooks = {
   useCallback<T extends (...args: never[]) => unknown>(fn: T, deps: readonly unknown[]): T {
     return reactHooks.useMemo(() => fn, deps);
   },
-  useEffect(effect: () => (() => void) | void, deps?: readonly unknown[]): void {
+  useEffect(effect: () => (() => void) | undefined, deps?: readonly unknown[]): void {
     const runtime = activeRuntime!;
     const idx = effectCursor++;
     const prev = runtime.effects[idx];

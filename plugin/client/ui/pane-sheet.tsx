@@ -246,9 +246,6 @@ function ClosePaneSheetBody({ item, styles, onChanged, onClose }: {
 }) {
   const { agent } = item;
   const [archiveChat, setArchiveChat] = useState(true);
-  useEffect(() => {
-    setArchiveChat(true);
-  }, [agent.terminalId]);
   const { closePane, closing } = useClosePane(agent, onChanged, onClose);
   const duplicates = duplicateChatsToArchive(agent);
   const hasLinkedChats = Boolean(agent.paseoAgentId) || duplicates.length > 0;
@@ -338,10 +335,6 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const [confirmClose, setConfirmClose] = useState(false);
   const [archiveChat, setArchiveChat] = useState(true);
   const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
-  useEffect(() => {
-    setConfirmClose(false);
-    setArchiveChat(true);
-  }, [agent.terminalId]);
 
   const ready = useRpc(muxChatReadyRpc);
   const restartRpc = useRpc(muxAgentRestartRpc);
@@ -412,7 +405,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   const confirmingReplaceCompanion = replacingCompanion && confirmReplaceCompanion;
   useEffect(() => {
     if (!replacingCompanion) setConfirmReplaceCompanion(false);
-  }, [replacingCompanion, agent.terminalId]);
+  }, [replacingCompanion]);
   const busy = opening || terminal.isPending || restarting || closing || archive.isPending || installCompanion.isPending;
   const confirmingClose = actions.closePane && confirmClose;
   const summary = [
@@ -592,9 +585,9 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
             <Text style={styles.noticeRowText} selectable>
               {localPi
                 ? (idle
-                  ? "Companion not active for this process — reload to enable draft guard & model switch"
+                  ? "Companion not active for this process — reload to enable exact draft/dialog guards & model switch"
                   : "Companion not active yet — run /reload in Pi or wait until idle")
-                : "Remote Pi uses backend input (no draft guard or live model switching)"}
+                : "Remote Pi uses backend input (best-effort screen draft check only; no dialog guard or live model switching)"}
             </Text>
           </View>
           {localPi && idle ? (
