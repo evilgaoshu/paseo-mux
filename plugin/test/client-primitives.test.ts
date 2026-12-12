@@ -126,3 +126,75 @@ describe("Banner action layout", () => {
     expect(collectElements(noActionBanner, (el) => el.type === "View" && el.props?.style === compactStyles.actions)).toEqual([]);
   });
 });
+
+describe("Lucide Icon primitives (StatusGlyph, IconButton, SortDirectionIcon)", () => {
+  it("renders StatusGlyph with matching Lucide icons and status colors inside an accessibility-hidden container", async () => {
+    const stylesPath = "../client/ui/styles.js";
+    const primitivesPath = "../client/ui/primitives.js";
+    const { toneColor, useStyles } = (await import(stylesPath)) as {
+      toneColor: (theme: typeof THEME, tone: string) => string;
+      useStyles: (theme: typeof THEME, compact: boolean) => Record<string, Record<string, unknown>>;
+    };
+    const { StatusGlyph } = (await import(primitivesPath)) as {
+      StatusGlyph: (props: Record<string, unknown>) => ElementNode;
+    };
+
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const styles = useStyles(THEME, false);
+    const cases = [
+      { status: "working", plain: false, expectedIcon: "Play", expectedColor: toneColor(THEME, "accent") },
+      { status: "blocked", plain: false, expectedIcon: "CircleAlert", expectedColor: toneColor(THEME, "warning") },
+      { status: "done", plain: false, expectedIcon: "CircleCheck", expectedColor: toneColor(THEME, "success") },
+      { status: "idle", plain: false, expectedIcon: "Circle", expectedColor: toneColor(THEME, "muted") },
+      { status: "unknown", plain: false, expectedIcon: "CircleHelp", expectedColor: toneColor(THEME, "muted") },
+      { status: "idle", plain: true, expectedIcon: "Terminal", expectedColor: DARK_COLORS.foregroundMuted },
+    ] as const;
+
+    for (const c of cases) {
+      const el = StatusGlyph({ status: c.status, plain: c.plain, styles, theme: THEME });
+      expect(el.type).toBe("View");
+      expect(el.props).toMatchObject({
+        style: styles.glyph,
+        accessibilityElementsHidden: true,
+        importantForAccessibility: "no",
+      });
+      const icons = collectElements(el, (node) => node.type === "Icon");
+      expect(icons).toHaveLength(1);
+      expect(icons[0]!.props).toEqual({ name: c.expectedIcon, size: 14, color: c.expectedColor });
+      expect(collectElements(el, (node) => node.type === "Text")).toEqual([]);
+    }
+  });
+
+  it("renders IconButton and SortDirectionIcon with Lucide icons and preserves spoken labels", async () => {
+    const stylesPath = "../client/ui/styles.js";
+    const primitivesPath = "../client/ui/primitives.js";
+    const { useStyles } = (await import(stylesPath)) as {
+      useStyles: (theme: typeof THEME, compact: boolean) => Record<string, Record<string, unknown>>;
+    };
+    const { IconButton, SortDirectionIcon } = (await import(primitivesPath)) as {
+      IconButton: (props: Record<string, unknown>) => ElementNode;
+      SortDirectionIcon: (props: Record<string, unknown>) => ElementNode;
+    };
+
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const styles = useStyles(THEME, true);
+    const moreBtn = IconButton({ icon: "Ellipsis", label: "More for Build", onPress: vi.fn(), styles });
+    expect(moreBtn.type).toBe("Pressable");
+    expect(moreBtn.props).toMatchObject({
+      accessibilityRole: "button",
+      accessibilityLabel: "More for Build",
+    });
+    const moreIcons = collectElements(moreBtn, (node) => node.type === "Icon");
+    expect(moreIcons).toHaveLength(1);
+    expect(moreIcons[0]!.props).toEqual({ name: "Ellipsis", size: 16, color: DARK_COLORS.foregroundMuted });
+
+    expect(SortDirectionIcon({ dir: "asc", color: "#aaa" })).toMatchObject({
+      type: "Icon",
+      props: { name: "ArrowUp", size: 12, color: "#aaa" },
+    });
+    expect(SortDirectionIcon({ dir: "desc", color: "#aaa" })).toMatchObject({
+      type: "Icon",
+      props: { name: "ArrowDown", size: 12, color: "#aaa" },
+    });
+  });
+});

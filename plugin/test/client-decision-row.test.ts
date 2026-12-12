@@ -46,6 +46,10 @@ vi.mock("react-native", () => ({
   View: "View",
 }));
 
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
+}));
+
 interface ElementNode {
   type: unknown;
   props?: Record<string, unknown>;
@@ -106,14 +110,14 @@ const lightTheme = { colors: LIGHT_COLORS } as unknown as PluginTheme;
 const NOW = Date.parse("2026-11-12T15:00:00.000Z");
 
 describe("decision presentation helpers", () => {
-  it("maps every outcome to a semantic tone and monochrome glyph", () => {
-    expect(decisionPresentation("approved")).toEqual({ tone: "success", glyph: "✓" });
-    expect(decisionPresentation("answered")).toEqual({ tone: "success", glyph: "✓" });
-    expect(decisionPresentation("denied")).toEqual({ tone: "danger", glyph: "✕" });
-    expect(decisionPresentation("cancelled")).toEqual({ tone: "danger", glyph: "✕" });
-    expect(decisionPresentation("timed_out")).toEqual({ tone: "warning", glyph: "!" });
-    expect(decisionPresentation("withdrawn")).toEqual({ tone: "warning", glyph: "!" });
-    expect(decisionPresentation("chat")).toEqual({ tone: "muted", glyph: "↩\uFE0E" });
+  it("maps every outcome to a semantic tone and Lucide icon name", () => {
+    expect(decisionPresentation("approved")).toEqual({ tone: "success", icon: "CircleCheck" });
+    expect(decisionPresentation("answered")).toEqual({ tone: "success", icon: "CircleCheck" });
+    expect(decisionPresentation("denied")).toEqual({ tone: "danger", icon: "CircleX" });
+    expect(decisionPresentation("cancelled")).toEqual({ tone: "danger", icon: "CircleX" });
+    expect(decisionPresentation("timed_out")).toEqual({ tone: "warning", icon: "CircleAlert" });
+    expect(decisionPresentation("withdrawn")).toEqual({ tone: "warning", icon: "CircleAlert" });
+    expect(decisionPresentation("chat")).toEqual({ tone: "muted", icon: "CornerDownLeft" });
   });
 
   it("derives distinct, WCAG AA readable semantic colors for light and dark themes", () => {
@@ -233,7 +237,7 @@ describe("DecisionRow component", () => {
     expect(styles[0]).toMatchObject({ minHeight: 44, justifyContent: "center" });
   });
 
-  it("applies semantic palette colors, status glyph, and formatted data.at time per outcome", async () => {
+  it("applies semantic palette colors, Lucide outcome icon, and formatted data.at time per outcome", async () => {
     const palette = derivePalette(DARK_COLORS);
     const base = { kind: "tool" as const, source: "paseo" as const, title: "Allow tool: bash", at: "2026-11-12T13:10:00.000Z" };
 
@@ -241,15 +245,24 @@ describe("DecisionRow component", () => {
     const approvedStyleFn = approvedTree.props!.style as (state: { pressed: boolean }) => unknown[];
     const approvedStyles = approvedStyleFn({ pressed: false }) as Array<Record<string, unknown>>;
     expect(approvedStyles[0]).toMatchObject({ borderLeftColor: palette.statusSuccess, borderLeftWidth: 3 });
+    const approvedIcons = collectElements(approvedTree, (el) => el.type === "Icon");
+    expect(approvedIcons).toHaveLength(1);
+    expect(approvedIcons[0]!.props).toEqual({ name: "CircleCheck", size: 14, color: palette.statusSuccess });
+    const approvedIconWrappers = collectElements(
+      approvedTree,
+      (el) => el.type === "View" && collectElements(el.props?.children, (c) => c.type === "Icon").length === 1 && el.props?.accessibilityElementsHidden === true,
+    );
+    expect(approvedIconWrappers).toHaveLength(1);
+    expect(approvedIconWrappers[0]!.props).toMatchObject({
+      accessibilityElementsHidden: true,
+      importantForAccessibility: "no",
+    });
     const approvedTexts = collectElements(approvedTree, (el) => el.type === "Text");
-    expect(approvedTexts.map(textContent)).toContain("✓");
     expect(approvedTexts.map(textContent)).toContain("Approved in Paseo");
     expect(approvedTexts.map(textContent)).toContain("Allow tool: bash");
     // A formatted clock time (HH:mm or date + HH:mm depending on local TZ) is rendered.
     const timeText = formatDecisionTime(base.at, new Date(NOW), NOW)!;
     expect(approvedTexts.map(textContent)).toContain(timeText);
-    const glyphNode = approvedTexts.find((el) => textContent(el) === "✓")!;
-    expect(glyphNode.props).toMatchObject({ accessibilityElementsHidden: true, importantForAccessibility: "no" });
     // Short title omits "Show more".
     expect(approvedTexts.map(textContent)).not.toContain("Show more");
 
@@ -258,7 +271,11 @@ describe("DecisionRow component", () => {
     const deniedStyles = (deniedTree.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: true });
     expect(deniedStyles[0]).toMatchObject({ borderLeftColor: palette.statusDanger });
     expect(deniedStyles[1]).toEqual({ opacity: 0.8 });
-    expect(collectElements(deniedTree, (el) => el.type === "Text").map(textContent)).toContain("✕");
+    expect(collectElements(deniedTree, (el) => el.type === "Icon")[0]!.props).toEqual({
+      name: "CircleX",
+      size: 14,
+      color: palette.statusDanger,
+    });
 
     resetHooks();
     const withdrawnTree = await renderDecisionRow({
@@ -269,8 +286,12 @@ describe("DecisionRow component", () => {
     });
     const withdrawnStyles = (withdrawnTree.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
     expect(withdrawnStyles[0]).toMatchObject({ borderLeftColor: palette.statusWarning });
+    expect(collectElements(withdrawnTree, (el) => el.type === "Icon")[0]!.props).toEqual({
+      name: "CircleAlert",
+      size: 14,
+      color: palette.statusWarning,
+    });
     const withdrawnTexts = collectElements(withdrawnTree, (el) => el.type === "Text").map(textContent);
-    expect(withdrawnTexts).toContain("!");
     // Withdrawn note is already shown in the summary; must not be duplicated below.
     expect(withdrawnTexts.filter((t) => t === "Card withdrawn: dialog changed")).toHaveLength(1);
 
@@ -278,7 +299,11 @@ describe("DecisionRow component", () => {
     const chatTree = await renderDecisionRow({ ...base, kind: "question", outcome: "chat" }, { theme: lightTheme });
     const chatStyles = (chatTree.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
     expect(chatStyles[0]).toMatchObject({ borderLeftColor: LIGHT_COLORS.border });
-    expect(collectElements(chatTree, (el) => el.type === "Text").map(textContent)).toContain("↩\uFE0E");
+    expect(collectElements(chatTree, (el) => el.type === "Icon")[0]!.props).toEqual({
+      name: "CornerDownLeft",
+      size: 14,
+      color: LIGHT_COLORS.foregroundMuted,
+    });
   });
 
   it("relaxes numberOfLines to 4 when collapsed and toggles full selectable content on press", async () => {

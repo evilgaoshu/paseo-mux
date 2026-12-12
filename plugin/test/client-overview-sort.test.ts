@@ -441,6 +441,12 @@ describe("SortSheet Paseo-native picker", () => {
     expect(radios).toHaveLength(OVERVIEW_GROUP_OPTIONS.length);
     expect(radios[0]!.props?.accessibilityState).toEqual({ checked: true });
     expect(radios[4]!.props?.accessibilityState).toEqual({ checked: false });
+    // Selected option renders a Lucide Check icon (not raw Unicode "✓"); unselected options omit it.
+    const selectedChecks = collectElements(radios[0], (el) => el.type === "Icon" && el.props?.name === "Check");
+    expect(selectedChecks).toHaveLength(1);
+    expect(selectedChecks[0]!.props?.size).toBe(15);
+    expect(collectElements(radios[4], (el) => el.type === "Icon" && el.props?.name === "Check")).toEqual([]);
+    expect(collectElements(tree, (el) => el.type === "Text" && el.props?.children === "✓")).toEqual([]);
 
     // Tapping Activity switches to activity with its default direction ("desc" = newest first) and closes.
     (radios[4]!.props!.onPress as () => void)();
