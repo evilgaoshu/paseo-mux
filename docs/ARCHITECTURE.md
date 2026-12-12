@@ -112,7 +112,16 @@ Unit tests run the TypeScript sources; they cannot see how Paseo bundles and loa
 - `mux.overview`, `mux.workspace.create` and `mux.pane.create` round-trip through the shared Zod contracts, with the backend pinned to tmux through the `mux-connection` settings RPC;
 - `reloadPlugin` keeps settings and the live layout, and the plugin logs show no uncaught errors or schema failures.
 
-Everything lives in one `/tmp/pmx-e2e-*` directory (short, for macOS's 104-byte socket limit): `PASEO_HOME`, the daemon socket, `HOME`, every `XDG_*` dir, `TMUX_TMPDIR` and `HC_SOCKET`; inherited `PASEO_*`, `HC_*`, `HERDR_*`, `REX_*`, `TMUX*` and agent config variables are dropped. `~/.paseo`, the user's tmux server and any running herdr-core or Rex are never touched. Teardown stops the daemon's process group, kills the sandbox tmux server and removes the directory, and fails if any survive. Agent create/bind, message delivery, freeze and finished-unseen need a fake agent fixture and are not covered yet (#143).
+Everything lives in one `/tmp/pmx-e2e-*` directory (short, for macOS's 104-byte socket limit): `PASEO_HOME`, the daemon socket, `HOME`, every `XDG_*` dir, `TMUX_TMPDIR` and `HC_SOCKET`; inherited `PASEO_*`, `HC_*`, `HERDR_*`, `REX_*`, `TMUX*` and agent config variables are dropped. `~/.paseo`, the user's tmux server and any running herdr-core or Rex are never touched. Teardown stops the daemon's process group, kills the sandbox tmux server and removes the directory, and fails if any survive.
+
+The same gate runs these files against their own sandboxes:
+
+- `daemon-e2e-catalog`: cold-start model and thinking-level catalogs for `mux-codex`, `mux-claude` and `mux-agy`.
+- `daemon-e2e-herdr-core`: real herdr-core and tmux together, `backendMode` `auto` and `herdr-core`, launch routing between them.
+- `daemon-e2e-rex`: real Rex, herdr-core and tmux together: Rex workspace/window/block creation and `mux.pane.close`, routing by `muxBackend`, `muxWorkspaceId` and `defaultLaunchBackend: "rex"`, conflicting options, and `backendMode: "rex"`.
+- `daemon-e2e-lifecycle`: a fake Claude (`test/support/fake-claude.cjs`) on each of tmux, herdr-core and Rex: bind and send, `clientMessageId` idempotency, queued steers, finished-unseen, in-place `/clear` and `/new`, plugin reload, and the freeze after the foreground process is replaced.
+
+The Rex sandboxes start their own `rex server run` and set `REX_RUNTIME_DIR`: Rex keeps its socket in `/run/user/<uid>/rex` even when `XDG_RUNTIME_DIR` points elsewhere, so without it a test would reach (or create) the user's own Rex server. Each Rex sandbox checks that the CLI resolves to its own socket before starting the server.
 
 ### Real-CLI canary (`npm run test:e2e:real-cli`)
 
@@ -120,7 +129,7 @@ Everything lives in one `/tmp/pmx-e2e-*` directory (short, for macOS's 104-byte 
 
 ### Frontend end-to-end gate (`npm run test:e2e:frontend`)
 
-`test/frontend-e2e.integration.ts` starts an isolated `paseo daemon run` on an ephemeral TCP port (`127.0.0.1:<port>`) with `PASEO_WEB_UI_ENABLED=true`, installs this plugin (staged without `node_modules`), backs it with isolated `tmux` and `herdr-core`, and drives Paseo's real bundled Web UI (`@getpaseo/server/dist/server/web-ui/`) in headless Playwright Chromium across both `1280×800` desktop and `390×844` mobile viewports. It uses zero LLM tokens (POSIX process stubs, sanitized cold-start catalog fixtures, and Stage 2.1 recorded TUI frames), hard-blocks `:6767` in Playwright, and runs in Linux CI (`e2e-frontend` job in `.github/workflows/ci.yml`, pinned to `@getpaseo/cli@0.20.3` with `PASEO_MUX_E2E_STRICT_VERSION=1` so daemon and frontend never drift). Gating assertions verify DOM state and `boundingBox()` geometry only; review screenshots (Overview, NewSheet, PaneSheet, plugin approval, and native TUI workspace-trust approval card) are uploaded as non-gating artifacts. See [plugin/test/e2e-frontend/README.md](../plugin/test/e2e-frontend/README.md) for prerequisites and environment overrides.
+`test/frontend-e2e.integration.ts` starts an isolated `paseo daemon run` on an ephemeral TCP port (`127.0.0.1:<port>`) with `PASEO_WEB_UI_ENABLED=true`, installs this plugin (staged without `node_modules`), backs it with isolated `tmux` and `herdr-core`, and drives Paseo's real bundled Web UI (`@getpaseo/server/dist/server/web-ui/`) in headless Playwright Chromium across both `1280×800` desktop and `390×844` mobile viewports. It uses zero LLM tokens (POSIX process stubs, sanitized cold-start catalog fixtures, and Stage 2.1 recorded TUI frames), hard-blocks `:6767` in Playwright, and runs in Linux CI (`e2e-frontend` job in `.github/workflows/ci.yml`, pinned to `@getpaseo/cli@0.21.1` with `PASEO_MUX_E2E_STRICT_VERSION=1` so daemon and frontend never drift). Gating assertions verify DOM state and `boundingBox()` geometry only; review screenshots (Overview, NewSheet, PaneSheet, plugin approval, and native TUI workspace-trust approval card) are uploaded as non-gating artifacts. See [plugin/test/e2e-frontend/README.md](../plugin/test/e2e-frontend/README.md) for prerequisites and environment overrides.
 
 ## Conventions
 

@@ -21,5 +21,9 @@
     "harness-extension/**/*.ts",
     "scripts/**/*.mjs",
     "test/**/*.ts"
+  ],
+  "exclude": [
+    "test/frontend-e2e*.integration.ts",
+    "test/e2e-frontend/**/*.ts"
   ]
 }

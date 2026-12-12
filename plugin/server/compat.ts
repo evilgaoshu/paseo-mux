@@ -23,7 +23,7 @@ export const UPSTREAM_BASELINES = {
     version: "3.4",
   },
   paseo: {
-    version: "0.20.3",
+    version: "0.21.1",
   },
 } as const;
 

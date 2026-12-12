@@ -328,7 +328,7 @@ it("mux.diagnostics reports blockingSubprocess per local agent and sanitizes con
 it("buildDiagnostics emits non-blocking compatWarnings on drift and omits them when versions match baselines", () => {
   const clean = buildDiagnostics(homeInput({
     cliVersions: {
-      paseo: "0.20.3",
+      paseo: "0.21.1",
       backends: { herdrCore: "hc 0.1.23", rex: "rex 1.0.1", tmux: "tmux 3.5a" },
       agents: { pi: "1.8.0" },
     },

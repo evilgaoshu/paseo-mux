@@ -27,9 +27,9 @@ Locally the suite skips cleanly if `paseo`, `tmux`, `herdr-core`, or Chromium is
 | Variable | Default | Purpose |
 |---|---|---|
 | `PASEO_MUX_E2E_REQUIRED` | unset (`0`) | When `1`, fail instead of skipping if prerequisites are missing. |
-| `PASEO_MUX_E2E_PASEO_BIN` | `paseo` | Path to a specific `paseo` CLI binary (e.g. a pinned `@getpaseo/cli@0.20.3` install). |
+| `PASEO_MUX_E2E_PASEO_BIN` | `paseo` | Path to a specific `paseo` CLI binary (e.g. a pinned `@getpaseo/cli@0.21.1` install). |
 | `PASEO_WEB_UI_DIST_DIR` | daemon bundled | Override Paseo's Web UI `dist` directory (e.g. a pinned snapshot or `/Applications/Paseo.app/Contents/Resources/app-dist`). |
-| `PASEO_MUX_E2E_PASEO_VERSION` | `UPSTREAM_BASELINES.paseo.version` (`plugin/server/compat.ts`) | Expected baseline Paseo version for drift detection. |
+| `PASEO_MUX_E2E_PASEO_VERSION` | `UPSTREAM_BASELINES.paseo.version` (`plugin/server/compat.ts`, currently `0.21.1`) | Expected baseline Paseo version for drift detection. |
 | `PASEO_MUX_E2E_STRICT_VERSION` | unset (`0`) | When `1` (set in CI), fail fast on version mismatch instead of warning. |
 | `PASEO_MUX_E2E_CHROME_BIN` | auto-detected | Explicit Chromium/Chrome executable path. |
 | `PASEO_MUX_E2E_HC_BIN` | `herdr-core` / `~/.local/bin/herdr-core` | Explicit `herdr-core` binary path. |
@@ -38,7 +38,7 @@ Locally the suite skips cleanly if `paseo`, `tmux`, `herdr-core`, or Chromium is
 ## Version Alignment & Drift Strategy
 
 - **CI (`e2e-frontend` job in `.github/workflows/ci.yml`)** installs the pinned `@getpaseo/cli` version from `plugin/server/compat.ts` (`UPSTREAM_BASELINES.paseo.version`, read via `scripts/read-compat.mjs`) with `PASEO_MUX_E2E_STRICT_VERSION=1`. Because `@getpaseo/cli` pins `@getpaseo/server` at the exact same version (which bundles the matching `web-ui/`), daemon and frontend versions stay locked together with zero drift from desktop auto-updates.
-- **Local macOS** often runs a newer auto-updated `Paseo.app` (e.g. `0.21.0`). The suite prints a clear warning on mismatch and continues unless `PASEO_MUX_E2E_STRICT_VERSION=1` is set.
+- **Local macOS** often runs a newer auto-updated `Paseo.app` (e.g. `0.22.0`). The suite prints a clear warning on mismatch and continues unless `PASEO_MUX_E2E_STRICT_VERSION=1` is set.
 
 ## Isolation & Zero-Token Guarantees
 

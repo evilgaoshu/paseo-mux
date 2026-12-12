@@ -193,7 +193,7 @@ describe("checkCompat & harness registry baselines", () => {
   it("returns no warnings when all detected versions meet or exceed baselines (same major)", () => {
     const warnings = checkCompat({
       cliVersions: {
-        paseo: "0.20.3",
+        paseo: "0.21.1",
         backends: {
           herdrCore: "hc 0.1.23",
           rex: "rex 1.0.1 autostart=0",

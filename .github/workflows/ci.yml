@@ -136,7 +136,7 @@ jobs:
       - run: npm run test:rex-smoke
 
   e2e-daemon:
-    name: Isolated paseo daemon + real herdr-core & tmux e2e (ubuntu-latest)
+    name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -164,6 +164,17 @@ jobs:
           chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
           echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
+      - name: Install Rex (Linux)
+        run: |
+          REX_COMMIT="$(node scripts/read-compat.mjs rex.commit)"
+          REX_SHA256="$(node scripts/read-compat.mjs rex.linuxAmd64Sha256)"
+          mkdir -p "${RUNNER_TEMP}/rex-bin"
+          curl -fsSL "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-linux-amd64.tar.gz" -o "${RUNNER_TEMP}/rex.tar.gz"
+          echo "${REX_SHA256}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/rex.tar.gz" -C "${RUNNER_TEMP}/rex-bin" rex
+          chmod +x "${RUNNER_TEMP}/rex-bin/rex"
+          echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
       - name: Install Paseo CLI
         run: |
           PASEO_VERSION="$(node scripts/read-compat.mjs paseo.version)"
