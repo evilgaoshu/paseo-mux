@@ -6,8 +6,10 @@ import { buildOverviewSnapshot } from "./rpc-overview.js";
 
 /** Minimum interval (ms) between coalesced overview push rebuilds during event bursts. */
 export const DEFAULT_OVERVIEW_PUSH_COALESCE_MS = 250;
-/** Periodic full-snapshot interval (ms) pushed even when the semantic overview snapshot has not changed. */
+/** Periodic reconciliation check interval (ms) for non-event overview facts; pushes only when semantic state changed. */
 export const DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS = 30_000;
+/** Consecutive `buildOverviewSnapshot` failures before closing active subscriptions with an error. */
+export const DEFAULT_MAX_OVERVIEW_BUILD_FAILURES = 4;
 /** Maximum concurrent `mux.overview.subscribe` subscriptions globally across all clients. */
 export const MAX_OVERVIEW_SUBSCRIPTIONS = 32;
 /** Maximum concurrent `mux.overview.subscribe` subscriptions per `clientId`. */
@@ -65,6 +67,7 @@ interface OverviewSubscriber {
   lastPushedKey: string | null;
   lastPushAt: number;
   cleanup: () => void;
+  fail: (error: Error) => void;
 }
 
 export interface OverviewSubscriptionHub {
@@ -87,6 +90,7 @@ export function createOverviewSubscriptionHub(
   const { isStopped } = options;
   const coalesceMs = Math.max(0, deps.overviewPushCoalesceMs ?? DEFAULT_OVERVIEW_PUSH_COALESCE_MS);
   const safetySnapshotMs = Math.max(0, deps.overviewSafetySnapshotMs ?? DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS);
+  const maxBuildFailures = Math.max(1, deps.maxOverviewBuildFailures ?? DEFAULT_MAX_OVERVIEW_BUILD_FAILURES);
   const maxGlobal = Math.max(1, deps.maxOverviewSubscriptions ?? MAX_OVERVIEW_SUBSCRIPTIONS);
   const maxPerClient = Math.max(1, deps.maxOverviewSubscriptionsPerClient ?? MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT);
 
@@ -104,7 +108,7 @@ export function createOverviewSubscriptionHub(
   let microtaskScheduled = false;
   let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
   let buildRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  let buildRetryAttempt = 0;
+  let consecutiveBuildFailures = 0;
   let safetyTimer: ReturnType<typeof setTimeout> | undefined;
   let lastBuildAt: number | null = null;
 
@@ -181,16 +185,18 @@ export function createOverviewSubscriptionHub(
 
   const scheduleSafetyTimer = (minDelayMs = 0): void => {
     clearSafetyTimer();
-    if (isStopped() || subscribers.size === 0 || safetySnapshotMs <= 0) return;
-    const currentNow = now();
-    let earliestDue = Infinity;
+    if (isStopped() || subscribers.size === 0 || safetySnapshotMs <= 0 || lastBuildAt === null) return;
+    let hasSyncedSubscriber = false;
     for (const sub of subscribers) {
-      if (sub.closed || sub.signal.aborted || sub.needsInitial) continue;
-      const dueAt = sub.lastPushAt + safetySnapshotMs;
-      if (dueAt < earliestDue) earliestDue = dueAt;
+      if (!sub.closed && !sub.signal.aborted && !sub.needsInitial) {
+        hasSyncedSubscriber = true;
+        break;
+      }
     }
-    if (!Number.isFinite(earliestDue)) return;
-    const delay = Math.max(minDelayMs, Math.max(1, earliestDue - currentNow));
+    if (!hasSyncedSubscriber) return;
+    const currentNow = now();
+    const dueAt = lastBuildAt + safetySnapshotMs;
+    const delay = Math.max(minDelayMs, Math.max(1, dueAt - currentNow));
     safetyTimer = setTimeout(() => {
       safetyTimer = undefined;
       if (isStopped() || subscribers.size === 0) return;
@@ -210,6 +216,7 @@ export function createOverviewSubscriptionHub(
     clearBuildRetryTimer();
 
     let buildFailed = false;
+    let buildError: unknown = null;
     let run: Promise<void> | null = null;
     run = (async () => {
       try {
@@ -228,42 +235,57 @@ export function createOverviewSubscriptionHub(
           },
         });
         if (isStopped() || subscribers.size === 0) return;
-        buildRetryAttempt = 0;
+        consecutiveBuildFailures = 0;
         const key = canonicalOverviewKey(snapshot);
         const at = now();
         lastBuildAt = at;
         for (const sub of [...subscribers]) {
           if (sub.closed || sub.signal.aborted) continue;
-          const safetyDue = !sub.needsInitial && safetySnapshotMs > 0 && at - sub.lastPushAt >= safetySnapshotMs;
           const changed = sub.lastPushedKey === null || sub.lastPushedKey !== key;
-          if (sub.needsInitial || changed || safetyDue) {
+          if (sub.needsInitial || changed) {
             sub.needsInitial = false;
             sub.lastPushedKey = key;
             sub.lastPushAt = at;
             enqueuePush(sub, snapshot);
           }
         }
-      } catch {
+      } catch (error) {
         buildFailed = true;
-        buildRetryAttempt += 1;
+        buildError = error;
+        consecutiveBuildFailures += 1;
         lastBuildAt = now();
       } finally {
         if (inFlight === run) inFlight = null;
         if (!isStopped() && subscribers.size > 0) {
-          scheduleSafetyTimer(buildFailed ? safetySnapshotMs : 0);
           if (buildFailed) {
-            if (buildRetryTimer === undefined && (dirty || hasPendingInitial())) {
-              const baseDelay = Math.max(coalesceMs, BUILD_RETRY_BASE_MS);
-              const delayMs = Math.min(BUILD_RETRY_MAX_MS, baseDelay * 2 ** Math.min(buildRetryAttempt - 1, 5));
-              buildRetryTimer = setTimeout(() => {
-                buildRetryTimer = undefined;
-                if (isStopped() || subscribers.size === 0) return;
-                flushBuild();
-              }, delayMs);
-              buildRetryTimer.unref?.();
+            if (consecutiveBuildFailures >= maxBuildFailures) {
+              const detail = buildError instanceof Error ? buildError.message : String(buildError ?? "unknown error");
+              const terminalError = new Error(
+                `Overview snapshot failed after ${consecutiveBuildFailures} consecutive attempts: ${detail}`,
+              );
+              consecutiveBuildFailures = 0;
+              for (const sub of [...subscribers]) {
+                sub.fail(terminalError);
+              }
+            } else {
+              dirty = true;
+              scheduleSafetyTimer(safetySnapshotMs);
+              if (buildRetryTimer === undefined && (dirty || hasPendingInitial())) {
+                const baseDelay = Math.max(coalesceMs, BUILD_RETRY_BASE_MS);
+                const delayMs = Math.min(BUILD_RETRY_MAX_MS, baseDelay * 2 ** Math.min(consecutiveBuildFailures - 1, 5));
+                buildRetryTimer = setTimeout(() => {
+                  buildRetryTimer = undefined;
+                  if (isStopped() || subscribers.size === 0) return;
+                  flushBuild();
+                }, delayMs);
+                buildRetryTimer.unref?.();
+              }
             }
-          } else if (dirty || hasPendingInitial()) {
-            scheduleBuild();
+          } else {
+            scheduleSafetyTimer();
+            if (dirty || hasPendingInitial()) {
+              scheduleBuild();
+            }
           }
         }
       }
@@ -312,7 +334,6 @@ export function createOverviewSubscriptionHub(
   const markDirty = (): void => {
     if (isStopped() || subscribers.size === 0) return;
     clearBuildRetryTimer();
-    buildRetryAttempt = 0;
     dirty = true;
     scheduleBuild();
   };
@@ -372,7 +393,7 @@ export function createOverviewSubscriptionHub(
     clearCoalesceTimer();
     clearBuildRetryTimer();
     clearSafetyTimer();
-    buildRetryAttempt = 0;
+    consecutiveBuildFailures = 0;
     dirty = false;
     lastBuildAt = null;
     if (releaseStatePollLease) {
@@ -382,7 +403,8 @@ export function createOverviewSubscriptionHub(
     }
   };
 
-  // Synchronous handler returning `void` so Paseo keeps the subscription open until `context.signal` aborts.
+  // Returns a lifecycle Promise that stays pending while open, resolves on abort/stop, and rejects on sustained
+  // build failures so Paseo acknowledges immediately and sends `plugin.rpc.closed` with the error on failure.
   server.handle(muxOverviewSub, (input, context) => {
     if (isStopped() || context.signal.aborted) return;
 
@@ -393,6 +415,29 @@ export function createOverviewSubscriptionHub(
     if ((clientCounts.get(clientKey) ?? 0) >= maxPerClient) {
       throw new Error(`Too many overview subscriptions for this client (limit ${maxPerClient})`);
     }
+
+    let resolveLifecycle!: () => void;
+    let rejectLifecycle!: (error: Error) => void;
+    let lifecycleSettled = false;
+    const lifecycle = new Promise<void>((resolve, reject) => {
+      resolveLifecycle = resolve;
+      rejectLifecycle = reject;
+    });
+
+    const detach = (): void => {
+      if (sub.closed) return;
+      sub.closed = true;
+      sub.pending = null;
+      subscribers.delete(sub);
+      const remaining = (clientCounts.get(clientKey) ?? 1) - 1;
+      if (remaining <= 0) clientCounts.delete(clientKey);
+      else clientCounts.set(clientKey, remaining);
+      if (subscribers.size === 0) {
+        teardownActiveResources();
+      } else {
+        scheduleSafetyTimer();
+      }
+    };
 
     const wasEmpty = subscribers.size === 0;
     const sub: OverviewSubscriber = {
@@ -407,17 +452,17 @@ export function createOverviewSubscriptionHub(
       lastPushedKey: null,
       lastPushAt: now(),
       cleanup: () => {
-        if (sub.closed) return;
-        sub.closed = true;
-        sub.pending = null;
-        subscribers.delete(sub);
-        const remaining = (clientCounts.get(clientKey) ?? 1) - 1;
-        if (remaining <= 0) clientCounts.delete(clientKey);
-        else clientCounts.set(clientKey, remaining);
-        if (subscribers.size === 0) {
-          teardownActiveResources();
-        } else {
-          scheduleSafetyTimer();
+        detach();
+        if (!lifecycleSettled) {
+          lifecycleSettled = true;
+          resolveLifecycle();
+        }
+      },
+      fail: (error: Error) => {
+        detach();
+        if (!lifecycleSettled) {
+          lifecycleSettled = true;
+          rejectLifecycle(error);
         }
       },
     };
@@ -432,6 +477,7 @@ export function createOverviewSubscriptionHub(
     }
 
     scheduleBuild();
+    return lifecycle;
   });
 
   return {

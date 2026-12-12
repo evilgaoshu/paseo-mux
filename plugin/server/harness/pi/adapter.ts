@@ -621,8 +621,8 @@ async function officialForkRefs(pane: PaneObservation, signal?: AbortSignal): Pr
 
 const NODE_NAMES = new Set(["node", "nodejs"]);
 const PI_BINARY_NAMES = new Set(["pi"]);
-/** An installed `pi` link, or the package's CLI entry point. */
-const PI_ENTRY = /(?:^|\/)(?:pi|pi-coding-agent\/dist\/(?:bundle\/)?cli\.js)$/;
+/** An installed `pi` link, or the package's CLI entry point (excluding `@oh-my-pi/pi-coding-agent`, which is `omp`). */
+const PI_ENTRY = /(?:^|\/)(?:pi|(?<!@oh-my-pi\/)pi-coding-agent\/dist\/(?:bundle\/)?cli\.js)$/;
 const PI_EXCLUDED_ARGV_TOKENS = new Set(["--mode"]);
 
 /**

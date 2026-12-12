@@ -122,8 +122,10 @@ export interface ManagementDeps {
   reconnectLastAttempt?: Map<string, number>;
   /** Coalesce window (ms) for `mux.overview.subscribe` pushes. Defaults to `DEFAULT_OVERVIEW_PUSH_COALESCE_MS` (250ms). */
   overviewPushCoalesceMs?: number;
-  /** Periodic full-snapshot safety-net interval (ms) for `mux.overview.subscribe`. Defaults to `DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS` (30s). */
+  /** Periodic reconciliation interval (ms) for `mux.overview.subscribe` (only pushes when semantic state changed). Defaults to `DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS` (30s). */
   overviewSafetySnapshotMs?: number;
+  /** Consecutive overview build failures before closing active `mux.overview.subscribe` streams with an error. Defaults to `DEFAULT_MAX_OVERVIEW_BUILD_FAILURES` (4). */
+  maxOverviewBuildFailures?: number;
   /** Maximum concurrent `mux.overview.subscribe` subscriptions globally. Defaults to `MAX_OVERVIEW_SUBSCRIPTIONS` (32). */
   maxOverviewSubscriptions?: number;
   /** Maximum concurrent `mux.overview.subscribe` subscriptions per client. Defaults to `MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT` (4). */

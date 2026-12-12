@@ -12,7 +12,7 @@ Each chat belongs to one Mux provider. The provider is picked by the agent the b
 | **Codex (Mux)** | `codex` | Codex rollout file | Typed into the pane; `Esc` stops | Same as Claude Code |
 | **Antigravity (Mux)** | `agy` | agy transcript | Typed into the pane; `Esc` stops | Same; quota shows in Context Window (refresh via `/refresh-quota` or Command Center) |
 | **Pi (Mux)** | `pi` | Pi session file | Pi input companion UDS; falls back to degraded backend input (best-effort screen draft check; `Esc` stops) | Live model/thinking controls & native abort (with companion) |
-| **Generic (Mux)** | anything else | Screen samples | Typed into the pane; `Esc` stops | — |
+| **Generic (Mux)** | allowlisted generic CLIs (`omp`, `opencode`, `gemini`, `aider`) | Screen samples | Typed into the pane; `Esc` stops | Attach-only (no launch, restart, or approval cards); unknown programs stay plain terminals |
 
 Every agent keeps running in its herdr-core, Rex or tmux pane. Paseo and the terminal talk to the same process, so you can switch between them at any time.
 

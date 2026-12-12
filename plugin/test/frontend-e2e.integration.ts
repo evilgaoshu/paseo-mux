@@ -1588,6 +1588,13 @@ esac
     if (await refreshBtn.isVisible().catch(() => false)) {
       await refreshBtn.click();
     }
+    // Wait until BOTH backends have arrived in the merged project header before clicking `+`
+    // (under live push subscriptions, the first workspace push can render `New in merged-proj`
+    // before the second workspace merges into the group).
+    const mergedHeader = desktopPage
+      .locator("[role='heading'][aria-label*='merged-proj'][aria-label*='herdr-core'][aria-label*='tmux']:visible")
+      .first();
+    await mergedHeader.waitFor({ state: "visible", timeout: 20_000 });
     const mergedPlusBtn = desktopPage
       .locator("button[aria-label='New in merged-proj']:visible, [role='button'][aria-label='New in merged-proj']:visible")
       .first();

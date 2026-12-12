@@ -102,6 +102,7 @@ vi.mock("react", async () => {
 });
 
 vi.mock("react-native", () => ({
+  Platform: { OS: "web", select: <T,>(spec: { web?: T; default?: T }) => spec.web ?? spec.default },
   Pressable: "Pressable",
   RefreshControl: "RefreshControl",
   Text: "Text",
@@ -1938,5 +1939,118 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(collectElements(activityHeader, (el) => el.type === GroupByIcon && el.props?.groupBy === "activity")).toHaveLength(1);
     expect(collectElements(activity.tree, (el) => el.type === IconButton && el.props?.icon === "Plus")).toEqual([]);
     expect(collectElements(activity.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: false });
+  });
+
+  it("wraps WorkspaceSection project header with 3 backends and never hardcodes flexShrink: 0 on backend badges (#251)", async () => {
+    const wsModPath = "../client/ui/workspace-section.js";
+    const stylesModPath = "../client/ui/styles.js";
+    const [{ WorkspaceSection: RealWorkspaceSection }, { useStyles: realUseStyles }] = (await Promise.all([
+      vi.importActual(wsModPath),
+      vi.importActual(stylesModPath),
+    ])) as [
+      { WorkspaceSection: { type: (props: Record<string, unknown>) => unknown } },
+      { useStyles: (t: Record<string, unknown>, compact: boolean) => Record<string, Record<string, unknown>> },
+    ];
+
+    const realCompactStyles = realUseStyles(
+      {
+        colors: {
+          surface0: "#181B1A",
+          surface1: "#1E2120",
+          surface2: "#272A29",
+          border: "#252B2A",
+          foreground: "#fafafa",
+          foregroundMuted: "#A1A5A4",
+          accent: "#20744A",
+          accentForeground: "#ffffff",
+          statusSuccess: "#6cb17b",
+          statusWarning: "#c09664",
+          statusDanger: "#d8847b",
+        },
+      },
+      true,
+    );
+
+    // Header row and badge group must wrap so 3 backend badges never crush the workspace title on 375pt mobile viewports.
+    expect(realCompactStyles.headerTitleRow).toMatchObject({
+      flexDirection: "row",
+      flexWrap: "wrap",
+      flex: 1,
+      minWidth: 0,
+    });
+    expect(realCompactStyles.headerTitleLead).toMatchObject({
+      flexDirection: "row",
+      flexShrink: 1,
+      minWidth: 0,
+      maxWidth: "100%",
+    });
+    expect(realCompactStyles.headerBadges).toMatchObject({
+      flexDirection: "row",
+      flexWrap: "wrap",
+      flexShrink: 1,
+      minWidth: 0,
+      maxWidth: "100%",
+    });
+
+    const workspaces: OverviewWorkspace[] = [
+      {
+        workspaceId: "hc:ws:1",
+        number: 1,
+        label: "my-awesome-project",
+        focused: true,
+        cwd: "/Users/yue/Repo/my-awesome-project",
+        status: "idle",
+        backend: "herdr-core",
+        tabs: [{ tabId: "hc:t1", number: 1, label: "t1", focused: true, status: "idle", agents: [piAgent("hc:p1", { backend: "herdr-core", cwd: "/Users/yue/Repo/my-awesome-project" })] }],
+      },
+      {
+        workspaceId: "rex:ws:2",
+        number: 2,
+        label: "my-awesome-project",
+        focused: false,
+        cwd: "/Users/yue/Repo/my-awesome-project",
+        status: "idle",
+        backend: "rex",
+        tabs: [{ tabId: "rex:t1", number: 1, label: "t1", focused: false, status: "idle", agents: [piAgent("rex:p1", { backend: "rex", cwd: "/Users/yue/Repo/my-awesome-project" })] }],
+      },
+      {
+        workspaceId: "tmux:ws:3",
+        number: 3,
+        label: "my-awesome-project",
+        focused: false,
+        cwd: "/Users/yue/Repo/my-awesome-project",
+        status: "idle",
+        backend: "tmux",
+        tabs: [{ tabId: "tmux:t1", number: 1, label: "t1", focused: false, status: "idle", agents: [piAgent("tmux:%1", { backend: "tmux", cwd: "/Users/yue/Repo/my-awesome-project" })] }],
+      },
+    ];
+
+    const section = paneSections(workspaces, "all", "", "all", "all", { by: "project" })[0]!;
+    expect(section.backends).toEqual(["herdr-core", "rex", "tmux"]);
+
+    const tree = RealWorkspaceSection.type({
+      section,
+      skewMs: 0,
+      multiHost: false,
+      multiBackend: true,
+      canEnablePiInput: false,
+      compact: true,
+      theme,
+      styles: realCompactStyles,
+      navigation: {},
+      onChanged: vi.fn(),
+      onMore: vi.fn(),
+      onNew: vi.fn(),
+    });
+
+    const header = collectElements(tree, (el) => el.props?.accessibilityRole === "header")[0]!;
+    expect(header.props?.accessibilityLabel).toBe("my-awesome-project, herdr-core, Rex, tmux");
+    expect(header.props?.style).toBe(realCompactStyles.headerTitleRow);
+
+    const badges = collectElements(header, (el) => el.type === Badge);
+    expect(badges.map((b) => b.props?.label)).toEqual(["herdr-core", "Rex", "tmux"]);
+    for (const badge of badges) {
+      expect(badge.props?.style).not.toEqual(expect.objectContaining({ flexShrink: 0 }));
+    }
   });
 });

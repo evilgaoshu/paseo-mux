@@ -4,10 +4,15 @@ import { OVERVIEW_QUERY_KEY, OVERVIEW_REFETCH_MS, OVERVIEW_STALE_MS } from "../c
 import {
   acquireOverviewSubscription,
   getOverviewSubscriptionStatus,
+  isOverviewSubscriptionManaged,
+  OVERVIEW_SUBSCRIPTION_FIRST_FRAME_TIMEOUT_MS,
+  OVERVIEW_SUBSCRIPTION_READY_TIMEOUT_MS,
   OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS,
   registerOverviewSubscriber,
   resetOverviewSubscriptionState,
+  subscribeOverviewSubscriptionStatus,
 } from "../client/overview-subscription.js";
+import { isUnsupportedSubscriptionError } from "../client/subscription-support.js";
 import { DEFAULT_STATE_POLL_LEASE_MS } from "../server/rpc-state-poll.js";
 import { muxOverviewOutputSchema, overviewAgentSchema, type MuxOverview, type OverviewAgent } from "../shared/rpc.js";
 
@@ -993,11 +998,11 @@ describe("overview push subscription (#194 P2)", () => {
       // While managed by the subscription ("connecting"), unary mount/interval polling stays disabled so it cannot race or pin statePoll.
       expect(lastUseQueryOptions).toMatchObject({ enabled: false, refetchInterval: false });
 
-      // Ack -> status becomes "live" and 10s polling stays disabled.
+      // Ack alone does NOT enter "live"; status stays "connecting" until a valid overview snapshot arrives.
       harness.opens[0]!.resolveReady();
       await Promise.resolve();
       await Promise.resolve();
-      expect(getOverviewSubscriptionStatus()).toBe("live");
+      expect(getOverviewSubscriptionStatus()).toBe("connecting");
       renderHook(() => {
         useOverview();
         useOverview();
@@ -1005,9 +1010,10 @@ describe("overview push subscription (#194 P2)", () => {
       });
       expect(lastUseQueryOptions).toMatchObject({ enabled: false, refetchInterval: false });
 
-      // Pushed snapshot writes straight to OVERVIEW_QUERY_KEY once (deduped across same QueryClient, not 3x).
+      // Pushed snapshot writes straight to OVERVIEW_QUERY_KEY once (deduped across same QueryClient, not 3x) and enters "live".
       const snap = sampleOverview("2026-12-12T10:00:01.000Z");
       harness.opens[0]!.emit(snap);
+      expect(getOverviewSubscriptionStatus()).toBe("live");
       expect(mockSetQueryData).toHaveBeenCalledTimes(1);
       expect(mockSetQueryData).toHaveBeenCalledWith(OVERVIEW_QUERY_KEY, snap);
 
@@ -1090,6 +1096,7 @@ describe("overview push subscription (#194 P2)", () => {
         renderHook(() => useOverview());
         expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
         harness.opens[0]!.resolveReady();
+        harness.opens[0]!.emit(sampleOverview("2026-12-12T10:00:00.000Z"));
         await Promise.resolve();
         await Promise.resolve();
         renderHook(() => useOverview());
@@ -1110,6 +1117,7 @@ describe("overview push subscription (#194 P2)", () => {
 
         // 5m idle -> releases subscription; input wakes and re-opens subscription cleanly.
         harness.opens[1]!.resolveReady();
+        harness.opens[1]!.emit(sampleOverview("2026-12-12T10:01:00.000Z"));
         await Promise.resolve();
         vi.advanceTimersByTime(WINDOW_IDLE_MS);
         renderHook(() => useOverview());
@@ -1151,6 +1159,7 @@ describe("overview push subscription (#194 P2)", () => {
         renderHook(() => useOverview());
         expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
         harness.opens[0]!.resolveReady();
+        harness.opens[0]!.emit(sampleOverview("2026-12-12T10:00:00.000Z"));
         await Promise.resolve();
         await Promise.resolve();
         renderHook(() => useOverview());
@@ -1166,6 +1175,8 @@ describe("overview push subscription (#194 P2)", () => {
         expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
         vi.advanceTimersByTime(1);
         expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+        // Retry from fallback MUST stay in "fallback" (no "connecting" oscillation).
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
 
         // Second attempt rejects -> 15s backoff.
         harness.opens[1]!.rejectReady(new Error("temporary overload"));
@@ -1177,6 +1188,7 @@ describe("overview push subscription (#194 P2)", () => {
         expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
         vi.advanceTimersByTime(1);
         expect(harness.subscribeFn).toHaveBeenCalledTimes(3);
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
 
         // Third attempt rejects -> 30s backoff.
         harness.opens[2]!.rejectReady(new Error("still reloading"));
@@ -1186,11 +1198,15 @@ describe("overview push subscription (#194 P2)", () => {
         expect(harness.subscribeFn).toHaveBeenCalledTimes(3);
         vi.advanceTimersByTime(1);
         expect(harness.subscribeFn).toHaveBeenCalledTimes(4);
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
 
-        // Fourth attempt succeeds -> live again, backoff reset!
+        // Fourth attempt resolves ready -> STILL "fallback" until valid data arrives!
         harness.opens[3]!.resolveReady();
         await Promise.resolve();
         await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        // First valid overview frame enters "live" and resets backoff!
+        harness.opens[3]!.emit(sampleOverview("2026-12-12T10:01:00.000Z"));
         expect(getOverviewSubscriptionStatus()).toBe("live");
         renderHook(() => useOverview());
         expect(lastUseQueryOptions?.refetchInterval).toBe(false);
@@ -1207,6 +1223,7 @@ describe("overview push subscription (#194 P2)", () => {
         vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[1]);
         expect(harness.subscribeFn).toHaveBeenCalledTimes(6);
         harness.opens[5]!.resolveReady();
+        harness.opens[5]!.emit(sampleOverview("2026-12-12T10:02:00.000Z"));
         await Promise.resolve();
         await Promise.resolve();
         expect(getOverviewSubscriptionStatus()).toBe("live");
@@ -1244,6 +1261,261 @@ describe("overview push subscription (#194 P2)", () => {
         expect(mockRefetch).toHaveBeenCalledWith({ cancelRefetch: false });
       } finally {
         unregister();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never oscillates between fallback and connecting during offline retries, preserving useQuery polling backoff (#251)", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeFakeSubHarness();
+      const unregister = registerOverviewSubscriber(harness.subscribeFn);
+
+      try {
+        const { useOverview } = await loadHooks();
+        const transitions: string[] = [];
+        const unsubscribeStatus = subscribeOverviewSubscriptionStatus((next) => transitions.push(next));
+
+        try {
+          // Cold start starts in "connecting" (unchanged).
+          renderHook(() => useOverview());
+          expect(getOverviewSubscriptionStatus()).toBe("connecting");
+          expect(transitions).toEqual(["connecting"]);
+
+          // Initial failure enters "fallback".
+          harness.opens[0]!.rejectReady(new Error("Transport not connected"));
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(getOverviewSubscriptionStatus()).toBe("fallback");
+          expect(isOverviewSubscriptionManaged(getOverviewSubscriptionStatus())).toBe(false);
+          transitions.length = 0;
+
+          // Multiple offline backoff retries (reject, ready timeout, first-frame timeout) MUST emit ZERO status transitions!
+          vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[0]);
+          expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+          expect(getOverviewSubscriptionStatus()).toBe("fallback");
+          expect(transitions).toEqual([]);
+
+          harness.opens[1]!.rejectReady(new Error("Connection lost"));
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(transitions).toEqual([]);
+
+          vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[1]);
+          expect(harness.subscribeFn).toHaveBeenCalledTimes(3);
+          expect(transitions).toEqual([]);
+          // Let ready time out.
+          vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_READY_TIMEOUT_MS);
+          expect(harness.opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+          expect(transitions).toEqual([]);
+
+          // Next retry resolves ready -> STILL in "fallback" until a valid frame arrives.
+          vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[2]);
+          expect(harness.subscribeFn).toHaveBeenCalledTimes(4);
+          harness.opens[3]!.resolveReady();
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(getOverviewSubscriptionStatus()).toBe("fallback");
+          expect(transitions).toEqual([]);
+
+          // Valid snapshot arrives -> writes cache and transitions directly "fallback" -> "live".
+          const snap = sampleOverview("2026-12-12T10:05:00.000Z");
+          harness.opens[3]!.emit(snap);
+          expect(mockSetQueryData).toHaveBeenCalledWith(OVERVIEW_QUERY_KEY, snap);
+          expect(getOverviewSubscriptionStatus()).toBe("live");
+          expect(transitions).toEqual(["live"]);
+        } finally {
+          unsubscribeStatus();
+        }
+      } finally {
+        unregister();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out half-open ready and first-frame cold starts to fallback, ignores invalid frames, and blocks late stale events (#251)", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeFakeSubHarness();
+      const unregister = registerOverviewSubscriber(harness.subscribeFn);
+
+      try {
+        const { useOverview } = await loadHooks();
+
+        // Case 1: handle.ready never settles (e.g. dead WebSocket while offline).
+        renderHook(() => useOverview());
+        expect(getOverviewSubscriptionStatus()).toBe("connecting");
+        expect(lastUseQueryOptions).toMatchObject({ enabled: false, refetchInterval: false });
+
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_READY_TIMEOUT_MS - 1);
+        expect(getOverviewSubscriptionStatus()).toBe("connecting");
+        expect(harness.opens[0]!.releaseSpy).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(1);
+        expect(harness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        renderHook(() => useOverview());
+        expect(lastUseQueryOptions?.enabled).toBe(true);
+
+        // Late resolve, event, or close from timed-out handle #0 MUST be completely ignored.
+        harness.opens[0]!.resolveReady();
+        await Promise.resolve();
+        await Promise.resolve();
+        harness.opens[0]!.emit(sampleOverview("2026-12-12T09:00:00.000Z"));
+        harness.opens[0]!.closeFromServer(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
+        expect(mockSetQueryData).not.toHaveBeenCalled();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+
+        // Case 2: backoff retry #1 resolves ready, receives an invalid frame, and never gets a valid first frame.
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[0]);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+        harness.opens[1]!.resolveReady();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+
+        // Invalid/malformed frame must NOT enter "live" or write cache.
+        harness.opens[1]!.emit({ invalid: true } as unknown as MuxOverview);
+        expect(mockSetQueryData).not.toHaveBeenCalled();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+
+        // First-frame timeout closes half-open handle #1 and schedules next backoff retry.
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_FIRST_FRAME_TIMEOUT_MS - 1);
+        expect(harness.opens[1]!.releaseSpy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(harness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+
+        // Late valid snapshot from abandoned handle #1 must NOT overwrite state or enter "live".
+        harness.opens[1]!.emit(sampleOverview("2026-12-12T09:01:00.000Z"));
+        expect(mockSetQueryData).not.toHaveBeenCalled();
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+
+        // Case 3: backoff retry #2 succeeds with valid frame -> enters "live"; late reject from #1 cannot downgrade it.
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[1]);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(3);
+        harness.opens[2]!.resolveReady();
+        await Promise.resolve();
+        const fresh = sampleOverview("2026-12-12T10:10:00.000Z");
+        harness.opens[2]!.emit(fresh);
+        expect(getOverviewSubscriptionStatus()).toBe("live");
+        expect(mockSetQueryData).toHaveBeenCalledTimes(1);
+        expect(mockSetQueryData).toHaveBeenCalledWith(OVERVIEW_QUERY_KEY, fresh);
+
+        // Late close on abandoned handle #1 cannot knock live handle #2 back to fallback.
+        harness.opens[1]!.closeFromServer(new Error("late close"));
+        expect(getOverviewSubscriptionStatus()).toBe("live");
+      } finally {
+        unregister();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("classifies transient plugin subscription errors as retryable and only permanent unsupported errors as unsupported (#251)", async () => {
+    // Transient errors — MUST return false (never permanently disable subscriptions).
+    expect(isUnsupportedSubscriptionError(new Error("Plugin subscription closed"))).toBe(false);
+    expect(isUnsupportedSubscriptionError(new Error("Plugin subscription mux.overview.subscribe sent an invalid event"))).toBe(false);
+    expect(isUnsupportedSubscriptionError(new Error("Plugin subscription is already attached"))).toBe(false);
+    expect(
+      isUnsupportedSubscriptionError(
+        Object.assign(
+          new Error("Request failed: Plugin is not available: paseo-mux requestType=plugin.rpc.subscribe.request code=handler_error"),
+          { code: "handler_error", requestType: "plugin.rpc.subscribe.request", userMessage: "Request failed: Plugin is not available: paseo-mux" },
+        ),
+      ),
+    ).toBe(false);
+    expect(isUnsupportedSubscriptionError(new Error("Plugin process exited: paseo-mux"))).toBe(false);
+    expect(isUnsupportedSubscriptionError(new Error("Request failed: Too many overview subscriptions (limit 32)"))).toBe(false);
+    expect(isUnsupportedSubscriptionError(Object.assign(new Error("Connection lost"), { code: "DAEMON_CONNECTION_LOST" }))).toBe(false);
+    expect(isUnsupportedSubscriptionError(Object.assign(new Error("Timed out"), { code: "DAEMON_REQUEST_TIMEOUT" }))).toBe(false);
+    expect(isUnsupportedSubscriptionError(new Error("Overview snapshot failed after 4 consecutive attempts: feature not supported"))).toBe(false);
+    expect(isUnsupportedSubscriptionError(new Error("Overview snapshot failed after 4 consecutive attempts: method not found"))).toBe(false);
+    expect(
+      isUnsupportedSubscriptionError(
+        new Error("Request failed: Overview snapshot failed after 4 consecutive attempts: unknown method"),
+      ),
+    ).toBe(false);
+
+    // Permanent unsupported errors — MUST return true (cleanly degrade on older hosts/daemons without retry storms).
+    expect(isUnsupportedSubscriptionError(new Error("Update the host to use plugin subscriptions and binary plugin RPC"))).toBe(true);
+    expect(
+      isUnsupportedSubscriptionError(
+        Object.assign(
+          new Error("Unknown request, try upgrading the daemon (currently v0.20.0) requestType=plugin.rpc.subscribe.request code=unknown_schema"),
+          { code: "unknown_schema", requestType: "plugin.rpc.subscribe.request", userMessage: "Unknown request, try upgrading the daemon (currently v0.20.0)" },
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      isUnsupportedSubscriptionError(
+        Object.assign(
+          new Error("Request failed: Plugin paseo-mux does not contribute subscription mux.overview.subscribe requestType=plugin.rpc.subscribe.request code=handler_error"),
+          { code: "handler_error", requestType: "plugin.rpc.subscribe.request", userMessage: "Request failed: Plugin paseo-mux does not contribute subscription mux.overview.subscribe" },
+        ),
+      ),
+    ).toBe(true);
+    expect(isUnsupportedSubscriptionError(new Error("Request failed: Unknown subscription: mux.overview.subscribe"))).toBe(true);
+    expect(isUnsupportedSubscriptionError(new Error("Method not found"))).toBe(true);
+
+    // End-to-end check: "Plugin subscription closed" triggers backoff retry instead of permanently disabling.
+    vi.useFakeTimers();
+    try {
+      const harness = makeFakeSubHarness();
+      const unregister = registerOverviewSubscriber(harness.subscribeFn);
+      try {
+        const { useOverview } = await loadHooks();
+        renderHook(() => useOverview());
+        harness.opens[0]!.resolveReady();
+        harness.opens[0]!.emit(sampleOverview("2026-12-12T10:00:00.000Z"));
+        await Promise.resolve();
+        expect(getOverviewSubscriptionStatus()).toBe("live");
+
+        harness.opens[0]!.closeFromServer(new Error("Plugin subscription closed"));
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+
+        vi.advanceTimersByTime(OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS[0]);
+        expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+        harness.opens[1]!.resolveReady();
+        harness.opens[1]!.emit(sampleOverview("2026-12-12T10:00:06.000Z"));
+        expect(getOverviewSubscriptionStatus()).toBe("live");
+      } finally {
+        unregister();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Synchronous onClosed + rejected handle.ready MUST NOT leak an unhandled rejection.
+    vi.useFakeTimers();
+    try {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+      process.on("unhandledRejection", onUnhandled);
+      const releaseSpy = vi.fn();
+      const unregisterSync = registerOverviewSubscriber((_input, _onEvent, options) => {
+        options?.onClosed?.({ error: new Error("Plugin subscription closed") });
+        return Object.assign(() => { releaseSpy(); }, {
+          ready: Promise.reject(new Error("Subscription released")),
+          release: async () => { releaseSpy(); },
+        });
+      });
+      try {
+        const { useOverview } = await loadHooks();
+        renderHook(() => useOverview());
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(releaseSpy).toHaveBeenCalledTimes(1);
+        expect(getOverviewSubscriptionStatus()).toBe("fallback");
+        expect(unhandled).toEqual([]);
+      } finally {
+        unregisterSync();
+        process.off("unhandledRejection", onUnhandled);
       }
     } finally {
       vi.useRealTimers();

@@ -6,6 +6,7 @@ import { looksLikeShell, programName } from "../../shell.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { findForegroundLeader } from "../kit/process-match.js";
+import { GENERIC_AGENT_PROBES } from "./probes.js";
 import { openScreenReader, recordSubmittedPrompt } from "./screen.js";
 
 /**
@@ -30,6 +31,7 @@ export const genericAdapter: HarnessAdapter = {
   icon: "assets/generic-mux.svg",
   docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
   nativeKinds: "any",
+  processProbes: GENERIC_AGENT_PROBES,
   muxIntegration: null,
   binding: "pane",
   turnEvidence: "status",
