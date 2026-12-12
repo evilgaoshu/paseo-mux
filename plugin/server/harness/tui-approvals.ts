@@ -608,6 +608,14 @@ export interface TuiApprovalOptions {
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
+/**
+ * Consecutive blocked polls with an unrecognised or unreadable screen required before emitting a
+ * generic blind card. Waiting through the initial burst polls lets normal TUI loading frames
+ * settle directly into a full dialog card without flashing a blind card, while persistently
+ * unrecognised screens still surface a Deny-capable card promptly.
+ */
+export const UNRECOGNIZED_BLIND_CARD_POLLS = 3;
+
 interface ActiveTuiApproval {
   /** Identity of the dialog the card describes (`null` while only an unrecognised frame was seen). */
   key: string | null;
@@ -620,6 +628,7 @@ interface SessionApprovalState {
   active: ActiveTuiApproval | null;
   lastResolvedKey: string | null;
   lastResolvedFingerprint: string | null;
+  unrecognizedPolls: number;
   outcomes: DecisionRecord[];
 }
 
@@ -661,7 +670,15 @@ export function createTuiApprovalSupport(
         const oldest = sessions.keys().next().value;
         if (oldest !== undefined) sessions.delete(oldest);
       }
-      state = { nextId: 0, seq: 0, active: null, lastResolvedKey: null, lastResolvedFingerprint: null, outcomes: [] };
+      state = {
+        nextId: 0,
+        seq: 0,
+        active: null,
+        lastResolvedKey: null,
+        lastResolvedFingerprint: null,
+        unrecognizedPolls: 0,
+        outcomes: [],
+      };
       sessions.set(key, state);
     }
     return state;
@@ -689,6 +706,7 @@ export function createTuiApprovalSupport(
         state.active = null;
         state.lastResolvedKey = null;
         state.lastResolvedFingerprint = null;
+        state.unrecognizedPolls = 0;
         return snapshot();
       }
       const paneId = ctx.pane.paneId();
@@ -710,10 +728,16 @@ export function createTuiApprovalSupport(
       }
       const nextReason = dialog.options.length > 0 || dialog.key === null ? dialog.contextPreview : dialog.preview;
       const active = state.active;
-      // Paseo never re-renders a card it already shows, so a different decision must get a different id.
-      const sameDecision = active !== null && (active.key === null || dialog.key === null || active.key === dialog.key);
+      // Paseo never re-renders a card it already shows, so a different decision — including a blind card
+      // (`active.key === null`) upgrading to a recognised dialog (`dialog.key !== null`) — must get a fresh
+      // `pending.id`. A transient unrecognised flicker after a recognised card (`active.key !== null`,
+      // `dialog.key === null`) and repeated unrecognised frames (`null` -> `null`) keep their existing id.
+      const sameDecision =
+        active !== null &&
+        (dialog.key === null || (active.key !== null && active.key === dialog.key));
       if (active && sameDecision) {
-        // Same blocked dialog episode (loading frame, spinner, status bar redraw): keep `pending.id` stable.
+        if (dialog.key !== null) state.unrecognizedPolls = 0;
+        // Same blocked dialog episode (spinner, status bar redraw, or transient unrecognised flicker): keep `pending.id` stable.
         const keepTitle = active.key !== null && dialog.key === null;
         const nextPending: PendingApproval = {
           ...active.pending,
@@ -733,11 +757,20 @@ export function createTuiApprovalSupport(
           }
         }
         state.active = {
-          key: dialog.key ?? active.key,
+          key: active.key,
           pending: nextPending,
         };
         return snapshot();
       }
+      if (dialog.key === null) {
+        state.unrecognizedPolls += 1;
+        if (state.unrecognizedPolls < UNRECOGNIZED_BLIND_CARD_POLLS) {
+          return { ...snapshot(), pending: [] };
+        }
+      } else {
+        state.unrecognizedPolls = 0;
+      }
+      const supersededBlindId = active && active.key === null && dialog.key !== null ? active.pending.id : undefined;
       state.lastResolvedKey = null;
       state.lastResolvedFingerprint = null;
       state.active = {
@@ -750,6 +783,7 @@ export function createTuiApprovalSupport(
           ...(nextReason ? { reason: nextReason } : {}),
           ...(dialog.detail ? { detail: dialog.detail } : {}),
           ...(dialog.options.length > 0 ? { options: dialog.options } : {}),
+          ...(supersededBlindId ? { supersedes: supersededBlindId } : {}),
           createdAt: new Date().toISOString(),
         },
       };
@@ -767,9 +801,19 @@ export function createTuiApprovalSupport(
         return { type: "rejected", code: "unavailable", message: "Terminal observation is unavailable." };
       }
       const state = stateFor(target, ctx);
+      const isStillActive = () => state.active?.pending.id === id;
+      const clearIfActive = () => {
+        if (state.active?.pending.id === id) state.active = null;
+      };
+      const notPending = (): ResolveResult => ({
+        type: "rejected",
+        code: "not_pending",
+        message: "This approval request is no longer active.",
+        ...(state.active?.pending.supersedes === id ? { superseded: true } : {}),
+      });
       const active = state.active;
       if (!active || active.pending.id !== id) {
-        return { type: "rejected", code: "not_pending", message: "This approval request is no longer active." };
+        return notPending();
       }
       if (decision.type !== "allow" && decision.type !== "deny") {
         return { type: "rejected", code: "invalid_decision", message: "Only Allow and Deny are supported for terminal approvals." };
@@ -790,11 +834,12 @@ export function createTuiApprovalSupport(
           message: `Could not verify live terminal status before sending key: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
+      if (!isStillActive()) return notPending();
       if (!liveAgent) {
         return { type: "rejected", code: "unavailable", message: "Could not verify live agent status before sending key." };
       }
       if (liveAgent.agent_status !== "blocked") {
-        state.active = null;
+        clearIfActive();
         return {
           type: "rejected",
           code: "already_resolved",
@@ -815,6 +860,7 @@ export function createTuiApprovalSupport(
           message: `Could not verify terminal process identity: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
+      if (!isStillActive()) return notPending();
       if (procInfo.foreground_unknown) {
         return {
           type: "rejected",
@@ -823,7 +869,7 @@ export function createTuiApprovalSupport(
         };
       }
       if (procInfo.foreground_process_group_id !== target.pid) {
-        state.active = null;
+        clearIfActive();
         return {
           type: "rejected",
           code: "identity_mismatch",
@@ -844,11 +890,13 @@ export function createTuiApprovalSupport(
           message: `Could not read the terminal before sending key: ${error instanceof Error ? error.message : String(error)}`,
         };
       }
+      if (!isStillActive()) return notPending();
       // When both keys are null, Deny intentionally skips a `fingerprint` check: `fingerprint` hashes the
       // preview (which shifts across spinner redraws, causing false rejections), and sending Esc is fail-safe.
+      // Allow is never permitted on a blind card (`active.key === null`), regardless of what is now on screen.
       const sameDialog = active.key !== null ? live.key === active.key : live.key === null;
       if (!sameDialog || (decision.type === "allow" && active.key === null)) {
-        state.active = null;
+        clearIfActive();
         return {
           type: "rejected",
           code: "dialog_changed",
@@ -860,6 +908,7 @@ export function createTuiApprovalSupport(
         keysToSend: readonly string[],
         screenSnapshot: string,
       ): Promise<{ ok: true; result: Extract<GuardedSendKeysResult, { type: "ok" }> } | { ok: false; response: ResolveResult }> => {
+        if (!isStillActive()) return { ok: false, response: notPending() };
         const expectedScreenHash = hashGuardedScreen(screenSnapshot, "approval_dialog");
         let writeResult: GuardedSendKeysResult;
         try {
@@ -897,7 +946,7 @@ export function createTuiApprovalSupport(
         }
         if (writeResult.type === "rejected") {
           if (writeResult.code === "screen_changed") {
-            state.active = null;
+            clearIfActive();
             return {
               ok: false,
               response: {
@@ -909,7 +958,7 @@ export function createTuiApprovalSupport(
             };
           }
           if (writeResult.code === "process_changed") {
-            state.active = null;
+            clearIfActive();
             return {
               ok: false,
               response: {
@@ -998,9 +1047,10 @@ export function createTuiApprovalSupport(
                 message: `Could not verify terminal selection after moving cursor: ${error instanceof Error ? error.message : String(error)}`,
               };
             }
+            if (!isStillActive()) return notPending();
             const nextLive = parseDialog(nextScreenText, options.label, options.harness);
             if (nextLive.key !== active.key) {
-              state.active = null;
+              clearIfActive();
               return {
                 type: "rejected",
                 code: "dialog_changed",
@@ -1073,7 +1123,8 @@ export function createTuiApprovalSupport(
       }
       state.lastResolvedKey = live.key;
       state.lastResolvedFingerprint = live.fingerprint;
-      state.active = null;
+      state.unrecognizedPolls = 0;
+      clearIfActive();
       return { type: "resolved", outcome, mode: writeResult.mode };
     },
   };

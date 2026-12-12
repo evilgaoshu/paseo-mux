@@ -139,6 +139,7 @@ The plugin writes under the top-level `"mux"` key (`MUX_METADATA_KEY`) with sche
 | `harness` | `string` | Mux adapter id (`claude`, `codex`, `agy`, `pi`, `generic`, …) |
 | `outcome` | `"active" \| "readonly"` | `"active"` once the chat validated its pane; `"readonly"` after the chat froze. Closing or archiving the chat leaves the last value |
 | `sessionRef` | `{ kind: string; value: string } \| null` | Native agent session reference when known, else `null` |
+| `canConfigureModel` | `boolean` *(optional)* | Whether this validated session supports live model/thinking switching from Paseo (`true` only for active sessions on an adapter with live configuration and a non-degraded local control channel, currently local Pi with an active companion; `false` for terminal-only adapters, degraded fallback, remote panes, or `"readonly"` chats; omitted by older plugin versions) |
 
 Important semantics:
 

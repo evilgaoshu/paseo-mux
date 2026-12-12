@@ -6,6 +6,7 @@ import {
   type BackendResults,
   type GuardedSendKeysOptions,
   type PaneBackend,
+  type SendTextOptions,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
@@ -617,7 +618,7 @@ export class RexClient implements PaneBackend {
     return result;
   }
 
-  sendText(paneId: string, text: string, options: RequestOptions = {}, bracketed = false): Promise<{ type: "ok" }> {
+  sendText(paneId: string, text: string, options: SendTextOptions = {}, bracketed = false): Promise<{ type: "ok" }> {
     return this.agents.sendText(paneId, text, options, bracketed);
   }
 

@@ -1511,4 +1511,109 @@ describe("prompt results for ended turns and escaped failures (#86)", () => {
       await conn.close();
     }
   });
+
+  it("deduplicates same clientMessageId after uncertain first image paste (auto and steer) with zero new writes, while keeping definite not_written retryable", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-idemp-first-paste-"));
+    tempDirs.push(stateDir);
+    process.env.XDG_STATE_HOME = stateDir;
+
+    let pasteCalls = 0;
+    let pasteError: unknown = new BackendError("hc_timeout", "framed paste timed out");
+    const rig = await setupRig({
+      imagePasteMode: "bracketed-each",
+      onRequest: async (method) => {
+        if (method === "pane.send_text") {
+          pasteCalls += 1;
+          if (pasteError !== null) throw pasteError;
+          return { type: "ok" };
+        }
+        return undefined;
+      },
+    });
+
+    const imagePrompt = (id: string, delivery: "auto" | "steer"): ProviderPrompt => ({
+      clientMessageId: id,
+      delivery,
+      input: {
+        type: "message",
+        content: [
+          { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+          { type: "text", text: "inspect screenshot" },
+        ],
+      },
+    });
+
+    // 1. Auto: uncertain first image paste settles as `delivery_uncertain`; retrying same clientMessageId writes nothing.
+    await rig.session.prompt(imagePrompt("auto-img-uncertain", "auto"));
+    expect(pasteCalls).toBe(1);
+    expect(rig.submissions).toEqual([]);
+    await rig.session.live.reconcile();
+    vi.setSystemTime(Date.now() + 20_000);
+    await rig.session.live.reconcile();
+    expect(rig.events).toContainEqual(
+      expect.objectContaining({
+        type: "session.turn",
+        state: "failed",
+        error: expect.objectContaining({ code: "delivery_uncertain" }),
+      }),
+    );
+
+    await rig.session.prompt(imagePrompt("auto-img-uncertain", "auto"));
+    expect(pasteCalls).toBe(1);
+    expect(rig.submissions).toEqual([]);
+    expect(promptResultsOf(rig.events, "auto-img-uncertain")).toHaveLength(2);
+    expect(promptResultsOf(rig.events, "auto-img-uncertain")[1]!.result).toEqual({
+      type: "failed",
+      error: {
+        message: expect.stringMatching(/already handled.*not sent again/i),
+        code: "delivery_uncertain",
+      },
+    });
+
+    // 2. Definite pre-write `not_written` on first image paste (`agent_not_ready`, e.g. copy-mode) stays retryable.
+    pasteError = new BackendError("agent_not_ready", "tmux pane is in copy-mode");
+    await rig.session.prompt(imagePrompt("auto-img-retryable", "auto"));
+    expect(pasteCalls).toBe(2);
+    expect(rig.submissions).toEqual([]);
+    expect(promptResultsOf(rig.events, "auto-img-retryable")[0]!.result).toEqual({
+      type: "failed",
+      error: { message: "tmux pane is in copy-mode", code: "not_written" },
+    });
+
+    pasteError = null;
+    await rig.session.prompt(imagePrompt("auto-img-retryable", "auto"));
+    expect(pasteCalls).toBe(3);
+    expect(rig.submissions.map((s) => s.text)).toEqual(["inspect screenshot"]);
+    expect(promptResultsOf(rig.events, "auto-img-retryable")[1]!.result).toEqual({
+      type: "turn",
+      turnId: expect.any(String),
+    });
+
+    // 3. Steer: uncertain first image paste caches `delivery_uncertain` so duplicate produces zero new writes.
+    rig.setStatus("working");
+    rig.transcript.append({ id: "u-retryable", kind: "user", text: "inspect screenshot" });
+    await rig.session.live.reconcile();
+    rig.submissions.length = 0;
+
+    pasteError = new Error("transport disconnected mid-paste");
+    await rig.session.prompt(imagePrompt("steer-img-uncertain", "steer"));
+    expect(pasteCalls).toBe(4);
+    expect(rig.submissions).toEqual([]);
+    expect(promptResultsOf(rig.events, "steer-img-uncertain")[0]!.result).toEqual({
+      type: "failed",
+      error: {
+        message: expect.stringMatching(/Steer delivery could not be confirmed: Image paste could not be confirmed:/),
+        code: "delivery_uncertain",
+      },
+    });
+
+    await rig.session.prompt(imagePrompt("steer-img-uncertain", "steer"));
+    expect(pasteCalls).toBe(4);
+    expect(rig.submissions).toEqual([]);
+    expect(promptResultsOf(rig.events, "steer-img-uncertain")).toHaveLength(2);
+    expect(promptResultsOf(rig.events, "steer-img-uncertain")[1]!.result).toEqual(
+      promptResultsOf(rig.events, "steer-img-uncertain")[0]!.result,
+    );
+  });
 });

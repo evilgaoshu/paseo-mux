@@ -1005,6 +1005,24 @@ export class RexInspector {
     return parseRexSizePayload(raw);
   }
 
+  /** Live, uncached foreground process group check performed immediately before guarded text writes. */
+  async inspectLiveForegroundPid(
+    block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
+    options: RequestOptions,
+  ): Promise<number | null> {
+    const paneId = toRexPaneId(block.id, block.host);
+    const procRes = await this.blockCallJsonResult(block.host, block.sessionId, block.id, "process", options);
+    if (procRes.status === "not_found") {
+      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    }
+    if (procRes.status === "failed") {
+      throw procRes.error;
+    }
+    const procRaw = procRes.status === "ok" ? procRes.value : null;
+    const proc = parseProcessPayload(paneId, procRaw, null);
+    return proc.foreground_process_group_id ?? null;
+  }
+
   /** Live, uncached foreground process and OSC 7501 status check performed immediately before prompt writes. */
   async inspectLiveForeground(
     block: RawRexBlock,

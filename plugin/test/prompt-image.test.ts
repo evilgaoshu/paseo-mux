@@ -15,6 +15,7 @@ import {
 } from "../server/attachments.js";
 import { bindingOf } from "../server/binding.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
+import { BackendError } from "../server/backend/types.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -419,17 +420,20 @@ describe("native two-step bracketed-paste image delivery", () => {
     }
   });
 
-  it("bracketed-each (claude/codex): pastes each image separately then submits clean text, falling back to text if first paste fails", async () => {
+  it("bracketed-each (claude/codex): pastes each image with expected_pid, falls back only on explicit pre-write unsupported BackendError, and reports delivery_uncertain without resending on uncertain errors", async () => {
     const stateDir = await makeTempDir("paseo-beach-");
     process.env.XDG_STATE_HOME = stateDir;
 
     const transcript = new FakeTranscript();
     const submitted: string[] = [];
     const reqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
-    let failPaste = false;
+    const events: ProviderEvent[] = [];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let pasteErrorToThrow: unknown = null;
     const base = makeFakeAdapter(transcript);
     const adapter = {
       ...base,
+      supportsSteer: true,
       imagePasteMode: "bracketed-each" as const,
       submitPrompt: async (_target: Parameters<typeof base.submitPrompt>[0], text: string) => {
         submitted.push(text);
@@ -445,13 +449,21 @@ describe("native two-step bracketed-paste image delivery", () => {
       request: mockBackendRequest(async (method, params) => {
         reqs.push({ method, params });
         if (method === "pane.process_info") {
-          return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] } };
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
         }
-        if (method === "pane.send_text" && failPaste) throw new Error("bracketed paste unsupported");
+        if (method === "pane.send_text" && pasteErrorToThrow !== null) throw pasteErrorToThrow;
         return { type: "ok" };
       }),
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
-      emit: () => {},
+      emit: (ev) => events.push(ev),
     });
 
     const cfg: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
@@ -472,28 +484,439 @@ describe("native two-step bracketed-paste image delivery", () => {
       const pastes = reqs.filter((r) => r.method === "pane.send_text");
       expect(pastes).toHaveLength(2);
       expect(String(pastes[0]!.params?.text)).toMatch(/\.png$/);
+      expect(pastes[0]!.params?.expected_pid).toBe(100);
       expect(String(pastes[1]!.params?.text)).toMatch(/\.gif$/);
+      expect(pastes[1]!.params?.expected_pid).toBe(100);
       expect(submitted).toEqual(["Explain this bug"]);
 
-      // First-paste failure falls back safely to `[Attached image: ...]` text mode
-      session.state.tracker.observeNativeTurnEnd("completed");
-      session.state.pending = null;
-      submitted.length = 0;
-      failPaste = true;
+      // 1. Explicit pre-write capability-unsupported BackendError (`hc_unsupported` / `unknown_method`)
+      // proves zero bytes were written and safely falls back to `[Attached image: ...]` text mode.
+      for (const [idx, code] of (["hc_unsupported", "unknown_method"] as const).entries()) {
+        session.state.tracker.observeNativeTurnEnd("completed");
+        session.state.pending = null;
+        submitted.length = 0;
+        pasteErrorToThrow = new BackendError(code, `backend does not support framed paste (${code})`);
 
+        await session.prompt({
+          clientMessageId: `c-fallback-${idx}`,
+          delivery: "auto",
+          input: {
+            type: "message",
+            content: [
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+              { type: "text", text: `Fallback text ${code}` },
+            ],
+          },
+        });
+        expect(submitted).toHaveLength(1);
+        expect(submitted[0]).toMatch(new RegExp(`^\\[Attached image: .*\\.png\\]\\nFallback text ${code}$`));
+      }
+
+      // 2. Plain Error, timeout, disconnect, and mid-write abort on first paste MUST NOT fall back:
+      // report `delivery_uncertain` and invoke `submitPrompt` zero times (auto mode).
+      const uncertainErrors: Array<{ label: string; error: unknown }> = [
+        { label: "plain-error", error: new Error("bracketed paste unsupported") },
+        { label: "timeout", error: new BackendError("hc_timeout", "herdr-core framed input timed out") },
+        { label: "disconnect", error: new BackendError("hc_closed", "herdr-core socket closed before framed input completed") },
+        { label: "unavailable", error: new BackendError("hc_unavailable", "herdr-core socket error") },
+        { label: "aborted-mid-write", error: new BackendError("aborted", "request aborted mid-paste") },
+      ];
+      for (const { label, error } of uncertainErrors) {
+        session.state.tracker.observeNativeTurnEnd("completed");
+        session.state.pending = null;
+        submitted.length = 0;
+        events.length = 0;
+        pasteErrorToThrow = error;
+
+        await session.prompt({
+          clientMessageId: `c-auto-uncertain-${label}`,
+          delivery: "auto",
+          input: {
+            type: "message",
+            content: [
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+              { type: "text", text: `Do not resend ${label}` },
+            ],
+          },
+        });
+        expect(submitted).toEqual([]);
+        expect(
+          events.some((e) => e.type === "session.notice" && e.notice.id === "prompt-uncertain"),
+        ).toBe(true);
+
+        // Idle settle window confirms turn fails with `delivery_uncertain`.
+        await session.live.reconcile();
+        vi.setSystemTime(Date.now() + 20_000);
+        await session.live.reconcile();
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "session.turn",
+            state: "failed",
+            error: expect.objectContaining({ code: "delivery_uncertain" }),
+          }),
+        );
+      }
+    } finally {
+      session.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses first-image definite pre-write errors (process_changed, copy-mode/password agent_not_ready, blocked) as not_written without fallback, and handles steer uncertain errors", async () => {
+    const stateDir = await makeTempDir("paseo-first-prewrite-");
+    process.env.XDG_STATE_HOME = stateDir;
+
+    const transcript = new FakeTranscript();
+    const submitted: string[] = [];
+    const events: ProviderEvent[] = [];
+    let pasteErrorToThrow: unknown = null;
+    const base = makeFakeAdapter(transcript);
+    const adapter = {
+      ...base,
+      supportsSteer: true,
+      imagePasteMode: "bracketed-each" as const,
+      submitPrompt: async (_target: Parameters<typeof base.submitPrompt>[0], text: string) => {
+        submitted.push(text);
+        return { type: "accepted" as const };
+      },
+    };
+    const agent = fakeAgent();
+    const binding = bindingOf(agent, adapter);
+    const session = new MuxHarnessSession("s-first-prewrite", binding, {
+      adapter,
+      imagePasteSettleMs: 0,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        if (method === "pane.send_text" && pasteErrorToThrow !== null) throw pasteErrorToThrow;
+        return { type: "ok" };
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    const cfg: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
+    try {
+      await session.open(cfg, "replay");
+
+      // A. Auto mode: definite pre-write errors where fallback is meaningless -> `not_written`, zero `submitPrompt`.
+      const preWriteNoFallback: Array<[string, string]> = [
+        ["process_changed", "The foreground process in the terminal changed"],
+        ["agent_not_ready", "tmux pane tmux:%1 is in copy-mode; input was not sent"],
+        ["agent_not_ready", "Rex pane rex:b1 is waiting for password input; input was not sent"],
+        ["agent_blocked", "agent hc:t1 is blocked and requires interactive input"],
+        ["pane_not_found", "tmux pane not found: tmux:%1"],
+        ["invalid_params", "Invalid expected_pid: 0"],
+      ];
+      for (const [idx, [code, msg]] of preWriteNoFallback.entries()) {
+        events.length = 0;
+        submitted.length = 0;
+        pasteErrorToThrow = new BackendError(code, msg);
+
+        await session.prompt({
+          clientMessageId: `auto-prewrite-${idx}`,
+          delivery: "auto",
+          input: {
+            type: "message",
+            content: [
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+              { type: "text", text: "no fallback" },
+            ],
+          },
+        });
+        expect(submitted).toEqual([]);
+        expect(events).toContainEqual({
+          type: "session.prompt_result",
+          sessionId: "s-first-prewrite",
+          clientMessageId: `auto-prewrite-${idx}`,
+          result: { type: "failed", error: { message: msg, code: "not_written" } },
+        });
+      }
+
+      // B. Steer mode: start an active turn, then verify definite pre-write -> `not_written`
+      // and uncertain errors (plain Error, timeout, disconnect, mid-write abort) -> `delivery_uncertain`,
+      // all with zero `submitPrompt` calls.
+      pasteErrorToThrow = null;
       await session.prompt({
-        clientMessageId: "c2",
+        clientMessageId: "steer-base",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "work" }] },
+      });
+      agent.agent_status = "working";
+      transcript.append({ id: "u-base", kind: "user", text: "work" });
+      await session.live.reconcile();
+
+      const steerPreWrite: ReadonlyArray<readonly [string, string]> = [
+        ["process_changed", "The foreground process in the terminal changed"],
+        ["agent_not_ready", "tmux pane tmux:%1 is in copy-mode; input was not sent"],
+      ];
+      for (const [idx, [code, msg]] of steerPreWrite.entries()) {
+        events.length = 0;
+        submitted.length = 0;
+        pasteErrorToThrow = new BackendError(code, msg);
+
+        await session.prompt({
+          clientMessageId: `steer-prewrite-${idx}`,
+          delivery: "steer",
+          input: {
+            type: "message",
+            content: [
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+              { type: "text", text: "steer no fallback" },
+            ],
+          },
+        });
+        expect(submitted).toEqual([]);
+        expect(events).toContainEqual({
+          type: "session.prompt_result",
+          sessionId: "s-first-prewrite",
+          clientMessageId: `steer-prewrite-${idx}`,
+          result: { type: "failed", error: { message: msg, code: "not_written" } },
+        });
+      }
+
+      for (const [idx, err] of [
+        new Error("socket dropped"),
+        new BackendError("hc_timeout", "timed out"),
+        new BackendError("hc_closed", "socket closed"),
+        new BackendError("aborted", "aborted mid-write"),
+      ].entries()) {
+        events.length = 0;
+        submitted.length = 0;
+        pasteErrorToThrow = err;
+
+        await session.prompt({
+          clientMessageId: `steer-uncertain-${idx}`,
+          delivery: "steer",
+          input: {
+            type: "message",
+            content: [
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+              { type: "text", text: "steer uncertain" },
+            ],
+          },
+        });
+        expect(submitted).toEqual([]);
+        expect(events).toContainEqual({
+          type: "session.prompt_result",
+          sessionId: "s-first-prewrite",
+          clientMessageId: `steer-uncertain-${idx}`,
+          result: {
+            type: "failed",
+            error: {
+              message: expect.stringMatching(/Steer delivery could not be confirmed: Image paste could not be confirmed:/),
+              code: "delivery_uncertain",
+            },
+          },
+        });
+      }
+    } finally {
+      session.close();
+    }
+  });
+
+  it("after first image succeeds, agent replacement (process_changed) before second image writes nothing for the second image and never returns not_written", async () => {
+    const stateDir = await makeTempDir("paseo-second-changed-");
+    process.env.XDG_STATE_HOME = stateDir;
+
+    for (const delivery of ["auto", "steer"] as const) {
+      const transcript = new FakeTranscript();
+      const submitted: string[] = [];
+      const events: ProviderEvent[] = [];
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const pasteCalls: Array<Record<string, unknown> | undefined> = [];
+      const base = makeFakeAdapter(transcript);
+      const adapter = {
+        ...base,
+        supportsSteer: true,
+        imagePasteMode: "bracketed-each" as const,
+        submitPrompt: async (_target: Parameters<typeof base.submitPrompt>[0], text: string) => {
+          submitted.push(text);
+          return { type: "accepted" as const };
+        },
+      };
+      const agent = fakeAgent();
+      const binding = bindingOf(agent, adapter);
+      const session = new MuxHarnessSession(`s-second-${delivery}`, binding, {
+        adapter,
+        imagePasteSettleMs: 0,
+        listAgents: async () => [agent],
+        request: mockBackendRequest(async (method, params) => {
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: agent.pane_id,
+                foreground_process_group_id: 100,
+                tty: "/dev/pts/1",
+                foreground_processes: [{ pid: 100, name: "fake" }],
+              },
+            };
+          }
+          if (method === "pane.send_text") {
+            pasteCalls.push(params);
+            if (pasteCalls.length === 2) {
+              throw new BackendError("process_changed", "The foreground process in the terminal changed");
+            }
+            return { type: "ok" };
+          }
+          return { type: "ok" };
+        }),
+        subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        emit: (ev) => events.push(ev),
+      });
+
+      const cfg: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
+      try {
+        await session.open(cfg, "replay");
+        if (delivery === "steer") {
+          await session.prompt({
+            clientMessageId: "base-turn",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "working" }] },
+          });
+          agent.agent_status = "working";
+          transcript.append({ id: "u-base", kind: "user", text: "working" });
+          await session.live.reconcile();
+          submitted.length = 0;
+          events.length = 0;
+        }
+
+        await session.prompt({
+          clientMessageId: `partial-changed-${delivery}`,
+          delivery,
+          input: {
+            type: "message",
+            content: [
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+              { type: "image", data: TINY_PNG_B64, mimeType: "image/gif" },
+              { type: "text", text: "two images" },
+            ],
+          },
+        });
+
+        expect(pasteCalls).toHaveLength(2);
+        expect(pasteCalls[0]?.expected_pid).toBe(100);
+        expect(pasteCalls[1]?.expected_pid).toBe(100);
+        expect(submitted).toEqual([]);
+
+        if (delivery === "steer") {
+          const res = events.find(
+            (e) => e.type === "session.prompt_result" && e.clientMessageId === `partial-changed-${delivery}`,
+          );
+          expect(res).toEqual({
+            type: "session.prompt_result",
+            sessionId: `s-second-${delivery}`,
+            clientMessageId: `partial-changed-${delivery}`,
+            result: {
+              type: "failed",
+              error: {
+                message: expect.stringMatching(/partially failed after 1 attachment/i),
+                code: "delivery_uncertain",
+              },
+            },
+          });
+        } else {
+          expect(
+            events.some((e) => e.type === "session.notice" && e.notice.id === "prompt-uncertain"),
+          ).toBe(true);
+          expect(
+            events.some(
+              (e) =>
+                e.type === "session.prompt_result" &&
+                e.result.type === "failed" &&
+                e.result.error.code === "not_written",
+            ),
+          ).toBe(false);
+          await session.live.reconcile();
+          vi.setSystemTime(Date.now() + 20_000);
+          await session.live.reconcile();
+          expect(events).toContainEqual(
+            expect.objectContaining({
+              type: "session.turn",
+              state: "failed",
+              error: expect.objectContaining({ code: "delivery_uncertain" }),
+            }),
+          );
+        }
+      } finally {
+        session.close();
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it("never falls back to submitPrompt when session.signal aborts during or before image paste", async () => {
+    const stateDir = await makeTempDir("paseo-abort-paste-");
+    process.env.XDG_STATE_HOME = stateDir;
+
+    const transcript = new FakeTranscript();
+    const submitted: string[] = [];
+    const base = makeFakeAdapter(transcript);
+    const adapter = {
+      ...base,
+      imagePasteMode: "bracketed-each" as const,
+      submitPrompt: async (_target: Parameters<typeof base.submitPrompt>[0], text: string) => {
+        submitted.push(text);
+        return { type: "accepted" as const };
+      },
+    };
+    const agent = fakeAgent();
+    const binding = bindingOf(agent, adapter);
+    let sessionRef: MuxHarnessSession | null = null;
+    const session = new MuxHarnessSession("s-abort-paste", binding, {
+      adapter,
+      imagePasteSettleMs: 0,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        if (method === "pane.send_text") {
+          // Simulate session closing while first paste is in flight, even if the backend returns hc_unsupported.
+          sessionRef?.close();
+          throw new BackendError("hc_unsupported", "framed mode unsupported");
+        }
+        return { type: "ok" };
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: () => {},
+    });
+    sessionRef = session;
+
+    const cfg: ProviderSessionConfig = { cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true };
+    try {
+      await session.open(cfg, "replay");
+      await session.prompt({
+        clientMessageId: "c-abort-during-paste",
         delivery: "auto",
         input: {
           type: "message",
           content: [
             { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
-            { type: "text", text: "Fallback text" },
+            { type: "text", text: "should not fall back after close" },
           ],
         },
       });
-      expect(submitted).toHaveLength(1);
-      expect(submitted[0]).toMatch(/^\[Attached image: .*\.png\]\nFallback text$/);
+      expect(submitted).toEqual([]);
     } finally {
       session.close();
     }

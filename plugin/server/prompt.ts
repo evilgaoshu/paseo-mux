@@ -16,7 +16,7 @@ import {
   PaneReadResultSchema,
   type AgentSessionRef,
 } from "./backend/protocol.js";
-import { BackendError, InputValidationFreezeError } from "./backend/types.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError } from "./backend/types.js";
 import { isPlainShellForeground } from "./shell.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import {
@@ -28,14 +28,16 @@ import {
 import { isTextAttachment, renderProviderContentAsText } from "./prompt-content.js";
 import type { MuxHarnessSession } from "./session.js";
 
-const DEFINITE_PROMPT_REJECTIONS = new Set([
-  "empty_agent_prompt",
-  "agent_not_found",
-  "agent_not_ready",
-  "agent_blocked",
-  "invalid_params",
-  "ambiguous_agent_target",
-  "process_changed",
+/**
+ * Strict subset of {@link DEFINITE_PRE_WRITE_ERRORS} indicating that `pane.send_text` bracketed paste
+ * itself is unsupported by the backend (0 bytes written), so falling back to text-attachment
+ * `submitPrompt` is safe and meaningful. All other definite pre-write errors (`process_changed`,
+ * `agent_not_ready` such as copy-mode or password input, `agent_blocked`, `pane_not_found`,
+ * `agent_not_found`, `invalid_params`, etc.) must reject as `not_written` without falling back.
+ */
+const IMAGE_PASTE_FALLBACK_ERRORS: ReadonlySet<string> = new Set([
+  "hc_unsupported",
+  "unknown_method",
 ]);
 const BRACKETED_LINE_SETTLE_MS = 150;
 const BRACKETED_EACH_SETTLE_MS = 120;
@@ -126,7 +128,7 @@ export interface PromptExpectation {
 /** Only server errors proven to occur before input submission are definite rejection. */
 export function classifyPromptDelivery(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
   if (error !== undefined) {
-    return error instanceof BackendError && DEFINITE_PROMPT_REJECTIONS.has(error.code)
+    return error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code)
       ? { type: "rejected", message: error.message }
       : { type: "uncertain", message: error instanceof Error ? error.message : String(error) };
   }
@@ -683,11 +685,17 @@ export class PromptController {
         const settleMs =
           session.deps.imagePasteSettleMs ?? (useSingleLine ? BRACKETED_LINE_SETTLE_MS : BRACKETED_EACH_SETTLE_MS);
         let pasteError: unknown = null;
+        let pasteAbortedPreWrite = false;
         for (const payload of payloads) {
+          if (session.signal.aborted) {
+            pasteError = new BackendError("aborted", "Prompt delivery was aborted before images were pasted");
+            pasteAbortedPreWrite = true;
+            break;
+          }
           try {
             await session.deps.request(
               "pane.send_text",
-              { pane_id: activeAgent.pane_id, text: payload, bracketed: true },
+              { pane_id: activeAgent.pane_id, text: payload, bracketed: true, expected_pid: occupant.pid },
               { signal: session.signal },
             );
             pastedCount += 1;
@@ -699,10 +707,34 @@ export class PromptController {
         }
         if (pasteError !== null) {
           if (pastedCount === 0) {
-            // First paste failed before writing: fall back safely to text attachment format.
-            outcome = await session.adapter.submitPrompt(target, fallbackText, ctx);
+            if (pasteAbortedPreWrite) {
+              // Abort fired before `pane.send_text` was invoked: nothing was written.
+              outcome = { type: "rejected", message: "Prompt delivery was aborted before images were pasted" };
+            } else if (pasteError instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(pasteError.code)) {
+              if (
+                !session.signal.aborted &&
+                session.current(generation) &&
+                IMAGE_PASTE_FALLBACK_ERRORS.has(pasteError.code)
+              ) {
+                // Backend proved zero bytes were written because bracketed/text paste is unsupported:
+                // fall back safely to text attachment format.
+                outcome = await session.adapter.submitPrompt(target, fallbackText, ctx);
+              } else {
+                // Definitely rejected before writing (e.g. `process_changed`, copy-mode/password
+                // `agent_not_ready`, `agent_blocked`, `pane_not_found`, `invalid_params`, or
+                // aborted/frozen session): do not fall back; report `not_written`.
+                outcome = { type: "rejected", message: pasteError.message };
+              }
+            } else {
+              // Transport, timeout, mid-write abort, or unknown error: bytes may already have reached
+              // the terminal. Never fall back or resend; report uncertain (`delivery_uncertain`).
+              outcome = {
+                type: "uncertain",
+                message: `Image paste could not be confirmed: ${pasteError instanceof Error ? pasteError.message : String(pasteError)}`,
+              };
+            }
           } else {
-            // Partial paste already landed in the terminal: never double-submit; report uncertain.
+            // Partial paste already landed in the terminal: never double-submit or report `not_written`.
             outcome = {
               type: "uncertain",
               message: `Image paste partially failed after ${pastedCount} attachment(s): ${pasteError instanceof Error ? pasteError.message : String(pasteError)}`,

@@ -54,6 +54,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | Prompt text is sitting in the terminal input, unsent — the foreground process changed before Enter could be sent. Submit or clear it in the terminal. | Another process took the foreground before Enter; check the terminal and submit or clear it there. Nothing is resent. |
 | Prompt text is sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter…. Submit or clear it in the terminal. | Mux could not re-verify the pane before sending Enter; check the terminal and submit or clear it there. Nothing is resent. |
 | Images were pasted into the terminal, … / … after images were pasted; Enter was not sent | Check the terminal and submit or clear the pasted images there; nothing is resent (`written_not_submitted`). |
+| Image paste could not be confirmed: … / Image paste partially failed after … | Image paste failed after bytes may have entered the terminal (e.g. timeout, disconnect, or mid-paste failure). Check the terminal and clear or send manually; nothing is resent (`delivery_uncertain`). |
 | The conversation changed while steering was being delivered | The chat went read-only while a steer was being sent, so Mux can't tell whether it reached the agent. Check the terminal; nothing is resent (`delivery_uncertain`). To continue, see [A chat went read-only](#a-chat-went-read-only). |
 | This message was already handled and its turn failed / was canceled / ended with an unknown outcome… It was not sent again. | Paseo retried a message whose turn already ended without completing. Check the terminal and send a new message if needed; nothing is resent (`delivery_uncertain`). |
 | Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
@@ -61,7 +62,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 ## Allow or Deny was refused
 
-`dialog_changed`: the terminal dialog no longer matches the card (it redrew or moved on). `unsafe_selection`: the highlighted option is not a one-time yes (for example "always allow"). Mux won't press it; answer in the terminal.
+`dialog_changed`: the terminal dialog no longer matches the card (it redrew or moved on). `unsafe_selection`: the highlighted option is not a one-time yes (for example "always allow"). Mux won't press it; answer in the terminal. A generic `<Agent> needs approval` card (shown only if a blocked screen stays unrecognised) never accepts Allow and is replaced by a fresh card (`Replaced by a card with full dialog details`) once the dialog becomes recognisable.
 
 ## Session hook missing or outdated
 

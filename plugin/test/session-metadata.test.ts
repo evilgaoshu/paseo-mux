@@ -3,7 +3,15 @@ import { ProviderEventSchema, type ProviderEvent } from "@getpaseo/plugin/server
 import { buildMuxAgentMetadata, MuxHarnessSession } from "../server/session.js";
 import { createMuxProvider } from "../server/provider.js";
 import { bindingOf, persistenceOf, type Binding } from "../server/binding.js";
-import type { AgentInfo } from "../server/backend/protocol.js";
+import type { AgentInfo, PaneProcessIdentityResult } from "../server/backend/protocol.js";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
+import { supportsConfigure } from "../server/config.js";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { genericAdapter } from "../server/harness/generic/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
+import type { HarnessAdapter } from "../server/harness/types.js";
 import type { AgentMetadataPatch, PaseoSessionApi } from "../server/host.js";
 import { MUX_BIND_OPTION, MUX_METADATA_KEY, MUX_METADATA_VERSION, muxAgentMetadataSchema } from "../shared/contracts.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -109,6 +117,9 @@ async function setupSession(options: {
   open?: boolean;
   metadataRetryBaseMs?: number;
   paneBound?: boolean;
+  adapterOverrides?: Partial<HarnessAdapter>;
+  capabilities?: (paneId?: string) => BackendCapabilities;
+  processIdentity?: PaneProcessIdentityResult;
 } = {}) {
   const agent = options.agent ?? makeAgent();
   const store = new FakeTranscript();
@@ -117,7 +128,11 @@ async function setupSession(options: {
     { id: "a1", kind: "assistant", text: "hello" },
   ]);
   const baseAdapter = makeFakeAdapter(store, options.paneBound ? { binding: "pane" } : {});
-  const adapter = options.lazySessionRef ? { ...baseAdapter, sessionRefTiming: "lazy" as const } : baseAdapter;
+  const adapter: HarnessAdapter = {
+    ...baseAdapter,
+    ...(options.lazySessionRef ? { sessionRefTiming: "lazy" as const } : {}),
+    ...options.adapterOverrides,
+  };
   const binding = options.binding ?? bindingOf(agent, adapter);
   const paseo = options.paseo ?? createFakePaseo();
   const events: ProviderEvent[] = [];
@@ -126,6 +141,7 @@ async function setupSession(options: {
   const session = new MuxHarnessSession("local-session", binding, {
     adapter,
     listAgents: options.listAgents ?? (async () => (currentAgent ? [currentAgent] : [])),
+    ...(options.capabilities ? { capabilities: options.capabilities } : {}),
     request: mockBackendRequest(async (method, params) => {
       if (method === "pane.process_info") {
         const paneId = (params as { pane_id?: string } | undefined)?.pane_id ?? currentAgent?.pane_id ?? agent.pane_id;
@@ -138,6 +154,9 @@ async function setupSession(options: {
             foreground_processes: [{ pid: 100, name: "fake" }],
           },
         };
+      }
+      if (method === "pane.process_identity" && options.processIdentity) {
+        return options.processIdentity;
       }
       return { type: "agent_prompted", agent: currentAgent ?? agent };
     }),
@@ -231,6 +250,26 @@ describe("buildMuxAgentMetadata", () => {
       buildMuxAgentMetadata({ harness: "codex", terminalId: "", sessionRef: null }, makeAgent(), "active"),
     ).toBeNull();
   });
+
+  it("includes optional canConfigureModel when supplied and omits it when absent", () => {
+    const withTrue = buildMuxAgentMetadata(
+      { harness: "pi", terminalId: "tmux:%4", sessionRef: { kind: "path", value: "/tmp/pi.jsonl" } },
+      makeAgent({ terminal_id: "tmux:%4", pane_id: "tmux:%4", workspace_id: "tmux:ws:$1" }),
+      "active",
+      { canConfigureModel: true },
+    );
+    expect(withTrue).toMatchObject({ harness: "pi", outcome: "active", canConfigureModel: true });
+    expect(muxAgentMetadataSchema.parse(withTrue)).toEqual(withTrue);
+
+    const withFalse = buildMuxAgentMetadata(
+      { harness: "pi", terminalId: "tmux:%4", sessionRef: null },
+      null,
+      "readonly",
+      { canConfigureModel: false },
+    );
+    expect(withFalse).toMatchObject({ harness: "pi", outcome: "readonly", canConfigureModel: false });
+    expect(muxAgentMetadataSchema.parse(withFalse)).toEqual(withFalse);
+  });
 });
 
 describe("MuxHarnessSession metadata mirroring", () => {
@@ -257,6 +296,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           harness: "fake",
           outcome: "active",
           sessionRef: { kind: "id", value: "fake-session-1" },
+          canConfigureModel: false,
         },
       },
     });
@@ -288,6 +328,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           harness: "fake",
           outcome: "readonly",
           sessionRef: { kind: "id", value: "fake-session-1" },
+          canConfigureModel: false,
         },
       },
     });
@@ -311,6 +352,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           harness: "fake",
           outcome: "readonly",
           sessionRef: { kind: "id", value: "fake-session-1" },
+          canConfigureModel: false,
         },
       },
     });
@@ -565,6 +607,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
             harness: "fake",
             outcome: "active",
             sessionRef: { kind: "id", value: "fake-session-1" },
+            canConfigureModel: false,
           },
         },
       });
@@ -584,5 +627,117 @@ describe("MuxHarnessSession metadata mirroring", () => {
     } finally {
       await conn.close();
     }
+  });
+
+  it("mirrors canConfigureModel=true only for active non-degraded local configuring sessions, and false for degraded, remote, frozen, and non-configuring adapters", async () => {
+    // Sibling adapter capability audit: only Pi implements readConfig + configure.
+    expect(supportsConfigure(piAdapter)).toBe(true);
+    expect(supportsConfigure(claudeAdapter)).toBe(false);
+    expect(supportsConfigure(codexAdapter)).toBe(false);
+    expect(supportsConfigure(agyAdapter)).toBe(false);
+    expect(supportsConfigure(genericAdapter)).toBe(false);
+
+    const configureHooks: Partial<HarnessAdapter> = {
+      readConfig: async () => ({ model: "anthropic/claude-sonnet-4-6", thinkingLevel: null, models: [] }),
+      configure: async () => ({
+        type: "configured",
+        config: { model: "anthropic/claude-sonnet-4-6", thinkingLevel: null, models: [] },
+      }),
+    };
+
+    // 1. Live local configuring session (e.g. Pi with active companion) -> true, then flips to false on freeze.
+    const liveRig = await setupSession({
+      agent: makeAgent({ terminal_id: "tmux:%10", pane_id: "tmux:%10", workspace_id: "tmux:ws:$0" }),
+      adapterOverrides: {
+        ...configureHooks,
+        inspectInput: async ({ pid }) => ({ pid, instanceId: "companion-token-1" }),
+      },
+    });
+    await vi.waitFor(() => expect(liveRig.paseo.calls).toHaveLength(1));
+    expect(liveRig.paseo.calls[0]?.patch[MUX_METADATA_KEY]).toMatchObject({
+      outcome: "active",
+      canConfigureModel: true,
+    });
+
+    liveRig.session.freeze("Reloaded", "Companion changed.");
+    await vi.waitFor(() => expect(liveRig.paseo.calls).toHaveLength(2));
+    expect(liveRig.paseo.calls[1]?.patch[MUX_METADATA_KEY]).toMatchObject({
+      outcome: "readonly",
+      canConfigureModel: false,
+    });
+
+    // 2. Degraded local configuring session (backend fallback without companion) -> false.
+    const degradedRig = await setupSession({
+      agent: makeAgent({ terminal_id: "hc:t10", pane_id: "hc:t10", workspace_id: "hc:ws:main" }),
+      adapterOverrides: {
+        ...configureHooks,
+        inspectInput: async ({ pid }) => ({
+          pid,
+          instanceId: `backend:local:${pid}`,
+          degraded: { title: "Degraded", description: "No companion" },
+        }),
+      },
+    });
+    await vi.waitFor(() => expect(degradedRig.paseo.calls).toHaveLength(1));
+    expect(degradedRig.paseo.calls[0]?.patch[MUX_METADATA_KEY]).toMatchObject({
+      outcome: "active",
+      canConfigureModel: false,
+    });
+
+    // 3. Backend-prefixed instanceId without degraded notice still reports false.
+    const backendPrefixRig = await setupSession({
+      agent: makeAgent({ terminal_id: "rex:block:b10", pane_id: "rex:block:b10", workspace_id: "rex:ws:s1" }),
+      adapterOverrides: {
+        ...configureHooks,
+        inspectInput: async ({ pid }) => ({ pid, instanceId: `backend:fallback:${pid}` }),
+      },
+    });
+    await vi.waitFor(() => expect(backendPrefixRig.paseo.calls).toHaveLength(1));
+    expect(backendPrefixRig.paseo.calls[0]?.patch[MUX_METADATA_KEY]).toMatchObject({
+      outcome: "active",
+      canConfigureModel: false,
+    });
+
+    // 4. Remote configuring session (herdr-core remote pane) -> false even when active.
+    const remoteRig = await setupSession({
+      agent: makeAgent({
+        terminal_id: "hc:remote-box/t10",
+        pane_id: "hc:remote-box/t10",
+        workspace_id: "hc:remote-box/ws:main",
+      }),
+      capabilities: () => ({
+        closePane: true,
+        processIdentity: { local: true, remote: true },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: false,
+        nativeInterrupt: true,
+      }),
+      processIdentity: {
+        type: "pane_process_identity",
+        supported: true,
+        remote: true,
+        host: "remote-box",
+        pid: 100,
+        instanceId: "remote:remote-box:100@tok",
+        tty: null,
+      },
+      adapterOverrides: {
+        ...configureHooks,
+        inputCompanionStatus: async () => ({ ok: true }),
+        inspectInput: async ({ pid }) => ({
+          pid,
+          instanceId: `backend:remote:remote-box:${pid}@tok`,
+          degraded: { title: "Remote", description: "Remote backend input" },
+        }),
+      },
+    });
+    await vi.waitFor(() => expect(remoteRig.paseo.calls).toHaveLength(1));
+    expect(remoteRig.paseo.calls[0]?.patch[MUX_METADATA_KEY]).toMatchObject({
+      backend: "herdr-core",
+      terminalId: "hc:remote-box/t10",
+      outcome: "active",
+      canConfigureModel: false,
+    });
   });
 });
