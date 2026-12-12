@@ -306,7 +306,7 @@ describe("PaneRow line 2 truncation protection", () => {
 
     const texts = collectElements(metaRow, (el) => el.type === "Text");
     const contents = texts.map((el) => textContent(el));
-    expect(contents).toEqual(["Blocked · very-long-tab-name", " · ", "pane 2", " · ", "cache 45s⚠\uFE0E est."]);
+    expect(contents).toEqual(["Blocked · very-long-tab-name", "\u00A0·\u00A0", "pane 2", "\u00A0·\u00A0", "cache 45s⚠\uFE0E est."]);
 
     const lead = texts[0]!;
     expect(lead.props?.numberOfLines).toBe(1);
@@ -358,7 +358,7 @@ describe("PaneRow line 2 truncation protection", () => {
     const chatMeta = findMetaRow(chatRender.metaTree, chatRender.styles);
     expect(chatMeta).toBeDefined();
     const chatTexts = collectElements(chatMeta, (el) => el.type === "Text");
-    expect(chatTexts.map((el) => textContent(el))).toEqual(["Blocked · very-long-tab-name", " · ", "Opening chat…"]);
+    expect(chatTexts.map((el) => textContent(el))).toEqual(["Blocked · very-long-tab-name", "\u00A0·\u00A0", "Opening chat…"]);
     expect(flattenStyle(chatTexts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
     expect(flattenStyle(chatTexts[2]!.props?.style)).toMatchObject({
       flexShrink: 0,
@@ -374,7 +374,7 @@ describe("PaneRow line 2 truncation protection", () => {
     const termRender = await renderPaneRow({ item: namedItem, compact: true });
     const termMeta = findMetaRow(termRender.metaTree, termRender.styles);
     const termTexts = collectElements(termMeta, (el) => el.type === "Text");
-    expect(termTexts.map((el) => textContent(el))).toEqual(["Idle · one", " · ", "logs", " · ", "Opening terminal…"]);
+    expect(termTexts.map((el) => textContent(el))).toEqual(["Idle · one", "\u00A0·\u00A0", "logs", "\u00A0·\u00A0", "Opening terminal…"]);
     expect(flattenStyle(termTexts[4]!.props?.style)).toMatchObject({
       flexShrink: 0,
       color: THEME.colors.foregroundMuted,
@@ -420,7 +420,7 @@ describe("PaneRow line 2 truncation protection", () => {
       compact: true,
     });
     const leadPinTexts = collectElements(findMetaRow(leadAndPinOnly.metaTree, leadAndPinOnly.styles), (el) => el.type === "Text");
-    expect(leadPinTexts.map((el) => textContent(el))).toEqual(["Idle · one", " · ", "pane 2"]);
+    expect(leadPinTexts.map((el) => textContent(el))).toEqual(["Idle · one", "\u00A0·\u00A0", "pane 2"]);
     expect(flattenStyle(leadPinTexts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
     expect(flattenStyle(leadPinTexts[2]!.props?.style)).toMatchObject({ flexShrink: 0 });
   });
@@ -434,10 +434,59 @@ describe("PaneRow line 2 truncation protection", () => {
     const metaRow = findMetaRow(metaTree, styles);
     expect(metaRow).toBeDefined();
     const texts = collectElements(metaRow, (el) => el.type === "Text");
-    expect(texts.map((el) => textContent(el))).toEqual(["Blocked · very-long-tab-name", " · ", "pane 2", " · ", "active 3m ago"]);
+    expect(texts.map((el) => textContent(el))).toEqual(["Blocked · very-long-tab-name", "\u00A0·\u00A0", "pane 2", "\u00A0·\u00A0", "active 3m ago"]);
     expect(flattenStyle(texts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
     expect(flattenStyle(texts[2]!.props?.style)).toMatchObject({ flexShrink: 0 });
     expect(flattenStyle(texts[4]!.props?.style)).toMatchObject({ flexShrink: 0 });
+  });
+
+  it("uses non-collapsing NBSP around · separators inside flex-row paneMeta so RN-Web does not trim spaces", async () => {
+    const idleActive = makeItem({
+      status: "idle",
+      lastActivityAt: new Date(NOW - 46_000).toISOString(),
+    }, 2);
+    for (const compact of [false, true]) {
+      const { metaTree, styles } = await renderPaneRow({ item: idleActive, compact });
+      const metaRow = findMetaRow(metaTree, styles);
+      const texts = collectElements(metaRow, (el) => el.type === "Text");
+      const sepTexts = texts.map((el) => textContent(el)).filter((value) => value.trim() === "·");
+      expect(sepTexts).toHaveLength(2);
+      for (const sep of sepTexts) {
+        expect(sep).toBe("\u00A0·\u00A0");
+        expect(sep).not.toBe(" · ");
+      }
+    }
+  });
+
+  it("folds state duration into the status head without repeating the status word on both wide and compact rows", async () => {
+    const blockedNoActivity: FlatAgent = {
+      ...makeItem({
+        status: "blocked",
+        stateChangedAt: new Date(NOW - 4 * 60_000).toISOString(),
+        stateChangedExact: false,
+      }),
+      tab: { id: "hc:tab:1", number: 1, label: "Fix mobile layout" }, // matches title -> empty place
+    };
+
+    for (const compact of [false, true]) {
+      const { metaTree, styles } = await renderPaneRow({ item: blockedNoActivity, compact });
+      const metaRow = findMetaRow(metaTree, styles);
+      expect(metaRow).toBeDefined();
+      const texts = collectElements(metaRow, (el) => el.type === "Text").map((el) => textContent(el));
+      expect(texts).toEqual(["Blocked ≥ 4m"]);
+      expect(texts.join("")).not.toMatch(/\bblocked\b.*\bblocked\b/i);
+    }
+
+    const idleWithTab = makeItem({
+      status: "idle",
+      stateChangedAt: new Date(NOW - 4 * 60_000).toISOString(),
+      stateChangedExact: false,
+    });
+    for (const compact of [false, true]) {
+      const { metaTree, styles } = await renderPaneRow({ item: idleWithTab, compact });
+      const texts = collectElements(findMetaRow(metaTree, styles), (el) => el.type === "Text").map((el) => textContent(el));
+      expect(texts).toEqual(["Idle ≥ 4m · very-long-tab-name"]);
+    }
   });
 });
 
@@ -458,7 +507,7 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
     expect(wideButtons.map((b) => b.props?.label)).toEqual(["Enable input", "Attach chat", "Open terminal"]);
   });
 
-  it("gives title priority over truncatable harness label and remote host Badge on line 1", async () => {
+  it("gives title priority over truncatable harness label and remote host Badge on wide line 1, and hides redundant harness text on compact", async () => {
     const remoteClaude = makeItem({
       terminalId: "hc:homelab-production-01/t1",
       title: "Investigate high memory usage in worker pool",
@@ -466,22 +515,33 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
       harness: "Claude Code",
       provider: "mux-claude",
     });
-    const { metaTree, styles } = await renderPaneRow({ item: remoteClaude, compact: true, showRowHost: true });
-    const titleRow = collectElements(metaTree, (el) => el.type === "View" && el.props?.style === styles.paneTitleRow)[0];
-    expect(titleRow).toBeDefined();
 
-    const texts = collectElements(titleRow, (el) => el.type === "Text");
-    expect(texts.map((t) => textContent(t))).toEqual(["Investigate high memory usage in worker pool", "Claude Code"]);
-    expect(flattenStyle(texts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
-    expect(flattenStyle(texts[1]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+    const wide = await renderPaneRow({ item: remoteClaude, compact: false, showRowHost: true });
+    const wideTitleRow = collectElements(wide.metaTree, (el) => el.type === "View" && el.props?.style === wide.styles.paneTitleRow)[0];
+    expect(wideTitleRow).toBeDefined();
+    const wideTexts = collectElements(wideTitleRow, (el) => el.type === "Text");
+    expect(wideTexts.map((t) => textContent(t))).toEqual(["Investigate high memory usage in worker pool", "Claude Code"]);
+    expect(flattenStyle(wideTexts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
+    expect(flattenStyle(wideTexts[1]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "30%" });
+    const wideBadges = collectElements(wideTitleRow, (el) => el.type === Badge);
+    expect(wideBadges).toHaveLength(1);
+    expect(wideBadges[0]!.props?.label).toBe("homelab-production-01");
+    expect(flattenStyle(wideBadges[0]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "30%" });
 
-    const badges = collectElements(titleRow, (el) => el.type === Badge);
-    expect(badges).toHaveLength(1);
-    expect(badges[0]!.props?.label).toBe("homelab-production-01");
-    expect(flattenStyle(badges[0]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+    // Compact hides redundant paneHarness (HarnessBadge already shows the icon) and keeps only the host badge on line 1.
+    const compact = await renderPaneRow({ item: remoteClaude, compact: true, showRowHost: true });
+    const compactTitleRow = collectElements(compact.metaTree, (el) => el.type === "View" && el.props?.style === compact.styles.paneTitleRow)[0];
+    expect(compactTitleRow).toBeDefined();
+    const compactTexts = collectElements(compactTitleRow, (el) => el.type === "Text");
+    expect(compactTexts.map((t) => textContent(t))).toEqual(["Investigate high memory usage in worker pool"]);
+    expect(flattenStyle(compactTexts[0]!.props?.style)).toMatchObject({ flexShrink: 1, minWidth: 0 });
+    const compactBadges = collectElements(compactTitleRow, (el) => el.type === Badge);
+    expect(compactBadges).toHaveLength(1);
+    expect(compactBadges[0]!.props?.label).toBe("homelab-production-01");
+    expect(flattenStyle(compactBadges[0]!.props?.style)).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
   });
 
-  it("renders non-redundant project and backend badges and hides duplicate harness text when requested", async () => {
+  it("caps line 1 to at most 1 label on compact (hiding paneHarness) and 2 on wide, moving overflow metadata to line 2 paneMeta", async () => {
     const item: FlatAgent = {
       ...makeItem({
         terminalId: "hc:homelab/t1",
@@ -491,25 +551,69 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
         harness: "Claude Code",
         provider: "mux-claude",
         cwd: "/Users/yue/Repo/paseo-mux/.worktrees/feat-sort",
+        lastActivityAt: new Date(NOW - 60_000).toISOString(),
       }),
       workspace: { id: "hc:ws:1", number: 1, label: "default", cwd: null, backend: "herdr-core" },
     };
 
-    const { metaTree, styles } = await renderPaneRow({
+    // Compact with all metadata flags enabled (activity grouping on multi-host + multi-backend, even with hideRowHarness=false):
+    // line 1 renders ONLY title + 1 badge ("paseo-mux"), no paneHarness; host & backend move to line 2 lead.
+    const compactAll = await renderPaneRow({
       item,
       compact: true,
       showRowProject: true,
       showRowHost: true,
       showRowBackend: true,
+      hideRowHarness: false,
+    });
+    const compactTitleRow = collectElements(compactAll.metaTree, (el) => el.type === "View" && el.props?.style === compactAll.styles.paneTitleRow)[0]!;
+    expect(collectElements(compactTitleRow, (el) => el.type === "Text").map((t) => textContent(t))).toEqual(["Investigate timeout"]);
+    const compactBadges = collectElements(compactTitleRow, (el) => el.type === Badge);
+    expect(compactBadges.map((b) => b.props?.label)).toEqual(["paseo-mux"]);
+    const compactMetaTexts = collectElements(findMetaRow(compactAll.metaTree, compactAll.styles), (el) => el.type === "Text").map((t) => textContent(t));
+    expect(compactMetaTexts).toEqual(["Blocked · homelab · herdr-core · very-long-tab-name", "\u00A0·\u00A0", "active 1m"]);
+
+    // Compact in default project grouping: zero extra labels on line 1 (no truncated "Claude Code").
+    const compactProject = await renderPaneRow({
+      item,
+      compact: true,
+      showRowProject: false,
+      showRowHost: false,
+      showRowBackend: false,
+      hideRowHarness: false,
+    });
+    const compactProjectTitleRow = collectElements(compactProject.metaTree, (el) => el.type === "View" && el.props?.style === compactProject.styles.paneTitleRow)[0]!;
+    expect(collectElements(compactProjectTitleRow, (el) => el.type === "Text").map((t) => textContent(t))).toEqual(["Investigate timeout"]);
+    expect(collectElements(compactProjectTitleRow, (el) => el.type === Badge)).toEqual([]);
+
+    // Wide with all 4 metadata flags enabled: line 1 caps at 2 labels (project + host), backend moves to line 2.
+    const wideAll = await renderPaneRow({
+      item,
+      compact: false,
+      showRowProject: true,
+      showRowHost: true,
+      showRowBackend: true,
+      hideRowHarness: false,
+    });
+    const wideTitleRow = collectElements(wideAll.metaTree, (el) => el.type === "View" && el.props?.style === wideAll.styles.paneTitleRow)[0]!;
+    expect(collectElements(wideTitleRow, (el) => el.type === "Text").map((t) => textContent(t))).toEqual(["Investigate timeout"]);
+    expect(collectElements(wideTitleRow, (el) => el.type === Badge).map((b) => b.props?.label)).toEqual(["paseo-mux", "homelab"]);
+    const wideMetaTexts = collectElements(findMetaRow(wideAll.metaTree, wideAll.styles), (el) => el.type === "Text").map((t) => textContent(t));
+    expect(wideMetaTexts).toEqual(["Blocked · herdr-core · very-long-tab-name", "\u00A0·\u00A0", "active 1m ago"]);
+
+    // Wide when backend fits within the 2-label cap (e.g. local pane in agent grouping): renders backend badge with BackendIcon.
+    const wideProjectBackend = await renderPaneRow({
+      item,
+      compact: false,
+      showRowProject: true,
+      showRowHost: false,
+      showRowBackend: true,
       hideRowHarness: true,
     });
-    const titleRow = collectElements(metaTree, (el) => el.type === "View" && el.props?.style === styles.paneTitleRow)[0]!;
-    const texts = collectElements(titleRow, (el) => el.type === "Text");
-    expect(texts.map((t) => textContent(t))).toEqual(["Investigate timeout"]);
-
-    const badges = collectElements(titleRow, (el) => el.type === Badge);
-    expect(badges.map((b) => b.props?.label)).toEqual(["paseo-mux", "homelab", "herdr-core"]);
-    expect((badges[2]!.props?.icon as ElementNode | undefined)?.type).toBe(BackendIcon);
+    const widePbTitleRow = collectElements(wideProjectBackend.metaTree, (el) => el.type === "View" && el.props?.style === wideProjectBackend.styles.paneTitleRow)[0]!;
+    const widePbBadges = collectElements(widePbTitleRow, (el) => el.type === Badge);
+    expect(widePbBadges.map((b) => b.props?.label)).toEqual(["paseo-mux", "herdr-core"]);
+    expect((widePbBadges[1]!.props?.icon as ElementNode | undefined)?.type).toBe(BackendIcon);
   });
 });
 

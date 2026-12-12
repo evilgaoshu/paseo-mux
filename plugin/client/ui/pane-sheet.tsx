@@ -257,7 +257,7 @@ function ClosePaneSheetBody({ item, styles, onChanged, onClose }: {
           styles={styles}
         />
       ) : null}
-      <View style={styles.wrap}>
+      <View style={styles.actions}>
         <Button
           kind="destructive"
           label={closing ? "Closing…" : "Close"}

@@ -22,7 +22,7 @@ export function BackendsSheet({ open, onClose, connection, backends, styles }: {
           {connection?.status === "connected" ? <Text style={styles.text}>Connected · {connection.version}</Text> : null}
           {connection?.status === "unavailable" ? <ErrorText error={`No terminal backend is reachable: ${connection.error}`} styles={styles} /> : null}
           {describeBackends(backends).map((line) => <Text key={line} style={styles.muted} selectable>{line}</Text>)}
-          <Text style={styles.small}>Change the backend mode, socket or binary path in Settings → Plugins → paseo-mux.</Text>
+          <Text style={styles.small}>Change the backend mode, socket or binary path in Settings → Plugins → Mux.</Text>
         </SheetSection>
       </Modal.Content>
     </Modal>

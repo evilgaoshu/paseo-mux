@@ -13,6 +13,8 @@ export interface RowTexts {
   pin: string;
   /** The time and cache facts, joined; may be empty. */
   times: string;
+  /** Duration suffix for a wide row's status head (e.g. `≥ 4m` -> `Blocked ≥ 4m`) when state duration is the fallback time fact; null on compact (folded into `place`) or when not applicable. */
+  headSuffix: string | null;
   /** The cache fragment alone, so the row can colour it. */
   cache: string | null;
   /** Warning tone for the times line: blocked with a cooling cache, or read-only in compact view. */
@@ -40,14 +42,14 @@ const stripAgo = (text: string | null): string | null => (text ? text.replace(/ 
 /**
  * The single time fact shown in compact view. A degraded agent (`inputMode === "degraded"`) or read-only agent
  * (`inputReady === false`) shows that warning first in warning tone; else a blocked agent whose prompt cache is cooling
- * shows that countdown so the warning tone matches the text; otherwise last activity, then how long it has been in its
- * state, then session start, then any cache text. Plain terminals and agents with no times return empty string.
+ * shows that countdown so the warning tone matches the text; otherwise last activity, then session start, then any
+ * cache text (state duration is folded into the status head so the status word is never repeated). Plain terminals and
+ * agents with no times return empty string.
  */
 function compactTimeFact(
   agent: FlatAgent["agent"],
   state: CacheState,
   active: string | null,
-  stateDur: string | null,
   started: string | null,
   cache: string | null,
   narrow: boolean,
@@ -56,7 +58,6 @@ function compactTimeFact(
   if (agent.inputReady === false) return "read-only";
   if (isCacheAlert(state, agent.status) && cache) return cache;
   if (active) return `active ${narrow ? stripAgo(active) : active}`;
-  if (stateDur) return `${agent.status} ${stateDur}`;
   if (started) return `started ${narrow ? stripAgo(started) : started}`;
   if (cache) return cache;
   return "";
@@ -91,9 +92,15 @@ export function rowTickIntervalMs(agent: FlatAgent["agent"], nowMs: number, comp
   return speechInterval;
 }
 
-export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { compact: boolean; grouped: boolean; expanded?: boolean }): RowTexts {
+export function rowTexts(
+  item: FlatAgent,
+  label: string,
+  nowMs: number,
+  opts: { compact: boolean; grouped: boolean; expanded?: boolean; extraContext?: string | null },
+): RowTexts {
   const { agent } = item;
   const expanded = opts.expanded ?? false;
+  const extraContext = opts.extraContext || null;
   const degraded = agent.inputMode === "degraded";
   const readOnly = !degraded && agent.inputReady === false;
   const inputAlert = degraded || readOnly;
@@ -111,25 +118,28 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
   const statusWord = isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status);
   let place: string;
   let times: string[];
+  let headSuffix: string | null = null;
   if (!expanded) {
-    // On narrow phones, place already starts with the status word; when state duration is the fallback time fact,
-    // keep it in head (like expanded-narrow) instead of repeating the status word on line 3.
-    const inlineStateDur = opts.compact && !inputAlert && !(cacheAlert && cache) && !active && Boolean(stateDur);
+    // Both compact and wide rows already lead with the status word; when state duration is the fallback time fact,
+    // keep it on the status head (folded into `place` on compact, exposed as `headSuffix` on wide) instead of
+    // repeating the status word in `times`.
+    const inlineStateDur = !inputAlert && !(cacheAlert && cache) && !active && Boolean(stateDur);
     if (opts.compact) {
       const head = agent.plain ? plainState(agent) : `${statusWord}${inlineStateDur ? ` ${stateDur}` : ""}`;
-      place = [head, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
+      place = [head, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     } else {
-      place = grouped(item, opts.grouped, tab);
+      place = [extraContext, grouped(item, opts.grouped, tab)].filter(Boolean).join(" · ");
+      headSuffix = inlineStateDur ? stateDur : null;
     }
-    const one = inlineStateDur ? "" : compactTimeFact(agent, state, active, stateDur, started, cache, opts.compact);
+    const one = inlineStateDur ? "" : compactTimeFact(agent, state, active, started, cache, opts.compact);
     times = one ? [one] : [];
   } else if (opts.compact) {
     const head = agent.plain ? plainState(agent) : `${statusWord}${stateDur ? ` ${stateDur}` : ""}`;
-    place = [head, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
+    place = [head, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     times = [active ? `active ${stripAgo(active)}` : null, cache].filter((part): part is string => Boolean(part));
   } else {
     // The pane number is returned apart from the place, so a narrow row can shorten the place and still show it.
-    place = [grouped(item, opts.grouped, tab), showCwd ? shortPath(agent.cwd as string) : null].filter(Boolean).join(" · ");
+    place = [extraContext, grouped(item, opts.grouped, tab), showCwd ? shortPath(agent.cwd as string) : null].filter(Boolean).join(" · ");
     times = [
       active ? `active ${active}` : null,
       stateDur ? `${agent.status} ${stateDur}` : null,
@@ -142,6 +152,7 @@ export function rowTexts(item: FlatAgent, label: string, nowMs: number, opts: { 
     place,
     pin: pane,
     times: times.join(" · "),
+    headSuffix,
     cache,
     alert: cacheAlert || (!expanded && inputAlert),
     // The screen-reader sentence changes once a minute, not with the second-by-second countdown.
