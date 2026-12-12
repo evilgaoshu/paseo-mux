@@ -1,6 +1,7 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
@@ -60,16 +61,10 @@ export interface ClaudeTranscriptSnapshot extends TranscriptSnapshot {
 }
 
 const NODE_NAMES = new Set(["node", "nodejs", "bun"]);
+const CLAUDE_BINARY_NAMES = new Set(["claude", "claude-code"]);
 const CLAUDE_SCRIPT_PATTERN = /(?:^|[/\\])(?:claude|claude-code|@anthropic-ai[/\\]claude-code)(?:[/\\].*\.m?js)?$/;
 const CLAUDE_VERSION_BIN = /(?:^|[/\\])claude[/\\]versions[/\\][^/\\]+$/;
 const VERSION_ONLY_COMM = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$/;
-
-const baseName = (value: string | null | undefined): string => {
-  if (!value) return "";
-  const cleaned = value.replace(/^-/, "");
-  const slash = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
-  return slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
-};
 
 /**
  * Identify a live Claude Code foreground process leader in a backend pane.
@@ -78,27 +73,19 @@ const baseName = (value: string | null | undefined): string => {
  *   versioned binary name (e.g. `2.1.337`) under `~/.local/share/claude/versions/<ver>` with `argv0 === "claude"`.
  * - Node/Bun installs launching `@anthropic-ai/claude-code` or `claude` CLI scripts.
  */
-export function isClaudeProcess(info: PaneProcessInfo): boolean {
-  const leader = info.foreground_process_group_id;
-  if (!leader) return false;
-  return info.foreground_processes.some((proc) => {
-    if (proc.pid !== leader) return false;
-    const rawArgv0 = proc.argv0 || proc.argv?.[0] || "";
-    const argv0 = baseName(rawArgv0);
-    const name = baseName(proc.name);
-    if (argv0 === "claude" || argv0 === "claude-code" || name === "claude" || name === "claude-code") {
-      return true;
-    }
-    if (CLAUDE_VERSION_BIN.test(rawArgv0)) return true;
+export const isClaudeProcess: (info: PaneProcessInfo) => boolean = createProcessMatcher({
+  basenameStyle: "dash-then-slash-or-backslash",
+  binaryNames: CLAUDE_BINARY_NAMES,
+  directNameMatch: "argv0-or-name",
+  extraMatch: ({ proc, rawArgv0, name }) =>
+    CLAUDE_VERSION_BIN.test(rawArgv0) ||
     // Linux comm can be the versioned binary target when argv0 is absent or versioned.
-    if (VERSION_ONLY_COMM.test(name) && proc.argv?.some((arg) => CLAUDE_VERSION_BIN.test(arg))) {
-      return true;
-    }
-    if (!NODE_NAMES.has(argv0 || name)) return false;
-    const script = proc.argv?.slice(1).find((arg) => !arg.startsWith("-"));
-    return script !== undefined && CLAUDE_SCRIPT_PATTERN.test(script);
-  });
-}
+    (VERSION_ONLY_COMM.test(name) && Boolean(proc.argv?.some((arg) => CLAUDE_VERSION_BIN.test(arg)))),
+  interpreter: {
+    names: NODE_NAMES,
+    scriptPattern: CLAUDE_SCRIPT_PATTERN,
+  },
+});
 
 function resumeArgs(ref: AgentSessionRef): string[] {
   if (ref.kind !== "id" || !isValidClaudeSessionId(ref.value)) {
