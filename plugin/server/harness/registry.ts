@@ -74,6 +74,7 @@ export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): Agent
       appHints: [...adapter.nativeKinds, ...(adapter.appHints ?? [])],
       isProcess: (proc) => adapter.isOccupant(proc),
       ...(adapter.readPidSessionId ? { readPidSessionId: adapter.readPidSessionId.bind(adapter) } : {}),
+      ...(adapter.readPidSessionRef ? { readPidSessionRef: adapter.readPidSessionRef.bind(adapter) } : {}),
       ...(adapter.pidSessionStrategy ? { pidStrategy: adapter.pidSessionStrategy } : {}),
     });
   }

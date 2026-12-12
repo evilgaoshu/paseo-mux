@@ -117,6 +117,49 @@ export interface PiCompanionProbe {
 }
 
 /**
+ * Read-only PID-bound session discovery through the local Pi input companion.
+ * Verifies process identity before and after the handshake so a reused PID or another Pi in the same cwd
+ * can never cross-bind. Returns `{ kind: "path", value }` even before Turn 1 creates the JSONL file on disk,
+ * or `null` whenever the companion is absent, outdated, non-TUI, running without a persistent file, or unreadable.
+ */
+export async function discoverPiSessionRef(
+  pid: number,
+  signal?: AbortSignal,
+  deps: PiInputDeps = defaultDeps(),
+): Promise<AgentSessionRef | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (!(await piInputReachable(pid, deps))) return null;
+  let started: string;
+  try {
+    started = await deps.processIdentity(pid);
+  } catch {
+    return null;
+  }
+  const handshakeStartedAt = (deps.now ?? monotonicNow)();
+  const outcome = await call(pid, "inspect", { models: false }, signal, deps);
+  if (outcome.type !== "reply") return null;
+  const { reply } = outcome;
+  if (
+    reply.type !== "inspected" ||
+    reply.mode !== "tui" ||
+    reply.companionSha256 !== COMPANION_SHA256 ||
+    typeof reply.sessionFile !== "string"
+  ) {
+    return null;
+  }
+  const sessionFile = normalizePiSessionPath(reply.sessionFile);
+  if (!sessionFile) return null;
+  try {
+    if ((await deps.processIdentity(pid, { fresh: true, startedAfter: handshakeStartedAt })) !== started) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return { kind: "path", value: sessionFile };
+}
+
+/**
  * Lightweight companion probe for `pid`: reports whether a companion socket responds, whether its running code hash
  * matches this plugin's bundled version, and (when `ref` matches) live idle/draft/dialog flags. Never throws.
  */

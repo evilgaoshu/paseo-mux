@@ -205,20 +205,38 @@ it("refuses an agent that moved panes or has no saved session", async () => {
   expect(noSession.signals).toEqual([]);
 });
 
-it("allows null restarted agent_session for sessionRefTiming='lazy' adapters while rejecting mismatched non-null refs and non-lazy null refs", async () => {
-  const lazyAdapter = { ...piAdapter, sessionRefTiming: "lazy" as const };
+it("allows null restarted agent_session for sessionRefTiming='lazy' adapters while rejecting mismatched non-null refs, wrong companion sessions, and non-lazy null refs", async () => {
+  expect(realPiAdapter.sessionRefTiming).toBe("lazy");
+  const immediateAdapter = { ...piAdapter, sessionRefTiming: "immediate" as const };
 
-  // Lazy adapter: restarted agent_session stays null (e.g. PreInvocation-only hook) -> succeeds once process & inspectInput verify.
+  // Lazy adapter (Pi): restarted agent_session stays null -> succeeds only once process & inspectInput verify the exact ref.
   const lazyNull = rig({ restartedRef: null });
-  await expect(restartAgent(lazyNull.deps, lazyAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  const inspectedRefs: Array<{ kind: string; value: string } | null> = [];
+  const verifyingPi = {
+    ...piAdapter,
+    inspectInput: async ({ pid, ref }: { pid: number; ref: { kind: string; value: string } | null }) => {
+      inspectedRefs.push(ref);
+      return { pid, instanceId: "restarted" };
+    },
+  };
+  await expect(restartAgent(lazyNull.deps, verifyingPi, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  expect(inspectedRefs).toEqual([{ kind: SESSION.kind, value: SESSION.value }]);
+
+  // Lazy adapter (Pi): if inspectInput rejects (e.g. companion ref_mismatch because Pi opened a wrong session), still rejected.
+  const wrongCompanionSession = rig({ restartedRef: null });
+  const rejectingPi = {
+    ...piAdapter,
+    inspectInput: async () => { throw new Error("The Pi session changed; reconnect before continuing."); },
+  };
+  await expect(restartAgent(wrongCompanionSession.deps, rejectingPi, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
 
   // Lazy adapter: restarted agent_session is non-null but different -> still rejected.
   const lazyMismatch = rig({ restartedRef: { ...SESSION, value: "/s/other.jsonl" } });
-  await expect(restartAgent(lazyMismatch.deps, lazyAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
+  await expect(restartAgent(lazyMismatch.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
 
   // Immediate (non-lazy) adapter: restarted agent_session null -> still rejected.
   const immediateNull = rig({ restartedRef: null });
-  await expect(restartAgent(immediateNull.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
+  await expect(restartAgent(immediateNull.deps, immediateAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
 });
 
 it("clears leftover shell line input with ctrl+e + ctrl+u (never ctrl+c) before agent.start, and skips clearing if a non-shell process is foreground (#154)", async () => {

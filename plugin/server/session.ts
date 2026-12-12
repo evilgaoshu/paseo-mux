@@ -562,6 +562,8 @@ export class MuxHarnessSession {
       sessionRef: launched.sessionRef ? { kind: launched.sessionRef.kind, value: launched.sessionRef.value } : null,
       cwd: launched.cwd,
       submittedMessages: {},
+      // Created chats already get their title from Paseo; never synthesize an import title row if reopened before occupant validation.
+      importTitled: true,
     };
     this.deps.finishedUnseen?.clearTerminal(launched.terminalId);
     try {
@@ -590,6 +592,8 @@ export class MuxHarnessSession {
    */
   async bind(config: ProviderSessionConfig, requestId?: string): Promise<void> {
     if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
+    // Bound chats already receive their title from Paseo's create call; never synthesize an import title row if reopened before occupant validation.
+    this.state.binding.importTitled = true;
     await this.open(config, "replay-live", requestId);
     if (this.isAborted) return;
     const attach = attachHint(this.state.binding.terminalId);
@@ -638,16 +642,22 @@ export class MuxHarnessSession {
     const locator = paneBound && this.state.outcome !== "active" ? null
       : await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, ...(paneBound ? { pane: this.observation } : {}) });
     if (!this.current(generation)) { this.deferred = null; return; }
+    const persistedTitleRow = history === "replay" && this.state.binding.importTitle
+      ? this.persistedImportTitleRow(this.state.binding.importTitle)
+      : null;
     if (locator) {
       this.state.reader = this.adapter.openTranscript(locator);
       const snapshot = await this.state.reader.snapshot(this.signal);
       if (!this.current(generation)) { this.deferred = null; return; }
       this.state.snapshot = snapshot;
       this.state.turnBaselineEndId = snapshot.lastTurnEndId ?? null;
-      const titleRow = imported && !snapshot.items.some((item) => item.type === "user_message" && item.text.trim())
-        ? await this.importTitleRow(snapshot.title) : null;
+      const titleRow = persistedTitleRow ?? (imported && !snapshot.items.some((item) => item.type === "user_message" && item.text.trim())
+        ? await this.importTitleRow(snapshot.title) : null);
       if (!this.current(generation)) { this.deferred = null; return; }
-      if (titleRow) this.state.binding.importTitled = true;
+      if (titleRow && !persistedTitleRow && titleRow.item.type === "user_message") {
+        this.state.binding.importTitled = true;
+        this.state.binding.importTitle = { id: titleRow.item.id, text: titleRow.item.text };
+      }
       const seeded = seedTimeline(this.transformSnapshot(snapshot), this.state.binding.submittedMessages);
       this.state.timeline = seeded.state;
       emitOpened();
@@ -657,9 +667,12 @@ export class MuxHarnessSession {
         this.emit({ type: "timeline.item", sessionId: this.sessionId, item: row.item, timestamp: row.timestamp });
       }
     } else {
-      const titleRow = imported ? await this.importTitleRow() : null;
+      const titleRow = persistedTitleRow ?? (imported ? await this.importTitleRow() : null);
       if (!this.current(generation)) { this.deferred = null; return; }
-      if (titleRow) this.state.binding.importTitled = true;
+      if (titleRow && !persistedTitleRow && titleRow.item.type === "user_message") {
+        this.state.binding.importTitled = true;
+        this.state.binding.importTitle = { id: titleRow.item.id, text: titleRow.item.text };
+      }
       emitOpened();
       if (titleRow) this.emit(titleRow);
       // A lazy-ref adapter may legitimately have no `agent_session` until turn 1: stay active and wait for it.
@@ -733,6 +746,10 @@ export class MuxHarnessSession {
       this.live.start();
     }
     if (live.length) this.replayLive(live);
+  }
+
+  private persistedImportTitleRow(title: { id: string; text: string }): Extract<ProviderEvent, { type: "timeline.item" }> {
+    return { type: "timeline.item", sessionId: this.sessionId, item: { id: title.id, type: "user_message", text: title.text } };
   }
 
   /**
@@ -973,6 +990,13 @@ export class MuxHarnessSession {
       this.freeze("The bound agent was replaced", "The foreground process identity changed; no input will be sent to the replacement.");
       return null;
     }
+    let effectiveRef = binding.sessionRef ?? (awaitingLazyRef ? reportedRef : null);
+    if (awaitingLazyRef && effectiveRef === null && !isRemote && typeof this.adapter.readPidSessionRef === "function") {
+      // If a local PID-bound session source (e.g. an input companion) finished starting between `listAgents` and
+      // `pane.process_info`, resolve it once here before `inspectInput` so a startup race never freezes the chat.
+      effectiveRef = await this.adapter.readPidSessionRef(pid).catch(() => null);
+      if (!this.current(generation) || this.state.outcome !== "active") return null;
+    }
     let identity: { pid: number; instanceId: string; degraded?: { title?: string; description: string } };
     if (isRemote && procIdentity?.supported && procIdentity.instanceId) {
       // Lift #26's blanket remote freeze ONLY when the backend supplies a verified remote identity.
@@ -982,7 +1006,7 @@ export class MuxHarnessSession {
         identity = await this.adapter.inspectInput(
           {
             pid,
-            ref: binding.sessionRef,
+            ref: effectiveRef,
             pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
             processIdentity: procIdentity,
           },
@@ -995,7 +1019,7 @@ export class MuxHarnessSession {
       identity = await this.adapter.inspectInput(
         {
           pid,
-          ref: binding.sessionRef,
+          ref: effectiveRef,
           pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
           ...(procIdentity ? { processIdentity: procIdentity } : {}),
         },
@@ -1009,7 +1033,7 @@ export class MuxHarnessSession {
       return null;
     }
     const resolvedTty = nextTty ?? previous?.tty ?? null;
-    const committed = this.commitValidated(agent, process, { pid, tty: resolvedTty, instanceId: identity.instanceId }, seq);
+    const committed = this.commitValidated(agent, process, { pid, tty: resolvedTty, instanceId: identity.instanceId }, seq, effectiveRef);
     if (committed && identity.degraded && !this.degradedNoticeEmitted) {
       this.degradedNoticeEmitted = true;
       this.emit({
@@ -1030,7 +1054,13 @@ export class MuxHarnessSession {
    * Commit a validated observation. A validation that started earlier but finished after a later one must not move the
    * claim or state back: it returns what the later one committed (the session is still active here, so that commit did not freeze it).
    */
-  private commitValidated(agent: AgentInfo, process: PaneProcessInfo, occupant: NonNullable<Binding["occupant"]>, seq: number): AgentInfo | null {
+  private commitValidated(
+    agent: AgentInfo,
+    process: PaneProcessInfo,
+    occupant: NonNullable<Binding["occupant"]>,
+    seq: number,
+    discoveredRef?: Binding["sessionRef"],
+  ): AgentInfo | null {
     const binding = this.state.binding;
     const previous = binding.occupant;
     if (seq < this.committedSeq) return this.committed;
@@ -1041,10 +1071,10 @@ export class MuxHarnessSession {
       return null;
     }
     const moved = binding.terminalId !== agent.terminal_id || this.state.paneId !== agent.pane_id;
-    const reportedRef = sessionRefOf(agent);
-    const adoptedRef = this.lazySessionRef && binding.sessionRef === null && reportedRef !== null;
+    const candidateRef = sessionRefOf(agent) ?? discoveredRef ?? null;
+    const adoptedRef = this.lazySessionRef && binding.sessionRef === null && candidateRef !== null;
     if (adoptedRef) {
-      binding.sessionRef = reportedRef;
+      binding.sessionRef = candidateRef;
       if (this.unresolvedSessionNoticeEmitted && this.adapter.unresolvedSessionNotice) {
         this.unresolvedSessionNoticeEmitted = false;
         this.emit({

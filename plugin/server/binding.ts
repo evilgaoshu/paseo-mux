@@ -27,8 +27,10 @@ export interface Binding {
   occupant?: { pid: number; tty: string | null; instanceId: string };
   /** Optional, newest last, at most {@link MAX_DECISIONS}. */
   decisions?: StoredDecision[];
-  /** Set once an imported session emits its synthetic title row, so unvalidated resumes do not re-emit it. */
+  /** Set once an imported session emits its synthetic title row (or for non-import create/bind sessions), so unvalidated resumes do not invent a new title row. */
   importTitled?: true;
+  /** Exact synthetic import title row emitted on first import, re-emitted identically on later `replay` opens so Paseo's provider history stays consistent. */
+  importTitle?: { id: string; text: string };
 }
 
 /** The `{kind, value}` session identity from a wire agent (strips `source`/`agent`). */
@@ -84,6 +86,7 @@ export function persistenceOf(binding: Binding): ProviderPersistence {
       ...(binding.occupant ? { occupant: binding.occupant } : {}),
       ...(binding.decisions?.length ? { decisions: binding.decisions.slice(-MAX_DECISIONS) as unknown as ProviderPersistence["data"] } : {}),
       ...(binding.importTitled ? { importTitled: true } : {}),
+      ...(binding.importTitle ? { importTitle: binding.importTitle } : {}),
     },
   };
 }
@@ -102,6 +105,7 @@ export function parseBinding(persistence: ProviderPersistence, adapter: HarnessA
     // Rows are cosmetic: a malformed entry is dropped rather than failing the whole binding.
     decisions: z.array(z.unknown()).optional(),
     importTitled: z.literal(true).optional(),
+    importTitle: z.object({ id: z.string().min(1), text: z.string().min(1) }).optional(),
   }).parse(persistence.data);
   if (parsed.harness !== adapter.id) throw new Error("Mux session belongs to another harness");
   return {
@@ -114,6 +118,7 @@ export function parseBinding(persistence: ProviderPersistence, adapter: HarnessA
     ...(parsed.occupant ? { occupant: parsed.occupant } : {}),
     ...(parsed.decisions ? { decisions: storedDecisionsOf(parsed.decisions) } : {}),
     ...(parsed.importTitled ? { importTitled: true } : {}),
+    ...(parsed.importTitle ? { importTitle: parsed.importTitle } : {}),
   };
 }
 

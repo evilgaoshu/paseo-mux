@@ -63,12 +63,13 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
 
   const skipReasonFor = (id: string, options: { force?: boolean } = {}): ReconnectSkipReason | null => {
     if (isStopped()) return "stopped";
-    // Frozen (`outcome === "readonly"`) sessions remain in `openSessions` until closed/reloaded;
-    // only skip when an active session is already open for this chat.
-    const hasActiveSession = (deps.openSessions?.byAgentId(id) ?? []).some(
-      (session) => session.state?.outcome !== "readonly",
-    );
-    if (hasActiveSession) return "already_connected";
+    const sessions = deps.openSessions?.byAgentId(id) ?? [];
+    // Frozen (`outcome === "readonly"`) sessions remain in `openSessions` until closed/reloaded.
+    // Manual `force: true` reconnects may retry a frozen session, while non-forced background
+    // auto-reconnect only wakes chats with no open session (preventing a 20s reload spin on
+    // persistently frozen chats).
+    const hasActiveSession = sessions.some((session) => session.state?.outcome !== "readonly");
+    if (hasActiveSession || (!options.force && sessions.length > 0)) return "already_connected";
     if (reconnectInFlight.has(id)) return "in_flight";
     const last = reconnectLastAttempt.get(id);
     if (!options.force && last !== undefined && now() - last < reconnectCooldownMs) return "cooldown";

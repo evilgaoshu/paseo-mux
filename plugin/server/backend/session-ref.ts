@@ -322,10 +322,11 @@ export interface LayeredSessionRefOptions {
 /**
  * Resolve `AgentSessionInfo | null` via the standard ordered chain:
  *  1. Hook file (local only)
- *  2. Live process-bound OSC 7577 resume state (`readLiveResume`), when present/cleared/ambiguous
- *  3. Foreground CLI argv resume/session flags (skipped if `readLiveResume` reported an explicit `cleared`)
- *  4. Injected native PID session reader from `AgentProbeTable` (local only)
- *  5. Optional legacy backend-specific fallback (`readFallback`)
+ *  2. Live typed PID session ref reader (`readPidSessionRef`, e.g. in-process companion; local only)
+ *  3. Live process-bound OSC 7577 resume state (`readLiveResume`), when present/cleared/ambiguous
+ *  4. Foreground CLI argv resume/session flags (skipped if `readLiveResume` reported an explicit `cleared`)
+ *  5. Injected native PID session-ID reader (`readPidSessionId`) from `AgentProbeTable` (local only)
+ *  6. Optional legacy backend-specific fallback (`readFallback`)
  */
 export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): Promise<AgentSessionInfo | null> {
   const livePids =
@@ -335,6 +336,32 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
   if (opts.isLocal && opts.readHook) {
     const fromHook = await opts.readHook(livePids);
     if (fromHook) return fromHook;
+  }
+
+  const probes = opts.isLocal ? (opts.probes ?? getDefaultAgentProbes()) : null;
+  const targetPid =
+    probes !== null
+      ? typeof opts.pid === "number"
+        ? opts.pid
+        : opts.proc
+          ? probes.resolvePidForKind(opts.agentKind, opts.proc)
+          : null
+      : null;
+
+  // Live typed PID ref reader runs ahead of OSC 7577 `readLiveResume` and launch `foregroundArgv` so
+  // a live in-process ref discovered at Turn 0 (e.g. `path`) stays stable once OSC 7577 starts
+  // reporting on Turn 1 (which may report `id`) and immediately reflects in-process `/new` switches.
+  if (probes && targetPid !== null && probes.hasPidSessionRefReader?.(opts.agentKind) && probes.readPidSessionRef) {
+    const pidRef = await probes.readPidSessionRef(opts.agentKind, targetPid, opts.pidContext);
+    if (pidRef) {
+      const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
+      return {
+        source: `${pidPrefix}:${opts.agentKind}-pid`,
+        agent: opts.agentKind,
+        kind: pidRef.kind,
+        value: pidRef.value,
+      };
+    }
   }
 
   let suppressArgv = false;
@@ -352,25 +379,21 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
     }
   }
 
-  if (opts.isLocal) {
-    const probes = opts.probes ?? getDefaultAgentProbes();
-    const targetPid =
-      typeof opts.pid === "number"
-        ? opts.pid
-        : opts.proc
-          ? probes.resolvePidForKind(opts.agentKind, opts.proc)
-          : null;
-    if (targetPid !== null && probes.hasPidSessionReader(opts.agentKind)) {
-      const pidSessionId = await probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext);
-      if (pidSessionId) {
-        const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
-        return {
-          source: `${pidPrefix}:${opts.agentKind}-pid`,
-          agent: opts.agentKind,
-          kind: "id",
-          value: pidSessionId,
-        };
-      }
+  if (
+    probes &&
+    targetPid !== null &&
+    !probes.hasPidSessionRefReader?.(opts.agentKind) &&
+    probes.hasPidSessionReader(opts.agentKind)
+  ) {
+    const pidSessionId = await probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext);
+    if (pidSessionId) {
+      const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
+      return {
+        source: `${pidPrefix}:${opts.agentKind}-pid`,
+        agent: opts.agentKind,
+        kind: "id",
+        value: pidSessionId,
+      };
     }
   }
 

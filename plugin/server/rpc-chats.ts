@@ -131,7 +131,7 @@ export function liveChat(chat: MuxChat, agents: ReadonlyMap<string, AgentInfo>, 
   if (!adapter || !adapterAcceptsKind(adapter, agent.agent)) return undefined;
   const awaitingLazyRef =
     adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy" && chat.sessionRef === null;
-  if (adapter.binding === "native-ref" && !awaitingLazyRef && !sameRef(chat.sessionRef, sessionRefOf(agent))) return undefined;
+  if (adapter.binding === "native-ref" && !awaitingLazyRef && (!chat.sessionRef || !sameRef(chat.sessionRef, sessionRefOf(agent)))) return undefined;
   // A pane-mode or lazy-null-ref chat whose agent was replaced in the terminal is frozen history, not the pane's live chat.
   // An unreadable pane (no entry, or null) keeps the chat live rather than guessing.
   const info = (adapter.binding === "pane" || awaitingLazyRef) && chat.occupant ? processes?.get(chat.terminalId) : null;

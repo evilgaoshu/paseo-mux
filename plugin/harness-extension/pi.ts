@@ -487,12 +487,19 @@ export function createPiInputCompanion(options: PiCompanionOptions = {}): (pi: P
       }
       if (!context) return refuse("no_session", "Pi has no active session.");
       try {
-        if (!refMatches(request.ref, sessionOf(context))) return refuse("ref_mismatch", "The Pi session changed; reconnect before continuing.");
-        if (op === "inspect") reply({ type: "inspected", mode: context.mode, ...state(context, request.models !== false) });
-        else if (op === "submit") submit(context, request, reply, refuse);
-        else if (op === "steer") steer(context, request, reply, refuse);
-        else if (op === "configure") configure(context, request, reply, refuse);
-        else void abort(context, reply);
+        // Read-only discovery inspect (no ref supplied): the Unix socket is already bound exclusively to `process.pid`
+        // (0700/0600, same UID), and the daemon verifies `processInstanceId(pid)` before and after the handshake.
+        // Every inspect carrying a ref and every mutating operation still require an exact `refMatches`.
+        if (op === "inspect" && request.ref === undefined) {
+          reply({ type: "inspected", mode: context.mode, ...state(context, request.models !== false) });
+        } else {
+          if (!refMatches(request.ref, sessionOf(context))) return refuse("ref_mismatch", "The Pi session changed; reconnect before continuing.");
+          if (op === "inspect") reply({ type: "inspected", mode: context.mode, ...state(context, request.models !== false) });
+          else if (op === "submit") submit(context, request, reply, refuse);
+          else if (op === "steer") steer(context, request, reply, refuse);
+          else if (op === "configure") configure(context, request, reply, refuse);
+          else void abort(context, reply);
+        }
       } catch {
         // `submit` and `configure` catch their own post-handoff failures, so a throw here happened before any change.
         refuse("state_unavailable", "Pi's session state is unavailable.");
