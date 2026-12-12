@@ -24,35 +24,20 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
   const optionText = describeDecisionOption(data);
   const timeText = useMemo(() => formatDecisionTime(data.at, timestamp, Date.now()), [data.at, timestamp]);
   const mayTruncate = isLongDecisionContent(data.title, optionText);
+  const isTextSelectable = !mayTruncate || expanded;
   const accessibilityLabel = [summary, timeText, data.title, optionText].filter(Boolean).join(", ");
+  const containerStyle = {
+    minHeight: HIT,
+    justifyContent: "center" as const,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    gap: 3,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.border,
+  };
 
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      accessibilityHint={expanded ? "Collapse approval details" : "Expand full approval details"}
-      accessibilityState={{ expanded }}
-      onPress={() => setExpanded((prev) => !prev)}
-      style={({ pressed, hovered, focused }: WebPressableState) => [
-        {
-          minHeight: HIT,
-          justifyContent: "center",
-          paddingVertical: 6,
-          paddingHorizontal: 12,
-          gap: 3,
-          borderLeftWidth: 3,
-          borderLeftColor: colors.border,
-        },
-        pressed && { opacity: 0.8 },
-        hovered && !pressed && { backgroundColor: palette.hoverSurface },
-        focused && {
-          outlineWidth: 2,
-          outlineStyle: "solid" as const,
-          outlineColor: palette.borderFocus,
-          outlineOffset: -2,
-        },
-      ]}
-    >
+  const content = (
+    <>
       <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, flex: 1, minWidth: 0 }}>
           <View
@@ -74,8 +59,8 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
       </View>
       {data.title ? (
         <Text
-          numberOfLines={expanded ? undefined : COLLAPSED_TITLE_LINES}
-          selectable={expanded}
+          numberOfLines={!mayTruncate || expanded ? undefined : COLLAPSED_TITLE_LINES}
+          selectable={isTextSelectable}
           style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}
         >
           {data.title}
@@ -83,15 +68,18 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
       ) : null}
       {optionText ? (
         <Text
-          numberOfLines={expanded ? undefined : COLLAPSED_OPTION_LINES}
-          selectable={expanded}
+          numberOfLines={!mayTruncate || expanded ? undefined : COLLAPSED_OPTION_LINES}
+          selectable={isTextSelectable}
           style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}
         >
           {optionText}
         </Text>
       ) : null}
       {data.note && data.outcome !== "withdrawn" ? (
-        <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+        <Text
+          selectable={isTextSelectable}
+          style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}
+        >
           {data.note}
         </Text>
       ) : null}
@@ -100,6 +88,37 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
           {expanded ? "Show less" : "Show more"}
         </Text>
       ) : null}
+    </>
+  );
+
+  if (!mayTruncate) {
+    return (
+      <View accessibilityLabel={accessibilityLabel} style={containerStyle}>
+        {content}
+      </View>
+    );
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={expanded ? "Collapse approval details" : "Expand full approval details"}
+      accessibilityState={{ expanded }}
+      onPress={() => setExpanded((prev) => !prev)}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        containerStyle,
+        pressed && { opacity: 0.8 },
+        hovered && !pressed && { backgroundColor: palette.hoverSurface },
+        focused && {
+          outlineWidth: 2,
+          outlineStyle: "solid" as const,
+          outlineColor: palette.borderFocus,
+          outlineOffset: -2,
+        },
+      ]}
+    >
+      {content}
     </Pressable>
   );
 });

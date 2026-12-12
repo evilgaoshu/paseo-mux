@@ -1,7 +1,7 @@
 import { memo, useCallback } from "react";
 import { Text, View } from "react-native";
 import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
-import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
+import { LOCAL_HOST, type FlatAgent, type PaneSection, type SectionNewTarget } from "../view.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
 import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton } from "./primitives.js";
@@ -134,7 +134,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   onChanged(): void;
   onMore(item: FlatAgent): void;
   onClosePane?(item: FlatAgent): void;
-  onNew(workspaceId: string | null): void;
+  onNew(workspaceId: string | null, target?: SectionNewTarget | null): void;
 }) {
   const copyText = useCopyText();
   const { workspace, items, remoteMachines, hosts } = section;
@@ -149,6 +149,12 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   const showProjectHost = groupBy === "project" && (remoteMachines.length > 0 || multiHost);
   const showNew = Boolean(navigation) && groupBy === "project";
   const targetWorkspaceId = "newWorkspaceId" in section ? (section.newWorkspaceId ?? null) : workspace.id;
+  const sectionNewTarget: SectionNewTarget | null =
+    "newTarget" in section
+      ? (section.newTarget ?? null)
+      : targetWorkspaceId
+        ? { kind: "workspace", workspaceId: targetWorkspaceId }
+        : null;
   const showRowProject = groupBy !== "project";
   const showRowHost =
     groupBy === "project"
@@ -159,7 +165,10 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
       ? sectionBackends.length > 1
       : groupBy !== "backend" && (multiBackend || sectionBackends.length > 1);
   const hideRowHarness = groupBy === "agent" || compact;
-  const handleNew = useCallback(() => onNew(targetWorkspaceId), [onNew, targetWorkspaceId]);
+  const handleNew = useCallback(
+    () => onNew(targetWorkspaceId, sectionNewTarget),
+    [onNew, targetWorkspaceId, sectionNewTarget],
+  );
   const handleCopySetup = useCallback(() => copyText(PASEO_MUX_INSTALL_COMMAND), [copyText]);
 
   const headerLeading =

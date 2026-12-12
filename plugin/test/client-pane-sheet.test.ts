@@ -86,6 +86,10 @@ vi.mock("react", async () => {
 });
 
 vi.mock("react-native", () => ({
+  Platform: {
+    OS: "web",
+    select: <T,>(spec: { web?: T; default?: T }) => spec.web ?? spec.default,
+  },
   Pressable: "Pressable",
   Text: "Text",
   View: "View",
@@ -219,6 +223,10 @@ function flatItem(agent: OverviewAgent) {
 
 const theme = {
   colors: {
+    surface0: "#181B1A",
+    surface1: "#1E2120",
+    surface2: "#272A29",
+    border: "#252B2A",
     foreground: "#fff",
     foregroundMuted: "#999",
     accent: "#09f",
@@ -236,6 +244,7 @@ async function renderPaneSheet(props: {
   companion?: ReturnType<typeof companionNotice>;
   remoteHosts?: TestRemoteHostsState | null;
   navigation?: Record<string, unknown>;
+  styles?: Record<string, unknown>;
   onChanged?: ReturnType<typeof vi.fn>;
   onClose?: ReturnType<typeof vi.fn>;
 }) {
@@ -256,7 +265,7 @@ async function renderPaneSheet(props: {
       skewMs: 0,
       nowMs: 1_000_000,
       theme,
-      styles,
+      styles: props.styles ?? styles,
       navigation: props.navigation,
       onChanged: props.onChanged ?? vi.fn(),
       onClose: props.onClose ?? vi.fn(),
@@ -1167,5 +1176,146 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     // Error -> toast.error with errorMessage.
     (closeOptions.onError as (err: unknown) => void)(new Error("backend refused kill"));
     expect(mockToast.error).toHaveBeenCalledWith("backend refused kill");
+  });
+});
+
+describe("PaneSheet danger zone separation and compact touch targets (Issue #214)", () => {
+  const nav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+
+  it("separates primary actions from destructive actions into a Danger zone section with danger-tinted triggers and omits it for remote panes", async () => {
+    const stylesPath = "../client/ui/styles.js";
+    const { paletteFor, useStyles: makeStyles } = (await import(stylesPath)) as {
+      paletteFor: (t: typeof theme) => { dangerTint: string; statusDanger: string };
+      useStyles: (t: typeof theme, compact: boolean) => Record<string, Record<string, unknown>>;
+    };
+    const wideStyles = makeStyles(theme, false);
+    const palette = paletteFor(theme);
+
+    const item = flatItem(
+      piAgent("hc:t1", {
+        attach: { command: "hc", args: ["attach", "t1"] },
+        attachCommand: "",
+        paseoAgentId: "chat-1",
+        duplicateChatIds: ["chat-old"],
+      }),
+    );
+    const tree = await renderPaneSheet({ item, navigation: nav, styles: wideStyles });
+
+    // Top-level primary actions container has Open chat, Open in terminal, and Archive duplicate — never Restart or Close pane.
+    const dangerContainer = collectElements(
+      tree,
+      (el) =>
+        el.type === "View" &&
+        collectElements(el, (child) => child.type === "Text" && child.props?.accessibilityRole === "header" && textContent(child) === "DANGER ZONE").length === 1 &&
+        typeof (el.props?.style as Record<string, unknown> | undefined)?.borderTopWidth === "number",
+    )[0];
+    expect(dangerContainer).toBeDefined();
+    expect(dangerContainer!.props?.style).toMatchObject({
+      borderTopWidth: 1,
+      borderTopColor: palette.dangerTint,
+    });
+
+    const dangerButtons = collectElements(dangerContainer, (el) => el.type === Button);
+    expect(dangerButtons.map((b) => b.props?.label)).toEqual(["Restart agent", "Close pane"]);
+    // Danger triggers receive danger-tinted button styles derived from paletteFor(theme).
+    const restartStyles = dangerButtons[0]!.props?.styles as Record<string, Record<string, unknown>>;
+    const closeStyles = dangerButtons[1]!.props?.styles as Record<string, Record<string, unknown>>;
+    expect(restartStyles.secondary).toMatchObject({ backgroundColor: palette.dangerTint, borderColor: palette.dangerTint });
+    expect(restartStyles.secondaryText).toMatchObject({ color: palette.statusDanger });
+    expect(closeStyles.outline).toMatchObject({ borderColor: palette.statusDanger });
+    expect(closeStyles.secondaryText).toMatchObject({ color: palette.statusDanger });
+
+    // Primary action container stays separate from the danger zone and uses standard styles.
+    const actionContainers = collectElements(tree, (el) => el.type === "View" && el.props?.style === wideStyles.actions);
+    expect(actionContainers).toHaveLength(2);
+    expect(collectElements(actionContainers[0], (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+      "Open chat",
+      "Open in terminal",
+      "Archive 1 duplicate chat",
+    ]);
+    expect(collectElements(actionContainers[1], (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+      "Restart agent",
+      "Close pane",
+    ]);
+
+    // Clicking Close pane renders the confirmation banner inside the danger zone.
+    (dangerButtons[1]!.props!.onPress as () => void)();
+    const confirmTree = await renderPaneSheet({ item, navigation: nav, styles: wideStyles });
+    const confirmDangerZone = collectElements(
+      confirmTree,
+      (el) =>
+        el.type === "View" &&
+        typeof (el.props?.style as Record<string, unknown> | undefined)?.borderTopWidth === "number" &&
+        textContent(el).includes("DANGER ZONE"),
+    )[0];
+    expect(confirmDangerZone).toBeDefined();
+    expect(
+      collectElements(confirmDangerZone, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close Pi session?"),
+    ).toHaveLength(1);
+
+    // Remote panes (no restart, no close) omit the Danger zone completely.
+    resetHooks();
+    const remoteItem = flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "" }));
+    const remoteTree = await renderPaneSheet({ item: remoteItem, navigation: nav, styles: wideStyles });
+    expect(textContent(remoteTree)).not.toContain("DANGER ZONE");
+  });
+
+  it("preserves full-width mobile button geometry (no horizontal danger-zone inset) and >= 44pt touch targets in compact mode", async () => {
+    const stylesPath = "../client/ui/styles.js";
+    const { HIT, useStyles: makeStyles } = (await import(stylesPath)) as {
+      HIT: number;
+      useStyles: (t: typeof theme, compact: boolean) => Record<string, Record<string, unknown>>;
+    };
+    const compactStyles = makeStyles(theme, true);
+
+    const item = flatItem(
+      piAgent("hc:t-mobile", {
+        attach: { command: "hc", args: ["attach", "t-mobile"] },
+        attachCommand: "",
+        paseoAgentId: "chat-mobile",
+      }),
+    );
+    const tree = await renderPaneSheet({ item, navigation: nav, styles: compactStyles });
+
+    // Danger zone container must not add horizontal padding/margin that would shrink 390px compact buttons below 390 - 64.
+    const dangerContainer = collectElements(
+      tree,
+      (el) =>
+        el.type === "View" &&
+        typeof (el.props?.style as Record<string, unknown> | undefined)?.borderTopWidth === "number" &&
+        textContent(el).includes("DANGER ZONE"),
+    )[0]!;
+    const dzStyle = dangerContainer.props?.style as Record<string, unknown>;
+    expect(dzStyle.paddingHorizontal).toBeUndefined();
+    expect(dzStyle.paddingLeft).toBeUndefined();
+    expect(dzStyle.paddingRight).toBeUndefined();
+    expect(dzStyle.padding).toBeUndefined();
+
+    // Both primary and danger action groups use compact full-width stacked `styles.actions`.
+    const actionContainers = collectElements(tree, (el) => el.type === "View" && el.props?.style === compactStyles.actions);
+    expect(actionContainers).toHaveLength(2);
+    expect(compactStyles.actions).toMatchObject({ flexDirection: "column", flexWrap: "nowrap", alignItems: "stretch" });
+
+    // Every button's box style (including danger-tinted overrides) keeps minHeight >= HIT (44pt) in compact mode.
+    const buttons = collectElements(tree, (el) => el.type === Button);
+    expect(buttons.length).toBeGreaterThanOrEqual(4);
+    for (const btn of buttons) {
+      const btnStyles = btn.props?.styles as Record<string, Record<string, unknown>>;
+      const kind = (btn.props?.kind as string | undefined) ?? "secondary";
+      expect(Number(btnStyles[kind]?.minHeight)).toBeGreaterThanOrEqual(HIT);
+    }
+
+    // ClosePaneSheet compact touch targets: Close/Cancel buttons and archive checkbox are all >= HIT (44pt).
+    resetHooks();
+    const { tree: closeTree } = await renderClosePaneSheet({ item, styles: compactStyles });
+    const closeCheckbox = collectElements(closeTree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
+    const checkboxStyleFn = closeCheckbox.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown> | false>;
+    const checkboxResolved = Object.assign({}, ...checkboxStyleFn({ pressed: false }).filter(Boolean));
+    expect(Number(checkboxResolved.minHeight)).toBeGreaterThanOrEqual(HIT);
+    for (const btn of collectElements(closeTree, (el) => el.type === Button)) {
+      const btnStyles = btn.props?.styles as Record<string, Record<string, unknown>>;
+      const kind = (btn.props?.kind as string | undefined) ?? "secondary";
+      expect(Number(btnStyles[kind]?.minHeight)).toBeGreaterThanOrEqual(HIT);
+    }
   });
 });
