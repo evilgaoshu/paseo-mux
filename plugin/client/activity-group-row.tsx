@@ -297,6 +297,7 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
           accessibilityLabel={stepA11yLabel}
           accessibilityHint={stepExpanded ? "Collapse step details" : "Expand step details"}
           accessibilityState={{ expanded: stepExpanded }}
+          aria-expanded={stepExpanded}
           hitSlop={STEP_HIT_SLOP}
           onPress={() => toggleStep(step.id)}
           style={({ pressed, hovered, focused }: WebPressableState) => [
@@ -326,6 +327,7 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
         accessibilityLabel={accessibilityLabel}
         accessibilityHint={hasExpandedContent ? (expanded ? "Collapse activity steps" : "Expand activity steps") : undefined}
         accessibilityState={{ expanded, disabled: !hasExpandedContent }}
+        aria-expanded={expanded}
         disabled={!hasExpandedContent}
         hitSlop={HEADER_HIT_SLOP}
         onPress={toggleGroup}

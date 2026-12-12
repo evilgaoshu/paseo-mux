@@ -173,6 +173,30 @@ const CODEX_UNBORDERED_PROMPT_RE = /^(?:\s*(›)|\s?(!))(.*)$/;
 const CODEX_PLACEHOLDER_RE =
   /^(?:improve documentation in @filename|explain this codebase|find and fix a bug in @filename|write tests for @filename|summarize recent commits|ask codex to do anything|implement \{feature\})\.?$/i;
 const CODEX_BASH_PLACEHOLDER_RE = /^run a local shell command\.?$/i;
+/** Unicode Braille Patterns (`U+2800–U+28FF`), used by Codex's startup particle splash animation. */
+const BRAILLE_CHAR_RE = /[\u2800-\u28ff]/g;
+
+function stripBraille(text: string): string {
+  return text.replace(BRAILLE_CHAR_RE, "");
+}
+
+/**
+ * True when a non-ANSI Codex composer contains ONLY a known static placeholder on its first line
+ * (after stripping Codex's startup Braille particle animation `U+2800–U+28FF`) and every
+ * subsequent line inside the composer has ONLY Braille characters and whitespace remaining.
+ *
+ * Intentionally strict: any real draft text (with or without Braille) or Braille-only draft
+ * without a known placeholder returns `false` so real user input is never overwritten.
+ */
+function isCodexPlaceholderWithOptionalBraille(
+  firstLineText: string,
+  subsequentLines: readonly string[],
+): boolean {
+  if (!CODEX_PLACEHOLDER_RE.test(stripBraille(firstLineText).trim())) {
+    return false;
+  }
+  return subsequentLines.every((line) => stripBraille(line).trim() === "");
+}
 const CODEX_EXPLICIT_FOOTER_RE =
   /^(?:(?!\s*[›!]).)*(?:\?\s*for\s+shortcuts\b|\b\d+%\s*(?:context\s+)?left\b|\btab\s+to\s+queue\b|\bctrl\+[a-z]\b|\benter\s+to\s+steer\b|\brun\s+a\s+local\s+shell\s+command\b|\b(?:workspace-write|danger-full-access|full\s+access|read-only|on-request|auto-edit)\b|\bcontext\s+left\b|\btokens\s+used\b)/i;
 /**
@@ -575,6 +599,10 @@ interface ExtractedPrompt {
   /** True when ANSI SGR was present and all visible text in the box was dim/muted-gray (i.e. placeholder). */
   allTextDim: boolean;
   lineCount: number;
+  /** Plain stripped text on the first prompt line (after the prompt glyph). */
+  firstLineText: string;
+  /** Plain stripped text of every line inside the box after the first prompt line. */
+  subsequentLines: readonly string[];
 }
 
 function extractPromptFromBox(
@@ -590,9 +618,11 @@ function extractPromptFromBox(
   const glyph = firstMatch[1]!;
   const firstText = stripPromptLineCursors(firstMatch[2]!);
   const parts: string[] = [];
+  const subsequentLines: string[] = [];
   if (firstText.length > 0) parts.push(firstText);
   for (let i = firstIdx + 1; i < box.interior.length; i++) {
     const cleaned = stripLineCursors(box.interior[i]!).trim();
+    subsequentLines.push(cleaned);
     if (cleaned.length > 0) parts.push(cleaned);
   }
   const plainJoined = parts.join("\n");
@@ -604,6 +634,8 @@ function extractPromptFromBox(
       nonDimText: plainJoined,
       allTextDim: false,
       lineCount: parts.length,
+      firstLineText: firstText,
+      subsequentLines,
     };
   }
 
@@ -630,6 +662,8 @@ function extractPromptFromBox(
     nonDimText: nonDimJoined,
     allTextDim: plainJoined.length > 0 && nonDimJoined.length === 0 && sawAnyDim,
     lineCount: nonDimParts.length || parts.length,
+    firstLineText: firstText,
+    subsequentLines,
   };
 }
 
@@ -1087,8 +1121,9 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   const firstNonDim = firstAnsi ? stripPromptLineCursors(firstAnsi.nonDim) : rawFirstText;
   const firstLineIsDimPlaceholder =
     hasAnsiSgr && rawFirstText.length > 0 && firstNonDim.length === 0 && (firstAnsi?.hadDimChars ?? false);
-  const firstLineIsStaticPlaceholder = !hasAnsiSgr && glyph === "›" && CODEX_PLACEHOLDER_RE.test(rawFirstText);
-  const firstText = firstLineIsDimPlaceholder || firstLineIsStaticPlaceholder ? "" : firstNonDim;
+  const firstLineMatchesStaticPlaceholder =
+    !hasAnsiSgr && glyph === "›" && CODEX_PLACEHOLDER_RE.test(stripBraille(rawFirstText).trim());
+  const firstTextForScan = firstLineIsDimPlaceholder || firstLineMatchesStaticPlaceholder ? "" : firstNonDim;
 
   const afterLines = lines.slice(promptIdx + 1);
   const afterRawLines = rawLines.slice(promptIdx + 1);
@@ -1111,7 +1146,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   let belowOverlay: CompletionMenuKind | null = null;
   let completionStartIdx = middleLines.length;
 
-  let runningBoxText = firstText;
+  let runningBoxText = firstTextForScan;
   for (let i = 0; i < middleLines.length; i++) {
     const line = stripLineCursors(middleLines[i]!);
     const trimmed = line.trim();
@@ -1130,13 +1165,23 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
     return { kind: "unknown" };
   }
 
+  const composerMiddleLines = middleLines.slice(0, completionStartIdx).map((l) => stripLineCursors(l));
+  const firstLineIsExactStaticPlaceholder = !hasAnsiSgr && glyph === "›" && CODEX_PLACEHOLDER_RE.test(rawFirstText);
+  const firstLineIsBrailleStaticPlaceholder =
+    !hasAnsiSgr &&
+    glyph === "›" &&
+    !firstLineIsExactStaticPlaceholder &&
+    isCodexPlaceholderWithOptionalBraille(rawFirstText, composerMiddleLines);
+  const firstLineIsStaticPlaceholder = firstLineIsExactStaticPlaceholder || firstLineIsBrailleStaticPlaceholder;
   const isFirstLinePlaceholder = firstLineIsDimPlaceholder || firstLineIsStaticPlaceholder;
+  const firstText = isFirstLinePlaceholder ? "" : firstNonDim;
 
   // Collect all draft lines between the composer and any popup/footer (preserving multi-paragraph drafts).
-  // A placeholder line never has continuation draft lines beneath it.
+  // A verified placeholder line (with at most Braille startup-animation particles beneath it on non-ANSI
+  // screens) never has continuation draft lines.
   const draftParts: string[] = [];
   const plainParts: string[] = [];
-  if (rawFirstText.length > 0) plainParts.push(rawFirstText);
+  if (!firstLineIsStaticPlaceholder && rawFirstText.length > 0) plainParts.push(rawFirstText);
   if (firstText.length > 0) draftParts.push(firstText);
   let sawAnyDim = firstAnsi?.hadDimChars ?? false;
 
@@ -1177,6 +1222,8 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
     nonDimText: joinedText,
     allTextDim: joinedPlain.length > 0 && joinedText.length === 0 && sawAnyDim,
     lineCount: draftParts.length || plainParts.length,
+    firstLineText: rawFirstText,
+    subsequentLines: composerMiddleLines,
   };
   const classified = classifyPromptText(
     promptSummary,
@@ -1227,12 +1274,18 @@ function parseCodexInputBox(screen: NormalizedScreen, options: ParseInputBoxOpti
       return { kind: "bash_mode", text: bashText };
     }
 
-    const classified = classifyPromptText(
-      prompt,
-      screen.hasAnsiSgr,
-      (text) => CODEX_PLACEHOLDER_RE.test(text),
-      options,
-    );
+    const isStaticBraillePlaceholder =
+      !screen.hasAnsiSgr &&
+      prompt.glyph === "›" &&
+      isCodexPlaceholderWithOptionalBraille(prompt.firstLineText, prompt.subsequentLines);
+    const classified = isStaticBraillePlaceholder
+      ? ({ kind: "empty" } as const)
+      : classifyPromptText(
+          prompt,
+          screen.hasAnsiSgr,
+          (text) => CODEX_PLACEHOLDER_RE.test(text),
+          options,
+        );
     const effectiveText =
       classified.kind === "draft" ? classified.text : classified.kind === "unknown" ? prompt.text : "";
 

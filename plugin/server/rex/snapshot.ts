@@ -33,11 +33,34 @@ import {
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { InspectedRexBlock, RexBlockEventPatchResult } from "./session-resolve.js";
 
+export interface RexBlockInspectOptions {
+  /** True for live validation/write checks: never preserve stale state, throw on probe failure. */
+  live?: boolean;
+  /** Previous known block inspect state for overview/observer fallback on transient probe failure. */
+  prevState?: RexBlockInspectState;
+  /** Prior host-level consecutive failure count coordinated with `MAX_REMOTE_STALE_FAILURES`. */
+  hostFailures?: number;
+}
+
 /** Inspects one block into its pane, agent, process info, and raw inspect state (`RexInspector.inspectBlock`). */
 export type RexBlockInspectFn = (
   block: RawRexBlock,
   options: RequestOptions,
-) => Promise<InspectedRexBlock>;
+  inspectOptions?: RexBlockInspectOptions,
+) => Promise<InspectedRexBlock | null>;
+
+function markHostSnapshotStale(snap: HostSnapshot, fetchedAt?: number): HostSnapshot {
+  const panes = snap.panes.map((p) => (p.stale ? p : { ...p, stale: true }));
+  const agents = snap.agents.map((a) => (a.stale ? a : { ...a, stale: true }));
+  return {
+    ...snap,
+    panes,
+    agents,
+    stale: true,
+    lastFreshAt: snap.lastFreshAt ?? snap.fetchedAt,
+    ...(fetchedAt !== undefined ? { fetchedAt } : {}),
+  };
+}
 
 export type RexBlockRefreshInspectFn = (
   block: RawRexBlock,
@@ -103,7 +126,7 @@ export class RexHostSnapshots {
     if (!cache) {
       cache = new SnapshotCache<HostSnapshot>({
         ttlMs: key ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs,
-        now: () => Date.now(),
+        now: () => this.config.now(),
         abortMessage: REX_ABORT_MESSAGE,
         canStore: () => !this.scope.disposed,
       });
@@ -112,9 +135,47 @@ export class RexHostSnapshots {
     return cache;
   }
 
+  private isUsableRemoteStaleSnapshot(host: string, snap: HostSnapshot): boolean {
+    if (this.config.remoteCacheTtlMs <= 0) return false;
+    const failures = this.remoteFailureCount.get(host) ?? 0;
+    if (failures >= MAX_REMOTE_STALE_FAILURES) return false;
+    const maxAge = this.config.remoteMaxStaleMs;
+    if (maxAge <= 0) return false;
+    const origin = snap.lastFreshAt ?? snap.fetchedAt;
+    if (origin <= 0) return false;
+    const age = this.config.now() - origin;
+    return age >= 0 && age < maxAge;
+  }
+
   /** A host's (`""` = local) cached snapshot if it is still within that host's TTL. */
   freshHostSnapshot(key: string): HostSnapshot | null {
     return this.hosts.get(key)?.fresh() ?? null;
+  }
+
+  /**
+   * Cached snapshot for overview / dedup read-only probes (`cached: true`).
+   * - Returns the fresh snapshot when within TTL (bounded by max stale age/failures if failure-backed).
+   * - For a remote host whose TTL has expired, returns the known stale snapshot while triggering a
+   *   background refresh as long as it stays within `MAX_REMOTE_STALE_FAILURES` and `remoteMaxStaleMs`.
+   * - Never used by live validation/write paths (`cached: false` / omitted).
+   */
+  cachedHostSnapshotForOverview(host: string | null): HostSnapshot | null {
+    const key = host ?? "";
+    const cache = this.hosts.get(key);
+    if (!cache) return null;
+    const fresh = cache.fresh();
+    if (fresh) {
+      if (!fresh.stale || host === null) return fresh;
+      return this.isUsableRemoteStaleSnapshot(host, fresh) ? fresh : null;
+    }
+    if (host !== null) {
+      const stale = cache.peek();
+      if (stale && this.isUsableRemoteStaleSnapshot(host, stale)) {
+        void this.startRemoteHostFetch(host);
+        return stale;
+      }
+    }
+    return null;
   }
 
   /** Every cached remote host snapshot, fresh or stale. */
@@ -261,32 +322,50 @@ export class RexHostSnapshots {
       agents,
       processByPaneId,
       blockStateByPaneId,
-      fetchedAt: Date.now(),
+      fetchedAt: this.config.now(),
     };
   }
 
   startRemoteHostFetch(host: string): Promise<HostSnapshot> {
     if (this.scope.disposed) return Promise.resolve(emptyHostSnapshot(host));
     const cache = this.hostCache(host);
-    // A remote fetch never rejects: a failure resolves to the stale snapshot (until MAX_REMOTE_STALE_FAILURES) or an
-    // empty one. The cache stores whichever it resolves to, unless the host was written to (or the client disposed)
-    // since the fetch started, or a fetch that started later has stored already: the fallback re-stamps `fetchedAt`,
-    // but the cache orders stores by start order, so it can never replace a newer snapshot.
+    // A remote fetch never rejects: a failure resolves to the stale snapshot (until MAX_REMOTE_STALE_FAILURES
+    // or remoteMaxStaleMs) or an empty one. The cache stores whichever it resolves to, unless the host was
+    // written to (or the client disposed) since the fetch started, or a fetch that started later has stored
+    // already: the fallback re-stamps `fetchedAt` for backoff while preserving `lastFreshAt` for age checks.
     return cache.join(() => {
       const generation = cache.generation;
       const current = () => !this.scope.disposed && cache.generation === generation;
       return this.fetchHostSnapshot(host, { signal: this.scope.signal }, { throwOnRemoteError: true })
         .then((snap) => {
-          if (current()) this.remoteFailureCount.delete(host);
+          if (current()) {
+            let maxBlockFailures = 0;
+            for (const state of snap.blockStateByPaneId.values()) {
+              if (state.stale) {
+                maxBlockFailures = Math.max(maxBlockFailures, state.consecutiveFailures ?? 1);
+              }
+            }
+            if (maxBlockFailures > 0) {
+              this.remoteFailureCount.set(host, maxBlockFailures);
+            } else {
+              this.remoteFailureCount.delete(host);
+            }
+          }
           return snap;
         })
         .catch((): HostSnapshot => {
-          if (!current()) return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
+          const nowMs = this.config.now();
+          if (!current()) return { ...emptyHostSnapshot(host), fetchedAt: nowMs, lastFreshAt: 0 };
           const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
           this.remoteFailureCount.set(host, failures);
           const prev = cache.peek();
-          if (prev && failures < MAX_REMOTE_STALE_FAILURES) return { ...prev, fetchedAt: Date.now() };
-          return { ...emptyHostSnapshot(host), fetchedAt: Date.now() };
+          const origin = prev ? (prev.lastFreshAt ?? prev.fetchedAt) : 0;
+          const age = origin > 0 ? nowMs - origin : Number.POSITIVE_INFINITY;
+          const withinAge = this.config.remoteMaxStaleMs > 0 && age >= 0 && age < this.config.remoteMaxStaleMs;
+          if (prev && failures < MAX_REMOTE_STALE_FAILURES && withinAge) {
+            return markHostSnapshotStale(prev, nowMs);
+          }
+          return { ...emptyHostSnapshot(host), fetchedAt: nowMs, lastFreshAt: 0 };
         });
     });
   }
@@ -298,14 +377,19 @@ export class RexHostSnapshots {
     }
     const cache = this.hostCache(host ?? "");
     const fresh = cache.fresh();
-    if (fresh) return fresh;
+    if (fresh) {
+      if (!fresh.stale || host === null) return fresh;
+      if (this.isUsableRemoteStaleSnapshot(host, fresh)) return fresh;
+      return emptyHostSnapshot(host);
+    }
 
     if (host !== null) {
       const cached = cache.peek();
       const promise = this.startRemoteHostFetch(host);
-      // Warm cache: stale-while-revalidate immediately so remote SSH latency never stalls overview polls.
-      if (cached && this.config.remoteCacheTtlMs > 0) {
-        return cached;
+      // Warm cache: stale-while-revalidate immediately (within max stale age/failure bound) so remote SSH
+      // latency never stalls overview polls, marking rows stale so they never trigger notifications or unseen dots.
+      if (cached && this.isUsableRemoteStaleSnapshot(host, cached)) {
+        return markHostSnapshotStale(cached);
       }
       if (this.config.remoteColdWaitMs <= 0) {
         return emptyHostSnapshot(host);
@@ -362,7 +446,7 @@ export class RexHostSnapshots {
       return Promise.reject(this.scope.abortError(REX_ABORT_MESSAGE, effective));
     }
     return this.hostCache(host).bypass(
-      () => this.fetchHostSnapshot(host, { signal: effective }),
+      () => this.fetchHostSnapshot(host, { signal: effective }, { throwOnRemoteError: true }),
       effective,
     );
   }
@@ -418,7 +502,9 @@ export class RexHostSnapshots {
       agents,
       processByPaneId,
       blockStateByPaneId,
-      fetchedAt: Date.now(),
+      fetchedAt: this.config.now(),
+      lastFreshAt: this.config.now(),
+      stale: false,
     };
   }
 
@@ -434,7 +520,9 @@ export class RexHostSnapshots {
       agents: snap.agents.filter((a) => a.pane_id !== paneId),
       processByPaneId,
       blockStateByPaneId,
-      fetchedAt: Date.now(),
+      fetchedAt: this.config.now(),
+      lastFreshAt: this.config.now(),
+      stale: false,
     };
   }
 
@@ -620,7 +708,7 @@ export class RexHostSnapshots {
   async fetchHostSnapshot(
     host: string | null,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean } = {},
+    behavior: { throwOnRemoteError?: boolean; live?: boolean } = {},
   ): Promise<HostSnapshot> {
     const hostKey = host ?? "";
     const generation = this.generationOf(hostKey);
@@ -636,31 +724,62 @@ export class RexHostSnapshots {
       blocks.push(...layout.blocks);
     }
 
+    const cachedSnap = this.hosts.get(hostKey)?.peek() ?? null;
+    const observedSnap = this.observedState.get(hostKey) ?? null;
+    const prevSnap = behavior.live
+      ? undefined
+      : cachedSnap && observedSnap
+        ? (observedSnap.fetchedAt >= cachedSnap.fetchedAt ? observedSnap : cachedSnap)
+        : (observedSnap ?? cachedSnap ?? undefined);
+    const hostFailures = host ? (this.remoteFailureCount.get(host) ?? 0) : 0;
+
     const inspected = await mapConcurrent(blocks, host ? 2 : 8, async (block) => {
       if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
-      return this.inspectBlock(block, options);
+      const paneId = toRexPaneId(block.id, block.host);
+      return this.inspectBlock(block, options, {
+        live: Boolean(behavior.live),
+        prevState: prevSnap?.blockStateByPaneId.get(paneId),
+        hostFailures,
+      });
     });
 
+    const liveBlocks: RawRexBlock[] = [];
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
     const blockStateByPaneId = new Map<string, RexBlockInspectState>();
     for (const item of inspected) {
+      if (!item) continue;
+      liveBlocks.push(item.state.block);
       panes.push(item.pane);
       if (item.agent) agents.push(item.agent);
       processByPaneId.set(item.pane.pane_id, item.proc);
       blockStateByPaneId.set(item.pane.pane_id, item.state);
     }
+    const nowMs = this.config.now();
+    const allBlocksStale = panes.length > 0 && panes.every((p) => p.stale);
+    let lastFreshAt = nowMs;
+    if (allBlocksStale) {
+      let oldestOrigin = nowMs;
+      for (const state of blockStateByPaneId.values()) {
+        if (typeof state.lastFreshAt === "number" && state.lastFreshAt > 0) {
+          oldestOrigin = Math.min(oldestOrigin, state.lastFreshAt);
+        }
+      }
+      lastFreshAt = oldestOrigin;
+    }
     const snap: HostSnapshot = {
       host,
       sessions,
       windows,
-      blocks,
+      blocks: liveBlocks,
       panes,
       agents,
       processByPaneId,
       blockStateByPaneId,
-      fetchedAt: Date.now(),
+      fetchedAt: nowMs,
+      lastFreshAt,
+      ...(allBlocksStale ? { stale: true } : {}),
     };
     if (listingState.ok && this.generationOf(hostKey) === generation) {
       this.blocks.pruneHost(host, new Set(panes.map((p) => p.pane_id)));
@@ -678,7 +797,7 @@ export class RexHostSnapshots {
     }
     if (this.cachedRemoteHosts && this.config.hostListCacheTtlMs > 0) {
       // A negative age (the clock stepped back) is stale, like the host snapshots.
-      const age = Date.now() - this.cachedRemoteHosts.fetchedAt;
+      const age = this.config.now() - this.cachedRemoteHosts.fetchedAt;
       if (age >= 0 && age < this.config.hostListCacheTtlMs) return this.cachedRemoteHosts.hosts;
     }
     let promise = this.remoteHostsInFlight;
@@ -692,7 +811,7 @@ export class RexHostSnapshots {
           const hosts = parseRexHostsJson(stdout);
           this.pruneRemovedRemoteHosts(new Set(hosts));
           if (!this.scope.disposed && this.config.hostListCacheTtlMs > 0) {
-            this.cachedRemoteHosts = { hosts, fetchedAt: Date.now() };
+            this.cachedRemoteHosts = { hosts, fetchedAt: this.config.now() };
           }
           return hosts;
         } catch {

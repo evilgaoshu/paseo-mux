@@ -440,7 +440,9 @@ describe("SortSheet Paseo-native picker", () => {
     const radios = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
     expect(radios).toHaveLength(OVERVIEW_GROUP_OPTIONS.length);
     expect(radios[0]!.props?.accessibilityState).toEqual({ checked: true });
+    expect(radios[0]!.props?.["aria-checked"]).toBe(true);
     expect(radios[4]!.props?.accessibilityState).toEqual({ checked: false });
+    expect(radios[4]!.props?.["aria-checked"]).toBe(false);
     // Selected option renders a Lucide Check icon (not raw Unicode "✓"); unselected options omit it.
     const selectedChecks = collectElements(radios[0], (el) => el.type === "Icon" && el.props?.name === "Check");
     expect(selectedChecks).toHaveLength(1);

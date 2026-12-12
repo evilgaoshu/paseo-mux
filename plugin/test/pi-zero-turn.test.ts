@@ -1685,6 +1685,7 @@ describe("7. agent.provider_history.diverged root-cause guards", () => {
     expect(await reconnector.candidates(paseo as never, ["chat-readonly", "chat-active"])).toEqual({
       reconnected: [],
       skipped: ["chat-readonly", "chat-active"],
+      skipReasons: { "chat-readonly": "already_connected", "chat-active": "already_connected" },
     });
     expect(reloaded).toEqual([]);
 
@@ -1693,6 +1694,7 @@ describe("7. agent.provider_history.diverged root-cause guards", () => {
     expect(await reconnector.candidates(paseo as never, ["chat-readonly"])).toEqual({
       reconnected: [],
       skipped: ["chat-readonly"],
+      skipReasons: { "chat-readonly": "already_connected" },
     });
     expect(reloaded).toEqual([]);
 
@@ -1702,6 +1704,7 @@ describe("7. agent.provider_history.diverged root-cause guards", () => {
     expect(await reconnector.candidates(paseo as never, ["chat-readonly", "chat-active"], [], { force: true })).toEqual({
       reconnected: ["chat-readonly"],
       skipped: ["chat-active"],
+      skipReasons: { "chat-active": "already_connected" },
     });
     expect(reloaded).toEqual(["chat-readonly"]);
   });

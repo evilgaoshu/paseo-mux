@@ -1,24 +1,42 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxChatReadyRpc, muxChatReconnectRpc } from "../shared/rpc.js";
+import { muxChatReadyRpc, muxChatReconnectRpc, type ReconnectSkipReason } from "../shared/rpc.js";
 import { listPaneTargets } from "./backend/targets.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import type { ActiveBackend } from "./rpc-backend.js";
 import { liveChat, muxChats, paneProcesses, reconcileChats } from "./rpc-chats.js";
 import type { ManagementContext, ManagementDeps, PaseoApi } from "./rpc-context.js";
 
+export interface ReconnectResult {
+  reconnected: string[];
+  skipped: string[];
+  skipReasons?: Record<string, ReconnectSkipReason>;
+}
+
 /** Reloads bound Paseo chats so they reattach to their live panes, with a per-chat cooldown. */
 export interface Reconnector {
   /** Forgets cooldowns that elapsed, and (when given) those of chats no longer listed. */
   prune(liveChatIds?: ReadonlySet<string>): void;
+  /** Returns the reason a chat should be skipped right now, or `null` when eligible. */
+  skipReason(id: string, options?: { force?: boolean }): ReconnectSkipReason | null;
   shouldSkip(id: string, options?: { force?: boolean }): boolean;
   candidates(
     paseo: PaseoApi,
     candidateIds: readonly string[],
     initialSkipped?: readonly string[],
-    options?: { force?: boolean },
-  ): Promise<{ reconnected: string[]; skipped: string[] }>;
+    options?: { force?: boolean; initialSkipReasons?: Readonly<Record<string, ReconnectSkipReason>> },
+  ): Promise<ReconnectResult>;
   /** Forgets every cooldown (plugin shutdown). */
   clear(): void;
+}
+
+function buildReconnectResult(
+  reconnected: string[],
+  skipped: string[],
+  skipReasons: Record<string, ReconnectSkipReason>,
+): ReconnectResult {
+  return Object.keys(skipReasons).length > 0
+    ? { reconnected, skipped, skipReasons }
+    : { reconnected, skipped };
 }
 
 export function createReconnector({ deps, now, isStopped }: { deps: ManagementDeps; now: () => number; isStopped: () => boolean }): Reconnector {
@@ -43,31 +61,39 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
     return true;
   };
 
-  const shouldSkipReconnect = (id: string, options: { force?: boolean } = {}): boolean => {
+  const skipReasonFor = (id: string, options: { force?: boolean } = {}): ReconnectSkipReason | null => {
+    if (isStopped()) return "stopped";
     const sessions = deps.openSessions?.byAgentId(id) ?? [];
     // Frozen (`outcome === "readonly"`) sessions remain in `openSessions` until closed/reloaded.
     // Manual `force: true` reconnects may retry a frozen session, while non-forced background
     // auto-reconnect only wakes chats with no open session (preventing a 20s reload spin on
     // persistently frozen chats).
     const hasActiveSession = sessions.some((session) => session.state?.outcome !== "readonly");
-    const hasOpenReadonly = !options.force && sessions.length > 0;
-    if (isStopped() || hasActiveSession || hasOpenReadonly || reconnectInFlight.has(id)) return true;
+    if (hasActiveSession || (!options.force && sessions.length > 0)) return "already_connected";
+    if (reconnectInFlight.has(id)) return "in_flight";
     const last = reconnectLastAttempt.get(id);
-    return !options.force && last !== undefined && now() - last < reconnectCooldownMs;
+    if (!options.force && last !== undefined && now() - last < reconnectCooldownMs) return "cooldown";
+    return null;
   };
+
+  const shouldSkipReconnect = (id: string, options: { force?: boolean } = {}): boolean =>
+    skipReasonFor(id, options) !== null;
 
   const reconnectCandidates = async (
     paseo: PaseoApi,
     candidateIds: readonly string[],
     initialSkipped: readonly string[] = [],
-    options: { force?: boolean } = {},
-  ): Promise<{ reconnected: string[]; skipped: string[] }> => {
+    options: { force?: boolean; initialSkipReasons?: Readonly<Record<string, ReconnectSkipReason>> } = {},
+  ): Promise<ReconnectResult> => {
     pruneReconnectAttempts();
     const reconnected: string[] = [];
     const skipped: string[] = [...initialSkipped];
+    const skipReasons: Record<string, ReconnectSkipReason> = { ...(options.initialSkipReasons ?? {}) };
     for (const id of candidateIds) {
-      if (shouldSkipReconnect(id, options)) {
+      const reason = skipReasonFor(id, options);
+      if (reason !== null) {
         skipped.push(id);
+        skipReasons[id] = reason;
         continue;
       }
       reconnectInFlight.add(id);
@@ -75,18 +101,23 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
       try {
         const ok = await reloadPaseoAgent(paseo, id);
         if (ok) reconnected.push(id);
-        else skipped.push(id);
+        else {
+          skipped.push(id);
+          skipReasons[id] = "reload_failed";
+        }
       } catch {
         skipped.push(id);
+        skipReasons[id] = "reload_failed";
       } finally {
         reconnectInFlight.delete(id);
       }
     }
-    return { reconnected, skipped };
+    return buildReconnectResult(reconnected, skipped, skipReasons);
   };
 
   return {
     prune: pruneReconnectAttempts,
+    skipReason: skipReasonFor,
     shouldSkip: shouldSkipReconnect,
     candidates: reconnectCandidates,
     clear: () => reconnectLastAttempt.clear(),
@@ -101,11 +132,12 @@ export function registerChatReadyRpc(server: Pick<PluginServerContext, "handle">
 
 export function registerChatReconnectRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
   const { deps, resolver, reconnects } = ctx;
-  server.handle(muxChatReconnectRpc, async ({ agentId, force }, { paseo }) => {
+  server.handle(muxChatReconnectRpc, async ({ agentId, force }, { paseo }): Promise<ReconnectResult> => {
     if (agentId) {
       reconnects.prune();
-      if (reconnects.shouldSkip(agentId, { force })) {
-        return { reconnected: [], skipped: [agentId] };
+      const earlyReason = reconnects.skipReason(agentId, { force });
+      if (earlyReason !== null) {
+        return { reconnected: [], skipped: [agentId], skipReasons: { [agentId]: earlyReason } };
       }
     }
     const { backendMode } = await deps.readSettings();
@@ -114,7 +146,9 @@ export function registerChatReconnectRpc(server: Pick<PluginServerContext, "hand
       // Reconnect must never spawn the backend on its own.
       active = await ctx.backend.resolve(backendMode);
     } catch {
-      return { reconnected: [], skipped: agentId ? [agentId] : [] };
+      return agentId
+        ? { reconnected: [], skipped: [agentId], skipReasons: { [agentId]: "backend_unavailable" } }
+        : { reconnected: [], skipped: [] };
     }
     const [agents, chats] = await Promise.all([
       listPaneTargets(active.req, { includePlain: true }),
@@ -128,7 +162,7 @@ export function registerChatReconnectRpc(server: Pick<PluginServerContext, "hand
       // `muxChats` excludes archived (`archivedAt`) and non-`mux-*` chats; never unarchive.
       const chat = chats.find((candidate) => candidate.agentId === agentId);
       if (!chat || !liveChat(chat, live, resolver, processes)) {
-        return { reconnected: [], skipped: [agentId] };
+        return { reconnected: [], skipped: [agentId], skipReasons: { [agentId]: "pane_unavailable" } };
       }
       const result = await reconnects.candidates(paseo, [agentId], [], { force });
       if (result.reconnected.length > 0) ctx.notifyOverviewDirty();
@@ -138,11 +172,18 @@ export function registerChatReconnectRpc(server: Pick<PluginServerContext, "hand
     for (const entry of reconciled.values()) liveOwners.add(entry.owner.agentId);
     const candidateIds: string[] = [];
     const nonLiveSkipped: string[] = [];
+    const nonLiveSkipReasons: Record<string, ReconnectSkipReason> = {};
     for (const chat of chats) {
       if (liveOwners.has(chat.agentId)) candidateIds.push(chat.agentId);
-      else nonLiveSkipped.push(chat.agentId);
+      else {
+        nonLiveSkipped.push(chat.agentId);
+        nonLiveSkipReasons[chat.agentId] = "pane_unavailable";
+      }
     }
-    const result = await reconnects.candidates(paseo, candidateIds, nonLiveSkipped, { force });
+    const result = await reconnects.candidates(paseo, candidateIds, nonLiveSkipped, {
+      force,
+      initialSkipReasons: nonLiveSkipReasons,
+    });
     if (result.reconnected.length > 0) ctx.notifyOverviewDirty();
     return result;
   });
