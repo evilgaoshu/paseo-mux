@@ -8,7 +8,7 @@ import {
 } from "../backend/shell-quote.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { InterruptPaneOptions } from "../backend/pane-backend.js";
+import type { InterruptPaneOptions, SendTextOptions } from "../backend/pane-backend.js";
 import {
   PaneInterruptOutcomeSchema,
   type AgentInfo,
@@ -325,11 +325,17 @@ export class HerdrCoreAgents {
   async sendText(
     paneId: string,
     text: string,
-    options: RequestOptions = {},
+    options: SendTextOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (
+      options.expectedPid !== undefined &&
+      (!Number.isSafeInteger(options.expectedPid) || options.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
+    }
     if (!text) return { type: "ok" };
     if (bracketed) {
       const safeText = sanitizeBracketedText(text);
@@ -340,7 +346,19 @@ export class HerdrCoreAgents {
           "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
         );
       }
-      await this.rpc.sendFramedBracketedPaste(addr, safeText, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      let liveTerm: HcTerminal | undefined;
+      if (options.expectedPid !== undefined) {
+        const fetched = await this.fetchLiveTerminal(addr, options);
+        if (!fetched) {
+          throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
+        }
+        const liveProc = buildProcessInfo(fetched, null);
+        if (liveProc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+        liveTerm = fetched;
+      }
+      await this.rpc.sendFramedBracketedPaste(addr, safeText, DEFAULT_REQUEST_TIMEOUT_MS, options.signal, liveTerm);
     } else {
       if (DISALLOWED_CONTROL_CHAR_RE.test(text)) {
         throw new BackendError(
@@ -354,9 +372,27 @@ export class HerdrCoreAgents {
           "Literal pane text must not contain newlines; use bracketed paste or pane.send_keys",
         );
       }
+      let liveTerm: HcTerminal | undefined;
+      if (options.expectedPid !== undefined) {
+        const fetched = await this.fetchLiveTerminal(addr, options);
+        if (!fetched) {
+          throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
+        }
+        const liveProc = buildProcessInfo(fetched, null);
+        if (liveProc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+        liveTerm = fetched;
+      }
       // `terminal.keys` only accepts named/unshifted key names and rejects punctuation like `_` or `%`;
       // deliver literal UTF-8 bytes over the framed `terminal.attach` channel instead.
-      await this.rpc.sendFramedInput(addr, Buffer.from(text, "utf8"), DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      await this.rpc.sendFramedInput(
+        addr,
+        Buffer.from(text, "utf8"),
+        DEFAULT_REQUEST_TIMEOUT_MS,
+        options.signal,
+        liveTerm,
+      );
     }
     this.snapshots.invalidate();
     return { type: "ok" };

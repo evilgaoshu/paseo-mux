@@ -2263,4 +2263,125 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
       client.dispose();
     }
   });
+
+  it("enforces live expected_pid in pane.send_text (match, mismatch, read failure, finished/missing PID, and invalid_params write zero frames)", async () => {
+    let mode: "match" | "mismatch" | "missing-pid" | "finished" | "rpc-fail" = "match";
+    fake
+      .on("terminal.get", () => {
+        if (mode === "rpc-fail") {
+          throw { code: -32000, message: "terminal.get failed", data: { kind: "internal" } };
+        }
+        if (mode === "finished") {
+          return { address: "t6", cols: 160, rows: 48, state: "finished", labels: {} };
+        }
+        if (mode === "missing-pid") {
+          return { address: "t6", cols: 160, rows: 48, state: "live", labels: {} };
+        }
+        const fgPid = mode === "match" ? 7070 : 8080;
+        return {
+          address: "t6",
+          pid: 100,
+          cols: 160,
+          rows: 48,
+          state: "live",
+          labels: {},
+          foreground: { pid: fgPid, name: "claude", argv: ["claude"], cwd: "/repo" },
+        };
+      })
+      .on("terminal.attach", () => ({
+        channel: 9,
+        automatic_input: true,
+        resize_notifications: false,
+        terminal: { address: "t6", cols: 160, rows: 48, state: "live", labels: {} },
+      }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    try {
+      // 1. Matching live foreground PID writes cleanly (both bracketed and literal) with one terminal.get per call.
+      await client.request("pane.send_text", {
+        pane_id: "hc:t6",
+        text: "/tmp/img.png",
+        bracketed: true,
+        expected_pid: 7070,
+      });
+      await client.request("pane.send_text", {
+        pane_id: "hc:t6",
+        text: "hello",
+        bracketed: false,
+        expected_pid: 7070,
+      });
+      expect(fake.calls.filter((c) => c.method === "terminal.get")).toHaveLength(2);
+      expect(
+        fake.frames
+          .filter((f) => f.channel === 9 && f.kind === HC_FRAME_KIND.AUTOMATIC_INPUT)
+          .map((f) => f.payload.toString("utf8")),
+      ).toEqual(["\x1b[200~/tmp/img.png\x1b[201~", "hello"]);
+
+      const framesBefore = fake.frames.length;
+      const attachesBefore = fake.calls.filter((c) => c.method === "terminal.attach").length;
+
+      // 2. Mismatched live PID rejects with `process_changed` and writes zero frames.
+      mode = "mismatch";
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "hc:t6",
+          text: "/tmp/img2.png",
+          bracketed: true,
+          expected_pid: 7070,
+        }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "hc:t6",
+          text: "no-write",
+          bracketed: false,
+          expected_pid: 7070,
+        }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      expect(fake.frames.length).toBe(framesBefore);
+      expect(fake.calls.filter((c) => c.method === "terminal.attach").length).toBe(attachesBefore);
+
+      // 3. Missing foreground PID, finished terminal, and RPC failure all reject with zero frames written.
+      mode = "missing-pid";
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "hc:t6",
+          text: "/tmp/missing.png",
+          bracketed: true,
+          expected_pid: 7070,
+        }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+
+      mode = "finished";
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "hc:t6",
+          text: "/tmp/finished.png",
+          bracketed: true,
+          expected_pid: 7070,
+        }),
+      ).rejects.toMatchObject({ code: "pane_not_found" });
+
+      mode = "rpc-fail";
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "hc:t6",
+          text: "/tmp/fail.png",
+          bracketed: true,
+          expected_pid: 7070,
+        }),
+      ).rejects.toThrow("terminal.get failed");
+      expect(fake.frames.length).toBe(framesBefore);
+      expect(fake.calls.filter((c) => c.method === "terminal.attach").length).toBe(attachesBefore);
+
+      // 4. Invalid expected_pid rejects with `invalid_params` without writing frames.
+      mode = "match";
+      await expect(
+        client.sendText("hc:t6", "/tmp/bad.png", { expectedPid: 0 }, true),
+      ).rejects.toMatchObject({ code: "invalid_params" });
+      expect(fake.frames.length).toBe(framesBefore);
+    } finally {
+      client.dispose();
+    }
+  });
 });

@@ -418,6 +418,25 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
     expect(b.sendText).toHaveBeenLastCalledWith("p1", "", {}, false);
     await untypedDispatch(b, "test", "pane.send_text", { pane_id: "p1", text: 404, bracketed: true });
     expect(b.sendText).toHaveBeenLastCalledWith("p1", "404", {}, true);
+    await untypedDispatch(b, "test", "pane.send_text", {
+      pane_id: "p1",
+      text: "/tmp/a.png",
+      bracketed: true,
+      expected_pid: 4242,
+    });
+    expect(b.sendText).toHaveBeenLastCalledWith("p1", "/tmp/a.png", { expectedPid: 4242 }, true);
+    const sendTextCallsBeforeBadPid = vi.mocked(b.sendText).mock.calls.length;
+    for (const badPid of ["4242", 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      await expect(
+        untypedDispatch(b, "test", "pane.send_text", {
+          pane_id: "p1",
+          text: "/tmp/a.png",
+          bracketed: true,
+          expected_pid: badPid,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_params" });
+    }
+    expect(vi.mocked(b.sendText).mock.calls.length).toBe(sendTextCallsBeforeBadPid);
 
     await untypedDispatch(b, "test", "agent.list", { terminal_id: 55 });
     expect(b.agentList).toHaveBeenLastCalledWith({}, undefined);
