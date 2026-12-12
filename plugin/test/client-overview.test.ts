@@ -972,7 +972,6 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
         onChanged: vi.fn(),
         onMore: vi.fn(),
         onNew: vi.fn(),
-        onShowTerminals: vi.fn(),
       });
     };
 
@@ -1302,7 +1301,6 @@ describe("MuxOverviewScreen virtualized list", () => {
         onChanged: vi.fn(),
         onMore: vi.fn(),
         onNew: vi.fn(),
-        onShowTerminals: vi.fn(),
       });
       const badge = collectElements(rendered, (el) => el.type === Badge && el.props?.label === c.label)[0];
       expect(badge).toBeDefined();
@@ -1507,7 +1505,6 @@ describe("MuxOverviewScreen virtualized list", () => {
         onChanged: vi.fn(),
         onMore: vi.fn(),
         onNew,
-        onShowTerminals: vi.fn(),
       });
       return { tree, section, onNew };
     };

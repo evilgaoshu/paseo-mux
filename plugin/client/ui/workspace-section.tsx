@@ -1,5 +1,5 @@
 import { memo, useCallback } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
@@ -118,9 +118,9 @@ function remoteWorkspaceFootnote(
 /**
  * One overview section: dynamically headed by the active grouping dimension (project name + host/backend summary,
  * host badge, harness icon + name, backend badge, or activity bucket label), its panes as rows with non-redundant
- * row badges, optional hidden-terminals toggle, remote host footnote, and "+" when grouped by project.
+ * row badges, remote host footnote, and "+" when grouped by project.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onShowTerminals }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
@@ -135,10 +135,9 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   onMore(item: FlatAgent): void;
   onClosePane?(item: FlatAgent): void;
   onNew(workspaceId: string | null): void;
-  onShowTerminals(): void;
 }) {
   const copyText = useCopyText();
-  const { workspace, items, hiddenTerminals, remoteMachines, hosts } = section;
+  const { workspace, items, remoteMachines, hosts } = section;
   const groupBy = section.groupBy ?? "project";
   const title = section.title ?? workspaceText(workspace);
   const legacyBackend = backendOf({ backend: workspace.backend, workspaceId: workspace.id });
@@ -160,7 +159,6 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
       ? sectionBackends.length > 1
       : groupBy !== "backend" && (multiBackend || sectionBackends.length > 1);
   const hideRowHarness = groupBy === "agent" || compact;
-  const terminals = `${hiddenTerminals} ${hiddenTerminals === 1 ? "terminal" : "terminals"}`;
   const handleNew = useCallback(() => onNew(targetWorkspaceId), [onNew, targetWorkspaceId]);
   const handleCopySetup = useCallback(() => copyText(PASEO_MUX_INSTALL_COMMAND), [copyText]);
 
@@ -216,7 +214,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
         {showNew ? <IconButton glyph="+" label={`New in ${title}`} onPress={handleNew} styles={styles} /> : null}
       </View>
       <View style={styles.card}>
-        {items.length === 0 && hiddenTerminals === 0 ? (
+        {items.length === 0 ? (
           <View style={[styles.footnote, styles.row, { borderTopWidth: 0 }]}>
             <Text style={[styles.muted, styles.grow]}>No agents running here.</Text>
             {showNew ? <RowButton label="Open terminal" accessibilityLabel={`Open a terminal in ${title}`} onPress={handleNew} styles={styles} /> : null}
@@ -243,22 +241,8 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
             onClosePane={onClosePane}
           />
         ))}
-        {hiddenTerminals > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Show ${terminals}`}
-            onPress={onShowTerminals}
-            style={({ pressed }) => [
-              styles.footnoteButton,
-              items.length === 0 && { borderTopWidth: 0 },
-              pressed && styles.pressed,
-            ]}
-          >
-            <Text style={styles.small}>{`+ ${terminals} without an agent · Show`}</Text>
-          </Pressable>
-        ) : null}
         {footnote ? (
-          <View style={[styles.footnote, styles.wrap, items.length > 0 || hiddenTerminals > 0 ? null : { borderTopWidth: 0 }]}>
+          <View style={[styles.footnote, styles.wrap, items.length > 0 ? null : { borderTopWidth: 0 }]}>
             <Text style={[styles.small, styles.grow]}>{footnote.text}</Text>
             {footnote.showCopySetup ? (
               <RowButton label="Copy setup command" accessibilityLabel="Copy the Paseo setup command" onPress={handleCopySetup} styles={styles} />

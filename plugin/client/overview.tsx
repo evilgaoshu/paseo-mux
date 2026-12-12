@@ -82,7 +82,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const openClosePane = useCallback((item: FlatAgent) => setSheet({ kind: "close", item }), []);
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
-  const showTerminals = useCallback(() => setFilter("terminals"), []);
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
   // chips and visible sections only filter that, and `items` is the same flat list (in the overview's order).
@@ -192,10 +191,9 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
         onMore={openPane}
         onClosePane={openClosePane}
         onNew={openNew}
-        onShowTerminals={showTerminals}
       />
     ),
-    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, showTerminals],
+    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
