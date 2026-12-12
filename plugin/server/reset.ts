@@ -274,7 +274,7 @@ export async function resetAgentInPane(
       if (identityCheck && identityCheck.pid !== null && identityCheck.pid !== pid) {
         throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before reset; nothing was changed`);
       }
-      if (liveAgent && liveAgent.agent && liveAgent.agent !== kind) {
+      if (liveAgent?.agent && liveAgent.agent !== kind) {
         return null;
       }
       if (!liveAgent || (liveAgent.agent_status !== "idle" && liveAgent.agent_status !== "done")) {

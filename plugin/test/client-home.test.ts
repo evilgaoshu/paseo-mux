@@ -244,8 +244,8 @@ describe("bindMuxChat", () => {
 
 type EffectEntry = {
   deps: readonly unknown[] | undefined;
-  cleanup?: (() => void) | void;
-  effect: () => (() => void) | void;
+  cleanup?: (() => void) | undefined;
+  effect: () => (() => void) | undefined;
 };
 
 interface ComponentInstance {
@@ -506,7 +506,7 @@ vi.mock("react", async () => {
       }
       return prev.value as T;
     },
-    useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
+    useEffect: (effect: () => (() => void) | undefined, deps?: readonly unknown[]) => {
       const inst = activeInstance!;
       const idx = effectIdx++;
       const prev = inst.effects[idx];

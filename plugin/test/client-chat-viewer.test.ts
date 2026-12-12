@@ -4,8 +4,8 @@ import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 
 type EffectEntry = {
   deps: readonly unknown[] | undefined;
-  cleanup?: (() => void) | void;
-  effect: () => (() => void) | void;
+  cleanup?: (() => void) | undefined;
+  effect: () => (() => void) | undefined;
 };
 
 interface ComponentInstance {
@@ -173,7 +173,7 @@ vi.mock("react", async () => {
       if (!(idx in inst.refs)) inst.refs[idx] = { current: init };
       return inst.refs[idx] as { current: T };
     },
-    useEffect: (effect: () => (() => void) | void, deps?: readonly unknown[]) => {
+    useEffect: (effect: () => (() => void) | undefined, deps?: readonly unknown[]) => {
       const inst = activeInstance!;
       const idx = effectIdx++;
       const prev = inst.effects[idx];

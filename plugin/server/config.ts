@@ -250,8 +250,8 @@ export class ConfigController {
     try {
       if (session.isAborted) return fail("The conversation was closed", "closed");
       if (
-        (changes.providerOptions && Object.prototype.hasOwnProperty.call(changes.providerOptions, MUX_BACKEND_OPTION)) ||
-        (changes.settings && Object.prototype.hasOwnProperty.call(changes.settings, MUX_BACKEND_OPTION))
+        (changes.providerOptions && Object.hasOwn(changes.providerOptions, MUX_BACKEND_OPTION)) ||
+        (changes.settings && Object.hasOwn(changes.settings, MUX_BACKEND_OPTION))
       ) {
         return fail("The terminal backend cannot be changed after a session has opened", "unsupported");
       }

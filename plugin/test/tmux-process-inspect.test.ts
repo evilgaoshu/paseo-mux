@@ -170,3 +170,166 @@ describe("fresh inspection for pre-write checks (#154)", () => {
     expect((await live).foreground_processes[0]?.name).toBe("zsh");
   });
 });
+
+interface FakeSubtreeProc {
+  comm: string;
+  pgrp: number;
+  tpgid?: number;
+  argv: string[];
+  /** Children per thread ID (`tid -> child pids`). Defaults to main thread `{ [pid]: [] }`. */
+  threads?: Record<number, number[]>;
+  /** Optional errno to throw when reading `/proc/<pid>/task/<pid>/children`. */
+  childrenErrorCode?: string;
+}
+
+function fakeLinuxSubtreeProc(initial: Record<number, FakeSubtreeProc>) {
+  const procs = new Map(Object.entries(initial).map(([pid, p]) => [Number(pid), p]));
+  const counters = { readdirProc: 0, readdirTask: 0, statReads: 0, childrenReads: 0, ps: 0 };
+  let clock = 0;
+  const deps: Partial<ProcessInspectDeps> = {
+    platform: "linux",
+    now: () => clock,
+    readdir: async (path) => {
+      if (path === "/proc") {
+        counters.readdirProc += 1;
+        return [...procs.keys()].map(String).concat(["self", "sys"]);
+      }
+      const taskMatch = /^\/proc\/(\d+)\/task$/.exec(path);
+      if (taskMatch) {
+        const pid = Number(taskMatch[1]);
+        const proc = procs.get(pid);
+        if (!proc) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        counters.readdirTask += 1;
+        const tids = proc.threads ? Object.keys(proc.threads) : [String(pid)];
+        return tids;
+      }
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    },
+    readFile: async (path) => {
+      const mStat = /^\/proc\/(\d+)\/(stat|cmdline)$/.exec(path);
+      if (mStat) {
+        const pid = Number(mStat[1]);
+        const proc = procs.get(pid);
+        if (!proc) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        if (mStat[2] === "stat") {
+          counters.statReads += 1;
+          return stat(pid, proc.comm, proc.pgrp, proc.tpgid ?? -1);
+        }
+        return proc.argv.join("\0") + "\0";
+      }
+      const mChild = /^\/proc\/(\d+)\/task\/(\d+)\/children$/.exec(path);
+      if (mChild) {
+        const pid = Number(mChild[1]);
+        const tid = Number(mChild[2]);
+        const proc = procs.get(pid);
+        if (!proc) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        if (proc.childrenErrorCode) {
+          throw Object.assign(new Error(proc.childrenErrorCode), { code: proc.childrenErrorCode });
+        }
+        counters.childrenReads += 1;
+        const list = proc.threads ? (proc.threads[tid] ?? []) : [];
+        return list.join(" ");
+      }
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    },
+    readlink: async () => "/repo",
+    execFile: async () => {
+      counters.ps += 1;
+      return { stdout: "" };
+    },
+  };
+  return { procs, counters, deps, tick: (ms: number) => (clock += ms) };
+}
+
+describe("linux targeted /proc subtree probing (#154)", () => {
+  it("reads O(subtree) /proc entries instead of scanning 2000 unrelated PIDs, for both polling and { fresh: true }", async () => {
+    const initial: Record<number, FakeSubtreeProc> = {
+      100: { comm: "zsh", pgrp: 100, tpgid: 200, argv: ["-zsh"], threads: { 100: [200] } },
+      200: { comm: "claude (v2) )", pgrp: 200, tpgid: 200, argv: ["claude", "--resume", "abc"], threads: { 200: [201] } },
+      201: { comm: "node", pgrp: 200, tpgid: 200, argv: ["node", "worker.js"], threads: { 201: [] } },
+    };
+    for (let pid = 1000; pid < 3000; pid++) {
+      initial[pid] = { comm: `bg${pid}`, pgrp: pid, tpgid: -1, argv: [`bg${pid}`] };
+    }
+    const env = fakeLinuxSubtreeProc(initial);
+    const inspect = createTmuxProcessInspector(env.deps);
+
+    const polled = await inspect(seed("%1", 100));
+    expect(env.counters.readdirProc).toBe(0);
+    expect(env.counters.statReads).toBe(3); // only 100, 200, 201 (not 2000 background PIDs)
+    expect(polled.foreground_process_group_id).toBe(200);
+    expect(polled.foreground_processes.map((p) => ({ pid: p.pid, name: p.name }))).toEqual([
+      { pid: 200, name: "claude (v2) )" },
+      { pid: 201, name: "node" },
+    ]);
+
+    // When claude exits and shell takes foreground back, { fresh: true } immediately sees zsh in 1 stat read.
+    env.procs.delete(200);
+    env.procs.delete(201);
+    env.procs.get(100)!.tpgid = 100;
+    env.procs.get(100)!.threads = { 100: [] };
+    env.counters.statReads = 0;
+
+    const live = await inspect(seed("%1", 100), { fresh: true });
+    expect(env.counters.readdirProc).toBe(0);
+    expect(env.counters.statReads).toBe(1);
+    expect(live.foreground_process_group_id).toBe(100);
+    expect(live.foreground_processes.map((p) => p.name)).toEqual(["zsh"]);
+  });
+
+  it("discovers children spawned by non-main threads via /proc/<pid>/task/<tid>/children", async () => {
+    const env = fakeLinuxSubtreeProc({
+      100: { comm: "zsh", pgrp: 100, tpgid: 200, argv: ["-zsh"], threads: { 100: [200] } },
+      200: { comm: "claude", pgrp: 200, tpgid: 200, argv: ["claude"], threads: { 200: [], 205: [206] } },
+      206: { comm: "helper", pgrp: 200, tpgid: 200, argv: ["helper"], threads: { 206: [] } },
+    });
+    const inspect = createTmuxProcessInspector(env.deps);
+    const info = await inspect(seed("%1", 100));
+    expect(env.counters.readdirProc).toBe(0);
+    expect(info.foreground_processes.map((p) => p.pid)).toEqual([200, 206]);
+  });
+
+  it("handles exited foreground group leader: finds surviving child in subtree without /proc scan, and falls back when reparented", async () => {
+    // Case A: group leader 200 exited, surviving child 201 (pgrp 200) is still under pane shell 100.
+    const envDirect = fakeLinuxSubtreeProc({
+      100: { comm: "zsh", pgrp: 100, tpgid: 200, argv: ["-zsh"], threads: { 100: [201] } },
+      201: { comm: "claude", pgrp: 200, tpgid: 200, argv: ["claude"], threads: { 201: [] } },
+    });
+    const directInfo = await createTmuxProcessInspector(envDirect.deps)(seed("%1", 100));
+    expect(envDirect.counters.readdirProc).toBe(0);
+    expect(directInfo.foreground_process_group_id).toBe(200);
+    expect(directInfo.foreground_processes.map((p) => p.pid)).toEqual([201]);
+
+    // Case B: group leader 200 exited and surviving child 201 (pgrp 200) was reparented to init (PID 1).
+    const envOrphan = fakeLinuxSubtreeProc({
+      100: { comm: "zsh", pgrp: 100, tpgid: 200, argv: ["-zsh"], threads: { 100: [] } },
+      201: { comm: "claude", pgrp: 200, tpgid: 200, argv: ["claude"], threads: { 201: [] } },
+    });
+    const orphanInfo = await createTmuxProcessInspector(envOrphan.deps)(seed("%1", 100));
+    expect(envOrphan.counters.readdirProc).toBe(1); // fell back to full /proc scan
+    expect(orphanInfo.foreground_process_group_id).toBe(200);
+    expect(orphanInfo.foreground_processes.map((p) => p.pid)).toEqual([201]);
+  });
+
+  it("finds a reparented live group leader and its descendants via direct fgPgid seeding without /proc scan", async () => {
+    const env = fakeLinuxSubtreeProc({
+      100: { comm: "zsh", pgrp: 100, tpgid: 500, argv: ["-zsh"], threads: { 100: [] } },
+      500: { comm: "claude", pgrp: 500, tpgid: 500, argv: ["claude"], threads: { 500: [501] } },
+      501: { comm: "node", pgrp: 500, tpgid: 500, argv: ["node"], threads: { 501: [] } },
+    });
+    const info = await createTmuxProcessInspector(env.deps)(seed("%1", 100));
+    expect(env.counters.readdirProc).toBe(0);
+    expect(info.foreground_processes.map((p) => p.pid)).toEqual([500, 501]);
+  });
+
+  it("falls back to full /proc scan when a descendant's task/children fails with EACCES (e.g. sudo)", async () => {
+    const env = fakeLinuxSubtreeProc({
+      100: { comm: "zsh", pgrp: 100, tpgid: 200, argv: ["-zsh"], threads: { 100: [200] } },
+      200: { comm: "sudo", pgrp: 200, tpgid: 200, argv: ["sudo", "claude"], childrenErrorCode: "EACCES" },
+      201: { comm: "claude", pgrp: 200, tpgid: 200, argv: ["claude"] },
+    });
+    const info = await createTmuxProcessInspector(env.deps)(seed("%1", 100));
+    expect(env.counters.readdirProc).toBe(1);
+    expect(info.foreground_processes.map((p) => p.pid)).toEqual([200, 201]);
+  });
+});

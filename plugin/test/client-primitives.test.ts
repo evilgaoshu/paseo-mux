@@ -69,9 +69,7 @@ describe("Banner layout and tone icons", () => {
       Button: (props: Record<string, unknown>) => ElementNode;
     };
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const compactStyles = useStyles(THEME, true);
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const wideStyles = useStyles(THEME, false);
 
     // Compact horizontal notice geometry: 12-16px radius, no 3px left accent bar.
@@ -159,7 +157,6 @@ describe("Banner layout and tone icons", () => {
       Banner: (props: Record<string, unknown>) => ElementNode;
     };
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const styles = useStyles(THEME, false);
     const cases = [
       { tone: "danger", icon: "CircleAlert", tintKey: "bannerIconDanger" },
@@ -203,7 +200,6 @@ describe("Lucide Icon primitives (StatusGlyph, IconButton, SortDirectionIcon)", 
       StatusGlyph: (props: Record<string, unknown>) => ElementNode;
     };
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const styles = useStyles(THEME, false);
     const cases = [
       { status: "working", plain: false, expectedIcon: "Play", expectedColor: toneColor(THEME, "accent") },
@@ -240,7 +236,6 @@ describe("Lucide Icon primitives (StatusGlyph, IconButton, SortDirectionIcon)", 
       SortDirectionIcon: (props: Record<string, unknown>) => ElementNode;
     };
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const styles = useStyles(THEME, true);
     const moreBtn = IconButton({ icon: "Ellipsis", label: "More for Build", onPress: vi.fn(), styles });
     expect(moreBtn.type).toBe("Pressable");
@@ -281,7 +276,6 @@ describe("Lucide Icon primitives (StatusGlyph, IconButton, SortDirectionIcon)", 
       props: { name: "Search", size: 14, color: "#999" },
     });
 
-    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
     const styles = useStyles(THEME, false);
     type StyleFn = (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
 

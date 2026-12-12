@@ -280,7 +280,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
         return undefined;
       });
       if (closed || !listeners.size || st === undefined) return undefined;
-      const key = st && st.isFile()
+      const key = st?.isFile()
         ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
         : "missing";
       const missing = key === "missing";
@@ -660,7 +660,7 @@ function isRemotePane(pane: { paneId?: string; terminalId?: string } | undefined
 }
 
 function isBackendInstance(instanceId: string | undefined): boolean {
-  return Boolean(instanceId && instanceId.startsWith(BACKEND_INSTANCE_PREFIX));
+  return Boolean(instanceId?.startsWith(BACKEND_INSTANCE_PREFIX));
 }
 
 function stripAnsi(text: string): string {

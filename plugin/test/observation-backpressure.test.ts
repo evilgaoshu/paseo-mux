@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { MuxHarnessSession, type SessionDeps } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
 import { SocketBackendClient } from "./support/socket-backend-client.js";
-import { type BackendSubscription, type SubscriptionEventEnvelope } from "../server/backend/types.js";
+import type { BackendSubscription, SubscriptionEventEnvelope } from "../server/backend/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";

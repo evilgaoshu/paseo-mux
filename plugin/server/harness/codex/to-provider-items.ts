@@ -322,7 +322,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
     const trimmed = text.trim();
     for (const candidateTurn of [turn, turn - 1]) {
       const list = state.emittedMirrorsByTurn.get(candidateTurn);
-      if (!list || !list.length) continue;
+      if (!list?.length) continue;
       let writeIdx = 0;
       for (let i = 0; i < list.length; i++) {
         const ev = list[i]!;

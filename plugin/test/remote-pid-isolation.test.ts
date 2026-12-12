@@ -17,6 +17,7 @@ import { readHcPersistedResumeRef, resolveHcSessionRef, writeHcSessionHook } fro
 import { RestartError, restartAgent } from "../server/restart.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
+import type { z } from "zod";
 import { muxAgentRestartRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -179,7 +180,7 @@ describe("Issue #16: remote pane PID isolation", () => {
         },
       });
 
-      type Handler = (input: any, ctx: any) => Promise<any> | any;
+      type Handler = (input: unknown, ctx: unknown) => Promise<unknown> | unknown;
       const handlers = new Map<string, Handler>();
       registerSocketRpcs(
         { handle: ((contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); }) as never },
@@ -209,13 +210,8 @@ describe("Issue #16: remote pane PID isolation", () => {
       expect(killSpy).not.toHaveBeenCalled();
 
       // 2. mux.overview reports canRestart=false, inputReady=null, and skips local inputReachable/readFacts for remote panes
-      const overview = await handlers.get(muxOverviewRpc.name)!({}, { paseo });
-      const rows = overview.workspaces[0].tabs[0].agents as Array<{
-        terminalId: string;
-        canRestart: boolean;
-        inputReady: boolean | null;
-        model: string | null;
-      }>;
+      const overview = (await handlers.get(muxOverviewRpc.name)!({}, { paseo })) as z.infer<typeof muxOverviewRpc.output>;
+      const rows = overview.workspaces[0]!.tabs[0]!.agents;
       const byId = new Map(rows.map((r) => [r.terminalId, r]));
 
       expect(byId.get("hc:t1")).toMatchObject({ canRestart: true, inputReady: true, model: "local-model" });

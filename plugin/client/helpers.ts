@@ -708,8 +708,8 @@ export function compactHomePath(fullPath: string | undefined): string | null {
 
 /**
  * What the screen says about the Pi input companion, and the one button that fixes it. Nothing installs the companion
- * by itself, so a missing one is reported, but only while Pi agents are on screen (they're read-only without it), so
- * someone who doesn't use Pi is never nagged. The text names the file written, so pressing the button is informed consent.
+ * by itself, so a missing one is reported, but only while Pi agents are on screen (they run in degraded backend fallback
+ * without it), so someone who doesn't use Pi is never nagged. The text names the file written, so pressing the button is informed consent.
  */
 export function companionNotice(companion: CompanionStatus | undefined, piEnabled: boolean, hasPiAgents: boolean): CompanionNotice | null {
   if (!companion || !piEnabled || companion.state === "current") return null;
@@ -719,7 +719,7 @@ export function companionNotice(companion: CompanionStatus | undefined, piEnable
   switch (companion.state) {
     case "missing":
       return hasPiAgents
-        ? { ...meta, title: "Pi input companion not installed", text: `Without the Pi input companion, Pi panes fall back to degraded backend input (no terminal draft/dialog protection or live model switching) or stay read-only. Install copies it from this plugin to Pi's extensions folder${where}. ${after}`, action: "install", actionLabel: "Install companion" }
+        ? { ...meta, title: "Pi input companion not installed", text: `Without the Pi input companion, Pi panes fall back to degraded backend input (best-effort screen draft check only; no dialog protection, native abort, or live model switching). Install copies it from this plugin to Pi's extensions folder${where}. ${after}`, action: "install", actionLabel: "Install companion" }
         : null;
     case "outdated":
       return { ...meta, title: "The Pi input companion is outdated", text: `Update replaces the file${where} with this plugin's version. ${after}`, action: "install", actionLabel: "Update companion" };

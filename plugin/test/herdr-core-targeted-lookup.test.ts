@@ -3,7 +3,8 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentInfoResultSchema, AgentListResultSchema } from "../server/backend/protocol.js";
+import { createAgentProbeTable } from "../server/backend/agent-probes.js";
+import { AgentInfoResultSchema, AgentListResultSchema, AgentPromptedResultSchema } from "../server/backend/protocol.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS } from "../server/herdr-core/transport.js";
 
@@ -370,5 +371,123 @@ describe("HerdrCoreClient targeted lookup via terminal.get", () => {
     expect(invalidId.agents).toHaveLength(1);
     expect(srv.calls.filter((c) => c.method === "terminal.list")).toHaveLength(2);
     expect(srv.calls.filter((c) => c.method === "terminal.get")).toHaveLength(0);
+  });
+
+  it("agent.get by name or bare address only maps matching candidates (cold) and uses terminal.get (warm) for N=10 terminals (#154)", async () => {
+    const terms: Array<Record<string, unknown>> = Array.from({ length: 10 }, (_, i) =>
+      makeAgentTerm({
+        address: `t${i + 1}`,
+        pid: 1000 + i,
+        labels: { "herdr.space": "sp1", "herdr.tab": "tb1", "paseo.name": `agent-${i + 1}` },
+        foreground: { pid: 2000 + i, name: "claude", argv: ["claude"], cwd: "/repo" },
+      }),
+    );
+    const byAddr = new Map<string, Record<string, unknown>>(terms.map((t) => [String(t.address), t]));
+    const srv = await startMockHcServer((method, params) => {
+      if (method === "terminal.list") return { terminals: terms };
+      if (method === "terminal.get") {
+        const found = byAddr.get(String(params.terminal));
+        if (!found) throw { kind: "not_found", message: "not found" };
+        return found;
+      }
+      if (method === "terminal.send") return { turn: 5, started: true };
+      throw { kind: "unknown_method", message: method };
+    });
+
+    const probedPids: number[] = [];
+    const probes = createAgentProbeTable([
+      {
+        kind: "claude",
+        appHints: ["claude-code"],
+        isProcess: (proc) => proc.foreground_processes.some((p) => p.name === "claude"),
+        readPidSessionId: async (pid) => {
+          probedPids.push(pid);
+          return null;
+        },
+      },
+    ]);
+
+    const client = createHerdrCoreClient({
+      socketPath: srv.socketPath,
+      home: tmpdir(),
+      env: {},
+      probes,
+      snapshotCacheTtlMs: 60_000,
+    });
+    cleanups.push(() => client.dispose());
+
+    // Pre-aborted signal fails immediately with 0 RPC calls.
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(client.request("agent.get", { target: "agent-5" }, { signal: aborted.signal })).rejects.toMatchObject({
+      code: "aborted",
+    });
+    expect(srv.calls.filter((c) => c.method !== "hello")).toHaveLength(0);
+
+    // Cold cache name lookup: 1 terminal.list, 0 terminal.get, ONLY the 1 matching terminal mapped (not all 10).
+    probedPids.length = 0;
+    const coldByName = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "agent-5" }));
+    expect(coldByName.agent).toMatchObject({ pane_id: "hc:t5", name: "agent-5" });
+    expect(probedPids).toEqual([2004]);
+    expect(srv.calls.filter((c) => c.method === "terminal.list")).toHaveLength(1);
+    expect(srv.calls.filter((c) => c.method === "terminal.get")).toHaveLength(0);
+
+    // Cold cache bare address lookup: 1 terminal.list, 0 terminal.get, ONLY 1 terminal mapped.
+    probedPids.length = 0;
+    const coldByBareAddr = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "t5" }));
+    expect(coldByBareAddr.agent).toMatchObject({ pane_id: "hc:t5", name: "agent-5" });
+    expect(probedPids).toEqual([2004]);
+    expect(srv.calls.filter((c) => c.method === "terminal.list")).toHaveLength(2);
+    expect(srv.calls.filter((c) => c.method === "terminal.get")).toHaveLength(0);
+
+    // Populate snapshot cache via agent.list.
+    await client.request("agent.list", {});
+    const listsAfterWarm = srv.calls.filter((c) => c.method === "terminal.list").length;
+    const getsAfterWarm = srv.calls.filter((c) => c.method === "terminal.get").length;
+
+    // Live state on t5 changes to working after cache was warmed.
+    byAddr.set("t5", { ...byAddr.get("t5")!, status: { app: "claude-code", state: "working" } });
+
+    // Warm cache name lookup: 0 terminal.list, 1 terminal.get, 1 terminal mapped, returns LIVE status.
+    probedPids.length = 0;
+    const warmByName = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "agent-5" }));
+    expect(warmByName.agent).toMatchObject({ pane_id: "hc:t5", name: "agent-5", agent_status: "working" });
+    expect(probedPids).toEqual([2004]);
+    expect(srv.calls.filter((c) => c.method === "terminal.list")).toHaveLength(listsAfterWarm);
+    expect(srv.calls.filter((c) => c.method === "terminal.get")).toHaveLength(getsAfterWarm + 1);
+
+    // Pre-write guard: agent.prompt refuses working agent even though cached snapshot said idle.
+    await expect(
+      client.request("agent.prompt", { target: "agent-5", text: "should refuse while working" }),
+    ).rejects.toMatchObject({ code: "agent_not_ready" });
+
+    // Restore idle and verify expected_pid guard on name target.
+    byAddr.set("t5", { ...byAddr.get("t5")!, status: { app: "claude-code", state: "idle" } });
+    await expect(
+      client.request("agent.prompt", { target: "agent-5", text: "wrong pid", expected_pid: 9999 }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    const prompted = AgentPromptedResultSchema.parse(
+      await client.request("agent.prompt", { target: "agent-5", text: "right pid", expected_pid: 2004 }),
+    );
+    expect(prompted.agent.pane_id).toBe("hc:t5");
+
+    // Warm cache staleness fallback: agent-5 moves from t5 (now plain shell) to t6.
+    await client.request("agent.list", {}); // warm cache with agent-5 at t5
+    byAddr.set("t5", makeShellTerm({ address: "t5" }));
+    terms[4] = makeShellTerm({ address: "t5" });
+    const moved = makeAgentTerm({
+      address: "t6",
+      pid: 1005,
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1", "paseo.name": "agent-5" },
+      foreground: { pid: 2005, name: "claude", argv: ["claude"], cwd: "/repo" },
+    });
+    byAddr.set("t6", moved);
+    terms[5] = moved;
+
+    probedPids.length = 0;
+    const recovered = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "agent-5" }));
+    expect(recovered.agent).toMatchObject({ pane_id: "hc:t6", name: "agent-5" });
+    // t5 was a plain shell (no pid probe), only candidate t6 ran pid probe (not the other 8 terminals).
+    expect(probedPids).toEqual([2005]);
   });
 });

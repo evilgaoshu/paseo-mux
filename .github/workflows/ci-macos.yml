@@ -6,9 +6,9 @@ name: CI (macOS)
 # fs.watch behind the transcript fallback poll).
 #
 # Kept out of ci.yml on purpose: macOS runners can queue for an hour, and this
-# workflow is not a merge gate. Pull requests run it only when they touch the
-# paths below; every push to main and a nightly run cover the rest, since a
-# path list cannot catch every platform-dependent change.
+# workflow is not a merge gate. Pull requests run it whenever they touch server,
+# harness-extension, shared, script, config, or macOS-sensitive test files;
+# every push to main and a nightly run cover everything else.
 
 on:
   push:
@@ -19,37 +19,16 @@ on:
       - ".github/workflows/ci-macos.yml"
       - "plugin/package.json"
       - "plugin/package-lock.json"
+      - "plugin/tsconfig.json"
       - "plugin/vitest*.config.ts"
+      - "plugin/index.server.ts"
       - "plugin/scripts/**"
-      - "plugin/server/tmux/**"
-      - "plugin/server/shell.ts"
-      - "plugin/server/file-tail.ts"
-      - "plugin/server/stat-watch.ts"
-      - "plugin/server/backend/shell-quote.ts"
-      # Shared primitives the tmux backend runs on (and the merge its stream goes through): a change here reaches
-      # tmux behaviour without touching tmux/**.
-      - "plugin/server/backend/async.ts"
-      - "plugin/server/backend/dispose-scope.ts"
-      - "plugin/server/backend/snapshot-cache.ts"
-      - "plugin/server/backend/observer.ts"
-      - "plugin/server/backend/observer-hub.ts"
-      - "plugin/server/backend/process-*.ts"
-      - "plugin/server/backend/ps-table-cache.ts"
-      - "plugin/server/harness/process-identity.ts"
-      - "plugin/server/harness/prompt-guards.ts"
-      - "plugin/server/harness/tui-prompt.ts"
-      - "plugin/server/harness/*/paths.ts"
-      - "plugin/server/harness/pi/adapter.ts"
-      - "plugin/server/harness/pi/forks.ts"
-      - "plugin/server/harness/pi/input.ts"
-      - "plugin/server/harness/pi/session-path.ts"
-      - "plugin/server/harness/pi/companion-*.ts"
-      - "plugin/server/rex/transport.ts"
-      - "plugin/server/launch.ts"
-      - "plugin/server/restart.ts"
-      - "plugin/server/uninstall-cleanup*"
+      - "plugin/server/**"
+      - "plugin/harness-extension/**"
+      - "plugin/shared/**"
       - "plugin/test/tmux-smoke.integration.ts"
       - "plugin/test/setup-probes.ts"
+      - "plugin/test/pi-input.test.ts"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:

@@ -11,7 +11,7 @@ import {
 import type { HarnessAdapter, HarnessConfig, PaneObservation } from "./harness/types.js";
 import { createResolver, type AdapterResolver } from "./harness/resolve.js";
 import { checkBackendStatus } from "./backend/status.js";
-import { type SubscriptionDescriptor } from "./backend/types.js";
+import type { SubscriptionDescriptor } from "./backend/types.js";
 import { backendKindOfBackendId, isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { listPaneTargets } from "./backend/targets.js";
 import type { AgentInfo } from "./backend/protocol.js";

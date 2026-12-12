@@ -96,7 +96,7 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
   await connection.send({ type: "sessions", requestId: "list", cwd: "/work" });
   await vi.waitFor(() => expect(events.find((event) => event.type === "sessions")).toBeDefined());
   const listing = events.find((event) => event.type === "sessions");
-  if (!listing || listing.type !== "sessions") throw new Error("Missing session list");
+  if (listing?.type !== "sessions") throw new Error("Missing session list");
   expect(listing.sessions).toHaveLength(1);
   expect(listing.sessions[0].updatedAt).toBe(modifiedAt.toISOString());
   await connection.send({ type: "session.open", requestId: "open", sessionId: "local", config,
@@ -125,7 +125,7 @@ it("imports an active Pi chain and sends a prompt only to its bound idle pane", 
   expect(committed).toMatchObject({ item: { text: "Next", clientMessageId: "message-1" } });
   const persisted = events.find((event) => event.type === "session.persistence" &&
     Object.values((event.persistence.data as { submittedMessages: Record<string, string> }).submittedMessages).includes("message-1"));
-  if (!persisted || persisted.type !== "session.persistence") throw new Error("Missing native message correlation");
+  if (persisted?.type !== "session.persistence") throw new Error("Missing native message correlation");
   await connection.send({ type: "session.close", sessionId: "local", requestId: "close" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "request.completed" && event.requestId === "close")).toBe(true));
   await connection.send({ type: "session.open", requestId: "reopen", sessionId: "local", config,
@@ -307,7 +307,7 @@ it("Pi launch args pass model and thinking and never disable extensions (the com
 // --- P3.5A: configure capability, catalog and dispatch ---------------------------------------
 const catalogOf = (events: ProviderEvent[], requestId: string) => {
   const event = events.find((candidate) => candidate.type === "catalog" && candidate.requestId === requestId);
-  if (!event || event.type !== "catalog") throw new Error(`Missing catalog ${requestId}`);
+  if (event?.type !== "catalog") throw new Error(`Missing catalog ${requestId}`);
   return event.catalog;
 };
 

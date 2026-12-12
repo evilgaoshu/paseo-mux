@@ -5,7 +5,6 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
-import { createMuxProvider } from "../server/provider.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import type { SubscriptionDescriptor, SubscriptionEventEnvelope, BackendSubscription } from "../server/backend/types.js";

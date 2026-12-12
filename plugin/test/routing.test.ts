@@ -7,6 +7,7 @@ import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 import { FakeBackend } from "./fake-backend.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
+import type { z } from "zod";
 import { muxOverviewRpc } from "../shared/rpc.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderPersistence, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
@@ -63,7 +64,7 @@ async function connect(adapter: typeof specific): Promise<{ connection: Provider
 const sessionList = async (events: ProviderEvent[], requestId: string): Promise<string[]> => {
   await vi.waitFor(() => expect(events.some((event) => event.type === "sessions" && event.requestId === requestId)).toBe(true));
   const listing = events.find((event) => event.type === "sessions" && event.requestId === requestId);
-  if (!listing || listing.type !== "sessions") throw new Error(`Missing session list ${requestId}`);
+  if (listing?.type !== "sessions") throw new Error(`Missing session list ${requestId}`);
   return listing.sessions.map((summary) => (summary.persistence.data as { terminalId: string }).terminalId);
 };
 
@@ -120,8 +121,8 @@ it("enablePi hides and restores Pi routing without changing Generic routing", as
   ] });
   const harnesses = [piAdapter, genericAdapter];
   let piEnabled = false;
-  const handlers = new Map<string, (input: any, ctx: any) => Promise<any>>();
-  registerSocketRpcs({ handle: ((contract: { name: string }, handler: (input: any, ctx: any) => Promise<any>) => { handlers.set(contract.name, handler); }) as never }, {
+  const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+  registerSocketRpcs({ handle: ((contract: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => { handlers.set(contract.name, handler); }) as never }, {
     socketPath: fake.socketPath, readSettings: async () => ({ piEnabled, enabled: (adapterId: string) => piEnabled || adapterId !== "pi" }),
     connect: async () => ({ version: "0.9.3" }),
     harnesses,
@@ -131,7 +132,7 @@ it("enablePi hides and restores Pi routing without changing Generic routing", as
   });
   const overview = () => handlers.get(muxOverviewRpc.name)!({}, {
     paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
-  });
+  }) as Promise<z.infer<typeof muxOverviewRpc.output>>;
   const disabled = await overview();
   expect(disabled.piEnabled).toBe(false);
   const [piRow, genericRow] = disabled.workspaces[0].tabs[0].agents;

@@ -24,6 +24,8 @@ const PROC_SCAN_DEADLINE_MS = 2000;
 /** One `/proc` table serves every pane inspected within this window (a tmux poll inspects all panes at once). */
 const PROC_TABLE_TTL_MS = PS_TABLE_TTL_MS;
 const PROC_SCAN_CONCURRENCY = 64;
+/** Upper bound on processes visited by targeted `/proc/<pid>/task/<tid>/children` walking before falling back. */
+const MAX_SUBTREE_PROCS = 512;
 
 export interface TmuxPaneSeed {
   paneId: string;
@@ -101,6 +103,160 @@ function parseCmdline(raw: string): { argv: string[]; argv0: string | null; cmdl
   while (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
   if (!parts.length) return { argv: [], argv0: null, cmdline: null };
   return { argv: parts, argv0: parts[0] ?? null, cmdline: parts.join(" ") };
+}
+
+/** Parse whitespace-separated child PIDs from Linux `/proc/<pid>/task/<tid>/children`. */
+export function parseLinuxProcChildren(raw: string): number[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const pids: number[] = [];
+  for (const token of trimmed.split(/\s+/)) {
+    if (!/^\d+$/.test(token)) continue;
+    const pid = Number(token);
+    if (Number.isSafeInteger(pid) && pid > 0) pids.push(pid);
+  }
+  return pids;
+}
+
+function isMissingProcError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ESRCH";
+}
+
+interface LinuxChildrenResult {
+  children: number[];
+  /** True when permissions (`EACCES`/`EPERM`) or deadline prevented reading the full child list. */
+  incomplete: boolean;
+  /** True when `/proc/<pid>/task/<pid>/children` was missing (`ENOENT`/`ESRCH`). */
+  missing: boolean;
+}
+
+async function readLinuxProcessChildren(
+  pid: number,
+  deps: ProcessInspectDeps,
+  deadline: number,
+): Promise<LinuxChildrenResult> {
+  // Probe the main thread's `children` file first without calling `readdir`: on kernels without
+  // CONFIG_PROC_CHILDREN (or synthetic `/proc` fixtures without `task/*/children`), this fails
+  // immediately with zero `readdir` calls so the caller falls back cleanly to `scanProcTable`.
+  let mainRaw: string;
+  try {
+    mainRaw = await deps.readFile(`/proc/${pid}/task/${pid}/children`, "utf8");
+  } catch (err) {
+    if (isMissingProcError(err)) return { children: [], incomplete: false, missing: true };
+    return { children: [], incomplete: true, missing: false };
+  }
+  if (deps.now() > deadline) return { children: [], incomplete: true, missing: false };
+
+  const childPids = new Set<number>(parseLinuxProcChildren(mainRaw));
+  const mainTid = String(pid);
+  let tids: string[];
+  try {
+    tids = await deps.readdir(`/proc/${pid}/task`);
+  } catch (err) {
+    if (isMissingProcError(err)) return { children: [...childPids], incomplete: false, missing: false };
+    return { children: [], incomplete: true, missing: false };
+  }
+
+  const extraTids = tids.filter((tid) => tid !== mainTid && /^\d+$/.test(tid));
+  for (let i = 0; i < extraTids.length; i += PROC_SCAN_CONCURRENCY) {
+    if (deps.now() > deadline) return { children: [], incomplete: true, missing: false };
+    const batch = extraTids.slice(i, i + PROC_SCAN_CONCURRENCY);
+    let incomplete = false;
+    const results = await Promise.all(
+      batch.map(async (tid) => {
+        try {
+          return await deps.readFile(`/proc/${pid}/task/${tid}/children`, "utf8");
+        } catch (err) {
+          if (!isMissingProcError(err)) incomplete = true;
+          return "";
+        }
+      }),
+    );
+    if (incomplete) return { children: [], incomplete: true, missing: false };
+    for (const raw of results) {
+      for (const childPid of parseLinuxProcChildren(raw)) {
+        childPids.add(childPid);
+      }
+    }
+  }
+  return { children: [...childPids], incomplete: false, missing: false };
+}
+
+/**
+ * Targeted O(subtree) foreground-group probe on Linux: walks `/proc/<pid>/task/<tid>/children`
+ * starting from `panePid` (and directly seeds `fgPgid` in case the group leader was reparented),
+ * reading `/proc/<pid>/stat` only for processes in the pane's subtree instead of all host PIDs.
+ *
+ * Returns `null` whenever a full `/proc` scan fallback is needed:
+ * - `CONFIG_PROC_CHILDREN` is unavailable on the kernel (or in synthetic `/proc` fixtures)
+ * - permission errors (`EACCES`/`EPERM`) or deadline/size limits make the subtree incomplete
+ * - no live member was found in the subtree (e.g. exited group leader with reparented child)
+ */
+async function probeLinuxForegroundSubtree(
+  panePid: number,
+  shellStat: LinuxStatFields,
+  fgPgid: number,
+  deps: ProcessInspectDeps,
+): Promise<Array<{ pid: number; comm: string }> | null> {
+  const deadline = deps.now() + PROC_SCAN_DEADLINE_MS;
+  const root = await readLinuxProcessChildren(panePid, deps, deadline);
+  if (root.missing || root.incomplete || deps.now() > deadline) return null;
+
+  const members: Array<{ pid: number; comm: string }> = [];
+  if (shellStat.pgrp === fgPgid) {
+    members.push({ pid: panePid, comm: shellStat.comm });
+  }
+
+  const visited = new Set<number>([panePid]);
+  const queue: number[] = [];
+  const enqueue = (pid: number) => {
+    if (pid > 0 && !visited.has(pid)) {
+      visited.add(pid);
+      queue.push(pid);
+    }
+  };
+  for (const childPid of root.children) enqueue(childPid);
+  // Also seed `fgPgid` directly in case the foreground leader was reparented outside `panePid`'s subtree.
+  if (fgPgid !== panePid) enqueue(fgPgid);
+
+  let cursor = 0;
+  while (cursor < queue.length) {
+    if (deps.now() > deadline || visited.size > MAX_SUBTREE_PROCS) return null;
+    const batch = queue.slice(cursor, cursor + PROC_SCAN_CONCURRENCY);
+    cursor += batch.length;
+    let subtreeIncomplete = false;
+    const results = await Promise.all(
+      batch.map(async (pid) => {
+        let statRaw: string;
+        try {
+          statRaw = await deps.readFile(`/proc/${pid}/stat`, "utf8");
+        } catch (err) {
+          if (!isMissingProcError(err)) subtreeIncomplete = true;
+          return null; // Exited (e.g. exited foreground group leader)
+        }
+        const parsed = parseLinuxProcStat(statRaw);
+        if (!parsed) return null;
+        const childRes = await readLinuxProcessChildren(pid, deps, deadline);
+        if (childRes.incomplete) {
+          subtreeIncomplete = true;
+          return null;
+        }
+        return { pid, parsed, children: childRes.children };
+      }),
+    );
+    if (subtreeIncomplete) return null;
+    for (const res of results) {
+      if (!res) continue;
+      if (res.parsed.pgrp === fgPgid) {
+        members.push({ pid: res.pid, comm: res.parsed.comm });
+      }
+      for (const childPid of res.children) enqueue(childPid);
+    }
+  }
+
+  if (deps.now() > deadline || visited.size > MAX_SUBTREE_PROCS) return null;
+  return members.length > 0 ? members : null;
 }
 
 interface ProcTable {
@@ -221,20 +377,25 @@ async function inspectLinux(
   const shellStat = parseLinuxProcStat(shellStatRaw);
   if (!shellStat) return null;
 
-  // The foreground group id is always read live; only its member list may come from the shared table.
+  // The foreground group id is always read live; try O(subtree) targeted probing first (always live,
+  // preserving `{ fresh: true }` without touching cached tables or scanning unrelated host PIDs).
   const fgPgid = shellStat.tpgid > 0 ? shellStat.tpgid : shellStat.pgrp;
   if (fgPgid <= 0) return null;
 
-  // A fresh read must not reuse a scan that started before the call, even one still in flight.
-  let table = await cache.get(fresh ? { startedAfter: deps.now() } : {});
-  if (table && !table.byPgrp.has(fgPgid)) {
-    // The group may have started after the cached scan: rescan once before concluding anything.
-    table = await cache.get({ fresh: true });
+  let members = await probeLinuxForegroundSubtree(seed.panePid, shellStat, fgPgid, deps);
+  if (!members) {
+    // A fresh read must not reuse a scan that started before the call, even one still in flight.
+    let table = await cache.get(fresh ? { startedAfter: deps.now() } : {});
+    if (table && !table.byPgrp.has(fgPgid)) {
+      // The group may have started after the cached scan: rescan once before concluding anything.
+      table = await cache.get({ fresh: true });
+    }
+    if (!table) return null;
+    const tableMembers = table.byPgrp.get(fgPgid);
+    // An incomplete scan can miss members (or the whole group): let the caller fall back to `ps`.
+    if (!table.complete || !tableMembers) return null;
+    members = tableMembers;
   }
-  if (!table) return null;
-  const members = table.byPgrp.get(fgPgid);
-  // An incomplete scan can miss members (or the whole group): let the caller fall back to `ps`.
-  if (!table.complete || !members) return null;
 
   const fgProcesses = (
     await Promise.all(
@@ -384,11 +545,14 @@ async function inspectViaPs(seed: TmuxPaneSeed, deps: ProcessInspectDeps): Promi
 
 /**
  * Create an inspector for the live foreground process group inside tmux panes.
- * On Linux all panes share one `/proc` scan per {@link PROC_TABLE_TTL_MS} (zero subprocesses);
+ * On Linux each pane probes `/proc/<panePid>/stat` and its `/proc/<pid>/task/<tid>/children` subtree directly
+ * (O(subtree size), always live, zero subprocesses), falling back to a shared `/proc` scan per
+ * {@link PROC_TABLE_TTL_MS} when `task/<tid>/children` is unavailable/restricted or a foreground child was
+ * reparented outside the pane subtree;
  * on macOS/BSD all panes share one `/bin/ps -axww` scan per {@link PROC_TABLE_TTL_MS}, falling back
  * to per-tty `/bin/ps -t <tty>` only when the shared scan fails or misses the pane.
  * Falls back to tmux's reported `pane_pid` + `pane_current_command` if process inspection is unavailable.
- * Pass `{ fresh: true }` on write paths: the shared table is then never one scanned before the call.
+ * Pass `{ fresh: true }` on write paths: any shared table fallback is then never one scanned before the call.
  */
 export function createTmuxProcessInspector(overrides: Partial<ProcessInspectDeps> = {}): TmuxProcessInspector {
   const deps: ProcessInspectDeps = { ...defaultDeps, ...overrides };

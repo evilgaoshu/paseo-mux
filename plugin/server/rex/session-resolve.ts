@@ -198,10 +198,12 @@ export class RexInspector {
       this.blocks.pendingLaunches.delete(paneId);
     }
     const rawPending = this.blocks.pendingLaunches.get(paneId);
-    const pendingLaunch =
-      rawPending && Date.now() - rawPending.startedAt < 60_000
-        ? rawPending
-        : (rawPending ? (this.blocks.pendingLaunches.delete(paneId), undefined) : undefined);
+    let pendingLaunch: typeof rawPending;
+    if (rawPending && Date.now() - rawPending.startedAt < 60_000) {
+      pendingLaunch = rawPending;
+    } else if (rawPending) {
+      this.blocks.pendingLaunches.delete(paneId);
+    }
 
     const seqState = this.blocks.blockStates.observe(paneId, status, startWriteEpoch);
 

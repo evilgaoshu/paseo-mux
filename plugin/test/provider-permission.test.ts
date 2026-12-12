@@ -9,7 +9,7 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
-import { formatApprovalOptions, supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
+import { formatApprovalOptions, MAX_SETTLED_CARDS, supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import type { PermissionResponder } from "../server/host.js";
@@ -983,4 +983,76 @@ it("falls back to plain_text detail on tool requests with no input and no explic
 
   const explicitCard = permissions(rig.events).find((req) => req.id === "t-explicit-detail")!;
   expect(explicitCard.detail).toEqual({ type: "shell", command: "npm run build" });
+});
+
+it("evicts oldest settled approval cards past MAX_SETTLED_CARDS while preserving active pending cards and dedup (#154)", async () => {
+  const rig = await setup();
+  // Open two long-lived pending cards BEFORE resolving > MAX_SETTLED_CARDS other cards.
+  rig.approvals.add(tool("keep-open-1"));
+  rig.approvals.add(tool("keep-open-2"));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+
+  // Batch-add > MAX_SETTLED_CARDS cards so the test finishes quickly while covering all 3 settlement paths.
+  const totalSettled = MAX_SETTLED_CARDS + 15;
+  for (let i = 0; i < totalSettled; i++) {
+    rig.approvals.add(tool(`settled-${i}`));
+  }
+  await rig.release(1);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2 + totalSettled));
+
+  const terminalIds: string[] = [];
+  const withdrawnIds: string[] = [];
+  for (let i = 0; i < totalSettled; i++) {
+    const id = `settled-${i}`;
+    if (i % 3 === 0) {
+      await rig.session.approvals.respond(id, { behavior: "allow", selectedActionId: "allow" });
+    } else if (i % 3 === 1) {
+      rig.approvals.decide(id, "approved", "terminal");
+      terminalIds.push(id);
+    } else {
+      withdrawnIds.push(id);
+    }
+  }
+  const withdrawnSet = new Set(withdrawnIds);
+  rig.approvals.pending = rig.approvals.pending.filter((entry) => !withdrawnSet.has(entry.id));
+  await rig.release(1);
+  await vi.waitFor(() => expect(resolvedIds(rig.events)).toHaveLength(totalSettled));
+  await vi.waitFor(() => expect(rig.session.approvals.cardCount).toBe(MAX_SETTLED_CARDS + 2));
+
+  // Verify terminal-settled and withdrawn cards all settled cleanly.
+  for (const id of [...terminalIds, ...withdrawnIds]) {
+    expect(resolvedIds(rig.events).filter((seen) => seen === id)).toHaveLength(1);
+  }
+
+  // Recent settled card still deduplicates repeat clicks (no second permission_resolved emitted).
+  const latestSettledId = `settled-${totalSettled - 1}`;
+  const resolvedCountBefore = resolvedIds(rig.events).filter((id) => id === latestSettledId).length;
+  await rig.session.approvals.respond(latestSettledId, { behavior: "deny" });
+  expect(resolvedIds(rig.events).filter((id) => id === latestSettledId)).toHaveLength(resolvedCountBefore);
+
+  // Both long-lived open cards survived eviction intact and can still be resolved cleanly.
+  await rig.session.approvals.respond("keep-open-1", { behavior: "allow", selectedActionId: "allow" });
+  await rig.session.approvals.respond("keep-open-2", { behavior: "deny", selectedActionId: "deny" });
+  expect(rig.approvals.resolveCalls).toEqual(expect.arrayContaining([
+    { id: "keep-open-1", decision: { type: "allow" } },
+    { id: "keep-open-2", decision: { type: "deny" } },
+  ]));
+  expect(rig.session.approvals.cardCount).toBe(MAX_SETTLED_CARDS);
+});
+
+it("keeps concurrent withdrawAll() cards until answerPaseo finishes so zero duplicate permission_resolved events are emitted (#154)", async () => {
+  const rig = await setup();
+  const count = MAX_SETTLED_CARDS + 10;
+  for (let i = 0; i < count; i++) rig.approvals.add(tool(`burst-${i}`));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(count));
+
+  rig.session.freeze("Agent replaced", "gone");
+  await vi.waitFor(() => expect(rig.responded).toHaveLength(count));
+  await vi.waitFor(() => expect(rig.session.approvals.cardCount).toBe(MAX_SETTLED_CARDS));
+
+  for (let i = 0; i < count; i++) {
+    expect(resolvedIds(rig.events).filter((id) => id === `burst-${i}`)).toHaveLength(1);
+  }
 });
