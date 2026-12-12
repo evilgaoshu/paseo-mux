@@ -1,0 +1,222 @@
+name: Nightly Compatibility
+
+# Non-blocking upstream compatibility early-warning workflow.
+# Tests against moving `@getpaseo/cli@latest` and Node 24/26 so upstream breaking
+# changes are caught before they hit PR CI. Never a merge gate; failures open or
+# update a single rolling tracking issue instead of spamming duplicates.
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-nightly-compat-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HERDR_CORE_VERSION: "0.1.23"
+  HERDR_CORE_SHA256_LINUX_X86_64: "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
+  REX_COMMIT: "fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"
+  REX_SHA256_LINUX_AMD64: "5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac"
+
+jobs:
+  compat:
+    name: Compat (ubuntu-latest, Node ${{ matrix.node }}, @getpaseo/cli@latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
+      - name: Install herdr-core 0.1.23 (Linux, SHA256-verified)
+        id: install_herdr_core
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
+          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${HERDR_CORE_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
+          echo "${HERDR_CORE_SHA256_LINUX_X86_64}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/herdr-core.tar.gz" -C "${RUNNER_TEMP}/herdr-core-bin" herdr-core
+          chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
+          echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
+          hc_version="$("${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version)"
+          echo "Resolved herdr-core version: ${hc_version}"
+          echo "version=${hc_version}" >> "${GITHUB_OUTPUT}"
+      # Pinned by release commit (listed with sha256 at https://blob.superlogical.com/api/releases/rex/stable);
+      # required by test:e2e:daemon under PASEO_MUX_E2E_REQUIRED=1.
+      - name: Install Rex 1.0.1 (Linux, SHA256-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/rex-bin"
+          curl -fsSL --retry 3 "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-linux-amd64.tar.gz" -o "${RUNNER_TEMP}/rex.tar.gz"
+          echo "${REX_SHA256_LINUX_AMD64}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/rex.tar.gz" -C "${RUNNER_TEMP}/rex-bin" rex
+          chmod +x "${RUNNER_TEMP}/rex-bin/rex"
+          echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
+      - name: Install @getpaseo/cli@latest
+        id: install_paseo
+        run: |
+          set -euo pipefail
+          npm install -g @getpaseo/cli@latest
+          paseo_version="$(paseo --version)"
+          echo "Resolved @getpaseo/cli version: ${paseo_version}"
+          echo "version=${paseo_version}" >> "${GITHUB_OUTPUT}"
+      - name: Install plugin dependencies
+        run: npm ci
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Mark setup complete
+        id: setup_ok
+        run: echo "Setup complete"
+
+      - name: Run typecheck
+        id: typecheck
+        continue-on-error: true
+        run: npm run typecheck
+      - name: Run unit tests
+        id: test
+        continue-on-error: true
+        run: npm test
+      - name: Run tmux smoke
+        id: tmux_smoke
+        continue-on-error: true
+        env:
+          PASEO_MUX_E2E_REQUIRED: "1"
+        run: npm run test:tmux-smoke
+      - name: Run herdr-core smoke
+        id: herdr_core_smoke
+        continue-on-error: true
+        env:
+          PASEO_MUX_E2E_REQUIRED: "1"
+        run: npm run test:herdr-core-smoke
+      - name: Run daemon E2E
+        id: e2e_daemon
+        continue-on-error: true
+        env:
+          PASEO_MUX_E2E_REQUIRED: "1"
+        run: npm run test:e2e:daemon
+      - name: Run frontend E2E
+        id: e2e_frontend
+        continue-on-error: true
+        env:
+          PASEO_MUX_E2E_REQUIRED: "1"
+          PASEO_MUX_E2E_STRICT_VERSION: "0"
+        run: npm run test:e2e:frontend
+
+      - name: Write matrix compat report
+        if: always()
+        env:
+          MATRIX_NODE: ${{ matrix.node }}
+          PASEO_VERSION: ${{ steps.install_paseo.outputs.version }}
+          HERDR_CORE_RESOLVED: ${{ steps.install_herdr_core.outputs.version }}
+          SETUP_OUTCOME: ${{ steps.setup_ok.outcome }}
+          STEP_TYPECHECK: ${{ steps.typecheck.outcome }}
+          STEP_TEST: ${{ steps.test.outcome }}
+          STEP_TMUX_SMOKE: ${{ steps.tmux_smoke.outcome }}
+          STEP_HERDR_CORE_SMOKE: ${{ steps.herdr_core_smoke.outcome }}
+          STEP_E2E_DAEMON: ${{ steps.e2e_daemon.outcome }}
+          STEP_E2E_FRONTEND: ${{ steps.e2e_frontend.outcome }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const outDir = path.join(process.env.RUNNER_TEMP, "compat-report");
+            fs.mkdirSync(outDir, { recursive: true });
+            const setup = process.env.SETUP_OUTCOME === "success" ? "success" : "failure";
+            const steps = {
+              typecheck: process.env.STEP_TYPECHECK || "skipped",
+              test: process.env.STEP_TEST || "skipped",
+              "tmux-smoke": process.env.STEP_TMUX_SMOKE || "skipped",
+              "herdr-core-smoke": process.env.STEP_HERDR_CORE_SMOKE || "skipped",
+              "e2e-daemon": process.env.STEP_E2E_DAEMON || "skipped",
+              "e2e-frontend": process.env.STEP_E2E_FRONTEND || "skipped",
+            };
+            const ok = setup === "success" && Object.values(steps).every((v) => v === "success");
+            const report = {
+              matrixNode: String(process.env.MATRIX_NODE),
+              nodeVersion: process.version,
+              paseoVersion: process.env.PASEO_VERSION || "unknown",
+              herdrCoreVersion: process.env.HERDR_CORE_RESOLVED || "unknown",
+              setup,
+              steps,
+              ok,
+            };
+            const outFile = path.join(outDir, `compat-report-node-${report.matrixNode}.json`);
+            fs.writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+            console.log(JSON.stringify(report));
+          '
+      - name: Upload matrix compat report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-report-node-${{ matrix.node }}
+          path: ${{ runner.temp }}/compat-report/compat-report-node-${{ matrix.node }}.json
+          retention-days: 14
+      - name: Upload frontend E2E screenshots on failure
+        if: always() && steps.e2e_frontend.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-compat-screenshots-node-${{ matrix.node }}
+          path: plugin/test-results/e2e-frontend-screenshots
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Warn if any compat check failed
+        if: always()
+        env:
+          MATRIX_NODE: ${{ matrix.node }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const reportFile = path.join(process.env.RUNNER_TEMP, "compat-report", `compat-report-node-${process.env.MATRIX_NODE}.json`);
+            const report = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+            if (!report.ok) {
+              console.log(`::warning::Nightly compat failed for Node ${report.matrixNode} (${report.nodeVersion}, @getpaseo/cli ${report.paseoVersion})`);
+              process.exit(1);
+            }
+          '
+
+  report:
+    name: Update compatibility tracking issue
+    needs: [compat]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Download matrix compat reports
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: compat-report-node-*
+          path: ${{ runner.temp }}/compat-reports
+          merge-multiple: true
+      - name: Reconcile compatibility tracking issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPORTS_DIR: ${{ runner.temp }}/compat-reports
+          EXPECTED_NODES: "24,26"
+        run: node .github/scripts/nightly-compat-issue.mjs
