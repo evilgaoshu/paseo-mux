@@ -49,7 +49,7 @@ export function main(argv, env = process.env, home = os.homedir()) {
   if (force) tmuxArgs.push("--force");
   if (optional) tmuxArgs.push("--optional");
 
-  const tmuxCode = runTmuxHooks(tmuxArgs, env, home);
+  const tmuxCode = runTmuxHooks(tmuxArgs, env, home, { stateCleanupScope: "all" });
   if (tmuxCode !== 0 && !optional) return tmuxCode;
 
   let companionCode = 0;

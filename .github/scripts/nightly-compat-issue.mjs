@@ -10,6 +10,7 @@ export const EXPECTED_SUITES = /** @type {const} */ ([
   "test",
   "tmux-smoke",
   "herdr-core-smoke",
+  "rex-smoke",
   "e2e-daemon",
   "e2e-frontend",
 ]);

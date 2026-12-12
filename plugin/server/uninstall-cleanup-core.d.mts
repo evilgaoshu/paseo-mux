@@ -23,10 +23,13 @@ export interface ConfigCleanupOptions {
 
 export type ConfigCleanupStatus = "absent" | "skipped-symlink" | "unchanged" | "removed";
 
+export type CleanupStateScope = "all" | "hooks";
+
 export interface CleanupStateDirsOptions {
   env?: Readonly<Record<string, string | undefined>>;
   home?: string;
   dryRun?: boolean;
+  scope?: CleanupStateScope;
   log?: (message: string) => void;
 }
 

@@ -17,12 +17,6 @@ concurrency:
   group: ci-nightly-compat-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  HERDR_CORE_VERSION: "0.1.23"
-  HERDR_CORE_SHA256_LINUX_X86_64: "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
-  REX_COMMIT: "fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"
-  REX_SHA256_LINUX_AMD64: "5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac"
-
 jobs:
   compat:
     name: Compat (ubuntu-latest, Node ${{ matrix.node }}, @getpaseo/cli@latest)
@@ -45,13 +39,15 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
-      - name: Install herdr-core 0.1.23 (Linux, SHA256-verified)
+      - name: Install herdr-core (Linux, SHA256-verified)
         id: install_herdr_core
         run: |
           set -euo pipefail
+          HC_VERSION="$(node scripts/read-compat.mjs herdrCore.version)"
+          HC_SHA256="$(node scripts/read-compat.mjs herdrCore.linuxX64Sha256)"
           mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
-          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${HERDR_CORE_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
-          echo "${HERDR_CORE_SHA256_LINUX_X86_64}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
+          echo "${HC_SHA256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/herdr-core.tar.gz" -C "${RUNNER_TEMP}/herdr-core-bin" herdr-core
           chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
           echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
@@ -59,13 +55,15 @@ jobs:
           echo "Resolved herdr-core version: ${hc_version}"
           echo "version=${hc_version}" >> "${GITHUB_OUTPUT}"
       # Pinned by release commit (listed with sha256 at https://blob.superlogical.com/api/releases/rex/stable);
-      # required by test:e2e:daemon under PASEO_MUX_E2E_REQUIRED=1.
-      - name: Install Rex 1.0.1 (Linux, SHA256-verified)
+      # required by test:rex-smoke and test:e2e:daemon under PASEO_MUX_E2E_REQUIRED=1.
+      - name: Install Rex (Linux, SHA256-verified)
         run: |
           set -euo pipefail
+          REX_COMMIT="$(node scripts/read-compat.mjs rex.commit)"
+          REX_SHA256="$(node scripts/read-compat.mjs rex.linuxAmd64Sha256)"
           mkdir -p "${RUNNER_TEMP}/rex-bin"
           curl -fsSL --retry 3 "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-linux-amd64.tar.gz" -o "${RUNNER_TEMP}/rex.tar.gz"
-          echo "${REX_SHA256_LINUX_AMD64}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -
+          echo "${REX_SHA256}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/rex.tar.gz" -C "${RUNNER_TEMP}/rex-bin" rex
           chmod +x "${RUNNER_TEMP}/rex-bin/rex"
           echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
@@ -106,6 +104,12 @@ jobs:
         env:
           PASEO_MUX_E2E_REQUIRED: "1"
         run: npm run test:herdr-core-smoke
+      - name: Run Rex smoke
+        id: rex_smoke
+        continue-on-error: true
+        env:
+          PASEO_MUX_E2E_REQUIRED: "1"
+        run: npm run test:rex-smoke
       - name: Run daemon E2E
         id: e2e_daemon
         continue-on-error: true
@@ -131,6 +135,7 @@ jobs:
           STEP_TEST: ${{ steps.test.outcome }}
           STEP_TMUX_SMOKE: ${{ steps.tmux_smoke.outcome }}
           STEP_HERDR_CORE_SMOKE: ${{ steps.herdr_core_smoke.outcome }}
+          STEP_REX_SMOKE: ${{ steps.rex_smoke.outcome }}
           STEP_E2E_DAEMON: ${{ steps.e2e_daemon.outcome }}
           STEP_E2E_FRONTEND: ${{ steps.e2e_frontend.outcome }}
         run: |
@@ -145,6 +150,7 @@ jobs:
               test: process.env.STEP_TEST || "skipped",
               "tmux-smoke": process.env.STEP_TMUX_SMOKE || "skipped",
               "herdr-core-smoke": process.env.STEP_HERDR_CORE_SMOKE || "skipped",
+              "rex-smoke": process.env.STEP_REX_SMOKE || "skipped",
               "e2e-daemon": process.env.STEP_E2E_DAEMON || "skipped",
               "e2e-frontend": process.env.STEP_E2E_FRONTEND || "skipped",
             };

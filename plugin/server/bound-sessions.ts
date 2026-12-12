@@ -32,6 +32,20 @@ export class OpenSessions {
   byAgentId(agentId: string): MuxHarnessSession[] {
     return [...this.sessions].filter((session) => !session.isAborted && session.paseoAgentId === agentId);
   }
+  /** Whether Paseo agent `agentId` (and optionally a specific session owner) still has an active open session. */
+  hasActive(agentId: string, owner?: object): boolean {
+    for (const session of this.sessions) {
+      if (
+        !session.isAborted &&
+        session.paseoAgentId === agentId &&
+        session.state.outcome === "active" &&
+        (owner === undefined || session === owner)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   /** Every open, not yet closed session managed by this plugin. */
   all(): MuxHarnessSession[] {
     return [...this.sessions].filter((session) => !session.isAborted);

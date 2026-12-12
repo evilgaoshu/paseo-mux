@@ -9,7 +9,7 @@ import {
   pendingSteersSnapshotSchema,
   type PendingSteersSnapshot,
 } from "../shared/pending-steers.js";
-import { PendingSteerStore } from "../server/pending-steers.js";
+import { MAX_PENDING_STEER_ENTRIES, PendingSteerStore } from "../server/pending-steers.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 
@@ -127,6 +127,109 @@ describe("PendingSteerStore", () => {
 
     expect(received).toHaveLength(1);
     expect(store.get("agent-1").items[0]!.text).toBe("original");
+  });
+
+  it("evicts oldest stale entries past maxEntries and notifies evicted subscribers with empty snapshots (#251)", () => {
+    expect(MAX_PENDING_STEER_ENTRIES).toBeGreaterThanOrEqual(128);
+    const store = new PendingSteerStore({ maxEntries: 3 });
+    const events1: PendingSteersSnapshot[] = [];
+    const events2: PendingSteersSnapshot[] = [];
+    const events3: PendingSteersSnapshot[] = [];
+    store.subscribe("agent-1", (snap) => events1.push(snap));
+    store.subscribe("agent-2", (snap) => events2.push(snap));
+    store.subscribe("agent-3", (snap) => events3.push(snap));
+
+    store.set("agent-1", makeSnapshot("agent-1", ["first"]));
+    store.set("agent-2", makeSnapshot("agent-2", ["second"]));
+    store.set("agent-3", makeSnapshot("agent-3", ["third"]));
+    // Refresh agent-1 so agent-2 becomes the oldest untouched entry.
+    store.set("agent-1", makeSnapshot("agent-1", ["first", "updated"]));
+    expect(store.size).toBe(3);
+
+    // Adding agent-4 evicts agent-2 (oldest untouched) and notifies its subscribers with an empty snapshot.
+    store.set("agent-4", makeSnapshot("agent-4", ["fourth"]));
+    expect(store.size).toBe(3);
+    expect(store.get("agent-2")).toEqual(emptyPendingSteersSnapshot("agent-2"));
+    expect(events2.at(-1)).toEqual(emptyPendingSteersSnapshot("agent-2"));
+    expect(store.get("agent-1").items.map((i) => i.text)).toEqual(["first", "updated"]);
+    expect(store.get("agent-3").items.map((i) => i.text)).toEqual(["third"]);
+    expect(store.get("agent-4").items.map((i) => i.text)).toEqual(["fourth"]);
+    expect(events1).toHaveLength(2);
+    expect(events3).toHaveLength(1);
+  });
+
+  it("never evicts entries belonging to active sessions even when cap is reached or exceeded (#251)", () => {
+    const activeAgents = new Set<string>(["active-1", "active-2", "active-3"]);
+    const owner1 = { id: "s1" };
+    const owner2 = { id: "s2" };
+    const owner3 = { id: "s3" };
+    const activeOwners = new Map<string, object>([
+      ["active-1", owner1],
+      ["active-2", owner2],
+      ["active-3", owner3],
+    ]);
+    const store = new PendingSteerStore({
+      maxEntries: 2,
+      isActive: (agentId, owner) => activeAgents.has(agentId) && activeOwners.get(agentId) === owner,
+    });
+
+    const active1Events: PendingSteersSnapshot[] = [];
+    const active2Events: PendingSteersSnapshot[] = [];
+    const stale1Events: PendingSteersSnapshot[] = [];
+    store.subscribe("active-1", (snap) => active1Events.push(snap));
+    store.subscribe("active-2", (snap) => active2Events.push(snap));
+    store.subscribe("stale-1", (snap) => stale1Events.push(snap));
+
+    // Seed active-1 (oldest), then stale-1, then active-2 -> over cap (3 > 2), so stale-1 MUST be evicted, NOT active-1.
+    store.set("active-1", makeSnapshot("active-1", ["keep me 1"]), owner1);
+    store.set("stale-1", makeSnapshot("stale-1", ["orphaned"]), { id: "dead" });
+    store.set("active-2", makeSnapshot("active-2", ["keep me 2"]), owner2);
+
+    expect(store.size).toBe(2);
+    expect(store.get("stale-1")).toEqual(emptyPendingSteersSnapshot("stale-1"));
+    expect(stale1Events.at(-1)).toEqual(emptyPendingSteersSnapshot("stale-1"));
+    expect(store.get("active-1").items.map((i) => i.text)).toEqual(["keep me 1"]);
+    expect(store.get("active-2").items.map((i) => i.text)).toEqual(["keep me 2"]);
+    expect(active1Events).toHaveLength(1);
+    expect(active2Events).toHaveLength(1);
+
+    // Adding a 3rd active session exceeds maxEntries=2; ALL 3 active sessions MUST be preserved.
+    store.set("active-3", makeSnapshot("active-3", ["keep me 3"]), owner3);
+    expect(store.size).toBe(3);
+    expect(store.get("active-1").items.map((i) => i.text)).toEqual(["keep me 1"]);
+    expect(store.get("active-2").items.map((i) => i.text)).toEqual(["keep me 2"]);
+    expect(store.get("active-3").items.map((i) => i.text)).toEqual(["keep me 3"]);
+
+    // Flood of stale writes while active sessions >= maxEntries stays bounded (never evicting active sessions).
+    for (let i = 0; i < 10; i++) {
+      store.set(`flood-${i}`, makeSnapshot(`flood-${i}`, [`orphan ${i}`]), { id: `dead-${i}` });
+    }
+    expect(store.size).toBe(4); // 3 active + at most 1 just-inserted stale entry
+    expect(store.get("active-1").items.map((i) => i.text)).toEqual(["keep me 1"]);
+    expect(store.get("active-2").items.map((i) => i.text)).toEqual(["keep me 2"]);
+    expect(store.get("active-3").items.map((i) => i.text)).toEqual(["keep me 3"]);
+    expect(store.get("flood-0")).toEqual(emptyPendingSteersSnapshot("flood-0"));
+
+    // Once active-1 becomes inactive (e.g. crashed/leaked without clear), a subsequent write evicts it and notifies.
+    activeAgents.delete("active-1");
+    store.set("active-2", makeSnapshot("active-2", ["keep me 2", "more"]), owner2);
+    expect(store.get("active-1")).toEqual(emptyPendingSteersSnapshot("active-1"));
+    expect(active1Events.at(-1)).toEqual(emptyPendingSteersSnapshot("active-1"));
+    expect(store.size).toBe(2); // active-2 + active-3 (flood-9 and active-1 evicted)
+  });
+
+  it("treats an entry as active (fail-safe) if isActive throws (#251)", () => {
+    const store = new PendingSteerStore({
+      maxEntries: 1,
+      isActive: (agentId) => {
+        if (agentId === "protected") throw new Error("transient lookup failure");
+        return false;
+      },
+    });
+    store.set("protected", makeSnapshot("protected", ["do not drop"]));
+    store.set("other", makeSnapshot("other", ["new"]));
+    expect(store.get("protected").items.map((i) => i.text)).toEqual(["do not drop"]);
+    expect(store.get("other").items.map((i) => i.text)).toEqual(["new"]);
   });
 });
 

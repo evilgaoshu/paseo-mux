@@ -20,11 +20,17 @@ export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";
 
 export const KNOWN_STATE_FILES = Object.freeze(["claude-quota.json", "agy-quota.json", FINISHED_UNSEEN_STATE_FILE]);
 
-const KNOWN_STATE_BASE_PATTERNS = Object.freeze([
+// Files directly under `stateBase` written only by hooks managed by `install-tmux-hooks.mjs`
+// (`paseo-mux-claude-statusline.sh` writes `claude-quota.json` via `.claude-quota-*.tmp`).
+const HOOK_STATE_BASE_PATTERNS = Object.freeze([
   /^claude-quota\.json$/,
+  /^\.claude-quota-[A-Za-z0-9._-]+\.tmp$/,
+]);
+
+const KNOWN_STATE_BASE_PATTERNS = Object.freeze([
+  ...HOOK_STATE_BASE_PATTERNS,
   /^agy-quota\.json$/,
   /^finished-unseen\.json$/,
-  /^\.claude-quota-[A-Za-z0-9._-]+\.tmp$/,
   // Orphaned atomic-write temp files from the server's quota cache and finished-unseen state writers.
   /^(?:claude-quota|agy-quota|finished-unseen)\.json\.\d+\.[0-9a-f]+\.tmp$/,
 ]);
@@ -109,10 +115,13 @@ const FORBIDDEN_EXACT_SYSTEM_DIRS = Object.freeze([
  *
  * @typedef {"absent" | "skipped-symlink" | "unchanged" | "removed"} ConfigCleanupStatus
  *
+ * @typedef {"all" | "hooks"} CleanupStateScope
+ *
  * @typedef {{
  *   env?: Readonly<Record<string, string | undefined>>;
  *   home?: string;
  *   dryRun?: boolean;
+ *   scope?: CleanupStateScope;
  *   log?: (message: string) => void;
  * }} CleanupStateDirsOptions
  *
@@ -699,6 +708,10 @@ export function cleanupStateDirs(options = {}) {
   const env = options.env ?? process.env;
   const home = options.home ?? os.homedir();
   const dryRun = Boolean(options.dryRun);
+  const scope = options.scope ?? "all";
+  if (scope !== "all" && scope !== "hooks") {
+    throw new RangeError(`Unknown cleanupStateDirs scope: ${String(scope)}`);
+  }
   const log = typeof options.log === "function" ? options.log : null;
   const safetyOptions = { env, home };
   /** @type {CleanupStateDirsResult} */
@@ -754,7 +767,9 @@ export function cleanupStateDirs(options = {}) {
     addCandidate(path.join(stateBase, "tmux-sessions"), TMUX_SESSION_PATTERNS);
     addCandidate(path.join(stateBase, "rex-sessions"), REX_SESSION_PATTERNS);
     addCandidate(path.join(stateBase, "hooks"), LEGACY_HOOK_STATE_PATTERNS);
-    addCandidate(path.join(stateBase, "attachments"), ATTACHMENT_PATTERNS);
+    if (scope === "all") {
+      addCandidate(path.join(stateBase, "attachments"), ATTACHMENT_PATTERNS);
+    }
   }
 
   /** @type {Array<[string, readonly RegExp[]]>} */
@@ -783,8 +798,9 @@ export function cleanupStateDirs(options = {}) {
     } catch {
       entries = [];
     }
+    const basePatterns = scope === "hooks" ? HOOK_STATE_BASE_PATTERNS : KNOWN_STATE_BASE_PATTERNS;
     for (const name of entries) {
-      if (!matchesAny(name, KNOWN_STATE_BASE_PATTERNS)) continue;
+      if (!matchesAny(name, basePatterns)) continue;
       const filePath = path.join(stateBase, name);
       let stat;
       try {

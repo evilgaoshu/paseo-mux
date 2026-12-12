@@ -87,6 +87,10 @@ export interface SessionDeps {
   connectivityNoticeCooldownMs?: number;
   /** Tests: override max cached prompt results per session (default {@link MAX_PROMPT_RESULT_CACHE}). */
   promptResultCacheSize?: number;
+  /** Tests: override how long Stop watches a non-nativeInterrupt backend before emitting `still_working` (default 3000ms). */
+  interruptConfirmMs?: number;
+  /** Tests: override poll cadence while watching a non-nativeInterrupt Stop (default 500ms). */
+  interruptPollMs?: number;
   /** Tests: clock for the passive quota read throttle (default `Date.now`). */
   now?: () => number;
 }
@@ -340,10 +344,10 @@ export class MuxHarnessSession {
         usage.contextWindowMaxTokens = raw.contextWindowMaxTokens;
       }
     }
-    // Fall back to the companion's cached model contextWindow only when the transcript already reports usage.
+    // Fall back to the cached/live model contextWindow only when the transcript already reports usage.
     if (Object.keys(usage).length > 0 && usage.contextWindowMaxTokens === undefined && snapshot?.model) {
-      const cached = this.config.cache.models?.find((m) => m.id === snapshot.model)?.contextWindow;
-      if (typeof cached === "number" && Number.isFinite(cached) && cached > 0) {
+      const cached = this.config.contextWindowForModel(snapshot.model);
+      if (cached !== undefined) {
         usage.contextWindowMaxTokens = cached;
       }
     }
@@ -360,18 +364,23 @@ export class MuxHarnessSession {
       if (snapshot?.thinkingLevel !== undefined) {
         baseMetrics.push({ label: "Thinking", value: snapshot.thinkingLevel === null ? "off" : snapshot.thinkingLevel });
       }
-      if (
-        usage.contextWindowUsedTokens !== undefined &&
-        usage.contextWindowMaxTokens !== undefined &&
-        usage.contextWindowMaxTokens > 0
-      ) {
-        const pct = Math.min(100, Math.round((usage.contextWindowUsedTokens / usage.contextWindowMaxTokens) * 100));
-        const tone: ProviderMetric["tone"] = pct >= 90 ? "danger" : pct >= 75 ? "warning" : "default";
-        baseMetrics.push({
-          label: "Context",
-          value: `${formatTokenCount(usage.contextWindowUsedTokens)} / ${formatTokenCount(usage.contextWindowMaxTokens)} (${pct}%)`,
-          tone,
-        });
+      if (usage.contextWindowUsedTokens !== undefined) {
+        if (usage.contextWindowMaxTokens !== undefined && usage.contextWindowMaxTokens > 0) {
+          const pct = Math.min(100, Math.round((usage.contextWindowUsedTokens / usage.contextWindowMaxTokens) * 100));
+          const tone: ProviderMetric["tone"] = pct >= 90 ? "danger" : pct >= 75 ? "warning" : "default";
+          baseMetrics.push({
+            label: "Context",
+            value: `${formatTokenCount(usage.contextWindowUsedTokens)} / ${formatTokenCount(usage.contextWindowMaxTokens)} (${pct}%)`,
+            tone,
+          });
+        } else {
+          // Unknown/proxy models without a reliable upper bound still surface used token count in the
+          // Context Window popover without fabricating a max limit.
+          baseMetrics.push({
+            label: "Context",
+            value: `${formatTokenCount(usage.contextWindowUsedTokens)} tokens`,
+          });
+        }
       }
       const directQuota = explicitQuota ?? snapshot?.quota;
       const inlineQuota = directQuota ? formatQuotaMetrics(directQuota) : null;
@@ -407,7 +416,7 @@ export class MuxHarnessSession {
     const store = this.deps.pendingSteers;
     const agentId = this.paseoAgentId;
     if (!store || !agentId) return;
-    if (this.state.pendingSteers.length === 0) {
+    if (this.isAborted || this.state.outcome !== "active" || this.state.pendingSteers.length === 0) {
       store.clear(agentId, this);
       return;
     }
@@ -826,11 +835,12 @@ export class MuxHarnessSession {
     this.approvals.close();
     this.state.generation++;
     this.live.stop();
-    this.state.reader?.close();
-    this.state.reader = null;
     this.state.pending = null;
     this.clearPendingSteers();
     this.state.tracker.close();
+    const reader = this.state.reader;
+    this.state.reader = null;
+    reader?.close();
   }
 
   /**
@@ -1074,6 +1084,7 @@ export class MuxHarnessSession {
     this.state.outcome = "readonly";
     this.state.connected = false;
     this.state.generation++;
+    this.prompts.cancelInterruptWatch();
     this.state.tracker.bindingLost(description, this.prompts.pendingBindingLoss(description));
     this.state.pending = null;
     this.clearPendingSteers();
