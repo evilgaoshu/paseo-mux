@@ -8,7 +8,7 @@ All code, tests and `package.json` are under `plugin/`; run every npm command th
 
 ```bash
 npm ci
-npm run lint          # exits 0 on warnings, so read the output; keep it at zero
+npm run lint          # fails on warnings and errors (--error-on-warnings)
 npm run typecheck     # server and client tsconfigs
 npm test              # unit tests (test/*.test.ts)
 npx vitest run test/turns.test.ts -t "part of a test name"

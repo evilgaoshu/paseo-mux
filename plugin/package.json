@@ -28,7 +28,7 @@
     "assets/"
   ],
   "scripts": {
-    "lint": "biome lint --diagnostic-level=warn .",
+    "lint": "biome lint --diagnostic-level=warn --error-on-warnings .",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json && node scripts/typecheck-e2e-frontend.mjs",
     "typecheck:e2e-frontend": "tsc --noEmit -p tsconfig.e2e-frontend.json",
     "test": "vitest run",
