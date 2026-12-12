@@ -104,7 +104,26 @@ export interface RawTmuxPane {
   pid: number;
   tty: string;
   command: string;
+  paneInMode: boolean;
+  alternateOn: boolean;
+  paneDead: boolean;
+  width: number;
+  height: number;
   title: string;
+}
+
+/** Reason a tmux pane cannot currently accept automated writes, or `null` when writable. */
+export function tmuxPaneWriteBlockReason(
+  paneId: string,
+  state: Pick<RawTmuxPane, "paneInMode" | "paneDead">,
+): string | null {
+  if (state.paneDead) {
+    return `tmux pane ${paneId} is dead and cannot accept input`;
+  }
+  if (state.paneInMode) {
+    return `tmux pane ${paneId} is in copy-mode (exit copy-mode before sending input)`;
+  }
+  return null;
 }
 
 export async function rawListSessions(execTmux: TmuxExecFn, options: RequestOptions): Promise<RawTmuxSession[]> {
@@ -179,6 +198,11 @@ export async function safeRawListPanes(execTmux: TmuxExecFn, options: RequestOpt
     "#{pane_pid}",
     "#{pane_tty}",
     "#{pane_current_command}",
+    "#{pane_in_mode}",
+    "#{alternate_on}",
+    "#{pane_dead}",
+    "#{pane_width}",
+    "#{pane_height}",
     "#{pane_title}",
   ].join(TMUX_FIELD_SEP);
   try {
@@ -188,9 +212,24 @@ export async function safeRawListPanes(execTmux: TmuxExecFn, options: RequestOpt
       if (!line.trim()) continue;
       const parts = line.split(TMUX_FIELD_SEP);
       if (parts.length < 12) continue;
-      const [id, sessionId, sessionName, windowId, windowName, index, active, cwd, pid, tty, command, ...titleParts] = parts;
-      const title = titleParts.join(TMUX_FIELD_SEP);
+      const [id, sessionId, sessionName, windowId, windowName, index, active, cwd, pid, tty, command] = parts;
       if (!id || !sessionId || !windowId) continue;
+      // Extended 17-field format inserts 5 fixed numeric fields (`pane_in_mode`, `alternate_on`, `pane_dead`,
+      // `pane_width`, `pane_height`) before `pane_title`. Keep parsing legacy 12-field rows (including titles
+      // containing tabs) cleanly by validating those 5 slots before treating a row as extended.
+      const isExtended =
+        parts.length >= 17 &&
+        (parts[11] === "0" || parts[11] === "1") &&
+        (parts[12] === "0" || parts[12] === "1") &&
+        (parts[13] === "0" || parts[13] === "1") &&
+        /^\d+$/.test(parts[14]!) &&
+        /^\d+$/.test(parts[15]!);
+      const paneInMode = isExtended ? parts[11] === "1" : false;
+      const alternateOn = isExtended ? parts[12] === "1" : false;
+      const paneDead = isExtended ? parts[13] === "1" : false;
+      const width = isExtended ? Number.parseInt(parts[14] ?? "0", 10) || 0 : 0;
+      const height = isExtended ? Number.parseInt(parts[15] ?? "0", 10) || 0 : 0;
+      const title = (isExtended ? parts.slice(16) : parts.slice(11)).join(TMUX_FIELD_SEP);
       out.push({
         id,
         sessionId,
@@ -203,6 +242,11 @@ export async function safeRawListPanes(execTmux: TmuxExecFn, options: RequestOpt
         pid: Number.parseInt(pid ?? "0", 10) || 0,
         tty: tty ?? "",
         command: command ?? "",
+        paneInMode,
+        alternateOn,
+        paneDead,
+        width,
+        height,
         title,
       });
     }
