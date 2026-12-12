@@ -1,3 +1,6 @@
+import { realpath as defaultRealpath } from "node:fs/promises";
+import { normalize, sep } from "node:path";
+import { sleep as defaultSleep } from "../backend/async.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { PaneListResult, TabCreatedResult, TabListResult, WorkspaceCreatedResult, WorkspaceListResult } from "../backend/protocol.js";
 import { rollupStatus } from "../backend/shell-quote.js";
@@ -6,6 +9,13 @@ import { isNoServerError, safeRawListSessions, safeRawListWindows, TMUX_FIELD_SE
 import type { TmuxSnapshotStore } from "./snapshot.js";
 
 export const DEFAULT_SESSION_NAME = "paseo";
+export const DEFAULT_TMUX_CWD_SETTLE_TIMEOUT_MS = 1_000;
+export const DEFAULT_TMUX_CWD_POLL_INTERVAL_MS = 40;
+
+function normalizePath(path: string): string {
+  const normalized = normalize(path);
+  return normalized.length > 1 && normalized.endsWith(sep) ? normalized.slice(0, -1) : normalized;
+}
 
 export function sanitizeSessionLabel(label: string | undefined): string {
   const cleaned = (label ?? "")
@@ -19,16 +29,101 @@ export function sanitizeSessionLabel(label: string | undefined): string {
 export interface TmuxLayoutDeps {
   execTmux: TmuxExecFn;
   snapshots: TmuxSnapshotStore;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  realpath?: (path: string) => Promise<string>;
+  cwdSettleTimeoutMs?: number;
+  cwdPollIntervalMs?: number;
 }
 
 /** Workspaces (tmux sessions), tabs (windows) and the pane list: listing, creating and closing them. */
 export class TmuxLayout {
   private readonly execTmux: TmuxExecFn;
   private readonly snapshots: TmuxSnapshotStore;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly realpath: (path: string) => Promise<string>;
+  private readonly cwdSettleTimeoutMs: number;
+  private readonly cwdPollIntervalMs: number;
 
   constructor(deps: TmuxLayoutDeps) {
     this.execTmux = deps.execTmux;
     this.snapshots = deps.snapshots;
+    this.now = deps.now ?? Date.now;
+    this.sleep = deps.sleep ?? defaultSleep;
+    this.realpath = deps.realpath ?? defaultRealpath;
+    this.cwdSettleTimeoutMs = Math.max(0, deps.cwdSettleTimeoutMs ?? DEFAULT_TMUX_CWD_SETTLE_TIMEOUT_MS);
+    this.cwdPollIntervalMs = Math.max(1, deps.cwdPollIntervalMs ?? DEFAULT_TMUX_CWD_POLL_INTERVAL_MS);
+  }
+
+  /**
+   * Observe the real working directory of a newly created pane via `#{pane_current_path}`.
+   *
+   * `#{session_path}` and `#{pane_start_path}` echo the requested `-c` path even when tmux's `chdir` failed and
+   * silently fell back to `$HOME`, so they must never be returned as the observed cwd. Instead, if the initial
+   * `-P` sample of `#{pane_current_path}` is empty or has not yet settled to `expectedCwd` (the Linux fork/chdir
+   * race from #191), poll `display-message -p -t %N '#{pane_current_path}'` briefly until it matches
+   * `expectedCwd` (realpath-normalized) or the settle window elapses, then return the last non-empty observed path.
+   */
+  private async observePaneCwd(
+    rawPaneId: string,
+    initialObserved: string | undefined,
+    expectedCwd: string | undefined,
+    options: RequestOptions,
+  ): Promise<string | null> {
+    let lastObserved = initialObserved && initialObserved.length > 0 ? initialObserved : null;
+    const wanted = expectedCwd ? normalizePath(expectedCwd) : null;
+    let wantedReal: Promise<string | null> | undefined;
+    const realOf = async (path: string): Promise<string | null> => {
+      try {
+        return normalizePath(await this.realpath(path));
+      } catch {
+        return null;
+      }
+    };
+    const matchesWanted = async (observed: string): Promise<boolean> => {
+      if (!wanted) return true;
+      if (normalizePath(observed) === wanted) return true;
+      wantedReal ??= realOf(expectedCwd!);
+      const [obsReal, expReal] = await Promise.all([realOf(observed), wantedReal]);
+      return obsReal !== null && expReal !== null && obsReal === expReal;
+    };
+
+    if (lastObserved && (await matchesWanted(lastObserved))) {
+      return lastObserved;
+    }
+
+    const deadline = this.now() + this.cwdSettleTimeoutMs;
+    const maxPolls = Math.max(1, Math.ceil(this.cwdSettleTimeoutMs / this.cwdPollIntervalMs)) + 1;
+    for (let poll = 0; poll < maxPolls; poll++) {
+      const remaining = deadline - this.now();
+      if (poll > 0 && remaining <= 0) break;
+      if (poll > 0) {
+        await this.sleep(Math.min(this.cwdPollIntervalMs, remaining), options.signal);
+      }
+      if (options.signal?.aborted) {
+        throw new BackendError("aborted", "tmux command aborted");
+      }
+      let observed: string;
+      try {
+        const { stdout } = await this.execTmux(["display-message", "-p", "-t", rawPaneId, "#{pane_current_path}"], {
+          signal: options.signal,
+        });
+        observed = stdout.replace(/\r?\n$/, "");
+      } catch (error) {
+        if ((error instanceof BackendError && error.code === "aborted") || options.signal?.aborted) {
+          throw error instanceof BackendError ? error : new BackendError("aborted", "tmux command aborted");
+        }
+        break;
+      }
+      if (observed.length > 0) {
+        lastObserved = observed;
+        if (await matchesWanted(observed)) {
+          return observed;
+        }
+      }
+    }
+    return lastObserved;
   }
 
   async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
@@ -83,10 +178,7 @@ export class TmuxLayout {
         const workspaceId = toTmuxWorkspaceId(sessionId);
         const tabId = toTmuxTabId(windowId);
         const paneId = toTmuxPaneId(rawPaneId);
-        // `pane_current_path` in `-P` output can be sampled before the newly forked pane shell completes `chdir`,
-        // returning the tmux server's own cwd (or empty). Prefer `session_path`, which tmux sets synchronously on
-        // the new session, while falling back to `reportedCwd` for 4-field outputs and fallback stubs.
-        const cwd = sessionPath || reportedCwd || params.cwd || null;
+        const cwd = await this.observePaneCwd(rawPaneId, reportedCwd, params.cwd || sessionPath || undefined, options);
         this.snapshots.invalidate();
         return {
           type: "workspace_created",
@@ -184,9 +276,7 @@ export class TmuxLayout {
     const workspaceId = toTmuxWorkspaceId(sessionId);
     const tabId = toTmuxTabId(windowId);
     const paneId = toTmuxPaneId(rawPaneId);
-    // `pane_current_path` is read before the new shell has changed directory, so it reports tmux's own cwd (or
-    // nothing): the start directory just passed with -c is the truth.
-    const cwd = params.cwd || sessionPath || reportedCwd || null;
+    const cwd = await this.observePaneCwd(rawPaneId, reportedCwd, params.cwd || sessionPath || undefined, options);
     this.snapshots.invalidate();
     return {
       type: "tab_created",

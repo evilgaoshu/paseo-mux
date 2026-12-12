@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { realpath as defaultRealpath, stat } from "node:fs/promises";
+import { access, constants, realpath as defaultRealpath, stat } from "node:fs/promises";
 import { isAbsolute, normalize, sep } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { remoteHostOf } from "../shared/remote.js";
@@ -65,6 +65,7 @@ const PANE_TAIL_LINES = 5;
 
 async function defaultCheckDirectory(path: string): Promise<void> {
   if (!(await stat(path)).isDirectory()) throw new Error(`${path} is not a directory`);
+  await access(path, constants.X_OK);
 }
 
 function normalizePath(path: string): string {
@@ -128,7 +129,7 @@ export async function resetAgentInPane(
   try {
     await checkDirectory(cwd);
   } catch (error) {
-    throw new LaunchError(`Working directory does not exist or is not a directory: ${cwd} (${describe(error)})`, "invalid_cwd");
+    throw new LaunchError(`Working directory does not exist, is not a directory, or is not accessible: ${cwd} (${describe(error)})`, "invalid_cwd");
   }
 
   const wanted = normalizePath(cwd);
