@@ -990,4 +990,22 @@ describe("PaneRow inline close button (Scheme B)", () => {
     const closeBtn = collectElements(tree, (el) => el.type === IconButton && el.props?.icon === "X")[0];
     expect(closeBtn?.props?.disabled).toBe(true);
   });
+
+  it("applies surfaceHovered and focusedInset on pressable rows and suppresses them when pressDisabled", async () => {
+    const { metaTree, styles } = await renderPaneRow({ item: makeItem({ title: "Hoverable row" }), compact: false });
+    const rowPressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
+    const rowStyle = rowPressable.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    expect(rowStyle({ pressed: false, hovered: true, focused: true })).toEqual(
+      expect.arrayContaining([styles.surfaceHovered, styles.focusedInset]),
+    );
+    expect(rowStyle({ pressed: false, hovered: false, focused: false })).not.toContain(styles.surfaceHovered);
+    expect(rowStyle({ pressed: false, hovered: false, focused: false })).not.toContain(styles.focusedInset);
+
+    mockOpenAgentState.link.isPending = true;
+    const busyRender = await renderPaneRow({ item: makeItem({ title: "Disabled row" }), compact: false });
+    const busyPressable = collectElements(busyRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    const busyStyle = busyPressable.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    expect(busyStyle({ pressed: true, hovered: true, focused: true })).not.toContain(busyRender.styles.surfaceHovered);
+    expect(busyStyle({ pressed: true, hovered: true, focused: true })).not.toContain(busyRender.styles.focusedInset);
+  });
 });

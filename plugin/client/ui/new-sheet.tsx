@@ -84,6 +84,7 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
   const [where, setWhere] = useState<Where>(() => (initial ? { kind: "workspace", id: initial.id } : { kind: "folder" }));
   const [folder, setFolder] = useState("");
   const [name, setName] = useState("");
+  const [nameFocused, setNameFocused] = useState(false);
   const [chosenBackend, setChosenBackend] = useState<LaunchBackendWire | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -333,9 +334,11 @@ function NewSheetBody({ initialWorkspaceId, workspaces, launchAgents, backends, 
           placeholderTextColor={theme.colors.foregroundMuted}
           value={name}
           onChangeText={setName}
+          onFocus={() => setNameFocused(true)}
+          onBlur={() => setNameFocused(false)}
           editable={!starting}
           maxLength={80}
-          style={styles.input}
+          style={[styles.input, nameFocused && styles.inputFocused]}
         />
       </SheetSection>
 
