@@ -1218,7 +1218,9 @@ registerPiZeroTurnSuite({
     const out = openSync(join(ctx.root, "rex-server.out"), "a");
     const server = spawn(
       REX_BIN,
-      ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
+      // Omit `--restore=false`: Rex disables OSC 7577 (`OSC7577_TOKEN` / `program_resume_records`) when restore is disabled;
+      // `--state-dir` points at a fresh empty sandbox directory so no prior state exists to restore.
+      ["server", "run", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
       { env: ctx.env, cwd: ctx.workDir, stdio: ["ignore", out, out] },
     );
     closeSync(out);
