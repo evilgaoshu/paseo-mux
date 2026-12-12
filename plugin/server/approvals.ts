@@ -6,7 +6,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type {
   ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
-  PendingDecision, PendingQuestion, QuestionAnswer, ResolveResult,
+  PendingDecision, QuestionAnswer, ResolveResult,
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { sleep as defaultSleep } from "./backend/async.js";
@@ -686,7 +686,7 @@ export class ApprovalController {
   /** `session.permission` from Paseo: the user decided in Paseo (or Paseo is acknowledging a decision we made). */
   async respond(permissionId: string, response: ProviderPermissionResponse): Promise<void> {
     const card = this.cards.get(permissionId);
-    if (!card || card.state !== "open") { this.emitResolved(permissionId, card); return; }
+    if (card?.state !== "open") { this.emitResolved(permissionId, card); return; }
     const decision = this.decisionOf(card, response);
     if ("invalid" in decision) {
       this.notice("approval-answer-invalid", "warning", "That answer could not be used", `${decision.invalid} The question is shown again.`);

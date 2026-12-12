@@ -189,8 +189,8 @@ describe("Pi fork detection", () => {
     await session(join(folder, "relative.jsonl"), "relative-child", "parent.jsonl");
     await session(join(folder, "other.jsonl"), "elsewhere", join(context.home, "other", "parent.jsonl"));
     await session(join(folder, "traversal.jsonl"), "traveler", `${folder}/x/../parent.jsonl`);
-    const escape = await session(join(context.home, "outside", "child.jsonl"), "escape", parent);
-    await symlink(escape, join(folder, "symlink.jsonl"));
+    const outsideChild = await session(join(context.home, "outside", "child.jsonl"), "escape", parent);
+    await symlink(outsideChild, join(folder, "symlink.jsonl"));
     const alias = join(folder, "parent-alias.jsonl");
     await symlink(parent, alias);
     await session(join(folder, "alias-child.jsonl"), "alias-child", alias);

@@ -161,7 +161,7 @@ export function registerQuotaRefreshRpcs(server: Pick<PluginServerContext, "hand
   for (const legacyRpc of legacyQuotaRefreshRpcs) {
     server.handle(legacyRpc, async () => {
       const adapter = deps.harnesses.find((candidate) => candidate.legacyQuotaRefreshRpc === legacyRpc.name);
-      if (!adapter || !adapter.refreshQuota) {
+      if (!adapter?.refreshQuota) {
         throw new Error(`No harness supporting manual quota refresh is registered for "${legacyRpc.name}".`);
       }
       return runQuotaRefresh(adapter, legacyRpc.name);

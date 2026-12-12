@@ -270,7 +270,7 @@ describe("TmuxClient snapshot TTL cache, single-flight coalescing, and cached pr
   });
 
   it("does not cache snapshot errors and retries cleanly on the next call", async () => {
-    let clock = 50_000;
+    const clock = 50_000;
     let shouldFail = true;
     let listPanesCalls = 0;
     let gate: PromiseWithResolvers<void> | null = Promise.withResolvers<void>();

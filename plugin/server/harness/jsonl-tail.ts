@@ -19,7 +19,7 @@ export function parseJsonlRecords(lines: readonly string[], startLineIndex = 0):
   const out: JsonlRecord[] = [];
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
-    if (!raw || !raw.trim()) continue;
+    if (!raw?.trim()) continue;
     try {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {

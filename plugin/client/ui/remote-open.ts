@@ -101,7 +101,7 @@ function resolveCrossHostBindPlan(
   remoteHosts: RemoteHostsState | null | undefined,
 ): CrossHostBindPlan | null {
   const resolved = resolveCrossHostAction(agent, navigation, remoteHosts);
-  if (!resolved || resolved.actions.openAgent !== "bind" || !resolved.actions.serverId) return null;
+  if (resolved?.actions.openAgent !== "bind" || !resolved.actions.serverId) return null;
   const localTerminalId = localTerminalIdOnRemote(agent.terminalId);
   if (!localTerminalId) return null;
   const localPaneId = localTerminalIdOnRemote(agent.paneId) ?? localTerminalId;

@@ -27,7 +27,7 @@ async function readProviderCatalog(adapter: Parameters<typeof createMuxProvider>
       expect(events.some((event) => event.type === "catalog" && event.requestId === "cat-1")).toBe(true);
     });
     const event = events.find((candidate) => candidate.type === "catalog" && candidate.requestId === "cat-1");
-    if (!event || event.type !== "catalog") throw new Error("Missing catalog response");
+    if (event?.type !== "catalog") throw new Error("Missing catalog response");
     return event.catalog;
   } finally {
     await connection.close();

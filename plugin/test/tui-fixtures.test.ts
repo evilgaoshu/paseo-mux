@@ -1159,7 +1159,7 @@ describe("capture-tui-fixtures script helpers", () => {
     const keyDrift = diffFixtureSequences(seqA, seqKeyDrifted, { label: "claude/trust-prompt-allow" });
     expect(keyDrift.normalizedIdentical).toBe(false);
     expect(keyDrift.changedSteps).toBe(1);
-    expect(keyDrift.diffText).toContain('-\["down"\]'.replace(/\\/g, ""));
-    expect(keyDrift.diffText).toContain('+\["up"\]'.replace(/\\/g, ""));
+    expect(keyDrift.diffText).toContain('-["down"]');
+    expect(keyDrift.diffText).toContain('+["up"]');
   });
 });

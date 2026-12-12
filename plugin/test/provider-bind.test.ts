@@ -95,7 +95,7 @@ it("binds an existing agent without launching and carries the same persistence d
   await connection.send({ type: "sessions", requestId: "list", cwd: "/work" });
   await vi.waitFor(() => expect(events.some((event) => event.type === "sessions")).toBe(true));
   const listing = events.find((event) => event.type === "sessions");
-  if (!listing || listing.type !== "sessions") throw new Error("Missing listing");
+  if (listing?.type !== "sessions") throw new Error("Missing listing");
   await open("a", "open");
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "open")).toBe(true));
   const opened = events.find((event) => event.type === "session.opened");
@@ -259,7 +259,7 @@ it("clears muxBind on readonly binds and when resuming legacy persisted chats th
   await open("ro", "o1");
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "o1")).toBe(true));
   const opened = events.find((event) => event.type === "session.opened" && event.sessionId === "ro");
-  if (!opened || opened.type !== "session.opened" || !opened.persistence) throw new Error("Missing persistence");
+  if (opened?.type !== "session.opened" || !opened.persistence) throw new Error("Missing persistence");
   expect(events.filter((event) => event.type === "session.config" && event.sessionId === "ro")).toMatchObject([
     { config: { providerOptions: { [MUX_BIND_OPTION]: null } } },
   ]);

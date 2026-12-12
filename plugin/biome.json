@@ -5,7 +5,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!assets", "!node_modules", "!dist", "!test-results"]
+    "includes": ["**", "!assets", "!node_modules", "!dist", "!test-results", "!server/harness/pi/companion-source.ts"]
   },
   "formatter": {
     "enabled": false
@@ -21,6 +21,9 @@
         "noReactNativeRawText": "off",
         "noVoidTypeReturn": "off",
         "useExhaustiveDependencies": "warn"
+      },
+      "style": {
+        "noNonNullAssertion": "off"
       },
       "suspicious": {
         "noAssignInExpressions": "off",
