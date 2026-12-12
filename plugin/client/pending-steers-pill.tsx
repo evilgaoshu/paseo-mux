@@ -134,7 +134,6 @@ export function PendingSteersPopover({ agentId, theme, layout }: PluginComposerP
       style={{
         padding: SPACE.md,
         gap: SPACE.sm,
-        width: compact ? "100%" : 340,
         maxWidth: "100%",
       }}
     >

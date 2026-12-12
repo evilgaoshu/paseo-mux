@@ -8,13 +8,13 @@ import {
   type OverviewSort,
   type SortDirection,
 } from "../view.js";
-import { Chip, GroupByIcon, SheetSection } from "./primitives.js";
+import { Button, Chip, GroupByIcon, SheetSection, SortDirectionIcon } from "./primitives.js";
 import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 /**
  * Paseo-native modal picker for overview grouping & sort direction.
- * Tapping a different dimension switches to it using its natural default direction; tapping the already-selected
- * dimension flips its sort direction. The Order chips let the user set ascending/descending explicitly.
+ * "Group by" selects a grouping dimension without closing or flipping direction on re-tap, while "Order" sets
+ * ascending/descending explicitly so both can be configured in a single session before closing via Done or the sheet.
  */
 export function SortSheet({ open, sort, onChange, onClose, theme, styles }: {
   open: boolean;
@@ -38,17 +38,13 @@ export function SortSheet({ open, sort, onChange, onClose, theme, styles }: {
         ];
 
   const selectDimension = (by: OverviewGroupBy, defaultDir: SortDirection) => {
-    if (by === sort.by) {
-      onChange({ by, dir: sort.dir === "asc" ? "desc" : "asc" });
-    } else {
-      onChange({ by, dir: defaultDir });
-    }
-    onClose();
+    if (by === sort.by) return;
+    onChange({ by, dir: defaultDir });
   };
 
   const selectDirection = (dir: SortDirection) => {
+    if (dir === sort.dir) return;
     onChange({ by: sort.by, dir });
-    onClose();
   };
 
   return (
@@ -94,19 +90,27 @@ export function SortSheet({ open, sort, onChange, onClose, theme, styles }: {
         </SheetSection>
         <SheetSection label="Order" styles={styles}>
           <View style={styles.wrap} accessibilityRole="tablist" accessibilityLabel="Order">
-            {directionChoices.map((choice) => (
-              <Chip
-                key={choice.dir}
-                label={choice.label}
-                selected={sort.dir === choice.dir}
-                onPress={() => selectDirection(choice.dir)}
-                accessibilityRole="tab"
-                styles={styles}
-                theme={theme}
-              />
-            ))}
+            {directionChoices.map((choice) => {
+              const selected = sort.dir === choice.dir;
+              const iconColor = selected ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
+              return (
+                <Chip
+                  key={choice.dir}
+                  label={choice.label}
+                  selected={selected}
+                  icon={<SortDirectionIcon dir={choice.dir} color={iconColor} size={12} />}
+                  onPress={() => selectDirection(choice.dir)}
+                  accessibilityRole="tab"
+                  styles={styles}
+                  theme={theme}
+                />
+              );
+            })}
           </View>
         </SheetSection>
+        <View style={styles.actions}>
+          <Button kind="primary" label="Done" onPress={onClose} styles={styles} />
+        </View>
       </Modal.Content>
     </Modal>
   );

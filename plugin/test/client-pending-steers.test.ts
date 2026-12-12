@@ -493,7 +493,11 @@ describe("MuxPendingSteersPill", () => {
       close: vi.fn(),
       openScreen: vi.fn(),
     });
-    const popoverTree = renderInstance(popoverRoot);
+    const popoverTree = renderInstance(popoverRoot) as ElementNode;
+    // Host PluginPopoverSurface owns popover width (minWidth 280 / maxWidth 420); no hard-coded 340px width.
+    const rootStyle = popoverTree.props?.style as { width?: unknown; maxWidth?: unknown };
+    expect(rootStyle.width).toBeUndefined();
+    expect(rootStyle.maxWidth).toBe("100%");
 
     // Bounded ScrollView contains the queued items.
     const scrollViews = collectElements(popoverTree, (el) => el.type === "ScrollView");

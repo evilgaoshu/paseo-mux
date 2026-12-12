@@ -4,8 +4,8 @@ import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } fro
 import { LOCAL_HOST, type FlatAgent, type PaneSection } from "../view.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
-import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, IconButton, RowButton } from "./primitives.js";
-import type { Navigation, Styles, Theme } from "./styles.js";
+import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton } from "./primitives.js";
+import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
 function remoteWorkspaceFootnote(
   remoteMachines: readonly string[],
@@ -162,50 +162,65 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
   const handleNew = useCallback(() => onNew(targetWorkspaceId), [onNew, targetWorkspaceId]);
   const handleCopySetup = useCallback(() => copyText(PASEO_MUX_INSTALL_COMMAND), [copyText]);
 
-  const headerTitle =
+  const headerLeading =
     groupBy === "host" ? (
-      <View style={styles.headerTitleRow} accessibilityRole="header">
-        <HostBadge host={title} remote={isRemote} styles={styles} theme={theme} />
+      <View accessibilityElementsHidden importantForAccessibility="no">
+        <HostIcon remote={isRemote} color={isRemote ? toneColor(theme, "accent") : theme.colors.foregroundMuted} size={14} />
       </View>
     ) : groupBy === "agent" ? (
-      <View style={styles.headerTitleRow}>
+      <View accessibilityElementsHidden importantForAccessibility="no">
         <AgentGroupBadge spec={section.agentBadge ?? null} styles={styles} theme={theme} />
-        <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{title}</Text>
       </View>
     ) : groupBy === "backend" ? (
-      <View style={styles.headerTitleRow} accessibilityRole="header">
-        <Badge
-          label={title}
-          icon={section.backendKind ? <BackendIcon backend={section.backendKind} color={theme.colors.foregroundMuted} size={12} /> : undefined}
-          styles={styles}
-        />
+      <View accessibilityElementsHidden importantForAccessibility="no">
+        {section.backendKind ? (
+          <BackendIcon backend={section.backendKind} color={theme.colors.foregroundMuted} size={14} />
+        ) : (
+          <GroupByIcon groupBy="backend" color={theme.colors.foregroundMuted} size={14} />
+        )}
       </View>
     ) : groupBy === "activity" ? (
-      <View style={styles.headerTitleRow}>
+      <View accessibilityElementsHidden importantForAccessibility="no">
         <GroupByIcon groupBy="activity" color={theme.colors.foregroundMuted} size={14} />
-        <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{title}</Text>
       </View>
-    ) : (
-      <View style={styles.headerTitleRow}>
-        {showProjectHost ? (
-          <>
-            <HostBadge host={hosts.join(", ")} remote={isRemote} styles={styles} theme={theme} />
-            <Text style={styles.hostSlash}>/</Text>
-          </>
-        ) : null}
-        <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1} accessibilityRole="header">{title}</Text>
-        {sectionBackends.map((backend) => (
-          <Badge
-            key={backend}
-            label={backendLabel(backend)}
-            size="xs"
-            icon={<BackendIcon backend={backend} color={theme.colors.foregroundMuted} size={11} />}
-            styles={styles}
-            style={{ flexShrink: 0 }}
-          />
-        ))}
-      </View>
-    );
+    ) : showProjectHost ? (
+      <>
+        <HostBadge host={hosts.join(", ")} remote={isRemote} styles={styles} theme={theme} />
+        <Text style={styles.hostSlash}>/</Text>
+      </>
+    ) : null;
+
+  const headerAccessibilityLabel =
+    groupBy === "project"
+      ? [
+          showProjectHost ? `${hosts.join(", ")} / ${title}` : title,
+          ...sectionBackends.map(backendLabel),
+        ].join(", ")
+      : title;
+
+  const headerTitle = (
+    <View
+      style={styles.headerTitleRow}
+      accessible
+      accessibilityRole="header"
+      accessibilityLabel={headerAccessibilityLabel}
+    >
+      {headerLeading}
+      <Text style={[styles.h2, { flexShrink: 1, minWidth: 0 }]} numberOfLines={1}>{title}</Text>
+      {groupBy === "project"
+        ? sectionBackends.map((backend) => (
+            <Badge
+              key={backend}
+              label={backendLabel(backend)}
+              size="xs"
+              icon={<BackendIcon backend={backend} color={theme.colors.foregroundMuted} size={11} />}
+              styles={styles}
+              style={{ flexShrink: 0 }}
+            />
+          ))
+        : null}
+    </View>
+  );
 
   return (
     <View style={styles.section}>
