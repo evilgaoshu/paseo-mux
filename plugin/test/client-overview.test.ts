@@ -1159,6 +1159,32 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(collectElements(tree, (el) => el.type === ClosePaneSheet)).toHaveLength(1);
   });
 
+  it("omits a duplicate Mux h1 header and keeps backends status, refresh, and + New in one toolbar row", async () => {
+    const data = { connection, piEnabled: true, chatError: null, workspaces: twoWorkspaces() };
+    const tree = await renderOverview(data);
+    const header = overviewList(tree).props?.ListHeaderComponent as ElementNode;
+
+    // Paseo already renders the screen title from addScreen({ title: "Mux" }), so no duplicate "Mux" header text is rendered.
+    const headingTexts = collectElements(header, (el) => el.type === "Text" && el.props?.accessibilityRole === "header");
+    expect(headingTexts).toEqual([]);
+    const muxTexts = collectElements(header, (el) => el.type === "Text" && textContent(el) === "Mux");
+    expect(muxTexts).toEqual([]);
+
+    // The top toolbar row holds the Backends status pill on the left and Refresh / + New on the right.
+    const headerChildren = (Array.isArray(header.props?.children) ? header.props.children : [header.props?.children]).filter(Boolean) as ElementNode[];
+    const toolbar = headerChildren[0]!;
+    expect(toolbar.type).toBe("View");
+    const backendsBtn = collectElements(toolbar, (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"));
+    expect(backendsBtn).toHaveLength(1);
+    expect(collectElements(toolbar, (el) => el.type === IconButton && el.props?.label === "Refresh")).toHaveLength(1);
+    expect(collectElements(toolbar, (el) => el.type === Button && el.props?.label === "+ New" && el.props?.kind === "primary")).toHaveLength(1);
+
+    // Tapping the Backends status pill still opens BackendsSheet.
+    (backendsBtn[0]!.props!.onPress as () => void)();
+    const afterOpen = await renderOverview(data);
+    expect(collectElements(afterOpen, (el) => el.type === BackendsSheet)[0]!.props?.open).toBe(true);
+  });
+
   it("keeps the loading, no-workspaces and nothing-matches states as the list's empty component", async () => {
     const empty = (tree: unknown) => overviewList(tree).props?.ListEmptyComponent;
 

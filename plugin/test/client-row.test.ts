@@ -197,8 +197,13 @@ describe("compact vs expanded row view", () => {
       stateChangedExact: true,
       cache: cache(255),
     });
+    const wideAlertOnly = rowTexts(alertingNoActivity, "Approve", NOW, { compact: false, grouped: true, expanded: false });
+    expect(wideAlertOnly.headSuffix).toBeNull();
+    expect(wideAlertOnly.times).toBe("cache cold in 45s ⚠\uFE0E (est.)");
+    expect(wideAlertOnly.alert).toBe(true);
     const narrowAlertOnly = rowTexts(alertingNoActivity, "Approve", NOW, { compact: true, grouped: true, expanded: false });
     expect(narrowAlertOnly.place).toBe("Blocked · one");
+    expect(narrowAlertOnly.headSuffix).toBeNull();
     expect(narrowAlertOnly.times).toBe("cache 45s⚠\uFE0E est.");
     expect(narrowAlertOnly.alert).toBe(true);
 
@@ -273,26 +278,46 @@ describe("compact vs expanded row view", () => {
     });
   });
 
-  it("compact falls back to state duration, then session start, then cache, then empty, without repeating status on phones", () => {
+  it("falls back to inline state duration without repeating status on wide or compact rows, then session start, then cache, then empty", () => {
     const stateOnly = item({
       status: "working",
       stateChangedAt: new Date(NOW - 7 * 60_000).toISOString(),
       stateChangedExact: true,
       sessionStartedAt: new Date(NOW - 3600_000).toISOString(),
     });
-    expect(rowTexts(stateOnly, "x", NOW, { compact: false, grouped: true, expanded: false }).times).toBe("working 7m");
+    const wideStateOnly = rowTexts(stateOnly, "x", NOW, { compact: false, grouped: true, expanded: false });
+    expect(wideStateOnly.headSuffix).toBe("7m");
+    expect(wideStateOnly.times).toBe("");
     const narrowStateOnly = rowTexts(stateOnly, "x", NOW, { compact: true, grouped: true, expanded: false });
     expect(narrowStateOnly.place).toBe("Working 7m · one");
+    expect(narrowStateOnly.headSuffix).toBeNull();
     expect(narrowStateOnly.times).toBe("");
 
+    const lowerBoundBlocked = item({
+      status: "blocked",
+      stateChangedAt: new Date(NOW - 4 * 60_000).toISOString(),
+      stateChangedExact: false,
+    });
+    const wideBound = rowTexts(lowerBoundBlocked, "x", NOW, { compact: false, grouped: true, expanded: false });
+    expect(wideBound.headSuffix).toBe("≥ 4m");
+    expect(wideBound.times).toBe("");
+    const narrowBound = rowTexts(lowerBoundBlocked, "x", NOW, { compact: true, grouped: true, expanded: false });
+    expect(narrowBound.place).toBe("Blocked ≥ 4m · one");
+    expect(narrowBound.headSuffix).toBeNull();
+    expect(narrowBound.times).toBe("");
+
     const startOnly = item({ status: "idle", sessionStartedAt: new Date(NOW - 3600_000).toISOString() });
-    expect(rowTexts(startOnly, "x", NOW, { compact: false, grouped: true, expanded: false }).times).toBe("started 1h ago");
+    const wideStart = rowTexts(startOnly, "x", NOW, { compact: false, grouped: true, expanded: false });
+    expect(wideStart.headSuffix).toBeNull();
+    expect(wideStart.times).toBe("started 1h ago");
     expect(rowTexts(startOnly, "x", NOW, { compact: true, grouped: true, expanded: false }).times).toBe("started 1h");
 
     const cacheOnly = item({ status: "idle", cache: cache(120) });
     expect(rowTexts(cacheOnly, "x", NOW, { compact: false, grouped: true, expanded: false }).times).toBe("cache cold in 3m (est.)");
 
-    expect(rowTexts(plain(), "zsh", NOW, { compact: false, grouped: true, expanded: false }).times).toBe("");
+    const plainWide = rowTexts(plain(), "zsh", NOW, { compact: false, grouped: true, expanded: false });
+    expect(plainWide.headSuffix).toBeNull();
+    expect(plainWide.times).toBe("");
   });
 
   it("phone compact omits state duration from place, while phone expanded keeps it and both active + cache", () => {

@@ -58,7 +58,7 @@ function SectionGap() {
 }
 
 /**
- * The Mux screen. Top to bottom: the title bar (refresh, + New) and backend status; anything that needs attention; search
+ * The Mux screen. Top to bottom: the toolbar (backend status, refresh, + New); anything that needs attention; search
  * and filter chips; then one section per backend workspace. A row's tap does the obvious thing and "⋯" holds the rest, so
  * the list itself carries no toggles. Everything above the sections is the list's header; the sections are its virtualized
  * cells, so a large overview only mounts the workspaces near the viewport.
@@ -201,21 +201,20 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
   const header = (
     <View style={styles.overviewHeader}>
-      <View style={styles.stackTight}>
-        <View style={styles.header}>
-          <Text style={[styles.h1, styles.grow]} accessibilityRole="header">Mux</Text>
-          <IconButton glyph={refreshing ? "…" : "↻"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
-          {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
+      <View style={styles.header}>
+        <View style={styles.grow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Backends: ${status.text}`}
+            onPress={() => setSheet({ kind: "backends" })}
+            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+            style={({ pressed }) => [styles.backendsLink, { maxWidth: "100%" as const }, pressed && styles.pressed]}
+          >
+            <Badge label={status.text} tone={status.tone} dot styles={styles} />
+          </Pressable>
         </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Backends: ${status.text}`}
-          onPress={() => setSheet({ kind: "backends" })}
-          hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-          style={({ pressed }) => [styles.backendsLink, pressed && styles.pressed]}
-        >
-          <Badge label={status.text} tone={status.tone} dot styles={styles} />
-        </Pressable>
+        <IconButton glyph={refreshing ? "…" : "↻"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
+        {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
       </View>
 
       {query.error ? (

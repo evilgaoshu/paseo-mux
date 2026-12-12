@@ -177,7 +177,7 @@ export function Banner({ tone, title, children, action, styles, theme }: {
     <View accessibilityRole="alert" style={edge}>
       {title ? <Text style={styles.strong}>{title}</Text> : null}
       {typeof children === "string" ? <Text style={styles.muted} selectable>{children}</Text> : children}
-      {action ? <View style={styles.wrap}>{action}</View> : null}
+      {action ? <View style={styles.actions}>{action}</View> : null}
     </View>
   );
 }

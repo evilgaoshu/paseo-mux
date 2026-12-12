@@ -821,26 +821,30 @@ esac
       expect(overviewScrollWidth).toBeLessThanOrEqual(390);
 
       // Open PaneSheet for the local Pi pane (no companion installed in sandbox HOME -> exercises both PR #177 & PR #182).
-      // Locate the Pi text label and click the row's "More for ..." button on the same horizontal band.
-      const piLabel = mobilePage.getByText("Pi", { exact: true }).first();
-      await piLabel.waitFor({ state: "visible", timeout: 15_000 });
-      const piBox = await piLabel.boundingBox();
+      // Compact rows hide redundant `paneHarness` text on line 1 (HarnessBadge conveys the icon), so match the Pi row
+      // via its accessible `agentSpeech` label and click the "More for ..." button on the same horizontal band.
+      const piRow = mobilePage
+        .locator(
+          "button[aria-label*=', Pi,'], [role='button'][aria-label*=', Pi,'], button[aria-label^='Pi,'], [role='button'][aria-label^='Pi,']",
+        )
+        .first();
+      await piRow.waitFor({ state: "visible", timeout: 15_000 });
+      const piBox = await piRow.boundingBox();
       expect(piBox).not.toBeNull();
+      const piCenterY = piBox!.y + piBox!.height / 2;
       const moreButtons = mobilePage.locator("button[aria-label^='More for '], [role='button'][aria-label^='More for ']");
       const moreCount = await moreButtons.count();
       let clickedPiMore = false;
       for (let i = 0; i < moreCount; i++) {
         const candidate = moreButtons.nth(i);
         const box = await candidate.boundingBox();
-        if (box && Math.abs(box.y - piBox!.y) < 36) {
+        if (box && Math.abs((box.y + box.height / 2) - piCenterY) < 36) {
           await candidate.click();
           clickedPiMore = true;
           break;
         }
       }
-      if (!clickedPiMore) {
-        await piLabel.click();
-      }
+      expect(clickedPiMore).toBe(true);
 
       await mobilePage.getByText("Open in terminal", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
       await mobilePage.waitForTimeout(300);
