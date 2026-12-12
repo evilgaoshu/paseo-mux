@@ -959,7 +959,7 @@ export const piAdapter: PiAdapter = {
       return classifyPromptDelivery(undefined, error, expectation);
     }
   },
-  cliVersion: { command: "pi", args: ["--version"] },
+  cliVersion: { command: "pi", args: ["--version"], verifiedBaseline: "1.8.0" },
   getCatalogCacheKey: () => undefined,
   nativeSessionKey: (ref: AgentSessionRef) => ref.kind === "path" ? normalizePiSessionPath(ref.value) ?? ref.value : ref.value,
   async resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }) {

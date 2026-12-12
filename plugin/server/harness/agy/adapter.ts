@@ -183,7 +183,7 @@ export const agyAdapter: AgyAdapter = {
   catalogRefresh: "on_demand",
   readCatalog: (ctx) => readAgyCatalog({ host: ctx?.host, signal: ctx?.signal }),
   getCatalogCacheKey: (options) => agyCatalogCacheKey(options),
-  cliVersion: { command: "agy", args: ["--version"] },
+  cliVersion: { command: "agy", args: ["--version"], verifiedBaseline: "1.5.25" },
   resumeArgs: agyResumeArgs,
   sessionRoots: (ctx) => agySessionRoots(ctx),
   resolveSessionFile: (ref, ctx) =>

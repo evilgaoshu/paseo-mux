@@ -2123,10 +2123,10 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       now: () => 10_000,
       execFile: async () => ({
         stdout: [
-          ` 6000  6000  6001 Ss   ttys007  ${lstart} zsh              -zsh`,
-          ` 6001  6001  6001 S+   ttys007  ${lstart} node             node /opt/lib/@anthropic-ai/claude-code/cli.js --resume ${claudeResumeId}`,
-          ` 6010  6010  6011 Ss   ttys008  ${lstart} zsh              -zsh`,
-          ` 6011  6011  6011 S+   ttys008  ${lstart} node             node`,
+          ` 6000     1  6000  6001 Ss   ttys007  01:00 ${lstart} zsh              -zsh`,
+          ` 6001  6000  6001  6001 S+   ttys007  00:30 ${lstart} node             node /opt/lib/@anthropic-ai/claude-code/cli.js --resume ${claudeResumeId}`,
+          ` 6010     1  6010  6011 Ss   ttys008  01:00 ${lstart} zsh              -zsh`,
+          ` 6011  6010  6011  6011 S+   ttys008  00:30 ${lstart} node             node`,
         ].join("\n"),
       }),
     });
@@ -2348,8 +2348,8 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       now: () => 20_000,
       execFile: async () => ({
         stdout: [
-          ` 7000  7000  7001 Ss   ttys012  ${lstart} zsh              -zsh`,
-          ` 7001  7001  7001 S+   s012     ${lstart} node             node /opt/lib/@anthropic-ai/claude-code/cli.js`,
+          ` 7000     1  7000  7001 Ss   ttys012  01:00 ${lstart} zsh              -zsh`,
+          ` 7001  7000  7001  7001 S+   s012     00:30 ${lstart} node             node /opt/lib/@anthropic-ai/claude-code/cli.js`,
         ].join("\n"),
       }),
     });

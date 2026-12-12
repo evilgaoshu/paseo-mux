@@ -156,7 +156,7 @@ export const codexAdapter: CodexAdapter = {
   readCatalog: (ctx) => readCodexCatalog({ host: ctx?.host }),
   getCatalogCacheKey: (options) => codexCatalogCacheKey(options),
   inProcessResetCommand: "/new",
-  cliVersion: { command: "codex", args: ["--version"] },
+  cliVersion: { command: "codex", args: ["--version"], verifiedBaseline: "0.172.0" },
   resumeArgs,
   listCommands: listCodexCommands,
   readQuota: ({ snapshot, host }) => snapshot?.quota ?? readCodexLatestQuota(host),

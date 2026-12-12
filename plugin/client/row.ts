@@ -1,6 +1,23 @@
+import type { BlockingSubprocess } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
 import { agentSpeech, isFinishedUnseen, paneText, plainState, shortPath, statusLabel, tabText, workspaceText } from "./helpers.js";
 import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, TICK_SLOW_MS, TICK_SPEECH_MS, tickIntervalMs, type CacheState } from "./time.js";
+
+/** Format a display-only longest-running descendant subprocess (e.g. `npm test · 42s`). */
+export function formatBlockingSubprocess(proc: BlockingSubprocess | null | undefined): string | null {
+  if (!proc?.command) return null;
+  if (proc.elapsedSec === null || proc.elapsedSec === undefined) return proc.command;
+  const sec = Math.max(0, Math.floor(proc.elapsedSec));
+  if (sec < 60) return `${proc.command} · ${sec}s`;
+  if (sec < 3600) {
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${proc.command} · ${rem === 0 ? `${mins}m` : `${mins}m ${rem}s`}`;
+  }
+  const hours = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  return `${proc.command} · ${mins === 0 ? `${hours}h` : `${hours}h ${mins}m`}`;
+}
 
 /**
  * The strings one agent row shows, built from plain values for `PaneRowContent` (the row's leaf clock): only visible
@@ -116,6 +133,8 @@ export function rowTexts(
   const tab = addedName(tabText(item.tab), item, label);
   const cacheAlert = isCacheAlert(state, agent.status);
   const statusWord = isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status);
+  const blockingHint =
+    !agent.plain && agent.status === "working" ? formatBlockingSubprocess(agent.blockingSubprocess) : null;
   let place: string;
   let times: string[];
   let headSuffix: string | null = null;
@@ -123,7 +142,7 @@ export function rowTexts(
     // Both compact and wide rows already lead with the status word; when state duration is the fallback time fact,
     // keep it on the status head (folded into `place` on compact, exposed as `headSuffix` on wide) instead of
     // repeating the status word in `times`.
-    const inlineStateDur = !inputAlert && !(cacheAlert && cache) && !active && Boolean(stateDur);
+    const inlineStateDur = !inputAlert && !(cacheAlert && cache) && !blockingHint && !active && Boolean(stateDur);
     if (opts.compact) {
       const head = agent.plain ? plainState(agent) : `${statusWord}${inlineStateDur ? ` ${stateDur}` : ""}`;
       place = [head, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
@@ -131,16 +150,21 @@ export function rowTexts(
       place = [extraContext, grouped(item, opts.grouped, tab)].filter(Boolean).join(" · ");
       headSuffix = inlineStateDur ? stateDur : null;
     }
-    const one = inlineStateDur ? "" : compactTimeFact(agent, state, active, started, cache, opts.compact);
+    const one = inlineStateDur
+      ? ""
+      : inputAlert || (cacheAlert && cache)
+        ? compactTimeFact(agent, state, active, started, cache, opts.compact)
+        : (blockingHint ?? compactTimeFact(agent, state, active, started, cache, opts.compact));
     times = one ? [one] : [];
   } else if (opts.compact) {
     const head = agent.plain ? plainState(agent) : `${statusWord}${stateDur ? ` ${stateDur}` : ""}`;
     place = [head, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
-    times = [active ? `active ${stripAgo(active)}` : null, cache].filter((part): part is string => Boolean(part));
+    times = [blockingHint, active ? `active ${stripAgo(active)}` : null, cache].filter((part): part is string => Boolean(part));
   } else {
     // The pane number is returned apart from the place, so a narrow row can shorten the place and still show it.
     place = [extraContext, grouped(item, opts.grouped, tab), showCwd ? shortPath(agent.cwd as string) : null].filter(Boolean).join(" · ");
     times = [
+      blockingHint,
       active ? `active ${active}` : null,
       stateDur ? `${agent.status} ${stateDur}` : null,
       cache,
@@ -189,6 +213,10 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
     lines.push({ label: "Input", value: "Read-only (no input companion)" });
   }
   if (agent.plain) lines.push({ label: "Running", value: agent.program ? `${agent.program}${agent.isShell ? " (shell)" : ""}` : "unknown program (no agent detected)" });
+  else if (agent.status === "working" && agent.blockingSubprocess) {
+    const formatted = formatBlockingSubprocess(agent.blockingSubprocess);
+    if (formatted) lines.push({ label: "Running", value: formatted });
+  }
   if (agent.cwd) lines.push({ label: "Folder", value: agent.cwd });
   lines.push({ label: "Pane", value: agent.paneId }, { label: "Terminal", value: agent.terminalId });
   return lines;

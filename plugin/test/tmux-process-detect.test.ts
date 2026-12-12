@@ -70,7 +70,7 @@ describe("tmux ID namespacing & attach helpers", () => {
 describe("tmux process inspection & agent detection", () => {
   it("parses Linux /proc/<pid>/stat (including parens/spaces in comm) and resolves foreground group", async () => {
     const parsed = parseLinuxProcStat("200 (claude (v2)) S 100 200 100 34817 200 4194304 0 0 0 0");
-    expect(parsed).toEqual({ comm: "claude (v2)", pgrp: 200, tpgid: 200 });
+    expect(parsed).toEqual({ comm: "claude (v2)", ppid: 100, pgrp: 200, tpgid: 200, startTimeTicks: null });
 
     const files: Record<string, string> = {
       "/proc/100/stat": "100 (zsh) S 1 100 100 34817 200 4194304 0 0 0 0",
