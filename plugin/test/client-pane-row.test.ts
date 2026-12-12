@@ -963,9 +963,9 @@ describe("PaneRow inline close button (Scheme B)", () => {
     const { tree } = await renderPaneRow({ item, compact: false, onClosePane, onMore });
 
     const iconButtons = collectElements(tree, (el) => el.type === IconButton);
-    expect(iconButtons.map((b) => [b.props?.glyph, b.props?.label, b.props?.disabled])).toEqual([
-      ["×", "Close Build worker", false],
-      ["⋯", "More for Build worker", undefined],
+    expect(iconButtons.map((b) => [b.props?.icon, b.props?.label, b.props?.disabled])).toEqual([
+      ["X", "Close Build worker", false],
+      ["Ellipsis", "More for Build worker", undefined],
     ]);
 
     (iconButtons[0]!.props!.onPress as () => void)();
@@ -977,17 +977,17 @@ describe("PaneRow inline close button (Scheme B)", () => {
   it("hides inline × on compact rows and remote rows", async () => {
     const localItem = makeItem({ terminalId: "hc:t1", paneId: "hc:p1", title: "Local shell" });
     const compactRender = await renderPaneRow({ item: localItem, compact: true });
-    expect(collectElements(compactRender.tree, (el) => el.type === IconButton).map((b) => b.props?.glyph)).toEqual(["⋯"]);
+    expect(collectElements(compactRender.tree, (el) => el.type === IconButton).map((b) => b.props?.icon)).toEqual(["Ellipsis"]);
 
     const remoteItem = makeItem({ terminalId: "hc:homelab/t3", paneId: "hc:homelab/t3", title: "Remote worker" });
     const remoteWideRender = await renderPaneRow({ item: remoteItem, compact: false });
-    expect(collectElements(remoteWideRender.tree, (el) => el.type === IconButton).map((b) => b.props?.glyph)).toEqual(["⋯"]);
+    expect(collectElements(remoteWideRender.tree, (el) => el.type === IconButton).map((b) => b.props?.icon)).toEqual(["Ellipsis"]);
   });
 
   it("disables inline × while the row is busy", async () => {
     mockOpenAgentState.link.isPending = true;
     const { tree } = await renderPaneRow({ item: makeItem({ title: "Busy agent" }), compact: false });
-    const closeBtn = collectElements(tree, (el) => el.type === IconButton && el.props?.glyph === "×")[0];
+    const closeBtn = collectElements(tree, (el) => el.type === IconButton && el.props?.icon === "X")[0];
     expect(closeBtn?.props?.disabled).toBe(true);
   });
 });

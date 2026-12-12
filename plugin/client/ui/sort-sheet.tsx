@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Modal } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import {
   OVERVIEW_GROUP_OPTIONS,
   overviewGroupOption,
@@ -81,9 +81,9 @@ export function SortSheet({ open, sort, onChange, onClose, theme, styles }: {
                     <Text style={styles.small} numberOfLines={1}>{option.description}</Text>
                   </View>
                   {selected ? (
-                    <Text style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
-                      ✓
-                    </Text>
+                    <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
+                      <Icon name="Check" size={15} color={toneColor(theme, "accent")} />
+                    </View>
                   ) : null}
                 </Pressable>
               );

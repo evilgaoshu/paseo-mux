@@ -116,7 +116,7 @@ describe("client styles & primitives (Issue #21 P3)", () => {
 
     const onPress = vi.fn();
     const clearButton = IconButton({
-      glyph: "×",
+      icon: "X",
       label: "Clear search",
       onPress,
       styles: compactStyles,
@@ -127,6 +127,13 @@ describe("client styles & primitives (Issue #21 P3)", () => {
       accessibilityLabel: "Clear search",
       accessibilityState: { disabled: false },
       hitSlop: 6,
+    });
+    const iconWrapper = clearButton.props?.children as ElementNode;
+    expect(iconWrapper.type).toBe("View");
+    expect(iconWrapper.props).toMatchObject({ accessibilityElementsHidden: true, importantForAccessibility: "no" });
+    expect(iconWrapper.props?.children).toMatchObject({
+      type: "Icon",
+      props: { name: "X", size: 16, color: compactStyles.iconText.color },
     });
     (clearButton.props!.onPress as () => void)();
     expect(onPress).toHaveBeenCalledOnce();

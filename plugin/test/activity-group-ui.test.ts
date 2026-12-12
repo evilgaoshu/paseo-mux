@@ -53,6 +53,10 @@ vi.mock("react-native", () => ({
   View: "View",
 }));
 
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
+}));
+
 interface ElementNode {
   type: unknown;
   props?: Record<string, unknown>;
@@ -135,9 +139,9 @@ function makeStep(id: string, overrides: Partial<ActivityStep> = {}): ActivitySt
 
 interface ActivityGroupRowModule {
   OMISSION_HEAD_COUNT: number;
-  stepKindBadge: (kind: ActivityStepKind) => string;
+  stepKindIcon: (kind: ActivityStepKind) => string;
   stepStatusTone: (step: Pick<ActivityStep, "status" | "error">) => string;
-  groupIndicator: (status: ActivityGroupData["status"], expanded: boolean) => { glyph: string; tone: string };
+  groupIndicator: (status: ActivityGroupData["status"], expanded: boolean) => { icon: string; tone: string };
   hasExpandableDetail: (step: Pick<ActivityStep, "subtitle" | "detail" | "error">) => boolean;
   formatStepExitCode: (exitCode: number | null | undefined) => string | null;
   splitStepsForOmissionNotice: (
@@ -384,11 +388,11 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
   it("maps step kinds, status tones, group indicators, expandable checks, exit codes, and omission splits", async () => {
     const mod = await loadActivityGroupRowModule();
 
-    // Every step kind has a distinct non-empty monochrome glyph
+    // Every step kind has a distinct PascalCase Lucide icon name
     const kinds: ActivityStepKind[] = ["thinking", "command", "read", "search", "fetch", "tool"];
-    const glyphs = kinds.map((k) => mod.stepKindBadge(k));
-    expect(new Set(glyphs).size).toBe(kinds.length);
-    for (const g of glyphs) expect(g.length).toBeGreaterThan(0);
+    const icons = kinds.map((k) => mod.stepKindIcon(k));
+    expect(new Set(icons).size).toBe(kinds.length);
+    expect(icons).toEqual(["LoaderCircle", "Terminal", "FileText", "Search", "Globe", "Wrench"]);
 
     // Status tones
     expect(mod.stepStatusTone({ status: "running" })).toBe("accent");
@@ -398,12 +402,12 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     expect(mod.stepStatusTone({ status: "completed", error: "Timed out" })).toBe("danger");
 
     // Group indicators
-    expect(mod.groupIndicator("running", false)).toEqual({ glyph: "●", tone: "accent" });
-    expect(mod.groupIndicator("running", true)).toEqual({ glyph: "▾", tone: "accent" });
-    expect(mod.groupIndicator("failed", false)).toEqual({ glyph: "▸", tone: "danger" });
-    expect(mod.groupIndicator("failed", true)).toEqual({ glyph: "▾", tone: "danger" });
-    expect(mod.groupIndicator("completed", false)).toEqual({ glyph: "▸", tone: "muted" });
-    expect(mod.groupIndicator("completed", true)).toEqual({ glyph: "▾", tone: "muted" });
+    expect(mod.groupIndicator("running", false)).toEqual({ icon: "LoaderCircle", tone: "accent" });
+    expect(mod.groupIndicator("running", true)).toEqual({ icon: "ChevronDown", tone: "accent" });
+    expect(mod.groupIndicator("failed", false)).toEqual({ icon: "ChevronRight", tone: "danger" });
+    expect(mod.groupIndicator("failed", true)).toEqual({ icon: "ChevronDown", tone: "danger" });
+    expect(mod.groupIndicator("completed", false)).toEqual({ icon: "ChevronRight", tone: "muted" });
+    expect(mod.groupIndicator("completed", true)).toEqual({ icon: "ChevronDown", tone: "muted" });
 
     // Expandable detail detection
     expect(mod.hasExpandableDetail({})).toBe(false);
@@ -482,13 +486,15 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
       steps,
     };
 
-    // Collapsed by default: shows primary + failedText, hides steps and omission notice.
+    // Collapsed by default: shows primary + failedText + ChevronRight Lucide Icon, hides steps and omission notice.
     const collapsed = renderRow(data);
     const headerButton = collectElements(collapsed, (el) => el.type === "Pressable")[0]!;
     expect(headerButton.props).toMatchObject({
       accessibilityRole: "button",
       accessibilityState: { expanded: false },
     });
+    const collapsedIcons = collectElements(collapsed, (el) => el.type === "Icon");
+    expect(collapsedIcons.map((el) => el.props?.name)).toEqual(["ChevronRight"]);
     const collapsedTexts = collectElements(collapsed, (el) => el.type === "Text").map(textContent);
     expect(collapsedTexts).toContain("Thought 12s · 1 command, 1 read, 1 search, 1 fetch, 1 action");
     expect(collapsedTexts).toContain("1 failed");
@@ -500,6 +506,17 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     const expanded = renderRow(data);
     const expandedHeader = collectElements(expanded, (el) => el.type === "Pressable")[0]!;
     expect(expandedHeader.props?.accessibilityState).toEqual({ expanded: true, disabled: false });
+    const expandedIcons = collectElements(expanded, (el) => el.type === "Icon");
+    expect(expandedIcons.map((el) => el.props?.name)).toEqual([
+      "ChevronDown",
+      "LoaderCircle",
+      "FileText",
+      "Search",
+      "Globe",
+      "Wrench",
+      "Terminal",
+      "ChevronRight",
+    ]);
 
     const expandedTexts = collectElements(expanded, (el) => el.type === "Text").map(textContent);
     const idxS5 = expandedTexts.indexOf("List directory");
@@ -523,6 +540,8 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     // Tap step s6 to reveal subtitle, error (in readable statusDanger), and selectable detail.
     (stepButton.props!.onPress as () => void)();
     const stepExpanded = renderRow(data, lightTheme);
+    const stepExpandedIcons = collectElements(stepExpanded, (el) => el.type === "Icon");
+    expect(stepExpandedIcons.at(-1)?.props?.name).toBe("ChevronDown");
     const lightPalette = derivePalette(LIGHT_COLORS);
     const stepExpandedTexts = collectElements(stepExpanded, (el) => el.type === "Text");
     const textValues = stepExpandedTexts.map(textContent);
