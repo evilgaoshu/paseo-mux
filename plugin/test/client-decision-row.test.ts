@@ -233,8 +233,24 @@ describe("DecisionRow component", () => {
       title: "",
       at: "2026-11-12T13:10:00.000Z",
     });
-    const styles = (singleLine.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
-    expect(styles[0]).toMatchObject({ minHeight: 44, justifyContent: "center" });
+    // Short/empty content renders as a non-button View with the same 44pt minimum height.
+    expect(singleLine.type).toBe("View");
+    expect(singleLine.props?.style).toMatchObject({ minHeight: 44, justifyContent: "center" });
+    expect(singleLine.props?.accessibilityRole).toBeUndefined();
+    expect(singleLine.props?.accessibilityHint).toBeUndefined();
+    expect(singleLine.props?.accessibilityState).toBeUndefined();
+
+    resetHooks();
+    const longLine = await renderDecisionRow({
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "x".repeat(141),
+      at: "2026-11-12T13:10:00.000Z",
+    });
+    expect(longLine.type).toBe("Pressable");
+    const longStyles = (longLine.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
+    expect(longStyles[0]).toMatchObject({ minHeight: 44, justifyContent: "center" });
   });
 
   it("applies semantic palette colors, Lucide outcome icon, and formatted data.at time per outcome", async () => {
@@ -242,9 +258,8 @@ describe("DecisionRow component", () => {
     const base = { kind: "tool" as const, source: "paseo" as const, title: "Allow tool: bash", at: "2026-11-12T13:10:00.000Z" };
 
     const approvedTree = await renderDecisionRow({ ...base, outcome: "approved" });
-    const approvedStyleFn = approvedTree.props!.style as (state: { pressed: boolean }) => unknown[];
-    const approvedStyles = approvedStyleFn({ pressed: false }) as Array<Record<string, unknown>>;
-    expect(approvedStyles[0]).toMatchObject({ borderLeftColor: palette.statusSuccess, borderLeftWidth: 3 });
+    expect(approvedTree.type).toBe("View");
+    expect(approvedTree.props?.style).toMatchObject({ borderLeftColor: palette.statusSuccess, borderLeftWidth: 3 });
     const approvedIcons = collectElements(approvedTree, (el) => el.type === "Icon");
     expect(approvedIcons).toHaveLength(1);
     expect(approvedIcons[0]!.props).toEqual({ name: "CircleCheck", size: 14, color: palette.statusSuccess });
@@ -259,7 +274,11 @@ describe("DecisionRow component", () => {
     });
     const approvedTexts = collectElements(approvedTree, (el) => el.type === "Text");
     expect(approvedTexts.map(textContent)).toContain("Approved in Paseo");
-    expect(approvedTexts.map(textContent)).toContain("Allow tool: bash");
+    const approvedTitle = approvedTexts.find((el) => textContent(el) === "Allow tool: bash")!;
+    expect(approvedTitle).toBeDefined();
+    // Short content is unclamped and directly selectable without requiring an expand tap.
+    expect(approvedTitle.props?.numberOfLines).toBeUndefined();
+    expect(approvedTitle.props?.selectable).toBe(true);
     // A formatted clock time (HH:mm or date + HH:mm depending on local TZ) is rendered.
     const timeText = formatDecisionTime(base.at, new Date(NOW), NOW)!;
     expect(approvedTexts.map(textContent)).toContain(timeText);
@@ -268,9 +287,8 @@ describe("DecisionRow component", () => {
 
     resetHooks();
     const deniedTree = await renderDecisionRow({ ...base, outcome: "denied" });
-    const deniedStyles = (deniedTree.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: true });
-    expect(deniedStyles[0]).toMatchObject({ borderLeftColor: palette.statusDanger });
-    expect(deniedStyles[1]).toEqual({ opacity: 0.8 });
+    expect(deniedTree.type).toBe("View");
+    expect(deniedTree.props?.style).toMatchObject({ borderLeftColor: palette.statusDanger });
     expect(collectElements(deniedTree, (el) => el.type === "Icon")[0]!.props).toEqual({
       name: "CircleX",
       size: 14,
@@ -284,8 +302,8 @@ describe("DecisionRow component", () => {
       source: "system",
       note: "Card withdrawn: dialog changed",
     });
-    const withdrawnStyles = (withdrawnTree.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
-    expect(withdrawnStyles[0]).toMatchObject({ borderLeftColor: palette.statusWarning });
+    expect(withdrawnTree.type).toBe("View");
+    expect(withdrawnTree.props?.style).toMatchObject({ borderLeftColor: palette.statusWarning });
     expect(collectElements(withdrawnTree, (el) => el.type === "Icon")[0]!.props).toEqual({
       name: "CircleAlert",
       size: 14,
@@ -297,8 +315,8 @@ describe("DecisionRow component", () => {
 
     resetHooks();
     const chatTree = await renderDecisionRow({ ...base, kind: "question", outcome: "chat" }, { theme: lightTheme });
-    const chatStyles = (chatTree.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown>>)({ pressed: false });
-    expect(chatStyles[0]).toMatchObject({ borderLeftColor: LIGHT_COLORS.border });
+    expect(chatTree.type).toBe("View");
+    expect(chatTree.props?.style).toMatchObject({ borderLeftColor: LIGHT_COLORS.border });
     expect(collectElements(chatTree, (el) => el.type === "Icon")[0]!.props).toEqual({
       name: "CornerDownLeft",
       size: 14,
@@ -360,12 +378,15 @@ describe("DecisionRow component", () => {
       at: "invalid-iso",
     };
     const tree = await renderDecisionRow(data, { timestamp: fallbackTs });
-    const texts = collectElements(tree, (el) => el.type === "Text").map(textContent);
+    const textNodes = collectElements(tree, (el) => el.type === "Text");
+    const texts = textNodes.map(textContent);
     expect(texts).toContain(formatDecisionTime(null, fallbackTs, NOW)!);
-    expect(texts).toContain("Auto-selected default");
+    const noteNode = textNodes.find((el) => textContent(el) === "Auto-selected default")!;
+    expect(noteNode).toBeDefined();
+    expect(noteNode.props?.selectable).toBe(true);
   });
 
-  it("renders optionLabel and optionScope cleanly, includes them in accessibilityLabel, and stays unchanged when absent", async () => {
+  it("renders optionLabel and optionScope cleanly, keeps short rows non-interactive & directly selectable, and includes them in accessibilityLabel", async () => {
     const base: DecisionRowData = {
       kind: "tool",
       outcome: "approved",
@@ -375,6 +396,10 @@ describe("DecisionRow component", () => {
     };
 
     const withoutOption = await renderDecisionRow(base);
+    expect(withoutOption.type).toBe("View");
+    expect(withoutOption.props?.accessibilityRole).toBeUndefined();
+    expect(withoutOption.props?.accessibilityHint).toBeUndefined();
+    expect(withoutOption.props?.accessibilityState).toBeUndefined();
     const withoutTexts = collectElements(withoutOption, (el) => el.type === "Text").map(textContent);
     expect(withoutTexts).not.toContain("Show more");
     expect(String(withoutOption.props?.accessibilityLabel)).not.toContain("Allow once");
@@ -385,11 +410,15 @@ describe("DecisionRow component", () => {
       optionLabel: "Yes, proceed (y)",
       optionScope: "once",
     });
+    expect(withBoth.type).toBe("View");
+    expect(withBoth.props?.accessibilityRole).toBeUndefined();
+    expect(withBoth.props?.accessibilityHint).toBeUndefined();
+    expect(withBoth.props?.accessibilityState).toBeUndefined();
     const withBothTexts = collectElements(withBoth, (el) => el.type === "Text");
     const optionNode = withBothTexts.find((el) => textContent(el) === "Yes, proceed (y) (Allow once)");
     expect(optionNode).toBeDefined();
-    expect(optionNode!.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
-    expect(optionNode!.props?.selectable).toBe(false);
+    expect(optionNode!.props?.numberOfLines).toBeUndefined();
+    expect(optionNode!.props?.selectable).toBe(true);
     expect(withBothTexts.map(textContent)).not.toContain("Show more");
     expect(String(withBoth.props?.accessibilityLabel)).toContain("Yes, proceed (y) (Allow once)");
     // Exactly one extra Text node compared to absent optionLabel/optionScope.
@@ -443,14 +472,20 @@ describe("DecisionRow component", () => {
     expect(collapsedAgainOption.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
   });
 
-  it("applies desktop hover highlight and keyboard focus ring alongside pressed feedback", async () => {
+  it("applies desktop hover highlight and keyboard focus ring alongside pressed feedback on expandable rows", async () => {
     const darkPalette = derivePalette(DARK_COLORS);
     const row = await renderDecisionRow({
       kind: "tool",
       outcome: "approved",
       source: "paseo",
-      title: "Allow tool: bash",
+      title: "Run command:\nline 2\nline 3\nline 4\nline 5",
       at: "2026-11-12T13:10:00.000Z",
+    });
+    expect(row.type).toBe("Pressable");
+    expect(row.props).toMatchObject({
+      accessibilityRole: "button",
+      accessibilityHint: "Expand full approval details",
+      accessibilityState: { expanded: false },
     });
     const styleFn = row.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
     const flatten = (entries: unknown[]) =>

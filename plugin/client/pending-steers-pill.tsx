@@ -1,17 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import * as PaseoClient from "@getpaseo/plugin/client";
 import {
   useAgent,
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
+  type PluginPaseoApi,
 } from "@getpaseo/plugin/client";
+import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { ComposerPill, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
   muxPendingSteersSub,
   type PendingSteersSnapshot,
 } from "../shared/pending-steers.js";
-import { monoFontFamily, paletteFor, SPACE } from "./ui/styles.js";
+import { boundTerminalIdOf, remoteHostOf, type RemoteAgentSnapshot } from "../shared/remote.js";
+import { muxFoldersSuggestRpc } from "../shared/rpc.js";
+import {
+  herdrCoreClientAttachSpec,
+  openMuxTerminal,
+  tmuxClientAttachSpec,
+  type ResolveHome,
+} from "./actions.js";
+import { backendLabel, backendOf, errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
+import { focusWorkspaceTerminal } from "./terminal-focus.js";
+import { HIT, monoFontFamily, paletteFor, SPACE, type WebPressableState } from "./ui/styles.js";
 
 export const PASEO_QUEUE_TIP =
   "Tip: Set Paseo Settings → Send behavior to Queue (or press Cmd/Ctrl+Enter) to queue messages in Paseo instead.";
@@ -27,10 +39,56 @@ const selectIsLiveMuxAgent = (agent: { provider: string; archivedAt?: string | n
   typeof agent.provider === "string" && agent.provider.startsWith("mux-") && !agent.archivedAt;
 
 type UseSubscriptionFn = typeof PaseoClient.useSubscription;
+type UsePaseoFn = typeof PaseoClient.usePaseo;
+type UseRpcFn = typeof PaseoClient.useRpc;
+type UseToastFn = typeof PaseoUi.useToast;
+type CopyTextFn = typeof PaseoUi.copyText;
+type ToastApi = ReturnType<UseToastFn>;
+type SuggestFoldersFn = (input: { query: string }) => Promise<{ resolved: string | null }>;
 
 function getUseSubscription(): UseSubscriptionFn | undefined {
   const candidate = (PaseoClient as Partial<typeof PaseoClient>).useSubscription;
   return typeof candidate === "function" ? candidate : undefined;
+}
+
+function getUsePaseo(): UsePaseoFn | undefined {
+  const candidate = (PaseoClient as Partial<typeof PaseoClient>).usePaseo;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+function getUseRpc(): UseRpcFn | undefined {
+  const candidate = (PaseoClient as Partial<typeof PaseoClient>).useRpc;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+function getUseToast(): UseToastFn | undefined {
+  const candidate = (PaseoUi as Partial<typeof PaseoUi>).useToast;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+function getCopyText(): CopyTextFn | undefined {
+  const candidate = (PaseoUi as Partial<typeof PaseoUi>).copyText;
+  return typeof candidate === "function" ? candidate : undefined;
+}
+
+const noopUsePaseo = (): PluginPaseoApi | null => null;
+const noopUseRpc = (): null => null;
+const noopUseToast = (): ToastApi | null => null;
+
+function useOptionalPaseo(): PluginPaseoApi | null {
+  const hook = getUsePaseo() ?? noopUsePaseo;
+  return hook();
+}
+
+function useOptionalSuggestFolders(): SuggestFoldersFn | null {
+  const hook = getUseRpc();
+  const rpc = (hook ?? noopUseRpc)(muxFoldersSuggestRpc);
+  return typeof rpc === "function" ? (rpc as SuggestFoldersFn) : null;
+}
+
+function useOptionalToast(): ToastApi | null {
+  const hook = getUseToast() ?? noopUseToast;
+  return hook();
 }
 
 export function formatPendingSteersPillLabel(count: number): string {
@@ -49,6 +107,120 @@ export function formatPendingSteersHeader(count: number, harnessLabel: string | 
 
 export function formatPendingSteerPreview(text: string): string {
   return text.replace(/\r\n?/g, "\n").trim();
+}
+
+/** Joins all queued messages into one copyable clipboard string. */
+export function formatPendingSteersCopyAll(items: readonly { readonly text: string }[]): string {
+  return items
+    .map((item) => formatPendingSteerPreview(item.text))
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+export type PendingSteersTerminalAction =
+  | {
+      readonly mode: "attach";
+      readonly terminalId: string;
+      readonly cwd: string | null;
+      readonly remote: boolean;
+      readonly label: "Open in terminal";
+    }
+  | {
+      readonly mode: "overview";
+      readonly terminalId: string;
+      readonly label: "Open in Mux";
+    }
+  | null;
+
+/**
+ * Resolves the jump-to-terminal footer action for a bound Mux chat:
+ * - `"attach"` (`Open in terminal`) for attachable `hc:` / `tmux:` panes when the workspace can be opened
+ *   (and `cwd` is known locally, or home resolution is available for remote `hc:` panes).
+ * - `"overview"` (`Open in Mux`) fallback when direct attach is unsupported (e.g. `rex:`, missing local `cwd`,
+ *   or unavailable workspace open) and `openScreen` is available.
+ */
+export function resolvePendingSteersTerminalAction(opts: {
+  readonly terminalId: string | null;
+  readonly cwd: string | null;
+  readonly canOpenWorkspace: boolean;
+  readonly canResolveHome: boolean;
+  readonly canOpenScreen: boolean;
+}): PendingSteersTerminalAction {
+  const terminalId = opts.terminalId?.trim() || null;
+  if (!terminalId) return null;
+  const remote = remoteHostOf(terminalId) !== null;
+  const attachSpec = terminalId.startsWith("hc:")
+    ? herdrCoreClientAttachSpec(terminalId)
+    : terminalId.startsWith("tmux:")
+      ? tmuxClientAttachSpec(terminalId)
+      : null;
+  const trimmedCwd = opts.cwd?.trim() || null;
+  const canAttach =
+    Boolean(attachSpec) &&
+    opts.canOpenWorkspace &&
+    (remote ? opts.canResolveHome : Boolean(trimmedCwd));
+  if (canAttach) {
+    return {
+      mode: "attach",
+      terminalId,
+      cwd: trimmedCwd,
+      remote,
+      label: "Open in terminal",
+    };
+  }
+  if (opts.canOpenScreen) {
+    return {
+      mode: "overview",
+      terminalId,
+      label: "Open in Mux",
+    };
+  }
+  return null;
+}
+
+interface AgentRefSnapshot extends RemoteAgentSnapshot {
+  readonly cwd?: string | null;
+}
+
+function readBoundTerminalContext(
+  paseo: PluginPaseoApi | null,
+  agentId: string,
+  workspaceId: string,
+): { readonly terminalId: string | null; readonly cwd: string | null } {
+  if (!paseo) return { terminalId: null, cwd: null };
+  let agentSnapshot: AgentRefSnapshot | null = null;
+  try {
+    const ref = (
+      paseo as {
+        agents?: {
+          ref?: (id: string) => { current?: () => AgentRefSnapshot | null };
+        };
+      }
+    )?.agents?.ref?.(agentId);
+    agentSnapshot = typeof ref?.current === "function" ? ref.current() : null;
+  } catch {
+    agentSnapshot = null;
+  }
+  const terminalId = boundTerminalIdOf(agentSnapshot);
+  const agentCwd =
+    typeof agentSnapshot?.cwd === "string" && agentSnapshot.cwd.trim() ? agentSnapshot.cwd.trim() : null;
+  if (agentCwd) return { terminalId, cwd: agentCwd };
+
+  let workspaceCwd: string | null = null;
+  try {
+    const wsRef = (
+      paseo as {
+        workspaces?: {
+          ref?: (id: string) => { current?: () => { cwd?: string | null } | null };
+        };
+      }
+    )?.workspaces?.ref?.(workspaceId);
+    const wsSnap = typeof wsRef?.current === "function" ? wsRef.current() : null;
+    workspaceCwd = typeof wsSnap?.cwd === "string" && wsSnap.cwd.trim() ? wsSnap.cwd.trim() : null;
+  } catch {
+    workspaceCwd = null;
+  }
+  return { terminalId, cwd: workspaceCwd };
 }
 
 // Per-agent live snapshot store shared between `MuxPendingSteersPillActive` (which owns the
@@ -118,9 +290,30 @@ function usePendingSteersStoreSnapshot(agentId: string): PendingSteersSnapshot |
   return snapshot && snapshot.agentId === agentId ? snapshot : null;
 }
 
-export function PendingSteersPopover({ agentId, theme, layout }: PluginComposerPillPopoverProps) {
+export function PendingSteersPopover({
+  agentId,
+  workspaceId,
+  theme,
+  layout,
+  close,
+  openScreen,
+}: PluginComposerPillPopoverProps) {
   const snapshot = usePendingSteersStoreSnapshot(agentId);
-  const compact = layout.compact;
+  const paseo = useOptionalPaseo();
+  const suggestFolders = useOptionalSuggestFolders();
+  const toast = useOptionalToast();
+  const [openingTerminal, setOpeningTerminal] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const compact = Boolean(layout?.compact);
   const c = theme.colors;
   const palette = paletteFor(theme);
   const items = snapshot?.items ?? [];
@@ -128,6 +321,90 @@ export function PendingSteersPopover({ agentId, theme, layout }: PluginComposerP
   const terminalEditHint = snapshot?.terminalEditHint?.trim() || null;
   const headerText = formatPendingSteersHeader(items.length, harnessLabel);
   const monoFont = monoFontFamily();
+
+  const boundContext = readBoundTerminalContext(paseo, agentId, workspaceId);
+  const terminalAction = resolvePendingSteersTerminalAction({
+    terminalId: boundContext.terminalId,
+    cwd: boundContext.cwd,
+    canOpenWorkspace: typeof paseo?.workspaces?.open === "function",
+    canResolveHome: typeof suggestFolders === "function",
+    canOpenScreen: typeof openScreen === "function",
+  });
+
+  const focusRingStyle = useMemo(
+    () => ({
+      outlineWidth: 2,
+      outlineStyle: "solid" as const,
+      outlineColor: palette.borderFocus,
+      outlineOffset: 1,
+    }),
+    [palette.borderFocus],
+  );
+
+  const handleCopy = useCallback(
+    async (text: string, doneMessage: string) => {
+      const copyFn = getCopyText();
+      if (!copyFn) {
+        const msg = "Couldn't copy. Select the text instead.";
+        if (toast?.error) toast.error(msg);
+        else if (mountedRef.current) setActionError(msg);
+        return;
+      }
+      try {
+        await copyFn(text);
+        if (mountedRef.current) setActionError(null);
+        toast?.show?.(doneMessage, { variant: "success" });
+      } catch {
+        const msg = "Couldn't copy. Select the text instead.";
+        if (toast?.error) toast.error(msg);
+        else if (mountedRef.current) setActionError(msg);
+      }
+    },
+    [toast],
+  );
+
+  const handleCopyAll = useCallback(() => {
+    void handleCopy(formatPendingSteersCopyAll(items), `Copied ${items.length} queued messages`);
+  }, [handleCopy, items]);
+
+  const handleOpenTerminal = useCallback(async () => {
+    if (!terminalAction || openingTerminal) return;
+    if (terminalAction.mode === "overview") {
+      openScreen({ screenId: OVERVIEW_SCREEN_ID, params: { focus: terminalAction.terminalId } });
+      close();
+      return;
+    }
+    if (!paseo) return;
+    setOpeningTerminal(true);
+    setActionError(null);
+    const resolveHome: ResolveHome | undefined = suggestFolders
+      ? async (folder) => (await suggestFolders({ query: folder })).resolved
+      : undefined;
+    const targetName = `${backendLabel(backendOf({ terminalId: terminalAction.terminalId }))}: ${harnessLabel?.trim() || "Terminal"}`;
+    try {
+      const opened = await openMuxTerminal(
+        paseo,
+        {
+          cwd: terminalAction.cwd,
+          attach: null,
+          name: targetName,
+          terminalId: terminalAction.terminalId,
+        },
+        resolveHome,
+      );
+      focusWorkspaceTerminal(opened.workspaceId, opened.terminalId);
+      close();
+    } catch (error) {
+      const msg = errorMessage(error);
+      if (toast?.error) toast.error(msg);
+      else if (mountedRef.current) setActionError(msg);
+    } finally {
+      if (mountedRef.current) setOpeningTerminal(false);
+    }
+  }, [close, harnessLabel, openScreen, openingTerminal, paseo, suggestFolders, terminalAction, toast]);
+
+  const showCopyAll = items.length > 1;
+  const showFooterActions = showCopyAll || terminalAction !== null;
 
   return (
     <View
@@ -157,50 +434,80 @@ export function PendingSteersPopover({ agentId, theme, layout }: PluginComposerP
             style={{ maxHeight: compact ? 260 : 240 }}
             contentContainerStyle={{ gap: SPACE.xs }}
           >
-            {items.map((item, index) => (
-              <View
-                key={item.id}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "flex-start",
-                  gap: SPACE.sm,
-                  backgroundColor: c.surface1,
-                  borderColor: c.border,
-                  borderWidth: 1,
-                  borderRadius: 8,
-                  paddingHorizontal: SPACE.sm,
-                  paddingVertical: SPACE.sm,
-                }}
-              >
+            {items.map((item, index) => {
+              const previewText = formatPendingSteerPreview(item.text);
+              const itemNumber = index + 1;
+              return (
                 <View
+                  key={item.id}
                   style={{
-                    backgroundColor: palette.warningTint,
-                    borderRadius: 9999,
-                    paddingHorizontal: 6,
-                    paddingVertical: 2,
-                    flexShrink: 0,
+                    flexDirection: "row",
+                    alignItems: "flex-start",
+                    gap: SPACE.sm,
+                    backgroundColor: c.surface1,
+                    borderColor: c.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    paddingLeft: SPACE.sm,
+                    paddingRight: compact ? SPACE.xs : SPACE.sm,
+                    paddingVertical: SPACE.sm,
                   }}
                 >
-                  <Text
+                  <View
                     style={{
-                      color: palette.statusWarning,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      fontFamily: monoFont,
+                      backgroundColor: palette.warningTint,
+                      borderRadius: 9999,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      flexShrink: 0,
                     }}
                   >
-                    {`#${index + 1}`}
+                    <Text
+                      style={{
+                        color: palette.statusWarning,
+                        fontSize: 11,
+                        fontWeight: "600",
+                        fontFamily: monoFont,
+                      }}
+                    >
+                      {`#${itemNumber}`}
+                    </Text>
+                  </View>
+                  <Text
+                    numberOfLines={4}
+                    selectable
+                    style={{ color: c.foreground, fontSize: 13, lineHeight: 18, flex: 1, minWidth: 0 }}
+                  >
+                    {previewText}
                   </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Copy queued message #${itemNumber}`}
+                    hitSlop={compact ? undefined : 6}
+                    onPress={() => {
+                      void handleCopy(previewText, `Copied queued message #${itemNumber}`);
+                    }}
+                    style={({ pressed, hovered, focused }: WebPressableState) => [
+                      {
+                        minWidth: compact ? HIT : 28,
+                        minHeight: compact ? HIT : 28,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderRadius: 6,
+                        flexShrink: 0,
+                      },
+                      hovered && !pressed && { backgroundColor: palette.hoverSurface },
+                      focused && focusRingStyle,
+                      pressed && { opacity: 0.75 },
+                    ]}
+                  >
+                    <View accessibilityElementsHidden importantForAccessibility="no">
+                      <Icon name="Copy" size={14} color={c.foregroundMuted} />
+                    </View>
+                  </Pressable>
                 </View>
-                <Text
-                  numberOfLines={4}
-                  selectable
-                  style={{ color: c.foreground, fontSize: 13, lineHeight: 18, flex: 1, minWidth: 0 }}
-                >
-                  {formatPendingSteerPreview(item.text)}
-                </Text>
-              </View>
-            ))}
+              );
+            })}
           </ScrollView>
         </>
       ) : (
@@ -225,6 +532,92 @@ export function PendingSteersPopover({ agentId, theme, layout }: PluginComposerP
               {terminalEditHint}
             </Text>
           </View>
+        ) : null}
+        {showFooterActions ? (
+          <View
+            style={
+              compact
+                ? { flexDirection: "column", gap: SPACE.xs, alignItems: "stretch" }
+                : { flexDirection: "row", flexWrap: "wrap", gap: SPACE.xs, alignItems: "center" }
+            }
+          >
+            {terminalAction ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={terminalAction.label}
+                accessibilityState={{ disabled: openingTerminal, busy: openingTerminal }}
+                disabled={openingTerminal}
+                onPress={() => {
+                  void handleOpenTerminal();
+                }}
+                style={({ pressed, hovered, focused }: WebPressableState) => [
+                  {
+                    minHeight: compact ? HIT : 32,
+                    paddingHorizontal: SPACE.md,
+                    borderRadius: 9999,
+                    borderWidth: 1,
+                    borderColor: "transparent",
+                    backgroundColor: palette.accentTint,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 6,
+                  },
+                  hovered && !openingTerminal && { opacity: 0.92 },
+                  focused && !openingTerminal && focusRingStyle,
+                  pressed && !openingTerminal && { opacity: 0.8 },
+                  openingTerminal && { opacity: 0.5 },
+                ]}
+              >
+                <View accessibilityElementsHidden importantForAccessibility="no">
+                  <Icon
+                    name={terminalAction.mode === "attach" ? "Terminal" : "SquareTerminal"}
+                    size={13}
+                    color={palette.readableAccent}
+                  />
+                </View>
+                <Text style={{ color: palette.readableAccent, fontSize: 12, fontWeight: "600" }} numberOfLines={1}>
+                  {openingTerminal ? "Opening…" : terminalAction.label}
+                </Text>
+              </Pressable>
+            ) : null}
+            {showCopyAll ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Copy all queued messages"
+                onPress={handleCopyAll}
+                style={({ pressed, hovered, focused }: WebPressableState) => [
+                  {
+                    minHeight: compact ? HIT : 32,
+                    paddingHorizontal: SPACE.md,
+                    borderRadius: 9999,
+                    borderWidth: 1,
+                    borderColor: palette.pillBorder,
+                    backgroundColor: palette.surface3,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 6,
+                  },
+                  hovered && { opacity: 0.92 },
+                  focused && focusRingStyle,
+                  pressed && { opacity: 0.8 },
+                ]}
+              >
+                <View accessibilityElementsHidden importantForAccessibility="no">
+                  <Icon name="Copy" size={13} color={c.foreground} />
+                </View>
+                <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "500" }} numberOfLines={1}>
+                  Copy all
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+        {actionError ? (
+          <Text accessibilityRole="alert" style={{ color: palette.statusDanger, fontSize: 12, lineHeight: 17 }}>
+            {actionError}
+          </Text>
         ) : null}
         <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
           {PASEO_QUEUE_TIP}

@@ -23,6 +23,7 @@ import {
   defaultReadProcTty,
   expandHomePath,
   REMOTE_REX_TIMEOUT_MS,
+  REX_ABORT_MESSAGE,
   resolveRexBin,
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
   type RexExecFn,
@@ -328,9 +329,19 @@ export class RexTransport {
     this.execRex = (args, execOpts) => {
       const signal = scope.effectiveSignal(execOpts?.signal);
       if (signal.aborted) {
-        return Promise.reject(new BackendError("aborted", "rex request aborted"));
+        return Promise.reject(scope.abortError(REX_ABORT_MESSAGE, signal));
       }
-      return baseExec(args, { ...execOpts, signal });
+      return baseExec(args, { ...execOpts, signal }).catch((error) => {
+        if (
+          scope.disposed &&
+          ((error instanceof BackendError && error.code === "aborted") ||
+            (error instanceof Error &&
+              (error.name === "AbortError" || (error as NodeJS.ErrnoException).code === "ABORT_ERR")))
+        ) {
+          throw scope.abortError(REX_ABORT_MESSAGE, signal);
+        }
+        throw error;
+      });
     };
   }
 

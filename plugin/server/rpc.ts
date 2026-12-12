@@ -56,6 +56,9 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const enabledMap = (enabled: (adapterId: string) => boolean): Record<string, boolean> =>
     Object.fromEntries(deps.harnesses.map((adapter) => [adapter.id, enabled(adapter.id)]));
   const backend = createActiveBackendResolver(deps, now);
+  const unsubscribeBackendInvalidation = deps.subscribeBackendInvalidation?.(() => {
+    backend.reset();
+  });
 
   const ctx: ManagementContext = {
     deps,
@@ -129,6 +132,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   /** Stops the state-change loop (plugin shutdown). */
   return () => {
     stopped = true;
+    unsubscribeBackendInvalidation?.();
     for (const cleanup of [...activeSteerSubscriptions]) cleanup();
     activeSteerSubscriptions.clear();
     ctx.statePoll.stop();

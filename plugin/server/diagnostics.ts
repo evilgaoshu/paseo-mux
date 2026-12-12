@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import {
   diagnosticsSchema,
   type BackendsHealth,
+  type BlockingSubprocess,
   type CliVersions,
   type CompanionStatus,
   type Diagnostics,
@@ -9,8 +10,10 @@ import {
   type PaseoUsageGuard,
 } from "../shared/rpc.js";
 import { stripAnsi } from "./backend/shell-quote.js";
+import { checkCompat } from "./compat.js";
 
 const MAX_ERROR_CHARS = 300;
+const MAX_SUBPROCESS_CMD_CHARS = 80;
 export const MAX_CLI_VERSION_CHARS = 120;
 const SAFE_AGENT_CLI_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
@@ -24,7 +27,14 @@ export interface DiagnosticsInput {
   paseoUsageGuard?: PaseoUsageGuard;
   backends?: BackendsHealth;
   cliVersions?: CliVersions;
-  agents: readonly { paneId: string; inputReady: boolean | null; inputMode?: InputMode | null }[];
+  /** Verified CLI baselines declared by registered adapters, keyed by adapter id. */
+  agentBaselines?: Readonly<Record<string, string>>;
+  agents: readonly {
+    paneId: string;
+    inputReady: boolean | null;
+    inputMode?: InputMode | null;
+    blockingSubprocess?: BlockingSubprocess | null;
+  }[];
   /** The home directory to abbreviate to `~`; defaults to the real one. Injected by tests. */
   home?: string;
 }
@@ -77,6 +87,18 @@ export function abbreviateHome(text: string, home: string): string {
 export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
   const home = input.home ?? homedir();
   const short = (text: string) => abbreviateHome(text, home);
+  const sanitizeBlockingSubprocess = (raw: BlockingSubprocess | null | undefined): BlockingSubprocess | undefined => {
+    if (!raw || typeof raw.command !== "string") return undefined;
+    const cleaned = stripControlChars(stripAnsi(raw.command)).trim();
+    if (!cleaned) return undefined;
+    const command = short(cleaned).slice(0, MAX_SUBPROCESS_CMD_CHARS);
+    if (!command) return undefined;
+    const elapsedSec =
+      typeof raw.elapsedSec === "number" && Number.isSafeInteger(raw.elapsedSec) && raw.elapsedSec >= 0
+        ? raw.elapsedSec
+        : null;
+    return { command, elapsedSec };
+  };
   const agents = input.agents.map((agent) => {
     const mode: InputMode | null =
       agent.inputMode !== undefined
@@ -86,10 +108,12 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
           : agent.inputReady === false
             ? "readonly"
             : null;
+    const blockingSubprocess = sanitizeBlockingSubprocess(agent.blockingSubprocess);
     return {
       paneId: agent.paneId,
       inputReady: mode === null ? null : mode === "companion",
       inputMode: mode,
+      ...(blockingSubprocess ? { blockingSubprocess } : {}),
     };
   });
   const shortCompanion = (entry: CompanionStatus): CompanionStatus =>
@@ -144,6 +168,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     : undefined;
   const cliVersions: CliVersions | undefined = input.cliVersions
     ? {
+        ...(input.cliVersions.paseo !== undefined ? { paseo: sanitizeCliVersion(input.cliVersions.paseo, home) } : {}),
         backends: {
           herdrCore: sanitizeCliVersion(input.cliVersions.backends?.herdrCore, home),
           rex: sanitizeCliVersion(input.cliVersions.backends?.rex, home),
@@ -163,6 +188,19 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
         })(),
       }
     : undefined;
+  const compatWarnings = checkCompat({
+    ...(cliVersions ? { cliVersions } : {}),
+    ...(backends
+      ? {
+          backends: {
+            herdrCore: sanitizeCliVersion(backends.herdrCore?.version, home),
+            rex: sanitizeCliVersion(backends.rex?.version, home),
+            tmux: sanitizeCliVersion(backends.tmux.version, home),
+          },
+        }
+      : {}),
+    ...(input.agentBaselines ? { agentBaselines: input.agentBaselines } : {}),
+  });
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
     piEnabled: input.piEnabled,
@@ -177,6 +215,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(paseoUsageGuard ? { paseoUsageGuard } : {}),
     ...(backends ? { backends } : {}),
     ...(cliVersions ? { cliVersions } : {}),
+    ...(compatWarnings.length > 0 ? { compatWarnings } : {}),
     agents,
     counts: {
       agents: agents.length,

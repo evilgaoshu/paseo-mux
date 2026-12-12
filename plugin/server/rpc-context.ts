@@ -1,6 +1,6 @@
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
-import type { CliVersions, CompanionStatus, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BlockingSubprocess, CliVersions, CompanionStatus, PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
@@ -42,8 +42,10 @@ export interface ManagementDeps {
   rexClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
   /** Safe argv builder for focusing a Rex block (`rex <args...>`). */
   rexFocusArgs?(terminalId: string, sessionId?: string): string[];
-  /** Optional tmux backend client; when supplied, `auto`/`tmux` modes run herdr-core + Rex + tmux simultaneously. */
-  tmuxClient?: PaneBackendClient;
+  /** Optional tmux backend client or lazy factory; when supplied, `auto`/`tmux` modes include it. */
+  tmuxClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
+  /** Optional invalidation subscription fired when backend settings change so cached composites/health are dropped immediately. */
+  subscribeBackendInvalidation?(listener: () => void): () => void;
   /** Absolute path of the `tmux` CLI, or null. Defaults to a PATH lookup when `tmuxClient` is configured. */
   findTmux?(): Promise<string | null>;
   /** Safe argv builder for attaching to a tmux pane (`tmux <args...>`). */
@@ -78,6 +80,8 @@ export interface ManagementDeps {
   paseoUsageGuard?(): Promise<PaseoUsageGuard>;
   /** Optional override for probing installed backend & agent CLI versions in `mux.diagnostics`. */
   cliVersions?(): Promise<CliVersions>;
+  /** Optional override for resolving the longest-running descendant subprocess of a local agent PID. */
+  readBlockingSubprocess?(rootPid: number): Promise<BlockingSubprocess | null>;
   /**
    * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
    * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,

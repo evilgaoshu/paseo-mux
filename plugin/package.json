@@ -29,7 +29,8 @@
   ],
   "scripts": {
     "lint": "biome lint --diagnostic-level=warn .",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json && node scripts/typecheck-e2e-frontend.mjs",
+    "typecheck:e2e-frontend": "tsc --noEmit -p tsconfig.e2e-frontend.json",
     "test": "vitest run",
     "test:tmux-smoke": "vitest run -c vitest.tmux-smoke.config.ts",
     "test:herdr-core-smoke": "vitest run -c vitest.herdr-core-smoke.config.ts",

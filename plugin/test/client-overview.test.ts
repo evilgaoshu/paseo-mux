@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../client/helpers.js";
+import { resetOverviewState } from "../client/overview-state.js";
 import { paneSections } from "../client/view.js";
 import { overviewAgentSchema, type CompanionStatus, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import { boundChats } from "./remote-fixtures.js";
@@ -276,6 +277,7 @@ async function renderOverview(
 beforeEach(() => {
   vi.clearAllMocks();
   resetHooks();
+  resetOverviewState();
   mockInstallCompanion = { isPending: false, mutate: vi.fn() };
   mockRemoteHostsState = {
     supported: false,
@@ -1550,7 +1552,17 @@ describe("MuxOverviewScreen virtualized list", () => {
     ]);
     expect(overviewList(emptyAfterHostTree).props?.ListEmptyComponent).toBeNull();
 
-    // Fresh mount (resetHooks) has no persistence and always starts at Project ascending.
+    // Remounting (simulating returning from a chat) preserves the persisted sort selection across navigation.
+    resetHooks();
+    const remountedTree = await renderOverview(data);
+    const remountedTrigger = collectElements(
+      remountedTree,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
+    )[0];
+    expect(remountedTrigger!.props?.accessibilityLabel).toBe("Sort and group: Host, Local first (A → Z)");
+
+    // Clearing the session store resets back to default Project ascending.
+    resetOverviewState();
     resetHooks();
     const freshTree = await renderOverview(data);
     const freshTrigger = collectElements(
@@ -1558,6 +1570,161 @@ describe("MuxOverviewScreen virtualized list", () => {
       (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
     )[0];
     expect(freshTrigger!.props?.accessibilityLabel).toBe("Sort and group: Project, A → Z");
+  });
+
+  it("persists filter, hostFilter, backendFilter, search, and sort across remounts and resets vanished host/backend filters once data loads", async () => {
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      backends: {
+        mode: "auto",
+        herdrCore: { enabled: true, available: true, version: "0.5.0", terminals: 2 },
+        tmux: { enabled: true, available: true, version: "3.4", sessions: 1 },
+      },
+      workspaces: [
+        {
+          workspaceId: "hc:ws:1",
+          number: 1,
+          label: "paseo-mux",
+          focused: true,
+          cwd: "/Users/yue/Repo/paseo-mux",
+          status: "idle",
+          backend: "herdr-core",
+          tabs: [
+            {
+              tabId: "hc:tab:1",
+              number: 1,
+              label: "t1",
+              focused: true,
+              status: "idle",
+              agents: [
+                piAgent("hc:t1", { backend: "herdr-core", status: "working", title: "Local work" }),
+                piAgent("hc:homelab/t2", { backend: "herdr-core", status: "working", title: "Homelab work" }),
+              ],
+            },
+          ],
+        },
+        {
+          workspaceId: "tmux:ws:2",
+          number: 2,
+          label: "paseo-mux",
+          focused: false,
+          cwd: "/Users/yue/Repo/paseo-mux",
+          status: "idle",
+          backend: "tmux",
+          tabs: [
+            {
+              tabId: "tmux:tab:1",
+              number: 1,
+              label: "t1",
+              focused: false,
+              status: "idle",
+              agents: [piAgent("tmux:%1", { backend: "tmux", status: "idle", title: "Tmux idle" })],
+            },
+          ],
+        },
+      ],
+    };
+
+    const host = { id: "daemon-1", label: "Mac" };
+    let tree = await renderOverview(data, { host });
+    const workingChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "Working")[0]!;
+    (workingChip.props!.onPress as () => void)();
+    const homelabChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "homelab")[0]!;
+    (homelabChip.props!.onPress as () => void)();
+    const hcChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "herdr-core")[0]!;
+    (hcChip.props!.onPress as () => void)();
+    const searchInput = collectElements(tree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!;
+    (searchInput.props!.onChangeText as (v: string) => void)("Homelab");
+    const sortSheet = collectElements(tree, (el) => el.type === SortSheet)[0]!;
+    (sortSheet.props!.onChange as (s: { by: string; dir: string }) => void)({ by: "activity", dir: "desc" });
+
+    // Simulate navigating away and remounting while query data is briefly loading (undefined): persisted values must NOT be wiped.
+    resetHooks();
+    await renderOverview(undefined, { host });
+
+    // Data arrives: all 5 controls remain restored.
+    tree = await renderOverview(data, { host });
+    expect(collectElements(tree, (el) => el.type === Chip && el.props?.label === "Working")[0]!.props?.selected).toBe(true);
+    expect(collectElements(tree, (el) => el.type === Chip && el.props?.label === "homelab")[0]!.props?.selected).toBe(true);
+    expect(collectElements(tree, (el) => el.type === Chip && el.props?.label === "herdr-core")[0]!.props?.selected).toBe(true);
+    expect(collectElements(tree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!.props?.value).toBe("Homelab");
+    const sortTrigger = collectElements(
+      tree,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
+    )[0]!;
+    expect(sortTrigger.props?.accessibilityLabel).toBe("Sort and group: Activity, Newest first");
+
+    // When homelab disappears and only tmux remains, persisted hostFilter & backendFilter gracefully reset to "all".
+    const narrowedData = {
+      ...data,
+      backends: {
+        mode: "tmux",
+        herdrCore: { enabled: false, available: false, terminals: 0 },
+        tmux: { enabled: true, available: true, version: "3.4", sessions: 1 },
+      },
+      workspaces: [data.workspaces[1]!],
+    };
+    await renderOverview(narrowedData, { host });
+    // Even if homelab returns later, the vanished filters were reset rather than silently re-engaging.
+    resetHooks();
+    const afterReturn = await renderOverview(data, { host });
+    const hostRow = collectElements(afterReturn, (el) => el.props?.accessibilityLabel === "Host")[0]!;
+    expect(collectElements(hostRow, (el) => el.type === Chip && el.props?.label === "All")[0]!.props?.selected).toBe(true);
+    const backendRow = collectElements(afterReturn, (el) => el.props?.accessibilityLabel === "Backend")[0]!;
+    expect(collectElements(backendRow, (el) => el.type === Chip && el.props?.label === "All")[0]!.props?.selected).toBe(true);
+    // Still preserves valid filter, search, and sort.
+    expect(collectElements(afterReturn, (el) => el.type === Chip && el.props?.label === "Working")[0]!.props?.selected).toBe(true);
+    expect(collectElements(afterReturn, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!.props?.value).toBe("Homelab");
+  });
+
+  it("forwards a merged project group's SectionNewTarget from WorkspaceSection + to NewSheet", async () => {
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: [
+        {
+          workspaceId: "hc:ws:1",
+          number: 1,
+          label: "paseo-mux",
+          focused: true,
+          cwd: "/Users/yue/Repo/paseo-mux",
+          status: "idle",
+          backend: "herdr-core",
+          tabs: [{ tabId: "t1", number: 1, label: "t1", focused: true, status: "idle", agents: [piAgent("hc:t1", { backend: "herdr-core" })] }],
+        },
+        {
+          workspaceId: "tmux:ws:2",
+          number: 2,
+          label: "paseo-mux",
+          focused: false,
+          cwd: "/Users/yue/Repo/paseo-mux",
+          status: "idle",
+          backend: "tmux",
+          tabs: [{ tabId: "t2", number: 1, label: "t2", focused: false, status: "idle", agents: [piAgent("tmux:%1", { backend: "tmux" })] }],
+        },
+      ],
+    };
+    let tree = await renderOverview(data);
+    const sectionEl = collectElements(tree, (el) => el.type === WorkspaceSection)[0]!;
+    const section = sectionEl.props!.section as { newTarget?: unknown };
+    expect(section.newTarget).toEqual({
+      kind: "folder",
+      folder: "/Users/yue/Repo/paseo-mux",
+      workspaceIds: ["hc:ws:1", "tmux:ws:2"],
+    });
+    (sectionEl.props!.onNew as (id: string | null, target?: unknown) => void)(null, section.newTarget);
+    tree = await renderOverview(data);
+    const newSheet = collectElements(tree, (el) => el.type === NewSheet)[0]!;
+    expect(newSheet.props?.open).toBe(true);
+    expect(newSheet.props?.initialWorkspaceId).toBeNull();
+    expect(newSheet.props?.initialTarget).toEqual({
+      kind: "folder",
+      folder: "/Users/yue/Repo/paseo-mux",
+      workspaceIds: ["hc:ws:1", "tmux:ws:2"],
+    });
   });
 
   it("renders unified h2 accessible WorkspaceSection headers across all 5 grouping modes, omits + on non-project dimensions, and avoids redundant PaneRow badges", async () => {
@@ -1653,7 +1820,11 @@ describe("MuxOverviewScreen virtualized list", () => {
     const plusBtn = collectElements(project.tree, (el) => el.type === IconButton && el.props?.icon === "Plus");
     expect(plusBtn).toHaveLength(1);
     (plusBtn[0]!.props!.onPress as () => void)();
-    expect(project.onNew).toHaveBeenCalledWith(null);
+    expect(project.onNew).toHaveBeenCalledWith(null, {
+      kind: "folder",
+      folder: "/Users/yue/Repo/paseo-mux",
+      workspaceIds: ["hc:ws:1", "tmux:ws:2"],
+    });
     const projectRow = collectElements(project.tree, (el) => el.type === PaneRow)[0]!;
     expect(projectRow.props).toMatchObject({ showRowProject: false, showRowHost: true, showRowBackend: true, hideRowHarness: false });
 

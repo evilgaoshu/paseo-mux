@@ -164,6 +164,22 @@ function startTerminalFocus(
 }
 
 /**
+ * Opens and focuses a Paseo terminal tab (`paseo/terminal`) in an already-open workspace without requiring screen
+ * navigation. Returns `true` when `workspaceLayout` is registered and `terminalId` is non-empty; `false` otherwise.
+ */
+export function focusWorkspaceTerminal(
+  workspaceId: string,
+  terminalId?: string | null,
+  options?: { readonly timeoutMs?: number },
+): boolean {
+  cancelPendingTerminalFocus();
+  const trimmedTerminalId = typeof terminalId === "string" ? terminalId.trim() : "";
+  if (!trimmedTerminalId || !workspaceLayoutLookup) return false;
+  startTerminalFocus(workspaceLayoutLookup, workspaceId, trimmedTerminalId, options?.timeoutMs);
+  return true;
+}
+
+/**
  * Opens and focuses a Paseo terminal tab (`paseo/terminal`) in `workspaceId` before navigating to the workspace.
  * Falls back cleanly to `navigation.openWorkspace({ workspaceId })` on hosts without `workspaceLayout` or when
  * `terminalId` is absent.
@@ -176,9 +192,6 @@ export function openWorkspaceTerminal(
 ): void {
   cancelPendingTerminalFocus();
   if (!navigation) return;
-  const trimmedTerminalId = typeof terminalId === "string" ? terminalId.trim() : "";
-  if (trimmedTerminalId && workspaceLayoutLookup) {
-    startTerminalFocus(workspaceLayoutLookup, workspaceId, trimmedTerminalId, options?.timeoutMs);
-  }
+  focusWorkspaceTerminal(workspaceId, terminalId, options);
   navigation.openWorkspace({ workspaceId });
 }

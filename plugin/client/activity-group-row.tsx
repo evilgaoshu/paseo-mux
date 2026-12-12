@@ -9,7 +9,7 @@ import {
   type ActivityStepKind,
 } from "../shared/activity-group.js";
 import type { StatusTone } from "./helpers.js";
-import { monoFontFamily, paletteFor, toneColor, type WebPressableState } from "./ui/styles.js";
+import { HIT, monoFontFamily, paletteFor, toneColor, type WebPressableState } from "./ui/styles.js";
 
 /** Matches the server's keep-first-5-and-last-N step truncation split. */
 export const OMISSION_HEAD_COUNT = 5;
@@ -109,9 +109,11 @@ export function formatOmittedStepsLabel(omitted: number): string {
 const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
   item,
   theme,
+  layout,
 }: PluginTimelineItemProps<ActivityGroupData>) {
   const [expanded, setExpanded] = useState(false);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const compact = Boolean(layout?.compact);
   const c = theme.colors;
   const palette = paletteFor(theme);
   const data = item.data;
@@ -298,7 +300,11 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
           hitSlop={STEP_HIT_SLOP}
           onPress={() => toggleStep(step.id)}
           style={({ pressed, hovered, focused }: WebPressableState) => [
-            { paddingVertical: 3, borderRadius: 4 },
+            {
+              paddingVertical: compact ? 8 : 3,
+              borderRadius: 4,
+              ...(compact ? { minHeight: HIT, justifyContent: "center" as const } : {}),
+            },
             hovered && !pressed && hoverStyle,
             focused && focusRingStyle,
             pressed && { opacity: 0.75 },
@@ -325,11 +331,11 @@ const MemoActivityGroupRow = memo(function ActivityGroupRowInner({
         onPress={toggleGroup}
         style={({ pressed, hovered, focused }: WebPressableState) => [
           {
-            minHeight: 32,
+            minHeight: compact ? HIT : 32,
             flexDirection: "row",
             alignItems: "center",
             gap: 6,
-            paddingVertical: 5,
+            paddingVertical: compact ? 8 : 5,
             paddingHorizontal: 4,
             borderRadius: 6,
             minWidth: 0,

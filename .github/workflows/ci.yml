@@ -91,10 +91,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: plugin/package-lock.json
-      - name: Install herdr-core 0.1.23 (Linux)
+      - name: Install herdr-core (Linux)
         run: |
-          HC_VERSION="0.1.23"
-          HC_SHA256="c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
+          HC_VERSION="$(node scripts/read-compat.mjs herdrCore.version)"
+          HC_SHA256="$(node scripts/read-compat.mjs herdrCore.linuxX64Sha256)"
           mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
           curl -fsSL "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
           echo "${HC_SHA256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
@@ -123,10 +123,10 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       # Pinned by release commit (listed with sha256 at https://blob.superlogical.com/api/releases/rex/stable); the
       # same rex 1.0.1 build that recorded plugin/test/fixtures/rex. Never use the moving `stable/latest/` URL here.
-      - name: Install Rex 1.0.1 (Linux)
+      - name: Install Rex (Linux)
         run: |
-          REX_COMMIT="fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"
-          REX_SHA256="5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac"
+          REX_COMMIT="$(node scripts/read-compat.mjs rex.commit)"
+          REX_SHA256="$(node scripts/read-compat.mjs rex.linuxAmd64Sha256)"
           mkdir -p "${RUNNER_TEMP}/rex-bin"
           curl -fsSL "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-linux-amd64.tar.gz" -o "${RUNNER_TEMP}/rex.tar.gz"
           echo "${REX_SHA256}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -
@@ -155,10 +155,10 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
-      - name: Install herdr-core 0.1.23 (Linux)
+      - name: Install herdr-core (Linux)
         run: |
-          HC_VERSION="0.1.23"
-          HC_SHA256="c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
+          HC_VERSION="$(node scripts/read-compat.mjs herdrCore.version)"
+          HC_SHA256="$(node scripts/read-compat.mjs herdrCore.linuxX64Sha256)"
           mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
           curl -fsSL "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
           echo "${HC_SHA256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
@@ -166,10 +166,10 @@ jobs:
           chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
           echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
-      - name: Install Rex 1.0.1 (Linux)
+      - name: Install Rex (Linux)
         run: |
-          REX_COMMIT="fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0"
-          REX_SHA256="5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac"
+          REX_COMMIT="$(node scripts/read-compat.mjs rex.commit)"
+          REX_SHA256="$(node scripts/read-compat.mjs rex.linuxAmd64Sha256)"
           mkdir -p "${RUNNER_TEMP}/rex-bin"
           curl -fsSL "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-linux-amd64.tar.gz" -o "${RUNNER_TEMP}/rex.tar.gz"
           echo "${REX_SHA256}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -
@@ -178,7 +178,9 @@ jobs:
           echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
       - name: Install Paseo CLI
-        run: npm install -g @getpaseo/cli@0.20.3 && paseo --version
+        run: |
+          PASEO_VERSION="$(node scripts/read-compat.mjs paseo.version)"
+          npm install -g "@getpaseo/cli@${PASEO_VERSION}" && paseo --version
       - run: npm ci
       - run: npm run test:e2e:daemon
 
@@ -201,10 +203,10 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
-      - name: Install herdr-core 0.1.23 (Linux)
+      - name: Install herdr-core (Linux)
         run: |
-          HC_VERSION="0.1.23"
-          HC_SHA256="c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d"
+          HC_VERSION="$(node scripts/read-compat.mjs herdrCore.version)"
+          HC_SHA256="$(node scripts/read-compat.mjs herdrCore.linuxX64Sha256)"
           mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
           curl -fsSL "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
           echo "${HC_SHA256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
@@ -213,7 +215,9 @@ jobs:
           echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
       - name: Install Paseo CLI (bundles matching web-ui)
-        run: npm install -g @getpaseo/cli@0.20.3 && paseo --version
+        run: |
+          PASEO_VERSION="$(node scripts/read-compat.mjs paseo.version)"
+          npm install -g "@getpaseo/cli@${PASEO_VERSION}" && paseo --version
       - run: npm ci
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium

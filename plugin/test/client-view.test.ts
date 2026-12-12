@@ -10,9 +10,12 @@ import {
   bucketOf,
   chipCounts,
   compareMuxOrder,
+  dedupedPanesOf,
   filterCounts,
+  filterCountsOf,
   flattenOverview,
   groupedSections,
+  groupedSectionsOf,
   hostCounts,
   indexOverview,
   LOCAL_HOST,
@@ -20,6 +23,8 @@ import {
   matchesFilter,
   matchesHost,
   matchesQuery,
+  matchingPanesOf,
+  OVERVIEW_GROUP_OPTIONS,
   PANE_FILTERS,
   paneBackend,
   paneHost,
@@ -31,8 +36,10 @@ import {
   workspaceMachines,
   type BackendFilter,
   type HostFilter,
+  type OverviewIndex,
   type PaneFilter,
   type PaneSection,
+  type SectionNewTarget,
 } from "../client/view.js";
 import type { RemoteHostResolution } from "../shared/remote.js";
 
@@ -532,7 +539,6 @@ function legacyPaneSections(
   hostFilter: HostFilter = "all",
   backendFilter: BackendFilter = "all",
 ): PaneSection[] {
-  const items = flattenOverview(workspaces).sort(compareMuxOrder);
   const showEmpty = filter === "all" && !query.trim();
   const ordered = [...workspaces]
     .map((workspace) => ({
@@ -544,12 +550,13 @@ function legacyPaneSections(
     .sort((a, b) => Number(!a.hosts.includes(LOCAL_HOST)) - Number(!b.hosts.includes(LOCAL_HOST)) || a.workspace.number - b.workspace.number);
   const sections: PaneSection[] = [];
   for (const { workspace, remoteMachines, hosts, backends } of ordered) {
-    const own = items.filter(
-      (item) =>
-        item.workspace.id === workspace.workspaceId &&
-        matchesHost(item.agent, hostFilter) &&
-        matchesBackend(item.agent, backendFilter, item.workspace),
-    );
+    const own = flattenOverview([workspace])
+      .sort(compareMuxOrder)
+      .filter(
+        (item) =>
+          matchesHost(item.agent, hostFilter) &&
+          matchesBackend(item.agent, backendFilter, item.workspace),
+      );
     const shown = own.filter((item) => matchesFilter(item.agent, filter) && matchesQuery(item, query));
     const isEmptyWorkspace = workspace.tabs.every((tab) => tab.agents.length === 0);
     const hostMatches = hostFilter === "all" || hosts.includes(hostFilter);
@@ -812,5 +819,392 @@ describe("herdr-core remote workspace grouping and compatibility (issue #154 Fix
     };
     expect(workspaceMachines(legacyMixed)).toEqual(["homelab"]);
     expect(workspaceHosts(legacyMixed)).toEqual([LOCAL_HOST, "homelab"]);
+  });
+});
+
+describe("unified chip counts and visible rows across all grouping modes", () => {
+  const filters = PANE_FILTERS.map((entry) => entry.id);
+  const groupModes = OVERVIEW_GROUP_OPTIONS.map((entry) => entry.id);
+
+  function assertAllCountsMatchVisibleRows(index: OverviewIndex, hosts: readonly string[], backends: readonly BackendKind[], labelPrefix: string) {
+    const dedupedItems = dedupedPanesOf(index).map((entry) => entry.pane.item);
+
+    for (const activeHost of ["all", ...hosts]) {
+      for (const activeBackend of ["all", ...backends] as BackendFilter[]) {
+        const scopedItems = dedupedItems.filter(
+          (item) => matchesHost(item.agent, activeHost) && matchesBackend(item.agent, activeBackend, item.workspace),
+        );
+        const byFilterFromItems = filterCounts(scopedItems);
+        const byFilterFromIndex = filterCountsOf(index, activeHost, activeBackend);
+        expect(byFilterFromIndex, `${labelPrefix} filterCountsOf ${activeHost}/${activeBackend}`).toEqual(byFilterFromItems);
+
+        for (const filter of filters) {
+          const ctx = `${labelPrefix} ${filter}/${activeHost}/${activeBackend}`;
+          const chips = chipCounts(index, hosts, backends, filter, activeHost, activeBackend);
+          const expectedVisible = matchingPanesOf(index, filter, "", activeHost, activeBackend).length;
+
+          expect(byFilterFromItems[filter], `${ctx} filterCounts`).toBe(expectedVisible);
+          expect(chips.hosts[activeHost], `${ctx} chipCounts.hosts[${activeHost}]`).toBe(expectedVisible);
+          expect(chips.backends[activeBackend], `${ctx} chipCounts.backends[${activeBackend}]`).toBe(expectedVisible);
+          expect(listedRows(paneSectionsOf(index, filter, "", activeHost, activeBackend)), `${ctx} paneSectionsOf`).toBe(expectedVisible);
+
+          for (const by of groupModes) {
+            const grouped = groupedSectionsOf(index, filter, "", activeHost, activeBackend, { by });
+            expect(listedRows(grouped), `${ctx} grouped(${by})`).toBe(expectedVisible);
+          }
+
+          // Cross-check every other host chip and backend chip against groupedSectionsOf across all 5 modes.
+          for (const candidateHost of ["all", ...hosts]) {
+            const hostExpected = listedRows(groupedSectionsOf(index, filter, "", candidateHost, activeBackend, { by: "project" }));
+            expect(chips.hosts[candidateHost], `${ctx} host chip ${candidateHost}`).toBe(hostExpected);
+          }
+          for (const candidateBackend of ["all", ...backends] as BackendFilter[]) {
+            const backendExpected = listedRows(groupedSectionsOf(index, filter, "", activeHost, candidateBackend, { by: "backend" }));
+            expect(chips.backends[candidateBackend], `${ctx} backend chip ${candidateBackend}`).toBe(backendExpected);
+          }
+        }
+      }
+    }
+  }
+
+  it("never drifts across all 5 grouping modes on rich mixed-bucket overviews including duplicate workspaceIds", () => {
+    const NOW = "2026-12-12T12:00:00Z";
+    const richWorkspaces: OverviewWorkspace[] = [
+      // Agent-only local herdr-core workspace
+      {
+        backend: "herdr-core",
+        workspaceId: "hc:ws:app",
+        number: 1,
+        label: "app",
+        focused: false,
+        cwd: "/Users/alice/repo/app",
+        status: "working",
+        tabs: [
+          tab(1, "main", [
+            agent("hc:a1", { backend: "herdr-core", kind: "claude", harness: "Claude Code", provider: "mux-claude", status: "blocked", lastActivityAt: NOW }),
+            agent("hc:a2", { backend: "herdr-core", kind: "codex", harness: "Codex", provider: "mux-codex", status: "done", finishedUnseen: true, lastActivityAt: "2026-12-12T11:30:00Z" }),
+            agent("hc:a3", { backend: "herdr-core", kind: "pi", harness: "Pi", provider: "mux-pi", status: "unknown", finishedUnseen: true }),
+          ]),
+        ],
+      },
+      // Duplicate workspaceId ("hc:ws:app") with different panes — malformed overview!
+      {
+        backend: "herdr-core",
+        workspaceId: "hc:ws:app",
+        number: 1,
+        label: "app",
+        focused: false,
+        cwd: "/Users/alice/repo/app",
+        status: "idle",
+        tabs: [
+          tab(2, "dup", [
+            agent("hc:a4", { backend: "herdr-core", kind: "agy", harness: "Antigravity", provider: "mux-agy", status: "working" }),
+            plain("hc:sh-dup", { backend: "herdr-core", finishedUnseen: true }),
+          ]),
+        ],
+      },
+      // Plain-terminal-only tmux workspace in the SAME "app" project bucket
+      {
+        backend: "tmux",
+        workspaceId: "tmux:ws:$1",
+        number: 2,
+        label: "app",
+        focused: false,
+        cwd: "/Users/alice/repo/app",
+        status: "idle",
+        tabs: [
+          tab(1, "shells", [
+            plain("tmux:%1", { backend: "tmux" }),
+            plain("tmux:%2", { backend: "tmux", isShell: false, program: "vim" }),
+          ]),
+        ],
+      },
+      // Mixed workspace (agents + plain terminals + local + remote herdr-core)
+      {
+        backend: "herdr-core",
+        workspaceId: "hc:ws:mixed",
+        number: 3,
+        label: "mixed",
+        focused: false,
+        cwd: "/Users/alice/repo/mixed",
+        status: "idle",
+        tabs: [
+          tab(1, "t1", [
+            agent("hc:homelab/t1", { backend: "herdr-core", status: "idle", finishedUnseen: true }),
+            plain("hc:homelab/t2", { backend: "herdr-core" }),
+            agent("hc:local-m1", { backend: "herdr-core", status: "idle", finishedUnseen: false }),
+          ]),
+        ],
+      },
+      // Remote Rex workspace + unknown status + plain terminal
+      {
+        backend: "rex",
+        workspaceId: "rex:sgcc/ws:ops",
+        number: 4,
+        label: "ops",
+        focused: false,
+        cwd: "/srv/ops",
+        status: "working",
+        tabs: [
+          tab(1, "t1", [
+            agent("rex:sgcc/b1", { backend: "rex", status: "working", finishedUnseen: true }),
+            agent("rex:sgcc/b2", { backend: "rex", status: "unknown" }),
+            plain("rex:sgcc/b3", { backend: "rex" }),
+          ]),
+        ],
+      },
+      // Local Rex workspace + empty local tmux workspace
+      {
+        backend: "rex",
+        workspaceId: "rex:ws:local",
+        number: 5,
+        label: "ops",
+        focused: false,
+        cwd: "/Users/alice/ops",
+        status: "idle",
+        tabs: [tab(1, "t1", [agent("rex:b4", { backend: "rex", status: "done", finishedUnseen: false })])],
+      },
+      {
+        backend: "tmux",
+        workspaceId: "tmux:ws:$empty",
+        number: 6,
+        label: "empty-project",
+        focused: false,
+        cwd: "/Users/alice/empty",
+        status: "idle",
+        tabs: [],
+      },
+    ];
+
+    const index = indexOverview(richWorkspaces);
+    const hosts = availableHosts(richWorkspaces);
+    const backends = availableBackends(richWorkspaces);
+    assertAllCountsMatchVisibleRows(index, hosts, backends, "rich");
+
+    // Also verify a manually constructed malformed OverviewIndex whose workspaces share IndexedPane references.
+    const duplicatedRefIndex: OverviewIndex = {
+      items: index.items,
+      workspaces: [
+        ...index.workspaces,
+        { ...index.workspaces[0]!, workspace: { ...index.workspaces[0]!.workspace } },
+      ],
+    };
+    assertAllCountsMatchVisibleRows(duplicatedRefIndex, hosts, backends, "malformed-ref");
+  });
+
+  it("holds across seeded randomized mixed overviews for all 5 grouping modes", () => {
+    for (let seed = 1; seed <= 25; seed++) {
+      const workspaces = randomOverview(seeded(seed));
+      const index = indexOverview(workspaces);
+      const hosts = availableHosts(workspaces);
+      const backends = availableBackends(workspaces);
+      assertAllCountsMatchVisibleRows(index, hosts, backends, `seed-${seed}`);
+    }
+  });
+});
+
+describe("Project section newTarget (+ button resolution)", () => {
+  const wsWith = (
+    workspaceId: string,
+    number: number,
+    label: string,
+    tabs: ReturnType<typeof tab>[],
+    extra: Partial<OverviewWorkspace> = {},
+  ): OverviewWorkspace => ({
+    workspaceId,
+    number,
+    label,
+    focused: false,
+    cwd: null,
+    status: "idle",
+    tabs,
+    ...extra,
+  });
+
+  function projectSection(workspaces: readonly OverviewWorkspace[], title: string): PaneSection {
+    const found = groupedSections(workspaces, "all", "", "all", "all", { by: "project" }).find((s) => s.title === title);
+    expect(found, `missing project section ${title}`).toBeDefined();
+    return found!;
+  }
+
+  it("resolves single local and single remote workspaces to kind: 'workspace' matching newWorkspaceId", () => {
+    const localOnly = [
+      wsWith("hc:ws:1", 1, "solo-local", [tab(1, "t", [agent("hc:t1", { cwd: "/Users/alice/solo" })])], {
+        backend: "herdr-core",
+        cwd: "/Users/alice/solo",
+      }),
+    ];
+    const localSec = projectSection(localOnly, "solo-local");
+    expect(localSec.newWorkspaceId).toBe("hc:ws:1");
+    expect(localSec.newTarget).toEqual<SectionNewTarget>({ kind: "workspace", workspaceId: "hc:ws:1" });
+
+    const remoteOnly = [
+      wsWith("hc:homelab/ws:1", 1, "solo-remote", [tab(1, "t", [agent("hc:homelab/t1", { cwd: "/home/alice/solo" })])], {
+        backend: "herdr-core",
+        cwd: "/home/alice/solo",
+      }),
+    ];
+    const remoteSec = projectSection(remoteOnly, "solo-remote");
+    expect(remoteSec.newWorkspaceId).toBe("hc:homelab/ws:1");
+    expect(remoteSec.newTarget).toEqual<SectionNewTarget>({ kind: "workspace", workspaceId: "hc:homelab/ws:1" });
+  });
+
+  it("resolves 2+ local workspaces sharing one normalized path (e.g. tmux + herdr-core) to kind: 'folder'", () => {
+    const mergedSamePath = [
+      wsWith("hc:ws:1", 1, "paseo-mux", [tab(1, "t", [agent("hc:t1", { backend: "herdr-core" })])], {
+        backend: "herdr-core",
+        cwd: "  /Users/alice/repo/paseo-mux///  ",
+      }),
+      wsWith("tmux:ws:$1", 2, "paseo-mux", [tab(1, "t", [agent("tmux:%1", { backend: "tmux" })])], {
+        backend: "tmux",
+        cwd: "/Users/alice/repo/paseo-mux",
+      }),
+    ];
+    const sec = projectSection(mergedSamePath, "paseo-mux");
+    expect(sec.newWorkspaceId).toBeNull();
+    expect(sec.newTarget).toEqual<SectionNewTarget>({
+      kind: "folder",
+      folder: "/Users/alice/repo/paseo-mux",
+      workspaceIds: ["hc:ws:1", "tmux:ws:$1"],
+    });
+
+    // Root path "/" is preserved rather than stripped to empty string.
+    const rootMerged = [
+      wsWith("hc:ws:r1", 1, "root-proj", [tab(1, "t", [agent("hc:r1")])], { backend: "herdr-core", cwd: "/" }),
+      wsWith("tmux:ws:r2", 2, "root-proj", [tab(1, "t", [agent("tmux:%r2")])], { backend: "tmux", cwd: " /// " }),
+    ];
+    expect(projectSection(rootMerged, "root-proj").newTarget).toEqual<SectionNewTarget>({
+      kind: "folder",
+      folder: "/",
+      workspaceIds: ["hc:ws:r1", "tmux:ws:r2"],
+    });
+
+    // A generic workspace with cwd: null whose panes in the bucket share the same path still resolves cleanly.
+    const withNullWsCwd = [
+      wsWith("hc:ws:default", 1, "default", [tab(1, "t", [agent("hc:d1", { cwd: "/Users/alice/repo/app/" })])], {
+        backend: "herdr-core",
+        cwd: null,
+      }),
+      wsWith("tmux:ws:app", 2, "app", [tab(1, "t", [agent("tmux:%a1", { cwd: "/Users/alice/repo/app" })])], {
+        backend: "tmux",
+        cwd: "/Users/alice/repo/app",
+      }),
+    ];
+    expect(projectSection(withNullWsCwd, "app").newTarget).toEqual<SectionNewTarget>({
+      kind: "folder",
+      folder: "/Users/alice/repo/app",
+      workspaceIds: ["hc:ws:default", "tmux:ws:app"],
+    });
+  });
+
+  it("resolves 2+ local workspaces with different paths (including same basename) or missing cwd to kind: 'choose' with sharedFolder: null", () => {
+    const diffPaths = [
+      wsWith("hc:ws:1", 1, "app", [tab(1, "t", [agent("hc:t1")])], { backend: "herdr-core", cwd: "/a/app" }),
+      wsWith("tmux:ws:2", 2, "app", [tab(1, "t", [agent("tmux:%2")])], { backend: "tmux", cwd: "/b/app" }),
+    ];
+    const sec = projectSection(diffPaths, "app");
+    expect(sec.newWorkspaceId).toBeNull();
+    expect(sec.newTarget).toEqual<SectionNewTarget>({
+      kind: "choose",
+      workspaceIds: ["hc:ws:1", "tmux:ws:2"],
+      title: "app",
+      sharedFolder: null,
+    });
+
+    const oneWhitespaceCwd = [
+      wsWith("hc:ws:1", 1, "app", [tab(1, "t", [agent("hc:t1", { cwd: "/a/app" })])], { backend: "herdr-core", cwd: "/a/app" }),
+      wsWith("tmux:ws:2", 2, "app", [], { backend: "tmux", cwd: "   " }),
+    ];
+    expect(projectSection(oneWhitespaceCwd, "app").newTarget).toEqual<SectionNewTarget>({
+      kind: "choose",
+      workspaceIds: ["hc:ws:1", "tmux:ws:2"],
+      title: "app",
+      sharedFolder: null,
+    });
+  });
+
+  it("resolves 0 local + 2+ remote workspaces to kind: 'choose' with sharedFolder when paths match and null when they differ", () => {
+    const remoteSamePath = [
+      wsWith("hc:homelab/ws:1", 1, "svc", [tab(1, "t", [agent("hc:homelab/t1")])], { backend: "herdr-core", cwd: "/srv/svc/" }),
+      wsWith("hc:sgcc/ws:2", 2, "svc", [tab(1, "t", [agent("hc:sgcc/t2")])], { backend: "herdr-core", cwd: "/srv/svc" }),
+    ];
+    const sameSec = projectSection(remoteSamePath, "svc");
+    expect(sameSec.newWorkspaceId).toBeNull();
+    expect(sameSec.newTarget).toEqual<SectionNewTarget>({
+      kind: "choose",
+      workspaceIds: ["hc:homelab/ws:1", "hc:sgcc/ws:2"],
+      title: "svc",
+      sharedFolder: "/srv/svc",
+    });
+
+    const remoteDiffPath = [
+      wsWith("hc:homelab/ws:1", 1, "svc", [tab(1, "t", [agent("hc:homelab/t1")])], { backend: "herdr-core", cwd: "/home/a/svc" }),
+      wsWith("hc:sgcc/ws:2", 2, "svc", [tab(1, "t", [agent("hc:sgcc/t2")])], { backend: "herdr-core", cwd: "/opt/b/svc" }),
+    ];
+    const diffSec = projectSection(remoteDiffPath, "svc");
+    expect(diffSec.newWorkspaceId).toBeNull();
+    expect(diffSec.newTarget).toEqual<SectionNewTarget>({
+      kind: "choose",
+      workspaceIds: ["hc:homelab/ws:1", "hc:sgcc/ws:2"],
+      title: "svc",
+      sharedFolder: null,
+    });
+  });
+
+  it("handles local + remote mixed Project groups consistently", () => {
+    // 1 local + 1 remote: matches existing newWorkspaceId (the single local workspace).
+    const oneLocalOneRemote = [
+      wsWith("hc:ws:local", 1, "paseo", [tab(1, "t", [agent("hc:t1")])], { backend: "herdr-core", cwd: "/Users/alice/paseo" }),
+      wsWith("hc:homelab/ws:remote", 2, "paseo", [tab(1, "t", [agent("hc:homelab/t2")])], { backend: "herdr-core", cwd: "/home/alice/paseo" }),
+    ];
+    const oneLocalSec = projectSection(oneLocalOneRemote, "paseo");
+    expect(oneLocalSec.newWorkspaceId).toBe("hc:ws:local");
+    expect(oneLocalSec.newTarget).toEqual<SectionNewTarget>({ kind: "workspace", workspaceId: "hc:ws:local" });
+
+    // 2 local (same path) + 1 remote: prefill shared local folder while keeping all group workspaceIds available.
+    const twoLocalSameOneRemote = [
+      wsWith("hc:ws:local", 1, "paseo", [tab(1, "t", [agent("hc:t1")])], { backend: "herdr-core", cwd: "/Users/alice/paseo" }),
+      wsWith("tmux:ws:local", 2, "paseo", [tab(1, "t", [agent("tmux:%1")])], { backend: "tmux", cwd: "/Users/alice/paseo/" }),
+      wsWith("hc:homelab/ws:remote", 3, "paseo", [tab(1, "t", [agent("hc:homelab/t2")])], { backend: "herdr-core", cwd: "/home/alice/paseo" }),
+    ];
+    const twoLocalSameSec = projectSection(twoLocalSameOneRemote, "paseo");
+    expect(twoLocalSameSec.newWorkspaceId).toBeNull();
+    expect(twoLocalSameSec.newTarget).toEqual<SectionNewTarget>({
+      kind: "folder",
+      folder: "/Users/alice/paseo",
+      workspaceIds: ["hc:ws:local", "tmux:ws:local", "hc:homelab/ws:remote"],
+    });
+
+    // 2 local (different paths) + 1 remote: ambiguous -> choose.
+    const twoLocalDiffOneRemote = [
+      wsWith("hc:ws:local", 1, "paseo", [tab(1, "t", [agent("hc:t1")])], { backend: "herdr-core", cwd: "/a/paseo" }),
+      wsWith("tmux:ws:local", 2, "paseo", [tab(1, "t", [agent("tmux:%1")])], { backend: "tmux", cwd: "/b/paseo" }),
+      wsWith("hc:homelab/ws:remote", 3, "paseo", [tab(1, "t", [agent("hc:homelab/t2")])], { backend: "herdr-core", cwd: "/home/alice/paseo" }),
+    ];
+    const twoLocalDiffSec = projectSection(twoLocalDiffOneRemote, "paseo");
+    expect(twoLocalDiffSec.newWorkspaceId).toBeNull();
+    expect(twoLocalDiffSec.newTarget).toEqual<SectionNewTarget>({
+      kind: "choose",
+      workspaceIds: ["hc:ws:local", "tmux:ws:local", "hc:homelab/ws:remote"],
+      title: "paseo",
+      sharedFolder: null,
+    });
+  });
+
+  it("sets newTarget to null for all non-project grouping modes", () => {
+    const workspaces = [
+      wsWith("hc:ws:1", 1, "app", [tab(1, "t", [agent("hc:t1", { lastActivityAt: "2026-12-12T12:00:00Z" })])], {
+        backend: "herdr-core",
+        cwd: "/Users/alice/app",
+      }),
+    ];
+    for (const by of ["host", "agent", "backend", "activity"] as const) {
+      const sections = groupedSections(workspaces, "all", "", "all", "all", { by });
+      expect(sections.length, by).toBeGreaterThan(0);
+      for (const section of sections) {
+        expect(section.newWorkspaceId, by).toBeNull();
+        expect(section.newTarget, by).toBeNull();
+      }
+    }
   });
 });

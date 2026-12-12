@@ -43,6 +43,20 @@ export function buildAgentCliVersionTargets(adapters: readonly HarnessAdapter[] 
 /** Default agent CLI version targets derived from the built-in harness registry. */
 export const defaultAgentCliVersionTargets: readonly AgentCliVersionTarget[] = buildAgentCliVersionTargets(harnesses);
 
+/** Derive verified agent CLI baselines from registered adapters declaring `cliVersion.verifiedBaseline`. */
+export function buildAgentCliBaselines(adapters: readonly HarnessAdapter[] = harnesses): Record<string, string> {
+  const baselines: Record<string, string> = {};
+  for (const adapter of adapters) {
+    const baseline = adapter.cliVersion?.verifiedBaseline?.trim();
+    if (!baseline) continue;
+    baselines[adapter.id] = baseline;
+  }
+  return baselines;
+}
+
+/** Default verified agent CLI baselines derived from the built-in harness registry. */
+export const defaultAgentCliBaselines: Readonly<Record<string, string>> = buildAgentCliBaselines(harnesses);
+
 /**
  * Build a neutral `AgentProbeTable` from registered dedicated `HarnessAdapter`s
  * (skipping `"any"` fallback adapters such as `genericAdapter`).

@@ -30,7 +30,7 @@ export interface AgentCliVersionTarget {
 }
 
 export interface CliVersionTarget {
-  /** Logical identifier (`"herdrCore" | "rex" | "tmux"` or an adapter id). */
+  /** Logical identifier (`"paseo" | "herdrCore" | "rex" | "tmux"` or an adapter id). */
   readonly id: string;
   /** Executable name or resolved absolute path. */
   readonly command: string;
@@ -99,6 +99,7 @@ function normalizeAgentTargets(agents: readonly AgentCliVersionTarget[] | undefi
 
 function cloneCliVersions(value: CliVersions): CliVersions {
   return {
+    ...(value.paseo !== undefined ? { paseo: value.paseo } : {}),
     backends: { ...value.backends },
     agents: { ...value.agents },
   };
@@ -219,8 +220,8 @@ function writeCacheEntry(
 }
 
 /**
- * Probe installed backend (`herdr-core`, `rex`, `tmux`) and adapter-declared agent CLI versions in
- * parallel with bounded timeout, bounded output, home abbreviation, and TTL caching.
+ * Probe installed Paseo, backend (`herdr-core`, `rex`, `tmux`), and adapter-declared agent CLI
+ * versions in parallel with bounded timeout, bounded output, home abbreviation, and TTL caching.
  * Never throws; unavailable or failing CLIs report `null`.
  */
 export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): Promise<CliVersions> {
@@ -252,6 +253,7 @@ export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): P
     if (pending) return pending.then(cloneCliVersions);
   }
 
+  const paseoTarget: CliVersionTarget = { id: "paseo", command: "paseo", args: ["--version"] };
   const backendTargets: readonly CliVersionTarget[] = [
     { id: "herdrCore", command: "herdr-core", args: ["--version"] },
     {
@@ -284,7 +286,8 @@ export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): P
   };
 
   const runPromise = (async (): Promise<CliVersions> => {
-    const [herdrCore, rex, tmux, ...agentVersions] = await Promise.all([
+    const [paseo, herdrCore, rex, tmux, ...agentVersions] = await Promise.all([
+      safeRun(paseoTarget),
       ...backendTargets.map(safeRun),
       ...agentTargets.map(safeRun),
     ]);
@@ -293,6 +296,7 @@ export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): P
       agents[agentTargets[i]!.id] = agentVersions[i] ?? null;
     }
     const result: CliVersions = {
+      paseo: paseo ?? null,
       backends: {
         herdrCore: herdrCore ?? null,
         rex: rex ?? null,

@@ -77,7 +77,7 @@ export class HerdrCoreRpc {
 
     await new Promise<void>((resolve, reject) => {
       if (effective.aborted) {
-        reject(new BackendError("aborted", "herdr-core request aborted"));
+        reject(this.scope.abortError("herdr-core request aborted", effective));
         return;
       }
       const sock = connect({ path: this.socketPath });
@@ -99,7 +99,7 @@ export class HerdrCoreRpc {
         }
       };
 
-      const onAbort = () => finish(new BackendError("aborted", "herdr-core request aborted"));
+      const onAbort = () => finish(this.scope.abortError("herdr-core request aborted", effective));
       effective.addEventListener("abort", onAbort, { once: true });
 
       const timer = setTimeout(() => {
@@ -400,7 +400,7 @@ export class HerdrCoreRpc {
     effective: AbortSignal,
   ): Promise<unknown> {
     if (effective.aborted) {
-      return Promise.reject(new BackendError("aborted", "herdr-core request aborted"));
+      return Promise.reject(this.scope.abortError("herdr-core request aborted", effective));
     }
     if (conn.closed) {
       return Promise.reject(new RpcTransportError("herdr-core socket closed without a response"));
@@ -445,7 +445,7 @@ export class HerdrCoreRpc {
 
       const onAbort = () => {
         const tearDown = this.scope.disposed || !conn.isReady;
-        finishReject(new BackendError("aborted", "herdr-core request aborted"), tearDown);
+        finishReject(this.scope.abortError("herdr-core request aborted", effective), tearDown);
       };
 
       timer = setTimeout(() => {
@@ -518,7 +518,7 @@ export class HerdrCoreRpc {
     signal?: AbortSignal,
   ): Promise<unknown> {
     const effective = this.scope.effectiveSignal(signal);
-    if (effective.aborted) throw new BackendError("aborted", "herdr-core request aborted");
+    if (effective.aborted) throw this.scope.abortError("herdr-core request aborted", effective);
     const lane = this.laneForMethod(method);
     const { conn, reused } = this.getOrOpenRpcConn(lane);
     try {

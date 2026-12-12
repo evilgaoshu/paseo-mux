@@ -1,5 +1,5 @@
 import { sleep } from "../backend/async.js";
-import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
+import { BackendError, isAbortedOrRetiredError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -249,7 +249,7 @@ export class RexAgents {
         { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
       ));
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       return null;
     }
 
@@ -296,7 +296,7 @@ export class RexAgents {
           { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
         ));
       } catch (error) {
-        if (error instanceof BackendError && error.code === "aborted") throw error;
+        if (isAbortedOrRetiredError(error)) throw error;
         break;
       }
 

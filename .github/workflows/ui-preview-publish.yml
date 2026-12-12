@@ -1,0 +1,82 @@
+name: UI Preview Publish
+
+# Stage 2 of the two-stage PR visual screenshot preview pipeline (issue #215):
+# - Stage 1 (`.github/workflows/ci.yml` `e2e-frontend`) executes PR code strictly
+#   with `permissions: contents: read` and uploads `e2e-frontend-screenshots`.
+# - Stage 2 (this workflow) runs ONLY trusted publisher code from the repository
+#   default branch (`main`) via `workflow_run` (never checking out PR code),
+#   strictly validates the untrusted PNG artifact, publishes validated images to
+#   the orphan `ui-previews` branch, and upserts ONE sticky PR comment.
+#
+# Fork safety:
+# Fork PRs are skipped both in this job `if:` guard and inside `publish.mjs`
+# (`head.repo.full_name === github.repository && !head.repo.fork`) so write
+# tokens and the `ui-previews` branch are never exposed to external forks.
+# Maintainers reviewing a fork PR can inspect screenshots from the Stage-1 CI
+# artifact directly or preview locally via `publish.mjs --dry-run`.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "CI workflow run ID to publish screenshots from"
+        required: true
+        type: string
+      pr_number:
+        description: "Optional open same-repo PR number override"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ui-preview-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish UI preview screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.conclusion != 'skipped' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_repository.fork == false
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Checkout trusted publisher from default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: |
+            .github/ui-preview
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Validate and publish UI preview screenshots
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          PREVIEW_BRANCH: ui-previews
+          ARTIFACT_NAME: e2e-frontend-screenshots
+        run: node .github/ui-preview/publish.mjs

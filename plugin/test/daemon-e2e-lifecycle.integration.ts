@@ -130,6 +130,9 @@ function sandboxEnv(
     PASEO_LISTEN: socket,
     PASEO_RELAY_ENABLED: "false",
     HOME: join(root, "h"),
+    // macOS Rex blocks launch through `/usr/bin/login`, which resets `HOME` to the host account's home
+    // directory; setting `CLAUDE_CONFIG_DIR` keeps both `fake-claude` and the plugin isolated in the sandbox.
+    CLAUDE_CONFIG_DIR: join(root, "h", ".claude"),
     XDG_RUNTIME_DIR: join(root, "r"),
     XDG_STATE_HOME: join(root, "s"),
     XDG_CONFIG_HOME: join(root, "c"),
@@ -1097,7 +1100,11 @@ registerBackendLifecycleSuite({
     const blockId = terminalId.slice("rex:".length);
     const block = (await listRexBlocks(ctx)).find((b) => b.blockId === blockId);
     if (!block) throw new Error(`Rex block ${blockId} not found in the sandbox server`);
-    await ctx.rex(["send", "-s", block.sessionId, "-b", block.blockId, join(ctx.binDir, "claude")]);
+    // On macOS, Rex opens blocks via `/usr/bin/login`, which resets `HOME` and runs `path_helper`.
+    // Restore sandbox `HOME` and `PATH` in the interactive shell so both the initial launch and in-place
+    // `/clear` / `/new` relaunches resolve the sandbox fake `claude` binary and sandbox home directory.
+    const launchCmd = `export HOME=${JSON.stringify(join(ctx.root, "h"))} PATH=${JSON.stringify(ctx.binDir)}:"$PATH" && ${JSON.stringify(join(ctx.binDir, "claude"))}`;
+    await ctx.rex(["send", "-s", block.sessionId, "-b", block.blockId, launchCmd]);
     await ctx.rex(["send-key", "-s", block.sessionId, "-b", block.blockId, "enter"]);
   },
   async countBackendPanes(ctx) {

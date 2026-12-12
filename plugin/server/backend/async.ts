@@ -1,9 +1,14 @@
 import { BackendError } from "./types.js";
 
+function abortErrorForSignal(signal: AbortSignal, message: string): BackendError {
+  return signal.reason instanceof BackendError ? signal.reason : new BackendError("aborted", message);
+}
+
 /**
- * Settle with `promise`, or reject with `BackendError("aborted", message)` as soon as `signal` aborts (immediately if
- * it already has). The abort listener is removed once either side settles. Without a signal, `promise` is returned
- * as is. The underlying work is not cancelled: a single-flight fetch shared by several callers keeps running.
+ * Settle with `promise`, or reject with the signal's `BackendError` reason (or `BackendError("aborted", message)`)
+ * as soon as `signal` aborts (immediately if it already has). The abort listener is removed once either side settles.
+ * Without a signal, `promise` is returned as is. The underlying work is not cancelled: a single-flight fetch shared
+ * by several callers keeps running.
  */
 export function raceAbort<T>(
   promise: Promise<T>,
@@ -11,9 +16,9 @@ export function raceAbort<T>(
   message = "request aborted",
 ): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new BackendError("aborted", message));
+  if (signal.aborted) return Promise.reject(abortErrorForSignal(signal, message));
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new BackendError("aborted", message));
+    const onAbort = () => reject(abortErrorForSignal(signal, message));
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (value) => {

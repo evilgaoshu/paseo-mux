@@ -1,7 +1,7 @@
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
 import { canonicalTtyDevicePath } from "../backend/ps-table-cache.js";
-import { BackendError, type RequestOptions } from "../backend/types.js";
+import { BackendError, isAbortedOrRetiredError, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
   AgentSessionInfo,
@@ -789,7 +789,7 @@ export class RexInspector {
       });
       return parseJsonSafe(stdout);
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       if (notFound && isRexBlockNotFoundError(error)) notFound.hit = true;
       return null;
     }
@@ -814,7 +814,7 @@ export class RexInspector {
       if (obj) return parseRexFileUrl(asString(obj.pwd) ?? asString(obj.url) ?? asString(obj.path));
       return parseRexFileUrl(trimmed);
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       if (notFound && isRexBlockNotFoundError(error)) notFound.hit = true;
       return null;
     }
@@ -839,7 +839,7 @@ export class RexInspector {
       if (obj) return asString(obj.title)?.trim() || null;
       return trimmed;
     } catch (error) {
-      if (error instanceof BackendError && error.code === "aborted") throw error;
+      if (isAbortedOrRetiredError(error)) throw error;
       if (notFound && isRexBlockNotFoundError(error)) notFound.hit = true;
       return null;
     }

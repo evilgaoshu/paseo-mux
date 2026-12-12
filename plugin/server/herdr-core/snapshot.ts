@@ -2,6 +2,7 @@ import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backen
 import { remoteHostOf } from "../../shared/remote.js";
 import { rollupStatus } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
+import type { DisposeScope } from "../backend/dispose-scope.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type {
@@ -53,6 +54,7 @@ export class HerdrCoreSnapshots {
   private readonly config: HerdrCoreConfig;
   private readonly rpc: HerdrCoreRpc;
   private readonly addresses: HcAddressState;
+  private readonly scope?: DisposeScope;
   private readonly snapshotCache: SnapshotCache<HerdrCoreSnapshot>;
   private spacesCache: { spaces: HcSpaceDoc[]; version: number | null; fetchedAt: number } | null = null;
   private spacesGeneration = 0;
@@ -61,15 +63,22 @@ export class HerdrCoreSnapshots {
   private docSubActive = false;
   private ensureDocSubscription: (() => Promise<void>) | null = null;
 
-  constructor(deps: { config: HerdrCoreConfig; rpc: HerdrCoreRpc; addresses: HcAddressState }) {
+  constructor(deps: { config: HerdrCoreConfig; rpc: HerdrCoreRpc; addresses: HcAddressState; scope?: DisposeScope }) {
     this.config = deps.config;
     this.rpc = deps.rpc;
     this.addresses = deps.addresses;
+    this.scope = deps.scope;
     this.snapshotCache = new SnapshotCache({
       ttlMs: this.config.snapshotCacheTtlMs,
       now: () => this.config.now(),
       abortMessage: HC_ABORT_MESSAGE,
+      canStore: () => !this.scope?.disposed,
     });
+  }
+
+  private abortError(signal?: AbortSignal): BackendError {
+    if (this.scope) return this.scope.abortError(HC_ABORT_MESSAGE, signal);
+    return signal?.reason instanceof BackendError ? signal.reason : new BackendError("aborted", HC_ABORT_MESSAGE);
   }
 
   /** Wire the lazy dedicated `events.subscribe({ docs: ["mux-app"] })` starter owned by `HerdrCoreObserver`. */
@@ -340,12 +349,13 @@ export class HerdrCoreSnapshots {
   }
 
   async buildSnapshot(options: RequestOptions, force = false): Promise<HerdrCoreSnapshot> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "herdr-core request aborted");
+    const effective = this.scope ? this.scope.effectiveSignal(options.signal) : options.signal;
+    if (effective?.aborted) {
+      throw this.abortError(effective);
     }
     // The shared fetch runs without a caller-specific signal so one caller aborting cannot cancel another.
-    if (!force) return this.snapshotCache.get(() => this.captureSnapshot({}), options.signal);
-    return this.snapshotCache.bypass(() => this.captureSnapshot(options), options.signal);
+    if (!force) return this.snapshotCache.get(() => this.captureSnapshot({}), effective);
+    return this.snapshotCache.bypass(() => this.captureSnapshot(options), effective);
   }
 
   private async captureSnapshot(options: RequestOptions): Promise<HerdrCoreSnapshot> {
@@ -533,8 +543,9 @@ export class HerdrCoreSnapshots {
   }
 
   private async fetchSpaces(options: RequestOptions): Promise<HcSpaceDoc[]> {
-    if (options.signal?.aborted) {
-      throw new BackendError("aborted", "herdr-core request aborted");
+    const effective = this.scope ? this.scope.effectiveSignal(options.signal) : options.signal;
+    if (effective?.aborted) {
+      throw this.abortError(effective);
     }
     if (this.config.snapshotCacheTtlMs > 0 && this.spacesCache) {
       if (this.docSubActive) return this.spacesCache.spaces;
@@ -542,7 +553,7 @@ export class HerdrCoreSnapshots {
       if (age >= 0 && age < this.config.snapshotCacheTtlMs) return this.spacesCache.spaces;
     }
     if (this.spacesInFlight) {
-      return raceAbort(this.spacesInFlight, options.signal, HC_ABORT_MESSAGE);
+      return raceAbort(this.spacesInFlight, effective, HC_ABORT_MESSAGE);
     }
     const created = (async (): Promise<HcSpaceDoc[]> => {
       try {
@@ -566,7 +577,7 @@ export class HerdrCoreSnapshots {
           typeof res?.version === "number" && Number.isSafeInteger(res.version) && res.version >= 0
             ? res.version
             : null;
-        if (this.config.snapshotCacheTtlMs > 0 && this.spacesGeneration === generation) {
+        if (!this.scope?.disposed && this.config.snapshotCacheTtlMs > 0 && this.spacesGeneration === generation) {
           this.spacesCache = { spaces, version, fetchedAt: this.config.now() };
         }
         return spaces;
@@ -580,6 +591,6 @@ export class HerdrCoreSnapshots {
     });
     created.catch(() => undefined);
     this.spacesInFlight = created;
-    return raceAbort(created, options.signal, HC_ABORT_MESSAGE);
+    return raceAbort(created, effective, HC_ABORT_MESSAGE);
   }
 }

@@ -64,6 +64,7 @@ function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknow
 }
 
 let mockQueryData: { folders: Array<{ path: string; source: "backend" | "paseo" | "filesystem" }> } | undefined;
+let mockQueryState: { isPending?: boolean; isFetching?: boolean } = {};
 let lastQueryOptions: { enabled?: boolean; queryKey?: readonly unknown[] } | undefined;
 
 vi.mock("react", async () => {
@@ -129,7 +130,11 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 vi.mock("@tanstack/react-query", () => ({
   useQuery: (options: { enabled?: boolean; queryKey?: readonly unknown[] }) => {
     lastQueryOptions = options;
-    return { data: mockQueryData };
+    return {
+      data: mockQueryData,
+      isPending: mockQueryState.isPending ?? false,
+      isFetching: mockQueryState.isFetching ?? false,
+    };
   },
 }));
 
@@ -204,6 +209,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   resetHooks();
   mockQueryData = undefined;
+  mockQueryState = {};
   lastQueryOptions = undefined;
   mockPlatformOS = "android";
 });
@@ -648,5 +654,358 @@ describe("FolderField nested scroll and keyboard inside Modal.Content (Issue #10
     input = collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
     expect(input.props?.style).toBe(styles.input);
     expect(listOf(tree)).toHaveLength(1);
+  });
+});
+
+describe("FolderField keyboard navigation, loading, and empty states (Issue #214)", () => {
+  type KeyEvent = {
+    nativeEvent: { key: string };
+    preventDefault: ReturnType<typeof vi.fn>;
+    stopPropagation: ReturnType<typeof vi.fn>;
+  };
+
+  function keyEvent(key: string): KeyEvent {
+    return {
+      nativeEvent: { key },
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    };
+  }
+
+  function textContent(node: unknown): string {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(textContent).join("");
+    if (node && typeof node === "object" && "props" in node) {
+      return textContent((node as ElementNode).props?.children);
+    }
+    return "";
+  }
+
+  const listOf = (tree: unknown) => collectElements(tree, (el) => el.type === SDK_SCROLL_VIEW);
+  const rowsOf = (tree: unknown) => collectElements(tree, (el) => el.type === RN_PRESSABLE);
+  const inputOf = (tree: unknown) => collectElements(tree, (el) => el.type === SDK_TEXT_INPUT)[0]!;
+
+  it("navigates suggestions with ArrowDown/ArrowUp (wrapping cleanly), highlights active row, and exposes accessibilityState.selected", async () => {
+    mockPlatformOS = "web";
+    const { FolderField, useStyles: makeStyles } = await loadModules();
+    const styles = makeStyles(THEME, false);
+    mockQueryData = {
+      folders: [
+        { path: "/repo/alpha", source: "backend" },
+        { path: "/repo/beta", source: "paseo" },
+        { path: "/repo/gamma", source: "filesystem" },
+      ],
+    };
+
+    const render = (overrideStyles: FolderFieldStyles = styles) => {
+      beginRender();
+      return FolderField({
+        value: "/repo/",
+        onChangeText: vi.fn(),
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        styles: overrideStyles,
+      });
+    };
+
+    let tree = render();
+    (inputOf(tree).props!.onFocus as () => void)();
+    tree = render();
+
+    // Initially no row is selected.
+    expect(rowsOf(tree).map((row) => row.props?.accessibilityState)).toEqual([
+      { selected: false },
+      { selected: false },
+      { selected: false },
+    ]);
+
+    // ArrowDown: -1 -> 0 -> 1 -> 2 -> 0 (wrap).
+    for (const expectedIdx of [0, 1, 2, 0]) {
+      const ev = keyEvent("ArrowDown");
+      (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(ev);
+      expect(ev.preventDefault).toHaveBeenCalledOnce();
+      tree = render();
+      const rows = rowsOf(tree);
+      expect(rows.map((row) => row.props?.accessibilityState)).toEqual(
+        [0, 1, 2].map((i) => ({ selected: i === expectedIdx })),
+      );
+      const activeRowStyle = rows[expectedIdx]!.props!.style as (s: { pressed: boolean }) => unknown[];
+      expect(flattenStyle(activeRowStyle({ pressed: false }))).toMatchObject(styles.optionFocused!);
+    }
+
+    // Fallback to optionHovered when styles.optionFocused is omitted.
+    const fallbackStyles: FolderFieldStyles = { ...styles, optionFocused: undefined };
+    const fallbackTree = render(fallbackStyles);
+    const activeFallbackRowStyle = rowsOf(fallbackTree)[0]!.props!.style as (s: { pressed: boolean }) => unknown[];
+    expect(flattenStyle(activeFallbackRowStyle({ pressed: false }))).toMatchObject(styles.optionHovered!);
+
+    // ArrowUp: 0 -> 2 (wrap) -> 1 -> 0.
+    for (const expectedIdx of [2, 1, 0]) {
+      const ev = keyEvent("ArrowUp");
+      (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(ev);
+      expect(ev.preventDefault).toHaveBeenCalledOnce();
+      tree = render();
+      expect(rowsOf(tree).map((row) => row.props?.accessibilityState)).toEqual(
+        [0, 1, 2].map((i) => ({ selected: i === expectedIdx })),
+      );
+    }
+
+    // Starting fresh at -1, ArrowUp selects the last item (index 2).
+    resetHooks();
+    tree = render();
+    (inputOf(tree).props!.onFocus as () => void)();
+    tree = render();
+    const upEv = keyEvent("ArrowUp");
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(upEv);
+    expect(upEv.preventDefault).toHaveBeenCalledOnce();
+    tree = render();
+    expect(rowsOf(tree).map((row) => row.props?.accessibilityState)).toEqual([
+      { selected: false },
+      { selected: false },
+      { selected: true },
+    ]);
+  });
+
+  it("picks highlighted suggestion on Enter without double-firing onSubmitEditing, and lets Enter submit when nothing is highlighted", async () => {
+    mockPlatformOS = "web";
+    const { FolderField, useStyles: makeStyles } = await loadModules();
+    const styles = makeStyles(THEME, false);
+    mockQueryData = {
+      folders: [
+        { path: "/repo/alpha", source: "backend" },
+        { path: "/repo/beta", source: "paseo" },
+      ],
+    };
+    const onChangeText = vi.fn();
+    const onSubmitEditing = vi.fn();
+    let value = "/repo/";
+    const render = () => {
+      beginRender();
+      return FolderField({
+        value,
+        onChangeText: (next) => {
+          value = next;
+          onChangeText(next);
+        },
+        onSubmitEditing,
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        styles,
+      });
+    };
+
+    let tree = render();
+    (inputOf(tree).props!.onFocus as () => void)();
+    tree = render();
+
+    // Enter with activeIndex === -1 lets onSubmitEditing submit the parent form.
+    const submitEnter = keyEvent("Enter");
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(submitEnter);
+    (inputOf(tree).props!.onSubmitEditing as () => void)();
+    expect(submitEnter.preventDefault).not.toHaveBeenCalled();
+    expect(onChangeText).not.toHaveBeenCalled();
+    expect(onSubmitEditing).toHaveBeenCalledTimes(1);
+
+    // Highlight second item via ArrowDown twice, then press Enter -> picks it and blocks synchronous RNW onSubmitEditing.
+    onSubmitEditing.mockClear();
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(keyEvent("ArrowDown"));
+    tree = render();
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(keyEvent("ArrowDown"));
+    tree = render();
+
+    const pickEnter = keyEvent("Enter");
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(pickEnter);
+    // Simulate React Native Web firing onSubmitEditing synchronously right after onKeyPress for the same Enter key.
+    (inputOf(tree).props!.onSubmitEditing as () => void)();
+    expect(pickEnter.preventDefault).toHaveBeenCalledOnce();
+    expect(onChangeText).toHaveBeenCalledWith("/repo/beta/");
+    expect(onSubmitEditing).not.toHaveBeenCalled();
+
+    // Active index resets to -1 after pick, and a later Enter submits normally.
+    tree = render();
+    expect(rowsOf(tree).map((row) => row.props?.accessibilityState)).toEqual([
+      { selected: false },
+      { selected: false },
+    ]);
+    await Promise.resolve();
+    (inputOf(tree).props!.onSubmitEditing as () => void)();
+    expect(onSubmitEditing).toHaveBeenCalledTimes(1);
+  });
+
+  it("dismisses suggestions on Escape without clearing value, reopens on ArrowDown/typing/focus, and resets activeIndex when folders change or focus closes", async () => {
+    mockPlatformOS = "web";
+    const { FolderField, useStyles: makeStyles } = await loadModules();
+    const styles = makeStyles(THEME, false);
+    mockQueryData = {
+      folders: [
+        { path: "/repo/one", source: "backend" },
+        { path: "/repo/two", source: "paseo" },
+      ],
+    };
+    const onChangeText = vi.fn();
+    let value = "/repo/";
+    const render = () => {
+      beginRender();
+      return FolderField({
+        value,
+        onChangeText: (next) => {
+          value = next;
+          onChangeText(next);
+        },
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        styles,
+      });
+    };
+
+    let tree = render();
+    (inputOf(tree).props!.onFocus as () => void)();
+    tree = render();
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(keyEvent("ArrowDown"));
+    tree = render();
+    expect(rowsOf(tree)[0]!.props?.accessibilityState).toEqual({ selected: true });
+
+    // Escape hides the list, prevents propagation (so parent Modal stays open), and leaves input value untouched.
+    const esc1 = keyEvent("Escape");
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(esc1);
+    expect(esc1.preventDefault).toHaveBeenCalledOnce();
+    expect(esc1.stopPropagation).toHaveBeenCalledOnce();
+    expect(onChangeText).not.toHaveBeenCalled();
+    tree = render();
+    expect(listOf(tree)).toEqual([]);
+
+    // Pressing Escape again while already dismissed does NOT stop propagation (lets parent Modal close).
+    const esc2 = keyEvent("Escape");
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(esc2);
+    expect(esc2.preventDefault).not.toHaveBeenCalled();
+    expect(esc2.stopPropagation).not.toHaveBeenCalled();
+
+    // ArrowDown while dismissed reopens the list and selects row 0.
+    const reopenDown = keyEvent("ArrowDown");
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(reopenDown);
+    expect(reopenDown.preventDefault).toHaveBeenCalledOnce();
+    tree = render();
+    expect(listOf(tree)).toHaveLength(1);
+    expect(rowsOf(tree)[0]!.props?.accessibilityState).toEqual({ selected: true });
+
+    // Escape again, then typing reopens the list with activeIndex reset to -1.
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(keyEvent("Escape"));
+    tree = render();
+    expect(listOf(tree)).toEqual([]);
+    (inputOf(tree).props!.onChangeText as (v: string) => void)("/repo/t");
+    tree = render();
+    expect(listOf(tree)).toHaveLength(1);
+    expect(rowsOf(tree).map((row) => row.props?.accessibilityState)).toEqual([
+      { selected: false },
+      { selected: false },
+    ]);
+
+    // Changing folders resets activeIndex to -1 immediately.
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(keyEvent("ArrowDown"));
+    tree = render();
+    expect(rowsOf(tree)[0]!.props?.accessibilityState).toEqual({ selected: true });
+    mockQueryData = {
+      folders: [
+        { path: "/repo/three", source: "backend" },
+        { path: "/repo/four", source: "paseo" },
+      ],
+    };
+    tree = render();
+    expect(rowsOf(tree).map((row) => row.props?.accessibilityState)).toEqual([
+      { selected: false },
+      { selected: false },
+    ]);
+
+    // Closing focus resets activeIndex to -1 so refocusing starts fresh.
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(keyEvent("ArrowDown"));
+    tree = render();
+    expect(rowsOf(tree)[0]!.props?.accessibilityState).toEqual({ selected: true });
+    (inputOf(tree).props!.onBlur as () => void)();
+    vi.advanceTimersByTime(200);
+    tree = render();
+    expect(listOf(tree)).toEqual([]);
+    (inputOf(tree).props!.onFocus as () => void)();
+    tree = render();
+    expect(rowsOf(tree).map((row) => row.props?.accessibilityState)).toEqual([
+      { selected: false },
+      { selected: false },
+    ]);
+  });
+
+  it("shows Loading folders… while loading with no suggestions, and No matching folders / No recent folders when settled empty", async () => {
+    mockPlatformOS = "web";
+    const { FolderField, useStyles: makeStyles } = await loadModules();
+    const styles = makeStyles(THEME, false);
+
+    let value = "";
+    let editable = true;
+    const render = () => {
+      beginRender();
+      return FolderField({
+        value,
+        onChangeText: (next) => { value = next; },
+        accessibilityLabel: "Folder",
+        placeholderTextColor: THEME.colors.foregroundMuted,
+        editable,
+        styles,
+      });
+    };
+
+    // Unfocused: neither loading nor empty state shows.
+    mockQueryData = undefined;
+    mockQueryState = { isPending: true, isFetching: true };
+    let tree = render();
+    expect(textContent(tree)).not.toContain("Loading folders…");
+
+    // Focused + pending with no suggestions -> shows "Loading folders…".
+    (inputOf(tree).props!.onFocus as () => void)();
+    tree = render();
+    expect(textContent(tree)).toContain("Loading folders…");
+    expect(listOf(tree)).toEqual([]);
+
+    // Non-editable suppresses the loading status row.
+    editable = false;
+    tree = render();
+    expect(textContent(tree)).not.toContain("Loading folders…");
+    editable = true;
+
+    // While refetching with existing suggestions (placeholderData), keep showing the list instead of flashing loading.
+    mockQueryData = { folders: [{ path: "/repo/a", source: "backend" }] };
+    mockQueryState = { isPending: false, isFetching: true };
+    tree = render();
+    expect(listOf(tree)).toHaveLength(1);
+    expect(textContent(tree)).not.toContain("Loading folders…");
+
+    // Settled empty with empty value -> "No recent folders".
+    mockQueryData = { folders: [] };
+    mockQueryState = { isPending: false, isFetching: false };
+    value = "   ";
+    tree = render();
+    expect(textContent(tree)).toContain("No recent folders");
+    expect(textContent(tree)).not.toContain("No matching folders");
+
+    // Settled empty with non-empty filter -> "No matching folders".
+    value = "/does-not-exist";
+    tree = render();
+    expect(textContent(tree)).toContain("No matching folders");
+    expect(textContent(tree)).not.toContain("No recent folders");
+
+    // Escape dismisses the empty-state dropdown too; typing restores it.
+    const esc = keyEvent("Escape");
+    (inputOf(tree).props!.onKeyPress as (e: KeyEvent) => void)(esc);
+    expect(esc.preventDefault).toHaveBeenCalledOnce();
+    tree = render();
+    expect(textContent(tree)).not.toContain("No matching folders");
+    (inputOf(tree).props!.onChangeText as (v: string) => void)("/does-not-exist/2");
+    tree = render();
+    expect(textContent(tree)).toContain("No matching folders");
+
+    // Settled error (data === undefined, not pending/fetching) does NOT falsely show an empty message.
+    mockQueryData = undefined;
+    mockQueryState = { isPending: false, isFetching: false };
+    tree = render();
+    expect(textContent(tree)).not.toContain("No matching folders");
+    expect(textContent(tree)).not.toContain("No recent folders");
+    expect(textContent(tree)).not.toContain("Loading folders…");
   });
 });

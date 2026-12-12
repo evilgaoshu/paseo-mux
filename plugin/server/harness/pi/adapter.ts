@@ -881,6 +881,8 @@ export const piAdapter: PiAdapter = {
   label: "Pi",
   settingKey: "enablePi",
   icon: "assets/pi-mux.svg",
+  docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
+  installation: { installUrl: "https://github.com/earendil-works/pi" },
   nativeKinds: ["pi"],
   muxIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
@@ -957,7 +959,8 @@ export const piAdapter: PiAdapter = {
       return classifyPromptDelivery(undefined, error, expectation);
     }
   },
-  cliVersion: { command: "pi", args: ["--version"] },
+  cliVersion: { command: "pi", args: ["--version"], verifiedBaseline: "1.8.0" },
+  getCatalogCacheKey: () => undefined,
   nativeSessionKey: (ref: AgentSessionRef) => ref.kind === "path" ? normalizePiSessionPath(ref.value) ?? ref.value : ref.value,
   async resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }) {
     const { pane, ...pathContext } = context;

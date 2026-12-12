@@ -1,5 +1,5 @@
 import { type ComponentRef, useCallback, useEffect, useRef, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { type NativeSyntheticEvent, Platform, Pressable, Text, type TextInputKeyPressEventData, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -22,6 +22,7 @@ export interface FolderFieldStyles {
 
 const PATH_TEXT_STYLE = { flex: 1, minWidth: 0 } as const;
 const SOURCE_TEXT_STYLE = { flexShrink: 0 } as const;
+const STATUS_ROW_STYLE = { borderTopWidth: 0 } as const;
 
 function useDebounced<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -47,10 +48,16 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
   // Tracks immediate visual focus for the input ring independently of `focused` (which stays true during the 200ms blur
   // grace window and while scrolling suggestions on native).
   const [inputFocused, setInputFocused] = useState(false);
+  // Set when the user presses Escape to dismiss suggestions without clearing the field; cleared on focus, typing, or arrow keys.
+  const [dismissed, setDismissed] = useState(false);
+  // Keyboard-highlighted row index scoped to the current suggestion list signature so list changes immediately clear it.
+  const [selection, setSelection] = useState<{ index: number; signature: string }>({ index: -1, signature: "" });
+  // Guards against React Native Web firing `onSubmitEditing` right after `onKeyPress` picks a highlighted suggestion via Enter.
+  const suppressSubmitRef = useRef(false);
   const query = useDebounced(value, FOLDER_SUGGEST_DEBOUNCE_MS);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (blurTimer.current) clearTimeout(blurTimer.current); }, []);
-  const { data } = useQuery({
+  const { data, isPending, isFetching } = useQuery({
     queryKey: folderSuggestKey(query),
     queryFn: () => suggest({ query }),
     enabled: focused && editable !== false,
@@ -74,6 +81,8 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
     blurTimer.current = setTimeout(() => {
       blurTimer.current = null;
       setFocused(false);
+      setDismissed(false);
+      setSelection({ index: -1, signature: "" });
     }, 200);
   }, [cancelHide]);
   const onFocus = useCallback(() => {
@@ -82,6 +91,8 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
     browsing.current = false;
     setFocused(true);
     setInputFocused(true);
+    setDismissed(false);
+    setSelection({ index: -1, signature: "" });
   }, [cancelHide]);
   // On web, mousedown on a suggestion row blurs the input before the row's onPress (on release), so the hide is
   // delayed, and a row held down keeps the list until it is released (see onRowPressIn/onRowPressOut).
@@ -113,18 +124,91 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
   // On native, ScrollView's keyboardShouldPersistTaps="handled" keeps focus; on web, restore focus synchronously.
   const pick = useCallback((path: string) => {
     cancelHide();
+    setDismissed(false);
+    setSelection({ index: -1, signature: "" });
     onChangeText(folderFieldValue(path));
     if (browsing.current) return;
     if (inputRef.current && !inputRef.current.isFocused?.()) {
       inputRef.current.focus();
     }
   }, [cancelHide, onChangeText]);
-  const folders = focused && editable !== false ? (data?.folders ?? []) : [];
+  const handleChangeText = useCallback((next: string) => {
+    setDismissed(false);
+    setSelection({ index: -1, signature: "" });
+    onChangeText(next);
+  }, [onChangeText]);
+  const suggestionsActive = focused && editable !== false;
+  const availableFolders = suggestionsActive ? (data?.folders ?? []) : [];
+  const availableSignature = availableFolders.map((f) => f.path).join("\0");
+  const listOpen = suggestionsActive && !dismissed;
+  const folders = listOpen ? availableFolders : [];
+  const activeIndex =
+    listOpen &&
+    selection.signature === availableSignature &&
+    selection.index >= 0 &&
+    selection.index < folders.length
+      ? selection.index
+      : -1;
+  const showLoading = listOpen && folders.length === 0 && Boolean(isPending || isFetching);
+  const showEmpty = listOpen && folders.length === 0 && !isPending && !isFetching && data !== undefined;
+  const showDropdown = folders.length > 0 || showLoading || showEmpty;
+  const handleKeyPress = useCallback((e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+    if (!suggestionsActive) return;
+    const key = e.nativeEvent?.key;
+    if (key === "ArrowDown") {
+      if (availableFolders.length === 0) return;
+      e.preventDefault?.();
+      setDismissed(false);
+      setSelection((prev) => {
+        const cur = prev.signature === availableSignature ? prev.index : -1;
+        const next = cur < 0 ? 0 : (cur + 1) % availableFolders.length;
+        return { index: next, signature: availableSignature };
+      });
+      return;
+    }
+    if (key === "ArrowUp") {
+      if (availableFolders.length === 0) return;
+      e.preventDefault?.();
+      setDismissed(false);
+      setSelection((prev) => {
+        const cur = prev.signature === availableSignature ? prev.index : -1;
+        const next = cur <= 0 ? availableFolders.length - 1 : cur - 1;
+        return { index: next, signature: availableSignature };
+      });
+      return;
+    }
+    if (key === "Escape") {
+      if (!showDropdown) return;
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      setDismissed(true);
+      setSelection({ index: -1, signature: "" });
+      return;
+    }
+    if (key === "Enter") {
+      if (listOpen && activeIndex >= 0 && activeIndex < folders.length) {
+        e.preventDefault?.();
+        suppressSubmitRef.current = true;
+        void Promise.resolve().then(() => { suppressSubmitRef.current = false; });
+        pick(folders[activeIndex]!.path);
+      } else {
+        suppressSubmitRef.current = false;
+      }
+    }
+  }, [suggestionsActive, availableFolders.length, availableSignature, showDropdown, listOpen, activeIndex, folders, pick]);
+  const handleSubmitEditing = useCallback(() => {
+    if (suppressSubmitRef.current) {
+      suppressSubmitRef.current = false;
+      return;
+    }
+    onSubmitEditing?.();
+  }, [onSubmitEditing]);
   // Inside Modal.Content's own scroll view: nestedScrollEnabled lets the list scroll on Android, styles.list bounds its
   // height (maxHeight) so there is something to scroll, and the SDK ScrollView coordinates with the sheet's gestures.
   // Dragging the list dismisses the keyboard on native only: react-native-web's "on-drag" blurs the input on any
   // scroll, the mouse wheel included, which would close the list under the pointer.
   const native = Platform?.OS !== "web";
+  const emptyLabel = value.trim().length > 0 ? "No matching folders" : "No recent folders";
   return (
     <View>
       <TextInput
@@ -133,10 +217,11 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
         placeholder="Folder path"
         placeholderTextColor={placeholderTextColor}
         value={value}
-        onChangeText={onChangeText}
+        onChangeText={handleChangeText}
         onFocus={onFocus}
         onBlur={onBlur}
-        onSubmitEditing={onSubmitEditing}
+        onKeyPress={handleKeyPress}
+        onSubmitEditing={onSubmitEditing ? handleSubmitEditing : undefined}
         autoCapitalize="none"
         autoCorrect={false}
         editable={editable}
@@ -151,13 +236,16 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
           onScrollBeginDrag={native ? onScrollBeginDrag : undefined}
           nestedScrollEnabled
         >
-          {folders.map((folder) => {
+          {folders.map((folder, index) => {
             const source = FOLDER_SOURCE_LABELS[folder.source];
+            const isActive = index === activeIndex;
+            const activeStyle = styles.optionFocused ?? styles.optionHovered;
             return (
               <Pressable
                 key={folder.path}
                 accessibilityRole="button"
                 accessibilityLabel={`Use folder ${folder.path}`}
+                accessibilityState={{ selected: isActive }}
                 onPressIn={onRowPressIn}
                 onPressOut={onRowPressOut}
                 onPress={() => pick(folder.path)}
@@ -165,6 +253,7 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
                   styles.option,
                   hovered && !pressed && styles.optionHovered,
                   rowFocused && styles.optionFocused,
+                  isActive && activeStyle,
                   pressed && { opacity: 0.75 },
                 ]}
               >
@@ -182,6 +271,12 @@ export function FolderField({ value, onChangeText, accessibilityLabel, placehold
             );
           })}
         </ScrollView>
+      ) : showLoading || showEmpty ? (
+        <View style={styles.list} accessibilityLiveRegion="polite">
+          <View style={[styles.option, STATUS_ROW_STYLE]}>
+            <Text style={styles.muted}>{showLoading ? "Loading folders…" : emptyLabel}</Text>
+          </View>
+        </View>
       ) : null}
     </View>
   );

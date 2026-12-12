@@ -1,5 +1,6 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetOverviewState } from "../client/overview-state.js";
 import {
   EMPTY_SECTIONS,
   rawClockSkewMs,
@@ -220,6 +221,7 @@ const activeSpies: Array<{ restore(): void }> = [];
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetOverviewState();
   mountedTree = null;
   mockRemoteHostsState = {
     supported: false,
@@ -556,5 +558,22 @@ describe("MuxOverviewScreen memo stability across polls (Issue #154 Sub-item 1)"
     const listPropsAfter = flatListProps();
     expect(listPropsAfter.data).toBe(listPropsBefore.data);
     expect(listPropsAfter.renderItem).toBe(listPropsBefore.renderItem);
+  });
+
+  it("updates the stabilized section reference when section.newTarget changes", () => {
+    const base = groupedSections(makeWorkspaces(), "all", "", "all", "all", { by: "project", dir: "asc" });
+    const same = stabilizeSections(base, groupedSections(makeWorkspaces(), "all", "", "all", "all", { by: "project", dir: "asc" }));
+    expect(same).toBe(base);
+
+    const changedTarget = base.map((sec, idx) =>
+      idx === 0
+        ? { ...sec, newTarget: { kind: "folder" as const, folder: "/repo/alpha-moved", workspaceIds: [sec.workspace.id] } }
+        : sec,
+    );
+    const next = stabilizeSections(base, changedTarget);
+    expect(next).not.toBe(base);
+    expect(next[0]).not.toBe(base[0]);
+    expect(next[0]!.newTarget).toEqual({ kind: "folder", folder: "/repo/alpha-moved", workspaceIds: [base[0]!.workspace.id] });
+    expect(next[1]).toBe(base[1]);
   });
 });
