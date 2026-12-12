@@ -7,11 +7,12 @@ import { MuxPendingSteersPill } from "./client/pending-steers-pill";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { MuxHomePill, MuxModelPill, MuxReconnectPill } from "./client/home";
 import { registerWorkspaceLayout } from "./client/terminal-focus";
+import { registerCrossHostViewerRpc } from "./client/cross-host-viewer";
 import { ActivityGroupRow } from "./client/activity-group-row";
 import { DecisionRow } from "./client/decision-row";
 import { ACTIVITY_GROUP_KIND, ACTIVITY_GROUP_VERSION, ActivityGroupDataSchema } from "./shared/activity-group";
 import { DECISION_ROW_KIND, DECISION_ROW_VERSION, DecisionRowSchema } from "./shared/decision";
-import { muxQuotaRefreshRpc } from "./shared/rpc";
+import { muxPaneSeenRpc, muxQuotaRefreshRpc } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups = [
@@ -73,6 +74,9 @@ export default function contribute(client: PluginClientContext) {
   }
   if (typeof client.workspaceLayout === "function") {
     cleanups.push(registerWorkspaceLayout((workspaceId) => client.workspaceLayout(workspaceId)));
+  }
+  if (typeof client.rpc === "function") {
+    cleanups.push(registerCrossHostViewerRpc((input) => client.rpc(muxPaneSeenRpc, input)));
   }
   return () => {
     for (const cleanup of cleanups) cleanup();

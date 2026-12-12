@@ -113,7 +113,7 @@ export function registerPaneSeenRpc(server: Pick<PluginServerContext, "handle">,
     return { chats: await request, joined: false };
   };
 
-  server.handle(muxPaneSeenRpc, async ({ terminalId, agentId, viewing, viewerId, seq }, { paseo }) => {
+  server.handle(muxPaneSeenRpc, async ({ terminalId, agentId, viewing, viewerId, seq, settled }, { paseo }) => {
     await finishedUnseen.load();
     let resolvedTerminalId = terminalId;
     if (!resolvedTerminalId && agentId) {
@@ -155,6 +155,7 @@ export function registerPaneSeenRpc(server: Pick<PluginServerContext, "handle">,
         ...(viewerId ? { viewerId } : {}),
         // Applied in `seq` order, not arrival order: the lookups above can let a later message overtake an earlier one.
         ...(seq !== undefined ? { seq } : {}),
+        ...(settled !== undefined ? { settled } : {}),
         viewing,
       });
       return { cleared };

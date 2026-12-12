@@ -86,6 +86,11 @@ export interface SetViewingInput {
    * can't drop a newer acquire and a late acquire can't revive a released lease.
    */
   seq?: number;
+  /**
+   * When `viewing: true` and `settled: true`, advances a stale `working`/`blocked` baseline on matched terminals to
+   * `done` so returning after an observer daemon's `statePoll` paused during a remote chat does not raise a false dot.
+   */
+  settled?: boolean;
 }
 
 interface PaneBaseline {
@@ -572,6 +577,12 @@ export class FinishedUnseenStore {
       let cleared = false;
       for (const tid of matchedTerminals) {
         if (this.clearTerminal(tid)) cleared = true;
+        if (input.settled) {
+          const baseline = this.baselines.get(tid);
+          if (baseline && (baseline.status === "working" || baseline.status === "blocked")) {
+            baseline.status = "done";
+          }
+        }
       }
       return cleared;
     }
