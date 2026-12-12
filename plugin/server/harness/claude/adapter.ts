@@ -104,6 +104,7 @@ export function parseClaudeSnapshot(
   const observation = observeClaudeBranch(parsed.branch, {
     fallbackModel: parsed.fallbackModel,
     totalCostUsd: parsed.totalCostUsd,
+    modelContextWindows: parsed.modelContextWindows,
   });
   const chainIds = parsed.branch.map((entry) => entry.id);
 
@@ -171,6 +172,7 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
       const observation = claudeObservationFromState(state.observation, {
         fallbackModel: state.transcript.fallbackModel,
         totalCostUsd: state.transcript.totalCostUsd,
+        modelContextWindows: state.transcript.modelContextWindows,
       });
       const chainIds = [...state.chainIds];
       return {

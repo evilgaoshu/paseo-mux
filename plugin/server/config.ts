@@ -100,6 +100,40 @@ export class ConfigController {
 
   private get adapter(): HarnessAdapter { return this.session.adapter; }
   private models(): readonly HarnessModel[] | null { return this.config?.models ?? this.cache.models; }
+
+  /**
+   * Look up a reliable cached/live model context window for `modelId` without guessing across
+   * ambiguous names or conflicting providers.
+   */
+  contextWindowForModel(modelId: string): number | undefined {
+    const models = this.models();
+    if (!models || models.length === 0) return undefined;
+    const valid = (model: HarnessModel | undefined): number | undefined =>
+      model && typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow) && model.contextWindow > 0
+        ? model.contextWindow
+        : undefined;
+    const exact = models.find((m) => m.id === modelId);
+    if (exact) return valid(exact);
+    const lower = modelId.toLowerCase();
+    const ci = models.find((m) => m.id.toLowerCase() === lower);
+    if (ci) return valid(ci);
+    const qualified = models.find((m) => m.provider && `${m.provider}/${m.id}`.toLowerCase() === lower);
+    if (qualified) return valid(qualified);
+    const slashIdx = lower.lastIndexOf("/");
+    if (slashIdx < 0) {
+      // Bare transcript model id (e.g. "big-model"): match provider-prefixed catalog entry only if unambiguous.
+      const bareMatches = models.filter((m) => {
+        const idLower = m.id.toLowerCase();
+        const mSlash = idLower.lastIndexOf("/");
+        return mSlash >= 0 && idLower.slice(mSlash + 1) === lower;
+      });
+      return bareMatches.length === 1 ? valid(bareMatches[0]) : undefined;
+    }
+    // Provider-prefixed transcript model id (e.g. "custom/big-model"): match bare catalog entry only if unambiguous.
+    const bare = lower.slice(slashIdx + 1);
+    const bareMatches = models.filter((m) => !m.id.includes("/") && m.id.toLowerCase() === bare);
+    return bareMatches.length === 1 ? valid(bareMatches[0]) : undefined;
+  }
   private target(): ConfigTarget | null {
     const { occupant, sessionRef } = this.session.state.binding;
     return occupant && sessionRef ? { pid: occupant.pid, ref: sessionRef, instanceId: occupant.instanceId } : null;

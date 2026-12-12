@@ -64,11 +64,42 @@ export interface ClaudeUsageSummary {
   contextWindowMaxTokens?: number;
 }
 
-/** Context window max tokens for Claude Code models (`1M` for `[1m]`/`1m` variants, `200k` for standard Claude models). */
+/**
+ * Context window max tokens for Claude Code models (`1M` for `[1m]`/`1m` variants, `200k` for standard Claude models).
+ * Returns `undefined` for unknown/custom/proxy models rather than fabricating a 200k limit.
+ */
 export function claudeContextWindowMax(model: string | undefined): number | undefined {
   if (!model) return undefined;
   if (/\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i.test(model)) return 1_000_000;
   if (/claude|opus|sonnet|haiku/i.test(model)) return 200_000;
+  return undefined;
+}
+
+function extractModelContextWindows(rawModelUsage: unknown, target: Map<string, number>): void {
+  const usageMap = record(rawModelUsage);
+  if (!usageMap) return;
+  for (const [modelId, rawEntry] of Object.entries(usageMap)) {
+    const trimmedId = modelId.trim();
+    if (!trimmedId) continue;
+    const entry = record(rawEntry);
+    const cw = entry?.contextWindow ?? entry?.context_window;
+    if (typeof cw === "number" && Number.isSafeInteger(cw) && cw > 0) {
+      target.set(trimmedId, cw);
+    }
+  }
+}
+
+function lookupModelContextWindow(
+  model: string | undefined,
+  windows: ReadonlyMap<string, number> | undefined,
+): number | undefined {
+  if (!model || !windows || windows.size === 0) return undefined;
+  const exact = windows.get(model);
+  if (exact !== undefined) return exact;
+  const lower = model.toLowerCase();
+  for (const [key, value] of windows) {
+    if (key.toLowerCase() === lower) return value;
+  }
   return undefined;
 }
 
@@ -77,6 +108,7 @@ export interface ParsedClaudeTranscript {
   readonly title?: string;
   readonly fallbackModel?: string;
   readonly totalCostUsd?: number;
+  readonly modelContextWindows?: ReadonlyMap<string, number>;
 }
 
 function assistantMessageId(entry: ClaudeEntry): string | undefined {
@@ -254,6 +286,7 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
   let title: string | undefined;
   let fallbackModel: string | undefined;
   let totalCostUsd: number | undefined;
+  const modelContextWindows = new Map<string, number>();
 
   const allNodes: ClaudeEntry[] = [];
   const byUuid = new Map<string, ClaudeEntry>();
@@ -277,6 +310,7 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
       if (typeof value.totalCostUSD === "number" && Number.isFinite(value.totalCostUSD) && value.totalCostUSD >= 0) {
         totalCostUsd = value.totalCostUSD;
       }
+      extractModelContextWindows(value.modelUsage, modelContextWindows);
       continue;
     }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
@@ -299,13 +333,20 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
   }
 
   const { branch } = reconstructClaudeBranch(allNodes, byUuid);
-  return { branch, title, fallbackModel, totalCostUsd };
+  return {
+    branch,
+    title,
+    fallbackModel,
+    totalCostUsd,
+    ...(modelContextWindows.size > 0 ? { modelContextWindows } : {}),
+  };
 }
 
 export interface ClaudeTranscriptState {
   title?: string;
   fallbackModel?: string;
   totalCostUsd?: number;
+  modelContextWindows: Map<string, number>;
   allNodes: ClaudeEntry[];
   byUuid: Map<string, ClaudeEntry>;
   hasTreeLinks: boolean;
@@ -321,6 +362,7 @@ export interface ClaudeTranscriptState {
 
 export function createClaudeTranscriptState(): ClaudeTranscriptState {
   return {
+    modelContextWindows: new Map(),
     allNodes: [],
     byUuid: new Map(),
     hasTreeLinks: false,
@@ -376,6 +418,7 @@ export function foldClaudeTranscriptLinesIncremental(
       if (typeof value.totalCostUSD === "number" && Number.isFinite(value.totalCostUSD) && value.totalCostUSD >= 0) {
         state.totalCostUsd = value.totalCostUSD;
       }
+      extractModelContextWindows(value.modelUsage, state.modelContextWindows);
       continue;
     }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
@@ -680,10 +723,11 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
 
 export function claudeObservationFromState(
   state: ClaudeObservationState,
-  options: { fallbackModel?: string; totalCostUsd?: number } = {},
+  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
 ): ClaudeObservation {
   const model = state.recordedModel ?? options.fallbackModel;
-  const contextWindowMaxTokens = claudeContextWindowMax(model);
+  const contextWindowMaxTokens =
+    lookupModelContextWindow(model, options.modelContextWindows) ?? claudeContextWindowMax(model);
   const usage: ClaudeUsageSummary | undefined =
     state.sawAnyTokenUsage || options.totalCostUsd !== undefined
       ? {
@@ -717,7 +761,7 @@ export function claudeObservationFromState(
  */
 export function observeClaudeBranch(
   branch: readonly ClaudeEntry[],
-  options: { fallbackModel?: string; totalCostUsd?: number } = {},
+  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
 ): ClaudeObservation {
   const state = createClaudeObservationState();
   foldClaudeObservation(state, branch);
