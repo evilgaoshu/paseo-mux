@@ -60,6 +60,7 @@ export function SortSheet({ open, sort, onChange, onClose, theme, styles }: {
                   key={option.id}
                   accessibilityRole="radio"
                   accessibilityState={{ checked: selected }}
+                  aria-checked={selected}
                   accessibilityLabel={`${option.label}, ${option.description}`}
                   onPress={() => selectDimension(option.id, option.defaultDir)}
                   style={({ pressed, hovered, focused }: WebPressableState) => [

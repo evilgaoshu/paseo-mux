@@ -53,6 +53,12 @@ export interface RexBlockInspectState {
   agentSession: AgentSessionInfo | null;
   /** Last seen `process_changed` generation (used to ignore out-of-order process events). */
   processGeneration: number | null;
+  /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */
+  stale?: boolean;
+  /** Timestamp (ms) of the last fresh `process` + `program_status` inspection for this block. */
+  lastFreshAt?: number;
+  /** Consecutive probe failures while preserving prior known block state. */
+  consecutiveFailures?: number;
 }
 
 export interface HostSnapshot {
@@ -65,6 +71,10 @@ export interface HostSnapshot {
   processByPaneId: Map<string, PaneProcessInfo>;
   blockStateByPaneId: Map<string, RexBlockInspectState>;
   fetchedAt: number;
+  /** Timestamp (ms) of the last real successful host fetch (not reset by failure-backoff re-stamping). */
+  lastFreshAt?: number;
+  /** True when this snapshot is preserved from a prior fetch after a remote refresh failure. */
+  stale?: boolean;
 }
 
 export type RexBlockRefreshScope =
@@ -963,5 +973,6 @@ export function emptyHostSnapshot(host: string | null): HostSnapshot {
     processByPaneId: new Map(),
     blockStateByPaneId: new Map(),
     fetchedAt: 0,
+    lastFreshAt: 0,
   };
 }

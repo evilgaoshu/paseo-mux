@@ -271,12 +271,12 @@ describe("mux.chat.reconnect", () => {
       expect(harness.reloadCalls).toEqual(["chat-stale"]);
 
       // Targeted call for archived chat MUST skip (never unarchive!)
-      const arch = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-archived" });
-      expect(arch).toEqual({ reconnected: [], skipped: ["chat-archived"] });
+      const arch = await harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, { agentId: "chat-archived" });
+      expect(arch).toEqual({ reconnected: [], skipped: ["chat-archived"], skipReasons: { "chat-archived": "pane_unavailable" } });
 
       // Targeted call for dead pane MUST skip
-      const dead = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-dead" });
-      expect(dead).toEqual({ reconnected: [], skipped: ["chat-dead"] });
+      const dead = await harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, { agentId: "chat-dead" });
+      expect(dead).toEqual({ reconnected: [], skipped: ["chat-dead"], skipReasons: { "chat-dead": "pane_unavailable" } });
 
       expect(harness.reloadCalls).toEqual(["chat-stale"]);
     } finally {
@@ -310,24 +310,24 @@ describe("mux.chat.reconnect", () => {
     });
     try {
       // Single-flight: second concurrent call for chat-a skips while first is in-flight
-      const first = harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
+      const first = harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
       await vi.waitFor(() => expect(harness.reloadCalls).toEqual(["chat-a"]));
-      const concurrent = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
-      expect(concurrent).toEqual({ reconnected: [], skipped: ["chat-a"] });
+      const concurrent = await harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
+      expect(concurrent).toEqual({ reconnected: [], skipped: ["chat-a"], skipReasons: { "chat-a": "in_flight" } });
       releaseA();
       expect(await first).toEqual({ reconnected: ["chat-a"], skipped: [] });
 
       // Cooldown: immediate retry within 20s skips chat-a
       clock += 10_000;
-      const withinCooldown = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
-      expect(withinCooldown).toEqual({ reconnected: [], skipped: ["chat-a"] });
+      const withinCooldown = await harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, { agentId: "chat-a" });
+      expect(withinCooldown).toEqual({ reconnected: [], skipped: ["chat-a"], skipReasons: { "chat-a": "cooldown" } });
 
       // After 20s cooldown: retries chat-a; failure on chat-a is isolated so chat-b still reconnects
       blockA = false;
       failA = true;
       clock += 15_000;
-      const afterCooldown = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, {});
-      expect(afterCooldown).toEqual({ reconnected: ["chat-b"], skipped: ["chat-a"] });
+      const afterCooldown = await harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, {});
+      expect(afterCooldown).toEqual({ reconnected: ["chat-b"], skipped: ["chat-a"], skipReasons: { "chat-a": "reload_failed" } });
 
       // Manual force: true bypasses the 20s cooldown AND reconnects a frozen (outcome: "readonly") session!
       failA = false;
@@ -404,6 +404,7 @@ describe("mux.chat.reconnect", () => {
       expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-active" })).toEqual({
         reconnected: [],
         skipped: ["chat-active"],
+        skipReasons: { "chat-active": "already_connected" },
       });
       expectNoExpensiveWork();
 
@@ -414,6 +415,7 @@ describe("mux.chat.reconnect", () => {
       expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target" })).toEqual({
         reconnected: [],
         skipped: ["chat-target"],
+        skipReasons: { "chat-target": "in_flight" },
       });
       expectNoExpensiveWork();
       releaseReload();
@@ -426,10 +428,12 @@ describe("mux.chat.reconnect", () => {
       expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target" })).toEqual({
         reconnected: [],
         skipped: ["chat-target"],
+        skipReasons: { "chat-target": "cooldown" },
       });
       expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target", force: false })).toEqual({
         reconnected: [],
         skipped: ["chat-target"],
+        skipReasons: { "chat-target": "cooldown" },
       });
       expectNoExpensiveWork();
 
@@ -452,8 +456,35 @@ describe("mux.chat.reconnect", () => {
       expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-target", force: true })).toEqual({
         reconnected: [],
         skipped: ["chat-target"],
+        skipReasons: { "chat-target": "stopped" },
       });
       expectNoExpensiveWork();
+    } finally {
+      harness.stop();
+    }
+  });
+
+  it("reports backend_unavailable skip reason when backend cannot connect and keeps output schema backwards-compatible (#247, #251)", async () => {
+    const adapter = makeFakeAdapter(new FakeTranscript());
+    const live = makeAgent({ terminal_id: "t-down", pane_id: "p-down" });
+    const harness = setupRpcHarness({
+      liveAgents: [live],
+      paseoEntries: [makePaseoEntry("chat-down", adapter, live)],
+    });
+    harness.spies.connect.mockRejectedValueOnce(new Error("socket ENOENT"));
+    try {
+      const res = await harness.call(muxChatReconnectRpc.name, { agentId: "chat-down", force: true });
+      expect(res).toEqual({
+        reconnected: [],
+        skipped: ["chat-down"],
+        skipReasons: { "chat-down": "backend_unavailable" },
+      });
+      // New output schema parses both new responses (with skipReasons) and legacy daemon responses (without skipReasons).
+      expect(muxChatReconnectRpc.output.parse(res)).toEqual(res);
+      expect(muxChatReconnectRpc.output.parse({ reconnected: [], skipped: ["chat-down"] })).toEqual({
+        reconnected: [],
+        skipped: ["chat-down"],
+      });
     } finally {
       harness.stop();
     }

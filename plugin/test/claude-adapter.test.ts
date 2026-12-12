@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -422,5 +422,155 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     });
     expect(byName.has("evil")).toBe(false);
     expect(byName.has("evil-skill")).toBe(false);
+  });
+
+  it("does not lock Paseo input after /cost, ! bash mode, Tool Deny, or Esc interrupt in a live MuxHarnessSession (#247)", async () => {
+    const fake = await FakeBackend.create();
+    const client = new SocketBackendClient(fake.socketPath);
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    const claudeCfg = join(dir, "claude-cfg-lock");
+    const cwd = join(dir, "project-lock");
+    await mkdir(cwd, { recursive: true });
+    process.env.CLAUDE_CONFIG_DIR = claudeCfg;
+
+    const sessionId = "11223344-5566-7788-99aa-bbccddeeff00";
+    const projectDir = join(claudeCfg, "projects", encodeClaudeCwd(cwd));
+    const transcriptFile = join(projectDir, `${sessionId}.jsonl`);
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(
+      transcriptFile,
+      [
+        JSON.stringify({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "Hello" } }),
+        JSON.stringify({ type: "assistant", uuid: "a1", parentUuid: "u1", timestamp: "2026-10-01T10:00:01.000Z", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Hi!" }], stop_reason: "end_turn" } }),
+      ].join("\n") + "\n",
+    );
+
+    let currentAgent = makeAgent({
+      cwd,
+      foreground_cwd: cwd,
+      agent_session: { source: "herdr:claude", agent: "claude", kind: "id", value: sessionId },
+      agent_status: "idle",
+      state_change_seq: 1,
+    });
+    const promptedTexts: string[] = [];
+
+    fake.handle("agent.list", (req, sock) => {
+      sock.end(JSON.stringify({ id: req.id, result: { type: "agent_list", agents: [currentAgent] } }) + "\n");
+    });
+    fake.handle("pane.process_info", (req, sock) => {
+      sock.end(JSON.stringify({ id: req.id, result: { type: "pane_process_info", process_info: makeProcessInfo() } }) + "\n");
+    });
+    fake.handle("agent.prompt", (req, sock) => {
+      const params = req.params as { text?: string } | undefined;
+      if (params?.text) promptedTexts.push(params.text);
+      currentAgent = { ...currentAgent, agent_status: "working", state_change_seq: currentAgent.state_change_seq + 1 };
+      sock.end(JSON.stringify({ id: req.id, result: { type: "agent_prompted", agent: currentAgent } }) + "\n");
+    });
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession(
+      "paseo-sess-lock",
+      {
+        harness: "claude",
+        terminalId: currentAgent.terminal_id,
+        agentName: currentAgent.name ?? null,
+        sessionRef: { kind: "id", value: sessionId },
+        cwd,
+        submittedMessages: {},
+      },
+      {
+        adapter: claudeAdapter,
+        listAgents: async (signal) => {
+          const res = (await client.request("agent.list", {}, { signal })) as { agents: AgentInfo[] };
+          return res.agents;
+        },
+        request: (method, params, options) => client.request(method, params, options),
+        subscribe: async (subs, options) => client.subscribe(subs, options),
+        emit: (event) => events.push(event),
+      },
+    );
+
+    try {
+      await session.open({ ...BASE_CONFIG, cwd }, "skip", "open-lock");
+      expect(session.state.outcome).toBe("active");
+
+      // 1. User runs /cost and ! bash mode in terminal -> must NOT lock Paseo input
+      await appendFile(
+        transcriptFile,
+        [
+          JSON.stringify({ type: "user", uuid: "loc-cost", parentUuid: "a1", timestamp: "2026-10-01T10:00:02.000Z", message: { role: "user", content: "<command-name>/cost</command-name>\n            <command-message>cost</command-message>\n            <command-args></command-args>" } }),
+          JSON.stringify({ type: "user", uuid: "loc-out", parentUuid: "loc-cost", timestamp: "2026-10-01T10:00:02.100Z", message: { role: "user", content: "<local-command-stdout>$0.00</local-command-stdout>" } }),
+          JSON.stringify({ type: "user", uuid: "bash-in", parentUuid: "loc-out", rowSource: "local", timestamp: "2026-10-01T10:00:02.200Z", message: { role: "user", content: "<bash-input>ls</bash-input>" } }),
+          JSON.stringify({ type: "user", uuid: "bash-out", parentUuid: "bash-in", rowSource: "local", timestamp: "2026-10-01T10:00:02.300Z", message: { role: "user", content: "<bash-stdout>a.ts</bash-stdout><bash-stderr></bash-stderr>" } }),
+        ].join("\n") + "\n",
+      );
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.snapshot?.turnState).toBe("idle");
+
+      // 2. Paseo sends a prompt -> Claude invokes a tool -> user denies it -> turn ends canceled & unlocks!
+      await session.prompt({
+        delivery: "auto",
+        clientMessageId: "cm-after-local",
+        input: { type: "message", content: [{ type: "text", text: "Run check" }] },
+      });
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "cm-after-local"),
+      ).toMatchObject({ result: { type: "turn" } });
+
+      await appendFile(
+        transcriptFile,
+        [
+          JSON.stringify({ type: "user", uuid: "u2", parentUuid: "bash-out", timestamp: "2026-10-01T10:00:03.000Z", message: { role: "user", content: "Run check" } }),
+          JSON.stringify({ type: "assistant", uuid: "a2-tool", parentUuid: "u2", timestamp: "2026-10-01T10:00:03.500Z", message: { id: "m2", role: "assistant", content: [{ type: "tool_use", id: "tu-deny", name: "Bash", input: { command: "rm x" } }], stop_reason: "tool_use" } }),
+          JSON.stringify({ type: "user", uuid: "tr-deny", parentUuid: "a2-tool", toolUseResult: "User rejected tool use", timestamp: "2026-10-01T10:00:04.000Z", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-deny", is_error: true, content: "The user doesn't want to proceed." }] } }),
+          JSON.stringify({ type: "user", uuid: "int-deny", parentUuid: "tr-deny", rowSource: "harness", timestamp: "2026-10-01T10:00:04.100Z", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] } }),
+        ].join("\n") + "\n",
+      );
+      currentAgent = { ...currentAgent, agent_status: "idle", state_change_seq: currentAgent.state_change_seq + 1 };
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.snapshot?.turnState).toBe("idle");
+      expect(events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
+
+      // 3. Paseo sends another prompt -> Esc interrupts it mid-stream -> unlocks again!
+      await session.prompt({
+        delivery: "auto",
+        clientMessageId: "cm-after-deny",
+        input: { type: "message", content: [{ type: "text", text: "Try again" }] },
+      });
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "cm-after-deny"),
+      ).toMatchObject({ result: { type: "turn" } });
+
+      await appendFile(
+        transcriptFile,
+        [
+          JSON.stringify({ type: "user", uuid: "u3", parentUuid: "int-deny", timestamp: "2026-10-01T10:00:05.000Z", message: { role: "user", content: "Try again" } }),
+          JSON.stringify({ type: "assistant", uuid: "a3-part", parentUuid: "u3", timestamp: "2026-10-01T10:00:05.500Z", message: { id: "m3", role: "assistant", content: [{ type: "text", text: "Working..." }], stop_reason: null } }),
+          JSON.stringify({ type: "user", uuid: "int-esc", parentUuid: "a3-part", rowSource: "harness", interruptedMessageId: "m3", timestamp: "2026-10-01T10:00:06.000Z", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }),
+        ].join("\n") + "\n",
+      );
+      currentAgent = { ...currentAgent, agent_status: "idle", state_change_seq: currentAgent.state_change_seq + 1 };
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.snapshot?.turnState).toBe("idle");
+
+      // 4. Paseo can send a third prompt cleanly!
+      await session.prompt({
+        delivery: "auto",
+        clientMessageId: "cm-after-esc",
+        input: { type: "message", content: [{ type: "text", text: "Final prompt" }] },
+      });
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "cm-after-esc"),
+      ).toMatchObject({ result: { type: "turn" } });
+      expect(promptedTexts).toEqual(["Run check", "Try again", "Final prompt"]);
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+      session.close();
+      await fake.close();
+    }
   });
 });
