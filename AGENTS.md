@@ -77,4 +77,4 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 
 - Branch from `main` as `<type>/<topic>`. Use conventional commits in English with a scope and issue number: `fix(tmux): refuse writes in copy-mode (#193)`.
 - In the PR body, give the cause, the fix, and which suites you ran with their results, including skips.
-- Do not merge unless the maintainer asks you to merge that PR. When asked, merge exactly the commit that was reviewed and passed CI: `gh pr merge <n> --merge --match-head-commit <sha>`. If the head has moved, stop and report it.
+- Do not merge unless the maintainer asks you to merge that PR. When asked, merge exactly the commit that was reviewed and passed CI: `gh pr merge <n> --merge --match-head-commit <sha>`. If the head has moved, stop and report it. GitHub requires no checks on `main`, so it will let you merge with red or pending CI: check it yourself.
