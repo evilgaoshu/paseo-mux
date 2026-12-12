@@ -43,7 +43,20 @@ export interface BackendParams {
   /** `cached`: an overview/dedup probe that may use a backend's short-lived cache; otherwise inspect live. */
   "pane.process_identity": { pane_id: string; cached?: boolean };
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
-  "pane.send_keys": { pane_id: string; keys: readonly string[] };
+  /**
+   * Send keystrokes to a pane. Default (`check_writable` omitted/false and `expected_pid` omitted)
+   * preserves raw keystroke delivery (e.g. sending `q`/`Esc` to exit copy-mode or `Ctrl+C` at a prompt).
+   * Pass `check_writable: true` for automated writes so backends refuse copy-mode, dead/finished panes,
+   * and hidden password prompts (`agent_not_ready` / `pane_not_found`) before sending any keys, and
+   * `expected_pid` to re-verify the live foreground process group PID (`process_changed`).
+   * With `keys: []` and either guard set, backends run the live guard check without sending any keys.
+   */
+  "pane.send_keys": {
+    pane_id: string;
+    keys: readonly string[];
+    check_writable?: boolean;
+    expected_pid?: number;
+  };
   /**
    * Native backend interrupt (e.g. `herdr-core` `terminal.interrupt`, which chooses `esc` for
    * status-reporting programs or `ctrl+c` otherwise and reports the observed outcome).
@@ -142,6 +155,13 @@ export interface PaneReadOptions {
   stripAnsi: boolean;
 }
 
+export interface SendKeysOptions extends RequestOptions {
+  /** Verify the pane is writable (not dead/finished, in copy-mode, or at a hidden password prompt) before writing. */
+  checkWritable?: boolean;
+  /** Optional expected foreground process group PID to re-verify live immediately before writing. */
+  expectedPid?: number;
+}
+
 export interface InterruptPaneOptions extends RequestOptions {
   /** Optional expected foreground process group PID to re-verify immediately before interrupting. */
   expectedPid?: number;
@@ -236,7 +256,7 @@ export interface PaneBackend {
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   inspectProcessIdentity(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessIdentityResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
-  paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<OkResult>;
+  paneSendKeys(paneId: string, keys: readonly string[], options?: SendKeysOptions): Promise<OkResult>;
   /** Optional: backends without a native interrupt primitive reject `pane.interrupt` as unknown. */
   interruptPane?(paneId: string, options?: InterruptPaneOptions): Promise<PaneInterruptResult>;
   guardedSendKeys(
@@ -311,12 +331,24 @@ export function dispatchBackendRequest<M extends BackendMethod>(
           },
           options,
         );
-      case "pane.send_keys":
+      case "pane.send_keys": {
+        const checkWritable = raw.check_writable === true ? true : undefined;
+        const expectedPid =
+          typeof raw.expected_pid === "number" && Number.isFinite(raw.expected_pid) && raw.expected_pid > 0
+            ? raw.expected_pid
+            : undefined;
         return backend.paneSendKeys(
           String(raw.pane_id ?? ""),
           Array.isArray(raw.keys) ? raw.keys.map(String) : [],
-          options,
+          checkWritable || expectedPid !== undefined
+            ? {
+                ...options,
+                ...(checkWritable ? { checkWritable: true } : {}),
+                ...(expectedPid !== undefined ? { expectedPid } : {}),
+              }
+            : options,
         );
+      }
       case "pane.interrupt": {
         if (!backend.interruptPane) break;
         const expectedPid =

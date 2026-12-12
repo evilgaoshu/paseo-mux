@@ -141,7 +141,7 @@ describe("Stop confirmation on backends without nativeInterrupt (#247)", () => {
     expect(procChecks.length).toBeGreaterThanOrEqual(2);
     expect(procChecks.every((r) => r.params?.cached !== true)).toBe(true);
     expect(requests.filter((r) => r.method === "pane.send_keys")).toEqual([
-      { method: "pane.send_keys", params: { pane_id: "tmux:%1", keys: ["esc"] } },
+      { method: "pane.send_keys", params: { pane_id: "tmux:%1", keys: ["esc"], check_writable: true, expected_pid: 555 } },
     ]);
     expect(events.some((e) => e.type === "request.completed" && e.requestId === "stop-1")).toBe(true);
     expect(events.filter((e) => e.type === "session.notice")).toEqual([]);
@@ -281,7 +281,7 @@ describe("Stop confirmation on backends without nativeInterrupt (#247)", () => {
     await session.interrupt("stop-fallback-watch");
     expect(requests.filter((r) => r.method === "pane.interrupt")).toHaveLength(1);
     expect(requests.filter((r) => r.method === "pane.send_keys")).toEqual([
-      { method: "pane.send_keys", params: { pane_id: "tmux:%1", keys: ["esc"] } },
+      { method: "pane.send_keys", params: { pane_id: "tmux:%1", keys: ["esc"], check_writable: true, expected_pid: 555 } },
     ]);
 
     await vi.advanceTimersByTimeAsync(3_100);

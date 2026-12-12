@@ -58,7 +58,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | The conversation changed while steering was being delivered | The chat went read-only while a steer was being sent, so Mux can't tell whether it reached the agent. Check the terminal; nothing is resent (`delivery_uncertain`). To continue, see [A chat went read-only](#a-chat-went-read-only). |
 | This message was already handled and its turn failed / was canceled / ended with an unknown outcome… It was not sent again. | Paseo retried a message whose turn already ended without completing. Check the terminal and send a new message if needed; nothing is resent (`delivery_uncertain`). |
 | Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
-| Interrupt could not be delivered / has not ended the turn | Press `Esc` in the terminal |
+| Interrupt could not be delivered / has not ended the turn | Check the notice reason (for example copy-mode, dead pane, hidden password prompt, or foreground process changed); exit copy-mode or cancel the prompt and press `Esc` in the terminal |
 
 ## Allow or Deny was refused
 
@@ -130,7 +130,9 @@ Installing from a directory (`paseo plugin install /path`) skips this step; run 
 | Could not confirm a surviving interactive shell behind …; nothing was changed. Restart it manually in the terminal. | Mux could not inspect the pane's root shell process, so it refused to send `SIGTERM`; restart the agent by hand in the terminal |
 | Could not verify the agent process identity before restart (…); nothing was changed. | Mux could not read the live process start time before `SIGTERM`; try again or restart in the terminal |
 | The pane's foreground process changed before restart; nothing was changed. | Another process took over (or the PID was reused) before `SIGTERM`; refresh and try again |
+| Pane … is not writable before restart (…); nothing was changed. | The pane is in copy-mode, dead, or waiting for hidden password input (or its foreground process changed); resolve it in the terminal and try again |
 | … didn't exit within 5 s; nothing was started | Quit it in the terminal |
+| … stopped, but clearing the shell prompt failed: … | The pane became unwritable after the agent exited; exit copy-mode / clear the prompt and run the command shown in the pane |
 | … stopped, but starting it again failed: … | Run the command shown in the pane |
 | … input couldn't be verified after 30 s | Pi: check the companion is current |
 

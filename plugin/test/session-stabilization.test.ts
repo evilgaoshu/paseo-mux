@@ -144,7 +144,10 @@ it("keeps the independent harness interrupt key and waits for native abort", asy
   const { session, store, delivered, events } = await setup();
   await session.prompt(prompt("first"));
   await session.interrupt("stop");
-  expect(delivered.at(-1)).toEqual({ method: "pane.send_keys", params: { pane_id: "pane", keys: ["ctrl+c"] } });
+  expect(delivered.at(-1)).toEqual({
+    method: "pane.send_keys",
+    params: { pane_id: "pane", keys: ["ctrl+c"], check_writable: true, expected_pid: 100 },
+  });
   expect(turns(events).map((event) => event.state)).toEqual(["started"]);
   store.append({ id: "new-user", kind: "user", text: "hello" });
   store.append({ id: "abort", kind: "assistant", text: "partial", end: "aborted" });
@@ -220,7 +223,10 @@ it("an overlapping reconcile that commits first does not drop the Stop key of th
   list.ungate();
   list.gates[0]!();
   await stopping;
-  expect(delivered.at(-1)).toEqual({ method: "pane.send_keys", params: { pane_id: "pane", keys: ["ctrl+c"] } });
+  expect(delivered.at(-1)).toEqual({
+    method: "pane.send_keys",
+    params: { pane_id: "pane", keys: ["ctrl+c"], check_writable: true, expected_pid: 100 },
+  });
 });
 
 it("rebinds the moved pane only when retained native and occupant identity match", async () => {

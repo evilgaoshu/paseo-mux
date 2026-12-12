@@ -22,6 +22,7 @@ import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
 import { launchAgent } from "../server/launch.js";
 import { RestartError, restartAgent } from "../server/restart.js";
+import { isPlainShellForeground, isShellForeground } from "../server/shell.js";
 import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
 import {
   launchTmuxReplayPane,
@@ -851,6 +852,14 @@ describe("TmuxClient real tmux integration smoke", () => {
         message: expect.stringMatching(/copy-mode/i),
       });
 
+      // 3b. Guarded paneSendKeys (used by Stop fallback and pre-SIGTERM restart checks) also refuses copy-mode
+      await expect(
+        client.paneSendKeys(paneId, ["esc"], { checkWritable: true, expectedPid: fgPid }),
+      ).rejects.toMatchObject({
+        code: "agent_not_ready",
+        message: expect.stringMatching(/copy-mode/i),
+      });
+
       // Copy-mode must still be active and zero input delivered to the TUI.
       expect(await readPaneInMode()).toBe("1");
       expect(await readFile(logPath, "utf8")).toBe("");
@@ -1013,4 +1022,71 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
     }
   }, 20_000);
+
+  it("refuses startAgent in a real tmux pane running sh -c 'sleep 30; true' with zero command injected (#271 P0-3)", async () => {
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-sh-c-busy"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      snapshotCacheTtlMs: 0,
+    });
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+
+    let workspaceId: string | null = null;
+    try {
+      // `; true` prevents `/bin/sh -c` from implicit-execing `sleep`, keeping `sh -c ...` as the foreground pgrp leader.
+      const { stdout } = await execFileAsync(
+        "tmux",
+        [
+          "new-session",
+          "-d",
+          "-s",
+          "sh-c-busy",
+          "-c",
+          workDir,
+          "-P",
+          "-F",
+          "#{session_id}\t#{pane_id}",
+          "--",
+          "/bin/sh",
+          "-c",
+          "sleep 30; true",
+        ],
+        { env: tmuxEnv, timeout: 5000 },
+      );
+      const [wsRaw, paneRaw] = stdout.trim().split("\t");
+      workspaceId = `tmux:ws:${wsRaw}`;
+      const paneId = `tmux:${paneRaw}`;
+
+      // Wait until process inspection observes a non-plain shell leader (`isShellForeground` true,
+      // `isPlainShellForeground` false — e.g. macOS reports ucomm="bash" for `/bin/sh -c`).
+      const deadline = Date.now() + 5000;
+      let observedNonPlainShell = false;
+      while (Date.now() < deadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+        if (isShellForeground(proc) && !isPlainShellForeground(proc)) {
+          observedNonPlainShell = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(observedNonPlainShell).toBe(true);
+
+      await expect(
+        client.startAgent({ kind: "claude", paneId, name: "should-not-start" }),
+      ).rejects.toMatchObject({ code: "agent_pane_busy" });
+
+      // Verify zero launch text reached the pane screen.
+      const screen = PaneReadResultSchema.parse(
+        await client.readPane(paneId, { source: "visible", stripAnsi: true }),
+      ).read.text;
+      expect(screen).not.toContain("PASEO_MUX_TMUX_PANE");
+      expect(screen).not.toContain("claude");
+    } finally {
+      if (workspaceId) {
+        await client.closeWorkspace(workspaceId).catch(() => undefined);
+      }
+      client.dispose();
+    }
+  }, 15_000);
 });

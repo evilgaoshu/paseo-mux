@@ -1,5 +1,5 @@
+import type { SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { SendTextOptions } from "../backend/pane-backend.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import {
@@ -82,6 +82,10 @@ export interface TmuxPaneIoDeps {
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
+const NEW_PANE_SHELL_READY_TIMEOUT_MS = 2_000;
+const NEW_PANE_SHELL_POLL_MS = 50;
+const NEW_PANE_SHELL_MAX_ATTEMPTS = Math.ceil(NEW_PANE_SHELL_READY_TIMEOUT_MS / NEW_PANE_SHELL_POLL_MS);
+
 /** Pane reads and writes: screen capture, keys, text, agent launch, prompt delivery and renaming. */
 export class TmuxPaneIo {
   private readonly execTmux: TmuxExecFn;
@@ -151,10 +155,32 @@ export class TmuxPaneIo {
   async paneSendKeys(
     paneId: string,
     keys: readonly string[],
-    options: RequestOptions = {},
+    options: SendKeysOptions = {},
   ): Promise<{ type: "ok" }> {
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
+    if (options.checkWritable || options.expectedPid !== undefined) {
+      if (options.expectedPid !== undefined) {
+        const live = await this.processes.getLiveProcess(paneId, options);
+        if (options.checkWritable) {
+          const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(rawPane), {
+            paneInMode: live.paneInMode,
+            paneDead: live.paneDead,
+          });
+          if (blockReason) {
+            throw new BackendError("agent_not_ready", blockReason);
+          }
+        }
+        if (live.proc.foreground_unknown) {
+          throw new BackendError("unavailable", `Could not verify the foreground process for tmux pane ${paneId}`);
+        }
+        if (live.proc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      } else {
+        await this.assertPaneWritable(paneId, rawPane, options);
+      }
+    }
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapKeyToTmux);
     await this.execTmux(["send-keys", "-t", rawPane, "--", ...mapped], { signal: options.signal });
@@ -267,32 +293,52 @@ export class TmuxPaneIo {
 
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
-    const rawPanes = await safeRawListPanes(this.execTmux, options);
-    const pane = rawPanes.find((p) => p.id === rawPane);
-    if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
-
-    const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(pane.id), pane);
-    if (blockReason) {
-      throw new BackendError("agent_not_ready", blockReason);
-    }
-
-    const proc = await this.inspectProcess(
-      {
-        paneId: toTmuxPaneId(pane.id),
-        panePid: pane.pid,
-        paneTty: pane.tty,
-        paneCurrentCommand: pane.command,
-        paneCurrentPath: pane.cwd,
-        paneDead: pane.paneDead,
-      },
-      { fresh: true },
-    );
     const probes = this.getProbes();
-    if (proc.foreground_unknown) {
-      throw new BackendError("agent_pane_busy", `tmux pane ${paneId} foreground process could not be verified`);
-    }
-    if (detectTmuxAgentKind(proc, probes) !== null || !isPlainShellForeground(proc)) {
-      throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
+
+    // When `startAgent` created a fresh pane itself (`!reusingPane`), there is no caller-side `agent_pane_busy`
+    // retry loop and the new shell's initial process probe can briefly be empty or unknown. Re-probe live
+    // within a short bounded window, still refusing to write unless a genuine plain interactive shell is verified.
+    // Existing-pane callers (`launchAgent`, `restartAgent`, `resetAgentInPane`) already retry `agent_pane_busy`.
+    const startedProbeAt = Date.now();
+    let pane: Awaited<ReturnType<typeof safeRawListPanes>>[number] | undefined;
+    for (let attempt = 0; ; attempt += 1) {
+      const rawPanes = await safeRawListPanes(this.execTmux, options);
+      pane = rawPanes.find((p) => p.id === rawPane);
+      if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
+
+      const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(pane.id), pane);
+      if (blockReason) {
+        throw new BackendError("agent_not_ready", blockReason);
+      }
+
+      const proc = await this.inspectProcess(
+        {
+          paneId: toTmuxPaneId(pane.id),
+          panePid: pane.pid,
+          paneTty: pane.tty,
+          paneCurrentCommand: pane.command,
+          paneCurrentPath: pane.cwd,
+          paneDead: pane.paneDead,
+        },
+        { fresh: true },
+      );
+      if (!proc.foreground_unknown && detectTmuxAgentKind(proc, probes) !== null) {
+        throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
+      }
+      if (!proc.foreground_unknown && isPlainShellForeground(proc)) {
+        break;
+      }
+      const canRetryNewPane =
+        !reusingPane &&
+        attempt + 1 < NEW_PANE_SHELL_MAX_ATTEMPTS &&
+        Date.now() - startedProbeAt < NEW_PANE_SHELL_READY_TIMEOUT_MS;
+      if (!canRetryNewPane) {
+        if (proc.foreground_unknown) {
+          throw new BackendError("agent_pane_busy", `tmux pane ${paneId} foreground process could not be verified`);
+        }
+        throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
+      }
+      await this.sleep(NEW_PANE_SHELL_POLL_MS, options.signal);
     }
 
     // Use `env` with a whole-token single-quoted assignment so non-POSIX shells (csh, tcsh, fish, nu, pwsh)

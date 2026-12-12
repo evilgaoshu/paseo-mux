@@ -470,7 +470,7 @@ describe("generic adapter in a session", () => {
     await session.interrupt("stop-1");
     const keys = log.filter((entry) => entry.method === "pane.send_keys");
     expect(keys).toHaveLength(1);
-    expect(keys[0]!.params).toEqual({ pane_id: "pane-1", keys: ["esc"] });
+    expect(keys[0]!.params).toEqual({ pane_id: "pane-1", keys: ["esc"], check_writable: true, expected_pid: 100 });
   });
 
   it("Stop with an empty key list sends nothing and says so", async () => {
@@ -493,7 +493,12 @@ describe("generic adapter in a session", () => {
     agent.agent_status = "working"; agent.state_change_seq = 1;
     await session.live.reconcile();
     await session.interrupt("stop-1");
-    expect(log.find((entry) => entry.method === "pane.send_keys")?.params).toEqual({ pane_id: "pane-1", keys: ["ctrl+c"] });
+    expect(log.find((entry) => entry.method === "pane.send_keys")?.params).toEqual({
+      pane_id: "pane-1",
+      keys: ["ctrl+c"],
+      check_writable: true,
+      expected_pid: 100,
+    });
   });
 
   it("keeps idle screen rewrites internal instead of appending rows", async () => {

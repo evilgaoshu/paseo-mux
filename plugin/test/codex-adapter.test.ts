@@ -202,7 +202,10 @@ describe("codexAdapter", () => {
       expect(sent.some((c) => c.method === "agent.prompt")).toBe(true);
 
       await session.interrupt("req-stop");
-      expect(sent).toContainEqual({ method: "pane.send_keys", params: { pane_id: "pane-1", keys: ["esc"] } });
+      expect(sent).toContainEqual({
+        method: "pane.send_keys",
+        params: { pane_id: "pane-1", keys: ["esc"], check_writable: true, expected_pid: 200 },
+      });
       expect(events).toContainEqual({ type: "request.completed", requestId: "req-stop" });
     } finally {
       session.close();

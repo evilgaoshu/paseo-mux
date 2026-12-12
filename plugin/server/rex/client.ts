@@ -6,6 +6,7 @@ import {
   type BackendResults,
   type GuardedSendKeysOptions,
   type PaneBackend,
+  type SendKeysOptions,
   type SendTextOptions,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
@@ -558,7 +559,7 @@ export class RexClient implements PaneBackend {
     return this.agents.readPane(paneId, params, options);
   }
 
-  paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
     return this.agents.paneSendKeys(paneId, keys, options);
   }
 
