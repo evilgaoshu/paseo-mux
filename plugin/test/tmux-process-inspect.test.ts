@@ -115,8 +115,8 @@ describe("fresh inspection for pre-write checks (#154)", () => {
     const lstart = "Thu Oct 30 22:13:44 2026";
     let psCalls = 0;
     let tableOut = [
-      `  100   100   105 Ss   s000     ${lstart}      zsh -zsh`,
-      `  105   105   105 S+   s000     ${lstart}   claude claude`,
+      `  100     1   100   105 Ss   s000     01:00 ${lstart}      zsh -zsh`,
+      `  105   100   105   105 S+   s000     00:30 ${lstart}   claude claude`,
     ].join("\n");
     const inspect = createTmuxProcessInspector({
       platform: "darwin",
@@ -132,7 +132,7 @@ describe("fresh inspection for pre-write checks (#154)", () => {
 
     // Claude exits within the TTL: the shell takes the terminal back.
     clock += 100;
-    tableOut = `  100   100   100 Ss+  s000     ${lstart}      zsh -zsh\n`;
+    tableOut = `  100     1   100   100 Ss+  s000     01:00 ${lstart}      zsh -zsh\n`;
 
     // Polling may reuse the shared table (and still sees the dead agent)...
     expect((await inspect(darwinSeed)).foreground_processes[0]?.name).toBe("claude");
@@ -164,8 +164,8 @@ describe("fresh inspection for pre-write checks (#154)", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(pending).toHaveLength(2);
 
-    pending[0]!(`  100   100   105 Ss   s000     ${lstart}      zsh -zsh\n  105   105   105 S+   s000     ${lstart}   claude claude\n`);
-    pending[1]!(`  100   100   100 Ss+  s000     ${lstart}      zsh -zsh\n`);
+    pending[0]!(`  100     1   100   105 Ss   s000     01:00 ${lstart}      zsh -zsh\n  105   100   105   105 S+   s000     00:30 ${lstart}   claude claude\n`);
+    pending[1]!(`  100     1   100   100 Ss+  s000     01:00 ${lstart}      zsh -zsh\n`);
     expect((await polled).foreground_processes[0]?.name).toBe("claude");
     expect((await live).foreground_processes[0]?.name).toBe("zsh");
   });

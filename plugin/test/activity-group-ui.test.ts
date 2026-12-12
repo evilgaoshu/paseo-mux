@@ -623,4 +623,75 @@ describe("ActivityGroupRow pure helpers & component contract", () => {
     expect(disabledHoveredFocused.backgroundColor).toBeUndefined();
     expect(disabledHoveredFocused.outlineWidth).toBeUndefined();
   });
+
+  it("raises header and expandable step touch targets to 44pt in compact mode while keeping desktop compact and guarding omitted layout", async () => {
+    const mod = await loadActivityGroupRowModule();
+    const flattenStyle = (entries: unknown): Record<string, unknown> => {
+      if (!Array.isArray(entries)) return (entries as Record<string, unknown>) ?? {};
+      return Object.assign({}, ...entries.filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === "object"));
+    };
+    const renderWithLayout = (
+      data: ActivityGroupData,
+      layout?: { compact: boolean; platform: string },
+    ): ElementNode => {
+      stateCursor = 0;
+      const wrapped = mod.ActivityGroupRow({
+        agentId: "agent-1",
+        item: { type: "plugin", kind: ACTIVITY_GROUP_KIND, version: ACTIVITY_GROUP_VERSION, data },
+        theme: darkTheme,
+        timestamp: new Date(),
+        host: { id: "local", label: "Local" },
+        ...(layout !== undefined ? { layout } : {}),
+      });
+      return wrapped.type.type(wrapped.props);
+    };
+
+    const data: ActivityGroupData = {
+      status: "completed",
+      counts: zeroCounts({ command: 1 }),
+      steps: [makeStep("s1", { detail: "step output" })],
+    };
+
+    // Compact layout: both header and expanded step Pressable have >= 44pt minHeight.
+    const compactCollapsed = renderWithLayout(data, { compact: true, platform: "ios" });
+    const compactHeader = collectElements(compactCollapsed, (el) => el.type === "Pressable")[0]!;
+    const compactHeaderStyle = flattenStyle(
+      (compactHeader.props!.style as (s: { pressed: boolean }) => unknown[])({ pressed: false }),
+    );
+    expect(compactHeaderStyle).toMatchObject({ minHeight: 44, alignItems: "center" });
+
+    (compactHeader.props!.onPress as () => void)();
+    const compactExpanded = renderWithLayout(data, { compact: true, platform: "ios" });
+    const compactStep = collectElements(compactExpanded, (el) => el.type === "Pressable")[1]!;
+    const compactStepStyle = flattenStyle(
+      (compactStep.props!.style as (s: { pressed: boolean }) => unknown[])({ pressed: false }),
+    );
+    expect(compactStepStyle).toMatchObject({ minHeight: 44, justifyContent: "center" });
+
+    // Desktop layout: header stays 32pt and expandable step stays compact without 44pt minHeight.
+    resetHooks();
+    const desktopCollapsed = renderWithLayout(data, { compact: false, platform: "web" });
+    const desktopHeader = collectElements(desktopCollapsed, (el) => el.type === "Pressable")[0]!;
+    const desktopHeaderStyle = flattenStyle(
+      (desktopHeader.props!.style as (s: { pressed: boolean }) => unknown[])({ pressed: false }),
+    );
+    expect(desktopHeaderStyle.minHeight).toBe(32);
+
+    (desktopHeader.props!.onPress as () => void)();
+    const desktopExpanded = renderWithLayout(data, { compact: false, platform: "web" });
+    const desktopStep = collectElements(desktopExpanded, (el) => el.type === "Pressable")[1]!;
+    const desktopStepStyle = flattenStyle(
+      (desktopStep.props!.style as (s: { pressed: boolean }) => unknown[])({ pressed: false }),
+    );
+    expect(desktopStepStyle.minHeight).toBeUndefined();
+
+    // Missing layout prop (legacy test mocks): defaults cleanly to non-compact without throwing.
+    resetHooks();
+    const omittedLayout = renderWithLayout(data, undefined);
+    const omittedHeader = collectElements(omittedLayout, (el) => el.type === "Pressable")[0]!;
+    const omittedHeaderStyle = flattenStyle(
+      (omittedHeader.props!.style as (s: { pressed: boolean }) => unknown[])({ pressed: false }),
+    );
+    expect(omittedHeaderStyle.minHeight).toBe(32);
+  });
 });

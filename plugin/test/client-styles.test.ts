@@ -122,6 +122,7 @@ describe("client styles & primitives (Issue #21 P3)", () => {
 
     const compactStyles = useStyles(THEME, true);
     expect(compactStyles.searchBox.minHeight).toBeGreaterThanOrEqual(HIT);
+    expect(compactStyles.option.minHeight).toBeGreaterThanOrEqual(HIT);
     expect(compactStyles.search.flex).toBe(1);
     expect(compactStyles.search.minWidth).toBe(0);
     expect(compactStyles.iconButton.width).toBeGreaterThanOrEqual(HIT);

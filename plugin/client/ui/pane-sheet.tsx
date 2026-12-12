@@ -30,7 +30,7 @@ import { detailLines } from "../row.js";
 import type { FlatAgent } from "../view.js";
 import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenAgentInFlight, useOpenTerminal, type RemoteHostsState, type RemoteMachineStatus } from "./hooks.js";
 import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
-import type { Navigation, Styles, Theme, WebPressableState } from "./styles.js";
+import { paletteFor, SPACE, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 interface RemotePaneBannerSpec {
   readonly tone: "accent" | "warning";
@@ -417,6 +417,46 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
   ].filter(Boolean).join(" · ");
   const openChatLabel = opening ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
   const canRestart = actions.restart && ((!readOnly && !degraded) || idle);
+  const hasPrimaryActions = Boolean(actions.openAgent || actions.openTerminal || duplicates.length > 0);
+  const showRestartTrigger = canRestart && !confirmRestart;
+  const showCloseTrigger = actions.closePane && !confirmingClose;
+  const hasDangerActions = showRestartTrigger || showCloseTrigger;
+  const hasDangerZone = hasDangerActions || confirmRestart || confirmingClose;
+  const palette = paletteFor(theme);
+  const dangerZoneStyle = useMemo(
+    () => ({
+      borderTopWidth: 1,
+      borderTopColor: palette.dangerTint,
+      paddingTop: SPACE.md,
+      marginTop: SPACE.xs,
+      gap: SPACE.sm,
+    }),
+    [palette.dangerTint],
+  );
+  const dangerLabelStyle = useMemo(
+    () => [styles.label, { color: palette.statusDanger }],
+    [styles.label, palette.statusDanger],
+  );
+  const dangerButtonStyles = useMemo<Styles>(
+    () => ({
+      ...styles,
+      secondary: {
+        ...styles.secondary,
+        backgroundColor: palette.dangerTint,
+        borderColor: palette.dangerTint,
+      },
+      outline: {
+        ...styles.outline,
+        backgroundColor: "transparent",
+        borderColor: palette.statusDanger,
+      },
+      secondaryText: {
+        ...styles.secondaryText,
+        color: palette.statusDanger,
+      },
+    }),
+    [styles, palette.dangerTint, palette.statusDanger],
+  );
   const companionPath = compactHomePath(piCompanion?.path);
   const companionTitle = !piCompanion
     ? null
@@ -462,99 +502,16 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
         </Banner>
       ) : null}
 
-      <View style={styles.actions}>
-        {actions.openAgent ? <Button kind="primary" label={openChatLabel} disabled={busy} onPress={() => open(agent, label)} styles={styles} /> : null}
-        {actions.openTerminal ? (
-          <Button kind={actions.openAgent ? "secondary" : "primary"} label={terminal.isPending ? "Opening…" : "Open in terminal"} disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id }, { onSuccess: onClose })} styles={styles} />
-        ) : null}
-        {canRestart && !confirmRestart ? (
-          <Button
-            label={restarting ? "Restarting…" : !piCompanion && readOnly ? "Restart to enable input" : !piCompanion && degraded ? "Restart to enable companion" : "Restart agent"}
-            disabled={busy}
-            onPress={() => {
-              if (restarting) return;
-              setConfirmClose(false);
-              setConfirmRestart(true);
-            }}
-            styles={styles}
-          />
-        ) : null}
-        {actions.closePane && !confirmingClose ? (
-          <Button
-            kind="outline"
-            label={closing ? "Closing…" : "Close pane"}
-            disabled={busy}
-            onPress={() => {
-              if (busy) return;
-              setConfirmRestart(false);
-              setArchiveChat(true);
-              setConfirmClose(true);
-            }}
-            styles={styles}
-          />
-        ) : null}
-        {duplicates.length > 0 ? (
-          <Button label={archive.isPending ? "Archiving…" : archiveDuplicatesLabel(duplicates.length)} disabled={busy} onPress={() => archive.mutate()} styles={styles} />
-        ) : null}
-      </View>
-
-      {confirmRestart ? (
-        <Banner tone="danger" title={`Restart ${label}?`} styles={styles} theme={theme}
-          action={(
-            <>
-              <Button
-                kind="destructive"
-                label={restarting ? "Restarting…" : "Restart"}
-                disabled={restarting}
-                onPress={() => {
-                  if (restarting) return;
-                  restart.mutate();
-                }}
-                styles={styles}
-              />
-              <Button kind="outline" label="Cancel" disabled={restarting} onPress={() => setConfirmRestart(false)} styles={styles} />
-            </>
-          )}
-        >
-          {`${agent.harness ?? "The agent"} quits and resumes this same conversation in the same pane. Anything typed in its terminal but not sent is lost.`}
-        </Banner>
-      ) : null}
-
-      {confirmingClose ? (
-        <Banner
-          tone="danger"
-          title={`Close ${label}?`}
-          styles={styles}
-          theme={theme}
-          action={(
-            <>
-              <Button
-                kind="destructive"
-                label={closing ? "Closing…" : "Close"}
-                disabled={busy}
-                onPress={() => {
-                  if (busy) return;
-                  closePane.mutate(hasLinkedChats && archiveChat);
-                }}
-                styles={styles}
-              />
-              <Button kind="outline" label="Cancel" disabled={closing} onPress={() => setConfirmClose(false)} styles={styles} />
-            </>
-          )}
-        >
-          <Text style={styles.muted} selectable>
-            {CLOSE_PANE_WARNING}
-          </Text>
-          {hasLinkedChats ? (
-            <ClosePaneArchiveCheckbox
-              checked={archiveChat}
-              disabled={closing}
-              label={archiveLinkedLabel}
-              onToggle={() => setArchiveChat((prev) => !prev)}
-              styles={styles}
-            />
+      {hasPrimaryActions ? (
+        <View style={styles.actions}>
+          {actions.openAgent ? <Button kind="primary" label={openChatLabel} disabled={busy} onPress={() => open(agent, label)} styles={styles} /> : null}
+          {actions.openTerminal ? (
+            <Button kind={actions.openAgent ? "secondary" : "primary"} label={terminal.isPending ? "Opening…" : "Open in terminal"} disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id }, { onSuccess: onClose })} styles={styles} />
           ) : null}
-        </Banner>
+          {duplicates.length > 0 ? (
+            <Button label={archive.isPending ? "Archiving…" : archiveDuplicatesLabel(duplicates.length)} disabled={busy} onPress={() => archive.mutate()} styles={styles} />
+          ) : null}
+        </View>
       ) : null}
 
       {piCompanion ? (
@@ -667,6 +624,101 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, theme, styles, na
           </View>
         ))}
       </SheetSection>
+
+      {hasDangerZone ? (
+        <View style={dangerZoneStyle}>
+          <Text style={dangerLabelStyle} accessibilityRole="header">DANGER ZONE</Text>
+          {hasDangerActions ? (
+            <View style={styles.actions}>
+              {showRestartTrigger ? (
+                <Button
+                  label={restarting ? "Restarting…" : !piCompanion && readOnly ? "Restart to enable input" : !piCompanion && degraded ? "Restart to enable companion" : "Restart agent"}
+                  disabled={busy}
+                  onPress={() => {
+                    if (restarting) return;
+                    setConfirmClose(false);
+                    setConfirmRestart(true);
+                  }}
+                  styles={dangerButtonStyles}
+                />
+              ) : null}
+              {showCloseTrigger ? (
+                <Button
+                  kind="outline"
+                  label={closing ? "Closing…" : "Close pane"}
+                  disabled={busy}
+                  onPress={() => {
+                    if (busy) return;
+                    setConfirmRestart(false);
+                    setArchiveChat(true);
+                    setConfirmClose(true);
+                  }}
+                  styles={dangerButtonStyles}
+                />
+              ) : null}
+            </View>
+          ) : null}
+
+          {confirmRestart ? (
+            <Banner tone="danger" title={`Restart ${label}?`} styles={styles} theme={theme}
+              action={(
+                <>
+                  <Button
+                    kind="destructive"
+                    label={restarting ? "Restarting…" : "Restart"}
+                    disabled={restarting}
+                    onPress={() => {
+                      if (restarting) return;
+                      restart.mutate();
+                    }}
+                    styles={styles}
+                  />
+                  <Button kind="outline" label="Cancel" disabled={restarting} onPress={() => setConfirmRestart(false)} styles={styles} />
+                </>
+              )}
+            >
+              {`${agent.harness ?? "The agent"} quits and resumes this same conversation in the same pane. Anything typed in its terminal but not sent is lost.`}
+            </Banner>
+          ) : null}
+
+          {confirmingClose ? (
+            <Banner
+              tone="danger"
+              title={`Close ${label}?`}
+              styles={styles}
+              theme={theme}
+              action={(
+                <>
+                  <Button
+                    kind="destructive"
+                    label={closing ? "Closing…" : "Close"}
+                    disabled={busy}
+                    onPress={() => {
+                      if (busy) return;
+                      closePane.mutate(hasLinkedChats && archiveChat);
+                    }}
+                    styles={styles}
+                  />
+                  <Button kind="outline" label="Cancel" disabled={closing} onPress={() => setConfirmClose(false)} styles={styles} />
+                </>
+              )}
+            >
+              <Text style={styles.muted} selectable>
+                {CLOSE_PANE_WARNING}
+              </Text>
+              {hasLinkedChats ? (
+                <ClosePaneArchiveCheckbox
+                  checked={archiveChat}
+                  disabled={closing}
+                  label={archiveLinkedLabel}
+                  onToggle={() => setArchiveChat((prev) => !prev)}
+                  styles={styles}
+                />
+              ) : null}
+            </Banner>
+          ) : null}
+        </View>
+      ) : null}
     </>
   );
 }

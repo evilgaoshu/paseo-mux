@@ -221,6 +221,18 @@ export function matchesQuery(item: FlatAgent, query: string): boolean {
   ].some((field) => field.toLowerCase().includes(needle));
 }
 
+/**
+ * Target for a Project section header's "+" button:
+ * - `"workspace"`: unambiguous single target (single local workspace, or single workspace overall — matches `newWorkspaceId`).
+ * - `"folder"`: 2+ local workspaces in the merged Project group that all share the same normalized non-empty directory path.
+ * - `"choose"`: merged Project group whose members don't share one path, or 0 local + 2+ remote workspaces where "New folder"
+ *   would create locally instead of picking a remote workspace (`sharedFolder` is populated if all members share one path).
+ */
+export type SectionNewTarget =
+  | { kind: "workspace"; workspaceId: string }
+  | { kind: "folder"; folder: string; workspaceIds: readonly string[] }
+  | { kind: "choose"; workspaceIds: readonly string[]; title: string; sharedFolder: string | null };
+
 export interface PaneSection {
   /** Stable unique list key for this section (optional on legacy manually-constructed sections, falling back to `workspace.id`). */
   key?: string;
@@ -231,6 +243,8 @@ export interface PaneSection {
   workspace: FlatAgent["workspace"];
   /** Target workspace id for the section header's "+" button, or null when ambiguous / omitted (non-project dimensions). */
   newWorkspaceId?: string | null;
+  /** Structured target for the section header's "+" button when `groupBy === "project"` (null for non-project dimensions). */
+  newTarget?: SectionNewTarget | null;
   /** Distinct backends present in this section, in canonical order (`herdr-core`, `rex`, `tmux`). */
   backends?: BackendKind[];
   /** Representative harness badge metadata when `groupBy === "agent"` (null for plain `Terminals`). */
@@ -354,10 +368,26 @@ export interface OverviewIndex {
 }
 
 export function indexOverview(workspaces: readonly OverviewWorkspace[]): OverviewIndex {
-  const items = flattenOverview(workspaces);
-  const byWorkspace = new Map<string, IndexedPane[]>();
-  for (const item of [...items].sort(compareMuxOrder)) {
-    const pane: IndexedPane = {
+  const items: FlatAgent[] = [];
+  const indexed = workspaces.map((workspace): IndexedWorkspace => {
+    const ws: FlatAgent["workspace"] = {
+      id: workspace.workspaceId,
+      number: workspace.number,
+      label: workspace.label,
+      cwd: workspace.cwd,
+      ...(workspace.backend ? { backend: workspace.backend } : {}),
+    };
+    const ownItems: FlatAgent[] = [];
+    for (const tab of workspace.tabs) {
+      const tabInfo = { id: tab.tabId, number: tab.number, label: tab.label };
+      for (const agent of tab.agents) {
+        const flat: FlatAgent = { agent, workspace: ws, tab: tabInfo, tabPanes: tab.agents.length };
+        items.push(flat);
+        ownItems.push(flat);
+      }
+    }
+    ownItems.sort(compareMuxOrder);
+    const panes: IndexedPane[] = ownItems.map((item) => ({
       item,
       host: paneHost(item.agent),
       backend: paneBackend(item.agent, item.workspace),
@@ -365,23 +395,11 @@ export function indexOverview(workspaces: readonly OverviewWorkspace[]): Overvie
       project: deriveProject(item.workspace, item.agent.cwd),
       activityMs: parseTimestampMs(item.agent.lastActivityAt),
       agentBadge: harnessBadgeSpec(item.agent),
-    };
-    const own = byWorkspace.get(item.workspace.id);
-    if (own) own.push(pane);
-    else byWorkspace.set(item.workspace.id, [pane]);
-  }
-  const indexed = workspaces.map((workspace): IndexedWorkspace => {
-    const ws = {
-      id: workspace.workspaceId,
-      number: workspace.number,
-      label: workspace.label,
-      cwd: workspace.cwd,
-      ...(workspace.backend ? { backend: workspace.backend } : {}),
-    };
+    }));
     return {
       workspace: ws,
       project: deriveProject(ws, null),
-      panes: byWorkspace.get(workspace.workspaceId) ?? [],
+      panes,
       remoteMachines: workspaceMachines(workspace),
       hosts: workspaceHosts(workspace),
       backends: workspaceBackends(workspace),
@@ -392,6 +410,12 @@ export function indexOverview(workspaces: readonly OverviewWorkspace[]): Overvie
   return { workspaces: indexed, items };
 }
 
+/** One deduplicated pane paired with the indexed workspace it belongs to. */
+export interface ScopedIndexedPane {
+  pane: IndexedPane;
+  ws: IndexedWorkspace;
+}
+
 function inScope(pane: IndexedPane, hostFilter: HostFilter, backendFilter: BackendFilter): boolean {
   return (hostFilter === "all" || pane.host === hostFilter) && (backendFilter === "all" || pane.backend === backendFilter);
 }
@@ -399,6 +423,62 @@ function inScope(pane: IndexedPane, hostFilter: HostFilter, backendFilter: Backe
 /** `matchesFilter` on the precomputed bucket. */
 function inBucket(pane: IndexedPane, filter: PaneFilter): boolean {
   return filter === "all" || pane.bucket === filter;
+}
+
+/**
+ * Every pane in `index`, deduplicated once in index order so `chipCounts`, `filterCountsOf`, `groupedSectionsOf`, and
+ * `paneSectionsOf` share one canonical source of truth even when a malformed overview duplicates a workspace id or
+ * shares `IndexedPane` instances across workspaces.
+ */
+export function dedupedPanesOf(index: OverviewIndex): ScopedIndexedPane[] {
+  const out: ScopedIndexedPane[] = [];
+  const seenPanes = new Set<IndexedPane>();
+  for (const ws of index.workspaces) {
+    for (const pane of ws.panes) {
+      if (seenPanes.has(pane)) continue;
+      seenPanes.add(pane);
+      out.push({ pane, ws });
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonical deduplicated pane-filtering pass shared by counts and section builders: returns every pane in `index`
+ * matching `hostFilter`, `backendFilter`, `filter`, and `query`.
+ */
+export function matchingPanesOf(
+  index: OverviewIndex,
+  filter: PaneFilter,
+  query: string,
+  hostFilter: HostFilter = "all",
+  backendFilter: BackendFilter = "all",
+): ScopedIndexedPane[] {
+  const searching = query.trim().length > 0;
+  return dedupedPanesOf(index).filter(
+    ({ pane }) =>
+      inScope(pane, hostFilter, backendFilter) &&
+      inBucket(pane, filter) &&
+      (!searching || matchesQuery(pane.item, query)),
+  );
+}
+
+/**
+ * Status chip counts scoped to `hostFilter` and `backendFilter`, derived from `dedupedPanesOf` so status chip counts
+ * can never drift from `chipCounts`, `groupedSectionsOf`, or `paneSectionsOf`.
+ */
+export function filterCountsOf(
+  index: OverviewIndex,
+  hostFilter: HostFilter = "all",
+  backendFilter: BackendFilter = "all",
+): Record<PaneFilter, number> {
+  const counts: Record<PaneFilter, number> = { all: 0, blocked: 0, finished: 0, working: 0, idle: 0, terminals: 0 };
+  for (const { pane } of dedupedPanesOf(index)) {
+    if (!inScope(pane, hostFilter, backendFilter)) continue;
+    counts.all++;
+    if (pane.bucket) counts[pane.bucket]++;
+  }
+  return counts;
 }
 
 export interface GroupSectionsOptions {
@@ -635,9 +715,72 @@ function orderedBackends(panes: readonly IndexedPane[], workspaces: readonly Ind
   return BACKEND_FILTERS.map((entry) => entry.id).filter((backend) => seen.has(backend));
 }
 
+function normalizeFolderPath(path: string | null | undefined): string | null {
+  if (!path) return null;
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  if (/^\/+$/.test(trimmed)) return "/";
+  if (/^\\+$/.test(trimmed)) return "\\";
+  if (/^[a-zA-Z]:[\\/]+$/.test(trimmed)) return `${trimmed.slice(0, 2)}${trimmed[2]}`;
+  return trimmed.replace(/[\\/]+$/, "");
+}
+
+function workspaceFolderPath(ws: IndexedWorkspace, bucketPanes: readonly ScopedIndexedPane[]): string | null {
+  const wsPath = normalizeFolderPath(ws.workspace.cwd);
+  if (wsPath !== null) return wsPath;
+  let common: string | null = null;
+  let seen = 0;
+  for (const entry of bucketPanes) {
+    if (entry.ws !== ws) continue;
+    seen++;
+    const panePath = normalizeFolderPath(entry.pane.item.agent.cwd);
+    if (panePath === null) return null;
+    if (common === null) common = panePath;
+    else if (common !== panePath) return null;
+  }
+  return seen > 0 ? common : null;
+}
+
+function sharedFolderOf(workspaces: readonly IndexedWorkspace[], bucketPanes: readonly ScopedIndexedPane[]): string | null {
+  if (workspaces.length === 0) return null;
+  let common: string | null = null;
+  for (const ws of workspaces) {
+    const folder = workspaceFolderPath(ws, bucketPanes);
+    if (folder === null) return null;
+    if (common === null) common = folder;
+    else if (common !== folder) return null;
+  }
+  return common;
+}
+
+function resolveSectionNewTarget(
+  allWs: readonly IndexedWorkspace[],
+  localWs: readonly IndexedWorkspace[],
+  bucketPanes: readonly ScopedIndexedPane[],
+  title: string,
+): SectionNewTarget | null {
+  if (allWs.length === 0) return null;
+  if (localWs.length === 1) {
+    return { kind: "workspace", workspaceId: localWs[0]!.workspace.id };
+  }
+  if (allWs.length === 1) {
+    return { kind: "workspace", workspaceId: allWs[0]!.workspace.id };
+  }
+  const workspaceIds = allWs.map((ws) => ws.workspace.id);
+  if (localWs.length >= 2) {
+    const sharedLocalFolder = sharedFolderOf(localWs, bucketPanes);
+    if (sharedLocalFolder !== null) {
+      return { kind: "folder", folder: sharedLocalFolder, workspaceIds };
+    }
+    return { kind: "choose", workspaceIds, title, sharedFolder: null };
+  }
+  // 0 local + 2+ remote workspaces: never auto-default to local "New folder", but expose sharedFolder if all agree.
+  return { kind: "choose", workspaceIds, title, sharedFolder: sharedFolderOf(allWs, bucketPanes) };
+}
+
 interface GroupBucket {
   descriptor: GroupDescriptor;
-  panes: IndexedPane[];
+  entries: ScopedIndexedPane[];
   workspaces: Map<string, IndexedWorkspace>;
   hasEmptyWorkspace: boolean;
 }
@@ -660,22 +803,14 @@ export function groupedSectionsOf(
   const searching = query.trim().length > 0;
   const showEmpty = filter === "all" && !searching;
 
-  // Deduplicate pane instances in case a malformed overview lists a workspace id twice.
-  const inScopePanes: Array<{ pane: IndexedPane; ws: IndexedWorkspace }> = [];
-  const seenPanes = new Set<IndexedPane>();
+  const allPanes = dedupedPanesOf(index);
   let maxActivityMs: number | null = null;
-  for (const ws of index.workspaces) {
-    for (const pane of ws.panes) {
-      if (seenPanes.has(pane)) continue;
-      seenPanes.add(pane);
-      if (pane.activityMs !== null && (maxActivityMs === null || pane.activityMs > maxActivityMs)) {
-        maxActivityMs = pane.activityMs;
-      }
-      if (inScope(pane, hostFilter, backendFilter)) {
-        inScopePanes.push({ pane, ws });
-      }
+  for (const { pane } of allPanes) {
+    if (pane.activityMs !== null && (maxActivityMs === null || pane.activityMs > maxActivityMs)) {
+      maxActivityMs = pane.activityMs;
     }
   }
+  const inScopePanes = matchingPanesOf(index, "all", "", hostFilter, backendFilter);
 
   const referenceNowMs =
     typeof options?.referenceNowMs === "number" && Number.isFinite(options.referenceNowMs)
@@ -686,17 +821,17 @@ export function groupedSectionsOf(
   const ensureBucket = (descriptor: GroupDescriptor): GroupBucket => {
     let bucket = buckets.get(descriptor.key);
     if (!bucket) {
-      bucket = { descriptor, panes: [], workspaces: new Map(), hasEmptyWorkspace: false };
+      bucket = { descriptor, entries: [], workspaces: new Map(), hasEmptyWorkspace: false };
       buckets.set(descriptor.key, bucket);
     }
     return bucket;
   };
 
-  for (const { pane, ws } of inScopePanes) {
-    const descriptor = groupDescriptorForPane(pane, by, referenceNowMs);
+  for (const entry of inScopePanes) {
+    const descriptor = groupDescriptorForPane(entry.pane, by, referenceNowMs);
     const bucket = ensureBucket(descriptor);
-    bucket.panes.push(pane);
-    if (!bucket.workspaces.has(ws.workspace.id)) bucket.workspaces.set(ws.workspace.id, ws);
+    bucket.entries.push(entry);
+    if (!bucket.workspaces.has(entry.ws.workspace.id)) bucket.workspaces.set(entry.ws.workspace.id, entry.ws);
   }
 
   // Empty workspace visibility is preserved under `project` mode (when filter is `all` and no search query).
@@ -720,12 +855,14 @@ export function groupedSectionsOf(
     }
   }
 
+  const matchedPanes = new Set(matchingPanesOf(index, filter, query, hostFilter, backendFilter).map((entry) => entry.pane));
   const orderedBuckets = [...buckets.values()].sort((a, b) => compareGroupDescriptors(a.descriptor, b.descriptor, by, dir));
   const sections: PaneSection[] = [];
   for (const bucket of orderedBuckets) {
-    const { descriptor, panes, workspaces, hasEmptyWorkspace } = bucket;
+    const { descriptor, entries, workspaces, hasEmptyWorkspace } = bucket;
+    const panes = entries.map((entry) => entry.pane);
     const shown = panes
-      .filter((pane) => inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query)))
+      .filter((pane) => matchedPanes.has(pane))
       .sort((a, b) => compareGroupPanes(a, b, by, dir));
     const keepEmptyProject = by === "project" && showEmpty && hasEmptyWorkspace;
     if (shown.length === 0 && !keepEmptyProject) continue;
@@ -740,6 +877,7 @@ export function groupedSectionsOf(
             ? allWs[0]!.workspace.id
             : null
         : null;
+    const newTarget = by === "project" ? resolveSectionNewTarget(allWs, localWs, entries, descriptor.title) : null;
     const representativeWorkspace = shown[0]?.item.workspace ?? panes[0]?.item.workspace ?? allWs[0]!.workspace;
     const { hosts, remoteMachines } = orderedHosts(panes, allWs);
     const backends = orderedBackends(panes, allWs);
@@ -750,6 +888,7 @@ export function groupedSectionsOf(
       title: descriptor.title,
       workspace: representativeWorkspace,
       newWorkspaceId,
+      newTarget,
       backends,
       ...(by === "agent" ? { agentBadge: descriptor.agentBadge ?? null } : {}),
       ...(by === "backend" ? { backendKind: descriptor.backendKind ?? null } : {}),
@@ -792,17 +931,22 @@ export function paneSectionsOf(
   }
   const searching = query.trim().length > 0;
   const showEmpty = filter === "all" && !searching;
+  const matchedByWs = new Map<IndexedWorkspace, FlatAgent[]>();
+  for (const { pane, ws } of matchingPanesOf(index, filter, query, hostFilter, backendFilter)) {
+    const list = matchedByWs.get(ws);
+    if (list) list.push(pane.item);
+    else matchedByWs.set(ws, [pane.item]);
+  }
   const sections: PaneSection[] = [];
-  for (const { workspace, panes, remoteMachines, hosts, backends, isEmpty } of index.workspaces) {
-    const shown = panes.filter(
-      (pane) => inScope(pane, hostFilter, backendFilter) && inBucket(pane, filter) && (!searching || matchesQuery(pane.item, query)),
-    );
+  for (const indexedWs of index.workspaces) {
+    const { workspace, remoteMachines, hosts, backends, isEmpty } = indexedWs;
+    const shown = matchedByWs.get(indexedWs) ?? [];
     const hostMatches = hostFilter === "all" || hosts.includes(hostFilter);
     const backendMatches = backendFilter === "all" || backends.includes(backendFilter);
     if (shown.length === 0 && !(showEmpty && isEmpty && hostMatches && backendMatches)) continue;
     sections.push({
       workspace,
-      items: shown.map((pane) => pane.item),
+      items: shown,
       remoteMachines,
       hosts,
     });
@@ -846,17 +990,14 @@ export function chipCounts(
   const backendRows = new Map<string, number>();
   let hostAll = 0;
   let backendAll = 0;
-  for (const workspace of index.workspaces) {
-    for (const pane of workspace.panes) {
-      if (!inBucket(pane, filter)) continue;
-      if (backendFilter === "all" || pane.backend === backendFilter) {
-        hostRows.set(pane.host, (hostRows.get(pane.host) ?? 0) + 1);
-        hostAll++;
-      }
-      if (hostFilter === "all" || pane.host === hostFilter) {
-        if (pane.backend) backendRows.set(pane.backend, (backendRows.get(pane.backend) ?? 0) + 1);
-        backendAll++;
-      }
+  for (const { pane } of matchingPanesOf(index, filter, "", "all", "all")) {
+    if (backendFilter === "all" || pane.backend === backendFilter) {
+      hostRows.set(pane.host, (hostRows.get(pane.host) ?? 0) + 1);
+      hostAll++;
+    }
+    if (hostFilter === "all" || pane.host === hostFilter) {
+      if (pane.backend) backendRows.set(pane.backend, (backendRows.get(pane.backend) ?? 0) + 1);
+      backendAll++;
     }
   }
   return {

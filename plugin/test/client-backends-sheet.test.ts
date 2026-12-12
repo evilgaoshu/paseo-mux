@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import type { PluginTheme } from "@getpaseo/plugin";
+import type { BackendsHealth } from "../shared/rpc.js";
+import { derivePalette, type ThemeColors } from "../client/ui/theme-colors.js";
 
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
@@ -9,6 +12,7 @@ vi.mock("react", async () => {
 });
 
 vi.mock("react-native", () => ({
+  Platform: { OS: "web", select: (opts: { default?: string }) => opts.default ?? "monospace" },
   Text: "Text",
   View: "View",
 }));
@@ -20,10 +24,15 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   Modal,
 }));
 
-const ErrorText = ({ error }: { error?: string | null }) => error ?? null;
+const ErrorText = ({ error }: { error?: string | null }) =>
+  error ? { type: "ErrorText", props: { error, children: error } } : null;
 const SheetSection = ({ children }: { children?: unknown }) => children;
+const BackendIcon = "BackendIcon";
+const Badge = "Badge";
 
 vi.mock("../client/ui/primitives.js", () => ({
+  BackendIcon,
+  Badge,
   ErrorText,
   SheetSection,
 }));
@@ -47,6 +56,24 @@ function expand(node: unknown): unknown {
   return el;
 }
 
+function collectElements(
+  node: unknown,
+  predicate: (el: ElementNode) => boolean,
+  out: ElementNode[] = [],
+): ElementNode[] {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, predicate, out);
+    return out;
+  }
+  const el = node as ElementNode;
+  if ("type" in el) {
+    if (predicate(el)) out.push(el);
+    if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
+  }
+  return out;
+}
+
 function textContent(node: unknown): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (Array.isArray(node)) return node.map(textContent).join("");
@@ -56,15 +83,98 @@ function textContent(node: unknown): string {
   return "";
 }
 
-const styles = new Proxy({}, { get: () => ({}) });
+const DARK_COLORS: ThemeColors = {
+  surface0: "#181B1A",
+  surface1: "#1E2120",
+  surface2: "#272A29",
+  border: "#252B2A",
+  foreground: "#fafafa",
+  foregroundMuted: "#A1A5A4",
+  accent: "#20744A",
+  accentForeground: "#ffffff",
+  statusSuccess: "#6cb17b",
+  statusWarning: "#c09664",
+  statusDanger: "#d8847b",
+};
+
+const darkTheme = { colors: DARK_COLORS } as unknown as PluginTheme;
+
+const styles = new Proxy(
+  {
+    text: { color: "#fafafa" },
+    muted: { color: "#A1A5A4" },
+    danger: { color: "#d8847b" },
+    iconText: { color: "#A1A5A4" },
+  },
+  {
+    get: (target, prop: string) => (prop in target ? target[prop as keyof typeof target] : {}),
+  },
+);
+
+async function loadBackendsSheet() {
+  // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves backends-sheet.tsx at runtime.
+  const modPath = "../client/ui/backends-sheet.js";
+  return (await import(modPath)) as {
+    BackendsSheet: (props: Record<string, unknown>) => ElementNode;
+    backendModeLabel: (mode: BackendsHealth["mode"]) => string;
+    backendStatusRows: (backends: BackendsHealth | undefined) => Array<{
+      backend: string;
+      label: string;
+      statusLabel: string;
+      tone: string;
+      detail: string | null;
+      isError: boolean;
+    }>;
+  };
+}
 
 describe("BackendsSheet", () => {
-  it("points users to Settings → Plugins → Mux (not stale paseo-mux) and renders connection & backend health", async () => {
-    // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves backends-sheet.tsx at runtime.
-    const modPath = "../client/ui/backends-sheet.js";
-    const { BackendsSheet } = (await import(modPath)) as {
-      BackendsSheet: (props: Record<string, unknown>) => ElementNode;
-    };
+  it("builds structured backend status rows for connected, available, unavailable, and disabled backends", async () => {
+    const { backendModeLabel, backendStatusRows } = await loadBackendsSheet();
+
+    expect(backendModeLabel("auto")).toBe("Auto (herdr-core + Rex + tmux)");
+    expect(backendModeLabel("herdr-core")).toBe("herdr-core only");
+    expect(backendModeLabel("rex")).toBe("Rex only");
+    expect(backendModeLabel("tmux")).toBe("tmux only");
+    expect(backendStatusRows(undefined)).toEqual([]);
+
+    const rows = backendStatusRows({
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, error: null },
+      rex: { enabled: true, available: false, version: null, sessions: 0, error: "socket not found" },
+      tmux: { enabled: false, available: false, version: null, sessions: 0, error: null },
+    });
+
+    expect(rows).toEqual([
+      {
+        backend: "herdr-core",
+        label: "herdr-core",
+        statusLabel: "Connected",
+        tone: "success",
+        detail: "0.2.0 · 1 terminal",
+        isError: false,
+      },
+      {
+        backend: "rex",
+        label: "Rex",
+        statusLabel: "Unavailable",
+        tone: "danger",
+        detail: "socket not found",
+        isError: true,
+      },
+      {
+        backend: "tmux",
+        label: "tmux",
+        statusLabel: "Disabled",
+        tone: "muted",
+        detail: null,
+        isError: false,
+      },
+    ]);
+  });
+
+  it("renders structured per-backend rows with BackendIcon, semantic Badges, selectable metadata, and the Mux settings hint", async () => {
+    const { BackendsSheet } = await loadBackendsSheet();
 
     const tree = expand(
       BackendsSheet({
@@ -83,7 +193,67 @@ describe("BackendsSheet", () => {
 
     const text = textContent(tree);
     expect(text).toContain("Connected · 0.2.0");
+    expect(text).toContain("Backend mode: Auto (herdr-core + Rex + tmux)");
+    expect(text).toContain("herdr-core");
+    expect(text).toContain("0.2.0 · 2 terminals");
+    expect(text).toContain("Rex");
+    expect(text).toContain("tmux");
+    expect(text).toContain("3.4 · 1 session");
     expect(text).toContain("Settings → Plugins → Mux");
     expect(text).not.toContain("Settings → Plugins → paseo-mux");
+
+    const icons = collectElements(tree, (el) => el.type === "BackendIcon");
+    expect(icons.map((el) => el.props?.backend)).toEqual(["herdr-core", "rex", "tmux"]);
+
+    const badges = collectElements(tree, (el) => el.type === "Badge");
+    expect(badges.map((el) => ({ label: el.props?.label, tone: el.props?.tone, dot: el.props?.dot }))).toEqual([
+      { label: "Online", tone: "success", dot: true },
+      { label: "Connected", tone: "success", dot: true },
+      { label: "Disabled", tone: "muted", dot: true },
+      { label: "Available", tone: "success", dot: true },
+    ]);
+
+    const selectableTexts = collectElements(
+      tree,
+      (el) => el.type === "Text" && el.props?.selectable === true,
+    ).map(textContent);
+    expect(selectableTexts).toContain("0.2.0 · 2 terminals");
+    expect(selectableTexts).toContain("3.4 · 1 session");
+  });
+
+  it("renders unavailable connection errors, per-backend error details, and uses theme colors when theme is provided", async () => {
+    const { BackendsSheet } = await loadBackendsSheet();
+    const palette = derivePalette(DARK_COLORS);
+
+    const tree = expand(
+      BackendsSheet({
+        open: true,
+        onClose: vi.fn(),
+        connection: { status: "unavailable", error: "daemon offline" },
+        backends: {
+          mode: "herdr-core",
+          herdrCore: { enabled: true, available: false, version: null, terminals: 0, error: "ENOENT /tmp/herdr.sock" },
+          tmux: { enabled: false, available: false, version: null, sessions: 0, error: null },
+        },
+        styles,
+        theme: darkTheme,
+      }),
+    );
+
+    const errors = collectElements(tree, (el) => el.type === "ErrorText");
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.props?.error).toContain("daemon offline");
+
+    const icons = collectElements(tree, (el) => el.type === "BackendIcon");
+    expect(icons).toHaveLength(2);
+    expect(icons[0]!.props).toMatchObject({ backend: "herdr-core", color: palette.statusDanger });
+    expect(icons[1]!.props).toMatchObject({ backend: "tmux", color: DARK_COLORS.foregroundMuted });
+
+    const errorDetail = collectElements(
+      tree,
+      (el) => el.type === "Text" && textContent(el) === "ENOENT /tmp/herdr.sock",
+    );
+    expect(errorDetail).toHaveLength(1);
+    expect(errorDetail[0]!.props?.selectable).toBe(true);
   });
 });

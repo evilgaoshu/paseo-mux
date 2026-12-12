@@ -838,3 +838,42 @@ describe("mux.pane.close", () => {
     expect(listSpy).not.toHaveBeenCalled();
   });
 });
+
+it("mux.overview surfaces blockingSubprocess for local working agents only, skips remote/idle panes, and deduplicates pane.process_info", async () => {
+  seed();
+  fake.reply("pane.list", {
+    type: "pane_list",
+    panes: [
+      pane("p1", "tab1", "/first"),
+      pane("p2", "tab2", "/second"),
+      { pane_id: "hc:remote-box/pane-9", terminal_id: "hc:remote-box/term-9", workspace_id: "w1", tab_id: "tab2", focused: false, cwd: "/remote", agent_status: "working", revision: 1 },
+    ],
+  });
+  fake.reply("agent.list", {
+    type: "agent_list",
+    agents: [
+      agent("p1", "tab1", "pi", "paseo-abc"),
+      { ...agent("p2", "tab2", "claude", null), agent_status: "idle" },
+      { ...agent("hc:remote-box/pane-9", "tab2", "claude", null), terminal_id: "hc:remote-box/term-9", pane_id: "hc:remote-box/pane-9", agent_status: "working" },
+    ],
+  });
+  fake.reply("pane.process_info", {
+    type: "pane_process_info",
+    process_info: { pane_id: "p1", foreground_process_group_id: 5100, foreground_processes: [{ pid: 5100, name: "pi" }] },
+  });
+  const probedPids: number[] = [];
+  const { call } = setup({
+    readBlockingSubprocess: async (pid) => {
+      probedPids.push(pid);
+      return pid === 5100 ? { command: "npm test", elapsedSec: 42 } : null;
+    },
+  });
+  const overview = muxOverviewRpc.output.parse(await call(muxOverviewRpc, {}, list([])));
+  const rows = overview.workspaces[0]!.tabs.flatMap((tab) => tab.agents);
+  expect(rows.find((r) => r.paneId === "p1")?.blockingSubprocess).toEqual({ command: "npm test", elapsedSec: 42 });
+  expect(rows.find((r) => r.paneId === "p2")?.blockingSubprocess).toBeNull();
+  expect(rows.find((r) => r.paneId === "hc:remote-box/pane-9")?.blockingSubprocess).toBeNull();
+  // Only the local working agent pid was probed, and pane.process_info was deduplicated with readInputReady.
+  expect(probedPids).toEqual([5100]);
+  expect(fake.requestsFor("pane.process_info").filter((r) => r.params.pane_id === "p1")).toHaveLength(1);
+});

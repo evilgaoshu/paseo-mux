@@ -255,7 +255,7 @@ export const claudeAdapter: ClaudeAdapter = {
   },
   readCatalog: (ctx) => readClaudeCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
   inProcessResetCommand: "/clear",
-  cliVersion: { command: "claude", args: ["--version"] },
+  cliVersion: { command: "claude", args: ["--version"], verifiedBaseline: "2.1.332" },
   resumeArgs,
   sessionRoots: (ctx) => claudeSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveClaudeSessionFile(ref, ctx),

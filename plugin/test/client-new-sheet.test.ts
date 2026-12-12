@@ -237,6 +237,7 @@ async function renderNewSheet(overrides: {
   instance?: HookInstance;
   open?: boolean;
   initialWorkspaceId?: string | null;
+  initialTarget?: Record<string, unknown> | null;
   workspaces?: typeof defaultWorkspaces;
   launchAgents?: readonly LaunchAgentOption[];
   backends?: BackendsHealth;
@@ -261,6 +262,7 @@ async function renderNewSheet(overrides: {
     NewSheet({
       open: overrides.open ?? true,
       initialWorkspaceId: overrides.initialWorkspaceId !== undefined ? overrides.initialWorkspaceId : "hc:ws:1",
+      ...("initialTarget" in overrides ? { initialTarget: overrides.initialTarget } : {}),
       workspaces: overrides.workspaces ?? defaultWorkspaces,
       launchAgents: overrides.launchAgents ?? defaultLaunchAgents,
       ...("backends" in overrides ? { backends: overrides.backends } : {}),
@@ -1126,5 +1128,155 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const blurred = await renderNewSheet({ instance, styles: taggedStyles });
     const blurredInput = collectElements(blurred.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
     expect(blurredInput.props?.style).toEqual([inputStyle, false]);
+  });
+
+  it("prefills FolderField when opened from a merged project group whose local workspaces share one directory", async () => {
+    const workspaces = [
+      { id: "hc:ws:1", number: 1, label: "paseo-mux", cwd: "/Users/yue/Repo/paseo-mux", backend: "herdr-core" as const, remoteMachines: [] },
+      { id: "tmux:ws:2", number: 2, label: "paseo-mux", cwd: "/Users/yue/Repo/paseo-mux", backend: "tmux" as const, remoteMachines: [] },
+    ];
+    const instance = createHookInstance();
+    const rendered = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      initialTarget: {
+        kind: "folder",
+        folder: "/Users/yue/Repo/paseo-mux",
+        workspaceIds: ["hc:ws:1", "tmux:ws:2"],
+      },
+      workspaces,
+      backends: multiBackends(),
+    });
+
+    const folderField = collectElements(rendered.tree, (el) => el.type === FolderField)[0];
+    expect(folderField).toBeDefined();
+    expect(folderField!.props?.value).toBe("/Users/yue/Repo/paseo-mux");
+    const startBtn = collectElements(rendered.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(startBtn.props?.disabled).toBe(false);
+    expect(startBtn.props?.label).toBe("Start Claude Code in …/Repo/paseo-mux");
+  });
+
+  it("shows a chooser instead of an empty New folder when merged project workspaces differ or are remote-only", async () => {
+    const remoteWorkspaces = [
+      { id: "hc:ws:r1", number: 1, label: "api", cwd: "/srv/api", backend: "herdr-core" as const, remoteMachines: ["box-a"] },
+      { id: "hc:ws:r2", number: 2, label: "api", cwd: "/srv/api", backend: "herdr-core" as const, remoteMachines: ["box-b"] },
+    ];
+    const instance = createHookInstance();
+    const initial = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      initialTarget: {
+        kind: "choose",
+        workspaceIds: ["hc:ws:r1", "hc:ws:r2"],
+        title: "api",
+        sharedFolder: "/srv/api",
+      },
+      workspaces: remoteWorkspaces,
+    });
+
+    // Starts in chooser mode (not empty FolderField) and defaults to Terminal because all targets are remote.
+    expect(collectElements(initial.tree, (el) => el.type === FolderField)).toEqual([]);
+    const startBtn = collectElements(initial.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(startBtn.props?.disabled).toBe(true);
+    expect(startBtn.props?.label).toBe("Choose a workspace");
+    const termChip = collectElements(initial.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
+    expect(termChip.props?.selected).toBe(true);
+
+    // Picking one of the remote workspaces enables Start for that workspace.
+    const inSection = collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
+    const boxAChip = collectElements(inSection, (el) => el.type === Chip && String(el.props?.label ?? "").includes("box-a"))[0]!;
+    (boxAChip.props!.onPress as () => void)();
+    const picked = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      initialTarget: {
+        kind: "choose",
+        workspaceIds: ["hc:ws:r1", "hc:ws:r2"],
+        title: "api",
+        sharedFolder: "/srv/api",
+      },
+      workspaces: remoteWorkspaces,
+    });
+    const pickedStart = collectElements(picked.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
+    expect(pickedStart.props?.disabled).toBe(false);
+    expect(pickedStart.props?.label).toBe("Open terminal in api");
+
+    // Switching explicitly to "New folder…" still has sharedFolder prefilled.
+    const newFolderChip = collectElements(picked.tree, (el) => el.type === Chip && el.props?.label === "New folder…")[0]!;
+    (newFolderChip.props!.onPress as () => void)();
+    const switchedToFolder = await renderNewSheet({
+      instance,
+      initialWorkspaceId: null,
+      initialTarget: {
+        kind: "choose",
+        workspaceIds: ["hc:ws:r1", "hc:ws:r2"],
+        title: "api",
+        sharedFolder: "/srv/api",
+      },
+      workspaces: remoteWorkspaces,
+    });
+    expect(collectElements(switchedToFolder.tree, (el) => el.type === FolderField)[0]!.props?.value).toBe("/srv/api");
+  });
+
+  it("supports searching and collapsing workspaces when 10+ workspaces exist, keeping the selected workspace pinned", async () => {
+    const manyWorkspaces = Array.from({ length: 10 }, (_, idx) => ({
+      id: `ws-${idx + 1}`,
+      number: idx + 1,
+      label: `project-${idx + 1}`,
+      cwd: `/repo/project-${idx + 1}`,
+      backend: "herdr-core" as const,
+      remoteMachines: [],
+    }));
+    const instance = createHookInstance();
+    const initial = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "ws-10",
+      workspaces: manyWorkspaces,
+    });
+
+    const inSection = collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
+    const filterInput = collectElements(inSection, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Filter workspaces")[0];
+    expect(filterInput).toBeDefined();
+
+    // Collapsed by default to 6 workspaces (+ "New folder…"), with ws-10 pinned and selected.
+    const initialChips = collectElements(inSection, (el) => el.type === Chip);
+    expect(initialChips).toHaveLength(7);
+    expect(initialChips.some((c) => c.props?.label === "project-10" && c.props?.selected === true)).toBe(true);
+
+    // Expanding shows all 10 workspaces + "New folder…" and toggles the button to "Show fewer workspaces".
+    const expandBtn = collectElements(inSection, (el) => el.type === Button && el.props?.label === "Show all 10 workspaces")[0]!;
+    (expandBtn.props!.onPress as () => void)();
+    const expanded = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "ws-10",
+      workspaces: manyWorkspaces,
+    });
+    const expandedIn = collectElements(expanded.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
+    expect(collectElements(expandedIn, (el) => el.type === Chip)).toHaveLength(11);
+    const collapseBtn = collectElements(expandedIn, (el) => el.type === Button && el.props?.label === "Show fewer workspaces")[0]!;
+    (collapseBtn.props!.onPress as () => void)();
+
+    // Filtering narrows the list immediately by label/cwd.
+    (filterInput!.props!.onChangeText as (v: string) => void)("project-7");
+    const filtered = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "ws-10",
+      workspaces: manyWorkspaces,
+    });
+    const filteredIn = collectElements(filtered.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
+    expect(collectElements(filteredIn, (el) => el.type === Chip).map((c) => c.props?.label)).toEqual([
+      "project-7",
+      "New folder…",
+    ]);
+
+    // Unmatched search shows empty hint while keeping "New folder…" selectable.
+    (filterInput!.props!.onChangeText as (v: string) => void)("no-such-workspace");
+    const empty = await renderNewSheet({
+      instance,
+      initialWorkspaceId: "ws-10",
+      workspaces: manyWorkspaces,
+    });
+    const emptyIn = collectElements(empty.tree, (el) => el.type === SheetSection && el.props?.label === "In")[0]!;
+    expect(collectElements(emptyIn, (el) => el.type === Chip).map((c) => c.props?.label)).toEqual(["New folder…"]);
   });
 });

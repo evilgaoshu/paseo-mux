@@ -5,7 +5,7 @@ import { remoteHostOf } from "../shared/remote.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
-import { type AgentInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
+import { type AgentInfo, type PaneProcessInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import { bothSucceeded } from "./rpc-backend.js";
 import { livePaneIdentities } from "./finished-unseen.js";
 import { cacheInfo } from "./activity.js";
@@ -71,12 +71,18 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
       const isPlain = (agent: AgentInfo) => !agent.agent;
       const programs = await probes.readPrograms(active.req, agents.filter(isPlain));
       const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
-      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+      const fetchedProcesses = await paneProcesses(chats, live, resolver, active.req);
+      const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
       if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
         const ownerIds = [...reconciled.values()].map((entry) => entry.owner.agentId);
         void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
       }
-      const inputReady = await probes.readInputReady(active.req, agents, reconciled, enabled);
+      const workingAgents = agents.filter((agent) => !isPlain(agent) && agent.agent_status === "working");
+      const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
+      const [inputReady, blockingSubprocesses] = await Promise.all([
+        probes.readInputReady(active.req, agents, reconciled, enabled, processCache),
+        probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
+      ]);
       const facts = new Map(await Promise.all(agents.map(async (agent): Promise<[string, AgentFacts]> => {
         const owner = ownerAdapter(reconciled, agent, resolver);
         // A pane with no agent has no session file: nothing is read for it.
@@ -257,6 +263,9 @@ export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">,
                 finishedUnseen: plain || (agent.agent_status !== "idle" && agent.agent_status !== "done")
                   ? false
                   : finishedUnseen.isUnseen(agent.terminal_id, sessionRefOf(agent), agent.agent ?? null),
+                blockingSubprocess: !plain && agent.agent_status === "working"
+                  ? (blockingSubprocesses.get(agent.terminal_id) ?? null)
+                  : null,
               };
             }),
           }));
@@ -295,14 +304,21 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       const listed = await listPaneTargets(active.req);
       const chats = await muxChats(paseo, deps.harnesses).catch((): MuxChat[] => []);
       const live = new Map(listed.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
-      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
-      const inputReady = await probes.readInputReady(active.req, listed, reconciled, enabled);
+      const fetchedProcesses = await paneProcesses(chats, live, resolver, active.req);
+      const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
+      const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
+      const [inputReady, blockingSubprocesses] = await Promise.all([
+        probes.readInputReady(active.req, listed, reconciled, enabled, processCache),
+        probes.readBlockingSubprocesses(active.req, listed, fetchedProcesses, processCache),
+      ]);
       agents = listed.map((agent) => {
         const mode = inputReady.get(agent.terminal_id) ?? null;
+        const blockingSubprocess = blockingSubprocesses.get(agent.terminal_id);
         return {
           paneId: agent.pane_id,
           inputReady: mode === null ? null : mode === "companion",
           inputMode: mode,
+          ...(blockingSubprocess ? { blockingSubprocess } : {}),
         };
       });
     } catch (error) {
@@ -311,6 +327,12 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       backend = { ...backend, error: errorMessage(error) };
     }
     const cliVersions = await cliVersionsPromise;
+    const agentBaselines: Record<string, string> = {};
+    for (const adapter of deps.harnesses) {
+      if (adapter.cliVersion?.verifiedBaseline) {
+        agentBaselines[adapter.id] = adapter.cliVersion.verifiedBaseline;
+      }
+    }
     return buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
       piEnabled,
@@ -321,6 +343,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       paseoUsageGuard,
       ...(backends ? { backends } : {}),
       ...(cliVersions ? { cliVersions } : {}),
+      ...(Object.keys(agentBaselines).length > 0 ? { agentBaselines } : {}),
       agents,
       home: home(),
     });
