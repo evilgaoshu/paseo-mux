@@ -64,7 +64,9 @@ export function createStatePoller({
       const at = now();
       let anyNewlyFinishedUnseen = false;
       for (const agent of agents) {
-        stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, at);
+        if (!agent.stale) {
+          stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, at);
+        }
         if (agent.agent) {
           const sessionRef = sessionRefOf(agent);
           const paseoAgentId = terminalIdToAgentId.get(agent.terminal_id) ?? null;
@@ -78,6 +80,7 @@ export function createStatePoller({
             agentKind: agent.agent,
             stateChangeSeq: agent.state_change_seq,
             observedAt: listedAt,
+            ...(agent.stale ? { stale: true } : {}),
           });
           if (newlyFinishedUnseen) anyNewlyFinishedUnseen = true;
           notifier.observePane({
@@ -96,6 +99,7 @@ export function createStatePoller({
             observedAt: listedAt,
             newlyFinishedUnseen,
             notificationsEnabled,
+            ...(agent.stale ? { stale: true } : {}),
           });
         }
       }

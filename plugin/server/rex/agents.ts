@@ -479,12 +479,12 @@ export class RexAgents {
    * whole host (so a moved or restarted agent can be recovered by its native ref). Never served from the cache.
    */
   private async liveAgentsFor(target: { id: string; host: string | null }, options: RequestOptions): Promise<AgentInfo[]> {
-    const strict = { throwOnRemoteError: true };
+    const strict = { throwOnRemoteError: true, live: true };
     const blocks = await this.snapshots.rawListBlocksFor(target.host, options, strict);
     const block = blocks.find((b) => b.id === target.id);
     if (block) {
-      const item = await this.inspector.inspectBlock(block, options);
-      if (item.agent) return [item.agent];
+      const item = await this.inspector.inspectBlock(block, options, { live: true });
+      if (item?.agent) return [item.agent];
     }
     return (await this.snapshots.fetchHostSnapshot(target.host, options, strict)).agents;
   }
@@ -564,10 +564,14 @@ export class RexAgents {
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
       const block = await this.inspector.resolveBlockTarget(params.paneId, options);
-      const [{ pane, proc }, writeState] = await Promise.all([
-        this.inspector.inspectBlock(block, options),
+      const [inspected, writeState] = await Promise.all([
+        this.inspector.inspectBlock(block, options, { live: true }),
         this.inspector.inspectWriteState(block, options),
       ]);
+      if (!inspected) {
+        throw new BackendError("pane_not_found", `Rex block not found: ${params.paneId}`);
+      }
+      const { pane, proc } = inspected;
       const paneId = toRexPaneId(block.id, block.host);
       if (pane.agent !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);

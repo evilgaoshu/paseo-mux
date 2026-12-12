@@ -102,7 +102,7 @@ export async function buildOverviewSnapshot(
     // Keep each stamp current with what the backend says now (idempotent with the loop), so a change never leaves a gap before the next sample.
     if (deps.statePollMs) {
       const seen = now();
-      for (const agent of agents) if (!isPlain(agent)) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, seen);
+      for (const agent of agents) if (!isPlain(agent) && !agent.stale) stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, seen);
       // A one-off sight (noAutoStart while the loop is idle) doesn't make sampling continuous again.
       if (!statePoll.isPolling()) stamper.markGap();
     }
@@ -138,6 +138,7 @@ export async function buildOverviewSnapshot(
             agentKind: agent.agent ?? null,
             stateChangeSeq: agent.state_change_seq,
             observedAt: listedAt,
+            ...(agent.stale ? { stale: true } : {}),
           });
           notifier.observePane({
             terminalId: agent.terminal_id,
@@ -155,6 +156,7 @@ export async function buildOverviewSnapshot(
             observedAt: listedAt,
             newlyFinishedUnseen,
             notificationsEnabled,
+            ...(agent.stale ? { stale: true } : {}),
           });
         }
         if (chatResult.status === "fulfilled") {
