@@ -11,17 +11,21 @@ import {
   backendSummary,
   blockedAgents,
   chipCounts,
+  DEFAULT_OVERVIEW_SORT,
   filterCounts,
+  groupedSectionsOf,
   indexOverview,
   LOCAL_HOST,
   matchesBackend,
   matchesHost,
+  overviewGroupOption,
   PANE_FILTERS,
-  paneSectionsOf,
+  parseTimestampMs,
   workspaceMachines,
   type BackendFilter,
   type FlatAgent,
   type HostFilter,
+  type OverviewSort,
   type PaneFilter,
   type PaneSection,
 } from "./view.js";
@@ -29,7 +33,8 @@ import { BackendsSheet } from "./ui/backends-sheet.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
-import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, StatusIcon } from "./ui/primitives.js";
+import { BackendIcon, Badge, Banner, Button, Chip, HostIcon, IconButton, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
@@ -37,13 +42,14 @@ type Sheet =
   | { kind: "pane"; item: FlatAgent }
   | { kind: "close"; item: FlatAgent }
   | { kind: "new"; workspaceId: string | null }
-  | { kind: "backends" };
+  | { kind: "backends" }
+  | { kind: "sort" };
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
-/** A section's list key: its workspace, which keeps its cell (and scroll place) across refetches and filter changes. */
+/** A section's stable list key: keeps its cell (and scroll place) across refetches and filter changes. */
 function sectionKey(section: PaneSection): string {
-  return section.workspace.id;
+  return section.key ?? section.workspace.id;
 }
 
 /** The space between workspace sections (the list's cells can't use `gap`; see `styles.overviewContent`). */
@@ -69,11 +75,13 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   const [hostFilter, setHostFilter] = useState<HostFilter>("all");
   const [backendFilter, setBackendFilter] = useState<BackendFilter>("all");
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<OverviewSort>(DEFAULT_OVERVIEW_SORT);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
   const openClosePane = useCallback((item: FlatAgent) => setSheet({ kind: "close", item }), []);
   const openNew = useCallback((workspaceId: string | null) => setSheet({ kind: "new", workspaceId }), []);
+  const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
   const showTerminals = useCallback(() => setFilter("terminals"), []);
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
@@ -108,7 +116,16 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
   );
   const perHostCounts = chips.hosts;
   const perBackendCounts = chips.backends;
-  const sections = useMemo(() => paneSectionsOf(index, filter, search, activeHost, activeBackend), [index, filter, search, activeHost, activeBackend]);
+  const referenceNowMs = useMemo(
+    () => parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined),
+    [data?.serverNow, query.dataUpdatedAt],
+  );
+  const sections = useMemo(
+    () => groupedSectionsOf(index, filter, search, activeHost, activeBackend, sort, { referenceNowMs }),
+    [index, filter, search, activeHost, activeBackend, sort, referenceNowMs],
+  );
+  const activeSortOption = overviewGroupOption(sort.by);
+  const activeSortDirectionLabel = sort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
     () => workspaces.map((workspace) => ({
@@ -162,6 +179,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
         section={section}
         skewMs={skew}
         multiHost={multiHost}
+        multiBackend={multiBackend}
         canEnablePiInput={canEnablePiInput}
         remoteHosts={remoteHosts}
         compact={compact}
@@ -175,7 +193,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
         onShowTerminals={showTerminals}
       />
     ),
-    [skew, multiHost, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, showTerminals],
+    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, showTerminals],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -271,22 +289,37 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
 
       {connected && items.length > 0 ? (
         <View style={styles.stack}>
-          <View style={styles.searchBox}>
-            <TextInput
-              accessibilityLabel="Search panes"
-              placeholder="Search agents, terminals, hosts, folders"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              value={search}
-              onChangeText={setSearch}
-              autoCapitalize="none"
-              autoCorrect={false}
-              returnKeyType="search"
-              clearButtonMode="never"
-              style={styles.search}
-            />
-            {search.length > 0 ? (
-              <IconButton glyph="×" label="Clear search" onPress={clearSearch} styles={styles} />
-            ) : null}
+          <View style={styles.searchRow}>
+            <View style={[styles.searchBox, styles.grow]}>
+              <TextInput
+                accessibilityLabel="Search panes"
+                placeholder="Search agents, terminals, hosts, folders"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                value={search}
+                onChangeText={setSearch}
+                autoCapitalize="none"
+                autoCorrect={false}
+                returnKeyType="search"
+                clearButtonMode="never"
+                style={styles.search}
+              />
+              {search.length > 0 ? (
+                <IconButton glyph="×" label="Clear search" onPress={clearSearch} styles={styles} />
+              ) : null}
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Sort and group: ${activeSortOption.label}, ${activeSortDirectionLabel}`}
+              accessibilityHint="Opens grouping and sort options"
+              onPress={openSort}
+              style={({ pressed }) => [styles.sortTrigger, pressed && styles.pressed]}
+            >
+              <SortIcon color={theme.colors.foregroundMuted} size={14} />
+              <Text style={styles.sortTriggerText} numberOfLines={1}>{activeSortOption.label}</Text>
+              <Text style={styles.sortTriggerDir} accessibilityElementsHidden importantForAccessibility="no">
+                {sort.dir === "asc" ? "↑" : "↓"}
+              </Text>
+            </Pressable>
           </View>
           <View style={styles.filterRow} accessibilityRole="tablist" accessibilityLabel="Status">
             <Text style={styles.filterLabel}>Status</Text>
@@ -457,6 +490,14 @@ export function MuxOverviewScreen({ host, theme, layout, navigation }: PluginScr
         onClose={closeSheet}
         connection={data?.connection ?? null}
         backends={data?.backends}
+        styles={styles}
+      />
+      <SortSheet
+        open={sheet?.kind === "sort"}
+        sort={sort}
+        onChange={setSort}
+        onClose={closeSheet}
+        theme={theme}
         styles={styles}
       />
     </View>

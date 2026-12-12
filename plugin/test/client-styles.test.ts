@@ -66,11 +66,14 @@ async function loadStyles() {
 async function loadPrimitives() {
   const primitivesPath = "../client/ui/primitives.js";
   return (await import(primitivesPath)) as {
+    AgentGroupBadge: (props: Record<string, unknown>) => ElementNode;
     BackendIcon: (props: Record<string, unknown>) => ElementNode;
     Badge: (props: Record<string, unknown>) => ElementNode;
     Chip: (props: Record<string, unknown>) => ElementNode;
+    GroupByIcon: (props: Record<string, unknown>) => ElementNode;
     HostIcon: (props: Record<string, unknown>) => ElementNode;
     IconButton: (props: Record<string, unknown>) => ElementNode;
+    SortIcon: (props: Record<string, unknown>) => ElementNode;
     StatusIcon: (props: Record<string, unknown>) => ElementNode;
   };
 }
@@ -297,5 +300,24 @@ describe("client styles & primitives (Issue #21 P3)", () => {
       expect(compactStyles[key]).toMatchObject({ flexShrink: 1, textAlign: "center" });
     }
     expect(compactStyles.codeBox.paddingLeft).toBeGreaterThan(compactStyles.codeBox.padding as number);
+  });
+
+  it("enforces >= 44pt compact touch targets on sortTrigger and sortOption, and renders sort/group icons", async () => {
+    const { HIT, useStyles } = await loadStyles();
+    const { AgentGroupBadge, GroupByIcon, SortIcon } = await loadPrimitives();
+    // biome-ignore lint/correctness/useHookAtTopLevel: useStyles is invoked directly in unit test outside React.
+    const compactStyles = useStyles(THEME, true);
+
+    expect(compactStyles.sortTrigger.minHeight).toBeGreaterThanOrEqual(HIT);
+    expect(compactStyles.sortTrigger.minWidth).toBeGreaterThanOrEqual(HIT);
+    expect(compactStyles.sortOption.minHeight).toBeGreaterThanOrEqual(HIT);
+    expect(compactStyles.paneMetaBadge).toMatchObject({ flexShrink: 2, minWidth: 0, maxWidth: "35%" });
+
+    expect(SortIcon({ color: "#aaa" })).toMatchObject({ type: "Icon", props: { name: "ArrowUpDown", size: 14, color: "#aaa" } });
+    expect(GroupByIcon({ groupBy: "project", color: "#aaa" })).toMatchObject({ type: "Icon", props: { name: "Folder", size: 14, color: "#aaa" } });
+    expect(GroupByIcon({ groupBy: "activity", color: "#aaa" })).toMatchObject({ type: "Icon", props: { name: "Clock", size: 14, color: "#aaa" } });
+
+    const terminalGroup = AgentGroupBadge({ spec: null, styles: compactStyles, theme: THEME });
+    expect(terminalGroup.props?.accessibilityLabel).toBe("Terminals");
   });
 });

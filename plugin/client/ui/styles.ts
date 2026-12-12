@@ -110,6 +110,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       // Header
       header: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
       backendsLink: { alignSelf: "flex-start" as const, justifyContent: "center" as const, minHeight: compact ? HIT : 28, borderRadius: RADIUS.pill },
+      searchRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
       searchBox: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
@@ -127,6 +128,22 @@ export function useStyles(theme: Theme, compact: boolean) {
         color: c.foreground,
         fontSize: 14,
       },
+      sortTrigger: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        gap: 6,
+        backgroundColor: c.surface1,
+        borderColor: p.borderControl,
+        borderWidth: 1,
+        borderRadius: RADIUS.md,
+        paddingHorizontal: compact ? SPACE.sm + 2 : SPACE.md,
+        minHeight: compact ? HIT : 38,
+        minWidth: compact ? HIT : 38,
+        flexShrink: 0,
+      },
+      sortTriggerText: { color: c.foreground, fontSize: 13, fontWeight: "500" as const },
+      sortTriggerDir: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const },
 
       // Filter chips (unified full-pill geometry across Status, Host, Backend, and sheet pickers)
       filterRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, flexWrap: "wrap" as const },
@@ -283,6 +300,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       paneTitle: { color: c.foreground, fontSize: 14, fontWeight: "600" as const, flexShrink: 1, minWidth: 0 },
       paneHarness: { color: c.foregroundMuted, fontSize: 12, flexShrink: 2, minWidth: 0, maxWidth: "35%" as const },
       paneHostBadge: { flexShrink: 2, minWidth: 0, maxWidth: "35%" as const },
+      paneMetaBadge: { flexShrink: 2, minWidth: 0, maxWidth: "35%" as const },
       paneMeta: { flexDirection: "row" as const, alignItems: "center" as const, minWidth: 0 },
       paneMetaLead: { flexShrink: 1, minWidth: 0 },
       paneMetaTail: { flexShrink: 0 },
@@ -316,6 +334,18 @@ export function useStyles(theme: Theme, compact: boolean) {
 
       // Sheets
       sheetSection: { gap: SPACE.sm },
+      sortOption: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: SPACE.md,
+        paddingHorizontal: SPACE.md,
+        paddingVertical: compact ? SPACE.md : SPACE.sm + 2,
+        minHeight: compact ? HIT : 40,
+        borderTopColor: c.border,
+        borderTopWidth: 1,
+      },
+      sortOptionSelected: { backgroundColor: p.accentTint },
+      sortOptionCheck: { color: p.readableAccent, fontSize: 15, fontWeight: "700" as const, flexShrink: 0 },
       label: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const, letterSpacing: 0.4 },
       // In compact column mode, `flexWrap: "wrap"` triggers Yoga's multi-line column path where `alignContent`
       // defaults to `flex-start`, shrinking stretched buttons to a left-aligned column and mis-centering labels.

@@ -94,6 +94,74 @@ export function workspaceText(workspace: { number: number; label: string }): str
   return /^\d+$/.test(label) ? `workspace ${label}` : label;
 }
 
+/**
+ * True when `label` is a human-chosen workspace name rather than empty, `"default"` (case-insensitive),
+ * an automatic bare number (`"0"`, `"1"`), or a raw backend hash id.
+ */
+export function isMeaningfulWorkspaceLabel(label: string): boolean {
+  const trimmed = label.trim();
+  if (!trimmed) return false;
+  if (trimmed.toLowerCase() === "default") return false;
+  if (/^\d+$/.test(trimmed)) return false;
+  if (RAW_HASH_ID_RE.test(trimmed)) return false;
+  return true;
+}
+
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:$/;
+
+/**
+ * Derive a repository/project name from a working directory path:
+ * - normalizes both `/` and `\` and strips trailing slashes;
+ * - if a `.worktrees` segment is present (e.g. `/repo/paseo-mux/.worktrees/fix-x/...`), extracts the parent repo directory name (`paseo-mux`);
+ * - otherwise uses the final path segment;
+ * - returns null for empty paths, filesystem roots (`/` or `C:\`), `.`/`..`, or raw backend hash ids.
+ */
+export function projectNameFromPath(path: string | null | undefined): string | null {
+  if (!path) return null;
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return null;
+  const worktreesIndex = parts.findIndex((segment) => segment.toLowerCase() === ".worktrees");
+  const candidate = worktreesIndex === -1 ? parts[parts.length - 1] : worktreesIndex > 0 ? parts[worktreesIndex - 1] : null;
+  if (!candidate) return null;
+  if (WINDOWS_DRIVE_RE.test(candidate) || candidate === "." || candidate === ".." || RAW_HASH_ID_RE.test(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+export interface DerivedProject {
+  /** Normalized merge key distinguishing named projects (`named:…`) from generic fallbacks (`fallback:…`). */
+  key: string;
+  /** Human-readable project name displayed in section headers and row project tags. */
+  name: string;
+  /** True when no explicit workspace label or usable cwd was available, so the group sorts last. */
+  isFallback: boolean;
+}
+
+/**
+ * Derive a pane's (or workspace's) project identity for dynamic Project grouping:
+ * 1. Meaningful explicit `workspace.label` wins directly (so multiple workspaces named e.g. `paseo-mux` merge).
+ * 2. Otherwise derive from `agentCwd` (falling back to `workspace.cwd`), normalizing `.worktrees` paths.
+ * 3. Otherwise fall back to `workspaceText(workspace)` marked `isFallback: true`.
+ */
+export function deriveProject(
+  workspace: { number: number; label: string; cwd?: string | null },
+  agentCwd?: string | null,
+): DerivedProject {
+  const trimmed = workspace.label.trim();
+  if (isMeaningfulWorkspaceLabel(trimmed)) {
+    return { key: `named:${trimmed.toLowerCase()}`, name: trimmed, isFallback: false };
+  }
+  const fromPath = projectNameFromPath(agentCwd) ?? projectNameFromPath(workspace.cwd);
+  if (fromPath) {
+    return { key: `named:${fromPath.toLowerCase()}`, name: fromPath, isFallback: false };
+  }
+  const fallback = workspaceText(workspace);
+  return { key: `fallback:${fallback.toLowerCase()}`, name: fallback, isFallback: true };
+}
+
 /** The tab as the backend names it. Auto numeric names and raw hash ids render as `tab N`. */
 export function tabText(tab: { number: number; label: string }): string {
   const label = tab.label.trim();

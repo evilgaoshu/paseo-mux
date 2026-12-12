@@ -114,15 +114,18 @@ vi.mock("../client/ui/styles.js", () => ({
   useStyles: () => new Proxy({}, { get: () => ({}) }),
 }));
 
+const AgentGroupBadge = () => null;
 const BackendIcon = () => null;
 const Badge = () => null;
 const Banner = () => null;
 const Button = () => null;
 const Chip = () => null;
+const GroupByIcon = () => null;
 const HostBadge = () => null;
 const HostIcon = () => null;
 const IconButton = () => null;
 const RowButton = () => null;
+const SortIcon = () => null;
 const StatusIcon = () => null;
 const PaneRow = () => null;
 const WorkspaceSection = () => null;
@@ -130,13 +133,15 @@ const PaneSheet = () => null;
 const ClosePaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
+const SortSheet = () => null;
 
-vi.mock("../client/ui/primitives.js", () => ({ BackendIcon, Badge, Banner, Button, Chip, HostBadge, HostIcon, IconButton, RowButton, StatusIcon }));
+vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SortIcon, StatusIcon }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
+vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet }));
 
 interface ElementNode {
   type: unknown;
@@ -1116,14 +1121,14 @@ describe("MuxOverviewScreen virtualized list", () => {
     },
   ];
 
-  it("renders one virtualized cell per workspace section, keyed by workspace, with the header and keyboard taps kept", async () => {
+  it("renders one virtualized cell per grouped section, keyed stably by group, with the header and keyboard taps kept", async () => {
     const tree = await renderOverview({ connection, piEnabled: true, chatError: null, workspaces: twoWorkspaces() });
     const props = overviewList(tree).props!;
 
-    const data = props.data as { workspace: { id: string } }[];
+    const data = props.data as { key?: string; workspace: { id: string } }[];
     expect(data.map((section) => section.workspace.id)).toEqual(["hc:ws:1", "hc:ws:2"]);
     const keyExtractor = props.keyExtractor as (item: unknown, index: number) => string;
-    expect(data.map((section, index) => keyExtractor(section, index))).toEqual(["hc:ws:1", "hc:ws:2"]);
+    expect(data.map((section, index) => keyExtractor(section, index))).toEqual(["project:named:main", "project:named:second"]);
     const renderItem = props.renderItem as (info: { item: unknown; index: number }) => ElementNode;
     const cell = renderItem({ item: data[1], index: 1 });
     expect(cell.type).toBe(WorkspaceSection);
@@ -1280,5 +1285,215 @@ describe("MuxOverviewScreen virtualized list", () => {
       expect(icon?.type).toBe(BackendIcon);
       expect(icon?.props).toEqual({ backend: c.backend, color: theme.colors.foregroundMuted, size: 11 });
     }
+  });
+
+  it("renders a compact sort trigger next to the search box, opens SortSheet, and dynamically re-groups sections without persistence", async () => {
+    const data = {
+      connection,
+      serverNow: "2026-12-12T12:00:00Z",
+      backends: {
+        herdrCore: { enabled: true, available: true, terminals: 2 },
+        tmux: { enabled: true, available: true, sessions: 1 },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: [
+        {
+          workspaceId: "hc:ws:1",
+          number: 1,
+          label: "default",
+          focused: true,
+          cwd: "/Users/yue/Repo/paseo-mux",
+          status: "idle",
+          backend: "herdr-core" as const,
+          tabs: [
+            {
+              tabId: "hc:tab:1",
+              number: 1,
+              label: "t1",
+              focused: true,
+              status: "idle",
+              agents: [
+                piAgent("hc:t1", { backend: "herdr-core", cwd: "/Users/yue/Repo/paseo-mux/.worktrees/feat-x", lastActivityAt: "2026-12-12T11:55:00Z" }),
+                piAgent("hc:homelab/t2", { backend: "herdr-core", kind: "claude", harness: "Claude Code", provider: "mux-claude", cwd: "/Users/yue/Repo/alpha", lastActivityAt: "2026-12-12T10:00:00Z" }),
+              ],
+            },
+          ],
+        },
+        {
+          workspaceId: "tmux:ws:2",
+          number: 2,
+          label: "paseo-mux",
+          focused: false,
+          cwd: "/Users/yue/Repo/paseo-mux",
+          status: "idle",
+          backend: "tmux" as const,
+          tabs: [
+            {
+              tabId: "tmux:tab:1",
+              number: 1,
+              label: "t1",
+              focused: false,
+              status: "idle",
+              agents: [piAgent("tmux:%1", { backend: "tmux", cwd: "/Users/yue/Repo/paseo-mux" })],
+            },
+          ],
+        },
+      ],
+    };
+
+    const initial = await renderOverview(data);
+    // Defaults to project ascending: alpha, then merged paseo-mux.
+    const initialSections = collectElements(initial, (el) => el.type === WorkspaceSection);
+    expect(initialSections.map((el) => (el.props!.section as { title?: string }).title)).toEqual(["alpha", "paseo-mux"]);
+    expect(initialSections[0]!.props?.multiBackend).toBe(true);
+
+    // Compact sort trigger sits on the same row as the search input, opens SortSheet (mounted outside FlatList).
+    const trigger = collectElements(
+      initial,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
+    )[0];
+    expect(trigger).toBeDefined();
+    expect(trigger!.props?.accessibilityLabel).toBe("Sort and group: Project, A → Z");
+    const sortSheets = collectElements(initial, (el) => el.type === SortSheet);
+    expect(sortSheets).toHaveLength(1);
+    expect(sortSheets[0]!.props?.open).toBe(false);
+    expect(collectElements(flatListContent(overviewList(initial).props!), (el) => el.type === SortSheet)).toEqual([]);
+
+    // Tap trigger -> opens SortSheet.
+    (trigger!.props!.onPress as () => void)();
+    const openTree = await renderOverview(data);
+    const openSheet = collectElements(openTree, (el) => el.type === SortSheet)[0]!;
+    expect(openSheet.props?.open).toBe(true);
+
+    // Switch to Host grouping -> sections become local, homelab.
+    (openSheet.props!.onChange as (next: { by: string; dir: string }) => void)({ by: "host", dir: "asc" });
+    (openSheet.props!.onClose as () => void)();
+    const hostTree = await renderOverview(data);
+    expect(collectElements(hostTree, (el) => el.type === WorkspaceSection).map((el) => (el.props!.section as { title?: string }).title)).toEqual([
+      "local",
+      "homelab",
+    ]);
+    const hostTrigger = collectElements(
+      hostTree,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
+    )[0];
+    expect(hostTrigger!.props?.accessibilityLabel).toBe("Sort and group: Host, Local first (A → Z)");
+
+    // Fresh mount (resetHooks) has no persistence and always starts at Project ascending.
+    resetHooks();
+    const freshTree = await renderOverview(data);
+    const freshTrigger = collectElements(
+      freshTree,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
+    )[0];
+    expect(freshTrigger!.props?.accessibilityLabel).toBe("Sort and group: Project, A → Z");
+  });
+
+  it("renders dimension-specific WorkspaceSection headers, omits + on non-project dimensions, and avoids redundant PaneRow badges", async () => {
+    const wsModPath = "../client/ui/workspace-section.js";
+    const actualMod = (await vi.importActual(wsModPath)) as {
+      WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
+    };
+    const RealWorkspaceSection = actualMod.WorkspaceSection;
+    const styles = new Proxy({}, { get: () => ({}) });
+
+    const workspaces: OverviewWorkspace[] = [
+      {
+        workspaceId: "hc:ws:1",
+        number: 1,
+        label: "paseo-mux",
+        focused: true,
+        cwd: "/Users/yue/Repo/paseo-mux",
+        status: "idle",
+        backend: "herdr-core",
+        tabs: [
+          {
+            tabId: "hc:tab:1",
+            number: 1,
+            label: "t1",
+            focused: true,
+            status: "idle",
+            agents: [
+              piAgent("hc:t1", { backend: "herdr-core", lastActivityAt: "2026-12-12T11:55:00Z" }),
+              piAgent("hc:homelab/t2", { backend: "herdr-core", lastActivityAt: "2026-12-12T11:50:00Z" }),
+            ],
+          },
+        ],
+      },
+      {
+        workspaceId: "tmux:ws:2",
+        number: 2,
+        label: "paseo-mux",
+        focused: false,
+        cwd: "/Users/yue/Repo/paseo-mux",
+        status: "idle",
+        backend: "tmux",
+        tabs: [
+          {
+            tabId: "tmux:tab:1",
+            number: 1,
+            label: "t1",
+            focused: false,
+            status: "idle",
+            agents: [piAgent("tmux:%1", { backend: "tmux", lastActivityAt: "2026-12-12T11:45:00Z" })],
+          },
+        ],
+      },
+    ];
+
+    const renderGroup = (by: "project" | "host" | "agent" | "backend" | "activity") => {
+      const section = paneSections(workspaces, "all", "", "all", "all", { by }, { referenceNowMs: Date.parse("2026-12-12T12:00:00Z") })[0]!;
+      const onNew = vi.fn();
+      const tree = RealWorkspaceSection.type({
+        section,
+        skewMs: 0,
+        multiHost: true,
+        multiBackend: true,
+        canEnablePiInput: false,
+        compact: false,
+        theme,
+        styles,
+        navigation: {},
+        onChanged: vi.fn(),
+        onMore: vi.fn(),
+        onNew,
+        onShowTerminals: vi.fn(),
+      });
+      return { tree, section, onNew };
+    };
+
+    // Project: shows "+", hides row project tag, shows row host & backend because merged section is mixed.
+    const project = renderGroup("project");
+    const plusBtn = collectElements(project.tree, (el) => el.type === IconButton && el.props?.glyph === "+");
+    expect(plusBtn).toHaveLength(1);
+    (plusBtn[0]!.props!.onPress as () => void)();
+    expect(project.onNew).toHaveBeenCalledWith(null);
+    const projectRow = collectElements(project.tree, (el) => el.type === PaneRow)[0]!;
+    expect(projectRow.props).toMatchObject({ showRowProject: false, showRowHost: true, showRowBackend: true, hideRowHarness: false });
+
+    // Host: HostBadge header, no "+", row shows project & backend but hides host.
+    const host = renderGroup("host");
+    expect(collectElements(host.tree, (el) => el.type === HostBadge)).toHaveLength(1);
+    expect(collectElements(host.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(host.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: false, showRowBackend: true, hideRowHarness: false });
+
+    // Agent: AgentGroupBadge header, no "+", row hides harness text and shows project/host/backend.
+    const agentGroup = renderGroup("agent");
+    expect(collectElements(agentGroup.tree, (el) => el.type === AgentGroupBadge)).toHaveLength(1);
+    expect(collectElements(agentGroup.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(agentGroup.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: true });
+
+    // Backend: Badge header with BackendIcon, no "+", row hides backend and shows project/host.
+    const backend = renderGroup("backend");
+    expect(collectElements(backend.tree, (el) => el.type === Badge && el.props?.label === "herdr-core")).toHaveLength(1);
+    expect(collectElements(backend.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(backend.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: false, hideRowHarness: false });
+
+    // Activity: GroupByIcon("activity") header, no "+", row shows project/host/backend.
+    const activity = renderGroup("activity");
+    expect(collectElements(activity.tree, (el) => el.type === GroupByIcon && el.props?.groupBy === "activity")).toHaveLength(1);
+    expect(collectElements(activity.tree, (el) => el.type === IconButton && el.props?.glyph === "+")).toEqual([]);
+    expect(collectElements(activity.tree, (el) => el.type === PaneRow)[0]!.props).toMatchObject({ showRowProject: true, showRowHost: true, showRowBackend: true, hideRowHarness: false });
   });
 });

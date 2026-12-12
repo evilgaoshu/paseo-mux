@@ -3,12 +3,12 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
+import { agentLabel, backendLabel, deriveProject, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
-import type { FlatAgent } from "../view.js";
+import { paneBackend, type FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenAgentInFlight, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
-import { Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
+import { BackendIcon, Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton, StatusGlyph } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
 /**
@@ -116,11 +116,14 @@ export const PaneRowContent = memo(function PaneRowContent({
  * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
  * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
-export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
   item: FlatAgent;
   skewMs: number;
   first: boolean;
   showRowHost?: boolean;
+  showRowProject?: boolean;
+  showRowBackend?: boolean;
+  hideRowHarness?: boolean;
   canEnablePiInput?: boolean;
   remoteHosts?: RemoteHostsState | null;
   compact: boolean;
@@ -208,9 +211,11 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
 
   const plainTitle = agent.plain ? plainRowTitle(agent, label) : null;
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
-  // The icon alone doesn't say which harness runs the row; name it too, unless the title already does.
-  const harnessLabel = harnessBadgeSpec(agent)?.label ?? null;
+  // The icon alone doesn't say which harness runs the row; name it too, unless the title or section header already does.
+  const harnessLabel = hideRowHarness ? null : (harnessBadgeSpec(agent)?.label ?? null);
   const harness = harnessLabel && harnessLabel.trim().toLowerCase() !== title.trim().toLowerCase() ? harnessLabel : null;
+  const rowProject = showRowProject ? deriveProject(item.workspace, agent.cwd).name : null;
+  const rowBackend = showRowBackend ? paneBackend(agent, item.workspace) : null;
   // Compact rows already lead with the status word (see rowTexts); wide rows add it here.
   const finishedUnseen = isFinishedUnseen(agent);
   const head = agent.plain ? (plainTitle?.name ? plainTitle.state : null) : finishedUnseen ? "Finished" : statusLabel(agent.status);
@@ -239,7 +244,17 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
       ) : null}
       <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
       {harness ? <Text style={styles.paneHarness} numberOfLines={1}>{harness}</Text> : null}
+      {rowProject ? <Badge label={rowProject} size="xs" styles={styles} style={styles.paneMetaBadge} /> : null}
       {showRowHost && remoteMachine ? <Badge label={remoteMachine} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}
+      {rowBackend ? (
+        <Badge
+          label={backendLabel(rowBackend)}
+          size="xs"
+          icon={<BackendIcon backend={rowBackend} color={theme.colors.foregroundMuted} size={11} />}
+          styles={styles}
+          style={styles.paneMetaBadge}
+        />
+      ) : null}
     </View>
   );
 
