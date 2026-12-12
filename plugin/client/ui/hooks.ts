@@ -21,6 +21,12 @@ import {
 import type { Navigation } from "./styles.js";
 import { useViewedAgentIds, useViewedTerminalIds } from "../viewed-agents.js";
 import {
+  acquireOverviewSubscription,
+  getOverviewSubscriptionStatus,
+  isOverviewSubscriptionManaged,
+  useOverviewSubscriptionStatus,
+} from "../overview-subscription.js";
+import {
   clearFinishedUnseenInOverview,
   OVERVIEW_RETRY_COUNT,
   overviewRefetchInterval,
@@ -74,28 +80,36 @@ const { useMutation, useQuery, useQueryClient } = reactQuery;
 /**
  * Query options for `useOverview`: disables fetching when backgrounded/hidden (`foreground = false`), pauses periodic
  * polling when a visible desktop window is blurred or idle (`active = false`, letting the server's 60 s `statePoll`
- * lease expire cleanly), backs off exponentially up to `OVERVIEW_ERROR_REFETCH_MAX_MS` on consecutive active errors
- * (resetting to `OVERVIEW_REFETCH_MS` on recovery), caps per-fetch retries with exponential backoff, and keeps a short
- * `staleTime`.
+ * lease expire cleanly), disables both mount-time and interval unary `mux.overview` polling while an active window is
+ * managed by the live push subscription (`subscriptionManaged = true`, preventing startup race overwrites and 60 s
+ * unary poll-lease pinning while keeping explicit manual `refetch()` working), backs off exponentially up to
+ * `OVERVIEW_ERROR_REFETCH_MAX_MS` on consecutive active errors (resetting to `OVERVIEW_REFETCH_MS` on recovery), caps
+ * per-fetch retries with exponential backoff, and keeps a short `staleTime`.
  */
-export function overviewQueryOptions(foreground: boolean, active = foreground) {
+export function overviewQueryOptions(foreground: boolean, active = foreground, subscriptionManaged = false) {
+  const managedActive = foreground && active && subscriptionManaged;
   return {
     queryKey: OVERVIEW_QUERY_KEY,
-    enabled: foreground,
+    enabled: foreground && !managedActive,
     retry: OVERVIEW_RETRY_COUNT,
     retryDelay: overviewRetryDelay,
-    refetchInterval: foreground && active ? overviewRefetchInterval : (false as const),
+    refetchInterval: foreground && active && !subscriptionManaged ? overviewRefetchInterval : (false as const),
     refetchIntervalInBackground: false,
     staleTime: OVERVIEW_STALE_MS,
   };
 }
 
-/** The overview, refetched while in the foreground and actively attended, plus a manual refresh whose spinner lasts until that fetch lands. */
+/** The overview, driven by the host push subscription when live (falling back to foreground polling), plus a manual refresh whose spinner lasts until that fetch lands. */
 export function useOverview() {
   const fetchOverview = useRpc(muxOverviewRpc);
+  const queryClient = useQueryClient();
+  const queryClientRef = useRef(queryClient);
+  queryClientRef.current = queryClient;
   const foreground = useAppForeground();
   const attended = useWindowAttention(foreground);
   const activePolling = foreground && attended;
+  const subStatus = useOverviewSubscriptionStatus();
+  const subscriptionManaged = isOverviewSubscriptionManaged(subStatus);
   const viewed = useViewedAgentIds();
   const viewedTerminals = useViewedTerminalIds();
   // A new `select` per change of the viewed sets makes TanStack re-run it on the cached data; the same sets keep it memoized.
@@ -104,7 +118,7 @@ export function useOverview() {
     [viewed, viewedTerminals],
   );
   const query = useQuery({
-    ...overviewQueryOptions(foreground, attended),
+    ...overviewQueryOptions(foreground, attended, subscriptionManaged),
     queryFn: () => fetchOverview({}),
     select,
   });
@@ -116,14 +130,29 @@ export function useOverview() {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  useEffect(() => {
+    if (!activePolling) return;
+    return acquireOverviewSubscription({
+      getTarget: () => queryClientRef.current,
+      setQueryData: (queryKey, data) => {
+        const client = queryClientRef.current as { setQueryData?: (key: readonly unknown[], value: unknown) => unknown } | null;
+        return client?.setQueryData?.(queryKey, data);
+      },
+    });
+  }, [activePolling]);
   const { refetch } = query;
   useEffect(() => {
     const wasActive = prevActivePolling.current;
     prevActivePolling.current = activePolling;
     // Refresh immediately when focus/activity or visibility returns after polling was paused.
+    // When the overview subscription is supported ("connecting" / "live"), the 0 -> 1 re-acquire
+    // above already triggers an immediate fresh server snapshot (avoiding a redundant unary RPC).
     // `cancelRefetch: false` coalesces with any fetch TanStack already started on `enabled: false -> true`.
     if (!wasActive && activePolling) {
-      void Promise.resolve(refetch({ cancelRefetch: false })).catch(() => undefined);
+      const currentSubStatus = getOverviewSubscriptionStatus();
+      if (currentSubStatus === "unsupported" || currentSubStatus === "fallback") {
+        void Promise.resolve(refetch({ cancelRefetch: false })).catch(() => undefined);
+      }
     }
   }, [activePolling, refetch]);
   const refresh = useCallback(() => {
