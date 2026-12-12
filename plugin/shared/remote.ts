@@ -5,16 +5,18 @@ const SAFE_REX_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 const SAFE_REX_PART_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /**
- * The remote host/machine a pane or workspace runs on, or null for a local pane or another backend:
- * - `herdr-core`: `hc:<machine>/<addr>` -> `<machine>` (local terminals are bare `hc:<addr>`).
+ * The remote host/machine a pane, tab, or workspace runs on, or null for a local ID or another backend:
+ * - `herdr-core`: `hc:<machine>/<addr>`, `hc:<machine>/ws:<space>`, or `hc:<machine>/tab:<space>:<tab>` -> `<machine>`
+ *   (local IDs are `hc:<addr>`, `hc:ws:<space>`, `hc:tab:<space>:<tab>`).
  * - `rex`: `rex:<host>/<typed-id>` (e.g. `rex:yue@100.112.26.64/block:<uuid>`) -> `<host>` (local blocks are `rex:block:<uuid>`).
  *
- * Shared so the screen and the daemon agree on which panes are remote.
+ * Shared so the screen and the daemon agree on which panes and workspaces are remote.
  */
 export function remoteHostOf(terminalId: string): string | null {
   let raw: string;
   if (terminalId.startsWith("hc:")) {
     raw = terminalId.slice(3);
+    if (raw.startsWith("ws:") || raw.startsWith("tab:")) return null;
   } else if (terminalId.startsWith("rex:")) {
     raw = terminalId.slice(4);
   } else {

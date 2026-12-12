@@ -81,8 +81,19 @@ describe("localTerminalIdOnRemote", () => {
     expect(localTerminalIdOnRemote("hc:t3")).toBeNull();
     expect(localTerminalIdOnRemote("hc:ws:quipu")).toBeNull();
     expect(localTerminalIdOnRemote("hc:ws:quipu/t3")).toBeNull();
+    expect(localTerminalIdOnRemote("hc:homelab/ws:quipu")).toBeNull();
     expect(localTerminalIdOnRemote("hc:tab:quipu:main")).toBeNull();
     expect(localTerminalIdOnRemote("hc:tab:quipu:main/t3")).toBeNull();
+    expect(localTerminalIdOnRemote("hc:homelab/tab:quipu:main")).toBeNull();
+
+    // remoteHostOf extracts <machine> from remote workspace/tab IDs and returns null for local or malformed ws:/tab: IDs
+    expect(remoteHostOf("hc:homelab/ws:default")).toBe("homelab");
+    expect(remoteHostOf("hc:homelab/tab:default:main")).toBe("homelab");
+    expect(remoteHostOf("hc:ws/ws:default")).toBe("ws");
+    expect(remoteHostOf("hc:ws:default")).toBeNull();
+    expect(remoteHostOf("hc:tab:default:main")).toBeNull();
+    expect(remoteHostOf("hc:ws:quipu/t3")).toBeNull();
+    expect(remoteHostOf("hc:tab:quipu:main/t3")).toBeNull();
 
     // Rex local, workspace/session, tab/window, untyped, and malformed ids
     expect(localTerminalIdOnRemote("rex:block:b-1")).toBeNull();

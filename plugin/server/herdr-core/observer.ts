@@ -7,7 +7,7 @@ import {
   type SubscriptionDescriptor,
   type SubscriptionEventEnvelope,
 } from "../backend/types.js";
-import { toHcPaneId, toHcWorkspaceId } from "./ids.js";
+import { hcMachineOfAddress, toHcPaneId, toHcWorkspaceId } from "./ids.js";
 import { type JsonRpcResponse, mapHcRpcError } from "./transport.js";
 import {
   buildProcessInfo,
@@ -357,7 +357,7 @@ export class HerdrCoreObserver {
       knownTerminals.delete(addr);
       this.addresses.prune(addr);
       const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
-      const spaceId = prev?.labels?.["herdr.space"] ?? DEFAULT_SPACE_ID;
+      const spaceId = prev?.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
       return prevKind
         ? [
             {
@@ -365,7 +365,7 @@ export class HerdrCoreObserver {
               data: {
                 type: "pane_agent_detected",
                 pane_id: toHcPaneId(addr),
-                workspace_id: toHcWorkspaceId(spaceId),
+                workspace_id: toHcWorkspaceId(spaceId, hcMachineOfAddress(addr)),
                 agent: null,
                 released: true,
                 final_status: "unknown",

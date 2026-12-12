@@ -1,9 +1,36 @@
 export const HC_ID_PREFIX = "hc:";
 const HC_WORKSPACE_PREFIX = "hc:ws:";
 const HC_TAB_PREFIX = "hc:tab:";
+const HC_WS_PART_PREFIX = "ws:";
+const HC_TAB_PART_PREFIX = "tab:";
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_LABEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export interface HcWorkspaceTarget {
+  /** Remote machine name (e.g. `"homelab"` in `hc:homelab/ws:default`), or `null` for local workspaces. */
+  machine: string | null;
+  /** Raw `herdr.space` label ID (e.g. `"default"` or `"sp..."`). */
+  spaceId: string;
+}
+
+export interface HcTabTarget {
+  /** Remote machine name (e.g. `"homelab"` in `hc:homelab/tab:default:main`), or `null` for local tabs. */
+  machine: string | null;
+  /** Raw `herdr.space` label ID. */
+  spaceId: string;
+  /** Raw `herdr.tab` label ID. */
+  tabId: string;
+}
+
+function isValidHcLabelId(raw: string): boolean {
+  return typeof raw === "string" && SAFE_LABEL_ID_RE.test(raw) && !raw.includes("..");
+}
+
+/** Validate a `herdr-core` machine name (the `<machine>` segment in `machine/t7`). */
+export function isValidHcMachine(raw: string): boolean {
+  return typeof raw === "string" && !raw.includes("..") && SAFE_SEGMENT_RE.test(raw);
+}
 
 /** True when `id` belongs to the `herdr-core` (`hc`) backend (`hc:...`). */
 export function isHerdrCoreId(id: string): boolean {
@@ -34,43 +61,112 @@ export function parseHcPaneId(terminalId: string): string | null {
   return isValidHcAddress(raw) ? raw : null;
 }
 
+/** Extract the remote machine name from a validated `herdr-core` terminal address or pane ID (`hc:box/t7` -> `"box"`), or `null` for local/invalid IDs. */
+export function hcMachineOfAddress(addressOrPaneId: string): string | null {
+  const parsed = parseHcPaneId(addressOrPaneId);
+  if (!parsed) return null;
+  const slash = parsed.indexOf("/");
+  return slash === -1 ? null : parsed.slice(0, slash);
+}
+
 /** True when a validated `herdr-core` terminal address or pane ID targets a remote machine (`machine/t7` or `hc:machine/t7`). */
 export function isRemoteHcAddress(addressOrPaneId: string): boolean {
-  const parsed = parseHcPaneId(addressOrPaneId);
-  return parsed !== null && parsed.includes("/");
+  return hcMachineOfAddress(addressOrPaneId) !== null;
 }
 
-/** Convert a `mux-app` space ID to a namespaced workspace ID (`hc:ws:<spaceId>`). */
-export function toHcWorkspaceId(spaceId: string): string {
-  if (spaceId.startsWith(HC_WORKSPACE_PREFIX)) return spaceId;
-  return `${HC_WORKSPACE_PREFIX}${spaceId}`;
+/**
+ * Convert a `mux-app` space ID (and optional remote machine) to a namespaced workspace ID:
+ * - Local: `hc:ws:<spaceId>`
+ * - Remote: `hc:<machine>/ws:<spaceId>`
+ */
+export function toHcWorkspaceId(spaceId: string, machine?: string | null): string {
+  const existing = spaceId.startsWith(HC_ID_PREFIX) ? parseHcWorkspaceTarget(spaceId) : null;
+  const rawSpaceId = existing ? existing.spaceId : spaceId;
+  const effectiveMachine = machine !== undefined ? (machine || null) : (existing?.machine ?? null);
+  if (effectiveMachine !== null && !isValidHcMachine(effectiveMachine)) {
+    throw new Error(`Invalid herdr-core machine: ${effectiveMachine}`);
+  }
+  if (!existing && spaceId.startsWith(HC_WORKSPACE_PREFIX) && machine === undefined) return spaceId;
+  return effectiveMachine
+    ? `${HC_ID_PREFIX}${effectiveMachine}/${HC_WS_PART_PREFIX}${rawSpaceId}`
+    : `${HC_WORKSPACE_PREFIX}${rawSpaceId}`;
 }
 
-/** Extract a raw space ID from a namespaced workspace ID (`hc:ws:<spaceId>`). */
-export function parseHcWorkspaceId(workspaceId: string): string | null {
+/**
+ * Extract `{ machine, spaceId }` from a `herdr-core` workspace ID:
+ * - Local: `hc:ws:<spaceId>` (or bare `<spaceId>`) -> `{ machine: null, spaceId }`
+ * - Remote: `hc:<machine>/ws:<spaceId>` -> `{ machine, spaceId }`
+ */
+export function parseHcWorkspaceTarget(workspaceId: string): HcWorkspaceTarget | null {
   if (typeof workspaceId !== "string") return null;
-  const raw = workspaceId.startsWith(HC_WORKSPACE_PREFIX)
-    ? workspaceId.slice(HC_WORKSPACE_PREFIX.length)
-    : workspaceId;
-  return SAFE_LABEL_ID_RE.test(raw) && !raw.includes("..") ? raw : null;
+  if (workspaceId.startsWith(HC_WORKSPACE_PREFIX)) {
+    const spaceId = workspaceId.slice(HC_WORKSPACE_PREFIX.length);
+    return isValidHcLabelId(spaceId) ? { machine: null, spaceId } : null;
+  }
+  if (workspaceId.startsWith(HC_ID_PREFIX)) {
+    const rest = workspaceId.slice(HC_ID_PREFIX.length);
+    const slash = rest.indexOf("/");
+    if (slash <= 0 || rest.indexOf("/", slash + 1) !== -1) return null;
+    const machine = rest.slice(0, slash);
+    const tail = rest.slice(slash + 1);
+    if (!isValidHcMachine(machine) || !tail.startsWith(HC_WS_PART_PREFIX)) return null;
+    const spaceId = tail.slice(HC_WS_PART_PREFIX.length);
+    return isValidHcLabelId(spaceId) ? { machine, spaceId } : null;
+  }
+  return isValidHcLabelId(workspaceId) ? { machine: null, spaceId: workspaceId } : null;
 }
 
-/** Convert `(spaceId, tabId)` to a namespaced tab ID (`hc:tab:<spaceId>:<tabId>`). */
-export function toHcTabId(spaceId: string, tabId: string): string {
-  return `${HC_TAB_PREFIX}${spaceId}:${tabId}`;
+/** Extract a raw space ID from a local (`hc:ws:<spaceId>`) or remote (`hc:<machine>/ws:<spaceId>`) workspace ID. */
+export function parseHcWorkspaceId(workspaceId: string): string | null {
+  return parseHcWorkspaceTarget(workspaceId)?.spaceId ?? null;
 }
 
-/** Extract `{ spaceId, tabId }` from a namespaced tab ID (`hc:tab:<spaceId>:<tabId>`). */
-export function parseHcTabId(tabId: string): { spaceId: string; tabId: string } | null {
-  if (typeof tabId !== "string" || !tabId.startsWith(HC_TAB_PREFIX)) return null;
-  const rest = tabId.slice(HC_TAB_PREFIX.length);
+/**
+ * Convert `(spaceId, tabId)` (and optional remote machine) to a namespaced tab ID:
+ * - Local: `hc:tab:<spaceId>:<tabId>`
+ * - Remote: `hc:<machine>/tab:<spaceId>:<tabId>`
+ */
+export function toHcTabId(spaceId: string, tabId: string, machine?: string | null): string {
+  const effectiveMachine = machine || null;
+  if (effectiveMachine !== null && !isValidHcMachine(effectiveMachine)) {
+    throw new Error(`Invalid herdr-core machine: ${effectiveMachine}`);
+  }
+  return effectiveMachine
+    ? `${HC_ID_PREFIX}${effectiveMachine}/${HC_TAB_PART_PREFIX}${spaceId}:${tabId}`
+    : `${HC_TAB_PREFIX}${spaceId}:${tabId}`;
+}
+
+/**
+ * Extract `{ machine, spaceId, tabId }` from a local (`hc:tab:<spaceId>:<tabId>`)
+ * or remote (`hc:<machine>/tab:<spaceId>:<tabId>`) tab ID.
+ */
+export function parseHcTabTarget(tabId: string): HcTabTarget | null {
+  if (typeof tabId !== "string" || !tabId.startsWith(HC_ID_PREFIX)) return null;
+  let machine: string | null = null;
+  let rest: string;
+  if (tabId.startsWith(HC_TAB_PREFIX)) {
+    rest = tabId.slice(HC_TAB_PREFIX.length);
+  } else {
+    const afterPrefix = tabId.slice(HC_ID_PREFIX.length);
+    const slash = afterPrefix.indexOf("/");
+    if (slash <= 0 || afterPrefix.indexOf("/", slash + 1) !== -1) return null;
+    machine = afterPrefix.slice(0, slash);
+    const tail = afterPrefix.slice(slash + 1);
+    if (!isValidHcMachine(machine) || !tail.startsWith(HC_TAB_PART_PREFIX)) return null;
+    rest = tail.slice(HC_TAB_PART_PREFIX.length);
+  }
   const colon = rest.indexOf(":");
   if (colon <= 0 || colon === rest.length - 1) return null;
   const spaceId = rest.slice(0, colon);
   const rawTabId = rest.slice(colon + 1);
-  if (!SAFE_LABEL_ID_RE.test(spaceId) || !SAFE_LABEL_ID_RE.test(rawTabId)) return null;
-  if (spaceId.includes("..") || rawTabId.includes("..")) return null;
-  return { spaceId, tabId: rawTabId };
+  if (!isValidHcLabelId(spaceId) || !isValidHcLabelId(rawTabId)) return null;
+  return { machine, spaceId, tabId: rawTabId };
+}
+
+/** Extract `{ spaceId, tabId }` from a local (`hc:tab:<spaceId>:<tabId>`) or remote (`hc:<machine>/tab:<spaceId>:<tabId>`) tab ID. */
+export function parseHcTabId(tabId: string): { spaceId: string; tabId: string } | null {
+  const parsed = parseHcTabTarget(tabId);
+  return parsed ? { spaceId: parsed.spaceId, tabId: parsed.tabId } : null;
 }
 
 /** Map a validated `herdr-core` address (`t6`, `box/t7`) to a filesystem-safe filename stem (`addr-t6`, `addr-box__t7`). */

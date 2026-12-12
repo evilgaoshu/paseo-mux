@@ -7,10 +7,15 @@ import {
   hcAttachArgs,
   hcAttachCommand,
   HC_ID_PREFIX,
+  hcMachineOfAddress,
   isHerdrCoreId,
+  isRemoteHcAddress,
+  isValidHcMachine,
   parseHcPaneId,
   parseHcTabId,
+  parseHcTabTarget,
   parseHcWorkspaceId,
+  parseHcWorkspaceTarget,
   sanitizeHcAddrFilename,
   toHcPaneId,
   toHcTabId,
@@ -70,6 +75,118 @@ describe("herdr-core ID helpers", () => {
     expect(hcAttachArgs("hc:box/t7")).toEqual(["attach", "box/t7"]);
     expect(hcAttachCommand("hc:t6")).toBe("herdr-core attach t6");
     expect(() => hcAttachArgs("hc:../bad")).toThrow("Invalid herdr-core terminal id");
+  });
+
+  it("encodes and parses remote machine dimensions on workspace and tab IDs while preserving local IDs", () => {
+    expect(isValidHcMachine("homelab")).toBe(true);
+    expect(isValidHcMachine("pi-4_box.lan")).toBe(true);
+    expect(isValidHcMachine("ws")).toBe(true);
+    expect(isValidHcMachine("")).toBe(false);
+    expect(isValidHcMachine("-flag")).toBe(false);
+    expect(isValidHcMachine("a..b")).toBe(false);
+    expect(isValidHcMachine("a/b")).toBe(false);
+    expect(isValidHcMachine("box:1")).toBe(false);
+
+    expect(hcMachineOfAddress("t6")).toBeNull();
+    expect(hcMachineOfAddress("hc:t6")).toBeNull();
+    expect(hcMachineOfAddress("homelab/t7")).toBe("homelab");
+    expect(hcMachineOfAddress("hc:homelab/t7")).toBe("homelab");
+    expect(hcMachineOfAddress("hc:ws/t7")).toBe("ws");
+    expect(hcMachineOfAddress("hc:homelab/ws:default")).toBeNull();
+    expect(isRemoteHcAddress("hc:homelab/ws:default")).toBe(false);
+    expect(isRemoteHcAddress("hc:homelab/tab:default:main")).toBe(false);
+
+    // Local workspace/tab IDs stay unchanged
+    expect(toHcWorkspaceId("default")).toBe("hc:ws:default");
+    expect(toHcWorkspaceId("default", null)).toBe("hc:ws:default");
+    expect(toHcWorkspaceId("default", "")).toBe("hc:ws:default");
+    expect(toHcWorkspaceId("hc:ws:default")).toBe("hc:ws:default");
+    expect(parseHcWorkspaceTarget("hc:ws:default")).toEqual({ machine: null, spaceId: "default" });
+    expect(parseHcWorkspaceTarget("default")).toEqual({ machine: null, spaceId: "default" });
+    expect(parseHcWorkspaceId("default")).toBe("default");
+    expect(toHcTabId("default", "main")).toBe("hc:tab:default:main");
+    expect(toHcTabId("default", "main", null)).toBe("hc:tab:default:main");
+    expect(parseHcTabTarget("hc:tab:default:main")).toEqual({ machine: null, spaceId: "default", tabId: "main" });
+
+    // Remote workspace/tab IDs mirror hc:<machine>/...
+    expect(toHcWorkspaceId("default", "homelab")).toBe("hc:homelab/ws:default");
+    expect(toHcWorkspaceId("hc:homelab/ws:default")).toBe("hc:homelab/ws:default");
+    expect(toHcWorkspaceId("hc:ws:default", "homelab")).toBe("hc:homelab/ws:default");
+    expect(toHcWorkspaceId("hc:homelab/ws:default", null)).toBe("hc:ws:default");
+    expect(toHcWorkspaceId("default", "ws")).toBe("hc:ws/ws:default");
+    expect(parseHcWorkspaceTarget("hc:homelab/ws:default")).toEqual({ machine: "homelab", spaceId: "default" });
+    expect(parseHcWorkspaceTarget("hc:pi-4_box.lan/ws:sp0123456789ab")).toEqual({
+      machine: "pi-4_box.lan",
+      spaceId: "sp0123456789ab",
+    });
+    expect(parseHcWorkspaceTarget("hc:ws/ws:default")).toEqual({ machine: "ws", spaceId: "default" });
+    expect(parseHcWorkspaceId("hc:homelab/ws:default")).toBe("default");
+
+    expect(toHcTabId("default", "main", "homelab")).toBe("hc:homelab/tab:default:main");
+    expect(toHcTabId("default", "main", "tab")).toBe("hc:tab/tab:default:main");
+    expect(parseHcTabTarget("hc:homelab/tab:default:main")).toEqual({
+      machine: "homelab",
+      spaceId: "default",
+      tabId: "main",
+    });
+    expect(parseHcTabTarget("hc:tab/tab:default:main")).toEqual({
+      machine: "tab",
+      spaceId: "default",
+      tabId: "main",
+    });
+    expect(parseHcTabId("hc:homelab/tab:default:main")).toEqual({ spaceId: "default", tabId: "main" });
+
+    // Terminal parser must never accept workspace or tab IDs (local or remote)
+    expect(parseHcPaneId("hc:homelab/ws:default")).toBeNull();
+    expect(parseHcPaneId("hc:homelab/tab:default:main")).toBeNull();
+    expect(parseHcPaneId("hc:ws/ws:default")).toBeNull();
+
+    // Reject malformed, traversal, cross-namespace, and multi-slash IDs
+    for (const bad of [
+      "",
+      "hc:",
+      "hc:t1",
+      "hc:homelab/t1",
+      "hc:tab:default:main",
+      "hc:homelab/tab:default:main",
+      "hc:/ws:default",
+      "hc:homelab/ws:",
+      "hc:../ws:default",
+      "hc:-bad/ws:default",
+      "hc:a/b/ws:default",
+      "hc:homelab/ws:../etc",
+      "hc:ws:default/extra",
+      "tmux:ws:$0",
+      "rex:session:s1",
+    ]) {
+      expect(parseHcWorkspaceTarget(bad), `workspace ${bad}`).toBeNull();
+      expect(parseHcWorkspaceId(bad), `workspaceId ${bad}`).toBeNull();
+    }
+
+    for (const bad of [
+      "",
+      "hc:",
+      "hc:t1",
+      "hc:homelab/t1",
+      "hc:ws:default",
+      "hc:homelab/ws:default",
+      "hc:/tab:default:main",
+      "hc:homelab/tab:",
+      "hc:homelab/tab:default:",
+      "hc:homelab/tab::main",
+      "hc:homelab/tab:a:b:c",
+      "hc:../tab:default:main",
+      "hc:-bad/tab:default:main",
+      "hc:a/b/tab:default:main",
+      "hc:homelab/tab:default:../x",
+      "tab:default:main",
+    ]) {
+      expect(parseHcTabTarget(bad), `tab ${bad}`).toBeNull();
+      expect(parseHcTabId(bad), `tabId ${bad}`).toBeNull();
+    }
+
+    expect(() => toHcWorkspaceId("default", "../bad")).toThrow("Invalid herdr-core machine");
+    expect(() => toHcTabId("default", "main", "-bad")).toThrow("Invalid herdr-core machine");
   });
 });
 
