@@ -1,5 +1,12 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/query-core";
+import { OVERVIEW_QUERY_KEY } from "../client/helpers.js";
+import {
+  acquireOverviewSubscription,
+  registerOverviewSubscriber,
+  resetOverviewSubscriptionState,
+} from "../client/overview-subscription.js";
 import { resetOverviewState } from "../client/overview-state.js";
 import {
   EMPTY_SECTIONS,
@@ -9,7 +16,7 @@ import {
   stabilizeSkewMs,
 } from "../client/ui/overview-stability.js";
 import { groupedSections, type FlatAgent, type OverviewSort, type PaneSection } from "../client/view.js";
-import { overviewAgentSchema, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
+import { muxOverviewOutputSchema, overviewAgentSchema, type MuxOverview, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import { act, findHost, renderTree, spyMemoComponent, type MountedTree } from "./support/react-test-harness.js";
 
 /**
@@ -236,6 +243,7 @@ beforeEach(() => {
 afterEach(() => {
   mountedTree?.unmount();
   mountedTree = null;
+  resetOverviewSubscriptionState();
   while (activeSpies.length > 0) activeSpies.pop()?.restore();
 });
 
@@ -575,5 +583,79 @@ describe("MuxOverviewScreen memo stability across polls (Issue #154 Sub-item 1)"
     expect(next[0]).not.toBe(base[0]);
     expect(next[0]!.newTarget).toEqual({ kind: "folder", folder: "/repo/alpha-moved", workspaceIds: [base[0]!.workspace.id] });
     expect(next[1]).toBe(base[1]);
+  });
+
+  it("causes zero WorkspaceSection and PaneRow re-renders on pushed subscription snapshots with unchanged rows and advancing serverNow (#194 P2)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE_TIME);
+    const queryClient = new QueryClient();
+    let emitSnapshot: ((snapshot: MuxOverview) => void) | null = null;
+    const unregister = registerOverviewSubscriber((_input, onEvent) => {
+      emitSnapshot = onEvent;
+      return Object.assign(() => {}, {
+        ready: Promise.resolve(),
+        release: async () => {},
+      });
+    });
+    const releaseSub = acquireOverviewSubscription(queryClient);
+
+    try {
+      const { render, rootRenderCount, sectionSpy, rowSpy, contentSpy } = await mountOverview();
+
+      const syncFromCache = () => {
+        const state = queryClient.getQueryState<MuxOverview>(OVERVIEW_QUERY_KEY);
+        mockOverviewState = {
+          query: {
+            data: state?.data as unknown as Record<string, unknown> | undefined,
+            error: null,
+            dataUpdatedAt: state?.dataUpdatedAt ?? 0,
+          },
+          refresh: stableRefresh,
+          refreshing: false,
+        };
+        render();
+      };
+
+      const pushSnapshot = (offsetMs: number, rawSkewMs: number, workspaces: OverviewWorkspace[]) => {
+        vi.setSystemTime(BASE_TIME + offsetMs);
+        const snap = muxOverviewOutputSchema.parse({
+          piEnabled: true,
+          connection: { status: "connected", version: "0.21.1" },
+          serverNow: new Date(BASE_TIME + offsetMs + rawSkewMs).toISOString(),
+          workspaces,
+          chatError: null,
+        });
+        emitSnapshot!(snap);
+        syncFromCache();
+      };
+
+      // Initial pushed snapshot.
+      pushSnapshot(0, 200, makeWorkspaces());
+      expect(sectionSpy.keys()).toEqual(["alpha", "beta"]);
+      expect(rowSpy.keys()).toEqual(["hc:t1", "hc:t2", "tmux:t3"]);
+
+      // Rapid pushed snapshots with identical rows and advancing serverNow (+small jitter): zero section/row re-renders!
+      pushSnapshot(500, 240, makeWorkspaces());
+      pushSnapshot(2_000, 180, makeWorkspaces());
+      pushSnapshot(5_000, 215, makeWorkspaces());
+
+      expect(rootRenderCount()).toBe(4);
+      for (const key of sectionSpy.keys()) expect(sectionSpy.count(key)).toBe(1);
+      for (const key of rowSpy.keys()) expect(rowSpy.count(key)).toBe(1);
+      for (const key of contentSpy.keys()) expect(contentSpy.count(key)).toBe(1);
+
+      // Pushed snapshot where only beta's pane updates status: only beta section and tmux:t3 re-render.
+      pushSnapshot(6_000, 220, makeWorkspaces({ b1: { status: "working" } }));
+      expect(sectionSpy.count("alpha")).toBe(1);
+      expect(sectionSpy.count("beta")).toBe(2);
+      expect(rowSpy.count("hc:t1")).toBe(1);
+      expect(rowSpy.count("hc:t2")).toBe(1);
+      expect(rowSpy.count("tmux:t3")).toBe(2);
+    } finally {
+      releaseSub();
+      unregister();
+      queryClient.clear();
+      vi.useRealTimers();
+    }
   });
 });

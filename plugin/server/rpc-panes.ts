@@ -57,9 +57,11 @@ export function registerDuplicatesArchiveRpc(server: Pick<PluginServerContext, "
     if (wanted.length === 0) return { skip: "none-left" as const, archived: [], failures: [] };
     // `async` turns a synchronous throw from ref()/archive() into that id's failure instead of rejecting the whole call.
     const results = await Promise.allSettled(wanted.map(async (id) => paseo.agents.ref(id).archive()));
+    const archived = wanted.filter((_id, index) => results[index]!.status === "fulfilled");
+    if (archived.length > 0) ctx.notifyOverviewDirty();
     return {
       skip: null,
-      archived: wanted.filter((_id, index) => results[index]!.status === "fulfilled"),
+      archived,
       failures: results.flatMap((result, index) => (result.status === "rejected" ? [{ id: wanted[index]!, error: errorMessage(result.reason) }] : [])),
     };
   });
@@ -115,7 +117,9 @@ export function registerAgentRestartRpc(server: Pick<PluginServerContext, "handl
     });
     restartInFlight.set(terminalId, run);
     try {
-      return await run;
+      const restarted = await run;
+      ctx.notifyOverviewDirty();
+      return restarted;
     } finally {
       if (restartInFlight.get(terminalId) === run) restartInFlight.delete(terminalId);
     }
@@ -141,14 +145,16 @@ export function registerWorkspaceCreateRpc(server: Pick<PluginServerContext, "ha
         ...(targetBackend ? { backend: targetBackend } : {}),
       }),
     );
+    const attachSpec = await attach.terminalAttachFor(
+      created.root_pane.terminal_id,
+      { workspaceId: created.workspace.workspace_id, tabId: created.tab.tab_id },
+      active.capabilities?.(created.root_pane.terminal_id),
+    );
+    ctx.notifyOverviewDirty();
     return {
       workspaceId: created.workspace.workspace_id, label: name, cwd: real,
       paneId: created.root_pane.pane_id, terminalId: created.root_pane.terminal_id,
-      attach: await attach.terminalAttachFor(
-        created.root_pane.terminal_id,
-        { workspaceId: created.workspace.workspace_id, tabId: created.tab.tab_id },
-        active.capabilities?.(created.root_pane.terminal_id),
-      ),
+      attach: attachSpec,
     };
   });
 }
@@ -160,17 +166,19 @@ export function registerPaneCreateRpc(server: Pick<PluginServerContext, "handle"
     const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
     // One new tab with one shell pane; no program is started in it. Without `cwd` the backend roots it in the workspace.
     const created = TabCreatedResultSchema.parse(await active.req("tab.create", { workspace_id: workspaceId, focus: false }));
+    const attachSpec = await attach.terminalAttachFor(
+      created.root_pane.terminal_id,
+      { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id },
+      active.capabilities?.(created.root_pane.terminal_id),
+    );
+    ctx.notifyOverviewDirty();
     return {
       workspaceId: created.tab.workspace_id,
       tabId: created.tab.tab_id,
       paneId: created.root_pane.pane_id,
       terminalId: created.root_pane.terminal_id,
       cwd: created.root_pane.cwd ?? created.root_pane.foreground_cwd ?? null,
-      attach: await attach.terminalAttachFor(
-        created.root_pane.terminal_id,
-        { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id },
-        active.capabilities?.(created.root_pane.terminal_id),
-      ),
+      attach: attachSpec,
     };
   });
 }
@@ -189,28 +197,32 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
 
     const archived: string[] = [];
     const archiveFailures: Array<{ id: string; error: string }> = [];
-    if (archiveChat === true) {
-      let chats: MuxChat[];
-      try {
-        chats = await muxChats(paseo, deps.harnesses);
-      } catch (error) {
-        archiveFailures.push({ id: terminalId, error: `Paseo's chat list is unavailable (${errorMessage(error)})` });
-        return { closed: true as const, archived, archiveFailures };
-      }
-      const ids = [...new Set(chats.filter((chat) => chat.terminalId === terminalId).map((chat) => chat.agentId))];
-      if (ids.length > 0) {
-        // `async` turns a synchronous throw from ref()/archive() into that id's failure instead of rejecting the whole call.
-        const results = await Promise.allSettled(ids.map(async (id) => paseo.agents.ref(id).archive()));
-        for (let i = 0; i < ids.length; i++) {
-          const res = results[i]!;
-          if (res.status === "fulfilled") {
-            archived.push(ids[i]!);
-          } else {
-            archiveFailures.push({ id: ids[i]!, error: errorMessage(res.reason) });
+    try {
+      if (archiveChat === true) {
+        let chats: MuxChat[];
+        try {
+          chats = await muxChats(paseo, deps.harnesses);
+        } catch (error) {
+          archiveFailures.push({ id: terminalId, error: `Paseo's chat list is unavailable (${errorMessage(error)})` });
+          return { closed: true as const, archived, archiveFailures };
+        }
+        const ids = [...new Set(chats.filter((chat) => chat.terminalId === terminalId).map((chat) => chat.agentId))];
+        if (ids.length > 0) {
+          // `async` turns a synchronous throw from ref()/archive() into that id's failure instead of rejecting the whole call.
+          const results = await Promise.allSettled(ids.map(async (id) => paseo.agents.ref(id).archive()));
+          for (let i = 0; i < ids.length; i++) {
+            const res = results[i]!;
+            if (res.status === "fulfilled") {
+              archived.push(ids[i]!);
+            } else {
+              archiveFailures.push({ id: ids[i]!, error: errorMessage(res.reason) });
+            }
           }
         }
       }
+      return { closed: true as const, archived, archiveFailures };
+    } finally {
+      ctx.notifyOverviewDirty();
     }
-    return { closed: true as const, archived, archiveFailures };
   });
 }

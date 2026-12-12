@@ -20,6 +20,7 @@ export function bothSucceeded(a: SucceededBackends, b: SucceededBackends): Succe
 export interface ActiveBackend {
   req: BackendRequestFn;
   capabilities?: (paneId?: string) => BackendCapabilities;
+  subscribe?: CompositeBackendClient["subscribe"];
   listAgents: () => Promise<{ agents: AgentInfo[]; succeededBackends: SucceededBackends }>;
   /** `pane.list` with the backends that answered it (otherwise a partial outage silently drops that backend's panes). */
   listPanes: () => Promise<{ panes: PaneInfo[]; succeededBackends: SucceededBackends }>;
@@ -72,6 +73,7 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
       const req = deps.backend.request;
       return {
         req,
+        ...(deps.backend.subscribe ? { subscribe: deps.backend.subscribe.bind(deps.backend) } : {}),
         listAgents: async () => ({ agents: await listPaneTargets(req), succeededBackends: "all" as const }),
         listPanes: async () => ({ panes: PaneListResultSchema.parse(await req("pane.list", {})).panes, succeededBackends: "all" as const }),
         version,
@@ -133,6 +135,7 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
     return {
       req: (method, params) => composite.request(method, params),
       capabilities: (paneId?: string) => composite.capabilities(paneId),
+      subscribe: (subscriptions, subOptions) => composite.subscribe(subscriptions, subOptions),
       listAgents: () => composite.listAgentsWithSources({}),
       listPanes: () => composite.listPanesWithSources({}),
       version: versionParts.join(" · ") || "available",

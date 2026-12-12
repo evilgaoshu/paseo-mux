@@ -16,6 +16,12 @@ export interface StatePoller {
    * so the overview already has first-sight stamps. Stops automatically once no overview arrives for `statePollLeaseMs`.
    */
   ensure(): Promise<void>;
+  /**
+   * Acquires a connection-bound polling lease (e.g. for an active `mux.overview.subscribe` stream).
+   * Keeps the sampling loop alive indefinitely until released; releasing the last lease immediately stops
+   * the loop and marks a stamp gap unless an unexpired unary `mux.overview` lease is still active.
+   */
+  acquireLease(): () => void;
   /** Whether the loop is currently running. */
   isPolling(): boolean;
   stop(): void;
@@ -31,6 +37,7 @@ export function createStatePoller({
   notifier,
   terminalIdToAgentId,
   isStopped,
+  onSampled,
 }: {
   deps: ManagementDeps;
   now: () => number;
@@ -41,7 +48,9 @@ export function createStatePoller({
   notifier: MuxNotifier;
   terminalIdToAgentId: ReadonlyMap<string, string>;
   isStopped: () => boolean;
+  onSampled?: () => void;
 }): StatePoller {
+  let lastSampleSignature: string | null = null;
   /** One sample of the backend/tmux agent list for the state-change stamps. Never starts the backend; a failed sample changes nothing. */
   const sampleStates = async (): Promise<void> => {
     try {
@@ -53,6 +62,7 @@ export function createStatePoller({
       // `pane.list` tells a pane `agent.list` left out (failed detection) from a closed one; without it nothing is pruned.
       const [{ agents, succeededBackends }, paneListing] = await Promise.all([listAgents(), listPanes().catch(() => null)]);
       const at = now();
+      let anyNewlyFinishedUnseen = false;
       for (const agent of agents) {
         stamper.observe(agent.terminal_id, agent.agent_status, agent.state_change_seq, at);
         if (agent.agent) {
@@ -69,6 +79,7 @@ export function createStatePoller({
             stateChangeSeq: agent.state_change_seq,
             observedAt: listedAt,
           });
+          if (newlyFinishedUnseen) anyNewlyFinishedUnseen = true;
           notifier.observePane({
             terminalId: agent.terminal_id,
             paneId: agent.pane_id,
@@ -89,11 +100,45 @@ export function createStatePoller({
         }
       }
       stamper.retain(new Set(agents.map((agent) => agent.terminal_id)));
+      let pruned = 0;
       if (paneListing) {
         const liveIdentities = livePaneIdentities(agents, paneListing.panes);
         const healthyBackends = bothSucceeded(succeededBackends, paneListing.succeededBackends);
-        finishedUnseen.prune(liveIdentities, healthyBackends);
+        pruned = finishedUnseen.prune(liveIdentities, healthyBackends);
         notifier.prune(liveIdentities, healthyBackends);
+      }
+      const agentSig = agents
+        .map((agent) => {
+          const ref = sessionRefOf(agent);
+          return [
+            agent.terminal_id,
+            agent.pane_id,
+            agent.agent ?? "",
+            agent.agent_status,
+            agent.state_change_seq,
+            agent.completion_seq ?? "",
+            ref ? `${ref.kind}:${ref.value}` : "",
+            agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? "",
+            agent.cwd ?? agent.foreground_cwd ?? "",
+          ].join("\0");
+        })
+        .sort()
+        .join("\n");
+      const paneSig = paneListing
+        ? paneListing.panes
+          .map((pane) => [pane.terminal_id, pane.pane_id, pane.tab_id, pane.workspace_id, pane.label ?? "", pane.number ?? ""].join("\0"))
+          .sort()
+          .join("\n")
+        : "no-panes";
+      const signature = `${agentSig}\u0001${paneSig}`;
+      const changed = lastSampleSignature !== null && signature !== lastSampleSignature;
+      lastSampleSignature = signature;
+      if (!isStopped() && (changed || pruned > 0 || anyNewlyFinishedUnseen)) {
+        try {
+          onSampled?.();
+        } catch {
+          // Never allow an observer hook error to disrupt state sampling.
+        }
       }
     } catch {
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.
@@ -102,22 +147,24 @@ export function createStatePoller({
   const statePollLeaseMs = Math.max(0, deps.statePollLeaseMs ?? DEFAULT_STATE_POLL_LEASE_MS);
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let lastOverviewAt: number | null = null;
+  let activeLeases = 0;
   let sampling = false;
   const stopStatePoll = (): void => {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = undefined;
+    lastSampleSignature = null;
   };
+  const isUnaryLeaseExpired = (): boolean =>
+    lastOverviewAt === null || now() - lastOverviewAt >= statePollLeaseMs;
   const isPollLeaseExpired = (): boolean =>
-    lastOverviewAt !== null && now() - lastOverviewAt >= statePollLeaseMs;
+    activeLeases === 0 && isUnaryLeaseExpired();
   const sampleOnce = async (): Promise<void> => {
     if (sampling) return;
     sampling = true;
     try { await sampleStates(); } finally { sampling = false; }
   };
-  const ensureStatePoll = async (): Promise<void> => {
-    if (!deps.statePollMs || isStopped()) return;
-    lastOverviewAt = now();
-    if (pollTimer) return;
+  const startPollTimer = (): void => {
+    if (!deps.statePollMs || isStopped() || pollTimer) return;
     pollTimer = setInterval(() => {
       if (isStopped() || isPollLeaseExpired()) {
         stopStatePoll();
@@ -128,11 +175,36 @@ export function createStatePoller({
       void sampleOnce();
     }, deps.statePollMs);
     pollTimer.unref?.();
+  };
+  const ensureStatePoll = async (): Promise<void> => {
+    if (!deps.statePollMs || isStopped()) return;
+    lastOverviewAt = now();
+    if (pollTimer) return;
+    startPollTimer();
     await sampleOnce();
+  };
+  const acquireLease = (): (() => void) => {
+    if (isStopped()) return () => {};
+    activeLeases += 1;
+    startPollTimer();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeLeases = Math.max(0, activeLeases - 1);
+      if (activeLeases === 0 && pollTimer && isUnaryLeaseExpired()) {
+        stopStatePoll();
+        stamper.markGap();
+      }
+    };
   };
   return {
     ensure: ensureStatePoll,
+    acquireLease,
     isPolling: () => Boolean(pollTimer),
-    stop: stopStatePoll,
+    stop: () => {
+      activeLeases = 0;
+      stopStatePoll();
+    },
   };
 }

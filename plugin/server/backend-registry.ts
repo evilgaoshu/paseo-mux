@@ -32,6 +32,7 @@ export interface BackendRegistryOptions {
   probes?: AgentProbeTable;
   debounceMs?: number;
   onInvalidate?: () => void;
+  onSettingsChange?: () => void;
   /** Optional factories for tests; default to the real driver constructors. */
   createHerdrCore?: (socketPath: string) => DisposableBackendClient;
   createRex?: (rexBin: string) => DisposableBackendClient;
@@ -57,6 +58,8 @@ export interface BackendRegistry {
   pin(client: PaneBackendClient): () => void;
   /** Subscribe to backend config invalidations (e.g. to reset management RPC composite/health caches). */
   onInvalidate(listener: () => void): () => void;
+  /** Subscribe to any reconciled settings change (including harness flags, default launch backend, and notifications). */
+  onSettingsChange(listener: () => void): () => void;
   /** Idempotent shutdown: clears timers, unsubscribes settings, and disposes all active & retired clients. */
   stop(): void;
 }
@@ -88,6 +91,11 @@ function normalizeBackendConfig(
 
 function sameBackendConfig(a: BackendConfigKey, b: BackendConfigKey): boolean {
   return a.mode === b.mode && a.hcKey === b.hcKey && a.rexKey === b.rexKey;
+}
+
+function serializeSettingsValues(values: MuxSettingsValues): string {
+  const entries = Object.entries(values).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
 }
 
 /**
@@ -134,6 +142,7 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingReconcileValues: MuxSettingsValues | null = null;
   let lastBackendConfig: BackendConfigKey | null = null;
+  let lastSettingsKey: string | null = null;
 
   let activeHc: ManagedClient | null = null;
   let activeRex: ManagedClient | null = null;
@@ -144,6 +153,8 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
   const compositeMembers = new WeakMap<PaneBackendClient, readonly ManagedClient[]>();
   const invalidationListeners = new Set<() => void>();
   if (options.onInvalidate) invalidationListeners.add(options.onInvalidate);
+  const settingsChangeListeners = new Set<() => void>();
+  if (options.onSettingsChange) settingsChangeListeners.add(options.onSettingsChange);
 
   let cachedComposite: {
     mode: BackendMode;
@@ -159,6 +170,16 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
         listener();
       } catch {
         // Never allow an invalidation listener error to abort settings reconciliation.
+      }
+    }
+  };
+
+  const notifySettingsChange = () => {
+    for (const listener of [...settingsChangeListeners]) {
+      try {
+        listener();
+      } catch {
+        // Never allow a settings-change listener error to abort settings reconciliation.
       }
     }
   };
@@ -191,6 +212,9 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
 
   const reconcile = (values: MuxSettingsValues): void => {
     if (stopped) return;
+    const nextSettingsKey = serializeSettingsValues(values);
+    const settingsChanged = lastSettingsKey !== null && lastSettingsKey !== nextSettingsKey;
+    lastSettingsKey = nextSettingsKey;
     const nextConfig = normalizeBackendConfig(values);
     const useHerdrCore = nextConfig.mode === "auto" || nextConfig.mode === "herdr-core";
     const useRex = nextConfig.mode === "auto" || nextConfig.mode === "rex";
@@ -236,6 +260,9 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
 
     if (invalidated) {
       notifyInvalidate();
+    }
+    if (settingsChanged || invalidated) {
+      notifySettingsChange();
     }
   };
 
@@ -479,6 +506,13 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     };
   };
 
+  const onSettingsChange = (listener: () => void): (() => void) => {
+    settingsChangeListeners.add(listener);
+    return () => {
+      settingsChangeListeners.delete(listener);
+    };
+  };
+
   const stop = (): void => {
     if (stopped) return;
     stopped = true;
@@ -500,6 +534,7 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     cachedComposite = null;
     notifyInvalidate();
     invalidationListeners.clear();
+    settingsChangeListeners.clear();
 
     const active = [activeHc, activeRex, activeTmux].filter((e): e is ManagedClient => e !== null);
     activeHc = null;
@@ -523,6 +558,7 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     getCompositeClient,
     pin,
     onInvalidate,
+    onSettingsChange,
     stop,
   };
 }

@@ -57,7 +57,7 @@ async function reloadCompanionTarget(
   }
 }
 
-export function registerCompanionRpc(server: Pick<PluginServerContext, "handle">, { deps, hostContext, backend }: ManagementContext): void {
+export function registerCompanionRpc(server: Pick<PluginServerContext, "handle">, { deps, hostContext, backend, notifyOverviewDirty }: ManagementContext): void {
   server.handle(muxCompanionRpc, async ({ action, target }) => {
     const adapter = deps.harnesses.find((candidate) => candidate.companionStatus && candidate.installCompanion);
     if (!adapter) throw new Error("No enabled agent uses an input companion.");
@@ -67,9 +67,11 @@ export function registerCompanionRpc(server: Pick<PluginServerContext, "handle">
       : await adapter.installCompanion!(ctx, { replace: action === "replace" });
     const base: MuxCompanionResult = status.path === undefined ? { state: status.state } : { state: status.state, path: status.path };
     if (action === "status" || !target || status.state !== "current") {
+      if (action !== "status") notifyOverviewDirty();
       return base;
     }
     const reload = await reloadCompanionTarget({ deps, backend }, adapter, target);
+    notifyOverviewDirty();
     return { ...base, reload };
   });
 }

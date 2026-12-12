@@ -63,7 +63,7 @@ describe("client contributions", () => {
           keybindings.push(entry);
           return () => {};
         }
-        if (method !== "workspaceLayout" && method !== "rpc") {
+        if (method !== "workspaceLayout" && method !== "rpc" && method !== "subscribe") {
           ids.push(
             method === "addTimelineRenderer"
               ? entry.kind ?? ""
@@ -154,6 +154,7 @@ describe("client contributions", () => {
       "addKeybinding",
       "addWorkspaceRowBadgeItem",
       "onNotificationOpen",
+      "subscribe",
     ]);
     const client = new Proxy({}, {
       get: (_target, method: string) => {
