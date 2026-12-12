@@ -468,6 +468,27 @@ describe("1. Companion 0-turn discovery & safety", () => {
         kind: "path",
         value: sessionFile,
       });
+
+      // Even after Turn 1 emits OSC 7577 `readLiveResume` with `kind: "id"`, the live companion
+      // `readPidSessionRef` (`kind: "path"`) MUST keep winning so `binding.sessionRef` never flips kind!
+      const withLiveResume = await resolveLayeredSessionRef({
+        agentKind: "pi",
+        argvSourcePrefix: c.argvSourcePrefix,
+        ...(c.pidSourcePrefix ? { pidSourcePrefix: c.pidSourcePrefix } : {}),
+        isLocal: true,
+        proc: piProcessInfo("p1", PID),
+        probes,
+        readLiveResume: async () => ({
+          kind: "ref",
+          info: { source: `${c.argvSourcePrefix}:pi`, agent: "pi", kind: "id", value: "0199-layer3" },
+        }),
+      });
+      expect(withLiveResume).toEqual({
+        source: c.expectedSource,
+        agent: "pi",
+        kind: "path",
+        value: sessionFile,
+      });
     }
   });
 });

@@ -36,6 +36,8 @@ export interface AgentProbeTable {
   mapAppHint(app: string | null | undefined): string | null;
   /** True when a probe entry for `kind` provides a local PID session reader. */
   hasPidSessionReader(kind: string): boolean;
+  /** True when a probe entry for `kind` provides a live typed `readPidSessionRef` reader (distinct from `readPidSessionId`). */
+  hasPidSessionRefReader?(kind: string): boolean;
   /** Choose the appropriate foreground PID from `proc` according to `kind`'s `pidStrategy`. */
   resolvePidForKind(kind: string, proc: PaneProcessInfo): number | null;
   /** Invoke `kind`'s local PID session reader, returning `null` if none is registered. */
@@ -75,6 +77,9 @@ export function createAgentProbeTable(entries: readonly AgentProcessProbe[]): Ag
     hasPidSessionReader(kind: string): boolean {
       const entry = byKind.get(kind);
       return typeof entry?.readPidSessionRef === "function" || typeof entry?.readPidSessionId === "function";
+    },
+    hasPidSessionRefReader(kind: string): boolean {
+      return typeof byKind.get(kind)?.readPidSessionRef === "function";
     },
     resolvePidForKind(kind: string, proc: PaneProcessInfo): number | null {
       const entry = byKind.get(kind);
