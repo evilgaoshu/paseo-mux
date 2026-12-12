@@ -5,6 +5,7 @@ import {
   type BackendParams,
   type BackendResults,
   type GuardedSendKeysOptions,
+  type InterruptPaneOptions,
   type PaneBackend,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
@@ -18,6 +19,7 @@ import type {
   AgentPromptedResult,
   GuardedSendKeysResult,
   IntegrationListResult,
+  PaneInterruptResult,
   PaneListResult,
   PaneProcessIdentityResult,
   PaneProcessInfoResult,
@@ -124,6 +126,7 @@ export class HerdrCoreClient implements PaneBackend {
     this.rpc = new HerdrCoreRpc({ socketPath: config.socketPath, maxBufferBytes: config.maxBufferBytes, scope: this.scope });
     this.snapshots = new HerdrCoreSnapshots({ config, rpc: this.rpc, addresses: this.addresses });
     this.observer = new HerdrCoreObserver({ config, scope: this.scope, snapshots: this.snapshots, addresses: this.addresses });
+    this.snapshots.setEnsureDocSubscription(() => this.observer.ensureMuxAppDocSubscription());
     this.agents = new HerdrCoreAgents({ config, rpc: this.rpc, snapshots: this.snapshots, addresses: this.addresses });
   }
 
@@ -135,6 +138,7 @@ export class HerdrCoreClient implements PaneBackend {
       terminalAttach: true,
       // `terminal.read` returns plain text without ANSI styling (#140), so herdr-core keeps its non-ANSI `agent.prompt` path.
       ansiScreenRead: false,
+      nativeInterrupt: true,
     };
   }
 
@@ -145,8 +149,8 @@ export class HerdrCoreClient implements PaneBackend {
     this.scope.dispose(disposeError);
     this.rpc.closeConnection(disposeError);
     this.observer.dispose();
-    // Drop cached snapshots; the generation bump keeps a fetch already in flight from caching its result.
-    this.snapshots.invalidate();
+    // Drop cached snapshots and spaces; the generation bump keeps a fetch already in flight from caching its result.
+    this.snapshots.invalidateAll();
     this.addresses.clear();
   }
 
@@ -283,6 +287,10 @@ export class HerdrCoreClient implements PaneBackend {
 
   paneSendKeys(paneId: string, keys: readonly string[], options: RequestOptions = {}): Promise<{ type: "ok" }> {
     return this.agents.paneSendKeys(paneId, keys, options);
+  }
+
+  interruptPane(paneId: string, options: InterruptPaneOptions = {}): Promise<PaneInterruptResult> {
+    return this.agents.interruptPane(paneId, options);
   }
 
   guardedSendKeys(

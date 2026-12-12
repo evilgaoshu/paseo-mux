@@ -284,6 +284,7 @@ const NONE_CAPABILITIES: BackendCapabilities = {
   guardedWrite: "none",
   terminalAttach: false,
   ansiScreenRead: false,
+  nativeInterrupt: false,
 };
 
 const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
@@ -299,6 +300,7 @@ function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
     guardedWrite: "best-effort",
     terminalAttach: slot !== "rex",
     ansiScreenRead: slot !== "herdr-core",
+    nativeInterrupt: slot === "herdr-core",
   };
 }
 
@@ -374,6 +376,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       guardedWrite,
       terminalAttach: all.some((c) => c.terminalAttach),
       ansiScreenRead: all.some((c) => c.ansiScreenRead),
+      nativeInterrupt: all.some((c) => Boolean(c.nativeInterrupt)),
     };
   }
 

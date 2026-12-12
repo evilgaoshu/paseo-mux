@@ -11,6 +11,7 @@ import { hashGuardedScreen } from "./backend/guarded-write.js";
 import {
   AgentPromptedResultSchema,
   GuardedSendKeysResultSchema,
+  PaneInterruptResultSchema,
   PaneReadResultSchema,
   type AgentSessionRef,
 } from "./backend/protocol.js";
@@ -901,6 +902,53 @@ export class PromptController {
         } });
         done();
         return;
+      }
+      if (session.deps.capabilities?.(agent.pane_id)?.nativeInterrupt) {
+        const expectedPid = state.binding.occupant?.pid ?? state.process?.foreground_process_group_id ?? undefined;
+        let nativeSupported = true;
+        let rawResult: unknown;
+        try {
+          rawResult = await session.deps.request(
+            "pane.interrupt",
+            {
+              pane_id: agent.pane_id,
+              ...(typeof expectedPid === "number" && Number.isFinite(expectedPid) && expectedPid > 0
+                ? { expected_pid: expectedPid }
+                : {}),
+            },
+            { signal: session.signal },
+          );
+        } catch (error) {
+          if (error instanceof BackendError && error.code === "unknown_method") {
+            nativeSupported = false;
+          } else {
+            throw error;
+          }
+        }
+        if (nativeSupported) {
+          if (!session.current(generation)) return;
+          const parsed = PaneInterruptResultSchema.safeParse(rawResult);
+          if (!parsed.success) {
+            session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+              id: "interrupt-failed", severity: "error", title: "Interrupt could not be confirmed",
+              description: "The backend interrupt response could not be confirmed; check the attached terminal.",
+            } });
+            state.tracker.interruptRequested();
+          } else if (parsed.data.outcome === "still_working") {
+            session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+              id: "interrupt-pending", severity: "warning", title: "Interrupt has not ended the turn",
+              description: `Sent ${parsed.data.key || "interrupt"}, but the agent is still working; check the attached terminal.`,
+            } });
+            state.tracker.interruptRequested({ noticed: true });
+          } else {
+            state.tracker.interruptRequested();
+            if (parsed.data.outcome === "stopped" || parsed.data.outcome === "exited") {
+              void session.live.reconcile();
+            }
+          }
+          done();
+          return;
+        }
       }
       await session.deps.request("pane.send_keys", { pane_id: agent.pane_id, keys: [...keys] }, { signal: session.signal });
       if (!session.current(generation)) return;

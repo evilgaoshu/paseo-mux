@@ -118,6 +118,7 @@ const SAMPLE_RESULTS: BackendResults = {
   },
   "pane.read": { type: "pane_read", read: { pane_id: "tmux:%1", text: "$ " } },
   "pane.send_keys": { type: "ok" },
+  "pane.interrupt": { type: "pane_interrupted", key: "esc", outcome: "stopped" },
   "pane.guarded_send_keys": { type: "ok", mode: "best-effort" },
   "pane.send_text": { type: "ok" },
   "agent.list": { type: "agent_list", agents: [SAMPLE_AGENT] },

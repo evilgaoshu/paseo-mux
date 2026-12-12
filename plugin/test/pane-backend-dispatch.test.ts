@@ -51,15 +51,27 @@ describe("dispatchBackendRequest", () => {
     expect(b.inspectProcessIdentity).toHaveBeenLastCalledWith("tmux:%1", {}, true);
   });
 
-  it("rejects unknown methods and pane.close on backends without it", async () => {
+  it("rejects unknown methods and optional pane.close / pane.interrupt on backends without them", async () => {
     await expect(dispatchBackendRequest(backend(), "tmux", "pane.zoom" as BackendMethod)).rejects.toMatchObject({
       name: "BackendError",
       code: "unknown_method",
       message: "tmux backend does not implement method: pane.zoom",
     });
     await expect(dispatchBackendRequest(backend(), "tmux", "pane.close", { pane_id: "x" })).rejects.toMatchObject({ code: "unknown_method" });
+    await expect(dispatchBackendRequest(backend(), "tmux", "pane.interrupt", { pane_id: "x" })).rejects.toMatchObject({ code: "unknown_method" });
     const closable = backend({ closePane: vi.fn(async () => ({ type: "ok" as const })) });
     await dispatchBackendRequest(closable, "Rex", "pane.close", { pane_id: "rex:b1" });
     expect(closable.closePane).toHaveBeenCalledWith("rex:b1", {});
+    const interruptible = backend({
+      interruptPane: vi.fn(async () => ({ type: "pane_interrupted" as const, key: "esc", outcome: "stopped" as const })),
+    });
+    await expect(
+      dispatchBackendRequest(interruptible, "herdr-core", "pane.interrupt", {
+        pane_id: "hc:t7",
+        expected_pid: 4242,
+        timeout_ms: 2500,
+      }),
+    ).resolves.toEqual({ type: "pane_interrupted", key: "esc", outcome: "stopped" });
+    expect(interruptible.interruptPane).toHaveBeenCalledWith("hc:t7", { expectedPid: 4242, timeoutMs: 2500 });
   });
 });

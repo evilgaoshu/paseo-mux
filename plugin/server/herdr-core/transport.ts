@@ -9,6 +9,12 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 export const HC_ABORT_MESSAGE = "herdr-core request aborted";
 export const PROMPT_REQUEST_TIMEOUT_MS = 15000;
 /**
+ * Default watch window (ms) passed to `herdr-core` `terminal.interrupt` (`timeout` in seconds).
+ * Kept shorter than `TurnTracker`'s 10s `interruptPendingMs` so stubborn programs do not stall
+ * the fast RPC lane or Stop button response for 10s, while still observing prompt stops cleanly.
+ */
+export const DEFAULT_HC_INTERRUPT_TIMEOUT_MS = 3000;
+/**
  * Dedicated timeout (ms) for `herdr-core` `terminal.send` RPCs (`agentPrompt` and `startAgent`).
  * Must exceed `herdr-core`'s 60s `draft_wait` plus its `SendResult.started` observation window
  * so a delayed send does not time out client-side and surface as `delivery_uncertain`.

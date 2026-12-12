@@ -54,8 +54,12 @@ export class HerdrCoreSnapshots {
   private readonly rpc: HerdrCoreRpc;
   private readonly addresses: HcAddressState;
   private readonly snapshotCache: SnapshotCache<HerdrCoreSnapshot>;
-  private spacesCache: { spaces: HcSpaceDoc[]; fetchedAt: number } | null = null;
+  private spacesCache: { spaces: HcSpaceDoc[]; version: number | null; fetchedAt: number } | null = null;
+  private spacesGeneration = 0;
   private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
+  private spacesRpcInFlight = false;
+  private docSubActive = false;
+  private ensureDocSubscription: (() => Promise<void>) | null = null;
 
   constructor(deps: { config: HerdrCoreConfig; rpc: HerdrCoreRpc; addresses: HcAddressState }) {
     this.config = deps.config;
@@ -68,11 +72,63 @@ export class HerdrCoreSnapshots {
     });
   }
 
-  /** Drops the cached snapshot and spaces; the generation bump keeps a fetch already in flight from caching its result. */
+  /** Wire the lazy dedicated `events.subscribe({ docs: ["mux-app"] })` starter owned by `HerdrCoreObserver`. */
+  setEnsureDocSubscription(fn: () => Promise<void>): void {
+    this.ensureDocSubscription = fn;
+  }
+
+  /**
+   * Drops the cached terminal snapshot. When the dedicated `mux-app` document subscription is active,
+   * `spacesCache` stays valid across terminal events/mutations and is invalidated only by doc events,
+   * `missed` notifications, or subscription disconnects.
+   */
   invalidate(): void {
     this.snapshotCache.invalidate();
+    if (!this.docSubActive) {
+      this.invalidateSpaces();
+    }
+  }
+
+  /** Drops both terminal snapshot and `mux-app` spaces caches (used on client dispose). */
+  invalidateAll(): void {
+    this.snapshotCache.invalidate();
+    this.docSubActive = false;
+    this.invalidateSpaces();
+  }
+
+  /** Drops the cached `mux-app` spaces document; bumps `spacesGeneration` so an in-flight fetch cannot cache stale data. */
+  invalidateSpaces(): void {
+    this.spacesGeneration++;
     this.spacesCache = null;
     this.spacesInFlight = null;
+  }
+
+  /** Track whether the dedicated `events.subscribe({ docs: ["mux-app"] })` stream is live. */
+  setMuxAppDocSubscriptionActive(active: boolean): void {
+    this.docSubActive = active;
+    if (!active) {
+      this.invalidateSpaces();
+      return;
+    }
+    // If spaces were fetched (or a `doc.get` RPC was already in flight) before the doc subscription became
+    // active (e.g. initial handshake lag or reconnect), invalidate once so missed updates cannot stay cached.
+    if (this.spacesCache !== null || this.spacesRpcInFlight) {
+      this.invalidateSpaces();
+    }
+  }
+
+  /** Handle a `doc` change event for `mux-app` from the dedicated doc subscription. */
+  onMuxAppDocChanged(version: number | null): void {
+    if (
+      version !== null &&
+      this.spacesCache &&
+      this.spacesCache.version !== null &&
+      version <= this.spacesCache.version &&
+      !this.spacesRpcInFlight
+    ) {
+      return;
+    }
+    this.invalidateSpaces();
   }
 
   /** Return the cached snapshot if still within TTL, else `null`. */
@@ -479,23 +535,37 @@ export class HerdrCoreSnapshots {
       throw new BackendError("aborted", "herdr-core request aborted");
     }
     if (this.config.snapshotCacheTtlMs > 0 && this.spacesCache) {
+      if (this.docSubActive) return this.spacesCache.spaces;
       const age = this.config.now() - this.spacesCache.fetchedAt;
       if (age >= 0 && age < this.config.snapshotCacheTtlMs) return this.spacesCache.spaces;
     }
     if (this.spacesInFlight) {
       return raceAbort(this.spacesInFlight, options.signal, HC_ABORT_MESSAGE);
     }
-    const generation = this.snapshotCache.generation;
     const created = (async (): Promise<HcSpaceDoc[]> => {
       try {
-        const res = (await this.rpc.rpcCall(
-          "doc.get",
-          { name: "mux-app" },
-          DEFAULT_REQUEST_TIMEOUT_MS,
-        )) as { value?: { spaces?: HcSpaceDoc[] } | null };
+        if (this.config.snapshotCacheTtlMs > 0 && this.ensureDocSubscription) {
+          await this.ensureDocSubscription();
+        }
+        const generation = this.spacesGeneration;
+        this.spacesRpcInFlight = true;
+        let res: { value?: { spaces?: HcSpaceDoc[] } | null; version?: unknown };
+        try {
+          res = (await this.rpc.rpcCall(
+            "doc.get",
+            { name: "mux-app" },
+            DEFAULT_REQUEST_TIMEOUT_MS,
+          )) as { value?: { spaces?: HcSpaceDoc[] } | null; version?: unknown };
+        } finally {
+          this.spacesRpcInFlight = false;
+        }
         const spaces = Array.isArray(res?.value?.spaces) ? res.value.spaces : [];
-        if (this.config.snapshotCacheTtlMs > 0 && this.snapshotCache.generation === generation) {
-          this.spacesCache = { spaces, fetchedAt: this.config.now() };
+        const version =
+          typeof res?.version === "number" && Number.isSafeInteger(res.version) && res.version >= 0
+            ? res.version
+            : null;
+        if (this.config.snapshotCacheTtlMs > 0 && this.spacesGeneration === generation) {
+          this.spacesCache = { spaces, version, fetchedAt: this.config.now() };
         }
         return spaces;
       } catch {
