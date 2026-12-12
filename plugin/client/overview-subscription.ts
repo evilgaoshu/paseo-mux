@@ -2,7 +2,12 @@ import { useEffect, useState } from "react";
 import type { PluginSubscribeOptions, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
 import type { MuxOverview } from "../shared/rpc.js";
 import { OVERVIEW_QUERY_KEY } from "./helpers.js";
-import { getClientSubscriptionId, isUnsupportedSubscriptionError } from "./subscription-support.js";
+import {
+  getClientSubscriptionId,
+  isUnsupportedSubscriptionError,
+  safeCloseSubscriptionHandle,
+  SUBSCRIPTION_RETRY_DELAYS_MS,
+} from "./subscription-support.js";
 
 export type OverviewSubscriptionStatus = "unsupported" | "idle" | "connecting" | "live" | "fallback";
 
@@ -24,7 +29,11 @@ export interface OverviewQueryCacheWriter {
 }
 
 /** Exponential reconnect delays after transient subscription failures/closes while consumers remain active. */
-export const OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS = [5_000, 15_000, 30_000] as const;
+export const OVERVIEW_SUBSCRIPTION_RETRY_DELAYS_MS = SUBSCRIPTION_RETRY_DELAYS_MS;
+/** Bounded timeout (ms) waiting for `handle.ready` to settle on a newly opened overview subscription. */
+export const OVERVIEW_SUBSCRIPTION_READY_TIMEOUT_MS = 10_000;
+/** Bounded timeout (ms) waiting for the first valid `MuxOverview` frame after `handle.ready` resolves. */
+export const OVERVIEW_SUBSCRIPTION_FIRST_FRAME_TIMEOUT_MS = 10_000;
 
 let subscriber: OverviewSubscribeFn | null = null;
 let permanentlyUnsupported = false;
@@ -33,9 +42,22 @@ let activeConsumers = 0;
 let activeHandle: PluginSubscriptionHandle | null = null;
 let activeGeneration = 0;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let readyTimer: ReturnType<typeof setTimeout> | null = null;
+let firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
 let retryAttempt = 0;
 const activeWriters = new Set<OverviewQueryCacheWriter>();
 const statusListeners = new Set<(next: OverviewSubscriptionStatus) => void>();
+
+function isValidOverviewSnapshot(value: unknown): value is MuxOverview {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as { connection?: unknown; workspaces?: unknown };
+  if (!candidate.connection || typeof candidate.connection !== "object" || Array.isArray(candidate.connection)) {
+    return false;
+  }
+  const connStatus = (candidate.connection as { status?: unknown }).status;
+  if (connStatus !== "connected" && connStatus !== "unavailable") return false;
+  return Array.isArray(candidate.workspaces);
+}
 
 function writeOverviewSnapshot(snapshot: MuxOverview): void {
   const seenTargets = new Set<unknown>();
@@ -65,17 +87,31 @@ function clearRetryTimer(): void {
   }
 }
 
+function clearReadyTimer(): void {
+  if (readyTimer !== null) {
+    clearTimeout(readyTimer);
+    readyTimer = null;
+  }
+}
+
+function clearFirstFrameTimer(): void {
+  if (firstFrameTimer !== null) {
+    clearTimeout(firstFrameTimer);
+    firstFrameTimer = null;
+  }
+}
+
+function clearConnectionTimers(): void {
+  clearReadyTimer();
+  clearFirstFrameTimer();
+}
+
 function closeActiveHandle(): void {
   activeGeneration += 1;
+  clearConnectionTimers();
   const handle = activeHandle;
   activeHandle = null;
-  if (handle) {
-    try {
-      handle();
-    } catch {
-      // Ignore teardown errors from host subscriptions.
-    }
-  }
+  safeCloseSubscriptionHandle(handle);
 }
 
 function scheduleRetry(): void {
@@ -89,7 +125,8 @@ function scheduleRetry(): void {
   retryTimer = setTimeout(() => {
     retryTimer = null;
     if (activeConsumers > 0 && subscriber && !permanentlyUnsupported && !activeHandle) {
-      openSubscription();
+      // Keep status in `"fallback"` while retrying so `useQuery.enabled` never oscillates and breaks polling backoff.
+      openSubscription({ preserveFallback: true });
     }
   }, delay);
 }
@@ -97,15 +134,10 @@ function scheduleRetry(): void {
 function handleSubscriptionFailure(gen: number, error: unknown): void {
   if (gen !== activeGeneration) return;
   activeGeneration += 1;
+  clearConnectionTimers();
   const handle = activeHandle;
   activeHandle = null;
-  if (handle) {
-    try {
-      handle();
-    } catch {
-      // Ignore teardown errors from host subscriptions.
-    }
-  }
+  safeCloseSubscriptionHandle(handle);
   if (isUnsupportedSubscriptionError(error)) {
     permanentlyUnsupported = true;
     clearRetryTimer();
@@ -118,7 +150,7 @@ function handleSubscriptionFailure(gen: number, error: unknown): void {
   }
 }
 
-function openSubscription(): void {
+function openSubscription(options: { preserveFallback?: boolean } = {}): void {
   if (!subscriber) {
     setStatus("unsupported");
     return;
@@ -132,14 +164,32 @@ function openSubscription(): void {
   clearRetryTimer();
   closeActiveHandle();
   const gen = ++activeGeneration;
-  setStatus("connecting");
+  if (!(options.preserveFallback && status === "fallback")) {
+    setStatus("connecting");
+  }
+
+  let readySettled = false;
+  let receivedValidFrame = false;
+
+  readyTimer = setTimeout(() => {
+    readyTimer = null;
+    if (gen !== activeGeneration || readySettled || receivedValidFrame) return;
+    handleSubscriptionFailure(gen, new Error("Overview subscription ready timed out"));
+  }, OVERVIEW_SUBSCRIPTION_READY_TIMEOUT_MS);
 
   try {
     const handle = subscriber(
       { clientId: getClientSubscriptionId() },
       (snapshot) => {
         if (gen !== activeGeneration) return;
+        if (!isValidOverviewSnapshot(snapshot)) return;
         writeOverviewSnapshot(snapshot);
+        if (!receivedValidFrame) {
+          receivedValidFrame = true;
+          clearConnectionTimers();
+          retryAttempt = 0;
+          setStatus("live");
+        }
       },
       {
         onClosed: (closed) => {
@@ -149,19 +199,22 @@ function openSubscription(): void {
     );
     if (gen !== activeGeneration) {
       // Already closed or superseded synchronously inside subscribe().
-      try {
-        handle();
-      } catch {
-        // Ignore teardown errors.
-      }
+      safeCloseSubscriptionHandle(handle);
       return;
     }
     activeHandle = handle;
     void Promise.resolve(handle.ready).then(
       () => {
         if (gen !== activeGeneration) return;
-        retryAttempt = 0;
-        setStatus("live");
+        readySettled = true;
+        clearReadyTimer();
+        if (receivedValidFrame) return;
+        // Stay in `"connecting"` / `"fallback"` until valid overview data arrives; abandon half-open streams on timeout.
+        firstFrameTimer = setTimeout(() => {
+          firstFrameTimer = null;
+          if (gen !== activeGeneration || receivedValidFrame) return;
+          handleSubscriptionFailure(gen, new Error("Overview subscription initial snapshot timed out"));
+        }, OVERVIEW_SUBSCRIPTION_FIRST_FRAME_TIMEOUT_MS);
       },
       (error) => {
         handleSubscriptionFailure(gen, error);

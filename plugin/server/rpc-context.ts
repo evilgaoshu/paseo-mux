@@ -44,7 +44,7 @@ export interface ManagementDeps {
   hcAttachArgs?(terminalId: string): string[];
   /** Optional `rex` backend client or lazy factory; when supplied, `auto`/`rex` modes include it. */
   rexClient?: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null);
-  /** Optional override for resolving the `rex` binary path (used by attach hints and Settings). */
+  /** Absolute path of the `rex` CLI (including standard install locations), or null. Defaults to a PATH lookup when `rexClient` is configured. */
   findRex?(rexBin?: string): Promise<string | null>;
   /** Safe argv builder for focusing a Rex block (`rex <args...>`). */
   rexFocusArgs?(terminalId: string, sessionId?: string): string[];
@@ -122,8 +122,10 @@ export interface ManagementDeps {
   reconnectLastAttempt?: Map<string, number>;
   /** Coalesce window (ms) for `mux.overview.subscribe` pushes. Defaults to `DEFAULT_OVERVIEW_PUSH_COALESCE_MS` (250ms). */
   overviewPushCoalesceMs?: number;
-  /** Periodic full-snapshot safety-net interval (ms) for `mux.overview.subscribe`. Defaults to `DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS` (30s). */
+  /** Periodic reconciliation interval (ms) for `mux.overview.subscribe` (only pushes when semantic state changed). Defaults to `DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS` (30s). */
   overviewSafetySnapshotMs?: number;
+  /** Consecutive overview build failures before closing active `mux.overview.subscribe` streams with an error. Defaults to `DEFAULT_MAX_OVERVIEW_BUILD_FAILURES` (4). */
+  maxOverviewBuildFailures?: number;
   /** Maximum concurrent `mux.overview.subscribe` subscriptions globally. Defaults to `MAX_OVERVIEW_SUBSCRIPTIONS` (32). */
   maxOverviewSubscriptions?: number;
   /** Maximum concurrent `mux.overview.subscribe` subscriptions per client. Defaults to `MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT` (4). */

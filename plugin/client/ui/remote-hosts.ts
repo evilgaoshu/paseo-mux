@@ -3,8 +3,19 @@ import * as pluginClient from "@getpaseo/plugin/client";
 import * as reactQuery from "@tanstack/react-query";
 import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
 import { MUX_METADATA_KEY } from "../../shared/contracts.js";
-import { agentActivityMs, summarizeRemoteMuxProviders, unwrapAgentEntry, type RemoteMuxProviderSummary, type RemoteProviderEntry } from "../../shared/remote.js";
+import {
+  agentActivityMs,
+  filterAliasTargetHosts,
+  normalizeRemoteHostAliases,
+  summarizeRemoteMuxProviders,
+  unwrapAgentEntry,
+  validateRemoteHostAlias,
+  type RemoteHostAliases,
+  type RemoteMuxProviderSummary,
+  type RemoteProviderEntry,
+} from "../../shared/remote.js";
 import type { BackendKind, OverviewWorkspace } from "../../shared/rpc.js";
+import { muxSettings } from "../../shared/settings.js";
 import { remotePollServerIds, type BackendFilter, type HostFilter } from "../view.js";
 import {
   errorMessage,
@@ -23,7 +34,7 @@ import {
   type RemoteHostSummary,
   type RemoteHostTargetState,
 } from "../helpers.js";
-import { setLocalHostId, syncRemoteHostMappings } from "../cross-host-viewer.js";
+import { setLocalHostId, syncRemoteHostAliases, syncRemoteHostMappings } from "../cross-host-viewer.js";
 import {
   OVERVIEW_RETRY_COUNT,
   overviewRefetchInterval,
@@ -94,6 +105,20 @@ export interface RemoteHostsState {
     harness: string,
     sessionRef?: RemoteBoundChat["sessionRef"],
   ) => void;
+  /** Non-self configured Paseo hosts available as explicit alias targets. */
+  readonly availableHosts?: readonly RemoteHostSummary[];
+  /** Saved `machine -> serverId` aliases from host-scoped Mux settings. */
+  readonly aliases?: RemoteHostAliases;
+  /** Whether alias edits can be saved right now (`useSettings(muxSettings)` is ready). */
+  readonly canEditAliases?: boolean;
+  /** Whether an alias settings write is currently in flight. */
+  readonly savingAliases?: boolean;
+  /** Last settings save error while editing remote host aliases. */
+  readonly aliasSaveError?: string | null;
+  /** Save an explicit `machine -> serverId` alias; rejects self-host or unknown hosts. */
+  readonly setAlias?: (machine: string, serverId: string) => Promise<boolean>;
+  /** Remove a saved alias for `machine`. */
+  readonly removeAlias?: (machine: string) => Promise<boolean>;
 }
 
 export const REMOTE_HOST_QUERY_KEY_PREFIX = ["mux", "remote-host"] as const;
@@ -110,6 +135,7 @@ const REMOTE_HOST_MAX_PAGES = 50;
 const EMPTY_STRINGS: readonly string[] = [];
 const EMPTY_MACHINE_BACKENDS: ReadonlyMap<string, ReadonlySet<BackendKind>> = new Map();
 const EMPTY_HOSTS: readonly RemoteHostSummary[] = [];
+const EMPTY_ALIASES: RemoteHostAliases = {};
 const EMPTY_BY_MACHINE: ReadonlyMap<string, RemoteMachineStatus> = new Map();
 const EMPTY_QUERY_RESULTS: readonly UseQueryResult<RemoteHostProbeData>[] = [];
 
@@ -199,8 +225,25 @@ function createSafeQueriesHook() {
   };
 }
 
+type MuxSettingsState = pluginClient.SettingsState<typeof muxSettings.schema>;
+
+function createSafeSettingsHook() {
+  return (): MuxSettingsState | null => {
+    try {
+      const settingsFn = (pluginClient as Record<string, unknown>).useSettings;
+      if (typeof settingsFn === "function") {
+        return (settingsFn as typeof pluginClient.useSettings)(muxSettings);
+      }
+    } catch {
+      // Older Paseo client or unit-test mock without `useSettings`.
+    }
+    return null;
+  };
+}
+
 const useSafeSdkHosts = createSafeSdkHostsHook();
 const useSafeQueries = createSafeQueriesHook();
+const useSafeSettings = createSafeSettingsHook();
 
 function isFrozenMuxMetadata(metadata: RemoteAgentSnapshot["metadata"]): boolean {
   if (!metadata || typeof metadata !== "object") return false;
@@ -402,6 +445,29 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+function sameHostSummaryArray(a: readonly RemoteHostSummary[], b: readonly RemoteHostSummary[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ha = a[i]!;
+    const hb = b[i]!;
+    if (ha.serverId !== hb.serverId || ha.label !== hb.label || ha.status !== hb.status) return false;
+  }
+  return true;
+}
+
+function sameAliasesMap(a: RemoteHostAliases, b: RemoteHostAliases): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i]!;
+    if (key !== keysB[i] || a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
 function sameRemoteHostResolution(a: RemoteHostResolution | undefined, b: RemoteHostResolution | undefined): boolean {
   if (a === b) return true;
   if (!a || !b || a.status !== b.status) return false;
@@ -551,6 +617,7 @@ export function useRemoteHosts(
   const activePolling = foreground && attended;
   const queryClient = useQueryClient();
   const { supported: hasHostsSdk, hosts } = useSafeSdkHosts();
+  const settings = useSafeSettings();
   const supported = hasHostsSdk && hasUseQueriesFn();
 
   const [missingPluginAt, setMissingPluginAt] = useState<ReadonlyMap<string, MissingPluginMark>>(() => new Map());
@@ -562,12 +629,43 @@ export function useRemoteHosts(
     machines: EMPTY_STRINGS,
     backendsByMachine: EMPTY_MACHINE_BACKENDS,
   });
+  const prevAvailableHostsRef = useRef<readonly RemoteHostSummary[]>(EMPTY_HOSTS);
+  const prevAliasesRef = useRef<RemoteHostAliases>(EMPTY_ALIASES);
   const prevMatchedServerIdsRef = useRef<readonly string[]>(EMPTY_STRINGS);
   const prevResolutionsRef = useRef<{
     readonly byMachine: ReadonlyMap<string, RemoteHostResolution>;
     readonly matchedServerIds: readonly string[];
   }>({ byMachine: new Map(), matchedServerIds: EMPTY_STRINGS });
   const prevByMachineRef = useRef<ReadonlyMap<string, RemoteMachineStatus>>(EMPTY_BY_MACHINE);
+  const settingsRef = useRef<MuxSettingsState | null>(settings);
+  settingsRef.current = settings;
+
+  const availableHosts = useMemo(() => {
+    if (!supported) return EMPTY_HOSTS;
+    const next = filterAliasTargetHosts(hosts, normalizedCurrentServerId);
+    if (sameHostSummaryArray(prevAvailableHostsRef.current, next)) {
+      return prevAvailableHostsRef.current;
+    }
+    prevAvailableHostsRef.current = next;
+    return next;
+  }, [supported, hosts, normalizedCurrentServerId]);
+  const availableHostsRef = useRef<readonly RemoteHostSummary[]>(availableHosts);
+  availableHostsRef.current = availableHosts;
+
+  const settingsReady = settings?.status === "ready";
+  const rawAliases = settingsReady ? settings.values.remoteHostAliases : undefined;
+  const aliases = useMemo(() => {
+    const next = normalizeRemoteHostAliases(rawAliases);
+    if (sameAliasesMap(prevAliasesRef.current, next)) {
+      return prevAliasesRef.current;
+    }
+    prevAliasesRef.current = next;
+    return next;
+  }, [rawAliases]);
+
+  useEffect(() => {
+    if (settingsReady) syncRemoteHostAliases(aliases);
+  }, [settingsReady, aliases]);
 
   const collected = useMemo(() => {
     const next = collectRemoteMachines(workspaces);
@@ -588,7 +686,7 @@ export function useRemoteHosts(
     const seenServerIds = new Set<string>();
     if (supported) {
       for (const machine of machines) {
-        const resolved = resolveRemoteHost(machine, hosts, normalizedCurrentServerId);
+        const resolved = resolveRemoteHost(machine, hosts, normalizedCurrentServerId, aliases);
         byMachine.set(machine, resolved);
         if (resolved.status === "matched" && !seenServerIds.has(resolved.host.serverId)) {
           seenServerIds.add(resolved.host.serverId);
@@ -618,7 +716,7 @@ export function useRemoteHosts(
     const next = { byMachine, matchedServerIds };
     prevResolutionsRef.current = next;
     return next;
-  }, [supported, machines, hosts, normalizedCurrentServerId]);
+  }, [supported, machines, hosts, normalizedCurrentServerId, aliases]);
 
   const pollServerIds = useMemo(
     () => remotePollServerIds(resolutions.byMachine, hostFilter, foreground, backendFilter, backendsByMachine),
@@ -879,6 +977,59 @@ export function useRemoteHosts(
     [],
   );
 
+  const setAlias = useCallback(
+    async (machine: string, serverId: string): Promise<boolean> => {
+      const current = settingsRef.current;
+      if (current?.status !== "ready") return false;
+      const checked = validateRemoteHostAlias(
+        machine,
+        serverId,
+        availableHostsRef.current,
+        normalizedCurrentServerId,
+      );
+      if (!checked.ok) return false;
+      const nextAliases = normalizeRemoteHostAliases({
+        ...current.values.remoteHostAliases,
+        [checked.machine]: checked.serverId,
+      });
+      const ok = await current.save(
+        { ...current.values, remoteHostAliases: nextAliases },
+        current.revision,
+      );
+      if (ok) {
+        syncRemoteHostAliases(nextAliases);
+        refreshRemote(checked.serverId);
+      }
+      return ok;
+    },
+    [normalizedCurrentServerId, refreshRemote],
+  );
+
+  const removeAlias = useCallback(
+    async (machine: string): Promise<boolean> => {
+      const current = settingsRef.current;
+      if (current?.status !== "ready") return false;
+      const existing = normalizeRemoteHostAliases(current.values.remoteHostAliases);
+      const trimmed = machine.trim();
+      if (!trimmed || !Object.hasOwn(existing, trimmed)) return false;
+      const { [trimmed]: _removed, ...rest } = existing;
+      const ok = await current.save(
+        { ...current.values, remoteHostAliases: rest },
+        current.revision,
+      );
+      if (ok) {
+        syncRemoteHostAliases(rest);
+        refreshRemote();
+      }
+      return ok;
+    },
+    [refreshRemote],
+  );
+
+  const canEditAliases = supported && settingsReady;
+  const savingAliases = Boolean(settings?.saving);
+  const aliasSaveError = settings?.saveError ?? null;
+
   return useMemo(
     () => ({
       supported,
@@ -887,7 +1038,28 @@ export function useRemoteHosts(
       refreshRemote,
       markMissingPlugin,
       recordOptimisticBind,
+      availableHosts,
+      aliases,
+      canEditAliases,
+      savingAliases,
+      aliasSaveError,
+      setAlias,
+      removeAlias,
     }),
-    [supported, normalizedCurrentServerId, byMachine, refreshRemote, markMissingPlugin, recordOptimisticBind],
+    [
+      supported,
+      normalizedCurrentServerId,
+      byMachine,
+      refreshRemote,
+      markMissingPlugin,
+      recordOptimisticBind,
+      availableHosts,
+      aliases,
+      canEditAliases,
+      savingAliases,
+      aliasSaveError,
+      setAlias,
+      removeAlias,
+    ],
   );
 }

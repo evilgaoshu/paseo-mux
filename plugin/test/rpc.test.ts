@@ -877,3 +877,203 @@ it("mux.overview surfaces blockingSubprocess for local working agents only, skip
   expect(probedPids).toEqual([5100]);
   expect(fake.requestsFor("pane.process_info").filter((r) => r.params.pane_id === "p1")).toHaveLength(1);
 });
+
+it("mux.overview sets canRestart=false for known direct-launch panes (shell_pid === fgPid) and true for shell-hosted, missing shell_pid, or failed process_info", async () => {
+  fake.reply("workspace.list", {
+    type: "workspace_list",
+    workspaces: [{ workspace_id: "w1", number: 1, label: "proj", focused: true, pane_count: 4, tab_count: 1, active_tab_id: "tab1", agent_status: "idle" }],
+  });
+  fake.reply("tab.list", {
+    type: "tab_list",
+    tabs: [{ tab_id: "tab1", workspace_id: "w1", number: 1, label: "one", focused: true, pane_count: 4, agent_status: "idle" }],
+  });
+  const mkAgent = (id: string) => ({
+    ...agent(id, "tab1", "pi", `paseo-${id}`),
+    agent_status: "idle",
+    agent_session: { source: "herdr:pi", agent: "pi", kind: "path", value: `/sessions/${id}.jsonl` },
+  });
+  fake.reply("pane.list", {
+    type: "pane_list",
+    panes: [pane("p-direct", "tab1", "/a"), pane("p-shell", "tab1", "/a"), pane("p-unknown", "tab1", "/a"), pane("p-fail", "tab1", "/a")],
+  });
+  fake.reply("agent.list", {
+    type: "agent_list",
+    agents: [mkAgent("p-direct"), mkAgent("p-shell"), mkAgent("p-unknown"), mkAgent("p-fail")],
+  });
+  fake.handle("pane.process_info", (req, stream) => {
+    const paneId = String(req.params.pane_id);
+    if (paneId === "p-fail") {
+      stream.end(JSON.stringify({ id: req.id, error: { code: "pane_not_found", message: "gone" } }) + "\n");
+      return;
+    }
+    const byPane: Record<string, object> = {
+      "p-direct": { pane_id: "p-direct", shell_pid: 400, foreground_process_group_id: 400, foreground_processes: [{ pid: 400, name: "node", argv0: "pi" }] },
+      "p-shell": { pane_id: "p-shell", shell_pid: 100, foreground_process_group_id: 500, foreground_processes: [{ pid: 500, name: "node", argv0: "pi" }] },
+      "p-unknown": { pane_id: "p-unknown", shell_pid: null, foreground_process_group_id: 600, foreground_processes: [{ pid: 600, name: "node", argv0: "pi" }] },
+    };
+    stream.end(JSON.stringify({ id: req.id, result: { type: "pane_process_info", process_info: byPane[paneId] } }) + "\n");
+  });
+
+  const { call } = setup({
+    harnesses: [{ ...piAdapter, inputReachable: async () => "companion" as const }],
+  });
+  const overview = muxOverviewRpc.output.parse(await call(muxOverviewRpc, {}, list([])));
+  const rows = new Map(overview.workspaces[0]!.tabs[0]!.agents.map((row) => [row.paneId, row]));
+
+  expect(rows.get("p-direct")?.canRestart).toBe(false);
+  expect(rows.get("p-shell")?.canRestart).toBe(true);
+  expect(rows.get("p-unknown")?.canRestart).toBe(true);
+  expect(rows.get("p-fail")?.canRestart).toBe(true);
+
+  // Every pane.process_info call uses cached: true and is deduplicated once per pane via processCache.
+  const procReqs = fake.requestsFor("pane.process_info");
+  for (const paneId of ["p-direct", "p-shell", "p-unknown", "p-fail"]) {
+    const matching = procReqs.filter((r) => r.params.pane_id === paneId);
+    expect(matching, paneId).toHaveLength(1);
+    expect(matching[0]?.params.cached, paneId).toBe(true);
+  }
+});
+
+describe("Rex copy attachCommand quoting & backend remote count sync (QA-19, QA-25)", () => {
+  it("quotes resolved absolute rex binary paths with spaces in attachCommand and falls back to bare rex when unresolved (QA-25)", async () => {
+    fake.reply("workspace.list", {
+      type: "workspace_list",
+      workspaces: [
+        { workspace_id: "rex:session:s1", number: 1, label: "local-rex", focused: true, agent_status: "idle" },
+        { workspace_id: "rex:homelab/session:s2", number: 2, label: "remote-rex", focused: false, agent_status: "idle" },
+      ],
+    });
+    fake.reply("tab.list", {
+      type: "tab_list",
+      tabs: [
+        { tab_id: "rex:window:w1", workspace_id: "rex:session:s1", number: 1, label: "w1", focused: true, agent_status: "idle" },
+        { tab_id: "rex:homelab/window:w2", workspace_id: "rex:homelab/session:s2", number: 1, label: "w2", focused: false, agent_status: "idle" },
+      ],
+    });
+    fake.reply("pane.list", {
+      type: "pane_list",
+      panes: [
+        { pane_id: "rex:block:b1", terminal_id: "rex:block:b1", workspace_id: "rex:session:s1", tab_id: "rex:window:w1", focused: true, cwd: "/repo", agent_status: "idle", revision: 1 },
+        { pane_id: "rex:homelab/block:b2", terminal_id: "rex:homelab/block:b2", workspace_id: "rex:homelab/session:s2", tab_id: "rex:homelab/window:w2", focused: false, cwd: "/srv", agent_status: "idle", revision: 1 },
+      ],
+    });
+    fake.reply("agent.list", { type: "agent_list", agents: [] });
+
+    const { rexFocusArgs } = await import("../server/rex/ids.js");
+
+    // 1. macOS Rex Server.app path with spaces -> shell-quoted absolute path.
+    const macPath = "/Applications/Rex Server.app/Contents/MacOS/rex";
+    const { call: callMac } = setup({
+      findRex: async () => macPath,
+      rexFocusArgs,
+    });
+    const macOverview = muxOverviewRpc.output.parse(await callMac(muxOverviewRpc, {}, list([])));
+    const macLocal = macOverview.workspaces[0]!.tabs[0]!.agents[0]!;
+    const macRemote = macOverview.workspaces[1]!.tabs[0]!.agents[0]!;
+    expect(macLocal.attachCommand).toBe(`'${macPath}' --autostart=false block focus -s session:s1 block:b1`);
+    expect(macRemote.attachCommand).toBe(`'${macPath}' --autostart=false -S homelab block focus -s session:s2 block:b2`);
+    expect(macLocal.attach).toBeNull();
+
+    // 2. Simple absolute path without spaces -> unquoted absolute path.
+    const simplePath = "/Users/yue/.local/bin/rex";
+    const { call: callSimple } = setup({
+      findRex: async () => simplePath,
+      rexFocusArgs,
+    });
+    const simpleOverview = muxOverviewRpc.output.parse(await callSimple(muxOverviewRpc, {}, list([])));
+    expect(simpleOverview.workspaces[0]!.tabs[0]!.agents[0]!.attachCommand).toBe(
+      `${simplePath} --autostart=false block focus -s session:s1 block:b1`,
+    );
+
+    // 3. Unresolved binary (null) -> falls back to bare `rex`.
+    const { call: callNull } = setup({
+      findRex: async () => null,
+      rexFocusArgs,
+    });
+    const nullOverview = muxOverviewRpc.output.parse(await callNull(muxOverviewRpc, {}, list([])));
+    expect(nullOverview.workspaces[0]!.tabs[0]!.agents[0]!.attachCommand).toBe(
+      "rex --autostart=false block focus -s session:s1 block:b1",
+    );
+  });
+
+  it("syncs remoteTerminals for herdr-core and remoteSessions for Rex in mux.overview without fabricating 0 when Rex remote is unknown (QA-19)", async () => {
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const server = {
+      handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => {
+        handlers.set(c.name, h);
+      }) as never,
+    };
+    const hcClient = {
+      ping: async () => ({ type: "pong" as const, version: "0.2.0", protocol: 1, capabilities: { backend: "herdr-core", liveTerminals: 2 } }),
+      integrationList: async () => ({ type: "integration_list" as const, integrations: [] }),
+      subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      request: async (method: string, params?: Record<string, unknown>) => {
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "hc:ws:1", number: 1, label: "hc", focused: true, agent_status: "idle" }] };
+        if (method === "tab.list") return { type: "tab_list", tabs: [{ tab_id: "hc:tab:1:1", workspace_id: "hc:ws:1", number: 1, label: "t1", focused: true, agent_status: "idle" }] };
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [
+              { pane_id: "hc:t1", terminal_id: "hc:t1", workspace_id: "hc:ws:1", tab_id: "hc:tab:1:1", focused: true, cwd: "/repo", agent_status: "idle", revision: 1 },
+              { pane_id: "hc:homelab/t2", terminal_id: "hc:homelab/t2", workspace_id: "hc:homelab/ws:1", tab_id: "hc:homelab/tab:1:1", focused: false, cwd: "/srv", agent_status: "idle", revision: 1 },
+              { pane_id: "hc:homelab/t3", terminal_id: "hc:homelab/t3", workspace_id: "hc:homelab/ws:1", tab_id: "hc:homelab/tab:1:1", focused: false, cwd: "/srv", agent_status: "idle", revision: 1 },
+            ],
+          };
+        }
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: String(params?.pane_id ?? "hc:t1"), foreground_processes: [{ pid: 100, name: "zsh" }] },
+          };
+        }
+        if (method === "agent.list") return { type: "agent_list", agents: [] };
+        return {};
+      },
+    };
+    const rexClient = {
+      ping: async () => ({ type: "pong" as const, version: "1.0.1", protocol: 1, capabilities: { backend: "rex", sessions: 1 } }),
+      integrationList: async () => ({ type: "integration_list" as const, integrations: [] }),
+      subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      request: async (method: string) => {
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [{ workspace_id: "rex:session:s1", number: 1, label: "rex", focused: false, agent_status: "idle" }] };
+        if (method === "tab.list") return { type: "tab_list", tabs: [] };
+        if (method === "pane.list") return { type: "pane_list", panes: [] };
+        if (method === "agent.list") return { type: "agent_list", agents: [] };
+        return {};
+      },
+    };
+    const tmuxClient = {
+      ping: async () => ({ type: "pong" as const, version: "3.4", protocol: 1, capabilities: { backend: "tmux", sessions: 0 } }),
+      integrationList: async () => ({ type: "integration_list" as const, integrations: [] }),
+      subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      request: async (method: string) => {
+        if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+        if (method === "tab.list") return { type: "tab_list", tabs: [] };
+        if (method === "pane.list") return { type: "pane_list", panes: [] };
+        if (method === "agent.list") return { type: "agent_list", agents: [] };
+        return {};
+      },
+    };
+
+    const { registerManagementRpcs } = await import("../server/rpc.js");
+    const stop = registerManagementRpcs(server, {
+      readSettings: async () => ({ piEnabled: true, backendMode: "auto" }),
+      herdrCoreClient: hcClient as never,
+      rexClient: rexClient as never,
+      tmuxClient: tmuxClient as never,
+      harnesses: [piAdapter],
+      paseoUsageGuard: async () => ({ configPath: "/tmp/paseo/config.json", usageEnabled: false, safe: true, warning: null }),
+    });
+    try {
+      const overview = muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({}, { paseo: list([]) }));
+      expect(overview.connection).toEqual({ status: "connected", version: expect.any(String) });
+      expect(overview.backends?.herdrCore?.terminals).toBe(2);
+      expect(overview.backends?.herdrCore?.remoteTerminals).toBe(2);
+      expect(overview.backends?.rex?.sessions).toBe(1);
+      // Rex had no cached remote count and no remote workspaces listed -> stays undefined (unknown), never 0.
+      expect(overview.backends?.rex?.remoteSessions).toBeUndefined();
+    } finally {
+      stop();
+    }
+  });
+});

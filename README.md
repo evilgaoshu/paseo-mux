@@ -47,7 +47,7 @@ Runs all three simultaneously (`Auto` mode) with deterministic cross-backend ded
 ### 2. All Major CLI Agents
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / Others`**
 
-Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quota telemetry, `[Allow]`/`[Deny]` terminal approvals, Pi live model & thinking controls), while **Generic (Mux)** covers OpenCode, OMP, and any other terminal agent.
+Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quota telemetry, `[Allow]`/`[Deny]` terminal approvals, Pi live model & thinking controls), while **Generic (Mux)** discovers allowlisted generic CLI agents (`omp`, `opencode`, `gemini`, `aider`) for attach-only screen-sample chats.
 
 </td>
 <td width="33%" valign="top">
@@ -112,7 +112,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | **Codex (Mux)** | Local rollout JSONL | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, `[Allow]`/`[Deny]` approval cards |
 | **Antigravity (Mux)** | Local `agy` transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Manual quota refresh, `/` commands, `[Allow]`/`[Deny]` approval cards |
 | **Pi (Mux)** | Pi session file | Pi input companion UDS; falls back to backend input with best-effort screen draft check & `Esc` stop | Live model & thinking-level controls and native abort (with companion) |
-| **Generic (Mux)** | Visible screen samples | Pane input; `Esc` stops | Works with other terminal agents |
+| **Generic (Mux)** | Visible screen samples | Pane input; `Esc` stops | Attach-only discovery for allowlisted CLIs (`omp`, `opencode`, `gemini`, `aider`); no launch, restart, or approval cards |
 
 **Supported Backends:** `herdr-core` (JSON-RPC 2.0 Unix socket, local & remote hosts, Chat + Live Terminal) · **[Rex](https://superlogical.ai/rex)** (connect-only CLI + NDJSON stream, local & remote hosts, Chat only — no CLI terminal attach) · **tmux** (CLI + shared `/proc` scan + optional exact-binding hooks, Chat + Live Terminal).
 

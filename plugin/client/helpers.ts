@@ -1,16 +1,23 @@
 import { cleanTitle } from "../shared/labels.js";
 import {
+  configuredRemoteHostAlias,
+  filterAliasTargetHosts,
+  formatRemoteHostOptionLabel,
   localTerminalIdOnRemote,
   matchRemoteHost,
+  normalizeRemoteHostAliases,
   pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
   remoteMuxProviders,
   resolveRemoteHost,
+  validateRemoteHostAlias,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
   type RemoteBoundChat,
   type RemoteBoundChats,
+  type RemoteHostAliases,
+  type RemoteHostAliasValidation,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
@@ -371,17 +378,24 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
 
 export {
+  configuredRemoteHostAlias,
+  filterAliasTargetHosts,
+  formatRemoteHostOptionLabel,
   localTerminalIdOnRemote,
   matchRemoteHost,
+  normalizeRemoteHostAliases,
   pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
   remoteMuxProviders,
   resolveRemoteHost,
+  validateRemoteHostAlias,
   type RemoteAgentListEntry,
   type RemoteAgentSnapshot,
   type RemoteBoundChat,
   type RemoteBoundChats,
+  type RemoteHostAliases,
+  type RemoteHostAliasValidation,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
@@ -393,14 +407,22 @@ export {
  * Why the New sheet can't start an agent in `workspace`, or null when it can. A remote workspace's folder is on another
  * machine, and an agent started from here runs on this one; a workspace with no folder gives an agent nowhere to start.
  */
-export function agentBlockedReason(workspace: { cwd: string | null; remoteMachines: readonly string[] } | null): string | null {
+export function agentBlockedReason(
+  workspace: { id?: string; backend?: BackendKind; cwd: string | null; remoteMachines: readonly string[] } | null,
+): string | null {
   if (!workspace) return null;
+  const isRex = backendOf({ backend: workspace.backend, workspaceId: workspace.id }) === "rex";
   const [machine, ...more] = workspace.remoteMachines;
   if (machine) {
     const where = more.length === 0 ? machine : "other machines";
-    return `This workspace runs on ${where}, and an agent started here would run on this machine. Open a terminal here instead, or start the agent from ${more.length === 0 ? `${machine}'s` : "their"} own Paseo.`;
+    const fallback = isRex ? "Create a pane in Rex instead" : "Open a terminal here instead";
+    return `This workspace runs on ${where}, and an agent started here would run on this machine. ${fallback}, or start the agent from ${more.length === 0 ? `${machine}'s` : "their"} own Paseo.`;
   }
-  if (!workspace.cwd) return "This workspace has no folder, so an agent can't start in it. Pick a folder, or open a terminal.";
+  if (!workspace.cwd) {
+    return isRex
+      ? "This workspace has no folder, so an agent can't start in it. Pick a folder, or create a pane in Rex."
+      : "This workspace has no folder, so an agent can't start in it. Pick a folder, or open a terminal.";
+  }
   return null;
 }
 
@@ -420,6 +442,8 @@ export interface RowActionsOptions {
   readonly hosts?: readonly RemoteHostSummary[];
   /** Current host's `serverId` (`props.host.id`), excluded from remote host matching. */
   readonly currentServerId?: string | null;
+  /** Explicit remote machine -> Paseo `serverId` aliases (from `muxSettings`). */
+  readonly remoteHostAliases?: RemoteHostAliases | null;
   /** Per-host mux capability and bound-chat lookup keyed by target `serverId`. */
   readonly remoteTargets?: ReadonlyMap<string, RemoteHostTargetState> | Readonly<Record<string, RemoteHostTargetState>>;
   /** Optional pre-resolved target host state for this row's remote machine. */
@@ -527,7 +551,7 @@ export function rowActions(
         resolvedTarget = opts.remoteTarget;
       }
     } else if (opts.hosts) {
-      const host = matchRemoteHost(machine, opts.hosts, opts.currentServerId);
+      const host = matchRemoteHost(machine, opts.hosts, opts.currentServerId, opts.remoteHostAliases);
       if (host) {
         const state = lookupRemoteTargetState(opts.remoteTargets, host.serverId);
         if (state) resolvedTarget = { ...state, serverId: host.serverId };
@@ -816,14 +840,14 @@ export function describeBackends(backends: BackendsHealth | undefined): string[]
     ? !backends.herdrCore.enabled
       ? "herdr-core: disabled"
       : backends.herdrCore.available
-        ? `herdr-core: connected${backends.herdrCore.version ? ` (${backends.herdrCore.version})` : ""} · ${backends.herdrCore.terminals} ${backends.herdrCore.terminals === 1 ? "terminal" : "terminals"}`
+        ? `herdr-core: connected${backends.herdrCore.version ? ` (${backends.herdrCore.version})` : ""} · ${backends.herdrCore.terminals} ${backends.herdrCore.terminals === 1 ? "terminal" : "terminals"}${backends.herdrCore.remoteTerminals && backends.herdrCore.remoteTerminals > 0 ? ` (+${backends.herdrCore.remoteTerminals} remote)` : ""}`
         : `herdr-core: unavailable${backends.herdrCore.error ? ` (${backends.herdrCore.error})` : ""}`
     : null;
   const rexLine = backends.rex
     ? !backends.rex.enabled
       ? "Rex: disabled"
       : backends.rex.available
-        ? `Rex: connected${backends.rex.version ? ` (${backends.rex.version})` : ""} · ${backends.rex.sessions} ${backends.rex.sessions === 1 ? "session" : "sessions"}`
+        ? `Rex: connected${backends.rex.version ? ` (${backends.rex.version})` : ""} · ${backends.rex.sessions} ${backends.rex.sessions === 1 ? "session" : "sessions"}${backends.rex.remoteSessions && backends.rex.remoteSessions > 0 ? ` (+${backends.rex.remoteSessions} remote)` : ""}`
         : `Rex: unavailable${backends.rex.error ? ` (${backends.rex.error})` : ""}`
     : null;
   const tmuxLine = !backends.tmux.enabled

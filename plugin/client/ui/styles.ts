@@ -384,7 +384,10 @@ export function useStyles(theme: Theme, compact: boolean) {
       // Sections and rows
       section: { gap: SPACE.sm },
       sectionHeader: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, minHeight: 32 },
-      headerTitleRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, flex: 1, minWidth: 0 },
+      headerTitleRow: { flexDirection: "row" as const, flexWrap: "wrap" as const, alignItems: "center" as const, gap: 6, flex: 1, minWidth: 0 },
+      headerTitleLead: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, flexShrink: 1, minWidth: 0, maxWidth: "100%" as const },
+      headerTitleText: { flexShrink: 1, minWidth: 0 },
+      headerBadges: { flexDirection: "row" as const, flexWrap: "wrap" as const, alignItems: "center" as const, gap: 6, flexShrink: 1, minWidth: 0, maxWidth: "100%" as const },
       hostSlash: { color: c.foregroundMuted, fontSize: 12, flexShrink: 0 },
       card: { backgroundColor: c.surface1, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.lg, overflow: "hidden" as const },
       paneRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.md, paddingLeft: SPACE.md, paddingRight: SPACE.xs, minHeight: 56 },

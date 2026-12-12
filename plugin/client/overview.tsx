@@ -49,8 +49,10 @@ import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
 import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { RemoteHostAliasSheet } from "./ui/remote-host-alias-picker.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles, type WebPressableState } from "./ui/styles.js";
+import { useRegisterToast } from "./ui/toast-hook.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet =
@@ -59,17 +61,13 @@ type Sheet =
   | { kind: "new"; workspaceId: string | null; target?: SectionNewTarget | null }
   | { kind: "backends" }
   | { kind: "filter" }
-  | { kind: "sort" };
+  | { kind: "sort" }
+  | { kind: "map-host"; machine: string };
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
 function optionalExport<M extends object, K extends keyof M>(mod: M, key: K): M[K] | undefined {
   return key in mod ? mod[key] : undefined;
-}
-
-function useOptionalToast() {
-  const hook = optionalExport(PaseoUi, "useToast");
-  return typeof hook === "function" ? hook() : null;
 }
 
 function useOptionalOpenAgent(
@@ -100,6 +98,26 @@ function useOptionalActionHandler(
   if (typeof hook === "function") hook(action, handler, options);
 }
 
+function useOptionalTick(intervalMs: number | null): number {
+  const hook = optionalExport(overviewHooks, "useTick");
+  return typeof hook === "function" ? hook(intervalMs) : 0;
+}
+
+/**
+ * Foreground-gated 1-minute clock mounted ONLY when `sort.by === "activity"` so recency buckets
+ * (`Active now` / `Last hour` / `Today` / `Earlier`) age while idle with zero wire pushes and zero
+ * screen-level `useTick` calls under non-activity groupings.
+ */
+const ACTIVITY_BUCKET_TICK_MS = 60_000;
+
+function ActivityBucketClock({ onTick }: { onTick: (tick: number) => void }) {
+  const tick = useOptionalTick(ACTIVITY_BUCKET_TICK_MS);
+  useEffect(() => {
+    if (tick > 0) onTick(tick);
+  }, [tick, onTick]);
+  return null;
+}
+
 /** A section's stable list key: keeps its cell (and scroll place) across refetches and filter changes. */
 function sectionKey(section: PaneSection): string {
   return section.key ?? section.workspace.id;
@@ -117,6 +135,7 @@ interface RemoteHostBannerItem {
   readonly title: string;
   readonly text: string;
   readonly showCopySetup: boolean;
+  readonly canMapHost?: boolean;
 }
 
 /** Converge duplicate per-section setup footnotes into at most one host-level Banner per unresolved remote machine. */
@@ -168,6 +187,7 @@ function remoteHostBannerItems(
           title: count > 0 ? `${machine} · ${count} unmatched ${count === 1 ? "pane" : "panes"}` : `${machine} · unmatched host`,
           text: "Set up Paseo and paseo-mux on this machine to attach chats.",
           showCopySetup: true,
+          canMapHost: true,
         });
         break;
       case "missing-plugin":
@@ -198,6 +218,7 @@ function remoteHostBannerItems(
           title: `Multiple Paseo hosts match ${machine}${paneSuffix}`,
           text: "Keep a single matching Paseo host so Mux knows where to attach chats.",
           showCopySetup: false,
+          canMapHost: true,
         });
         break;
       case "query-error":
@@ -290,6 +311,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   }, []);
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
   const openFilter = useCallback(() => setSheet({ kind: "filter" }), []);
+  const openMapHost = useCallback((machine: string) => setSheet({ kind: "map-host", machine }), []);
   const copyText = useCopyText();
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
@@ -338,15 +360,28 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   );
   const perHostCounts = chips.hosts;
   const perBackendCounts = chips.backends;
+  // Daemon clock offset passed down to leaf clocks so ticking never re-renders the screen or unchanged sections.
+  // Dead-banded (±1 s) so per-poll network/event-loop jitter does not invalidate React.memo on WorkspaceSection / PaneRow.
+  const prevSkewRef = useRef<number | null>(null);
+  const skew = useMemo(() => {
+    const next = stabilizeSkewMs(prevSkewRef.current, rawClockSkewMs(data?.serverNow, query.dataUpdatedAt));
+    prevSkewRef.current = next;
+    return next ?? 0;
+  }, [data?.serverNow, query.dataUpdatedAt]);
+
   // When all panes close and only empty workspaces remain, the sort bar is hidden; fall back to `project` so empty workspaces stay reachable.
   const activeSort: OverviewSort = items.length > 0 ? sort : DEFAULT_OVERVIEW_SORT;
-  const referenceNowMs = useMemo(
-    () =>
-      activeSort.by === "activity"
-        ? (parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined))
-        : undefined,
-    [activeSort.by, data?.serverNow, query.dataUpdatedAt],
-  );
+  const [activityTick, setActivityTick] = useState(0);
+  useEffect(() => {
+    if (activeSort.by !== "activity") setActivityTick(0);
+  }, [activeSort.by]);
+  const referenceNowMs = useMemo(() => {
+    if (activeSort.by !== "activity") return undefined;
+    const snapshotNow = parseTimestampMs(data?.serverNow) ?? (query.dataUpdatedAt > 0 ? query.dataUpdatedAt : undefined);
+    if (activityTick === 0) return snapshotNow;
+    const liveNow = Date.now() + skew;
+    return snapshotNow !== undefined ? Math.max(snapshotNow, liveNow) : liveNow;
+  }, [activeSort.by, data?.serverNow, query.dataUpdatedAt, activityTick, skew]);
   const prevSectionsRef = useRef<readonly PaneSection[]>(EMPTY_SECTIONS);
   const unmatchedHosts = useMemo(() => {
     const unmatched = new Set<string>();
@@ -391,15 +426,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   );
   const launchAgents = useMemo(() => availableLaunchAgents(data?.enabledHarnesses, data?.piEnabled), [data?.enabledHarnesses, data?.piEnabled]);
 
-  // Daemon clock offset passed down to leaf clocks so ticking never re-renders the screen or unchanged sections.
-  // Dead-banded (±1 s) so per-poll network/event-loop jitter does not invalidate React.memo on WorkspaceSection / PaneRow.
-  const prevSkewRef = useRef<number | null>(null);
-  const skew = useMemo(() => {
-    const next = stabilizeSkewMs(prevSkewRef.current, rawClockSkewMs(data?.serverNow, query.dataUpdatedAt));
-    prevSkewRef.current = next;
-    return next ?? 0;
-  }, [data?.serverNow, query.dataUpdatedAt]);
-
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const closeSheetItem = sheet?.kind === "close" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
@@ -437,7 +463,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const handleSearchBlur = useCallback(() => setSearchFocused(false), []);
 
   // Guard optional 0.20+ hooks so older hosts and lightweight unit-test mocks stay compatible.
-  const toast = useOptionalToast();
+  const toast = useRegisterToast();
   const openAgentHandle = useOptionalOpenAgent(navigation, refresh, remoteHosts);
   const markPaneSeen = useOptionalMarkPaneSeen();
 
@@ -538,9 +564,10 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         onMore={openPane}
         onClosePane={openClosePane}
         onNew={openNew}
+        onMapHost={openMapHost}
       />
     ),
-    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew],
+    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, openMapHost],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -840,14 +867,27 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           styles={styles}
           theme={theme}
           action={
-            banner.showCopySetup ? (
-              <Button
-                kind="secondary"
-                label="Copy setup command"
-                accessibilityLabel={`Copy setup command for ${banner.machine}`}
-                onPress={() => void copyText(PASEO_MUX_INSTALL_COMMAND)}
-                styles={styles}
-              />
+            banner.canMapHost || banner.showCopySetup ? (
+              <View style={styles.wrap}>
+                {banner.canMapHost ? (
+                  <Button
+                    kind="secondary"
+                    label="Map to Paseo host"
+                    accessibilityLabel={`Map ${banner.machine} to Paseo host`}
+                    onPress={() => openMapHost(banner.machine)}
+                    styles={styles}
+                  />
+                ) : null}
+                {banner.showCopySetup ? (
+                  <Button
+                    kind="secondary"
+                    label="Copy setup command"
+                    accessibilityLabel={`Copy setup command for ${banner.machine}`}
+                    onPress={() => void copyText(PASEO_MUX_INSTALL_COMMAND)}
+                    styles={styles}
+                  />
+                ) : null}
+              </View>
             ) : undefined
           }
         >
@@ -859,6 +899,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
 
   return (
     <View style={styles.screen}>
+      {activeSort.by === "activity" ? <ActivityBucketClock onTick={setActivityTick} /> : null}
       <FlatList
         style={styles.overviewList}
         contentContainerStyle={styles.overviewContent}
@@ -944,6 +985,13 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         open={sheet?.kind === "sort"}
         sort={sort}
         onChange={setSort}
+        onClose={closeSheet}
+        theme={theme}
+        styles={styles}
+      />
+      <RemoteHostAliasSheet
+        machine={sheet?.kind === "map-host" ? sheet.machine : null}
+        remoteHosts={remoteHosts}
         onClose={closeSheet}
         theme={theme}
         styles={styles}

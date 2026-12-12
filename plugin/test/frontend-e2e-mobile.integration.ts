@@ -1256,6 +1256,234 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
     });
   }, 120_000);
 
+  it("verifies 375pt mobile viewport 3-backend workspace header readability and long runtime model pill truncation (#251)", async () => {
+    const width = 375;
+    const height = 812;
+    const threeBackendCwd = "/tmp/e2e-3-backends/my-awesome-project";
+    const longRawModel = "anthropic/claude-opus-4-6-20260514-experimental-long";
+    const longExpectedFull = "claude-opus-4-6-20260514-experimental-long · high";
+
+    const patchThreeBackendAndLongModel = (raw: string): string => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return raw;
+      }
+      let changed = false;
+      const visit = (node: unknown) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item);
+          return;
+        }
+        const obj = node as Record<string, unknown>;
+        if (Array.isArray(obj.workspaces) && obj.connection && typeof obj.piEnabled === "boolean") {
+          const workspaces = obj.workspaces as Array<Record<string, unknown>>;
+          if (!workspaces.some((w) => w && w.workspaceId === "hc:ws:e2e-3b")) {
+            const makeThreeBackendWs = (backend: "herdr-core" | "rex" | "tmux", wsId: string, termId: string, num: number) => ({
+              backend,
+              workspaceId: wsId,
+              number: num,
+              label: "my-awesome-project",
+              focused: false,
+              cwd: threeBackendCwd,
+              status: "idle",
+              tabs: [
+                {
+                  tabId: `${wsId}:t1`,
+                  number: 1,
+                  label: "main",
+                  focused: false,
+                  status: "idle",
+                  agents: [
+                    {
+                      backend,
+                      terminalId: termId,
+                      paneId: termId,
+                      name: null,
+                      title: `${backend} agent`,
+                      kind: "claude",
+                      harness: "Claude Code",
+                      provider: "mux-claude",
+                      status: "idle",
+                      cwd: threeBackendCwd,
+                      paseoAgentId: null,
+                      attachCommand: `${backend} attach ${termId}`,
+                      attach: null,
+                      inputReady: true,
+                      canRestart: false,
+                      paneNumber: 1,
+                      plain: false,
+                      finishedUnseen: false,
+                    },
+                  ],
+                },
+              ],
+            });
+            workspaces.push(
+              makeThreeBackendWs("herdr-core", "hc:ws:e2e-3b", "hc:t-3b", 91),
+              makeThreeBackendWs("rex", "rex:ws:e2e-3b", "rex:block:3b", 92),
+              makeThreeBackendWs("tmux", "tmux:ws:e2e-3b", "tmux:%993", 93),
+            );
+            changed = true;
+          }
+        }
+        if (obj.id === fakeClaudeAgentId && typeof obj.provider === "string" && obj.provider.startsWith("mux-")) {
+          const existingInfo = obj.runtimeInfo && typeof obj.runtimeInfo === "object" ? (obj.runtimeInfo as Record<string, unknown>) : {};
+          obj.runtimeInfo = {
+            ...existingInfo,
+            model: longRawModel,
+            thinkingOptionId: "high",
+          };
+          changed = true;
+        }
+        for (const val of Object.values(obj)) {
+          if (val && typeof val === "object") visit(val);
+        }
+      };
+      visit(parsed);
+      return changed ? JSON.stringify(parsed) : raw;
+    };
+
+    const context = await browser!.newContext({
+      viewport: { width, height },
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+    });
+    try {
+      const page = await context.newPage();
+      browserLogs.attachPage(page, "mobile-375");
+      await page.route(/:(6767)\b/, (route) => route.abort());
+      await page.routeWebSocket(/.*/, (ws) => {
+        if (/:(6767)\b/.test(ws.url())) {
+          void ws.close({ code: 1008, reason: "Blocked connection to :6767 during frontend E2E." });
+          return;
+        }
+        const server = ws.connectToServer();
+        ws.onMessage((msg) => server.send(msg));
+        server.onMessage((msg) => {
+          ws.send(typeof msg === "string" ? patchThreeBackendAndLongModel(msg) : msg);
+        });
+      });
+      await page.addInitScript(() => {
+        const storage = (
+          globalThis as unknown as {
+            localStorage?: { getItem(k: string): string | null; setItem(k: string, v: string): void };
+          }
+        ).localStorage;
+        if (storage && !storage.getItem("@paseo:onboarding")) {
+          storage.setItem("@paseo:onboarding", JSON.stringify({ completedAt: new Date(0).toISOString() }));
+        }
+      });
+      await page.goto(origin, { waitUntil: "domcontentloaded" });
+      await approvePluginIfPrompted(page);
+      await openMuxOverview(page, "mob-ws");
+
+      const threeBackendHeader = page
+        .locator("[role='heading'][aria-label='my-awesome-project, herdr-core, Rex, tmux']:visible")
+        .first();
+      await threeBackendHeader.waitFor({ state: "visible", timeout: 20_000 });
+      await threeBackendHeader.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(250);
+
+      interface ThreeBackendHeaderReport {
+        readonly viewportWidth: number;
+        readonly docScrollWidth: number;
+        readonly headerRect: { left: number; right: number; width: number; height: number } | null;
+        readonly titleRect: { left: number; right: number; width: number; scrollWidth: number; clientWidth: number } | null;
+        readonly badgeRects: Array<{ label: string; left: number; right: number; width: number }>;
+      }
+
+      const report = await page.evaluate<ThreeBackendHeaderReport>(`(() => {
+        const header = document.querySelector("[role='heading'][aria-label='my-awesome-project, herdr-core, Rex, tmux']");
+        const hr = header ? header.getBoundingClientRect() : null;
+        const titleEl = header
+          ? [...header.querySelectorAll("*")].find((c) => c.childElementCount === 0 && (c.textContent || "").trim() === "my-awesome-project")
+          : null;
+        const tr = titleEl ? titleEl.getBoundingClientRect() : null;
+        const badgeLabels = ["herdr-core", "Rex", "tmux"];
+        const badgeRects = header
+          ? badgeLabels.map((label) => {
+              const el = [...header.querySelectorAll("*")].find((c) => c.childElementCount === 0 && (c.textContent || "").trim() === label);
+              const r = el ? el.getBoundingClientRect() : null;
+              return r ? { label, left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) } : { label, left: -1, right: -1, width: 0 };
+            })
+          : [];
+        return {
+          viewportWidth: window.innerWidth,
+          docScrollWidth: document.documentElement.scrollWidth,
+          headerRect: hr ? { left: Math.round(hr.left), right: Math.round(hr.right), width: Math.round(hr.width), height: Math.round(hr.height) } : null,
+          titleRect: tr ? { left: Math.round(tr.left), right: Math.round(tr.right), width: Math.round(tr.width), scrollWidth: titleEl.scrollWidth, clientWidth: titleEl.clientWidth } : null,
+          badgeRects,
+        };
+      })()`);
+
+      expect(report.viewportWidth).toBe(width);
+      expect(report.docScrollWidth, "375pt 3-backend overview horizontal overflow").toBeLessThanOrEqual(width);
+      expect(report.headerRect, "3-backend workspace header rect").not.toBeNull();
+      expect(report.headerRect!.left).toBeGreaterThanOrEqual(0);
+      expect(report.headerRect!.right).toBeLessThanOrEqual(width + 1);
+      expect(report.titleRect, "3-backend workspace title rect").not.toBeNull();
+      // Previously crushed to ~84px ("my-awes...") by `flexShrink: 0` on backend badges; must now stay clearly readable and untruncated.
+      expect(report.titleRect!.width, "workspace title readable width at 375pt with 3 backends").toBeGreaterThanOrEqual(120);
+      expect(report.titleRect!.clientWidth, "workspace title must not be crushed below its content width").toBeGreaterThanOrEqual(
+        report.titleRect!.scrollWidth - 1,
+      );
+      expect(report.badgeRects).toHaveLength(3);
+      for (const badge of report.badgeRects) {
+        expect(badge.width, `375pt badge ${badge.label} width`).toBeGreaterThan(0);
+        expect(badge.left, `375pt badge ${badge.label} left`).toBeGreaterThanOrEqual(0);
+        expect(badge.right, `375pt badge ${badge.label} right`).toBeLessThanOrEqual(width + 1);
+      }
+      await page.screenshot({ path: shot("19-overview-375-3backends.png") });
+
+      // Open `E2E Fake Claude` chat to verify truncated long runtime model badge + full accessibility label at 375pt.
+      const fakeRow = page
+        .locator("button[aria-label*='E2E Fake Claude']:visible, [role='button'][aria-label*='E2E Fake Claude']:visible")
+        .first();
+      await fakeRow.waitFor({ state: "visible", timeout: 15_000 });
+      await fakeRow.scrollIntoViewIfNeeded();
+      await fakeRow.tap();
+
+      const modelPill = page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']:visible").first();
+      await modelPill.waitFor({ state: "visible", timeout: 15_000 });
+      await page.waitForTimeout(250);
+      expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
+
+      const pillBox = await modelPill.boundingBox();
+      expect(pillBox, "375pt model pill box").not.toBeNull();
+      expect(pillBox!.x).toBeGreaterThanOrEqual(0);
+      expect(pillBox!.x + pillBox!.width).toBeLessThanOrEqual(width + 1);
+      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+      const pillText = (await modelPill.innerText()).trim();
+      expect(pillText.length, "truncated model pill label length").toBeLessThanOrEqual(17);
+      expect(pillText, "truncated model pill has Live: prefix").toMatch(/^Live: /);
+      expect(pillText, "truncated model pill preserves thinking suffix").toMatch(/… · high$/);
+      expect(await modelPill.getAttribute("aria-label")).toBe(`Live: ${longExpectedFull}`);
+      // Verify the truncated label actually fits inside Paseo's 160px ComposerPill without host CSS clipping off ` · high`.
+      const pillOverflow = await page.evaluate<{ scrollW: number; clientW: number } | null>(`(() => {
+        const el = document.querySelector("[data-testid='plugin-composer-pill-paseo-mux-mux-model']");
+        if (!el) return null;
+        const textEl = [...el.querySelectorAll("*")].find((c) => c.childElementCount === 0 && (c.textContent || "").trim().length > 0);
+        return textEl ? { scrollW: textEl.scrollWidth, clientW: textEl.clientWidth } : null;
+      })()`);
+      expect(pillOverflow, "375pt model pill text measurement").not.toBeNull();
+      expect(pillOverflow!.scrollW, "truncated model pill must fit inside ComposerPill without clipping suffix").toBeLessThanOrEqual(
+        pillOverflow!.clientW + 1,
+      );
+      await page.screenshot({ path: shot("20-chat-model-pill-375.png") });
+
+      // Return to Overview so `MuxChatViewer` cleanly releases its lease before context teardown.
+      await page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().tap();
+      await page.getByText("mob-ws", { exact: false }).first().waitFor({ state: "visible", timeout: 15_000 });
+      await page.waitForTimeout(250);
+    } finally {
+      await context.close().catch(() => {});
+    }
+  }, 120_000);
+
   it("synchronizes live approval resolution (Mobile -> Desktop + terminal) and Finished unread green dot bidirectionally across Desktop (1440×900) and Mobile (393×852) contexts", async () => {
     const desktopContext = await browser!.newContext({ viewport: { width: 1440, height: 900 } });
     const mobileContext = await browser!.newContext({

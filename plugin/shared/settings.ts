@@ -1,5 +1,8 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { normalizeRemoteHostAliases, type RemoteHostAliases } from "./remote.js";
+
+export type { RemoteHostAliases };
 
 /**
  * Host-scoped plugin settings, shared by the server (registerSettings) and the client (useSettings).
@@ -24,7 +27,7 @@ export const muxSettings = defineSettings({
     defaultLaunchBackend: z.enum(LAUNCH_BACKENDS).default("auto"),
     /** Optional explicit Unix socket path for `herdr-core` (`hc`); empty uses `HC_SOCKET`, `${XDG_RUNTIME_DIR}/herdr-core/<session>.sock`, or `${XDG_STATE_HOME:-~/.local/state}/herdr-core/<session>/<session>.sock`. */
     herdrCoreSocketPath: z.string().default(""),
-    /** Optional explicit path to the `rex` binary; empty uses `PATH`. */
+    /** Optional explicit path to the `rex` binary; empty checks `PATH` and standard install locations (e.g. `Rex.app`, `~/.local/bin/rex`). */
     rexBin: z.string().default(""),
     /** Off: no new Pi discovery, import or launch. Open chats stay observable and can finish or stop. */
     enablePi: z.boolean().optional(),
@@ -40,9 +43,12 @@ export const muxSettings = defineSettings({
     compactTimeline: z.boolean().default(true),
     /** On: send Paseo native notifications when a Mux agent becomes blocked or finishes a turn while unseen. */
     notificationsEnabled: z.boolean().default(true),
-  }).transform(({ enablePi, enableOmp, ...values }) => ({
+    /** Explicit remote machine name -> Paseo host `serverId` aliases (case-sensitive keys; never stores mutable labels). */
+    remoteHostAliases: z.record(z.string(), z.string()).default({}),
+  }).transform(({ enablePi, enableOmp, remoteHostAliases, ...values }) => ({
     ...values,
     enablePi: enablePi ?? (enableOmp !== false),
+    remoteHostAliases: normalizeRemoteHostAliases(remoteHostAliases),
   })),
 });
 

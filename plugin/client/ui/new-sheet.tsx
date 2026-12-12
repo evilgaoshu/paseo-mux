@@ -196,19 +196,20 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   // An agent needs a local folder to start in: a remote workspace, or one reported without a folder, only takes a terminal.
   const blockedReason = agent ? agentBlockedReason(workspace) : null;
   const agentBlocked = blockedReason !== null;
-  const effectiveTargetBackend: BackendKind | null = usesSelectedWorkspace
-    ? workspaceBackend
-    : activeBackend !== "auto"
-      ? activeBackend
-      : backends?.mode === "rex"
-        ? "rex"
-        : backends?.mode === "herdr-core"
-          ? "herdr-core"
-          : backends?.mode === "tmux"
-            ? "tmux"
-            : (launchBackends[0] ?? null);
+  const effectiveTargetBackend: BackendKind | null = (() => {
+    if (workspace && usesSelectedWorkspace) return workspaceBackend;
+    if (showBackendSelector && activeBackend !== "auto") return activeBackend;
+    if (backends?.mode === "herdr-core" || backends?.mode === "rex" || backends?.mode === "tmux") {
+      return backends.mode;
+    }
+    if (!showBackendSelector && defaultBackend !== "auto") return defaultBackend;
+    // Auto priority prefers attachable backends (herdr-core -> tmux) before Rex; only resolves to Rex when it is the sole launch backend.
+    if (launchBackends.length === 1) return launchBackends[0]!;
+    return null;
+  })();
+  const canAttachTerminal = effectiveTargetBackend === null || backendSupportsTerminalAttach(effectiveTargetBackend);
   const terminalBlockedReason =
-    !agent && effectiveTargetBackend !== null && !backendSupportsTerminalAttach(effectiveTargetBackend)
+    !agent && !canAttachTerminal && effectiveTargetBackend !== null
       ? `${backendLabel(effectiveTargetBackend)} panes cannot attach interactively in Paseo. Choose an agent, or pick a herdr-core or tmux workspace.`
       : null;
   const terminalBlocked = terminalBlockedReason !== null;
@@ -221,7 +222,9 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
       : null;
   const completionMessage = agent
     ? (place ? `Started ${agent.label} in ${place}` : `Started ${agent.label}`)
-    : (place ? `Opened terminal in ${place}` : "Opened terminal");
+    : canAttachTerminal
+      ? (place ? `Opened terminal in ${place}` : "Opened terminal")
+      : (place ? `Created pane in ${place}` : "Created Rex pane");
 
   const mutation = useMutation({
     mutationKey: NEW_SHEET_CREATE_MUTATION_KEY,
@@ -307,14 +310,16 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     if (localError) setLocalError(null);
   }, [localError]);
 
-  const verb = agent ? `Start ${agent.label}` : "Open terminal";
+  const verb = agent ? `Start ${agent.label}` : canAttachTerminal ? "Open terminal" : "Create pane";
   const startLabel = starting
-    ? (agent ? `Starting ${agent.label}…` : "Opening…")
+    ? (agent ? `Starting ${agent.label}…` : canAttachTerminal ? "Opening…" : "Creating…")
     : needsChoice
       ? "Choose a workspace"
       : place
         ? `${verb} in ${place}`
-        : verb;
+        : agent || canAttachTerminal
+          ? verb
+          : "Create Rex pane";
   const targetIdSet = useMemo(() => new Set(targetWorkspaceIds), [targetWorkspaceIds]);
   const sortedWorkspaces = useMemo(() => {
     const ordered = [...workspaces].sort((a, b) => a.number - b.number);
@@ -342,7 +347,15 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
           ))}
           <Chip label="Terminal" selected={!agent} disabled={starting} onPress={() => setWhat(TERMINAL_LAUNCH_ID)} styles={styles} theme={theme} />
         </View>
-        {!agent ? <Text style={styles.small}>An empty pane, opened here as a terminal. Start anything you like in it.</Text> : null}
+        {!agent ? (
+          <Text style={styles.small}>
+            {canAttachTerminal
+              ? "An empty pane, opened here as a terminal. Start anything you like in it."
+              : workspace && usesSelectedWorkspace && workspace.remoteMachines.length > 0
+                ? `Creates a new terminal pane in Rex on ${workspace.remoteMachines.join(", ")}. Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app.`
+                : "Creates a new terminal pane in Rex. Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app."}
+          </Text>
+        ) : null}
       </SheetSection>
 
       <SheetSection label="In" styles={styles}>

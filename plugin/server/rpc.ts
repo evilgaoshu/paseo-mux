@@ -26,6 +26,7 @@ export { DEFAULT_FIND_ON_PATH_TTL_MS, clearFindOnPathCache, findOnPath, withDead
 export { FACTS_DEADLINE_MS } from "./rpc-probes.js";
 export { DEFAULT_STATE_POLL_LEASE_MS } from "./rpc-state-poll.js";
 export {
+  DEFAULT_MAX_OVERVIEW_BUILD_FAILURES,
   DEFAULT_OVERVIEW_PUSH_COALESCE_MS,
   DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS,
   MAX_OVERVIEW_SUBSCRIPTIONS,
@@ -99,7 +100,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     agentIdToTerminalId,
     terminalIdToAgentId,
     backend,
-    attach: createAttachCommands(deps, now),
+    attach: createAttachCommands(deps, now, home),
     statePoll: createStatePoller({
       deps,
       now,

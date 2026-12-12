@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { registerToastApi, resetToastBridge } from "../client/toast-bridge.js";
 import { muxQuotaRefreshRpc } from "../shared/rpc.js";
 
 // The screens pull in react-native, which can't load under Node; only the contribution ids matter here.
@@ -133,16 +134,33 @@ describe("client contributions", () => {
 
     const quotaAction = actions.find((a) => a.id === "refresh-quota");
     expect(quotaAction).toBeDefined();
-    const rpc = vi.fn(async () => ({}));
-    await quotaAction!.run!({ rpc });
-    expect(rpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
+    const toast = { show: vi.fn(), error: vi.fn() };
+    resetToastBridge();
+    const unregisterToast = registerToastApi(toast);
+    try {
+      const rpc = vi.fn(async () => ({}));
+      await quotaAction!.run!({ rpc });
+      expect(rpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
+      expect(toast.show).toHaveBeenCalledExactlyOnceWith("Antigravity quota refreshed", { variant: "success" });
 
-    const slashQuota = slashCommands.find((cmd) => cmd.name === "refresh-quota");
-    expect(slashQuota).toMatchObject({ name: "refresh-quota", context: "agent" });
-    const slashRpc = vi.fn(async () => ({}));
-    await slashQuota!.onSubmit!({ rpc: slashRpc, args: "" });
-    expect(slashRpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
-    cleanup();
+      const slashQuota = slashCommands.find((cmd) => cmd.name === "refresh-quota");
+      expect(slashQuota).toMatchObject({ name: "refresh-quota", context: "agent" });
+      const slashRpc = vi.fn(async () => ({}));
+      await slashQuota!.onSubmit!({ rpc: slashRpc, args: "" });
+      expect(slashRpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
+      expect(toast.show).toHaveBeenCalledTimes(2);
+
+      // Slash command error path cleans RPC protocol metadata via shared runQuotaRefresh helper.
+      const failingSlashRpc = vi.fn(async () => {
+        throw new Error("CLI unavailable requestType=plugin.rpc.invoke.request code=handler_error");
+      });
+      await slashQuota!.onSubmit!({ rpc: failingSlashRpc, args: "" });
+      expect(failingSlashRpc).toHaveBeenCalledTimes(1);
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith("CLI unavailable");
+    } finally {
+      unregisterToast();
+      cleanup();
+    }
   });
 
   it("degrades cleanly on older Paseo 0.19.x hosts without newer contribution APIs", async () => {

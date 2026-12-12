@@ -734,6 +734,130 @@ describe("parseInputBox (codex)", () => {
     expect(verifyPastedInput("codex", twoBlank, "/model")).toEqual({ ok: true });
   });
 
+  it("ignores Codex startup Braille animation overlapping a known placeholder on non-ANSI screens while still rejecting real drafts (synthetic inline screens, not real captures, #246)", () => {
+    const footer = [
+      "  GPT-6.2-Sol default · /tmp/pmx-workspace",
+      "  ← for agents · ? for shortcuts",
+    ];
+
+    // 1. Unbordered non-ANSI screen: Braille particles (U+2800-U+28FF) on placeholder line + lines beneath -> empty.
+    const unborderedBrailleOverlay = [
+      "› Ask Codex to do anything        ⢀⣤⣶⣿",
+      "                                  ⠈⠙⠛⠿",
+      "                                   ⠁⠂⠄",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", unborderedBrailleOverlay)).toEqual({ kind: "empty" });
+
+    // 2. Unbordered non-ANSI screen: Braille particles only on the placeholder line -> empty.
+    const unborderedSingleLineBraille = [
+      "› Explain this codebase     ⣀⣤⣤⣤⣀⣀",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", unborderedSingleLineBraille)).toEqual({ kind: "empty" });
+
+    // 3. Unbordered non-ANSI screen: plain placeholder line + Braille-only lines beneath -> empty.
+    const unborderedBelowOnlyBraille = [
+      "› Ask Codex to do anything",
+      "                              ⠈⠙⠛⠿⠿⠿⠿⠛⠉",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", unborderedBelowOnlyBraille)).toEqual({ kind: "empty" });
+
+    // 4. Ruled/framed non-ANSI screen (`───`): Braille on placeholder line + Braille-only line inside rules -> empty.
+    const ruledBrailleOverlay = [
+      RULE,
+      "› Ask Codex to do anything        ⢀⣤⣶⣿",
+      "                                  ⠈⠙⠛⠿",
+      RULE,
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", ruledBrailleOverlay)).toEqual({ kind: "empty" });
+
+    // 5. FAIL-CLOSED: Real multi-line user draft consisting of Braille characters -> MUST reject as draft.
+    const pureBrailleUserDraft = [
+      "› ⠁⠂⠄",
+      "  ⠈⠐⠠",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", pureBrailleUserDraft)).toEqual({
+      kind: "draft",
+      text: "⠁⠂⠄\n⠈⠐⠠",
+    });
+
+    // 6. FAIL-CLOSED: Real user draft mixed with Braille animation characters -> MUST reject as draft.
+    const realDraftMixedWithBraille = [
+      "› fix the parser bug        ⢀⣤⣶⣿",
+      "                            ⠈⠙⠛⠿",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", realDraftMixedWithBraille)).toEqual({
+      kind: "draft",
+      text: "fix the parser bug        ⢀⣤⣶⣿\n⠈⠙⠛⠿",
+    });
+
+    // 7. FAIL-CLOSED: Known placeholder + Braille on line 1, BUT real draft text on line 2 -> MUST reject as draft.
+    const placeholderWithRealSecondLine = [
+      "› Ask Codex to do anything        ⢀⣤⣶⣿",
+      "  actually do this task",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", placeholderWithRealSecondLine)).toEqual({
+      kind: "draft",
+      text: "Ask Codex to do anything        ⢀⣤⣶⣿\nactually do this task",
+    });
+
+    // 8. FAIL-CLOSED: Ruled box with placeholder + Braille on line 1, real text mixed with Braille on line 2 -> draft.
+    const ruledPlaceholderWithMixedSecondLine = [
+      RULE,
+      "› Ask Codex to do anything        ⢀⣤⣶⣿",
+      "  ⢀⣤ real draft line ⠿",
+      RULE,
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", ruledPlaceholderWithMixedSecondLine)).toEqual({
+      kind: "draft",
+      text: "Ask Codex to do anything        ⢀⣤⣶⣿\n⢀⣤ real draft line ⠿",
+    });
+
+    // 9. FAIL-CLOSED: Placeholder prefix + extra real text + Braille -> MUST NOT match placeholder -> draft.
+    const extendedPlaceholderWithBraille = [
+      "› Ask Codex to do anything now    ⢀⣤⣶⣿",
+      "                                  ⠈⠙⠛⠿",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", extendedPlaceholderWithBraille)).toEqual({
+      kind: "draft",
+      text: "Ask Codex to do anything now    ⢀⣤⣶⣿\n⠈⠙⠛⠿",
+    });
+
+    // 10. FAIL-CLOSED: ANSI-styled real single-line Braille draft -> MUST reject as draft.
+    const ansiBrailleDraft = [
+      "\x1b[1m›\x1b[0m ⠁⠂⠄",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", ansiBrailleDraft)).toEqual({
+      kind: "draft",
+      text: "⠁⠂⠄",
+    });
+
+    // 11. Open completion menu above a Braille-overlaid placeholder is STILL caught as completion_menu.
+    const popupAboveBraille = [
+      "› /model          choose what model",
+      "  /status         show current session configuration",
+      "",
+      "› Ask Codex to do anything        ⢀⣤⣶⣿",
+      "                                  ⠈⠙⠛⠿",
+      ...footer,
+    ].join("\n");
+    expect(parseInputBox("codex", popupAboveBraille)).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/model"],
+      text: "",
+    });
+  });
+
   it("detects Codex completion popups (above and below: slash commands, @ files, second › cursor, bordered)", () => {
     const slashIndented = [
       "› /mo",

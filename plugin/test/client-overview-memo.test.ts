@@ -101,6 +101,9 @@ vi.mock("@tanstack/react-query", () => ({
   useMutation: () => stableImportMutation,
 }));
 
+let mockTickValue = 0;
+const useTickSpy = vi.fn((_intervalMs: number | null) => mockTickValue);
+
 vi.mock("../client/ui/hooks.js", () => ({
   useCopyText: () => stableCopyText,
   useInstallCompanion: () => stableInstallCompanion,
@@ -109,7 +112,7 @@ vi.mock("../client/ui/hooks.js", () => ({
   useOpenTerminal: () => stableOpenTerminal,
   useOverview: () => mockOverviewState,
   useRemoteHosts: () => mockRemoteHostsState,
-  useTick: () => 0,
+  useTick: (intervalMs: number | null) => useTickSpy(intervalMs),
 }));
 
 const PaneSheetStub = vi.fn((_props: Record<string, unknown>) => null);
@@ -118,6 +121,7 @@ const NewSheetStub = vi.fn(() => null);
 const BackendsSheetStub = vi.fn(() => null);
 const FilterSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 const SortSheetStub = vi.fn((_props: Record<string, unknown>) => null);
+const RemoteHostAliasSheetStub = vi.fn((_props: Record<string, unknown>) => null);
 
 vi.mock("../client/ui/pane-sheet.js", () => ({
   PaneSheet: (props: Record<string, unknown>) => PaneSheetStub(props),
@@ -127,6 +131,9 @@ vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet: () => NewSheetStub() }))
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet: () => BackendsSheetStub() }));
 vi.mock("../client/ui/filter-sheet.js", () => ({ FilterSheet: (props: Record<string, unknown>) => FilterSheetStub(props) }));
 vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet: (props: Record<string, unknown>) => SortSheetStub(props) }));
+vi.mock("../client/ui/remote-host-alias-picker.js", () => ({
+  RemoteHostAliasSheet: (props: Record<string, unknown>) => RemoteHostAliasSheetStub(props),
+}));
 
 const THEME = {
   colors: {
@@ -658,6 +665,60 @@ describe("MuxOverviewScreen memo stability across polls (Issue #154 Sub-item 1)"
       releaseSub();
       unregister();
       queryClient.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it("advances activity recency buckets on idle 60s foreground ticks without server pushes while keeping non-activity sorts tick-free (#251)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE_TIME);
+    mockTickValue = 0;
+    useTickSpy.mockClear();
+
+    try {
+      const { render, flatListProps } = await mountOverview();
+      // Pane a1 had activity 14 minutes ago (just inside "Active now" < 15m); a2 had activity 2 minutes ago.
+      setPoll({
+        dataUpdatedAt: BASE_TIME,
+        rawSkewMs: 0,
+        workspaces: makeWorkspaces({
+          a1: { lastActivityAt: new Date(BASE_TIME - 14 * 60_000).toISOString() },
+          a2: { lastActivityAt: new Date(BASE_TIME - 2 * 60_000).toISOString() },
+          b1: { lastActivityAt: new Date(BASE_TIME - 2 * 60_000).toISOString() },
+        }),
+      });
+      render();
+      // Default `project` sort MUST NOT mount the 60s screen-level ActivityBucketClock (only leaf PaneRow 15s clocks run).
+      expect(useTickSpy).not.toHaveBeenCalledWith(60_000);
+
+      // Switch grouping to `activity`: mounts ActivityBucketClock (60s foreground tick); all 3 panes start in "Active now".
+      const lastSortProps = SortSheetStub.mock.calls.at(-1)?.[0] as { onChange: (sort: OverviewSort) => void };
+      act(() => {
+        lastSortProps.onChange({ by: "activity", dir: "desc" });
+      });
+      expect(useTickSpy).toHaveBeenCalledWith(60_000);
+      const initialSections = flatListProps().data as readonly PaneSection[];
+      expect(initialSections.map((s) => s.title)).toEqual(["Active now"]);
+
+      // Advance wall clock by 2 minutes and tick the 60s activity clock with ZERO new server snapshots (0 idle wire pushes).
+      vi.setSystemTime(BASE_TIME + 2 * 60_000);
+      mockTickValue = 2;
+      render();
+
+      // a1 is now 16 minutes old and MUST age out of "Active now" into "Last hour" without any server push!
+      const sectionsAfterIdle = flatListProps().data as readonly PaneSection[];
+      expect(sectionsAfterIdle.map((s) => s.title)).toEqual(["Active now", "Last hour"]);
+      expect(sectionsAfterIdle[1]!.items.map((item) => item.agent.terminalId)).toEqual(["hc:t1"]);
+
+      // Switching back to `project` unmounts ActivityBucketClock (zero further 60s screen-level ticks).
+      useTickSpy.mockClear();
+      const sortPropsAfter = SortSheetStub.mock.calls.at(-1)?.[0] as { onChange: (sort: OverviewSort) => void };
+      act(() => {
+        sortPropsAfter.onChange({ by: "project", dir: "asc" });
+      });
+      expect(useTickSpy).not.toHaveBeenCalledWith(60_000);
+    } finally {
+      mockTickValue = 0;
       vi.useRealTimers();
     }
   });

@@ -17,6 +17,7 @@ import {
   resolveLayeredSessionRef,
   sanitizeSessionId,
   sanitizeSessionPath,
+  stripSessionArgsFromArgv,
 } from "../server/backend/session-ref.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
@@ -118,9 +119,39 @@ describe("shared neutral backend modules (#25 F)", () => {
         "resume",
         "id1",
       ]);
+      expect(mapAgentExecutable("codex", ["-m", "gpt-5"], { backendLabel: "tmux" })).toEqual([
+        "codex",
+        "--no-daemon",
+        "-m",
+        "gpt-5",
+      ]);
+      expect(mapAgentExecutable("codex", ["-m", "gpt-5"], { backendLabel: "tmux", codexNoDaemon: false })).toEqual([
+        "codex",
+        "-m",
+        "gpt-5",
+      ]);
       expect(
         mapAgentExecutable("codex", ["--no-daemon", "resume", "id1"], { backendLabel: "herdr-core", codexNoDaemon: true }),
       ).toEqual(["codex", "--no-daemon", "resume", "id1"]);
+      expect(
+        mapAgentExecutable("codex", ["resume", "id1", "--no-daemon"], { backendLabel: "Rex", codexNoDaemon: true }),
+      ).toEqual(["codex", "resume", "id1", "--no-daemon"]);
+      // `--no-daemon` after `--` is a positional argument, not a flag.
+      expect(
+        mapAgentExecutable("codex", ["--", "--no-daemon"], { backendLabel: "tmux", codexNoDaemon: true }),
+      ).toEqual(["codex", "--no-daemon", "--", "--no-daemon"]);
+      // In-pane reset preserving `--no-daemon` from leader argv never duplicates `--no-daemon`.
+      const resetArgs = stripSessionArgsFromArgv(
+        "codex",
+        ["codex", "--no-daemon", "resume", "sess-1", "-m", "gpt-5"],
+        ["--model", "gpt-5.4"],
+      );
+      expect(mapAgentExecutable("codex", resetArgs, { backendLabel: "tmux", codexNoDaemon: true })).toEqual([
+        "codex",
+        "--no-daemon",
+        "--model",
+        "gpt-5.4",
+      ]);
       expect(mapAgentExecutable("Antigravity-CLI", [], { backendLabel: "Rex", allowAliases: true })).toEqual(["agy"]);
       expect(mapAgentExecutable("claude-code", [], { backendLabel: "Rex", allowAliases: true })).toEqual(["claude"]);
       expect(() => mapAgentExecutable("claude-code", [], { backendLabel: "tmux" })).toThrow(
@@ -275,18 +306,35 @@ describe("shared neutral backend modules (#25 F)", () => {
   });
 
   describe("agent-probes.ts & session-ref.ts", () => {
-    it("builds default probe table from harness registry skipping 'any' fallback and rejects unknown app hints", () => {
+    it("builds default probe table from harness registry with dedicated + allowlisted generic probes and rejects unknown app hints", () => {
       const table = buildAgentProbeTable(harnesses);
-      expect(table.entries.map((e) => e.kind)).toEqual(["pi", "claude", "codex", "agy"]);
+      expect(table.entries.map((e) => e.kind)).toEqual([
+        "pi",
+        "claude",
+        "codex",
+        "agy",
+        "omp",
+        "opencode",
+        "gemini",
+        "aider",
+      ]);
       expect(table.mapAppHint("Antigravity-CLI")).toBe("agy");
       expect(table.mapAppHint("claude-code")).toBe("claude");
-      expect(table.mapAppHint("opencode")).toBeNull();
+      expect(table.mapAppHint("omp")).toBe("omp");
+      expect(table.mapAppHint("oh-my-pi")).toBe("omp");
+      expect(table.mapAppHint("opencode")).toBe("opencode");
+      expect(table.mapAppHint("open-code")).toBe("opencode");
+      expect(table.mapAppHint("gemini")).toBe("gemini");
+      expect(table.mapAppHint("aider")).toBe("aider");
       expect(table.mapAppHint("bash")).toBeNull();
+      expect(table.mapAppHint("vim")).toBeNull();
       expect(table.mapAppHint("forged-app")).toBeNull();
       expect(table.mapAppHint("   ")).toBeNull();
       expect(table.hasPidSessionReader("claude")).toBe(true);
       expect(table.hasPidSessionReader("agy")).toBe(true);
       expect(table.hasPidSessionReader("pi")).toBe(false);
+      expect(table.hasPidSessionReader("omp")).toBe(false);
+      expect(table.hasPidSessionReader("opencode")).toBe(false);
 
       const customTable = createAgentProbeTable([
         {

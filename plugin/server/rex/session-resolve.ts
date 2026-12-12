@@ -38,8 +38,15 @@ import {
   type RexTerminalModes,
   type RexTerminalSize,
 } from "./parse.js";
+import { MAX_REMOTE_STALE_FAILURES } from "./transport.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
-import type { RexHostSnapshots } from "./snapshot.js";
+import type { RexBlockInspectOptions, RexHostSnapshots } from "./snapshot.js";
+
+type BlockCallResult<T> =
+  | { status: "ok"; value: T }
+  | { status: "unsupported" }
+  | { status: "not_found"; error: unknown }
+  | { status: "failed"; error: unknown };
 
 export interface InspectedRexBlock {
   pane: PaneInfo;
@@ -53,13 +60,22 @@ export type RexBlockEventPatchResult =
   | { kind: "noop" }
   | { kind: "refresh"; scope: RexBlockRefreshScope };
 
+export function isRexMethodNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { stderr?: unknown; message?: unknown };
+  const msg = `${typeof e.stderr === "string" ? e.stderr : ""} ${typeof e.message === "string" ? e.message : ""}`.toLowerCase();
+  return (
+    msg.includes("method_not_found") ||
+    msg.includes("no handler for method") ||
+    msg.includes("unknown block method")
+  );
+}
+
 export function isRexBlockNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
+  if (isRexMethodNotFoundError(error)) return false;
   const e = error as { code?: unknown; status?: unknown; stderr?: unknown; message?: unknown };
   const msg = `${typeof e.stderr === "string" ? e.stderr : ""} ${typeof e.message === "string" ? e.message : ""}`.toLowerCase();
-  if (msg.includes("method_not_found") || msg.includes("no handler for method") || msg.includes("unknown block method")) {
-    return false;
-  }
   if (e.code === 3 || e.status === 3) return true;
   return msg.includes("not found") || msg.includes("invalid block id");
 }
@@ -105,19 +121,27 @@ export class RexInspector {
     const target = parseRexPaneTarget(paneId);
     if (!target) throw new BackendError("pane_not_found", `Invalid Rex pane_id: ${paneId}`);
     if (cached) {
-      const fresh = this.snapshots.freshHostSnapshot(target.host ?? "");
-      if (fresh) {
-        const hit = fresh.processByPaneId.get(paneId);
+      const snap = this.snapshots.cachedHostSnapshotForOverview(target.host);
+      if (snap) {
+        const hit = snap.processByPaneId.get(paneId);
         if (hit) {
           return { type: "pane_process_info", process_info: hit };
         }
       }
     }
     const block = await this.resolveBlockTarget(paneId, options, !cached);
-    const [procRaw, pwd] = await Promise.all([
-      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
-      this.blockCallPwd(block.host, block.sessionId, block.id, options),
+    const [procRes, pwdRes] = await Promise.all([
+      this.blockCallJsonResult(block.host, block.sessionId, block.id, "process", options),
+      this.blockCallPwdResult(block.host, block.sessionId, block.id, options),
     ]);
+    if (procRes.status === "not_found" || pwdRes.status === "not_found") {
+      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    }
+    if (procRes.status === "failed") {
+      throw procRes.error;
+    }
+    const procRaw = procRes.status === "ok" ? procRes.value : null;
+    const pwd = pwdRes.status === "ok" ? pwdRes.value : null;
     const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, pwd);
     if (!block.host) {
       await this.enrichLocalProcess(proc, procRaw);
@@ -134,7 +158,7 @@ export class RexInspector {
     if (target.host !== null) {
       // Remote Rex pane: NEVER read local `/proc` or run local `/bin/ps`.
       if (cached) {
-        const snap = this.snapshots.freshHostSnapshot(target.host);
+        const snap = this.snapshots.cachedHostSnapshotForOverview(target.host);
         if (snap) {
           const hit = snap.processByPaneId.get(paneId);
           if (hit) {
@@ -148,8 +172,18 @@ export class RexInspector {
         }
       }
       const block = await this.resolveBlockTarget(paneId, options, !cached);
-      const procRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "process", options);
-      const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, null);
+      const procRes = await this.blockCallJsonResult(block.host, block.sessionId, block.id, "process", options);
+      if (procRes.status === "not_found") {
+        throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+      }
+      if (procRes.status === "failed") {
+        throw procRes.error;
+      }
+      const proc = parseProcessPayload(
+        toRexPaneId(block.id, block.host),
+        procRes.status === "ok" ? procRes.value : null,
+        null,
+      );
       return buildRemoteProcessIdentity({
         host: target.host,
         pid: proc.foreground_process_group_id ?? proc.shell_pid ?? null,
@@ -216,6 +250,7 @@ export class RexInspector {
       agent_session: agentSession,
       scroll: null,
       revision,
+      ...(state.stale ? { stale: true } : {}),
     };
 
     if (agentKind !== null) {
@@ -223,13 +258,13 @@ export class RexInspector {
     }
     const rawPending = this.blocks.pendingLaunches.get(paneId);
     let pendingLaunch: typeof rawPending;
-    if (rawPending && Date.now() - rawPending.startedAt < 60_000) {
+    if (rawPending && this.config.now() - rawPending.startedAt < 60_000) {
       pendingLaunch = rawPending;
     } else if (rawPending) {
       this.blocks.pendingLaunches.delete(paneId);
     }
 
-    const seqState = this.blocks.blockStates.observe(paneId, status, startWriteEpoch);
+    const seqState = this.blocks.blockStates.observe(paneId, status, startWriteEpoch, { stale: Boolean(state.stale) });
 
     const agent: AgentInfo | null = agentKind
       ? {
@@ -256,6 +291,7 @@ export class RexInspector {
           cwd,
           foreground_cwd: fgCwd,
           revision,
+          ...(state.stale ? { stale: true } : {}),
         }
       : pendingLaunch
         ? {
@@ -282,38 +318,240 @@ export class RexInspector {
             cwd,
             foreground_cwd: fgCwd,
             revision,
+            ...(state.stale ? { stale: true } : {}),
           }
         : null;
 
     return { pane, agent, proc, state };
   }
 
+  private stalePreservationCheck(
+    prevState: RexBlockInspectState | undefined,
+    hostFailures = 0,
+  ): { canPreserve: boolean; withinAge: boolean; nextFailures: number; origin: number } {
+    const prevFailures = Math.max(prevState?.consecutiveFailures ?? 0, hostFailures);
+    const nextFailures = prevFailures + 1;
+    const nowMs = this.config.now();
+    const origin = prevState?.lastFreshAt ?? 0;
+    const maxAge = this.config.remoteMaxStaleMs;
+    const age = origin > 0 ? nowMs - origin : Number.POSITIVE_INFINITY;
+    const withinAge = Boolean(prevState) && maxAge > 0 && age >= 0 && age < maxAge;
+    const canPreserve = withinAge && nextFailures < MAX_REMOTE_STALE_FAILURES;
+    return { canPreserve, withinAge, nextFailures, origin };
+  }
+
   async inspectBlock(
     block: RawRexBlock,
     options: RequestOptions,
-  ): Promise<InspectedRexBlock> {
+    inspectOptions: RexBlockInspectOptions = {},
+  ): Promise<InspectedRexBlock | null> {
     const paneId = toRexPaneId(block.id, block.host);
     const startWriteEpoch = this.blocks.blockStates.writeEpochOf(paneId);
 
-    const [procRaw, pwd, titleRaw, progStatusRaw] = await Promise.all([
-      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
-      this.blockCallPwd(block.host, block.sessionId, block.id, options),
-      this.blockCallTitle(block.host, block.sessionId, block.id, options),
-      this.blockCallJson(block.host, block.sessionId, block.id, "program_status", options),
+    const [procRes, pwdRes, titleRes, progStatusRes] = await Promise.all([
+      this.blockCallJsonResult(block.host, block.sessionId, block.id, "process", options),
+      this.blockCallPwdResult(block.host, block.sessionId, block.id, options),
+      this.blockCallTitleResult(block.host, block.sessionId, block.id, options),
+      this.blockCallJsonResult(block.host, block.sessionId, block.id, "program_status", options),
     ]);
 
+    if (
+      procRes.status === "not_found" ||
+      pwdRes.status === "not_found" ||
+      titleRes.status === "not_found" ||
+      progStatusRes.status === "not_found"
+    ) {
+      return null;
+    }
+
+    const nowMs = this.config.now();
+
+    if (inspectOptions.live) {
+      if (procRes.status === "failed") throw procRes.error;
+      if (progStatusRes.status === "failed") throw progStatusRes.error;
+      const procRaw = procRes.status === "ok" ? procRes.value : null;
+      const pwd = pwdRes.status === "ok" ? pwdRes.value : null;
+      const titleRaw = titleRes.status === "ok" ? titleRes.value : null;
+      const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
+
+      const proc = parseProcessPayload(paneId, procRaw, pwd);
+      if (!block.host) {
+        await this.enrichLocalProcess(proc, procRaw);
+      }
+      const progStatusRecords = extractProgramStatusRecordsMap(progStatusRaw);
+      const progStatus = parseProgramStatusPayload([...progStatusRecords.values()]);
+      const probes = this.config.getProbes();
+      const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
+
+      let agentSession: AgentSessionInfo | null = null;
+      if (agentKind) {
+        agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options);
+      }
+
+      return this.buildInspectedBlock(
+        {
+          block,
+          pwd,
+          titleRaw,
+          progStatusRecords,
+          progStatus,
+          proc,
+          agentKind,
+          agentSession,
+          processGeneration: null,
+          stale: false,
+          lastFreshAt: nowMs,
+          consecutiveFailures: 0,
+        },
+        startWriteEpoch,
+      );
+    }
+
+    const prevState = inspectOptions.prevState;
+    const { canPreserve, withinAge, nextFailures, origin } = this.stalePreservationCheck(
+      prevState,
+      inspectOptions.hostFailures ?? 0,
+    );
+
+    const pwd =
+      pwdRes.status === "ok"
+        ? pwdRes.value
+        : pwdRes.status === "failed" && withinAge && prevState
+          ? prevState.pwd
+          : null;
+    const titleRaw =
+      titleRes.status === "ok"
+        ? titleRes.value
+        : titleRes.status === "failed" && withinAge && prevState
+          ? prevState.titleRaw
+          : null;
+
+    if (procRes.status === "failed") {
+      if (canPreserve && prevState) {
+        return this.buildInspectedBlock(
+          {
+            ...prevState,
+            block,
+            pwd,
+            titleRaw,
+            stale: true,
+            lastFreshAt: origin,
+            consecutiveFailures: nextFailures,
+          },
+          startWriteEpoch,
+        );
+      }
+      const proc = parseProcessPayload(paneId, null, pwd);
+      return this.buildInspectedBlock(
+        {
+          block,
+          pwd,
+          titleRaw,
+          progStatusRecords: new Map(),
+          progStatus: null,
+          proc,
+          agentKind: null,
+          agentSession: null,
+          processGeneration: null,
+          stale: false,
+          lastFreshAt: 0,
+          consecutiveFailures: nextFailures,
+        },
+        startWriteEpoch,
+      );
+    }
+
+    const procRaw = procRes.status === "ok" ? procRes.value : null;
     const proc = parseProcessPayload(paneId, procRaw, pwd);
     if (!block.host) {
       await this.enrichLocalProcess(proc, procRaw);
     }
+    const probes = this.config.getProbes();
+
+    if (progStatusRes.status === "failed") {
+      const confirmedChildExited =
+        procRes.status === "ok" &&
+        proc.foreground_processes.length === 0 &&
+        asRecord(procRaw)?.last_exit != null;
+      if (isPlainShellForeground(proc) || confirmedChildExited) {
+        return this.buildInspectedBlock(
+          {
+            block,
+            pwd,
+            titleRaw,
+            progStatusRecords: new Map(),
+            progStatus: null,
+            proc,
+            agentKind: null,
+            agentSession: null,
+            processGeneration: null,
+            stale: false,
+            lastFreshAt: nowMs,
+            consecutiveFailures: 0,
+          },
+          startWriteEpoch,
+        );
+      }
+      const detectedFromProc = probes.detectFromProcess(proc);
+      const kindConflict = Boolean(detectedFromProc && prevState?.agentKind && detectedFromProc !== prevState.agentKind);
+      if (canPreserve && prevState && !kindConflict) {
+        const progStatusRecords = new Map(prevState.progStatusRecords);
+        const progStatus = prevState.progStatus;
+        const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
+        let agentSession: AgentSessionInfo | null = null;
+        if (agentKind) {
+          agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options, prevState);
+        }
+        return this.buildInspectedBlock(
+          {
+            block,
+            pwd,
+            titleRaw,
+            progStatusRecords,
+            progStatus,
+            proc,
+            agentKind,
+            agentSession,
+            processGeneration: null,
+            stale: true,
+            lastFreshAt: origin,
+            consecutiveFailures: nextFailures,
+          },
+          startWriteEpoch,
+        );
+      }
+      const agentKind = detectRexAgentKind(proc, null, probes);
+      let agentSession: AgentSessionInfo | null = null;
+      if (agentKind) {
+        agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options, prevState);
+      }
+      return this.buildInspectedBlock(
+        {
+          block,
+          pwd,
+          titleRaw,
+          progStatusRecords: new Map(),
+          progStatus: null,
+          proc,
+          agentKind,
+          agentSession,
+          processGeneration: null,
+          stale: false,
+          lastFreshAt: kindConflict ? nowMs : 0,
+          consecutiveFailures: kindConflict ? 0 : nextFailures,
+        },
+        startWriteEpoch,
+      );
+    }
+
+    const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
     const progStatusRecords = extractProgramStatusRecordsMap(progStatusRaw);
     const progStatus = parseProgramStatusPayload([...progStatusRecords.values()]);
-    const probes = this.config.getProbes();
     const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
 
     let agentSession: AgentSessionInfo | null = null;
     if (agentKind) {
-      agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options);
+      agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options, prevState);
     }
 
     return this.buildInspectedBlock(
@@ -327,6 +565,9 @@ export class RexInspector {
         agentKind,
         agentSession,
         processGeneration: null,
+        stale: false,
+        lastFreshAt: nowMs,
+        consecutiveFailures: 0,
       },
       startWriteEpoch,
     );
@@ -336,47 +577,9 @@ export class RexInspector {
   async inspectBlockForRefresh(
     block: RawRexBlock,
     options: RequestOptions,
+    prevState?: RexBlockInspectState,
   ): Promise<InspectedRexBlock | null> {
-    const paneId = toRexPaneId(block.id, block.host);
-    const startWriteEpoch = this.blocks.blockStates.writeEpochOf(paneId);
-    const notFound = { hit: false };
-
-    const [procRaw, pwd, titleRaw, progStatusRaw] = await Promise.all([
-      this.blockCallJson(block.host, block.sessionId, block.id, "process", options, notFound),
-      this.blockCallPwd(block.host, block.sessionId, block.id, options, notFound),
-      this.blockCallTitle(block.host, block.sessionId, block.id, options, notFound),
-      this.blockCallJson(block.host, block.sessionId, block.id, "program_status", options, notFound),
-    ]);
-    if (notFound.hit) return null;
-
-    const proc = parseProcessPayload(paneId, procRaw, pwd);
-    if (!block.host) {
-      await this.enrichLocalProcess(proc, procRaw);
-    }
-    const progStatusRecords = extractProgramStatusRecordsMap(progStatusRaw);
-    const progStatus = parseProgramStatusPayload([...progStatusRecords.values()]);
-    const probes = this.config.getProbes();
-    const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-
-    let agentSession: AgentSessionInfo | null = null;
-    if (agentKind) {
-      agentSession = await this.resolveBlockSessionRef(block, agentKind, proc, options);
-    }
-
-    return this.buildInspectedBlock(
-      {
-        block,
-        pwd,
-        titleRaw,
-        progStatusRecords,
-        progStatus,
-        proc,
-        agentKind,
-        agentSession,
-        processGeneration: null,
-      },
-      startWriteEpoch,
-    );
+    return this.inspectBlock(block, options, { prevState });
   }
 
   /**
@@ -427,6 +630,9 @@ export class RexInspector {
         progStatus: nextProgStatus,
         agentKind: nextAgentKind,
         agentSession: nextAgentSession,
+        stale: false,
+        lastFreshAt: this.config.now(),
+        consecutiveFailures: 0,
       };
       return { kind: "patched", inspected: this.buildInspectedBlock(nextState, startWriteEpoch) };
     }
@@ -508,6 +714,9 @@ export class RexInspector {
 
       const prevFgPid = state.proc.foreground_processes[0]?.pid ?? null;
       const nextFgPid = nextProc.foreground_processes[0]?.pid ?? null;
+      if (!nextAgentKind || nextFgPid !== prevFgPid) {
+        this.blocks.liveResumePidByBlock.delete(paneId);
+      }
       let nextAgentSession: AgentSessionInfo | null = null;
       if (nextAgentKind) {
         if (nextAgentKind === state.agentKind && nextFgPid === prevFgPid && state.agentSession !== null) {
@@ -530,6 +739,9 @@ export class RexInspector {
         agentKind: nextAgentKind,
         agentSession: nextAgentSession,
         processGeneration: event.generation ?? state.processGeneration,
+        stale: false,
+        lastFreshAt: this.config.now(),
+        consecutiveFailures: 0,
       };
       return { kind: "patched", inspected: this.buildInspectedBlock(nextState, startWriteEpoch) };
     }
@@ -541,6 +753,7 @@ export class RexInspector {
         foreground_processes: [],
       };
       this.blocks.pendingLaunches.delete(paneId);
+      this.blocks.liveResumePidByBlock.delete(paneId);
       const nextState: RexBlockInspectState = {
         ...state,
         proc: nextProc,
@@ -548,6 +761,9 @@ export class RexInspector {
         progStatus: null,
         agentKind: null,
         agentSession: null,
+        stale: false,
+        lastFreshAt: this.config.now(),
+        consecutiveFailures: 0,
       };
       return { kind: "patched", inspected: this.buildInspectedBlock(nextState, startWriteEpoch) };
     }
@@ -566,13 +782,12 @@ export class RexInspector {
     options: RequestOptions,
   ): Promise<InspectedRexBlock | null> {
     if (scopes.has("all")) {
-      return this.inspectBlockForRefresh(state.block, options);
+      return this.inspectBlockForRefresh(state.block, options, state);
     }
 
     const { block } = state;
     const paneId = toRexPaneId(block.id, block.host);
     const startWriteEpoch = this.blocks.blockStates.writeEpochOf(paneId);
-    const notFound = { hit: false };
 
     const needProcess = scopes.has("process");
     const needPwd = scopes.has("pwd");
@@ -580,19 +795,79 @@ export class RexInspector {
     const needProgStatus = scopes.has("program_status");
     const needResume = scopes.has("program_resume");
 
-    const [procRaw, pwdRes, titleRes, progStatusRaw] = await Promise.all([
-      needProcess ? this.blockCallJson(block.host, block.sessionId, block.id, "process", options, notFound) : Promise.resolve(undefined),
-      needPwd ? this.blockCallPwd(block.host, block.sessionId, block.id, options, notFound) : Promise.resolve(undefined),
-      needTitle ? this.blockCallTitle(block.host, block.sessionId, block.id, options, notFound) : Promise.resolve(undefined),
-      needProgStatus ? this.blockCallJson(block.host, block.sessionId, block.id, "program_status", options, notFound) : Promise.resolve(undefined),
+    const [procRes, pwdRes, titleRes, progStatusRes] = await Promise.all([
+      needProcess ? this.blockCallJsonResult(block.host, block.sessionId, block.id, "process", options) : Promise.resolve(undefined),
+      needPwd ? this.blockCallPwdResult(block.host, block.sessionId, block.id, options) : Promise.resolve(undefined),
+      needTitle ? this.blockCallTitleResult(block.host, block.sessionId, block.id, options) : Promise.resolve(undefined),
+      needProgStatus ? this.blockCallJsonResult(block.host, block.sessionId, block.id, "program_status", options) : Promise.resolve(undefined),
     ]);
-    if (notFound.hit) return null;
+    if (
+      procRes?.status === "not_found" ||
+      pwdRes?.status === "not_found" ||
+      titleRes?.status === "not_found" ||
+      progStatusRes?.status === "not_found"
+    ) {
+      return null;
+    }
 
-    const nextPwd = needPwd ? (pwdRes ?? null) : state.pwd;
-    const nextTitle = needTitle ? (titleRes ?? null) : state.titleRaw;
+    const nowMs = this.config.now();
+    const { canPreserve, nextFailures, origin } = this.stalePreservationCheck(state);
+
+    const nextPwd = needPwd
+      ? pwdRes?.status === "ok"
+        ? pwdRes.value
+        : pwdRes?.status === "failed"
+          ? state.pwd
+          : null
+      : state.pwd;
+    const nextTitle = needTitle
+      ? titleRes?.status === "ok"
+        ? titleRes.value
+        : titleRes?.status === "failed"
+          ? state.titleRaw
+          : null
+      : state.titleRaw;
+
+    const procFailed = needProcess && procRes?.status === "failed";
+    const progStatusFailed = needProgStatus && progStatusRes?.status === "failed";
+
+    if (procFailed) {
+      if (canPreserve) {
+        return this.buildInspectedBlock(
+          {
+            ...state,
+            pwd: nextPwd,
+            titleRaw: nextTitle,
+            stale: true,
+            lastFreshAt: origin,
+            consecutiveFailures: nextFailures,
+          },
+          startWriteEpoch,
+        );
+      }
+      const degradedProc = parseProcessPayload(paneId, null, nextPwd);
+      return this.buildInspectedBlock(
+        {
+          block,
+          pwd: nextPwd,
+          titleRaw: nextTitle,
+          progStatusRecords: new Map(),
+          progStatus: null,
+          proc: degradedProc,
+          agentKind: null,
+          agentSession: null,
+          processGeneration: null,
+          stale: false,
+          lastFreshAt: 0,
+          consecutiveFailures: nextFailures,
+        },
+        startWriteEpoch,
+      );
+    }
 
     let nextProc = state.proc;
     if (needProcess) {
+      const procRaw = procRes?.status === "ok" ? procRes.value : null;
       nextProc = parseProcessPayload(paneId, procRaw, nextPwd);
       if (!block.host) {
         await this.enrichLocalProcess(nextProc, procRaw);
@@ -607,27 +882,63 @@ export class RexInspector {
       }
     }
 
-    const nextProgStatusRecords = needProgStatus
-      ? extractProgramStatusRecordsMap(progStatusRaw)
-      : new Map(state.progStatusRecords);
-    let nextProgStatus = needProgStatus
-      ? parseProgramStatusPayload([...nextProgStatusRecords.values()])
-      : state.progStatus;
-
     const probes = this.config.getProbes();
+    let stale = Boolean(state.stale);
+    let lastFreshAt = state.lastFreshAt ?? nowMs;
+    let consecutiveFailures = state.consecutiveFailures ?? 0;
+
+    let nextProgStatusRecords: Map<string, Record<string, unknown>>;
+    let nextProgStatus: RexBlockInspectState["progStatus"];
     if (needProcess && isPlainShellForeground(nextProc)) {
-      nextProgStatusRecords.clear();
+      nextProgStatusRecords = new Map();
       nextProgStatus = null;
+      stale = false;
+      lastFreshAt = nowMs;
+      consecutiveFailures = 0;
+    } else if (progStatusFailed) {
+      if (canPreserve) {
+        nextProgStatusRecords = new Map(state.progStatusRecords);
+        nextProgStatus = state.progStatus;
+        stale = true;
+        lastFreshAt = origin;
+        consecutiveFailures = nextFailures;
+      } else {
+        nextProgStatusRecords = new Map();
+        nextProgStatus = null;
+        stale = false;
+        lastFreshAt = 0;
+        consecutiveFailures = nextFailures;
+      }
+    } else if (needProgStatus) {
+      nextProgStatusRecords = extractProgramStatusRecordsMap(progStatusRes?.status === "ok" ? progStatusRes.value : null);
+      nextProgStatus = parseProgramStatusPayload([...nextProgStatusRecords.values()]);
+      stale = false;
+      lastFreshAt = nowMs;
+      consecutiveFailures = 0;
+    } else {
+      nextProgStatusRecords = new Map(state.progStatusRecords);
+      nextProgStatus = state.progStatus;
+      if (needProcess) {
+        stale = false;
+        lastFreshAt = nowMs;
+        consecutiveFailures = 0;
+      }
     }
+
     const nextAgentKind = detectRexAgentKind(nextProc, nextProgStatus?.app, probes);
 
     const prevFgPid = state.proc.foreground_processes[0]?.pid ?? null;
     const nextFgPid = nextProc.foreground_processes[0]?.pid ?? null;
+    if (!nextAgentKind || (needProcess && nextFgPid !== prevFgPid)) {
+      this.blocks.liveResumePidByBlock.delete(paneId);
+    }
     let nextAgentSession = state.agentSession;
     if (!nextAgentKind) {
       nextAgentSession = null;
     } else if (needResume || nextAgentKind !== state.agentKind || (needProcess && nextFgPid !== prevFgPid)) {
-      nextAgentSession = await this.resolveBlockSessionRef(block, nextAgentKind, nextProc, options);
+      nextAgentSession = await this.resolveBlockSessionRef(block, nextAgentKind, nextProc, options, state, {
+        explicitResumeEvent: needResume,
+      });
     }
 
     const nextState: RexBlockInspectState = {
@@ -640,6 +951,9 @@ export class RexInspector {
       agentKind: nextAgentKind,
       agentSession: nextAgentSession,
       processGeneration: needProcess ? null : state.processGeneration,
+      stale,
+      lastFreshAt,
+      consecutiveFailures,
     };
     return this.buildInspectedBlock(nextState, startWriteEpoch);
   }
@@ -689,10 +1003,21 @@ export class RexInspector {
     options: RequestOptions,
   ): Promise<{ proc: PaneProcessInfo; agentKind: string | null; status: AgentStatus }> {
     const paneId = toRexPaneId(block.id, block.host);
-    const [procRaw, progStatusRaw] = await Promise.all([
-      this.blockCallJson(block.host, block.sessionId, block.id, "process", options),
-      this.blockCallJson(block.host, block.sessionId, block.id, "program_status", options),
+    const [procRes, progStatusRes] = await Promise.all([
+      this.blockCallJsonResult(block.host, block.sessionId, block.id, "process", options),
+      this.blockCallJsonResult(block.host, block.sessionId, block.id, "program_status", options),
     ]);
+    if (procRes.status === "not_found" || progStatusRes.status === "not_found") {
+      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    }
+    if (procRes.status === "failed") {
+      throw procRes.error;
+    }
+    if (progStatusRes.status === "failed") {
+      throw progStatusRes.error;
+    }
+    const procRaw = procRes.status === "ok" ? procRes.value : null;
+    const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
     const proc = parseProcessPayload(paneId, procRaw, null);
     if (!block.host) {
       await this.enrichLocalProcess(proc, procRaw, { skipTty: true });
@@ -728,34 +1053,79 @@ export class RexInspector {
     agentKind: string,
     proc: PaneProcessInfo,
     options: RequestOptions,
+    prevState?: RexBlockInspectState,
+    behavior: { explicitResumeEvent?: boolean } = {},
   ): Promise<AgentSessionInfo | null> {
     const fgProc = proc.foreground_processes[0];
+    const paneId = toRexPaneId(block.id, block.host);
+    const fgPid = fgProc?.pid ?? proc.foreground_process_group_id ?? null;
     return resolveLayeredSessionRef({
       agentKind,
       argvSourcePrefix: "rex",
       isLocal: !block.host,
       readHook: (livePids) => readRexSessionHook(block.id, agentKind, this.config.hookOpts, livePids),
-      foregroundArgv: fgProc?.argv,
-      proc,
-      pidContext: { home: this.config.hookOpts.home, env: this.config.hookOpts.env },
-      probes: this.config.getProbes(),
-      readFallback: async () => {
-        // Layer 4: Native OSC 7577 `program_resume_records`
-        const resumeRaw = await this.blockCallJson(block.host, block.sessionId, block.id, "program_resume_records", options);
+      readLiveResume: async (livePids) => {
+        // Native OSC 7577 `program_resume_records` (works for both local and remote Rex using Rex's own `proc` PIDs).
+        const resumeRes = await this.blockCallJsonResult(
+          block.host,
+          block.sessionId,
+          block.id,
+          "program_resume_records",
+          options,
+        );
+        if (resumeRes.status === "failed") {
+          const prevFgPid = prevState?.proc.foreground_processes[0]?.pid ?? null;
+          const nextFgPid = fgProc?.pid ?? null;
+          if (prevState?.agentSession && prevState.agentKind === agentKind && nextFgPid === prevFgPid) {
+            return { kind: "ref", info: prevState.agentSession };
+          }
+          return { kind: "absent" };
+        }
+        if (resumeRes.status !== "ok") return { kind: "absent" };
         const probes = this.config.getProbes();
-        for (const rec of extractResumeRecords(resumeRaw)) {
+        const matches: Array<{ chosen: boolean; info: AgentSessionInfo }> = [];
+        for (const rec of extractResumeRecords(resumeRes.value)) {
           if (rec.program) {
             const recKind = probes.mapAppHint(rec.program);
             if (recKind && recKind !== agentKind && probes.entries.some((entry) => entry.kind === recKind)) {
               continue;
             }
           }
+          // Reject stale records whose owner PID does not belong to the live foreground job.
+          if (rec.ownerPid !== null && livePids !== null && !livePids.has(rec.ownerPid)) {
+            continue;
+          }
           const ref = extractSessionRefFromArgv(agentKind, rec.argv);
-          if (ref) return { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref };
+          if (!ref) continue;
+          matches.push({
+            chosen: rec.chosen,
+            info: { source: `rex:resume:${agentKind}`, agent: agentKind, ...ref },
+          });
         }
-        return null;
+        if (matches.length === 0) {
+          if (fgPid !== null && (behavior.explicitResumeEvent || this.blocks.liveResumePidByBlock.get(paneId) === fgPid)) {
+            if (behavior.explicitResumeEvent) this.blocks.liveResumePidByBlock.set(paneId, fgPid);
+            return { kind: "cleared" };
+          }
+          return { kind: "absent" };
+        }
+        const chosen = matches.filter((m) => m.chosen);
+        const pool = chosen.length > 0 ? chosen : matches;
+        const first = pool[0]!.info;
+        for (let i = 1; i < pool.length; i++) {
+          const other = pool[i]!.info;
+          if (other.kind !== first.kind || other.value !== first.value) {
+            return { kind: "ambiguous" };
+          }
+        }
+        if (fgPid !== null) this.blocks.liveResumePidByBlock.set(paneId, fgPid);
+        return { kind: "ref", info: first };
       },
-      fallbackLocalOnly: false,
+      liveResumeLocalOnly: false,
+      foregroundArgv: fgProc?.argv,
+      proc,
+      pidContext: { home: this.config.hookOpts.home, env: this.config.hookOpts.env },
+      probes: this.config.getProbes(),
     });
   }
 
@@ -775,73 +1145,84 @@ export class RexInspector {
     return match;
   }
 
+  private async blockCallJsonResult(
+    host: string | null,
+    sessionId: string,
+    blockId: string,
+    method: string,
+    options: RequestOptions,
+  ): Promise<BlockCallResult<unknown>> {
+    try {
+      const { stdout } = await this.transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, method], {
+        signal: options.signal,
+      });
+      return { status: "ok", value: parseJsonSafe(stdout) };
+    } catch (error) {
+      if (isAbortedOrRetiredError(error)) throw error;
+      if (isRexMethodNotFoundError(error)) return { status: "unsupported" };
+      if (isRexBlockNotFoundError(error)) return { status: "not_found", error };
+      return { status: "failed", error };
+    }
+  }
+
   private async blockCallJson(
     host: string | null,
     sessionId: string,
     blockId: string,
     method: string,
     options: RequestOptions,
-    notFound?: { hit: boolean },
   ): Promise<unknown> {
-    try {
-      const { stdout } = await this.transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, method], {
-        signal: options.signal,
-      });
-      return parseJsonSafe(stdout);
-    } catch (error) {
-      if (isAbortedOrRetiredError(error)) throw error;
-      if (notFound && isRexBlockNotFoundError(error)) notFound.hit = true;
-      return null;
-    }
+    const res = await this.blockCallJsonResult(host, sessionId, blockId, method, options);
+    return res.status === "ok" ? res.value : null;
   }
 
-  private async blockCallPwd(
+  private async blockCallPwdResult(
     host: string | null,
     sessionId: string,
     blockId: string,
     options: RequestOptions,
-    notFound?: { hit: boolean },
-  ): Promise<string | null> {
+  ): Promise<BlockCallResult<string | null>> {
     try {
       const { stdout } = await this.transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "pwd"], {
         signal: options.signal,
       });
       const trimmed = stdout.trim();
-      if (!trimmed) return null;
+      if (!trimmed) return { status: "ok", value: null };
       const parsed = parseJsonSafe(trimmed);
-      if (typeof parsed === "string") return parseRexFileUrl(parsed);
+      if (typeof parsed === "string") return { status: "ok", value: parseRexFileUrl(parsed) };
       const obj = asRecord(parsed);
-      if (obj) return parseRexFileUrl(asString(obj.pwd) ?? asString(obj.url) ?? asString(obj.path));
-      return parseRexFileUrl(trimmed);
+      if (obj) return { status: "ok", value: parseRexFileUrl(asString(obj.pwd) ?? asString(obj.url) ?? asString(obj.path)) };
+      return { status: "ok", value: parseRexFileUrl(trimmed) };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
-      if (notFound && isRexBlockNotFoundError(error)) notFound.hit = true;
-      return null;
+      if (isRexMethodNotFoundError(error)) return { status: "unsupported" };
+      if (isRexBlockNotFoundError(error)) return { status: "not_found", error };
+      return { status: "failed", error };
     }
   }
 
-  private async blockCallTitle(
+  private async blockCallTitleResult(
     host: string | null,
     sessionId: string,
     blockId: string,
     options: RequestOptions,
-    notFound?: { hit: boolean },
-  ): Promise<string | null> {
+  ): Promise<BlockCallResult<string | null>> {
     try {
       const { stdout } = await this.transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "title"], {
         signal: options.signal,
       });
       const trimmed = stdout.trim();
-      if (!trimmed) return null;
+      if (!trimmed) return { status: "ok", value: null };
       const parsed = parseJsonSafe(trimmed);
-      if (typeof parsed === "string") return parsed.trim() || null;
+      if (typeof parsed === "string") return { status: "ok", value: parsed.trim() || null };
       const obj = asRecord(parsed);
-      if (obj) return asString(obj.title)?.trim() || null;
-      return trimmed;
+      if (obj) return { status: "ok", value: asString(obj.title)?.trim() || null };
+      return { status: "ok", value: trimmed };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
-      if (notFound && isRexBlockNotFoundError(error)) notFound.hit = true;
-      return null;
+      if (isRexMethodNotFoundError(error)) return { status: "unsupported" };
+      if (isRexBlockNotFoundError(error)) return { status: "not_found", error };
+      return { status: "failed", error };
     }
   }
 

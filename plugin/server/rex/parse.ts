@@ -53,6 +53,12 @@ export interface RexBlockInspectState {
   agentSession: AgentSessionInfo | null;
   /** Last seen `process_changed` generation (used to ignore out-of-order process events). */
   processGeneration: number | null;
+  /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */
+  stale?: boolean;
+  /** Timestamp (ms) of the last fresh `process` + `program_status` inspection for this block. */
+  lastFreshAt?: number;
+  /** Consecutive probe failures while preserving prior known block state. */
+  consecutiveFailures?: number;
 }
 
 export interface HostSnapshot {
@@ -65,6 +71,10 @@ export interface HostSnapshot {
   processByPaneId: Map<string, PaneProcessInfo>;
   blockStateByPaneId: Map<string, RexBlockInspectState>;
   fetchedAt: number;
+  /** Timestamp (ms) of the last real successful host fetch (not reset by failure-backoff re-stamping). */
+  lastFreshAt?: number;
+  /** True when this snapshot is preserved from a prior fetch after a remote refresh failure. */
+  stale?: boolean;
 }
 
 export type RexBlockRefreshScope =
@@ -526,6 +536,8 @@ export interface RexResumeRecord {
   program: string | null;
   chosen: boolean;
   trusted: boolean | null;
+  ownerPid: number | null;
+  ownerName: string | null;
 }
 
 function isNonEmptyStringArray(value: unknown): value is string[] {
@@ -544,7 +556,7 @@ export function extractResumeRecords(raw: unknown): RexResumeRecord[] {
     if (!node) return;
     if (Array.isArray(node)) {
       if (isNonEmptyStringArray(node)) {
-        out.push({ argv: node, program: null, chosen: false, trusted: null });
+        out.push({ argv: node, program: null, chosen: false, trusted: null, ownerPid: null, ownerName: null });
       } else {
         for (const item of node) visit(item);
       }
@@ -558,11 +570,15 @@ export function extractResumeRecords(raw: unknown): RexResumeRecord[] {
         ? rec.argv
         : null;
     if (argv) {
+      const owner = asRecord(rec.owner);
+      const rawOwnerPid = asNumber(owner?.pid);
       out.push({
         argv,
         program: asString(rec.program)?.trim() || null,
         chosen: rec.chosen === true,
         trusted: typeof rec.trusted === "boolean" ? rec.trusted : null,
+        ownerPid: rawOwnerPid !== undefined && Number.isSafeInteger(rawOwnerPid) && rawOwnerPid > 0 ? rawOwnerPid : null,
+        ownerName: asString(owner?.name)?.trim() || null,
       });
     }
     if (rec.record) visit(rec.record);
@@ -618,7 +634,6 @@ export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: s
     asNumber(lastAncestor?.pid) ??
     asNumber(obj.shell_pid) ??
     asNumber(obj.pid) ??
-    fgPid ??
     null;
   const tty = canonicalTtyDevicePath(asString(obj.tty) ?? asString(fgRaw?.tty));
 
@@ -957,5 +972,6 @@ export function emptyHostSnapshot(host: string | null): HostSnapshot {
     processByPaneId: new Map(),
     blockStateByPaneId: new Map(),
     fetchedAt: 0,
+    lastFreshAt: 0,
   };
 }

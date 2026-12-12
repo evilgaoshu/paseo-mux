@@ -1,7 +1,19 @@
 import type { PluginSubscribeOptions, PluginSubscriptionHandle } from "@getpaseo/plugin/client";
-import { localTerminalIdOnRemote, remoteHostOf, remoteTerminalIdFor } from "../shared/remote.js";
+import {
+  configuredRemoteHostAlias,
+  localTerminalIdOnRemote,
+  normalizeRemoteHostAliases,
+  remoteHostOf,
+  remoteTerminalIdFor,
+  type RemoteHostAliases,
+} from "../shared/remote.js";
 import type { BackendKind } from "../shared/rpc.js";
-import { getClientSubscriptionId, isUnsupportedSubscriptionError } from "./subscription-support.js";
+import {
+  getClientSubscriptionId,
+  isUnsupportedSubscriptionError,
+  safeCloseSubscriptionHandle,
+  SUBSCRIPTION_RETRY_DELAYS_MS,
+} from "./subscription-support.js";
 import { markTerminalViewed } from "./viewed-agents.js";
 
 /**
@@ -26,6 +38,8 @@ const MAX_OPENED_MAPPINGS = 256;
 const MAX_SEQ_ENTRIES = 512;
 /** Fallback renewal interval when Host A is in RPC mode while Host B holds a timer-free subscription lease. */
 export const CROSS_HOST_VIEWER_RENEW_MS = 20_000;
+/** Exponential backoff delays (ms) when retrying to upgrade a degraded cross-host viewer entry back to `mux.pane.viewing`. */
+export const CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS = SUBSCRIPTION_RETRY_DELAYS_MS;
 
 export interface CrossHostPaneSeenInput {
   readonly terminalId: string;
@@ -48,6 +62,8 @@ export type CrossHostPaneViewingSubscriber = (
   onEvent: (event: { cleared: boolean }) => void,
   options?: PluginSubscribeOptions,
 ) => PluginSubscriptionHandle;
+
+export type CrossHostAliasesReader = () => Promise<RemoteHostAliases | null>;
 
 export interface CrossHostActiveView {
   readonly key: string;
@@ -139,9 +155,11 @@ export interface CrossHostViewerParticipant {
   readonly instanceId: string;
   registerRpc(sender: CrossHostPaneSeenSender): () => void;
   registerSubscribe(subscriber: CrossHostPaneViewingSubscriber): () => void;
+  registerAliasesReader(reader: CrossHostAliasesReader): () => void;
   setLocalHostId(hostId: string | null | undefined): void;
   recordOpenedRemoteChat(serverId: string, remoteAgentId: string, remoteTerminalId: string): void;
   syncRemoteHostMappings(mappings: RemoteHostMappingsInput): void;
+  syncRemoteHostAliases(aliases: RemoteHostAliases): void;
   publishView(kind: "heartbeat" | "update", input: PublishCrossHostViewInput): void;
   releaseView(agentId: string, viewerId: string): void;
   dispose(): void;
@@ -157,17 +175,13 @@ interface ForwardedTargetEntry {
   gen: number;
   subHandle: PluginSubscriptionHandle | null;
   pendingUpgradeHandle: PluginSubscriptionHandle | null;
+  pendingUpgradeGen: number;
   fallbackTimer: ReturnType<typeof setInterval> | null;
+  upgradeRetryTimer: ReturnType<typeof setTimeout> | null;
+  upgradeRetryAttempt: number;
 }
 
-function safeCloseHandle(handle: PluginSubscriptionHandle | null): void {
-  if (!handle) return;
-  try {
-    handle();
-  } catch {
-    // Ignore teardown errors from host subscriptions.
-  }
-}
+const safeCloseHandle = safeCloseSubscriptionHandle;
 
 /**
  * Creates one host installation's participant on the shared cross-host viewer hub.
@@ -183,15 +197,36 @@ export function createCrossHostViewerParticipant(options?: {
   let myHostId: string | null = null;
   let sender: CrossHostPaneSeenSender | null = null;
   let subscriber: CrossHostPaneViewingSubscriber | null = null;
+  let aliasesReader: CrossHostAliasesReader | null = null;
   let subscribeUnsupported = false;
   let unsubscribeHub: (() => void) | null = null;
 
   let hasOverviewKnowledge = false;
+  let hasAliasesKnowledge = false;
+  let aliasesReadInFlight = false;
+  let aliasesByMachine: Record<string, string> = {};
+  let aliasesByServerId: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   let machinesByServerId: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   let backendsByMachine: ReadonlyMap<string, ReadonlySet<BackendKind>> = new Map();
   let overviewAgentMap: ReadonlyMap<string, string> = new Map();
   let overviewOwnerByTerminal: ReadonlyMap<string, string> = new Map();
   const openedAgentMap = new Map<string, string>();
+
+  const applyAliases = (next: RemoteHostAliases): void => {
+    const normalized = normalizeRemoteHostAliases(next);
+    aliasesByMachine = normalized;
+    const byServer = new Map<string, Set<string>>();
+    for (const [machine, serverId] of Object.entries(normalized)) {
+      let set = byServer.get(serverId);
+      if (!set) {
+        set = new Set();
+        byServer.set(serverId, set);
+      }
+      set.add(machine);
+    }
+    aliasesByServerId = byServer;
+    hasAliasesKnowledge = true;
+  };
 
   /** `view.key` -> (`remoteTerminalId` -> active forwarded lease handle). */
   const forwardedByViewKey = new Map<string, Map<string, ForwardedTargetEntry>>();
@@ -252,6 +287,21 @@ export function createCrossHostViewerParticipant(options?: {
     }
   };
 
+  const clearUpgradeRetryTimer = (entry: ForwardedTargetEntry): void => {
+    if (entry.upgradeRetryTimer !== null) {
+      clearTimeout(entry.upgradeRetryTimer);
+      entry.upgradeRetryTimer = null;
+    }
+  };
+
+  const clearAllUpgradeRetryTimers = (): void => {
+    for (const targets of forwardedByViewKey.values()) {
+      for (const entry of targets.values()) {
+        clearUpgradeRetryTimer(entry);
+      }
+    }
+  };
+
   const syncFallbackTimer = (entry: ForwardedTargetEntry, remoteTerminalId: string): void => {
     clearFallbackTimer(entry);
     if (entry.mode !== "rpc" || !entry.subscriptionBacked || !sender) return;
@@ -264,6 +314,129 @@ export function createCrossHostViewerParticipant(options?: {
     }, CROSS_HOST_VIEWER_RENEW_MS);
   };
 
+  const handleEntryUpgradeFailure = (
+    entry: ForwardedTargetEntry,
+    active: Map<string, ForwardedTargetEntry>,
+    remoteTerminalId: string,
+    upgradeGen: number,
+    error: unknown,
+  ): void => {
+    if (entry.mode !== "rpc" || active.get(remoteTerminalId) !== entry || entry.pendingUpgradeGen !== upgradeGen) {
+      return;
+    }
+    entry.pendingUpgradeGen += 1;
+    const prevUpgrade = entry.pendingUpgradeHandle;
+    entry.pendingUpgradeHandle = null;
+    safeCloseHandle(prevUpgrade);
+    if (isUnsupportedSubscriptionError(error)) {
+      subscribeUnsupported = true;
+      clearAllUpgradeRetryTimers();
+      return;
+    }
+    if (subscriber && !subscribeUnsupported) {
+      scheduleEntryUpgradeRetry(entry, active, remoteTerminalId);
+    }
+  };
+
+  const attemptEntryUpgradeToSubscription = (
+    entry: ForwardedTargetEntry,
+    active: Map<string, ForwardedTargetEntry>,
+    remoteTerminalId: string,
+  ): void => {
+    const activeSubscriber = subscriber;
+    if (
+      entry.mode !== "rpc" ||
+      active.get(remoteTerminalId) !== entry ||
+      entry.pendingUpgradeHandle !== null ||
+      !activeSubscriber ||
+      subscribeUnsupported
+    ) {
+      return;
+    }
+    const upgradeGen = ++entry.pendingUpgradeGen;
+    const openedSettled = entry.settled;
+    let promoted = false;
+    let promotedGen = 0;
+    const input: CrossHostPaneViewingSubInput = {
+      terminalId: remoteTerminalId,
+      ...(openedSettled ? { settled: true } : {}),
+      clientId: getClientSubscriptionId(),
+    };
+    try {
+      const handle = activeSubscriber(
+        input,
+        () => {},
+        {
+          onClosed: (closed) => {
+            if (promoted) {
+              fallbackEntryToRpc(entry, active, remoteTerminalId, promotedGen, closed?.error);
+            } else {
+              handleEntryUpgradeFailure(entry, active, remoteTerminalId, upgradeGen, closed?.error);
+            }
+          },
+        },
+      );
+      if (entry.mode !== "rpc" || active.get(remoteTerminalId) !== entry || entry.pendingUpgradeGen !== upgradeGen) {
+        safeCloseHandle(handle);
+        return;
+      }
+      entry.pendingUpgradeHandle = handle;
+      void Promise.resolve(handle.ready).then(
+        () => {
+          if (
+            entry.mode !== "rpc" ||
+            active.get(remoteTerminalId) !== entry ||
+            entry.pendingUpgradeGen !== upgradeGen ||
+            entry.pendingUpgradeHandle !== handle
+          ) {
+            safeCloseHandle(handle);
+            return;
+          }
+          // Subscription lease is active on the server: switch over and immediately release the RPC lease
+          // so there is neither an unleased gap nor a double-held lease.
+          promoted = true;
+          promotedGen = ++entry.gen;
+          entry.pendingUpgradeHandle = null;
+          clearUpgradeRetryTimer(entry);
+          entry.upgradeRetryAttempt = 0;
+          clearFallbackTimer(entry);
+          entry.mode = "subscription";
+          entry.subHandle = handle;
+          if (entry.hasRpcLease) {
+            entry.hasRpcLease = false;
+            dispatchPaneSeen(remoteTerminalId, false, entry.viewerId);
+          }
+          if (!openedSettled && entry.settled) {
+            upgradeTargetSubscriptionSettled(entry, active, remoteTerminalId);
+          }
+        },
+        (error) => {
+          handleEntryUpgradeFailure(entry, active, remoteTerminalId, upgradeGen, error);
+        },
+      );
+    } catch (error) {
+      handleEntryUpgradeFailure(entry, active, remoteTerminalId, upgradeGen, error);
+    }
+  };
+
+  const scheduleEntryUpgradeRetry = (
+    entry: ForwardedTargetEntry,
+    active: Map<string, ForwardedTargetEntry>,
+    remoteTerminalId: string,
+  ): void => {
+    if (entry.mode !== "rpc" || active.get(remoteTerminalId) !== entry || !subscriber || subscribeUnsupported) return;
+    clearUpgradeRetryTimer(entry);
+    const delay =
+      CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[
+        Math.min(entry.upgradeRetryAttempt, CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS.length - 1)
+      ]!;
+    entry.upgradeRetryAttempt += 1;
+    entry.upgradeRetryTimer = setTimeout(() => {
+      entry.upgradeRetryTimer = null;
+      attemptEntryUpgradeToSubscription(entry, active, remoteTerminalId);
+    }, delay);
+  };
+
   const fallbackEntryToRpc = (
     entry: ForwardedTargetEntry,
     active: Map<string, ForwardedTargetEntry>,
@@ -272,10 +445,13 @@ export function createCrossHostViewerParticipant(options?: {
     error: unknown,
   ): void => {
     if (entry.gen !== gen || active.get(remoteTerminalId) !== entry || entry.mode !== "subscription") return;
-    if (isUnsupportedSubscriptionError(error)) {
+    const unsupported = isUnsupportedSubscriptionError(error);
+    if (unsupported) {
       subscribeUnsupported = true;
+      clearAllUpgradeRetryTimers();
     }
     entry.gen += 1;
+    entry.pendingUpgradeGen += 1;
     const prevSub = entry.subHandle;
     const prevUpgrade = entry.pendingUpgradeHandle;
     entry.subHandle = null;
@@ -286,6 +462,9 @@ export function createCrossHostViewerParticipant(options?: {
     entry.hasRpcLease = Boolean(sender);
     dispatchPaneSeen(remoteTerminalId, true, entry.viewerId, entry.settled);
     syncFallbackTimer(entry, remoteTerminalId);
+    if (!unsupported && subscriber && !subscribeUnsupported) {
+      scheduleEntryUpgradeRetry(entry, active, remoteTerminalId);
+    }
   };
 
   const openTargetSubscription = (
@@ -403,7 +582,10 @@ export function createCrossHostViewerParticipant(options?: {
     notifyServer: boolean,
   ): void => {
     entry.gen += 1;
+    entry.pendingUpgradeGen += 1;
     clearFallbackTimer(entry);
+    clearUpgradeRetryTimer(entry);
+    entry.upgradeRetryAttempt = 0;
     const prevSub = entry.subHandle;
     const prevUpgrade = entry.pendingUpgradeHandle;
     entry.subHandle = null;
@@ -453,10 +635,41 @@ export function createCrossHostViewerParticipant(options?: {
             }
           }
         } else if (targets.size === 0) {
-          const fallback =
-            (view.hostLabel ? remoteTerminalIdFor(view.hostLabel, localTid) : null) ??
-            remoteTerminalIdFor(view.hostId, localTid);
-          if (fallback && !isOwnedByOtherChat(fallback)) targets.add(fallback);
+          if (!hasAliasesKnowledge && !aliasesReadInFlight && aliasesReader) {
+            const reader = aliasesReader;
+            aliasesReadInFlight = true;
+            void Promise.resolve()
+              .then(() => reader())
+              .then((loaded) => {
+                if (aliasesReader !== reader) return;
+                aliasesReadInFlight = false;
+                if (loaded) {
+                  applyAliases(loaded);
+                  reconcileAllActive();
+                }
+              })
+              .catch(() => {
+                if (aliasesReader === reader) aliasesReadInFlight = false;
+              });
+          }
+          const aliasedMachines = aliasesByServerId.get(view.hostId);
+          if (aliasedMachines && aliasedMachines.size > 0) {
+            for (const machine of aliasedMachines) {
+              const candidate = remoteTerminalIdFor(machine, localTid);
+              if (candidate && !isOwnedByOtherChat(candidate)) targets.add(candidate);
+            }
+          } else {
+            const fallbackLabel =
+              view.hostLabel && configuredRemoteHostAlias(view.hostLabel, aliasesByMachine) === null
+                ? view.hostLabel
+                : null;
+            const fallbackId =
+              configuredRemoteHostAlias(view.hostId, aliasesByMachine) === null ? view.hostId : null;
+            const fallback =
+              (fallbackLabel ? remoteTerminalIdFor(fallbackLabel, localTid) : null) ??
+              (fallbackId ? remoteTerminalIdFor(fallbackId, localTid) : null);
+            if (fallback && !isOwnedByOtherChat(fallback)) targets.add(fallback);
+          }
         }
       }
     }
@@ -510,7 +723,10 @@ export function createCrossHostViewerParticipant(options?: {
           gen: 0,
           subHandle: null,
           pendingUpgradeHandle: null,
+          pendingUpgradeGen: 0,
           fallbackTimer: null,
+          upgradeRetryTimer: null,
+          upgradeRetryAttempt: 0,
         };
         active.set(remoteTerminalId, entry);
         if (entry.mode === "subscription") {
@@ -622,8 +838,9 @@ export function createCrossHostViewerParticipant(options?: {
       for (const targets of forwardedByViewKey.values()) {
         for (const [remoteTerminalId, entry] of targets) {
           if (entry.mode === "rpc") {
-            clearFallbackTimer(entry);
-            openTargetSubscription(entry, targets, remoteTerminalId, entry.settled);
+            clearUpgradeRetryTimer(entry);
+            entry.upgradeRetryAttempt = 0;
+            attemptEntryUpgradeToSubscription(entry, targets, remoteTerminalId);
           }
         }
       }
@@ -632,6 +849,7 @@ export function createCrossHostViewerParticipant(options?: {
         if (subscriber !== nextSubscriber) return;
         subscriber = null;
         subscribeUnsupported = false;
+        clearAllUpgradeRetryTimers();
         if (!sender) {
           releaseOwnPublishedViews();
           for (const viewKey of [...forwardedByViewKey.keys()]) {
@@ -640,13 +858,29 @@ export function createCrossHostViewerParticipant(options?: {
           unsubscribeHub?.();
           return;
         }
-        // RPC sender is still registered: fall back any active subscription entries to RPC cleanly.
+        // RPC sender is still registered: fall back any active subscription entries to RPC cleanly and cancel in-flight upgrades.
         for (const targets of forwardedByViewKey.values()) {
           for (const [remoteTerminalId, entry] of targets) {
             if (entry.mode === "subscription") {
               fallbackEntryToRpc(entry, targets, remoteTerminalId, entry.gen, undefined);
+            } else if (entry.pendingUpgradeHandle) {
+              entry.pendingUpgradeGen += 1;
+              const prevUpgrade = entry.pendingUpgradeHandle;
+              entry.pendingUpgradeHandle = null;
+              safeCloseHandle(prevUpgrade);
             }
           }
+        }
+      };
+    },
+    registerAliasesReader(nextReader) {
+      aliasesReader = nextReader;
+      aliasesReadInFlight = false;
+      reconcileAllActive();
+      return () => {
+        if (aliasesReader === nextReader) {
+          aliasesReader = null;
+          aliasesReadInFlight = false;
         }
       };
     },
@@ -677,6 +911,10 @@ export function createCrossHostViewerParticipant(options?: {
       backendsByMachine = mappings.backendsByMachine;
       overviewAgentMap = mappings.agentToRemoteTerminalId;
       overviewOwnerByTerminal = mappings.remoteTerminalToOwnerAgentId ?? new Map();
+      reconcileAllActive();
+    },
+    syncRemoteHostAliases(aliases) {
+      applyAliases(aliases);
       reconcileAllActive();
     },
     publishView(kind, input) {
@@ -724,6 +962,8 @@ export function createCrossHostViewerParticipant(options?: {
       }
       sender = null;
       subscriber = null;
+      aliasesReader = null;
+      aliasesReadInFlight = false;
       subscribeUnsupported = false;
       unsubscribeHub?.();
     },
@@ -742,6 +982,11 @@ export function registerCrossHostViewerSubscribe(subscriber: CrossHostPaneViewin
   return defaultParticipant.registerSubscribe(subscriber);
 }
 
+/** Registers a lazy reader for this host's saved `remoteHostAliases` before `MuxOverviewScreen` mounts. */
+export function registerCrossHostAliasesReader(reader: CrossHostAliasesReader): () => void {
+  return defaultParticipant.registerAliasesReader(reader);
+}
+
 /** Records this plugin installation's own Paseo host `serverId` so local chats are never echoed back. */
 export function setLocalHostId(hostId: string | null | undefined): void {
   defaultParticipant.setLocalHostId(hostId);
@@ -755,6 +1000,11 @@ export function recordOpenedRemoteChat(serverId: string, remoteAgentId: string, 
 /** Updates this host installation's known remote host/machine/chat mappings from `useRemoteHosts`. */
 export function syncRemoteHostMappings(mappings: RemoteHostMappingsInput): void {
   defaultParticipant.syncRemoteHostMappings(mappings);
+}
+
+/** Updates this host installation's known `remoteHostAliases` map on the cross-host viewer bridge. */
+export function syncRemoteHostAliases(aliases: RemoteHostAliases): void {
+  defaultParticipant.syncRemoteHostAliases(aliases);
 }
 
 /** Publishes an active chat view heartbeat or metadata update from `MuxChatViewer` to peer host instances. */

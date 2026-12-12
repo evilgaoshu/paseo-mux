@@ -2,8 +2,15 @@ import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { remoteHostOf } from "../shared/remote.js";
+import {
+  processInstanceId,
+  readLiveLocalProcess,
+  type LiveLocalProcess,
+  type ProcessIdentityReadOptions,
+} from "./backend/process-instance.js";
 import { BackendError } from "./backend/types.js";
 import { isPlainShellForeground } from "./shell.js";
+import { verifySurvivingParentShell } from "./signal-guard.js";
 import {
   AgentListResultSchema,
   AgentStartedResultSchema,
@@ -26,6 +33,10 @@ export interface RestartDeps {
   signal?(pid: number, signal: NodeJS.Signals): void;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** Live local process identity reader (default: `processInstanceId`). */
+  readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
+  /** Live local process inspector for confirming a surviving parent shell (default: `readLiveLocalProcess`). */
+  inspectLocalProcess?: (pid: number) => Promise<LiveLocalProcess>;
 }
 
 export class RestartError extends Error {
@@ -51,6 +62,9 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const kill = deps.signal ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
+  const readInstanceId =
+    deps.readProcessInstanceId ?? ((pid: number, options?: ProcessIdentityReadOptions) => processInstanceId(pid, options));
+  const inspectLocal = deps.inspectLocalProcess ?? ((pid: number) => readLiveLocalProcess(pid));
   // Targeted (`terminal_id`) so backends read live state instead of their short-lived overview cache: the idle check
   // below gates a SIGTERM, and a cached "idle" for an agent that just started working must not let it through.
   const agents = async () => AgentListResultSchema.parse(await deps.request("agent.list", { terminal_id: target.terminalId })).agents;
@@ -86,8 +100,69 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     throw new RestartError(`Agents on remote host ${identityCheck.host ?? "unknown"} can't be restarted from this Paseo daemon.`);
   }
   if (identityCheck && identityCheck.pid !== null && identityCheck.pid !== pid) {
-    throw new RestartError(`The pane's foreground process changed before restart; nothing was changed.`);
+    throw new RestartError("The pane's foreground process changed before restart; nothing was changed.");
   }
+
+  let initialInstanceId: string;
+  try {
+    initialInstanceId = await readInstanceId(pid, { fresh: true });
+  } catch (error) {
+    throw new RestartError(
+      `Could not verify the agent process identity before restart (${error instanceof Error ? error.message : String(error)}); nothing was changed.`,
+    );
+  }
+  if (identityCheck?.instanceId && identityCheck.instanceId !== initialInstanceId) {
+    throw new RestartError("The pane's foreground process changed before restart; nothing was changed.");
+  }
+
+  const shellCheck = await verifySurvivingParentShell(before, pid, inspectLocal);
+  if (!shellCheck.ok) {
+    if (shellCheck.reason === "direct_launch") {
+      throw new RestartError(
+        `${adapter.label} is running directly as the pane's root process, so restarting it would close the pane. Restart it manually in the terminal.`,
+      );
+    }
+    if (shellCheck.reason === "non_shell_root") {
+      throw new RestartError(
+        `The pane's root process is not an interactive shell, so stopping ${adapter.label} would close the pane. Restart it manually in the terminal.`,
+      );
+    }
+    throw new RestartError(
+      `Could not confirm a surviving interactive shell behind ${adapter.label}; nothing was changed. Restart it manually in the terminal.`,
+    );
+  }
+
+  // Final pre-kill re-verification: confirm agent status, pane occupancy, surviving parent shell PID,
+  // and live process start time right before sending SIGTERM.
+  const preKillAgent = (await agents()).find((candidate) => candidate.terminal_id === target.terminalId);
+  if (!preKillAgent) throw new RestartError("The agent is no longer running in its terminal.");
+  if (preKillAgent.agent !== kind) throw new RestartError(`This pane no longer runs ${adapter.label}.`);
+  if (preKillAgent.pane_id !== target.paneId) throw new RestartError("The agent moved to another pane; refresh and try again.");
+  if (preKillAgent.agent_status !== "idle" && preKillAgent.agent_status !== "done") {
+    throw new RestartError(`Only an idle or finished agent can be restarted; this one is ${preKillAgent.agent_status}.`);
+  }
+
+  const preKill = await foreground();
+  if (
+    preKill.foreground_process_group_id !== pid ||
+    !adapter.isOccupant(preKill) ||
+    preKill.shell_pid !== shellCheck.shellPid
+  ) {
+    throw new RestartError("The pane's foreground process changed before restart; nothing was changed.");
+  }
+
+  let currentInstanceId: string;
+  try {
+    currentInstanceId = await readInstanceId(pid, { fresh: true });
+  } catch (error) {
+    throw new RestartError(
+      `Could not verify the agent process identity before restart (${error instanceof Error ? error.message : String(error)}); nothing was changed.`,
+    );
+  }
+  if (currentInstanceId !== initialInstanceId) {
+    throw new RestartError("The pane's foreground process changed before restart; nothing was changed.");
+  }
+
   kill(pid, "SIGTERM");
   let afterExit = before;
   for (const deadline = now() + EXIT_TIMEOUT_MS; ;) {

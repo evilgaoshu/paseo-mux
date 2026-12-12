@@ -17,11 +17,13 @@ import {
   DEFAULT_PROMPT_ENTER_DELAY_MS,
   DEFAULT_REMOTE_CACHE_TTL_MS,
   DEFAULT_REMOTE_COLD_WAIT_MS,
+  DEFAULT_REMOTE_MAX_STALE_MS,
   DEFAULT_REX_TIMEOUT_MS,
   defaultExecRex,
   defaultReadProcArgv,
   defaultReadProcTty,
   expandHomePath,
+  MAX_REMOTE_STALE_FAILURES,
   REMOTE_REX_TIMEOUT_MS,
   REX_ABORT_MESSAGE,
   resolveRexBin,
@@ -50,8 +52,12 @@ export interface RexClientOptions {
   localCacheTtlMs?: number;
   /** Snapshot cache TTL for remote hosts in ms (default 15000ms in production, 0ms with injected `execRex`). */
   remoteCacheTtlMs?: number;
+  /** Max age (ms) stale remote snapshot or preserved block data may be served before degrading (default 60000ms). */
+  remoteMaxStaleMs?: number;
   /** Max time a cold remote host refresh blocks the caller before returning cached/empty while warming in background. */
   remoteColdWaitMs?: number;
+  /** Clock in ms (for deterministic tests; defaults to `Date.now`). */
+  now?: () => number;
   /** Cache TTL for `rex hosts list --json` in ms (default 15000ms in production, 0ms with injected `execRex`). */
   hostListCacheTtlMs?: number;
   /** Event reconcile debounce in ms (default 80ms). */
@@ -125,11 +131,20 @@ class RexBlockStateTracker {
     return this.states.get(paneId)?.writeEpoch ?? 0;
   }
 
-  observe(paneId: string, status: AgentStatus, startWriteEpoch?: number): TrackedRexBlockState {
+  observe(
+    paneId: string,
+    status: AgentStatus,
+    startWriteEpoch?: number,
+    options?: { stale?: boolean },
+  ): TrackedRexBlockState {
     const prev = this.states.get(paneId);
     if (prev && startWriteEpoch !== undefined && prev.writeEpoch !== startWriteEpoch) {
       // A local write (`agentPrompt` / `startAgent`) ran while this inspection was in flight;
       // preserve the post-write monotonic counters instead of overwriting with stale pre-write state.
+      return prev;
+    }
+    if (options?.stale && prev) {
+      // Preserved stale probe data must not advance status or completion counters.
       return prev;
     }
 
@@ -202,8 +217,10 @@ export interface RexCoreConfig {
   readonly includeRemoteHosts: boolean;
   readonly localCacheTtlMs: number;
   readonly remoteCacheTtlMs: number;
+  readonly remoteMaxStaleMs: number;
   readonly remoteColdWaitMs: number;
   readonly hostListCacheTtlMs: number;
+  readonly now: () => number;
   readonly debounceMs: number;
   readonly minReconcileIntervalMs?: number;
   readonly safetyReconcileIntervalMs: number;
@@ -219,6 +236,11 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
   const homeDir = options.home ?? homedir();
   const injectedRunner = Boolean(options.execRex);
   const explicitProbes = options.probes;
+  const remoteCacheTtlMs = options.remoteCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_REMOTE_CACHE_TTL_MS);
+  const remoteMaxStaleMs =
+    options.remoteMaxStaleMs !== undefined
+      ? Math.max(0, options.remoteMaxStaleMs)
+      : Math.max(DEFAULT_REMOTE_MAX_STALE_MS, remoteCacheTtlMs * MAX_REMOTE_STALE_FAILURES);
   return {
     homeDir,
     platform: options.platform ?? process.platform,
@@ -233,9 +255,11 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     },
     includeRemoteHosts: options.includeRemoteHosts ?? true,
     localCacheTtlMs: options.localCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_LOCAL_CACHE_TTL_MS),
-    remoteCacheTtlMs: options.remoteCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_REMOTE_CACHE_TTL_MS),
+    remoteCacheTtlMs,
+    remoteMaxStaleMs,
     remoteColdWaitMs: options.remoteColdWaitMs ?? (injectedRunner ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REMOTE_COLD_WAIT_MS),
     hostListCacheTtlMs: options.hostListCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_HOST_LIST_CACHE_TTL_MS),
+    now: options.now ?? Date.now,
     debounceMs: options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS,
     minReconcileIntervalMs: options.minReconcileIntervalMs,
     safetyReconcileIntervalMs: options.safetyReconcileIntervalMs ?? DEFAULT_REX_SAFETY_RECONCILE_INTERVAL_MS,
@@ -258,10 +282,23 @@ export class RexBlockRegistry {
   readonly revisionByBlock = new Map<string, number>();
   readonly blockStates = new RexBlockStateTracker();
   readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
+  /**
+   * Foreground PID for which this Rex block has already observed a live OSC 7577 resume record or an explicit
+   * `program_resume_changed` event. Lets `resolveBlockSessionRef` distinguish cold-start `[]` (keep launch `argv`)
+   * from post-`/new` `[]` (suppress stale launch `argv`).
+   */
+  readonly liveResumePidByBlock = new Map<string, number>();
 
   /** Every per-block store; all are keyed by Rex pane id. */
   private stores(): ReadonlyArray<{ keys(): Iterable<string>; delete(key: string): boolean; clear(): void }> {
-    return [this.customNames, this.customNameBaseLabel, this.revisionByBlock, this.blockStates, this.pendingLaunches];
+    return [
+      this.customNames,
+      this.customNameBaseLabel,
+      this.revisionByBlock,
+      this.blockStates,
+      this.pendingLaunches,
+      this.liveResumePidByBlock,
+    ];
   }
 
   private dropKeys(shouldDrop: (key: string) => boolean): void {

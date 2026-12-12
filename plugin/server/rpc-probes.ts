@@ -64,6 +64,28 @@ export interface StatusProbes {
   readCliVersions(rexBin: string | undefined, enabled: (adapterId: string) => boolean): Promise<CliVersions | undefined>;
 }
 
+/** Fetch cached `pane.process_info` for one pane, deduplicated through `processCache` and bounded by `FACTS_DEADLINE_MS`. */
+export function fetchCachedPaneProcess(
+  req: BackendRequestFn,
+  paneId: string,
+  processCache?: Map<string, Promise<PaneProcessInfo | null>>,
+): Promise<PaneProcessInfo | null> {
+  const existing = processCache?.get(paneId);
+  if (existing) return existing;
+  const promise = withDeadline(
+    req("pane.process_info", { pane_id: paneId, cached: true }).then(
+      (reply) => {
+        const parsed = PaneProcessInfoResultSchema.parse(reply).process_info;
+        return parsed.pane_id === paneId ? parsed : null;
+      },
+      () => null,
+    ),
+    FACTS_DEADLINE_MS,
+  );
+  processCache?.set(paneId, promise);
+  return promise;
+}
+
 export function createStatusProbes({
   deps,
   resolver,
@@ -121,27 +143,6 @@ export function createStatusProbes({
     if (value === false) return "readonly";
     if (value === "companion" || value === "degraded" || value === "readonly") return value;
     return null;
-  };
-
-  const fetchCachedPaneProcess = (
-    req: BackendRequestFn,
-    paneId: string,
-    processCache?: Map<string, Promise<PaneProcessInfo | null>>,
-  ): Promise<PaneProcessInfo | null> => {
-    const existing = processCache?.get(paneId);
-    if (existing) return existing;
-    const promise = withDeadline(
-      req("pane.process_info", { pane_id: paneId, cached: true }).then(
-        (reply) => {
-          const parsed = PaneProcessInfoResultSchema.parse(reply).process_info;
-          return parsed.pane_id === paneId ? parsed : null;
-        },
-        () => null,
-      ),
-      FACTS_DEADLINE_MS,
-    );
-    processCache?.set(paneId, promise);
-    return promise;
   };
 
   const readInputReady = async (

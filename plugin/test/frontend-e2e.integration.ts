@@ -940,7 +940,8 @@ esac
     // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     expect((await terminalPill.innerText()).trim()).toBe("Terminal");
     // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-    expect((await modelPill.innerText()).trim()).toBe("Live: claude-opus-4-6");
+    expect((await modelPill.innerText()).trim()).toBe("Live: claude-opu…");
+    expect(await modelPill.getAttribute("aria-label")).toBe("Live: claude-opus-4-6");
     const homeBox = await homePill.boundingBox();
     const terminalBox = await terminalPill.boundingBox();
     const modelBox = await modelPill.boundingBox();
@@ -1602,6 +1603,13 @@ esac
     if (await refreshBtn.isVisible().catch(() => false)) {
       await refreshBtn.click();
     }
+    // Wait until BOTH backends have arrived in the merged project header before clicking `+`
+    // (under live push subscriptions, the first workspace push can render `New in merged-proj`
+    // before the second workspace merges into the group).
+    const mergedHeader = desktopPage
+      .locator("[role='heading'][aria-label*='merged-proj'][aria-label*='herdr-core'][aria-label*='tmux']:visible")
+      .first();
+    await mergedHeader.waitFor({ state: "visible", timeout: 20_000 });
     const mergedPlusBtn = desktopPage
       .locator("button[aria-label='New in merged-proj']:visible, [role='button'][aria-label='New in merged-proj']:visible")
       .first();

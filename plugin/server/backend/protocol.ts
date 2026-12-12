@@ -53,6 +53,8 @@ export const AgentInfoSchema = z.object({
   cwd: z.string().nullish(),
   foreground_cwd: z.string().nullish(),
   revision: z.number().int().nonnegative(),
+  /** True only when served from stale/preserved overview state (past TTL or after a probe failure); never set on live checks. */
+  stale: z.boolean().optional(),
 });
 export type AgentInfo = z.infer<typeof AgentInfoSchema>;
 
@@ -85,6 +87,8 @@ export const PaneInfoSchema = z.object({
     })
     .nullish(),
   revision: z.number().int().nonnegative(),
+  /** True only when served from stale/preserved overview state (past TTL or after a probe failure); never set on live checks. */
+  stale: z.boolean().optional(),
 });
 export type PaneInfo = z.infer<typeof PaneInfoSchema>;
 

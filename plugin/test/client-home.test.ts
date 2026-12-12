@@ -112,6 +112,20 @@ describe("openNewPane", () => {
     expect(open).toHaveBeenCalledExactlyOnceWith("/ws");
     expect((await openNewPane({ workspaces: { open } } as never, fresh, null, "api")).note).toMatch(/Opened a new terminal in api/);
   });
+  it("reports an accurate Rex-app note for local and remote Rex panes without calling openMuxTerminal (QA-17)", async () => {
+    const open = vi.fn();
+    const localRex = await openNewPane({ workspaces: { open } } as never, { terminalId: "rex:block:b1", paneId: "rex:block:b1", cwd: "/repo", attach: null }, "/repo", "work");
+    expect(localRex).toEqual({
+      agentId: null,
+      note: "Created a new pane in work. Rex panes can't be attached in Paseo — open it in the Rex app.",
+    });
+    const remoteRex = await openNewPane({ workspaces: { open } } as never, { terminalId: "rex:homelab/block:b2", paneId: "rex:homelab/block:b2", cwd: null, attach: null }, "/srv", "homelab-ws");
+    expect(remoteRex).toEqual({
+      agentId: null,
+      note: "Created a new pane in homelab-ws. Rex panes can't be attached in Paseo — open it in the Rex app.",
+    });
+    expect(open).not.toHaveBeenCalled();
+  });
 });
 
 describe("launchMuxAgent & availableLaunchAgents", () => {
@@ -529,7 +543,25 @@ vi.mock("react", async () => {
   };
 });
 
+const appStateListeners = new Set<(state: string) => void>();
+const appStateMock: {
+  currentState: string | undefined;
+  addEventListener: ReturnType<typeof vi.fn>;
+} = {
+  currentState: "active",
+  addEventListener: vi.fn((_event: string, listener: (state: string) => void) => {
+    appStateListeners.add(listener);
+    return { remove: vi.fn(() => { appStateListeners.delete(listener); }) };
+  }),
+};
+
+function setMockAppState(next: string): void {
+  appStateMock.currentState = next;
+  for (const listener of [...appStateListeners]) listener(next);
+}
+
 vi.mock("react-native", () => ({
+  AppState: appStateMock,
   Platform: { OS: "web", select: (opts: { default?: string }) => opts.default ?? "monospace" },
   Text: "Text",
   View: "View",
@@ -578,7 +610,11 @@ async function loadHomeModule() {
   // Computed specifier: server tsconfig checks tests without JSX; Vitest resolves the .tsx at run time.
   const modPath = "../client/home.js";
   return (await import(modPath)) as {
-    formatRuntimeModelBadge: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined) => string | null;
+    MAX_RUNTIME_MODEL_BADGE_LENGTH: number;
+    AGENT_DETAIL_FOREGROUND_COOLDOWN_MS: number;
+    AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS: number;
+    formatRuntimeModelFullLabel: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined) => string | null;
+    formatRuntimeModelBadge: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined, maxLength?: number) => string | null;
     formatReconnectSkipReason: (reason: unknown) => string;
     needsReconnect: (agent: { status?: string | null; lastError?: string | null } | null | undefined) => boolean;
     MuxHomePill: (props: Record<string, unknown>) => unknown;
@@ -609,6 +645,10 @@ const flushMicrotasks = async () => {
 describe("Declarative Mux composer pills", () => {
   beforeEach(() => {
     resetAllMounted();
+    appStateListeners.clear();
+    appStateMock.currentState = "active";
+    appStateMock.addEventListener.mockClear();
+    Reflect.deleteProperty(globalThis, "document");
     mockAgentSnapshots.clear();
     mockFullAgents.clear();
     mockAgentUpdateHandlers.clear();
@@ -628,17 +668,24 @@ describe("Declarative Mux composer pills", () => {
 
   afterEach(() => {
     resetAllMounted();
+    Reflect.deleteProperty(globalThis, "document");
+    vi.useRealTimers();
   });
 
   it("formats runtime model badges and reconnect predicates with exact rules", async () => {
-    const { formatRuntimeModelBadge, needsReconnect } = await loadHomeModule();
+    const { formatRuntimeModelBadge, formatRuntimeModelFullLabel, needsReconnect } = await loadHomeModule();
     expect(formatRuntimeModelBadge(null)).toBeNull();
     expect(formatRuntimeModelBadge({ model: "" })).toBeNull();
     expect(formatRuntimeModelBadge({ model: "native-default", thinkingOptionId: "high" })).toBeNull();
-    expect(formatRuntimeModelBadge({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" })).toBe("claude-opus-4-6 · high");
+    expect(formatRuntimeModelBadge({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" })).toBe("claude-op… · high");
     expect(formatRuntimeModelBadge({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "off" })).toBe("claude-opus-4-6");
-    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-high", thinkingOptionId: "high" })).toBe("gemini-4-neon-high");
-    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-HIGH", thinkingOptionId: "high" })).toBe("gemini-4-neon-HIGH");
+    expect(formatRuntimeModelBadge({ model: "openai/gpt-5.4", thinkingOptionId: "high" })).toBe("gpt-5.4 · high");
+    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-high", thinkingOptionId: "high" })).toBe("gemini-4-ne…-high");
+    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-HIGH", thinkingOptionId: "high" })).toBe("gemini-4-ne…-HIGH");
+    // Full untruncated formatter keeps exact model id + thinking without duplicating embedded suffixes.
+    expect(formatRuntimeModelFullLabel({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" })).toBe("claude-opus-4-6 · high");
+    expect(formatRuntimeModelFullLabel({ model: "google/gemini-4-neon-high", thinkingOptionId: "high" })).toBe("gemini-4-neon-high");
+    expect(formatRuntimeModelFullLabel({ model: "google/gemini-4-neon-HIGH", thinkingOptionId: "high" })).toBe("gemini-4-neon-HIGH");
 
     expect(needsReconnect(null)).toBe(false);
     expect(needsReconnect({ status: "idle", lastError: "old error" })).toBe(false);
@@ -732,7 +779,7 @@ describe("Declarative Mux composer pills", () => {
     expect(pill1.type).toBe("ComposerPill");
     expect(pill1.props).toMatchObject({
       icon: "Cpu",
-      label: "Live: claude-opus-4-6 · high",
+      label: "Live: cla… · high",
       title: "Live: claude-opus-4-6 · high",
       onPress: expect.any(Function),
     });
@@ -778,7 +825,10 @@ describe("Declarative Mux composer pills", () => {
     mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
     renderInstance(root);
     await flushMicrotasks();
-    expect((renderInstance(root) as ElementNode).props).toMatchObject({ label: "Live: gemini-4-neon-high" });
+    expect((renderInstance(root) as ElementNode).props).toMatchObject({
+      label: "Live: gemin…-high",
+      title: "Live: gemini-4-neon-high",
+    });
 
     mockFullAgents.set("mux-a", {
       id: "mux-a",
@@ -791,7 +841,10 @@ describe("Declarative Mux composer pills", () => {
     mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
     renderInstance(root);
     await flushMicrotasks();
-    expect((renderInstance(root) as ElementNode).props).toMatchObject({ label: "Live: gemini-4-neon-high" });
+    expect((renderInstance(root) as ElementNode).props).toMatchObject({
+      label: "Live: gemini-4-n…",
+      title: "Live: gemini-4-neon-high",
+    });
     const updatedPopoverTexts = collectText(renderInstance(popoverRoot));
     expect(updatedPopoverTexts).toContain("google/gemini-4-neon-high");
     expect(updatedPopoverTexts).not.toContain("Thinking");
@@ -831,7 +884,10 @@ describe("Declarative Mux composer pills", () => {
 
     // Render with fetched runtimeInfo -> triggers catalog refresh for mux-pi's unlisted model.
     const pill = renderInstance(modelRoot) as ElementNode;
-    expect(pill.props).toMatchObject({ label: "Live: claude-sonnet-4-6 · medium" });
+    expect(pill.props).toMatchObject({
+      label: "Live: c… · medium",
+      title: "Live: claude-sonnet-4-6 · medium",
+    });
     await flushMicrotasks();
     expect(mockProvidersRefresh).toHaveBeenCalledExactlyOnceWith({ providers: ["mux-pi"] });
     expect(renderInstance(reconnectRoot)).toBeNull();
@@ -1119,5 +1175,219 @@ describe("Declarative Mux composer pills", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("truncates long runtime model badge names while preserving thinking effort suffix and puts full name in ComposerPill title/accessibilityLabel (#251)", async () => {
+    const {
+      MAX_RUNTIME_MODEL_BADGE_LENGTH,
+      formatRuntimeModelBadge,
+      formatRuntimeModelFullLabel,
+      MuxModelPill,
+    } = await loadHomeModule();
+
+    // Long model with separate thinking effort preserves ` · high` suffix and fits within MAX_RUNTIME_MODEL_BADGE_LENGTH.
+    const longWithThinking = {
+      model: "anthropic/claude-opus-4-6-20260514-experimental-long",
+      thinkingOptionId: "high",
+    };
+    const truncated = formatRuntimeModelBadge(longWithThinking)!;
+    expect(truncated.length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
+    expect(truncated).toContain("…");
+    expect(truncated.endsWith(" · high")).toBe(true);
+    expect(formatRuntimeModelFullLabel(longWithThinking)).toBe("claude-opus-4-6-20260514-experimental-long · high");
+
+    // Long model with embedded thinking suffix preserves `-high` rather than chopping it off.
+    const longEmbedded = {
+      model: "google/very-long-experimental-gemini-4-neon-preview-high",
+      thinkingOptionId: "high",
+    };
+    const truncatedEmbedded = formatRuntimeModelBadge(longEmbedded)!;
+    expect(truncatedEmbedded.length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
+    expect(truncatedEmbedded).toContain("…");
+    expect(truncatedEmbedded.endsWith("-high")).toBe(true);
+
+    // Long model without thinking truncates cleanly with ellipsis.
+    const longNoThinking = {
+      model: "accounts/fireworks/models/deepseek-r1-0528-distill-qwen-32b",
+      thinkingOptionId: null,
+    };
+    const truncatedNoThinking = formatRuntimeModelBadge(longNoThinking)!;
+    expect(truncatedNoThinking.length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
+    expect(truncatedNoThinking.endsWith("…")).toBe(true);
+
+    // Pathological very long thinking suffix still keeps the suffix intact.
+    const hugeThinking = formatRuntimeModelBadge({
+      model: "anthropic/claude-opus-4-6-20260514-experimental-long",
+      thinkingOptionId: "extra-super-ultra-high-reasoning",
+    })!;
+    expect(hugeThinking.endsWith(" · extra-super-ultra-high-reasoning")).toBe(true);
+
+    // MuxModelPill renders truncated label and full untruncated name in title (mapped to accessibilityLabel by ComposerPill).
+    mockAgentSnapshots.set("mux-long", { id: "mux-long", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
+    mockFullAgents.set("mux-long", {
+      id: "mux-long",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: longWithThinking,
+    });
+    const root = createInstance(MuxModelPill, makePillProps({ agentId: "mux-long" }));
+    renderInstance(root);
+    await flushMicrotasks();
+    const pill = renderInstance(root) as ElementNode;
+    expect(pill.type).toBe("ComposerPill");
+    expect(pill.props).toMatchObject({
+      label: `Live: ${formatRuntimeModelBadge(longWithThinking, MAX_RUNTIME_MODEL_BADGE_LENGTH - "Live: ".length)}`,
+      title: "Live: claude-opus-4-6-20260514-experimental-long · high",
+    });
+    expect(String(pill.props?.label ?? "").length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
+  });
+
+  it("gates useMuxAgentDetail and Pi catalog refresh on foreground state across AppState & visibilityState with cooldown on foreground catch-up (#251)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const visibilityListeners = new Set<() => void>();
+    const fakeDocument = {
+      visibilityState: "hidden",
+      addEventListener: vi.fn((_type: string, cb: () => void) => { visibilityListeners.add(cb); }),
+      removeEventListener: vi.fn((_type: string, cb: () => void) => { visibilityListeners.delete(cb); }),
+    };
+    Object.defineProperty(globalThis, "document", { value: fakeDocument, configurable: true, writable: true });
+    const setVisibility = (next: "visible" | "hidden") => {
+      fakeDocument.visibilityState = next;
+      for (const listener of [...visibilityListeners]) listener();
+    };
+
+    const { AGENT_DETAIL_FOREGROUND_COOLDOWN_MS, MuxModelPill, MuxReconnectPill } = await loadHomeModule();
+
+    // Mounted while Web tab is hidden -> zero refresh or catalog requests sent!
+    const snap1: MockAgentSnapshot = { id: "bg-1", provider: "mux-pi", workspaceId: "ws-1", status: "idle" };
+    mockAgentSnapshots.set("bg-1", snap1);
+    mockFullAgents.set("bg-1", {
+      id: "bg-1",
+      provider: "mux-pi",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" },
+    });
+
+    const modelRoot = createInstance(MuxModelPill, makePillProps({ agentId: "bg-1" }));
+    const reconnectRoot = createInstance(MuxReconnectPill, makePillProps({ agentId: "bg-1" }));
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    await flushMicrotasks();
+    expect(mockAgentRefresh).not.toHaveBeenCalled();
+    expect(mockProvidersListModels).not.toHaveBeenCalled();
+
+    // Snapshot updates while still hidden -> still zero requests!
+    mockAgentSnapshots.set("bg-1", { id: "bg-1", provider: "mux-pi", workspaceId: "ws-1", status: "running" });
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    await flushMicrotasks();
+    expect(mockAgentRefresh).not.toHaveBeenCalled();
+
+    // Tab becomes visible -> exactly ONE shared catch-up refresh across both pills (and catalog refresh catches up).
+    setVisibility("visible");
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    await flushMicrotasks();
+    expect(mockAgentRefresh).toHaveBeenCalledTimes(1);
+    renderInstance(modelRoot);
+    await flushMicrotasks();
+    expect(mockProvidersRefresh).toHaveBeenCalledTimes(1);
+
+    // Rapid background -> foreground flap within cooldown (via RN AppState) -> ZERO extra refresh requests!
+    setMockAppState("background");
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    vi.advanceTimersByTime(AGENT_DETAIL_FOREGROUND_COOLDOWN_MS - 1_000);
+    setMockAppState("active");
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    await flushMicrotasks();
+    expect(mockAgentRefresh).toHaveBeenCalledTimes(1);
+
+    // Background -> foreground AFTER cooldown elapsed -> ONE shared catch-up refresh!
+    setMockAppState("background");
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    vi.advanceTimersByTime(AGENT_DETAIL_FOREGROUND_COOLDOWN_MS);
+    setMockAppState("active");
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    await flushMicrotasks();
+    expect(mockAgentRefresh).toHaveBeenCalledTimes(2);
+
+    // If a new snapshot arrived while backgrounded and user returns WITHIN cooldown, catch up once immediately
+    // (still deduplicated across both pills) so runtimeInfo/lastError never stay stale.
+    setMockAppState("background");
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    mockAgentSnapshots.set("bg-1", { id: "bg-1", provider: "mux-pi", workspaceId: "ws-1", status: "closed" });
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    expect(mockAgentRefresh).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1_000);
+    setMockAppState("active");
+    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
+    await flushMicrotasks();
+    expect(mockAgentRefresh).toHaveBeenCalledTimes(3);
+  });
+
+  it("gates MuxReconnectPill auto-reconnect on foreground with cooldown while never restricting manual user clicks (#251)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(2_000_000);
+    const { AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS, MuxReconnectPill } = await loadHomeModule();
+
+    // Enter error state while RN AppState is background -> ZERO auto-reconnect!
+    appStateMock.currentState = "background";
+    mockAgentSnapshots.set("rec-bg", { id: "rec-bg", provider: "mux-claude", workspaceId: "ws-1", status: "error" });
+    mockFullAgents.set("rec-bg", { id: "rec-bg", provider: "mux-claude", workspaceId: "ws-1", status: "error", lastError: null });
+
+    const root = createInstance(MuxReconnectPill, makePillProps({ agentId: "rec-bg" }));
+    const bgPill = renderInstance(root) as ElementNode;
+    expect(bgPill).not.toBeNull();
+    await flushMicrotasks();
+    expect(mockReconnectRpc).not.toHaveBeenCalled();
+
+    // User manual click MUST NEVER be restricted even if backgrounded or within cooldown!
+    (bgPill.props!.onPress as () => void)();
+    expect(mockReconnectRpc).toHaveBeenCalledTimes(1);
+    expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "rec-bg", force: true });
+    await flushMicrotasks();
+
+    // Return to foreground -> fires ONE non-forced auto-reconnect.
+    setMockAppState("active");
+    renderInstance(root);
+    await flushMicrotasks();
+    expect(mockReconnectRpc).toHaveBeenCalledTimes(2);
+    expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "rec-bg" });
+
+    // Rapid background -> foreground within cooldown -> ZERO extra auto-reconnects.
+    setMockAppState("background");
+    renderInstance(root);
+    vi.advanceTimersByTime(AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS - 1_000);
+    setMockAppState("active");
+    renderInstance(root);
+    await flushMicrotasks();
+    expect(mockReconnectRpc).toHaveBeenCalledTimes(2);
+
+    // Manual click immediately during cooldown STILL works immediately!
+    const fgPill = renderInstance(root) as ElementNode;
+    (fgPill.props!.onPress as () => void)();
+    expect(mockReconnectRpc).toHaveBeenCalledTimes(3);
+    expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "rec-bg", force: true });
+    await flushMicrotasks();
+
+    // Background -> foreground AFTER cooldown elapsed while still in error -> ONE catch-up auto-reconnect!
+    setMockAppState("background");
+    renderInstance(root);
+    vi.advanceTimersByTime(AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS);
+    setMockAppState("active");
+    renderInstance(root);
+    await flushMicrotasks();
+    expect(mockReconnectRpc).toHaveBeenCalledTimes(4);
+    expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "rec-bg" });
   });
 });

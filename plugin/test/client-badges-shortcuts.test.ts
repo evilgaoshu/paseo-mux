@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { overviewAttentionCounts, normalizeDirPath, workspaceAttentionCounts } from "../client/badges.js";
+import {
+  cachedWorkspaceAttentionCounts,
+  normalizeDirPath,
+  overviewAttentionCounts,
+  workspaceAttentionCounts,
+  workspaceAttentionCountsByDirectory,
+} from "../client/badges.js";
+import * as badgesModule from "../client/badges.js";
 import { handleNotificationOpen, parseOverviewParams } from "../client/notifications.js";
 import {
   ACTION_JUMP_NEXT_BLOCKED,
@@ -16,7 +23,9 @@ import {
   registerMuxActionsAndKeybindings,
   resetShortcutState,
   runJumpNextBlockedGlobal,
+  runQuotaRefresh,
 } from "../client/shortcuts.js";
+import { getRegisteredToast, registerToastApi, resetToastBridge } from "../client/toast-bridge.js";
 import { blockedAgents, filterCounts, flattenOverview } from "../client/view.js";
 import { markAgentViewed, markTerminalViewed } from "../client/viewed-agents.js";
 import { OVERVIEW_SCREEN_ID } from "../shared/notifications.js";
@@ -146,6 +155,7 @@ function makeWorkspace(id: string, number: number, cwd: string | null, agents: O
 beforeEach(() => {
   vi.clearAllMocks();
   resetShortcutState();
+  resetToastBridge();
   mockOverviewData = undefined;
   mockWorkspaceSnapshot = null;
   mockWorkspacesResult = undefined;
@@ -231,6 +241,22 @@ describe("overviewAttentionCounts & workspaceAttentionCounts", () => {
     expect(workspaceAttentionCounts(workspaces, "/repo")).toEqual({ blocked: 2, finished: 1 });
     // Unmatched directory returns 0/0.
     expect(workspaceAttentionCounts(workspaces, "/other", allDirs)).toEqual({ blocked: 0, finished: 0 });
+
+    // Batch aggregation & shared per-snapshot cache are 100% identical to workspaceAttentionCounts across every case.
+    const byDir = workspaceAttentionCountsByDirectory(workspaces, allDirs);
+    for (const dir of [...allDirs, "/repo/", "/other"]) {
+      const expected = workspaceAttentionCounts(workspaces, dir, allDirs);
+      expect(cachedWorkspaceAttentionCounts(workspaces, dir, allDirs)).toEqual(expected);
+      const norm = normalizeDirPath(dir)!;
+      if (allDirs.includes(norm)) {
+        expect(byDir.get(norm) ?? { blocked: 0, finished: 0 }).toEqual(expected);
+      }
+    }
+    // Fallback when allWorkspaceDirectories is omitted or excludes the target dir also matches identically.
+    expect(cachedWorkspaceAttentionCounts(workspaces, "/repo")).toEqual(workspaceAttentionCounts(workspaces, "/repo"));
+    expect(cachedWorkspaceAttentionCounts(workspaces, "/repo-other", allDirs)).toEqual(
+      workspaceAttentionCounts(workspaces, "/repo-other", allDirs),
+    );
   });
 });
 
@@ -326,6 +352,95 @@ describe("MuxSidebarItem & MuxWorkspaceRowBadge rendering", () => {
       layout: { compact: false, platform: "web" },
     });
     expect(none).toBeNull();
+  });
+
+  it("shares a single aggregated result per overview snapshot across all MuxWorkspaceRowBadge instances while staying a plain function (#251)", async () => {
+    const { MuxSidebarItem, MuxWorkspaceRowBadge } = await loadSidebar();
+    // Critical Paseo constraint: registered components MUST be plain functions, never React.memo.
+    expect(typeof MuxSidebarItem).toBe("function");
+    expect((MuxSidebarItem as unknown as { $$typeof?: unknown }).$$typeof).toBeUndefined();
+    expect(typeof MuxWorkspaceRowBadge).toBe("function");
+    expect((MuxWorkspaceRowBadge as unknown as { $$typeof?: unknown }).$$typeof).toBeUndefined();
+
+    const dirs = Array.from({ length: 20 }, (_, i) => `/repos/project-${i}`);
+    dirs.push("/repos/project-0/sub", "/repos/project-0/.worktrees/feat");
+
+    const workspaces: OverviewWorkspace[] = [
+      makeWorkspace("hc:ws:1", 1, "/repos/project-0", [
+        makeAgent("hc:t1", { status: "blocked", cwd: "/repos/project-0" }),
+        makeAgent("hc:t2", { status: "idle", finishedUnseen: true, cwd: "/repos/project-0/src" }),
+        makeAgent("hc:t3", { status: "blocked", cwd: "/repos/project-0/sub/deep" }),
+        makeAgent("hc:t4", { status: "blocked", cwd: "/repos/project-0/.worktrees/feat/pkg" }),
+        makeAgent("hc:homelab/t5", { status: "blocked", cwd: "/repos/project-0" }),
+        makeAgent("hc:t6", { status: "done", finishedUnseen: true, cwd: "/repos/project-7" }),
+      ]),
+    ];
+    mockOverviewData = { workspaces };
+    mockWorkspacesResult = dirs.map((d) => ({ key: d, items: [] }));
+
+    // Spy on a getter/proxy of cached lookup: verify rendering 22 workspace badges executes the overview
+    // scan ONLY ONCE for this overview snapshot (not 22x), and recomputes once on a fresh snapshot.
+    const filterTabsSpy = vi.fn();
+    const countedWorkspaces: OverviewWorkspace[] = workspaces.map((ws) => ({
+      ...ws,
+      get tabs() {
+        filterTabsSpy();
+        return ws.tabs;
+      },
+    }));
+    mockOverviewData = { workspaces: countedWorkspaces };
+
+    const renderedCounts = new Map<string, { blocked: number; finished: number }>();
+    for (let i = 0; i < dirs.length; i++) {
+      const dir = dirs[i]!;
+      mockWorkspaceSnapshot = { id: `ws-${i}`, directory: dir };
+      const tree = MuxWorkspaceRowBadge({
+        workspaceId: `ws-${i}`,
+        host: { id: "host-1", label: "Local" },
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+      });
+      const badges = collectElements(tree, (el) => el.type === "WorkspaceRowBadge");
+      const blocked = Number(badges.find((b) => b.props?.tone === "warning")?.props?.label ?? 0);
+      const finished = Number(badges.find((b) => b.props?.tone === "success")?.props?.label ?? 0);
+      renderedCounts.set(dir, { blocked, finished });
+      expect({ blocked, finished }).toEqual(workspaceAttentionCounts(workspaces, dir, dirs));
+    }
+
+    // All 22 MuxWorkspaceRowBadge renders shared ONE aggregation pass!
+    expect(filterTabsSpy).toHaveBeenCalledTimes(1);
+    expect(renderedCounts.get("/repos/project-0")).toEqual({ blocked: 1, finished: 1 });
+    expect(renderedCounts.get("/repos/project-0/sub")).toEqual({ blocked: 1, finished: 0 });
+    expect(renderedCounts.get("/repos/project-0/.worktrees/feat")).toEqual({ blocked: 1, finished: 0 });
+    expect(renderedCounts.get("/repos/project-7")).toEqual({ blocked: 0, finished: 1 });
+
+    // A new overview snapshot recomputes once and updates counts.
+    const nextWorkspaces: OverviewWorkspace[] = [
+      {
+        ...workspaces[0]!,
+        get tabs() {
+          filterTabsSpy();
+          return workspaces[0]!.tabs;
+        },
+      },
+    ];
+    mockOverviewData = { workspaces: nextWorkspaces };
+    mockWorkspaceSnapshot = { id: "ws-0", directory: "/repos/project-0" };
+    MuxWorkspaceRowBadge({
+      workspaceId: "ws-0",
+      host: { id: "host-1", label: "Local" },
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+    });
+    mockWorkspaceSnapshot = { id: "ws-7", directory: "/repos/project-7" };
+    MuxWorkspaceRowBadge({
+      workspaceId: "ws-7",
+      host: { id: "host-1", label: "Local" },
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+    });
+    expect(filterTabsSpy).toHaveBeenCalledTimes(2);
+    expect(typeof badgesModule.cachedWorkspaceAttentionCounts).toBe("function");
   });
 });
 
@@ -536,6 +651,77 @@ describe("pickNextBlocked & actions/keybindings", () => {
     } finally {
       releaseViewed();
       releaseViewedTerm();
+    }
+  });
+
+  it("runQuotaRefresh surfaces success and cleaned error toasts across all 3 entry points without leaking RPC metadata or retrying (QA-18)", async () => {
+    const toastA = { show: vi.fn(), error: vi.fn() };
+    const toastB = { show: vi.fn(), error: vi.fn() };
+    const unregisterA = registerToastApi(toastA);
+    const unregisterB = registerToastApi(toastB);
+    expect(getRegisteredToast()).toBe(toastB);
+
+    // 1. Direct helper success & failure (strips requestType= and code=handler_error, never retries).
+    const okRpc = vi.fn(async () => ({ updatedAt: "2026-12-12T00:00:00Z" }));
+    expect(await runQuotaRefresh(okRpc as never)).toBe(true);
+    expect(okRpc).toHaveBeenCalledExactlyOnceWith(muxQuotaRefreshRpc, { adapterId: "agy" });
+    expect(toastB.show).toHaveBeenCalledExactlyOnceWith("Antigravity quota refreshed", { variant: "success" });
+
+    const failRpc = vi.fn(async () => {
+      throw new Error(
+        "Quota was refreshed recently; wait 42s before refreshing again. requestType=plugin.rpc.invoke.request code=handler_error",
+      );
+    });
+    expect(await runQuotaRefresh(failRpc as never)).toBe(false);
+    expect(failRpc).toHaveBeenCalledTimes(1);
+    expect(toastB.error).toHaveBeenCalledExactlyOnceWith(
+      "Quota was refreshed recently; wait 42s before refreshing again.",
+    );
+    expect(toastB.error.mock.calls[0]![0]).not.toMatch(/requestType=|code=handler_error/i);
+
+    // Unmounting latest surface falls back to earlier mounted surface (e.g. MuxSidebarItem).
+    unregisterB();
+    expect(getRegisteredToast()).toBe(toastA);
+
+    // 2. Modern ACTION_REFRESH_QUOTA uses the shared helper.
+    const modernActions: Array<{ id: string; run?: (ctx: unknown) => Promise<void> | void }> = [];
+    registerMuxActionsAndKeybindings({
+      addAction: (a: (typeof modernActions)[number]) => {
+        modernActions.push(a);
+        return () => {};
+      },
+      addKeybinding: () => () => {},
+      addCommandCenterItem: () => () => {},
+    } as never);
+    toastA.error.mockClear();
+    await modernActions.find((a) => a.id === ACTION_REFRESH_QUOTA)!.run!({ rpc: failRpc });
+    expect(toastA.error).toHaveBeenCalledExactlyOnceWith(
+      "Quota was refreshed recently; wait 42s before refreshing again.",
+    );
+
+    // 3. Paseo 0.19.x fallback Command Center item uses the shared helper.
+    const legacyCommands: Array<{ id: string; onSelect?: (ctx: unknown) => Promise<void> | void }> = [];
+    registerMuxActionsAndKeybindings({
+      addCommandCenterItem: (cmd: (typeof legacyCommands)[number]) => {
+        legacyCommands.push(cmd);
+        return () => {};
+      },
+    } as never);
+    toastA.show.mockClear();
+    await legacyCommands.find((c) => c.id === "mux-refresh-agy-quota")!.onSelect!({ rpc: okRpc });
+    expect(toastA.show).toHaveBeenCalledExactlyOnceWith("Antigravity quota refreshed", { variant: "success" });
+
+    // 4. When no toast bridge is mounted, failure logs cleaned text via console.warn and never throws unhandled rejection.
+    unregisterA();
+    expect(getRegisteredToast()).toBeNull();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await runQuotaRefresh(failRpc as never)).toBe(false);
+      expect(warnSpy).toHaveBeenCalledOnce();
+      expect(warnSpy.mock.calls[0]![0]).toContain("Quota was refreshed recently; wait 42s before refreshing again.");
+      expect(warnSpy.mock.calls[0]![0]).not.toMatch(/requestType=|code=handler_error/i);
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

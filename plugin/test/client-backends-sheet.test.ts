@@ -342,4 +342,32 @@ describe("BackendsSheet", () => {
     expect(errorDetail).toHaveLength(1);
     expect(errorDetail[0]!.props?.selectable).toBe(true);
   });
+
+  it("formats local counts as primary with separate (+M remote) suffix and omits 0 or unknown remote counts (QA-19)", async () => {
+    const { backendStatusRows } = await loadBackendsSheet();
+
+    const withRemote = backendStatusRows({
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 7, remoteTerminals: 17, error: null },
+      rex: { enabled: true, available: true, version: "1.0.1", sessions: 2, remoteSessions: 5, error: null },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 3, error: null },
+    });
+    expect(withRemote.map((row) => ({ backend: row.backend, version: row.version, detail: row.detail }))).toEqual([
+      { backend: "herdr-core", version: "0.2.0", detail: "7 terminals (+17 remote)" },
+      { backend: "rex", version: "1.0.1", detail: "2 sessions (+5 remote)" },
+      { backend: "tmux", version: "3.4", detail: "3 sessions" },
+    ]);
+
+    const zeroOrUnknownRemote = backendStatusRows({
+      mode: "auto",
+      herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, remoteTerminals: 0, error: null },
+      rex: { enabled: true, available: true, version: "1.0.1", sessions: 1, error: null },
+      tmux: { enabled: true, available: true, version: "3.4", sessions: 0, error: null },
+    });
+    expect(zeroOrUnknownRemote.map((row) => ({ backend: row.backend, version: row.version, detail: row.detail }))).toEqual([
+      { backend: "herdr-core", version: "0.2.0", detail: "1 terminal" },
+      { backend: "rex", version: "1.0.1", detail: "1 session" },
+      { backend: "tmux", version: "3.4", detail: "0 sessions" },
+    ]);
+  });
 });

@@ -77,12 +77,18 @@ export function backendStatusRows(
   const summary = workspaces !== undefined ? summarizeBackendCounts(workspaces) : null;
   const rows: BackendStatusRow[] = [];
 
-  const detailFor = (backend: BackendKind, fallbackCount: number, fallbackUnit: "terminal" | "session"): string => {
+  const detailFor = (
+    backend: BackendKind,
+    fallbackCount: number,
+    fallbackUnit: "terminal" | "session",
+    fallbackRemote?: number,
+  ): string => {
     if (summary) {
       return formatLocalityCount(summary.byBackend.get(backend) ?? { total: 0, local: 0, remote: 0 });
     }
     const unit = fallbackCount === 1 ? fallbackUnit : `${fallbackUnit}s`;
-    return `${fallbackCount} ${unit}`;
+    const remoteSuffix = fallbackRemote && fallbackRemote > 0 ? ` (+${fallbackRemote} remote)` : "";
+    return `${fallbackCount} ${unit}${remoteSuffix}`;
   };
 
   if (backends.herdrCore) {
@@ -104,7 +110,7 @@ export function backendStatusRows(
         version: hc.version?.trim() || null,
         statusLabel: "Connected",
         tone: "success",
-        detail: detailFor("herdr-core", hc.terminals, "terminal"),
+        detail: detailFor("herdr-core", hc.terminals, "terminal", hc.remoteTerminals),
         isError: false,
       });
     } else {
@@ -139,7 +145,7 @@ export function backendStatusRows(
         version: rex.version?.trim() || null,
         statusLabel: "Connected",
         tone: "success",
-        detail: detailFor("rex", rex.sessions, "session"),
+        detail: detailFor("rex", rex.sessions, "session", rex.remoteSessions),
         isError: false,
       });
     } else {

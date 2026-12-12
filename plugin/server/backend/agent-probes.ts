@@ -47,11 +47,12 @@ export function createAgentProbeTable(entries: readonly AgentProcessProbe[]): Ag
   const hintToKind = new Map<string, string>();
 
   for (const entry of list) {
-    byKind.set(entry.kind, entry);
-    hintToKind.set(entry.kind.trim().toLowerCase(), entry.kind);
+    if (!byKind.has(entry.kind)) byKind.set(entry.kind, entry);
+    const kindKey = entry.kind.trim().toLowerCase();
+    if (kindKey && !hintToKind.has(kindKey)) hintToKind.set(kindKey, entry.kind);
     for (const hint of entry.appHints ?? []) {
       const key = hint.trim().toLowerCase();
-      if (key) hintToKind.set(key, entry.kind);
+      if (key && !hintToKind.has(key)) hintToKind.set(key, entry.kind);
     }
   }
 
