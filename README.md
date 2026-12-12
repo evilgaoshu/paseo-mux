@@ -248,6 +248,8 @@ node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & dif
 node scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real TUI fixtures in isolated tmux
 ```
 
+Linux CI runs all of these except the fixture scripts. macOS CI (`ci-macos.yml`, arm64, not a merge gate) runs the unit tests, the tmux, Rex and herdr-core smokes and the daemon e2e gate.
+
 </details>
 
 ---

@@ -33,6 +33,11 @@ function detectHerdrCoreBinary(): boolean {
 }
 
 const hasHerdrCore = detectHerdrCoreBinary();
+if (process.env.PASEO_MUX_E2E_REQUIRED === "1" && !hasHerdrCore) {
+  throw new Error("PASEO_MUX_E2E_REQUIRED=1 but no herdr-core (`herdr-core --version`) is on PATH");
+}
+
+const ARGV_MARKER = "PASEO_HC_ARGV_MARKER";
 
 async function waitForOutput(
   read: () => Promise<string>,
@@ -379,6 +384,64 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     expect(cachedIdentity.pid).toBe(procResult.process_info.foreground_process_group_id);
     expect(cachedIdentity.instanceId).toBeNull();
 
+    // 6b. tty and argv. herdr-core reports the foreground argv itself; the tty comes from the plugin's own local
+    // lookup (`/proc` on Linux, the shared `ps` table on macOS). A null tty silently disables cross-backend dedup
+    // (`sameProcessIdentity` needs one on both sides), so compare it with what the pane's own `tty` prints.
+    const readRoot = async () =>
+      PaneReadResultSchema.parse(await client.readPane(rootPaneId, { source: "recent", lines: 50 })).read.text;
+    await client.sendText(rootPaneId, "printf 'PASEO_HC_%s=%s\\n' TTY \"$(tty)\"", {}, false);
+    await client.paneSendKeys(rootPaneId, ["Enter"]);
+    const ttyMatch = /PASEO_HC_TTY=(\/dev\/\S+)/.exec(await waitForOutput(readRoot, "PASEO_HC_TTY=/dev/"));
+    if (!ttyMatch) throw new Error("the herdr-core pane's shell did not print its tty");
+    const paneTty = ttyMatch[1]!;
+    expect(PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId)).process_info.tty).toBe(paneTty);
+    expect(
+      PaneProcessIdentityResultSchema.parse(await client.request("pane.process_identity", { pane_id: rootPaneId })).tty,
+    ).toBe(paneTty);
+
+    await writeFile(
+      join(workDir, "hold.mjs"),
+      [
+        "const timer = setTimeout(() => process.exit(0), 30000);",
+        'process.on("SIGINT", () => { clearTimeout(timer); process.exit(0); });',
+        'process.stdout.write("HOLD_READY\\n");',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    await client.sendText(rootPaneId, `./node-bin hold.mjs ${ARGV_MARKER}`, {}, false);
+    await client.paneSendKeys(rootPaneId, ["Enter"]);
+    expect(await waitForOutput(readRoot, "HOLD_READY")).toContain("HOLD_READY");
+    let held = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    const heldDeadline = Date.now() + 5000;
+    while (held.process_info.foreground_processes[0]?.argv?.includes(ARGV_MARKER) !== true && Date.now() < heldDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      held = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    }
+    const heldFg = held.process_info.foreground_processes[0];
+    if (!heldFg) throw new Error(`no foreground process while hold.mjs runs: ${JSON.stringify(held.process_info)}`);
+    trackedPids.add(heldFg.pid);
+    expect(heldFg.pid).not.toBe(procResult.process_info.shell_pid);
+    expect(held.process_info.foreground_process_group_id).toBe(heldFg.pid);
+    expect(heldFg.argv).toEqual(expect.arrayContaining(["hold.mjs", ARGV_MARKER]));
+    expect(held.process_info.tty).toBe(paneTty);
+
+    const heldIdentity = PaneProcessIdentityResultSchema.parse(
+      await client.request("pane.process_identity", { pane_id: rootPaneId }),
+    );
+    expect(heldIdentity).toMatchObject({ supported: true, remote: false, pid: heldFg.pid, tty: paneTty });
+    expect(heldIdentity.instanceId).toBeTruthy();
+    expect(heldIdentity.instanceId).not.toBe(liveIdentity.instanceId);
+
+    await client.paneSendKeys(rootPaneId, ["ctrl+c"]);
+    const shellPid = procResult.process_info.shell_pid;
+    let backToShell = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    const backDeadline = Date.now() + 5000;
+    while (backToShell.process_info.foreground_process_group_id !== shellPid && Date.now() < backDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      backToShell = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(rootPaneId));
+    }
+    expect(backToShell.process_info.foreground_process_group_id).toBe(shellPid);
+
     // 7. Observer subscription (`events.subscribe`): connect + live real herdr-core OSC 0 title & OSC 7501 status push
     await writeFile(
       join(workDir, "emit-title.mjs"),
@@ -459,7 +522,7 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     expect(PaneListResultSchema.parse(await client.listPanes()).panes).toEqual([]);
     const finalStatus = await client.hcStatus();
     expect(finalStatus).toMatchObject({ available: true, liveTerminals: 0 });
-  }, 25_000);
+  }, 40_000);
 
   it("reads >1 MiB terminal history cleanly under the 16 MiB transport buffer cap", async () => {
     // 2000 single-row lines using 1-column 3-byte UTF-8 box drawing chars (`─`, U+2500) produce ~1.14 MiB of UTF-8

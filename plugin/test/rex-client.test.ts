@@ -2024,6 +2024,37 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     }
   });
 
+  it("takes the shell below macOS `/usr/bin/login` as shell_pid, so an idle login shell reads as idle", () => {
+    const login = { pid: 2891, user_id: 0, name: "login", path: "/usr/bin/login" };
+    const shell = { pid: 2917, user_id: 501, name: "bash", path: "/bin/bash", argv0: "-bash", cwd: "/repo" };
+    // Real macOS payload (rex 1.0.1, CI): idle shell in the foreground, `ancestors` is just `login`.
+    const idle = parseProcessPayload("rex:block:b-1", { child: login, foreground: shell, ancestors: [login] }, null);
+    expect(idle.shell_pid).toBe(2917);
+    expect(idle.foreground_process_group_id).toBe(2917);
+    // `ancestors` is nearest parent first and ends with `child` (recorded on Linux with a nested process group).
+    const claude = { pid: 3000, name: "node", argv0: "claude", cwd: "/repo" };
+    const running = parseProcessPayload("rex:block:b-1", { child: login, foreground: claude, ancestors: [shell, login] }, null);
+    expect(running.shell_pid).toBe(2917);
+    expect(running.foreground_process_group_id).toBe(3000);
+    const wrapper = { pid: 2990, name: "sh", argv0: "sh" };
+    const nested = parseProcessPayload(
+      "rex:block:b-1",
+      { child: login, foreground: claude, ancestors: [wrapper, shell, login] },
+      null,
+    );
+    expect(nested.shell_pid).toBe(2917);
+
+    // Any other shape keeps `child` as the shell.
+    const linuxShell = { pid: 4000, name: "bash", argv0: "-bash" };
+    expect(parseProcessPayload("rex:block:b-1", { child: linuxShell, foreground: linuxShell }, null).shell_pid).toBe(4000);
+    expect(
+      parseProcessPayload("rex:block:b-1", { child: linuxShell, foreground: claude, ancestors: [linuxShell] }, null).shell_pid,
+    ).toBe(4000);
+    expect(parseProcessPayload("rex:block:b-1", { child: login, foreground: shell }, null).shell_pid).toBe(2891);
+    expect(parseProcessPayload("rex:block:b-1", { child: login, foreground: claude, ancestors: [shell] }, null).shell_pid).toBe(2891);
+    expect(parseProcessPayload("rex:block:b-1", { child: login, foreground: login, ancestors: [login] }, null).shell_pid).toBe(2891);
+  });
+
   it("parses foreground.script for interpreter-based agent detection without full argv and normalizes TTY strings", () => {
     const claudeProc = parseProcessPayload(
       "rex:block:b-claude",

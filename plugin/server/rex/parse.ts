@@ -584,6 +584,27 @@ export function extractResumeArgvs(raw: unknown): string[][] {
   return extractResumeRecords(raw).map((r) => r.argv);
 }
 
+/**
+ * On macOS Rex starts the block's shell through `/usr/bin/login`, so `child` is `login` and the shell is the process
+ * directly below it. `ancestors` lists the foreground process's parents nearest first and ends with `child`
+ * (`[login]` when the shell itself is in the foreground, `[shell, login]` or `[…, shell, login]` while something runs
+ * under it). Returns that shell's pid, or null when `child` is not `login` or the payload has any other shape.
+ */
+function shellPidBelowLogin(
+  childRaw: Record<string, unknown> | null,
+  ancestorsRaw: unknown[],
+  fgPid: number | null,
+): number | null {
+  if (!childRaw) return null;
+  const childPath = asString(childRaw.path);
+  if (asString(childRaw.name) !== "login" && (childPath === undefined || basename(childPath) !== "login")) return null;
+  const childPid = asNumber(childRaw.pid);
+  if (childPid === undefined || ancestorsRaw.length === 0) return null;
+  if (asNumber(asRecord(ancestorsRaw[ancestorsRaw.length - 1])?.pid) !== childPid) return null;
+  if (ancestorsRaw.length === 1) return fgPid !== null && fgPid !== childPid ? fgPid : null;
+  return asNumber(asRecord(ancestorsRaw[ancestorsRaw.length - 2])?.pid) ?? null;
+}
+
 export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: string | null): PaneProcessInfo {
   const obj = asRecord(raw) ?? {};
   const childRaw = asRecord(obj.child);
@@ -592,6 +613,7 @@ export function parseProcessPayload(paneId: string, raw: unknown, fallbackCwd: s
   const fgRaw = asRecord(obj.foreground) ?? asRecord(obj.foreground_process);
   const fgPid = asNumber(fgRaw?.pid) ?? asNumber(obj.foreground_pid) ?? null;
   const shellPid =
+    shellPidBelowLogin(childRaw, ancestorsRaw, fgPid) ??
     asNumber(childRaw?.pid) ??
     asNumber(lastAncestor?.pid) ??
     asNumber(obj.shell_pid) ??

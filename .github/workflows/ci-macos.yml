@@ -3,7 +3,10 @@ name: CI (macOS)
 # macOS coverage for platform-sensitive code: process identity (Linux reads
 # /proc, macOS falls back to ps), tmux/shell handling, and filesystem details
 # (symlinks, os.tmpdir() under /var/folders, $HOME under /Users, FSEvents-backed
-# fs.watch behind the transcript fallback poll).
+# fs.watch behind the transcript fallback poll). The real tmux, Rex and
+# herdr-core smoke tests drive each backend client against a private server, so
+# a tty or argv the ps fallback fails to fill (it once came back null on macOS
+# and silently broke cross-backend dedup) fails here.
 #
 # Kept out of ci.yml on purpose: macOS runners can queue for an hour, and this
 # workflow is not a merge gate. Pull requests run it whenever they touch server,
@@ -29,6 +32,7 @@ on:
       - "plugin/shared/**"
       - "plugin/test/tmux-smoke.integration.ts"
       - "plugin/test/herdr-core-smoke.integration.ts"
+      - "plugin/test/rex-smoke.integration.ts"
       - "plugin/test/daemon-e2e*.integration.ts"
       - "plugin/test/support/**"
       - "plugin/test/setup-probes.ts"
@@ -134,6 +138,53 @@ jobs:
           "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
       - run: npm ci
       - run: npm run test:herdr-core-smoke
+
+  rex-smoke:
+    name: Real Rex smoke test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: plugin
+    env:
+      PASEO_MUX_E2E_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      # Pinned by release commit (listed with sha256 at https://blob.superlogical.com/api/releases/rex/stable).
+      # Rex on macOS starts each block's shell through /usr/bin/login, which Linux does not.
+      - name: Install Rex (macOS, SHA256-verified)
+        run: |
+          set -euo pipefail
+          rex_commit="$(node scripts/read-compat.mjs rex.commit)"
+          arch="$(uname -m)"
+          case "${arch}" in
+            arm64)
+              rex_arch="arm64"
+              rex_sha256="${REX_SHA256_ARM64}"
+              ;;
+            x86_64)
+              rex_arch="amd64"
+              rex_sha256="${REX_SHA256_AMD64}"
+              ;;
+            *)
+              echo "::error::Unsupported macOS architecture for Rex: ${arch}" >&2
+              exit 1
+              ;;
+          esac
+          mkdir -p "${RUNNER_TEMP}/rex-bin"
+          curl -fsSL --retry 3 "https://blob.superlogical.com/download/rex/stable/${rex_commit}/rex-darwin-${rex_arch}.zip" -o "${RUNNER_TEMP}/rex.zip"
+          echo "${rex_sha256}  ${RUNNER_TEMP}/rex.zip" | shasum -a 256 -c -
+          unzip -q -o "${RUNNER_TEMP}/rex.zip" rex -d "${RUNNER_TEMP}/rex-bin"
+          chmod +x "${RUNNER_TEMP}/rex-bin/rex"
+          echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
+      - run: npm ci
+      - run: npm run test:rex-smoke
 
   e2e-daemon:
     name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (macos-latest)
