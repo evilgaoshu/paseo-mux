@@ -1,4 +1,4 @@
-import type { BackendRequestFn } from "./backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
 import type { BlockingSubprocess, CliVersions, CompanionStatus, HookStatusComparison, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
@@ -35,6 +35,7 @@ export interface ManagementDeps {
   backend?: {
     connect(): Promise<{ version: string }>;
     request: BackendRequestFn;
+    capabilities?: (paneId?: string) => BackendCapabilities;
     subscribe?: CompositeBackendClient["subscribe"];
   };
   /** Optional `herdr-core` (`hc`) backend client or lazy factory; when supplied, `auto`/`herdr-core` modes include it. */

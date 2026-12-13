@@ -50,7 +50,11 @@ async function reloadCompanionTarget(
     }
     return await adapter.reloadCompanion(
       { terminalId: agent.terminal_id, paneId: agent.pane_id, pid, ref: sessionRefOf(agent) },
-      { request: active.req, signal: AbortSignal.timeout(RELOAD_TIMEOUT_MS) },
+      {
+        request: active.req,
+        ...(active.capabilities ? { capabilities: active.capabilities } : {}),
+        signal: AbortSignal.timeout(RELOAD_TIMEOUT_MS),
+      },
     );
   } catch (error) {
     return { status: "failed", reason: errorMessage(error) };

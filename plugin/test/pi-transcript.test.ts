@@ -222,6 +222,57 @@ describe("Pi transcript reader", () => {
     }
   });
 
+  it("keeps file-global session_info title across /tree leaf switches and clears on empty name (matching Pi getSessionName)", async () => {
+    const dir = await sandbox();
+    const path = join(dir, "tree-title.jsonl");
+    const base = (await fixture("idle-tree")).trimEnd();
+    await writeFile(path, `${base}\n`);
+    let leaf: string | null | undefined = "00000006"; // branch A (latest persisted entry)
+    const reader = openPiTranscript({ path, nativeSessionKey: path }, { liveLeaf: () => leaf });
+    try {
+      const initial = await reader.snapshot();
+      expect(initial.title).toBeUndefined();
+
+      // Rename the session while on branch A (appends a `session_info` entry parented to branch A's leaf).
+      const renameA = JSON.stringify({
+        type: "session_info",
+        id: "00000007",
+        parentId: "00000006",
+        timestamp: "2026-01-01T09:00:07.000Z",
+        name: "Renamed on branch A",
+      });
+      await appendFile(path, `${renameA}\n`);
+      leaf = "00000007";
+      expect((await reader.snapshot()).title).toBe("Renamed on branch A");
+
+      // Switch via /tree to sibling branch B ("00000004") and to empty root leaf (null):
+      // Pi's `SessionManager.getSessionName()` is file-global, so the title stays "Renamed on branch A".
+      leaf = "00000004";
+      const onBranchB = await reader.snapshot();
+      expect(onBranchB.chainHead).toBe("00000004");
+      expect(onBranchB.title).toBe("Renamed on branch A");
+
+      leaf = null;
+      const onEmptyLeaf = await reader.snapshot();
+      expect(onEmptyLeaf.chainIds).toEqual([]);
+      expect(onEmptyLeaf.title).toBe("Renamed on branch A");
+
+      // Explicit empty-name `session_info` clears the file-global title across branches.
+      const clearTitle = JSON.stringify({
+        type: "session_info",
+        id: "00000008",
+        parentId: "00000004",
+        timestamp: "2026-01-01T09:00:08.000Z",
+        name: "",
+      });
+      await appendFile(path, `${clearTitle}\n`);
+      leaf = "00000007";
+      expect((await reader.snapshot()).title).toBeUndefined();
+    } finally {
+      reader.close();
+    }
+  });
+
   it("caches pane live-leaf probes across rapid snapshots within the TTL", async () => {
     const dir = await sandbox();
     const path = join(dir, "cached.jsonl");

@@ -140,6 +140,7 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
       const req = deps.backend.request;
       return {
         req,
+        ...(deps.backend.capabilities ? { capabilities: (paneId?: string) => deps.backend!.capabilities!(paneId) } : {}),
         ...(deps.backend.subscribe ? { subscribe: deps.backend.subscribe.bind(deps.backend) } : {}),
         listAgents: async () => ({ agents: await listPaneTargets(req), succeededBackends: "all" as const }),
         listPanes: async () => ({ panes: PaneListResultSchema.parse(await req("pane.list", {})).panes, succeededBackends: "all" as const }),

@@ -208,6 +208,7 @@ export class SessionValidator {
       if (!session.current(generation) || session.state.outcome !== "active") return null;
     }
     let identity: { pid: number; instanceId: string; degraded?: { title?: string; description: string } };
+    const paneCapabilities = session.deps.capabilities?.(agent.pane_id);
     try {
       if (isRemote && procIdentity?.supported && procIdentity.instanceId) {
         // Lift #26's blanket remote freeze ONLY when the backend supplies a verified remote identity.
@@ -220,6 +221,7 @@ export class SessionValidator {
               ref: effectiveRef,
               pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
               processIdentity: procIdentity,
+              ...(paneCapabilities ? { capabilities: paneCapabilities } : {}),
             },
             session.signal,
           );
@@ -233,6 +235,7 @@ export class SessionValidator {
             ref: effectiveRef,
             pane: { paneId: agent.pane_id, terminalId: agent.terminal_id, process },
             ...(procIdentity ? { processIdentity: procIdentity } : {}),
+            ...(paneCapabilities ? { capabilities: paneCapabilities } : {}),
           },
           session.signal,
         );

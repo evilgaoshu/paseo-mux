@@ -351,7 +351,14 @@ export async function resetAgentInPane(
       const configLaunchArgs = launch.args(config);
       let canApplyConfigInProcess = configLaunchArgs.length === 0;
       if (!canApplyConfigInProcess && supportsConfigure(adapter) && typeof adapter.inputReachable === "function") {
-        const mode = await adapter.inputReachable(pid, { paneId: target.paneId, terminalId: target.terminalId }).catch(() => null);
+        const paneCaps = deps.capabilities?.(target.paneId);
+        const mode = await adapter
+          .inputReachable(pid, {
+            paneId: target.paneId,
+            terminalId: target.terminalId,
+            ...(paneCaps ? { capabilities: paneCaps } : {}),
+          })
+          .catch(() => null);
         canApplyConfigInProcess = mode === "companion" || mode === true;
       }
 
@@ -391,12 +398,14 @@ export async function resetAgentInPane(
               if (!after || after.pane_id !== target.paneId || after.foreground_process_group_id !== pid || !adapter.isOccupant(after)) {
                 break;
               }
+              const updatedPaneCaps = deps.capabilities?.(updated.pane_id);
               const inspected = await adapter
                 .inspectInput(
                   {
                     pid,
                     ref: newRef,
                     pane: { paneId: updated.pane_id, terminalId: updated.terminal_id, process: after },
+                    ...(updatedPaneCaps ? { capabilities: updatedPaneCaps } : {}),
                   },
                   signal,
                 )

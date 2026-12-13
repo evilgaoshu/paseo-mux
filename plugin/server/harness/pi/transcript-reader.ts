@@ -102,6 +102,7 @@ interface PiIncrementalReadState {
   entries: PiEntry[];
   byId: Map<string, PiEntry>;
   lineDigests: Map<number, string>;
+  /** File-global session name from the latest `session_info` entry (matches Pi's `SessionManager.getSessionName()` and `piTitle()`). */
   title: string | undefined;
   invalid: boolean;
   /** Set with `invalid` when the file grew past the entry cap, so every later poll reports it as oversized. */
@@ -404,6 +405,8 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
               readState.entries.push(entry);
               readState.byId.set(entry.id, entry);
               readState.lineDigests.set(entry.lineIndex, stagedDigests[i]!);
+              // Pi's `session_info` name is file-global (`SessionManager.getSessionName()` scans `fileEntries`, not `getBranch()`),
+              // so updating `readState.title` in file order preserves parity with Pi and `piTitle()` across `/tree` leaf switches.
               const titleUpdate = piEntryTitleUpdate(entry);
               if (titleUpdate.hasUpdate) readState.title = titleUpdate.title;
             }

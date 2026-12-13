@@ -6,6 +6,7 @@ import type { ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getp
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PI_INPUT_PROTOCOL } from "../harness-extension/pi.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo, AgentSessionRef, PaneProcessInfo } from "../server/backend/protocol.js";
 import { resolveLayeredSessionRef } from "../server/backend/session-ref.js";
 import { BackendError } from "../server/backend/types.js";
@@ -33,6 +34,13 @@ const BASE_CONFIG: ProviderSessionConfig = {
   persist: true,
 };
 const IMPORT_TITLE_NOTE = "(Title added by the Mux plugin on import. Nothing was sent to the pane.)";
+const FALLBACK_CAPABILITIES: BackendCapabilities = {
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: true,
+  ansiScreenRead: false,
+};
 
 const sessions: MuxHarnessSession[] = [];
 const tempDirs: string[] = [];
@@ -511,6 +519,7 @@ describe("2. Zero-turn Pi without companion (degraded backend fallback)", () => 
 
     const session = new MuxHarnessSession("s-pi-degraded", bindingOf(agent, piAdapter), {
       adapter: piAdapter,
+      capabilities: () => FALLBACK_CAPABILITIES,
       listAgents: async () => [structuredClone(agent)],
       request: mockBackendRequest(async (method, params) => {
         if (method === "pane.process_info") {
@@ -782,6 +791,7 @@ describe("3. Zero-turn Pi with companion (real FakePi + real UDS socket)", () =>
         pid: PID,
         ref: null,
         pane: { paneId: "hc:t1", terminalId: "hc:t1", process: piProcessInfo("hc:t1", PID) },
+        capabilities: FALLBACK_CAPABILITIES,
       },
       new AbortController().signal,
     );
@@ -880,6 +890,7 @@ describe("4. + New (session.create) for Pi", () => {
 
     const session = new MuxHarnessSession("s-create-nocomp", pendingBinding(piAdapter, BASE_CONFIG.cwd), {
       adapter: piAdapter,
+      capabilities: () => FALLBACK_CAPABILITIES,
       listAgents: async () => [structuredClone(agent)],
       request: mockBackendRequest(async (method, params) => {
         if (method === "pane.process_info") return { type: "pane_process_info", process_info: piProcessInfo("hc:new-1", PID) };

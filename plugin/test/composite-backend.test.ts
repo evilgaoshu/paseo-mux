@@ -20,6 +20,7 @@ import type { ManagementDeps } from "../server/rpc.js";
 import { harnesses } from "../server/harness/registry.js";
 import {
   diagnosticsSchema,
+  muxCompanionRpc,
   muxOverviewRpc,
   muxPaneCreateRpc,
   muxWorkspaceCreateRpc,
@@ -803,7 +804,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(downStatus.diagnostic).toContain("No terminal backend is reachable");
   });
 
-  it("piAdapter falls back gracefully to backend prompt/esc on hc:, rex:, and tmux: panes without companion", async () => {
+  it("piAdapter falls back gracefully to backend prompt/esc when backend capabilities support guarded writes, not by pane-id prefix (#326)", async () => {
     const pid = process.pid;
     const ref = { kind: "id" as const, value: "01a236fc-c5d8-7246-b655-79ae266be8ec" };
     const procInfo = {
@@ -813,10 +814,33 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       foreground_process_group_id: pid,
       foreground_processes: [{ pid, ppid: 1, pgid: pid, name: "pi", command: "pi", argv: ["pi"] }],
     };
+    const fallbackCaps: BackendCapabilities = {
+      closePane: true,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+      terminalAttach: true,
+      ansiScreenRead: false,
+    };
+    const atomicCaps: BackendCapabilities = {
+      ...fallbackCaps,
+      guardedWrite: "atomic",
+    };
+    const noFallbackCaps: BackendCapabilities = {
+      closePane: false,
+      processIdentity: { local: false, remote: false },
+      guardedWrite: "none",
+      terminalAttach: false,
+      ansiScreenRead: false,
+    };
 
-    // On herdr-core (hc:t7) without any /tmp/pi-input-<pid>/sock: reported as degraded (not ready)
-    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:t7", terminalId: "hc:t7" })).toBe("degraded");
-    const hcIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "hc:t7", terminalId: "hc:t7", process: procInfo } });
+    // On a backend with guardedWrite !== "none" without any /tmp/pi-input-<pid>/sock: reported as degraded (not ready)
+    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:t7", terminalId: "hc:t7", capabilities: fallbackCaps })).toBe("degraded");
+    const hcIdentity = await piAdapter.inspectInput({
+      pid,
+      ref,
+      pane: { paneId: "hc:t7", terminalId: "hc:t7", process: procInfo },
+      capabilities: fallbackCaps,
+    });
     expect(hcIdentity.pid).toBe(pid);
     expect(hcIdentity.instanceId.startsWith("backend:")).toBe(true);
     expect(hcIdentity.degraded).toMatchObject({
@@ -838,10 +862,11 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
         return { type: "pane_read", read: { pane_id: String(params?.pane_id ?? "hc:t7"), text: emptyPiScreen } };
       }
       if (method === "agent.prompt") {
+        const targetId = String(params?.target ?? "hc:t7");
         return {
           type: "agent_prompted",
           agent: {
-            ...sampleAgent("hc:t7", "pi", "hc:t7", "hc:ws:default", "hc:tab:default:1"),
+            ...sampleAgent(targetId, "pi", targetId, "hc:ws:default", "hc:tab:default:1"),
             agent_session: { kind: ref.kind, value: ref.value, source: "hc:pi", agent: "pi" },
           },
         };
@@ -853,7 +878,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const delivery = await piAdapter.submitPrompt(
       { pid, ref, instanceId: hcIdentity.instanceId, paneId: "hc:t7", terminalId: "hc:t7" },
       "hello pi",
-      { signal: new AbortController().signal, request: mockBackendRequest(fakeReq) },
+      { signal: new AbortController().signal, request: mockBackendRequest(fakeReq), capabilities: () => fallbackCaps },
     );
     expect(delivery).toEqual({ type: "accepted" });
     expect(reqCalls.find((call) => call.method === "agent.prompt")).toEqual({
@@ -875,33 +900,83 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       message: expect.stringMatching(/HC_TERMINAL_ID.*REX_BLOCK.*TMUX_PANE/),
     });
 
-    // On Rex (rex:b7) and tmux (tmux:%7) without companion: also reported as degraded and fall back cleanly
-    expect(await piAdapter.inputReachable!(pid, { paneId: "rex:b7", terminalId: "rex:b7" })).toBe("degraded");
-    const rexIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "rex:b7", terminalId: "rex:b7", process: { ...procInfo, pane_id: "rex:b7" } } });
-    expect(rexIdentity.instanceId.startsWith("backend:")).toBe(true);
-    expect(rexIdentity.degraded).toBeDefined();
+    // On Rex (rex:b7), tmux (tmux:%7), AND a custom non-prefixed pane ID ("custom:p9") whose backend declares guardedWrite:
+    // all fall back cleanly based purely on capabilities.
+    for (const [paneId, caps] of [
+      ["rex:b7", fallbackCaps],
+      ["tmux:%7", fallbackCaps],
+      ["custom:p9", atomicCaps],
+    ] as const) {
+      expect(await piAdapter.inputReachable!(pid, { paneId, terminalId: paneId, capabilities: caps })).toBe("degraded");
+      const identity = await piAdapter.inspectInput({
+        pid,
+        ref,
+        pane: { paneId, terminalId: paneId, process: { ...procInfo, pane_id: paneId } },
+        capabilities: caps,
+      });
+      expect(identity.instanceId.startsWith("backend:")).toBe(true);
+      expect(identity.degraded).toBeDefined();
+    }
 
-    expect(await piAdapter.inputReachable!(pid, { paneId: "tmux:%7", terminalId: "tmux:%7" })).toBe("degraded");
-    const tmuxIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "tmux:%7", terminalId: "tmux:%7", process: { ...procInfo, pane_id: "tmux:%7" } } });
-    expect(tmuxIdentity.instanceId.startsWith("backend:")).toBe(true);
-    expect(tmuxIdentity.degraded).toBeDefined();
+    // Even without a `backend:` instanceId, submitPiPrompt routes a custom pane ID via capabilities (never prefix).
+    reqCalls.length = 0;
+    const customSubmit = await piAdapter.submitPrompt(
+      { pid, ref, instanceId: "non-backend-token", paneId: "custom:p9", terminalId: "custom:p9" },
+      "hello custom backend",
+      { signal: new AbortController().signal, request: mockBackendRequest(fakeReq), capabilities: () => atomicCaps },
+    );
+    expect(customSubmit).toEqual({ type: "accepted" });
+    expect(reqCalls.find((call) => call.method === "agent.prompt")).toEqual({
+      method: "agent.prompt",
+      params: { target: "custom:p9", text: "hello custom backend", expected_pid: pid },
+    });
 
-    // On unprefixed pane without companion: remains strict read-only (refuses without companion socket)
-    expect(await piAdapter.inputReachable!(pid, { paneId: "pane-1", terminalId: "term-1" })).toBe("readonly");
+    // When backend capabilities declare guardedWrite: "none" (or are absent), EVEN hc:/tmux:/rex: panes stay strict read-only!
+    for (const paneId of ["pane-1", "hc:t7", "tmux:%7", "rex:b7"]) {
+      expect(await piAdapter.inputReachable!(pid, { paneId, terminalId: paneId, capabilities: noFallbackCaps })).toBe("readonly");
+      expect(await piAdapter.inputReachable!(pid, { paneId, terminalId: paneId })).toBe("readonly");
+      await expect(
+        piAdapter.inspectInput({
+          pid,
+          ref,
+          pane: { paneId, terminalId: paneId, process: { ...procInfo, pane_id: paneId } },
+          capabilities: noFallbackCaps,
+        }),
+      ).rejects.toThrow(/No private Pi input socket/i);
+    }
 
     // Remote panes: this host can't see their companion, so input mode is unknown and no local remedy is suggested.
-    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:box/t7", terminalId: "hc:box/t7" })).toBeNull();
-    expect(await piAdapter.inputReachable!(pid, { paneId: "rex:host/block:b7", terminalId: "rex:host/block:b7" })).toBeNull();
-    const remoteIdentity = await piAdapter.inspectInput({ pid, ref, pane: { paneId: "hc:box/t7", terminalId: "hc:box/t7", process: { ...procInfo, pane_id: "hc:box/t7" } } });
+    expect(await piAdapter.inputReachable!(pid, { paneId: "hc:box/t7", terminalId: "hc:box/t7", capabilities: fallbackCaps })).toBeNull();
+    expect(await piAdapter.inputReachable!(pid, { paneId: "rex:host/block:b7", terminalId: "rex:host/block:b7", capabilities: fallbackCaps })).toBeNull();
+    const remoteIdentity = await piAdapter.inspectInput({
+      pid,
+      ref,
+      pane: { paneId: "hc:box/t7", terminalId: "hc:box/t7", process: { ...procInfo, pane_id: "hc:box/t7" } },
+      capabilities: fallbackCaps,
+    });
     expect(remoteIdentity.instanceId.startsWith("backend:")).toBe(true);
     expect(remoteIdentity.degraded?.description).toMatch(/another machine/);
     expect(remoteIdentity.degraded?.description).not.toMatch(/\/reload/);
     // A remote pid is never looked up in local /proc: one with no local process still validates, one colliding with a local pid
     // gets no local start time.
     const absentPid = 2_147_483_000;
-    const absentIdentity = await piAdapter.inspectInput({ pid: absentPid, ref, pane: { paneId: "rex:host/block:b7", terminalId: "rex:host/block:b7", process: { ...procInfo, pane_id: "rex:host/block:b7" } } });
+    const absentIdentity = await piAdapter.inspectInput({
+      pid: absentPid,
+      ref,
+      pane: { paneId: "rex:host/block:b7", terminalId: "rex:host/block:b7", process: { ...procInfo, pane_id: "rex:host/block:b7" } },
+      capabilities: fallbackCaps,
+    });
     expect(absentIdentity).toMatchObject({ pid: absentPid, instanceId: `backend:remote:host:${absentPid}` });
     expect(remoteIdentity.instanceId).toBe(`backend:remote:box:${pid}`);
+    // Remote pane with guardedWrite: "none" is refused even when pane ID has an `hc:` prefix.
+    await expect(
+      piAdapter.inspectInput({
+        pid,
+        ref,
+        pane: { paneId: "hc:box/t7", terminalId: "hc:box/t7", process: { ...procInfo, pane_id: "hc:box/t7" } },
+        capabilities: noFallbackCaps,
+      }),
+    ).rejects.toThrow(/local input companion/i);
     await expect(
       piAdapter.inspectInput({ pid, ref, pane: { paneId: "pane-1", terminalId: "term-1", process: { ...procInfo, pane_id: "pane-1" } } }),
     ).rejects.toThrow(/No private Pi input socket/i);
@@ -993,9 +1068,73 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     }
   });
 
-  it("reloadPiCompanion guards unsent drafts, sends /reload on empty editor, and polls until current", async () => {
+  it("reloadPiCompanion guards unsent drafts, sends /reload on empty editor, branches on capabilities, and polls until current (#326)", async () => {
     const emptyBox = ["────────────────────", "", "────────────────────"].join("\n");
     const draftBox = ["────────────────────", "half typed prompt", "────────────────────"].join("\n");
+    const fallbackCaps = (): BackendCapabilities => ({
+      closePane: true,
+      processIdentity: { local: true, remote: false },
+      guardedWrite: "best-effort",
+      terminalAttach: true,
+      ansiScreenRead: false,
+    });
+    const noFallbackCaps = (): BackendCapabilities => ({
+      closePane: false,
+      processIdentity: { local: false, remote: false },
+      guardedWrite: "none",
+      terminalAttach: false,
+      ansiScreenRead: false,
+    });
+
+    // 0. Capability gating (never pane-id prefix):
+    //    - `hc:` pane with `guardedWrite: "none"` (or omitted capabilities) skips without calling backend.
+    const blockedCalls: string[] = [];
+    for (const caps of [noFallbackCaps, undefined]) {
+      const refused = await reloadPiCompanion(
+        { terminalId: "hc:t1", paneId: "hc:t1", pid: 1234, ref: null },
+        {
+          signal: new AbortController().signal,
+          ...(caps ? { capabilities: caps } : {}),
+          request: mockBackendRequest(async (method) => {
+            blockedCalls.push(method);
+            return {};
+          }),
+        },
+        { probe: async () => ({ reachable: false, current: false }), pollMs: 5, timeoutMs: 50 },
+      );
+      expect(refused).toEqual({ status: "skipped", reason: "This terminal backend cannot deliver /reload." });
+    }
+    expect(blockedCalls).toEqual([]);
+
+    //    - Custom non-prefixed pane ID with `guardedWrite: "best-effort"` delivers /reload cleanly.
+    const customSent: Array<{ method: string; params: unknown }> = [];
+    let customProbes = 0;
+    const customReloaded = await reloadPiCompanion(
+      { terminalId: "custom:p9", paneId: "custom:p9", pid: 1234, ref: null },
+      {
+        signal: new AbortController().signal,
+        capabilities: fallbackCaps,
+        request: mockBackendRequest(async (method, params) => {
+          customSent.push({ method, params });
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "custom:p9", text: emptyBox } };
+          if (method === "agent.prompt") return { delivered: true };
+          return {};
+        }),
+      },
+      {
+        probe: async () => {
+          customProbes += 1;
+          return customProbes >= 2 ? { reachable: true, current: true } : { reachable: false, current: false };
+        },
+        pollMs: 5,
+        timeoutMs: 200,
+      },
+    );
+    expect(customReloaded).toEqual({ status: "reloaded" });
+    expect(customSent).toEqual([
+      { method: "pane.read", params: { pane_id: "custom:p9", source: "visible", lines: 25, strip_ansi: true } },
+      { method: "agent.prompt", params: { target: "custom:p9", text: "/reload", expected_pid: 1234 } },
+    ]);
 
     // 1. Unsent terminal draft -> skipped, never calls agent.prompt.
     const draftCalls: string[] = [];
@@ -1003,6 +1142,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       { terminalId: "hc:t1", paneId: "hc:t1", pid: 1234, ref: null },
       {
         signal: new AbortController().signal,
+        capabilities: fallbackCaps,
         request: mockBackendRequest(async (method) => {
           draftCalls.push(method);
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: draftBox } };
@@ -1021,6 +1161,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       { terminalId: "hc:t1", paneId: "hc:t1", pid: 1234, ref: null },
       {
         signal: new AbortController().signal,
+        capabilities: fallbackCaps,
         request: mockBackendRequest(async (method, params) => {
           sent.push({ method, params });
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: emptyBox } };
@@ -1049,6 +1190,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       { terminalId: "hc:t1", paneId: "hc:t1", pid: 1234, ref: null },
       {
         signal: new AbortController().signal,
+        capabilities: fallbackCaps,
         request: mockBackendRequest(async (method) => {
           noCalls.push(method);
           return {};
@@ -1064,6 +1206,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       { terminalId: "tmux:%1", paneId: "tmux:%1", pid: 1234, ref: null },
       {
         signal: new AbortController().signal,
+        capabilities: fallbackCaps,
         request: mockBackendRequest(async (method, params) => {
           if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: emptyBox } };
           if (method === "agent.prompt") {
@@ -1092,21 +1235,21 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
       const reloadRes = await reloadPiCompanion(
         { terminalId: paneId, paneId, pid: 7777, ref: null },
-        { signal: new AbortController().signal, request: rejectProcessChanged },
+        { signal: new AbortController().signal, capabilities: fallbackCaps, request: rejectProcessChanged },
         { probe: async () => ({ reachable: false, current: false }), pollMs: 5, timeoutMs: 20 },
       );
       expect(reloadRes).toEqual({ status: "skipped", reason: "The foreground process in the terminal changed" });
 
       const resetRes = await piAdapter.submitInProcessReset!(
         { pid: 7777, ref: null, instanceId: `backend:${paneId}`, paneId, terminalId: paneId },
-        { signal: new AbortController().signal, request: rejectProcessChanged },
+        { signal: new AbortController().signal, capabilities: fallbackCaps, request: rejectProcessChanged },
       );
       expect(resetRes).toEqual({ type: "rejected", message: "The foreground process in the terminal changed" });
 
       const promptRes = await piAdapter.submitPrompt(
         { pid: 7777, ref: null, instanceId: `backend:${paneId}`, paneId, terminalId: paneId },
         "hello pi",
-        { signal: new AbortController().signal, request: rejectProcessChanged },
+        { signal: new AbortController().signal, capabilities: fallbackCaps, request: rejectProcessChanged },
       );
       expect(promptRes).toEqual({ type: "rejected", message: "The foreground process in the terminal changed" });
 
@@ -1567,5 +1710,96 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     hcOnline = false;
     const after = await composite.checkHealth({ force: true });
     expect(after.herdrCore).toMatchObject({ available: false, reason: "not_running", wasAvailable: true });
+  });
+
+  it("threads active backend capabilities through mux.overview readInputReady and mux.companion reload (#326)", async () => {
+    const pid = process.pid;
+    const emptyBox = ["────────────────────", "", "────────────────────"].join("\n");
+    const prompted: Array<{ target?: unknown; text?: unknown; expected_pid?: unknown }> = [];
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const server = {
+      handle: ((contract: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+        handlers.set(contract.name, handler);
+      }) as never,
+    };
+    const agents = [
+      sampleAgent("custom:p1", "pi", "custom:p1", "ws:1", "tab:1"),
+      sampleAgent("hc:t-readonly", "pi", "hc:t-readonly", "ws:1", "tab:1"),
+    ];
+    const panes = [
+      samplePane("custom:p1", "custom:p1", "ws:1", "tab:1"),
+      samplePane("hc:t-readonly", "hc:t-readonly", "ws:1", "tab:1"),
+    ];
+    const stop = registerManagementRpcs(server, {
+      readSettings: async () => ({ piEnabled: true, backendMode: "auto" }),
+      harnesses: [{ ...piAdapter, companionStatus: async () => ({ state: "current" as const }), installCompanion: async () => ({ state: "current" as const }) }],
+      paseoUsageGuard: async () => ({ configPath: "/tmp/c.json", usageEnabled: false, safe: true, warning: null }),
+      backend: {
+        connect: async () => ({ version: "1.0.0" }),
+        capabilities: (paneId?: string): BackendCapabilities => ({
+          closePane: true,
+          processIdentity: { local: true, remote: false },
+          // Deliberately invert prefix expectation: custom pane supports guardedWrite, hc: pane does not.
+          guardedWrite: paneId === "custom:p1" ? "best-effort" : "none",
+          terminalAttach: false,
+          ansiScreenRead: false,
+        }),
+        request: mockBackendRequest(async (method, params) => {
+          if (method === "workspace.list") {
+            return { type: "workspace_list", workspaces: [{ workspace_id: "ws:1", number: 1, label: "w", focused: true, agent_status: "idle" }] };
+          }
+          if (method === "tab.list") {
+            return { type: "tab_list", tabs: [{ tab_id: "tab:1", workspace_id: "ws:1", number: 1, label: "t", focused: true, agent_status: "idle" }] };
+          }
+          if (method === "pane.list") return { type: "pane_list", panes };
+          if (method === "agent.list") return { type: "agent_list", agents };
+          if (method === "pane.process_info") {
+            const paneId = String(params?.pane_id ?? "");
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: paneId,
+                tty: "/dev/pts/1",
+                shell_pid: 100,
+                foreground_process_group_id: pid,
+                foreground_processes: [{ pid, ppid: 100, pgid: pid, name: "pi", command: "pi", argv: ["pi"] }],
+              },
+            };
+          }
+          if (method === "pane.read") {
+            return { type: "pane_read", read: { pane_id: String(params?.pane_id ?? ""), text: emptyBox } };
+          }
+          if (method === "agent.prompt") {
+            prompted.push({ target: params?.target, text: params?.text, expected_pid: params?.expected_pid });
+            throw new BackendError("process_changed", "stop after verifying /reload reached backend");
+          }
+          return { type: "ok" };
+        }),
+      },
+    });
+    try {
+      const overview = muxOverviewRpc.output.parse(
+        await handlers.get("mux.overview")!({}, {
+          paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
+        }),
+      );
+      const rows = overview.workspaces[0]!.tabs[0]!.agents;
+      expect(rows.find((row) => row.paneId === "custom:p1")).toMatchObject({ inputMode: "degraded", inputReady: false });
+      expect(rows.find((row) => row.paneId === "hc:t-readonly")).toMatchObject({ inputMode: "readonly", inputReady: false });
+
+      const reloadHc = muxCompanionRpc.output.parse(
+        await handlers.get("mux.companion")!({ action: "reload", target: { terminalId: "hc:t-readonly", paneId: "hc:t-readonly" } }, {}),
+      );
+      expect(reloadHc.reload).toEqual({ status: "skipped", reason: "This terminal backend cannot deliver /reload." });
+      expect(prompted).toEqual([]);
+
+      const reloadCustom = muxCompanionRpc.output.parse(
+        await handlers.get("mux.companion")!({ action: "reload", target: { terminalId: "custom:p1", paneId: "custom:p1" } }, {}),
+      );
+      expect(reloadCustom.reload).toEqual({ status: "skipped", reason: "stop after verifying /reload reached backend" });
+      expect(prompted).toEqual([{ target: "custom:p1", text: "/reload", expected_pid: pid }]);
+    } finally {
+      stop();
+    }
   });
 });
