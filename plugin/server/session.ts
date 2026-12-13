@@ -28,6 +28,36 @@ import {
 import { SessionTelemetry } from "./session-telemetry.js";
 import { SessionValidator } from "./session-validation.js";
 import { applyTurnEffect, discardRestoredPromptForSession } from "./session-effects.js";
+import { createLogger } from "./log.js";
+import { observability } from "./observability.js";
+
+const log = createLogger("session");
+
+export interface FreezeMeta {
+  reason?: string;
+  paneId?: string | null;
+  prevPid?: number | null;
+  nextPid?: number | null;
+  ttyChanged?: boolean;
+  instanceChanged?: boolean;
+  refChanged?: boolean;
+  hasRef?: boolean;
+}
+
+function inferFreezeReason(title: string): string {
+  if (title === "The bound agent was restarted") return "agent_restarted";
+  if (title === "The native session changed") return "session_changed";
+  if (title === "The bound agent was replaced") return "agent_replaced";
+  if (title === "This pane is handled by another provider") return "wrong_provider";
+  if (title === "Remote pane cannot be validated locally") return "remote_unsupported";
+  if (title === "History unavailable") return "transcript_unresolvable";
+  if (title === "The native conversation branched") return "conversation_branched";
+  if (title.endsWith("agent unavailable")) return "agent_unavailable";
+  if (title.includes("already open in another conversation")) return "already_claimed";
+  if (title.includes("transcript is too large")) return "transcript_oversized";
+  if (title.includes("transcript cannot be read safely")) return "transcript_unsafe";
+  return "unknown";
+}
 
 export class MuxHarnessSession {
   readonly state: SessionState;
@@ -285,7 +315,7 @@ export class MuxHarnessSession {
     // this session's own launch. Read before validation, which records the occupant; `importTitled` guards later
     // resumes of chats that never validated an occupant.
     const imported = history === "replay" && !this.launchedHere && !this.state.binding.occupant && !this.state.binding.importTitled;
-    let openValidation: { validated: boolean; disconnectReason?: string } = { validated: false };
+    let openValidation: { validated: boolean; disconnectReason?: string; disconnectReasonCode?: string } = { validated: false };
     if (paneBound) {
       // A pane reader needs the validated pane, so validate first. Its events (a freeze notice, persistence) must
       // not reach the host before `session.opened`: hold them and replay them right after it.
@@ -351,6 +381,7 @@ export class MuxHarnessSession {
           missingRef
             ? "The terminal backend did not report a native session reference for this agent; the conversation is read-only. Install or reload the agent's session hook, then open a new chat from the Mux screen."
             : "This agent has no readable native history; the conversation is read-only.",
+          { reason: missingRef ? "missing_session_ref" : "transcript_unresolvable" },
         );
       }
     }
@@ -414,7 +445,10 @@ export class MuxHarnessSession {
       this.live.start(
         openValidation.validated
           ? undefined
-          : { initialDisconnectReason: openValidation.disconnectReason },
+          : {
+              initialDisconnectReason: openValidation.disconnectReason,
+              initialDisconnectReasonCode: openValidation.disconnectReasonCode,
+            },
       );
     }
     if (live.length) this.replayLive(live);
@@ -546,8 +580,26 @@ export class MuxHarnessSession {
     });
   }
 
-  freeze(title: string, description: string): void {
+  freeze(title: string, description: string, meta?: FreezeMeta): void {
     if (this.isAborted || this.state.outcome === "readonly") return;
+    const paneId = meta?.paneId ?? this.state.paneId ?? (this.state.binding.terminalId || "unknown");
+    const terminalId = this.state.binding.terminalId || "unknown";
+    const reason = meta?.reason ?? inferFreezeReason(title);
+    const prevPid = meta?.prevPid !== undefined ? meta.prevPid : (this.state.binding.occupant?.pid ?? null);
+    const hasRef = meta?.hasRef ?? (this.state.binding.sessionRef !== null);
+    log.warn("session_frozen", {
+      paneId,
+      terminalId,
+      adapter: this.adapter.id,
+      reason,
+      prevPid,
+      nextPid: meta?.nextPid,
+      ttyChanged: meta?.ttyChanged,
+      instanceChanged: meta?.instanceChanged,
+      refChanged: meta?.refChanged,
+      hasRef,
+    });
+    observability.recordFreeze({ paneId, adapter: this.adapter.id, reason });
     this.state.outcome = "readonly";
     this.state.connected = false;
     this.state.generation++;

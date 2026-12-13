@@ -211,7 +211,7 @@ export async function deliverBracketedImagePrompt(
         } catch (error) {
           if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
             log.warn("image_paste_pre_enter_validate_failed", { ...logCtx, reason: error.reason, pastedCount });
-            session.freeze(error.title, error.message);
+            session.freeze(error.title, error.message, { reason: error.reason });
           } else {
             log.warn("image_paste_pre_enter_validate_failed", { ...logCtx, backendErrorCode: extractErrorCode(error), pastedCount });
             preEnterError = `Could not re-verify the bound agent before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;

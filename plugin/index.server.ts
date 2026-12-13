@@ -199,7 +199,7 @@ export default function contribute(server: PluginServerContext) {
     readHookStatusComparison: () => registry.getHookStatusComparison(),
     log: env.VITEST ? undefined : (message) => console.log(message),
     readHookDecisionStats: () => hookBroker.stats(),
-    readObservabilityDiagnostics: () => observability.snapshot(),
+    readObservabilityDiagnostics: () => observability.snapshot({ sessions: openSessions.sessionCounts() }),
     subscribeBackendInvalidation: (listener) => registry.onInvalidate(listener),
     subscribeSettingsChange: (listener) => registry.onSettingsChange(listener),
     subscribeOverviewDirty: (listener) => {

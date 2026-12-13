@@ -14,6 +14,9 @@ import { sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { MUX_ORIGIN_OPTION } from "../shared/model.js";
 import { messageOf } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
+import { createLogger, extractErrorCode } from "./log.js";
+
+const log = createLogger("session");
 
 export interface SessionValidatorHooks {
   originOptionValue(): { terminalId: string; paneId?: string; agentId: string } | null;
@@ -48,7 +51,7 @@ export class SessionValidator {
    * freeze the session read-only; transient backend, timeout, or process-check errors leave it `active` and
    * disconnected so `LiveSession` retries automatically.
    */
-  async validateOnOpen(): Promise<{ validated: boolean; disconnectReason?: string }> {
+  async validateOnOpen(): Promise<{ validated: boolean; disconnectReason?: string; disconnectReasonCode?: string }> {
     const session = this.session;
     try {
       const agent = await session.validateAgent();
@@ -60,10 +63,14 @@ export class SessionValidator {
     } catch (error) {
       if (session.isAborted || session.state.outcome !== "active") return { validated: false };
       if (error instanceof InputValidationFreezeError) {
-        session.freeze(error.title, error.message);
+        session.freeze(error.title, error.message, { reason: error.reason });
         return { validated: false };
       }
-      return { validated: false, disconnectReason: messageOf(error) };
+      return {
+        validated: false,
+        disconnectReason: messageOf(error),
+        disconnectReasonCode: extractErrorCode(error),
+      };
     }
   }
 
@@ -79,13 +86,14 @@ export class SessionValidator {
     const stale = () => seq < this.committedSeq;
     const remoteIdentityCapable = (paneId: string): boolean =>
       session.deps.capabilities ? session.deps.capabilities(paneId).processIdentity.remote : false;
-    const freezeRemote = (host: string, reason?: string): AgentInfo | null => {
+    const freezeRemote = (host: string, reason?: string, paneId?: string): AgentInfo | null => {
       if (stale()) return this.committed;
       session.freeze(
         "Remote pane cannot be validated locally",
         reason
           ? `This pane runs on remote host ${host}. ${reason}; this conversation is read-only.`
           : `This pane runs on remote host ${host}. Local process identity verification is not supported for remote panes; this conversation is read-only.`,
+        { reason: "remote_unsupported", ...(paneId ? { paneId } : {}) },
       );
       return null;
     };
@@ -102,16 +110,28 @@ export class SessionValidator {
     if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef)))) {
       if (stale()) return this.committed;
       const changedSession = adapterAcceptsKind(session.adapter, agent.agent) && nativeRef && !sameRef(reportedRef, binding.sessionRef);
-      session.freeze(changedSession ? "The native session changed" : "The bound agent was replaced",
-        changedSession ? "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process." : "The bound foreground agent changed; no input will be sent to its replacement.");
+      session.freeze(
+        changedSession ? "The native session changed" : "The bound agent was replaced",
+        changedSession
+          ? "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process."
+          : "The bound foreground agent changed; no input will be sent to its replacement.",
+        {
+          reason: changedSession ? "session_changed" : "agent_kind_changed",
+          paneId: agent.pane_id,
+          ...(changedSession ? { refChanged: true } : {}),
+        },
+      );
       return null;
     }
     // First validation of a binding (an import or bind never validated): new-work routing decides the adapter.
     // An existing occupant binding keeps `adapterAcceptsKind`, so a saved fallback chat survives a later detection.
     if (agent && !binding.occupant && session.deps.routesNewWork && !session.deps.routesNewWork(agent.agent)) {
       if (stale()) return this.committed;
-      session.freeze(`This pane is handled by another provider`,
-        `The terminal backend detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${session.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`);
+      session.freeze(
+        `This pane is handled by another provider`,
+        `The terminal backend detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${session.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`,
+        { reason: "wrong_provider", paneId: agent.pane_id },
+      );
       return null;
     }
     if (!agent) {
@@ -127,7 +147,11 @@ export class SessionValidator {
       // Recovery never trusts a native path alone; require retained process evidence below.
       if (matches.length !== 1 || !binding.occupant) {
         if (stale()) return this.committed;
-        session.freeze(`${session.adapter.label} agent unavailable`, "The bound agent is no longer present or recovery is ambiguous; this conversation is read-only.");
+        session.freeze(
+          `${session.adapter.label} agent unavailable`,
+          "The bound agent is no longer present or recovery is ambiguous; this conversation is read-only.",
+          { reason: "agent_unavailable" },
+        );
         return null;
       }
       agent = matches[0];
@@ -137,12 +161,13 @@ export class SessionValidator {
       session.freeze(
         "History unavailable",
         "The terminal backend did not report a native session reference for this agent; the conversation is read-only. Install or reload the agent's session hook, then open a new chat from the Mux screen.",
+        { reason: "missing_session_ref", paneId: agent.pane_id, hasRef: false },
       );
       return null;
     }
     const remoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
     if (remoteHost && !remoteIdentityCapable(agent.pane_id)) {
-      return freezeRemote(remoteHost);
+      return freezeRemote(remoteHost, undefined, agent.pane_id);
     }
     const result: PaneProcessInfoResult = PaneProcessInfoResultSchema.parse(
       await session.deps.request("pane.process_info", { pane_id: agent.pane_id }, { signal: session.signal }),
@@ -157,17 +182,33 @@ export class SessionValidator {
       if (!moveRetry) return session.validateAgent(true, seq);
       // A newer commit already proved the pane reachable: this older observation must not mark it disconnected.
       if (stale()) return this.committed;
-      session.state.connected = false;
-      session.state.tracker.observeConnectivityLost("pane moved during validation");
-      session.live.scheduleConnectivityNotice();
+      session.live.noteDisconnected("pane moved during validation", "pane_moved");
       return null;
     }
     if (process.foreground_unknown) {
+      log.warn(
+        "foreground_unknown",
+        {
+          paneId: agent.pane_id,
+          terminalId: binding.terminalId,
+          adapter: session.adapter.id,
+        },
+        { key: `foreground_unknown:${agent.pane_id}` },
+      );
       throw new BackendError("unavailable", "Could not verify the foreground process in the terminal");
     }
     if (!pid || !session.adapter.isOccupant(process)) {
       if (stale()) return this.committed;
-      session.freeze("The bound agent was replaced", "The foreground process is not the bound harness; input is disabled.");
+      session.freeze(
+        "The bound agent was replaced",
+        "The foreground process is not the bound harness; input is disabled.",
+        {
+          reason: "occupant_replaced",
+          paneId: agent.pane_id,
+          prevPid: binding.occupant?.pid ?? null,
+          nextPid: pid ?? null,
+        },
+      );
       return null;
     }
     const previous = binding.occupant;
@@ -185,11 +226,21 @@ export class SessionValidator {
     const effectiveRemoteHost = procIdentity?.host ?? remoteHost;
     if (isRemote) {
       if (!procIdentity?.supported || !procIdentity.remote || !effectiveRemoteHost || !procIdentity.instanceId) {
-        return freezeRemote(effectiveRemoteHost ?? "unknown", procIdentity?.reason);
+        return freezeRemote(effectiveRemoteHost ?? "unknown", procIdentity?.reason, agent.pane_id);
       }
       if (procIdentity.pid !== pid) {
         if (stale()) return this.committed;
-        session.freeze("The bound agent was replaced", "The foreground process identity changed; no input will be sent to the replacement.");
+        session.freeze(
+          "The bound agent was replaced",
+          "The foreground process identity changed; no input will be sent to the replacement.",
+          {
+            reason: "pid_or_tty_changed",
+            paneId: agent.pane_id,
+            prevPid: procIdentity.pid ?? binding.occupant?.pid ?? null,
+            nextPid: pid,
+            ttyChanged: false,
+          },
+        );
         return null;
       }
     }
@@ -197,14 +248,37 @@ export class SessionValidator {
     const ttyChanged = previous !== undefined && previous.tty !== null && nextTty !== null && previous.tty !== nextTty;
     if (previous && (previous.pid !== pid || ttyChanged)) {
       if (stale()) return this.committed;
-      session.freeze("The bound agent was replaced", "The foreground process identity changed; no input will be sent to the replacement.");
+      session.freeze(
+        "The bound agent was replaced",
+        "The foreground process identity changed; no input will be sent to the replacement.",
+        {
+          reason: "pid_or_tty_changed",
+          paneId: agent.pane_id,
+          prevPid: previous.pid,
+          nextPid: pid,
+          ttyChanged,
+        },
+      );
       return null;
     }
     let effectiveRef = binding.sessionRef ?? (awaitingLazyRef ? reportedRef : null);
     if (awaitingLazyRef && effectiveRef === null && !isRemote && typeof session.adapter.readPidSessionRef === "function") {
       // If a local PID-bound session source (e.g. an input companion) finished starting between `listAgents` and
       // `pane.process_info`, resolve it once here before `inspectInput` so a startup race never freezes the chat.
-      effectiveRef = await session.adapter.readPidSessionRef(pid).catch(() => null);
+      effectiveRef = await session.adapter.readPidSessionRef(pid).catch((err: unknown) => {
+        log.warn(
+          "pid_session_ref_error",
+          {
+            paneId: agent.pane_id,
+            terminalId: binding.terminalId,
+            adapter: session.adapter.id,
+            pid,
+            backendErrorCode: extractErrorCode(err),
+          },
+          { key: `pid_session_ref_error:${agent.pane_id}` },
+        );
+        return null;
+      });
       if (!session.current(generation) || session.state.outcome !== "active") return null;
     }
     let identity: { pid: number; instanceId: string; degraded?: { title?: string; description: string } };
@@ -247,7 +321,18 @@ export class SessionValidator {
     if (!session.current(generation) || session.state.outcome !== "active") return null;
     if (identity.pid !== pid || (previous && previous.instanceId !== identity.instanceId)) {
       if (stale()) return this.committed;
-      session.freeze("The bound agent was replaced", "The process-local input identity changed; no input will be sent to the replacement.");
+      const instanceChanged = Boolean(previous && previous.instanceId !== identity.instanceId);
+      session.freeze(
+        "The bound agent was replaced",
+        "The process-local input identity changed; no input will be sent to the replacement.",
+        {
+          reason: "input_identity_changed",
+          paneId: agent.pane_id,
+          prevPid: previous?.pid ?? pid,
+          nextPid: identity.pid,
+          instanceChanged,
+        },
+      );
       return null;
     }
     const resolvedTty = nextTty ?? previous?.tty ?? null;
@@ -261,6 +346,12 @@ export class SessionValidator {
     );
     if (committed && identity.degraded && !this.degradedNoticeEmitted) {
       this.degradedNoticeEmitted = true;
+      log.info("input_degraded", {
+        paneId: committed.pane_id,
+        terminalId: binding.terminalId,
+        adapter: session.adapter.id,
+        pid,
+      });
       session.emit({
         type: "session.notice",
         sessionId: session.sessionId,
@@ -293,7 +384,18 @@ export class SessionValidator {
             ...(session.deps.host ? { host: session.deps.host } : {}),
             signal: session.signal,
           });
-        } catch {
+        } catch (err) {
+          log.warn(
+            "predict_unresolvable_error",
+            {
+              paneId: committed.pane_id,
+              terminalId: binding.terminalId,
+              adapter: session.adapter.id,
+              pid,
+              backendErrorCode: extractErrorCode(err),
+            },
+            { key: `predict_unresolvable_error:${committed.pane_id}` },
+          );
           prediction = "unknown";
         }
         if (
@@ -332,8 +434,11 @@ export class SessionValidator {
     if (seq < this.committedSeq) return this.committed;
     this.committedSeq = seq;
     if (session.deps.claimPane && !session.deps.claimPane(agent.terminal_id)) {
-      session.freeze(`This ${session.adapter.label} agent is already open in another conversation`,
-        "This conversation is read-only; the other conversation keeps control of the running agent.");
+      session.freeze(
+        `This ${session.adapter.label} agent is already open in another conversation`,
+        "This conversation is read-only; the other conversation keeps control of the running agent.",
+        { reason: "already_claimed", paneId: agent.pane_id },
+      );
       return null;
     }
     const moved = binding.terminalId !== agent.terminal_id || session.state.paneId !== agent.pane_id;
