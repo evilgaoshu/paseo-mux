@@ -34,6 +34,8 @@ function resetHooks(): void {
 let mockSettingsState: Record<string, unknown>;
 let mockHosts: readonly { readonly serverId: string; readonly label: string; readonly status: "idle" | "connecting" | "online" | "offline" | "error" }[] | null;
 let mockCompanionQuery: { data?: Record<string, unknown>; error?: unknown };
+let mockSessionHooksQuery: { data?: Record<string, unknown>; error?: unknown };
+let mockSessionHooksAction: { isPending: boolean; error?: unknown; mutate: ReturnType<typeof vi.fn> };
 let mockInstallState: { isPending: boolean; error?: unknown; mutate: ReturnType<typeof vi.fn> };
 let mockRpcFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
 let mockRexStatusFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
@@ -113,7 +115,10 @@ vi.mock("@tanstack/react-query", () => ({
 
 vi.mock("../client/ui/hooks.js", () => ({
   PI_COMPANION_QUERY_KEY: ["mux", "pi-companion"],
+  SESSION_HOOKS_QUERY_KEY: ["mux", "session-hooks"],
   useInstallCompanion: () => mockInstallState,
+  useSessionHooksStatus: () => mockSessionHooksQuery,
+  useSessionHooksAction: () => mockSessionHooksAction,
 }));
 
 interface ElementNode {
@@ -226,6 +231,19 @@ beforeEach(() => {
     reset: vi.fn(),
   };
   mockCompanionQuery = { data: { state: "current", path: "/home/u/.pi/agent/extensions/paseo-mux-pi-input.ts" } };
+  mockSessionHooksQuery = {
+    data: {
+      ok: true,
+      action: "status",
+      summary: "Session hooks: 0/4 installed.",
+      agents: [],
+      installFiles: [],
+      removeFiles: [],
+      results: [],
+      notices: [],
+    },
+  };
+  mockSessionHooksAction = { isPending: false, error: undefined, mutate: vi.fn() };
   mockInstallState = { isPending: false, error: undefined, mutate: vi.fn() };
   mockRpcFn = vi.fn<(input: unknown) => Promise<unknown>>();
   mockRexStatusFn = vi.fn<(input: unknown) => Promise<unknown>>(async () => ({ resolvedPath: null, version: null }));

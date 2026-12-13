@@ -836,6 +836,8 @@ describe("docs/TROUBLESHOOTING.md copy alignment", () => {
       "Pi (Mux)",
       "Install companion",
       "Update companion",
+      "Install hooks",
+      "Remove hooks",
       "Replace file",
       "Close pane",
       "Close anyway",

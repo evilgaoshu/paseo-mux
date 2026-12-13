@@ -33,7 +33,8 @@ import { backendSummary } from "./view-summary.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
 import { FilterSheet } from "./ui/filter-sheet.js";
 import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./ui/focus-visible.js";
-import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
+import { useInstallCompanion, useOverview, useRemoteHosts, useSessionHooksStatus } from "./ui/hooks.js";
+import { HooksSheet } from "./ui/hooks-sheet.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
@@ -47,6 +48,7 @@ type Sheet =
   | { kind: "pane"; item: FlatAgent }
   | { kind: "new"; workspaceId: string | null; target?: SectionNewTarget | null }
   | { kind: "backends" }
+  | { kind: "hooks" }
   | { kind: "filter" }
   | { kind: "sort" };
 
@@ -212,6 +214,15 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
   const openFilter = useCallback(() => setSheet({ kind: "filter" }), []);
   const openBackends = useCallback(() => setSheet({ kind: "backends" }), []);
+  const openHooks = useCallback(() => setSheet({ kind: "hooks" }), []);
+  const hooksStatus = useSessionHooksStatus();
+  const outdatedHooks = useMemo(
+    () =>
+      Array.isArray(hooksStatus.data?.agents)
+        ? hooksStatus.data.agents.filter((agent) => agent.state === "outdated")
+        : [],
+    [hooksStatus.data?.agents],
+  );
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
   // chips and visible sections only filter that, and `items` is the same flat list (in the overview's order).
@@ -424,6 +435,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
             styles={styles}
           />
         </View>
+        <Button kind="outline" label="Hooks" onPress={openHooks} styles={styles} />
         <RefreshButton refreshing={refreshing} failed={Boolean(query.error)} onPress={refreshAll} styles={styles} theme={theme} compact={compact} />
         {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
       </View>
@@ -435,6 +447,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         refreshing,
         refreshAll,
         openBackends,
+        outdatedHooks,
+        openHooks,
         companionBanner,
         replacingCompanion,
         confirmingReplaceCompanion,
@@ -553,6 +567,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         backends={data?.backends}
         workspaces={workspaces}
         navigation={navigation}
+        theme={theme}
+        styles={styles}
+      />
+      <HooksSheet
+        open={sheet?.kind === "hooks"}
+        onClose={closeSheet}
         theme={theme}
         styles={styles}
       />

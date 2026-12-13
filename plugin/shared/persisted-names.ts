@@ -58,6 +58,8 @@ export const CLAUDE_HOOK_EVENT_KEYS = Object.freeze([
 export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";
 /** RPC name for explicitly disabling Paseo daemon usage polling in `$PASEO_HOME/config.json`. */
 export const USAGE_GUARD_DISABLE_RPC_NAME = "mux.usage-guard.disable";
+/** RPC name for inspecting, installing, and removing optional session hooks (`mux.hooks`). */
+export const SESSION_HOOKS_RPC_NAME = "mux.hooks";
 /** Filename prefix for backups created before updating Paseo's `config.json`. */
 export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
 /** Host-scoped settings id registered with Paseo (`settings.mux-connection.*`). Changing it orphans saved user settings. */

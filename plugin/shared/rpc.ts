@@ -4,6 +4,7 @@ import { hookStatusResolutionSchema, observabilityDiagnosticsSchema } from "./ob
 import { USAGE_GUARD_DISABLE_RPC_NAME } from "./persisted-names.js";
 
 export * from "./observability.js";
+export * from "./session-hooks.js";
 
 /**
  * P3.7 management RPC contracts, shared by server handlers (`server.handle`) and the client (`useRpc`).

@@ -17,6 +17,7 @@ import { HookApprovalSection } from "./settings-hook-approval.js";
 import { reconcilePathsDraft, type PathsDraft } from "./settings-paths-draft.js";
 import { PiCompanion } from "./settings-pi-companion.js";
 import { RemoteHostAliasesSection } from "./settings-remote-host-aliases.js";
+import { SessionHooksSection } from "./settings-session-hooks.js";
 import { Banner, Button } from "./ui/primitives.js";
 import { paletteFor, useStyles } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
@@ -361,6 +362,7 @@ function MuxSettingsForm({
           />
         </SettingsCard>
       </SettingsSection>
+      <SessionHooksSection theme={theme} compact={compact} />
       {settings.values.enablePi ? <PiCompanion theme={theme} compact={compact} /> : null}
       <CopyDiagnostics theme={theme} compact={compact} />
     </>

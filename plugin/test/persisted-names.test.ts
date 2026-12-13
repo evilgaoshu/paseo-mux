@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
-import { muxUsageGuardDisableRpc } from "../shared/rpc.js";
+import { muxHooksRpc, muxUsageGuardDisableRpc } from "../shared/rpc.js";
 import { muxSettings } from "../shared/settings.js";
 import * as cleanupCore from "../server/uninstall-cleanup-core.mjs";
 import * as hookSocketPath from "../server/hook-socket-path.mjs";
@@ -45,18 +45,21 @@ describe("persisted on-disk names", () => {
   });
 
   it("scripts and the Pi companion spell the state dir, hooks key and companion marker the same way", async () => {
-    const installer = await read("../scripts/install-tmux-hooks.mjs");
-    expect(installer).toContain(`"${names.STATE_DIR_NAME}", "tmux-sessions"`);
-    expect(installer).toContain(`cfg["${names.LEGACY_HOOKS_ENTRY}"]`);
+    const shellScript = await read("../server/hooks-shell-script.mjs");
+    const hooksConfig = await read("../server/hooks-config.mjs");
+    expect(shellScript).toContain(`"${names.STATE_DIR_NAME}", "tmux-sessions"`);
+    expect(hooksConfig).toContain(`cfg["${names.LEGACY_HOOKS_ENTRY}"]`);
     for (const script of ["../scripts/install-pi-companion.mjs", "../scripts/uninstall-hooks.mjs"]) {
       expect(await read(script)).toContain(JSON.stringify(names.PI_COMPANION_MARKER));
     }
     expect((await read("../harness-extension/pi.ts")).startsWith(names.PI_COMPANION_MARKER)).toBe(true);
   });
 
-  it("usage-guard disable RPC and config backup prefix match persisted-names constants", () => {
+  it("usage-guard disable RPC, session hooks RPC, and config backup prefix match persisted-names constants", () => {
     expect(muxUsageGuardDisableRpc.name).toBe(names.USAGE_GUARD_DISABLE_RPC_NAME);
     expect(names.USAGE_GUARD_DISABLE_RPC_NAME).toBe("mux.usage-guard.disable");
+    expect(muxHooksRpc.name).toBe(names.SESSION_HOOKS_RPC_NAME);
+    expect(names.SESSION_HOOKS_RPC_NAME).toBe("mux.hooks");
     expect(names.PASEO_CONFIG_BACKUP_PREFIX).toBe("config.json.paseo-mux-backup-");
   });
 

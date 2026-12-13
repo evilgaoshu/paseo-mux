@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
-import type { MuxOverview } from "../shared/rpc.js";
+import type { HookAgentStatus, MuxOverview } from "../shared/rpc.js";
 import { agentLabel, errorMessage, type CompanionNotice } from "./helpers.js";
 import { optionalExport, type OverviewFocusState } from "./overview-focus.js";
 import { ACTION_JUMP_NEXT_BLOCKED } from "./shortcuts.js";
@@ -20,6 +20,8 @@ export interface OverviewBannersProps {
   refreshing: boolean;
   refreshAll: () => void;
   openBackends: () => void;
+  outdatedHooks?: readonly HookAgentStatus[];
+  openHooks?: () => void;
   companionBanner: CompanionNotice | null;
   replacingCompanion: boolean;
   confirmingReplaceCompanion: boolean;
@@ -47,6 +49,8 @@ export function renderOverviewBanners({
   refreshing,
   refreshAll,
   openBackends,
+  outdatedHooks,
+  openHooks,
   companionBanner,
   replacingCompanion,
   confirmingReplaceCompanion,
@@ -93,6 +97,17 @@ export function renderOverviewBanners({
         <Banner tone="danger" title="No terminal backend is reachable" styles={styles} theme={theme}
           action={<Button label="Backends" onPress={openBackends} styles={styles} />}>
           {data.connection.error}
+        </Banner>
+      ) : null}
+      {outdatedHooks && outdatedHooks.length > 0 && openHooks ? (
+        <Banner
+          tone="warning"
+          title="Session hooks are outdated"
+          styles={styles}
+          theme={theme}
+          action={<Button label="Review hooks" onPress={openHooks} styles={styles} />}
+        >
+          {`Outdated session hooks for ${outdatedHooks.map((agent) => agent.label).join(", ")}. Review files and update when ready.`}
         </Banner>
       ) : null}
       {companionBanner ? (
