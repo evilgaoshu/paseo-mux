@@ -109,7 +109,7 @@ async function handleDraftControlsProbe(
           };
       if (ctx.isClosed() || reqSignal.aborted) return;
       if (launchSettings.backendMode === "auto" && isCompositeBackendClient(backend)) {
-        const health = await backend.checkHealth();
+        const health = await backend.checkHealth({ signal: reqSignal });
         if (ctx.isClosed() || reqSignal.aborted) return;
         const available = availableLaunchBackends(health);
         if (available.length >= 2) {
@@ -208,7 +208,7 @@ async function ensureCompanionReadyForLaunch(ctx: ProviderOpenContext, reqSignal
     let backendAllowsNoCompanion = false;
     if (ctx.hooks.createClient) {
       try {
-        const pong = await (await ctx.client()).ping();
+        const pong = await (await ctx.client()).ping({ signal: reqSignal });
         if (ctx.isClosed() || reqSignal.aborted) return false;
         const caps = pong.capabilities && typeof pong.capabilities === "object"
           ? (pong.capabilities as { backend?: unknown; availableBackends?: unknown })

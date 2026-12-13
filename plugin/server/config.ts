@@ -298,13 +298,14 @@ export class ConfigController {
   }
 
   /** Read live config through the adapter. Returns null (never throws) when unavailable. */
-  private async read(timeoutMs: number): Promise<HarnessConfig | null> {
+  private async read(timeoutMs: number, signal?: AbortSignal): Promise<HarnessConfig | null> {
     const target = this.target();
     const readConfig = this.adapter.readConfig?.bind(this.adapter);
-    if (!target || !readConfig || this.session.isAborted) return null;
+    if (!target || !readConfig || this.session.isAborted || signal?.aborted) return null;
+    const parent = signal ? AbortSignal.any([this.session.signal, signal]) : this.session.signal;
     try {
-      const config = await withTimeout((signal) => readConfig(target, signal), this.session.signal, timeoutMs);
-      if (this.session.isAborted) return null;
+      const config = await withTimeout((readSignal) => readConfig(target, readSignal), parent, timeoutMs);
+      if (this.session.isAborted || signal?.aborted) return null;
       this.cache.update(config, { live: true });
       return config;
     } catch { return null; }
@@ -352,9 +353,9 @@ export class ConfigController {
   }
 
   /** Catalog refresh: updates the shared model list only, never this session's selection. */
-  async refreshModels(): Promise<boolean> {
+  async refreshModels(signal?: AbortSignal): Promise<boolean> {
     if (!supportsConfigure(this.adapter) || this.session.state.outcome !== "active" || !this.session.state.connected) return false;
-    return (await this.read(REFRESH_TIMEOUT_MS)) !== null;
+    return (await this.read(REFRESH_TIMEOUT_MS, signal)) !== null;
   }
 
   /** Terminal-made changes arrive through the transcript; compare against the previous snapshot, then dedupe against what was emitted. */

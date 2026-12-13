@@ -401,6 +401,100 @@ describe("Provider catalog discovery, ModelCache formatting, and argv stripping"
     await conn.close();
   });
 
+  it("keys catalogInFlight by cwd so concurrent /a and /b requests run separately while same-cwd and undefined-cwd requests still coalesce", async () => {
+    const calls: Array<{
+      cwd: string | undefined;
+      signal: AbortSignal | undefined;
+      resolve: (value: ReturnType<typeof buildClaudeCatalog> | null) => void;
+      reject: (reason?: unknown) => void;
+    }> = [];
+    const adapter = {
+      ...makeFakeAdapter(),
+      readCatalog: async (ctx?: { cwd?: string; signal?: AbortSignal }) =>
+        new Promise<ReturnType<typeof buildClaudeCatalog> | null>((resolve, reject) => {
+          calls.push({ cwd: ctx?.cwd, signal: ctx?.signal, resolve, reject });
+        }),
+    };
+    const provider = createMuxProvider(adapter, async () => "/tmp/unused.sock");
+    const conn = await provider.connect({
+      versions: [1],
+      capabilities: ["request.cancel", "session.list", "session.persistence", "prompt.message"],
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+
+    // Concurrent requests: two for "/a", one for "/b", two with undefined cwd, and one with "".
+    await conn.send({ type: "catalog", requestId: "a1", cwd: "/a" });
+    await conn.send({ type: "catalog", requestId: "a2", cwd: "/a" });
+    await conn.send({ type: "catalog", requestId: "b1", cwd: "/b" });
+    await conn.send({ type: "catalog", requestId: "u1" });
+    await conn.send({ type: "catalog", requestId: "u2" });
+    await conn.send({ type: "catalog", requestId: "e1", cwd: "" });
+
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls.map((call) => call.cwd)).toEqual(["/a", "/b", undefined, ""]);
+
+    // Canceling the empty-cwd flight aborts only that flight and leaves "/a", "/b", and undefined intact.
+    await conn.send({ type: "request.cancel", requestId: "e1" });
+    expect(calls[3]!.signal?.aborted).toBe(true);
+    expect(calls[0]!.signal?.aborted).toBe(false);
+    expect(calls[1]!.signal?.aborted).toBe(false);
+    expect(calls[2]!.signal?.aborted).toBe(false);
+
+    // Resolve each flight with its own distinct catalog; every caller must receive its own cwd's catalog.
+    calls[0]!.resolve(buildClaudeCatalog({ configuredModel: "model-for-a", configuredEffort: "low" }));
+    calls[1]!.resolve(buildClaudeCatalog({ configuredModel: "model-for-b", configuredEffort: "max" }));
+    calls[2]!.resolve(buildClaudeCatalog({ configuredModel: "model-for-default", configuredEffort: "medium" }));
+
+    await vi.waitFor(() => expect(events.filter((e) => e.type === "catalog")).toHaveLength(5));
+    const defaultModelOf = (requestId: string) => {
+      const event = events.find((e) => e.type === "catalog" && e.requestId === requestId);
+      return event && event.type === "catalog" ? event.catalog.models.find((m) => m.isDefault)?.id : undefined;
+    };
+    expect(defaultModelOf("a1")).toBe("model-for-a");
+    expect(defaultModelOf("a2")).toBe("model-for-a");
+    expect(defaultModelOf("b1")).toBe("model-for-b");
+    expect(defaultModelOf("u1")).toBe("model-for-default");
+    expect(defaultModelOf("u2")).toBe("model-for-default");
+    expect(events.some((e) => "requestId" in e && e.requestId === "e1")).toBe(false);
+
+    await conn.close();
+  });
+
+  it("cleans up catalogInFlight map entry on readCatalog rejection so a subsequent request retries", async () => {
+    let attempt = 0;
+    const adapter = {
+      ...makeFakeAdapter(),
+      readCatalog: async (ctx?: { cwd?: string }) => {
+        attempt += 1;
+        if (attempt === 1) throw new Error(`transient read failure for ${ctx?.cwd}`);
+        return buildClaudeCatalog({ configuredModel: "recovered-model", configuredEffort: "high" });
+      },
+    };
+    const provider = createMuxProvider(adapter, async () => "/tmp/unused.sock");
+    const conn = await provider.connect({
+      versions: [1],
+      capabilities: ["session.list", "session.persistence", "prompt.message"],
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+
+    await conn.send({ type: "catalog", requestId: "fail-1", cwd: "/retry-dir" });
+    await vi.waitFor(() => expect(events.some((e) => e.type === "catalog" && e.requestId === "fail-1")).toBe(true));
+    expect(attempt).toBe(1);
+
+    // Cache is still stale because the first read failed, so a second request for the same cwd must invoke readCatalog again.
+    await conn.send({ type: "catalog", requestId: "ok-2", cwd: "/retry-dir" });
+    await vi.waitFor(() => expect(events.some((e) => e.type === "catalog" && e.requestId === "ok-2")).toBe(true));
+    expect(attempt).toBe(2);
+    const second = events.find((e) => e.type === "catalog" && e.requestId === "ok-2");
+    expect(second && second.type === "catalog" ? second.catalog.models.find((m) => m.isDefault)?.id : undefined).toBe(
+      "recovered-model",
+    );
+
+    await conn.close();
+  });
+
   it("strips overridden model/effort args on in-place reset without corrupting codex -c flags", () => {
     expect(
       stripSessionArgsFromArgv(

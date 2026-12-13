@@ -130,12 +130,14 @@ export interface CatalogLoaderContext {
   emit: (event: ProviderEvent) => void;
 }
 
+interface CatalogInFlight {
+  promise: Promise<HarnessConfig | null>;
+  abort: AbortController;
+  waiters: number;
+}
+
 export function createCatalogLoader(ctx: CatalogLoaderContext) {
-  let catalogInFlight: {
-    promise: Promise<HarnessConfig | null>;
-    abort: AbortController;
-    waiters: number;
-  } | null = null;
+  const catalogInFlight = new Map<string | undefined, CatalogInFlight>();
 
   return {
     async load(input: Extract<ProviderInput, { type: "catalog" }>, reqSignal: AbortSignal): Promise<void> {
@@ -144,29 +146,30 @@ export function createCatalogLoader(ctx: CatalogLoaderContext) {
         let refreshed = false;
         for (const session of ctx.sessions.values()) {
           if (ctx.isClosed() || reqSignal.aborted) return;
-          if (await session.config.refreshModels().catch(() => false)) {
+          if (await session.config.refreshModels(reqSignal).catch(() => false)) {
             refreshed = true;
             break;
           }
         }
         if (ctx.isClosed() || reqSignal.aborted) return;
         if (!refreshed && typeof ctx.adapter.readCatalog === "function") {
-          let flight = catalogInFlight;
+          const flightKey = input.cwd;
+          let flight = catalogInFlight.get(flightKey);
           if (!flight) {
             const flightAbort = new AbortController();
             const flightSignal = AbortSignal.any([ctx.connectionSignal, flightAbort.signal]);
-            const entry = {
+            const entry: CatalogInFlight = {
               abort: flightAbort,
               waiters: 0,
               promise: Promise.resolve()
                 .then(() => ctx.adapter.readCatalog!({ cwd: input.cwd, signal: flightSignal }))
                 .catch(() => null)
                 .finally(() => {
-                  if (catalogInFlight === entry) catalogInFlight = null;
+                  if (catalogInFlight.get(flightKey) === entry) catalogInFlight.delete(flightKey);
                 }),
             };
             flight = entry;
-            catalogInFlight = entry;
+            catalogInFlight.set(flightKey, entry);
           }
           flight.waiters++;
           let released = false;
@@ -175,7 +178,7 @@ export function createCatalogLoader(ctx: CatalogLoaderContext) {
             released = true;
             flight.waiters--;
             if (flight.waiters <= 0) {
-              if (catalogInFlight === flight) catalogInFlight = null;
+              if (catalogInFlight.get(flightKey) === flight) catalogInFlight.delete(flightKey);
               flight.abort.abort(new DOMException("Request canceled", "AbortError"));
             }
           };

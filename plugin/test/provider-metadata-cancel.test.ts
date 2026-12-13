@@ -25,6 +25,7 @@ import { paneClaims } from "../server/pane-claims.js";
 import { createMuxProvider } from "../server/provider.js";
 import type { MuxHarnessSession } from "../server/session.js";
 import { capabilitiesFor } from "../server/session-types.js";
+import { MUX_ORIGIN_OPTION } from "../shared/model.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
@@ -837,6 +838,173 @@ describe("request.cancel capability and propagation", () => {
     const sendCancel = conn.send({ type: "request.cancel", requestId: "stop-1" });
     await Promise.all([sendReq, sendCancel]);
     await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toEqual([]);
+  });
+
+  it("canceling session.open during muxOrigin paneProcesses probe aborts pane.process_info signal, releases backend pin, and emits nothing", async () => {
+    const agent = makeAgent({
+      terminal_id: "tmux:%1",
+      pane_id: "tmux:%1",
+      agent_session: null,
+    });
+    let processInfoSignal: AbortSignal | undefined;
+    const processInfoGate = makeDeferred<unknown>();
+    const backend = makeBackend(async (method, _params, signal) => {
+      if (method === "agent.list") return { type: "agent_list", agents: [agent] };
+      if (method === "pane.process_info") {
+        processInfoSignal = signal;
+        return processInfoGate.promise;
+      }
+      return { type: "unknown" };
+    });
+
+    let activePins = 0;
+    const pinBackend = () => {
+      activePins++;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        activePins--;
+      };
+    };
+    const resets: unknown[] = [];
+    const launches: unknown[] = [];
+    const adapter: HarnessAdapter = {
+      ...makeFakeAdapter(),
+      sessionRefTiming: "lazy",
+      inputCompanionStatus: async () => ({ ok: true }),
+    };
+
+    const provider = createMuxProvider(adapter, async () => "/tmp/unused.sock", {
+      createClient: async () => backend,
+      pinBackend,
+      isAgentArchived: (id) => id === "origin-old",
+      getPaseo: () => ({
+        agents: {
+          ref: (id: string) => ({
+            respondToPermission: async () => {},
+            refresh: async () => ({ agent: { id, archivedAt: "2026-12-13T00:00:00Z" } }),
+          }),
+          list: async () => ({
+            entries: [
+              {
+                agent: {
+                  id: "other-lazy-chat",
+                  provider: `mux-${adapter.id}`,
+                  cwd: "/work",
+                  title: "Other Chat",
+                  archivedAt: null,
+                  updatedAt: "2026-12-13T00:00:00Z",
+                  lastUserMessageAt: null,
+                  persistence: {
+                    sessionId: "plugin:{}",
+                    metadata: {
+                      pluginProviderPersistence: {
+                        version: 1,
+                        data: {
+                          harness: adapter.id,
+                          terminalId: "tmux:%1",
+                          agentName: "fake-agent",
+                          sessionRef: null,
+                          cwd: "/work",
+                          submittedMessages: {},
+                          occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          }),
+        },
+      }) as never,
+      resetInPane: async (_cfg, origin) => {
+        resets.push(origin);
+        return null;
+      },
+      launch: async (cfg) => {
+        launches.push(cfg);
+        throw new Error("must not launch after cancel");
+      },
+    });
+
+    const conn = await provider.connect({
+      versions: [1],
+      capabilities: ["request.cancel", "session.list", "session.persistence", "prompt.message"],
+    });
+    connections.push(conn);
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-origin-cancel",
+      sessionId: "s-origin-cancel",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "origin-new" },
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "origin-old" },
+        },
+      },
+      history: "skip",
+    });
+
+    await vi.waitFor(() => expect(processInfoSignal).toBeDefined());
+    expect(processInfoSignal!.aborted).toBe(false);
+    expect(activePins).toBe(1);
+
+    await conn.send({ type: "request.cancel", requestId: "open-origin-cancel" });
+    expect(processInfoSignal!.aborted).toBe(true);
+
+    processInfoGate.reject(new DOMException("Aborted", "AbortError"));
+    await vi.waitFor(() => expect(activePins).toBe(0));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(resets).toEqual([]);
+    expect(launches).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  it("canceling session.open during companion fallback ping aborts ping signal and emits nothing", async () => {
+    let pingSignal: AbortSignal | undefined;
+    const pingGate = makeDeferred<never>();
+    const backend: PaneBackendClient = {
+      ...makeBackend(async () => ({ type: "unknown" })),
+      ping: async (options) => {
+        pingSignal = options?.signal;
+        return pingGate.promise;
+      },
+    };
+    const provider = createMuxProvider(
+      { ...makeFakeAdapter(), inputCompanionStatus: async () => ({ ok: false, diagnostic: "missing" }) },
+      async () => "/tmp/unused.sock",
+      { createClient: async () => backend },
+    );
+    const conn = await provider.connect({
+      versions: [1],
+      capabilities: ["request.cancel", "session.list", "session.persistence", "prompt.message"],
+    });
+    connections.push(conn);
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-ping-cancel",
+      sessionId: "s-ping-cancel",
+      config: BASE_CONFIG,
+      history: "skip",
+    });
+    await vi.waitFor(() => expect(pingSignal).toBeDefined());
+    expect(pingSignal!.aborted).toBe(false);
+
+    await conn.send({ type: "request.cancel", requestId: "open-ping-cancel" });
+    expect(pingSignal!.aborted).toBe(true);
+    pingGate.reject(new DOMException("Aborted", "AbortError"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
     expect(events).toEqual([]);
   });
 });
