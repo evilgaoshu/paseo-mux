@@ -16,6 +16,7 @@ import { loadStaticTuiFixture } from "./support/tui-replay.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import type { PermissionResponder } from "../server/host.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { ApprovalOptionDescriptor, PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
 import { DecisionRowSchema, describeDecision, describeDecisionOption, formatOptionScope } from "../shared/decision.js";
 import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -45,7 +46,7 @@ interface Rig {
   release(count?: number): Promise<void>;
 }
 async function setup(options: { approvals?: boolean; status?: AgentInfo["agent_status"]; open?: boolean; binding?: (binding: Binding) => void;
-  history?: "skip" | "replay" } = {}): Promise<Rig> {
+  history?: "skip" | "replay"; capabilities?: (paneId?: string) => BackendCapabilities } = {}): Promise<Rig> {
   const agent = makeAgent(options.status);
   const store = new FakeTranscript();
   store.set([{ id: "old-user", kind: "user", text: "old" }, { id: "old-end", kind: "assistant", text: "answer" }]);
@@ -61,6 +62,7 @@ async function setup(options: { approvals?: boolean; status?: AgentInfo["agent_s
   options.binding?.(binding);
   const session: MuxHarnessSession = new MuxHarnessSession("local", binding, {
     adapter, listAgents: async () => [agent],
+    ...(options.capabilities ? { capabilities: options.capabilities } : {}),
     request: mockBackendRequest(async (method) => {
       if (method === "pane.process_info") return { type: "pane_process_info", process_info: {
         pane_id: agent.pane_id, foreground_process_group_id: 100, tty: "/dev/pts/fake",
@@ -936,7 +938,7 @@ it("emits a clean Antigravity TUI approval card with shell detail, no history/fo
   expect(card.title).toBe("Antigravity: Requesting permission for: gh auth switch --user evilgaoshu");
   expect(card.detail).toEqual({ type: "shell", command: "gh auth switch --user evilgaoshu" });
   expect(card.actions).toEqual([
-    { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
+    { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
     { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
   ]);
   expect(card.description).toContain("Reason: The command mutates persistent host configuration");
@@ -1118,6 +1120,7 @@ async function setupTuiController(options: {
   initialScreen?: string;
   initialReadError?: Error | null;
   open?: boolean;
+  capabilities?: (paneId?: string) => BackendCapabilities;
 }): Promise<TuiControllerRig> {
   let screen = options.initialScreen ?? "⠋ Loading…";
   let readError: Error | null = options.initialReadError ?? null;
@@ -1140,6 +1143,7 @@ async function setupTuiController(options: {
   const session: MuxHarnessSession = new MuxHarnessSession(`tui-ctrl-${options.harness}`, binding, {
     adapter,
     listAgents: async () => [agent],
+    ...(options.capabilities ? { capabilities: options.capabilities } : {}),
     request: mockBackendRequest(async (method, params = {}) => {
       if (method === "pane.read") {
         if (readError) throw readError;
@@ -1333,7 +1337,7 @@ it.each(TUI_BLIND_UPGRADE_ADAPTERS)(
   },
 );
 
-it("handles a concurrent Allow on a blind card racing with upgrade in ApprovalController with zero keys and no bogus agent-changed warning (#271)", async () => {
+it("handles a concurrent Deny on a blind card racing with upgrade in ApprovalController with zero keys and no bogus agent-changed warning (#271)", async () => {
   const tc = TUI_BLIND_UPGRADE_ADAPTERS[0]!;
   const rig = await setupTuiController({ harness: tc.harness, label: tc.label, initialScreen: "⠋ Loading…" });
 
@@ -1346,7 +1350,7 @@ it("handles a concurrent Allow on a blind card racing with upgrade in ApprovalCo
   await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
   const blindCard = permissions(rig.events)[0]!;
 
-  // Pause the blind card's Allow inside `agent.get` while the next poll upgrades to the real dialog.
+  // Pause the blind card's Deny (its reachable button) inside `agent.get` while the next poll upgrades to the real dialog.
   let enteredAgentGet!: () => void;
   const agentGetEntered = new Promise<void>((resolve) => { enteredAgentGet = resolve; });
   let releaseAgentGet!: () => void;
@@ -1357,7 +1361,7 @@ it("handles a concurrent Allow on a blind card racing with upgrade in ApprovalCo
     await agentGetGate;
   });
 
-  const racingAllow = rig.session.approvals.respond(blindCard.id, { behavior: "allow", selectedActionId: "allow" });
+  const racingDeny = rig.session.approvals.respond(blindCard.id, { behavior: "deny", selectedActionId: "deny" });
   await agentGetEntered;
 
   rig.setScreen(tc.realScreen);
@@ -1367,7 +1371,7 @@ it("handles a concurrent Allow on a blind card racing with upgrade in ApprovalCo
   expect(realCard.id).not.toBe(blindCard.id);
 
   releaseAgentGet();
-  await racingAllow;
+  await racingDeny;
 
   expect(rig.sentKeys).toEqual([]);
   expect(notices(rig.events).some((n) => n.id === "approval-agent-changed")).toBe(false);
@@ -1380,7 +1384,7 @@ it("handles a concurrent Allow on a blind card racing with upgrade in ApprovalCo
   expect(rig.sentKeys).toEqual([["enter"]]);
 });
 
-it("classifies a blind-card Allow that returns not_pending before apply() registers the replacement card as superseded, not agent-changed (#271)", async () => {
+it("classifies a blind-card Deny that returns not_pending before apply() registers the replacement card as superseded, not agent-changed (#271)", async () => {
   const tc = TUI_BLIND_UPGRADE_ADAPTERS[0]!;
   const rig = await setupTuiController({ harness: tc.harness, label: tc.label, initialScreen: "⠋ Loading…" });
 
@@ -1393,7 +1397,7 @@ it("classifies a blind-card Allow that returns not_pending before apply() regist
   await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
   const blindCard = permissions(rig.events)[0]!;
 
-  // Pause the blind card's Allow inside `agent.get`, then release it in the exact microtask
+  // Pause the blind card's Deny inside `agent.get`, then release it in the exact microtask
   // where `pane.read` returns the real dialog — BEFORE `pollNow()` reaches `apply()`/`show()`.
   let enteredAgentGet!: () => void;
   const agentGetEntered = new Promise<void>((resolve) => { enteredAgentGet = resolve; });
@@ -1405,7 +1409,7 @@ it("classifies a blind-card Allow that returns not_pending before apply() regist
     await agentGetGate;
   });
 
-  const racingAllow = rig.session.approvals.respond(blindCard.id, { behavior: "allow", selectedActionId: "allow" });
+  const racingDeny = rig.session.approvals.respond(blindCard.id, { behavior: "deny", selectedActionId: "deny" });
   await agentGetEntered;
 
   rig.setScreen(tc.realScreen);
@@ -1416,7 +1420,7 @@ it("classifies a blind-card Allow that returns not_pending before apply() regist
     queueMicrotask(() => releaseAgentGet());
   });
   await rig.release(1);
-  await racingAllow;
+  await racingDeny;
   await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
 
   expect(rig.sentKeys).toEqual([]);
@@ -1430,7 +1434,7 @@ it("classifies a blind-card Allow that returns not_pending before apply() regist
   expect(rig.sentKeys).toEqual([["enter"]]);
 });
 
-it("surfaces a blind card after sustained unrecognised frames in ApprovalController where Allow is refused and Deny sends Esc (#271)", async () => {
+it("surfaces a Deny-only blind card after sustained unrecognised frames in ApprovalController where forced Allow is refused server-side and Deny sends Esc (#271)", async () => {
   const tc = TUI_BLIND_UPGRADE_ADAPTERS[1]!;
   const rig = await setupTuiController({ harness: tc.harness, label: tc.label, initialScreen: "Unrecognised custom prompt [y/n]" });
 
@@ -1444,17 +1448,425 @@ it("surfaces a blind card after sustained unrecognised frames in ApprovalControl
   await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
   const blind1 = permissions(rig.events)[0]!;
   expect(blind1.title).toBe(`${tc.label} needs approval`);
+  expect(blind1.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+  expect(blind1.actions!.length).toBeGreaterThan(0);
 
-  // Allow on blind card is refused with zero keys written.
+  // Forced Allow on a Deny-only blind card is refused server-side with approval-not-sent, ZERO keys written, and re-emits blind1.
   await rig.session.approvals.respond(blind1.id, { behavior: "allow", selectedActionId: "allow" });
   expect(rig.sentKeys).toEqual([]);
-  expect(notices(rig.events).some((n) => n.id === "approval-dialog-changed")).toBe(true);
+  expect(notices(rig.events).some((n) => n.id === "approval-not-sent" && n.severity === "warning")).toBe(true);
+  expect(permissions(rig.events)).toHaveLength(2);
+  expect(permissions(rig.events)[1]!.id).toBe(blind1.id);
 
-  // Next poll re-shows a fresh blind card; Deny sends ["esc"].
-  await rig.release(1);
-  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
-  const blind2 = permissions(rig.events)[1]!;
-  await rig.session.approvals.respond(blind2.id, { behavior: "deny", selectedActionId: "deny" });
+  // Deny on the same blind card sends ["esc"] and records denied.
+  await rig.session.approvals.respond(blind1.id, { behavior: "deny", selectedActionId: "deny" });
   expect(rig.sentKeys).toEqual([["esc"]]);
-  expect(rows(rig.events).find((row) => row.id === blind2.id)?.data.outcome).toBe("denied");
+  expect(rows(rig.events).find((row) => row.id === blind1.id)?.data.outcome).toBe("denied");
+});
+
+// ---- Scope-specific card actions, descriptions, and truthful no-longer-pending handling ----
+
+const CAPS_ATTACH: BackendCapabilities = {
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: true,
+  ansiScreenRead: true,
+};
+const CAPS_NO_ATTACH: BackendCapabilities = {
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: false,
+  ansiScreenRead: true,
+};
+
+it("maps allowScope ('once', 'trust', 'none', undefined) to exact non-empty actions, metadata.mux.allowScope, and scope prefaces", async () => {
+  const rig = await setup({ capabilities: () => CAPS_ATTACH });
+  rig.approvals.add(tool("t-once", { allowScope: "once" }));
+  rig.approvals.add(tool("t-trust", { allowScope: "trust", reason: "x".repeat(2500) }));
+  rig.approvals.add(tool("t-none", { allowScope: "none", reason: undefined, args: undefined }));
+  rig.approvals.add(tool("t-undef", { allowScope: undefined }));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(4));
+
+  const byId = Object.fromEntries(permissions(rig.events).map((req) => [req.id, req]));
+
+  for (const id of ["t-once", "t-trust", "t-none", "t-undef"]) {
+    expect(byId[id]!.actions?.length, id).toBeGreaterThan(0);
+  }
+
+  expect(byId["t-once"]!.actions).toEqual([
+    { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  expect(byId["t-once"]!.metadata).toMatchObject({ mux: { kind: "tool", allowScope: "once" } });
+
+  expect(byId["t-trust"]!.actions).toEqual([
+    { id: "allow", label: "Trust folder", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  expect(byId["t-trust"]!.metadata).toMatchObject({ mux: { kind: "tool", allowScope: "trust" } });
+  expect(byId["t-trust"]!.description).toBeDefined();
+  expect(byId["t-trust"]!.description!.startsWith("This choice is saved for this folder and is not a one-time approval.")).toBe(true);
+  expect(byId["t-trust"]!.description!.length).toBeLessThanOrEqual(2048);
+
+  expect(byId["t-none"]!.actions).toEqual([
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  expect(byId["t-none"]!.metadata).toMatchObject({ mux: { kind: "tool", allowScope: "none" } });
+  expect(byId["t-none"]!.description).toBe(
+    "Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below.",
+  );
+
+  expect(byId["t-undef"]!.actions).toEqual([
+    { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  expect((byId["t-undef"]!.metadata as { mux: Record<string, unknown> }).mux).not.toHaveProperty("allowScope");
+});
+
+it("tailors Deny-only guidance and server-side Allow refusal strictly by capabilities().terminalAttach", async () => {
+  const nonOnceOptions: ApprovalOptionDescriptor[] = [
+    { index: 1, scope: "session", label: "Yes, allow all edits during this session", keySequence: ["1"], highlighted: true, readOnly: true },
+    { index: 2, scope: "deny", label: "No", keySequence: ["2"], highlighted: false, readOnly: false },
+  ];
+
+  // formatApprovalOptions omits the redundant "mobile Allow only confirms..." hint when allowScope === "none".
+  expect(formatApprovalOptions(nonOnceOptions, "none")).not.toContain("Select non-once options in the terminal");
+  expect(formatApprovalOptions(nonOnceOptions, "once")).toContain("Select non-once options in the terminal");
+
+  for (const [label, caps, expectedPreface, expectedNotice] of [
+    [
+      "terminalAttach=true",
+      () => CAPS_ATTACH,
+      "Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below.",
+      "This prompt cannot be allowed from Paseo. Answer in the terminal (use Terminal from the chat input) or tap Deny.",
+    ],
+    [
+      "terminalAttach=false",
+      () => CAPS_NO_ATTACH,
+      "Answer this prompt in the terminal, or tap Deny below.",
+      "This prompt cannot be allowed from Paseo. Answer in the terminal or tap Deny.",
+    ],
+    [
+      "capabilities omitted",
+      undefined,
+      "Answer this prompt in the terminal, or tap Deny below.",
+      "This prompt cannot be allowed from Paseo. Answer in the terminal or tap Deny.",
+    ],
+  ] as const) {
+    const rig = await setup({ capabilities: caps });
+    rig.approvals.add(tool("t-deny-only", { allowScope: "none", reason: "y".repeat(2500), options: nonOnceOptions }));
+    await block(rig);
+    await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+
+    const card = permissions(rig.events)[0]!;
+    expect(card.actions, label).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+    expect(card.description!.startsWith(expectedPreface), label).toBe(true);
+    expect(card.description!.length, label).toBeLessThanOrEqual(2048);
+    expect(card.description, label).not.toContain("Select non-once options in the terminal");
+    if (caps?.().terminalAttach) {
+      expect(card.description, label).toContain("Terminal from the chat input");
+    } else {
+      expect(card.description, label).not.toContain("Terminal from the chat input");
+    }
+
+    // Forced Allow is refused server-side without ever invoking adapter.resolveApproval.
+    await rig.session.approvals.respond("t-deny-only", { behavior: "allow", selectedActionId: "allow" });
+    expect(rig.approvals.resolveCalls, label).toEqual([]);
+    expect(permissions(rig.events), label).toHaveLength(2);
+    expect(permissions(rig.events)[1]!.id, label).toBe("t-deny-only");
+    expect(notices(rig.events), label).toContainEqual({
+      id: "approval-not-sent",
+      severity: "warning",
+      title: "Your decision was not sent",
+      description: expectedNotice,
+    });
+
+    // Deny still reaches the adapter cleanly.
+    await rig.session.approvals.respond("t-deny-only", { behavior: "deny", selectedActionId: "deny" });
+    expect(rig.approvals.resolveCalls, label).toEqual([{ id: "t-deny-only", decision: { type: "deny" } }]);
+  }
+});
+
+it("emits scope-matched cards across real claude, codex, and agy TUI fixtures (once, trust, and unrecognised login prompt)", async () => {
+  const cases: ReadonlyArray<{
+    name: string;
+    harness: ApprovalHarnessId;
+    label: string;
+    screen: string;
+    expectedScope: "once" | "trust" | "none";
+    expectedActions: Array<{ id: string; label: string; behavior: "allow" | "deny"; variant: "primary" | "danger" }>;
+    unrecognized?: boolean;
+  }> = [
+    {
+      name: "claude/approval-bash",
+      harness: "claude",
+      label: "Claude Code",
+      screen: loadStaticTuiFixture("claude", "approval-bash").screen,
+      expectedScope: "once",
+      expectedActions: [
+        { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+        { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+      ],
+    },
+    {
+      name: "codex/approval-command",
+      harness: "codex",
+      label: "Codex",
+      screen: loadStaticTuiFixture("codex", "approval-command").screen,
+      expectedScope: "once",
+      expectedActions: [
+        { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+        { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+      ],
+    },
+    {
+      name: "claude/trust-prompt",
+      harness: "claude",
+      label: "Claude Code",
+      screen: loadStaticTuiFixture("claude", "trust-prompt").screen,
+      expectedScope: "trust",
+      expectedActions: [
+        { id: "allow", label: "Trust folder", behavior: "allow", variant: "primary" },
+        { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+      ],
+    },
+    {
+      name: "codex/trust-prompt",
+      harness: "codex",
+      label: "Codex",
+      screen: loadStaticTuiFixture("codex", "trust-prompt").screen,
+      expectedScope: "trust",
+      expectedActions: [
+        { id: "allow", label: "Trust folder", behavior: "allow", variant: "primary" },
+        { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+      ],
+    },
+    {
+      name: "agy/trust-prompt",
+      harness: "agy",
+      label: "Antigravity",
+      screen: loadStaticTuiFixture("agy", "trust-prompt").screen,
+      expectedScope: "trust",
+      expectedActions: [
+        { id: "allow", label: "Trust folder", behavior: "allow", variant: "primary" },
+        { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+      ],
+    },
+    {
+      name: "agy/login-prompt",
+      harness: "agy",
+      label: "Antigravity",
+      screen: loadStaticTuiFixture("agy", "login-prompt").screen,
+      expectedScope: "none",
+      expectedActions: [{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }],
+      unrecognized: true,
+    },
+  ];
+
+  for (const tc of cases) {
+    const rig = await setupTuiController({
+      harness: tc.harness,
+      label: tc.label,
+      initialScreen: tc.screen,
+      capabilities: () => CAPS_ATTACH,
+    });
+    rig.agent.agent_status = "blocked";
+    await rig.session.live.reconcile();
+    if (tc.unrecognized) {
+      for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
+        await vi.waitFor(() => expect(rig.sleeps.length).toBeGreaterThanOrEqual(i));
+        await rig.release(1);
+      }
+    }
+    await vi.waitFor(() => expect(permissions(rig.events), tc.name).toHaveLength(1));
+    const card = permissions(rig.events)[0]!;
+    expect(card.actions, tc.name).toEqual(tc.expectedActions);
+    expect(card.actions!.length, tc.name).toBeGreaterThan(0);
+    expect(card.metadata, tc.name).toMatchObject({ mux: { kind: "tool", allowScope: tc.expectedScope } });
+    if (tc.expectedScope === "trust") {
+      expect(card.description!.startsWith("This choice is saved for this folder and is not a one-time approval."), tc.name).toBe(true);
+    } else if (tc.expectedScope === "none") {
+      expect(
+        card.description!.startsWith("Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below."),
+        tc.name,
+      ).toBe(true);
+    }
+  }
+});
+
+it("keeps Allow once button and existing hint when cursor is temporarily on a non-once option, and re-issues on same-key none -> once upgrade", async () => {
+  const bashOnce = loadStaticTuiFixture("claude", "approval-bash").screen;
+  const bashCursorOnPersistent = bashOnce.replace(
+    " ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/pmx-workspace from this project",
+    "   1. Yes\n ❯ 2. Yes, and always allow access to /tmp/pmx-workspace from this project",
+  );
+  expect(bashCursorOnPersistent).not.toBe(bashOnce);
+
+  // 1. Cursor temporarily on persistent option when a once option exists -> keeps Allow once + hint, refuses click while off once.
+  const rigCursor = await setupTuiController({
+    harness: "claude",
+    label: "Claude Code",
+    initialScreen: bashCursorOnPersistent,
+    capabilities: () => CAPS_ATTACH,
+  });
+  rigCursor.agent.agent_status = "blocked";
+  await rigCursor.session.live.reconcile();
+  await vi.waitFor(() => expect(permissions(rigCursor.events)).toHaveLength(1));
+
+  const card1 = permissions(rigCursor.events)[0]!;
+  expect(card1.actions).toEqual([
+    { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  expect(card1.description).toContain('Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.');
+
+  // Clicking Allow while cursor is still on persistent refuses with approval-not-sent, ZERO keys, and re-emits card1.
+  await rigCursor.session.approvals.respond(card1.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(rigCursor.sentKeys).toEqual([]);
+  expect(notices(rigCursor.events).some((n) => n.id === "approval-not-sent" && n.severity === "warning")).toBe(true);
+
+  // Moving cursor back to Yes keeps the SAME card id (no re-issue) and allows cleanly.
+  rigCursor.setScreen(bashOnce);
+  await rigCursor.release(1);
+  await vi.waitFor(() => expect(rigCursor.sleeps.length).toBeGreaterThanOrEqual(2));
+  expect(new Set(permissions(rigCursor.events).map((p) => p.id)).size).toBe(1);
+  await rigCursor.session.approvals.respond(card1.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(rigCursor.sentKeys).toEqual([["enter"]]);
+
+  // 2. Same-key upgrade from none (only non-once options) -> once re-issues a fresh card and withdraws the Deny-only card cleanly.
+  const nonOnceSameKey = [
+    "────────────────",
+    "Bash command",
+    "  rm -rf tmp/",
+    "Do you want to proceed?",
+    "❯ 1. Yes, allow all edits during this session",
+    "  2. No",
+    "Esc to cancel",
+  ].join("\n");
+  const onceSameKey = [
+    "────────────────",
+    "Bash command",
+    "  rm -rf tmp/",
+    "Do you want to proceed?",
+    "❯ 1. Yes",
+    "  2. Yes, allow all edits during this session",
+    "  3. No",
+    "Esc to cancel",
+  ].join("\n");
+
+  const rigUpgrade = await setupTuiController({
+    harness: "claude",
+    label: "Claude Code",
+    initialScreen: nonOnceSameKey,
+    capabilities: () => CAPS_ATTACH,
+  });
+  rigUpgrade.agent.agent_status = "blocked";
+  await rigUpgrade.session.live.reconcile();
+  await vi.waitFor(() => expect(permissions(rigUpgrade.events)).toHaveLength(1));
+  const denyOnly = permissions(rigUpgrade.events)[0]!;
+  expect(denyOnly.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+
+  rigUpgrade.setScreen(onceSameKey);
+  await rigUpgrade.release(1);
+  await vi.waitFor(() => expect(permissions(rigUpgrade.events)).toHaveLength(2));
+  await vi.waitFor(() => expect(resolvedIds(rigUpgrade.events)).toContain(denyOnly.id));
+
+  const upgraded = permissions(rigUpgrade.events)[1]!;
+  expect(upgraded.id).not.toBe(denyOnly.id);
+  expect(upgraded.actions).toEqual([
+    { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+  const withdrawnOld = rows(rigUpgrade.events).find((row) => row.id === denyOnly.id);
+  expect(withdrawnOld?.data.outcome).toBe("withdrawn");
+  expect(describeDecision(withdrawnOld!.data)).toBe("Replaced by a card with full dialog details");
+
+  // Late click on old card id sends ZERO keys; click on new card sends ["enter"].
+  await rigUpgrade.session.approvals.respond(denyOnly.id, { behavior: "deny", selectedActionId: "deny" });
+  expect(rigUpgrade.sentKeys).toEqual([]);
+  await rigUpgrade.session.approvals.respond(upgraded.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(rigUpgrade.sentKeys).toEqual([["enter"]]);
+});
+
+it("reports truthful no-longer-pending notice and withdrawn row without reconcile on already_resolved (no outcome) and non-superseded not_pending, while identity codes still trigger agent-changed + reconcile", async () => {
+  // 1. already_resolved without outcome & plain non-superseded not_pending -> truthful notice, NO agent-changed, NO reconcile().
+  for (const code of ["already_resolved", "not_pending"] as const) {
+    const rig = await setup();
+    rig.approvals.add(tool("t1", { allowScope: "once" }));
+    await block(rig);
+    await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+
+    const reconcile = vi.spyOn(rig.session.live, "reconcile");
+    rig.approvals.resolveOverride = {
+      type: "rejected",
+      code,
+      message: "The agent is no longer waiting for approval.",
+    };
+    await rig.session.approvals.respond("t1", { behavior: "allow", selectedActionId: "allow" });
+
+    expect(reconcile, code).not.toHaveBeenCalled();
+    expect(resolvedIds(rig.events), code).toEqual(["t1"]);
+    expect(rows(rig.events), code).toHaveLength(1);
+    expect(rows(rig.events)[0]!.data.outcome, code).toBe("withdrawn");
+    expect(describeDecision(rows(rig.events)[0]!.data), code).toBe(
+      "Card withdrawn: this request is no longer waiting for approval",
+    );
+    expect(describeDecision(rows(rig.events)[0]!.data), code).not.toContain("agent changed");
+    expect(describeDecision(rows(rig.events)[0]!.data), code).not.toContain("Decided in the terminal");
+    expect(notices(rig.events), code).toContainEqual({
+      id: "approval-no-longer-pending",
+      severity: "info",
+      title: "No longer waiting for approval",
+      description: "The agent is no longer waiting for approval.",
+    });
+    expect(notices(rig.events).some((n) => n.id === "approval-agent-changed"), code).toBe(false);
+  }
+
+  // 2. End-to-end TUI: answered in terminal (agent leaves blocked -> idle) before Paseo click -> truthful notice, zero keys, no reconcile().
+  const tuiRig = await setupTuiController({
+    harness: "claude",
+    label: "Claude Code",
+    initialScreen: loadStaticTuiFixture("claude", "approval-bash").screen,
+  });
+  tuiRig.agent.agent_status = "blocked";
+  await tuiRig.session.live.reconcile();
+  await vi.waitFor(() => expect(permissions(tuiRig.events)).toHaveLength(1));
+  const card = permissions(tuiRig.events)[0]!;
+
+  const tuiReconcile = vi.spyOn(tuiRig.session.live, "reconcile");
+  tuiRig.agent.agent_status = "idle";
+  await tuiRig.session.approvals.respond(card.id, { behavior: "allow", selectedActionId: "allow" });
+  expect(tuiRig.sentKeys).toEqual([]);
+  expect(tuiReconcile).not.toHaveBeenCalled();
+  expect(notices(tuiRig.events)).toContainEqual({
+    id: "approval-no-longer-pending",
+    severity: "info",
+    title: "No longer waiting for approval",
+    description: "The agent is no longer waiting for approval.",
+  });
+  expect(notices(tuiRig.events).some((n) => n.id === "approval-agent-changed")).toBe(false);
+  expect(describeDecision(rows(tuiRig.events)[0]!.data)).toBe(
+    "Card withdrawn: this request is no longer waiting for approval",
+  );
+
+  // 3. Real identity/session changes still emit approval-agent-changed and call reconcile().
+  for (const code of ["identity_mismatch", "ref_mismatch", "no_session", "unknown_request"] as const) {
+    const rig = await setup();
+    rig.approvals.add(tool("t1", { allowScope: "once" }));
+    await block(rig);
+    await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+
+    const reconcile = vi.spyOn(rig.session.live, "reconcile");
+    rig.approvals.resolveOverride = { type: "rejected", code, message: "process changed" };
+    await rig.session.approvals.respond("t1", { behavior: "allow", selectedActionId: "allow" });
+
+    expect(reconcile, code).toHaveBeenCalledTimes(1);
+    expect(notices(rig.events).some((n) => n.id === "approval-agent-changed" && n.severity === "warning"), code).toBe(true);
+    expect(describeDecision(rows(rig.events)[0]!.data), code).toBe(
+      "Card withdrawn: the agent changed; decide in the terminal",
+    );
+  }
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import {
+  computeAllowScope,
   createTuiApprovalSupport,
   isOneTimeAllowOption,
   parseDialog,
@@ -27,11 +28,13 @@ import {
 
 const CLAUDE_APPROVAL_BASH = loadStaticTuiFixture("claude", "approval-bash").screen;
 const CLAUDE_APPROVAL_WRITE = loadStaticTuiFixture("claude", "approval-write").screen;
+const CLAUDE_TRUST_PROMPT = loadStaticTuiFixture("claude", "trust-prompt").screen;
 const CLAUDE_IDLE = loadStaticTuiFixture("claude", "idle").screen;
 const CODEX_APPROVAL_COMMAND = loadStaticTuiFixture("codex", "approval-command").screen;
 const CODEX_TRUST_PROMPT = loadStaticTuiFixture("codex", "trust-prompt").screen;
 const PI_TRUST_PROMPT = loadStaticTuiFixture("pi", "trust-prompt").screen;
 const AGY_TRUST_PROMPT = loadStaticTuiFixture("agy", "trust-prompt").screen;
+const AGY_LOGIN_PROMPT = loadStaticTuiFixture("agy", "login-prompt").screen;
 const AGY_IDLE_PLAIN = stripAnsi(loadStaticTuiFixture("agy", "idle-ansi").screen);
 const CLAUDE_TRUST_ALLOW_SEQ = loadRecordedTuiSequence("claude", "trust-prompt-allow");
 const CLAUDE_TRUST_DENY_SEQ = loadRecordedTuiSequence("claude", "trust-prompt-deny");
@@ -1818,6 +1821,269 @@ describe("createTuiApprovalSupport", () => {
         expect(afterFlicker!.id).toBe(first!.id);
         expect(await h.resolve(first!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
         expect(h.sentKeys).toEqual([["enter"]]);
+      });
+    });
+
+    describe("allowScope classification, re-issue, and click-time scope enforcement", () => {
+      it("computes allowScope across real claude, codex, agy, and pi fixtures and fails closed on ambiguous or non-once dialogs", () => {
+        expect(computeAllowScope(parseDialog(CLAUDE_APPROVAL_BASH, "Claude Code", "claude"))).toBe("once");
+        expect(computeAllowScope(parseDialog(CLAUDE_APPROVAL_WRITE, "Claude Code", "claude"))).toBe("once");
+        expect(computeAllowScope(parseDialog(CODEX_APPROVAL_COMMAND, "Codex", "codex"))).toBe("once");
+
+        expect(computeAllowScope(parseDialog(CLAUDE_TRUST_PROMPT, "Claude Code", "claude"))).toBe("trust");
+        expect(computeAllowScope(parseDialog(CODEX_TRUST_PROMPT, "Codex", "codex"))).toBe("trust");
+        expect(computeAllowScope(parseDialog(AGY_TRUST_PROMPT, "Antigravity", "agy"))).toBe("trust");
+        expect(computeAllowScope(parseDialog(PI_TRUST_PROMPT, "Pi", "pi"))).toBe("trust");
+
+        // Unrecognised screens (including agy login prompt) produce key === null -> "none".
+        expect(computeAllowScope(parseDialog(AGY_LOGIN_PROMPT, "Antigravity", "agy"))).toBe("none");
+        expect(computeAllowScope(parseDialog("⠋ Loading…", "Claude Code", "claude"))).toBe("none");
+
+        // Recognised dialog with only session/persistent/deny options -> "none".
+        const nonOnceOnly = parseDialog(
+          dialog("git push", ["❯ 1. Yes, allow all edits during this session", "  2. Yes, and always allow", "  3. No"]),
+          "Claude Code",
+          "claude",
+        );
+        expect(nonOnceOnly.key).not.toBeNull();
+        expect(computeAllowScope(nonOnceOnly)).toBe("none");
+
+        // Recognised dialog with cursor temporarily on a non-once option still classifies as "once" when a once option exists.
+        const cursorOnSession = parseDialog(
+          dialog("git push", ["  1. Yes", "❯ 2. Yes, allow all edits during this session", "  3. No"]),
+          "Claude Code",
+          "claude",
+        );
+        expect(computeAllowScope(cursorOnSession)).toBe("once");
+
+        // Ambiguous synthetic dialog containing both a confirmable once option and a workspace-trust option -> fail closed ("none").
+        const baseParsed = parseDialog(CLAUDE_APPROVAL_BASH, "Claude Code", "claude");
+        expect(
+          computeAllowScope({
+            ...baseParsed,
+            options: [
+              { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
+              {
+                index: 2,
+                scope: "persistent",
+                workspaceTrust: true,
+                label: "Yes, I trust this folder",
+                keySequence: ["2"],
+                highlighted: false,
+                readOnly: false,
+              },
+            ],
+          }),
+        ).toBe("none");
+      });
+
+      it("keeps allowScope='once' and pending.id stable when cursor temporarily moves to a non-once option, while refusing Allow with unsafe_selection", async () => {
+        const onOnce = dialog("npm test", [
+          "❯ 1. Yes",
+          "  2. Yes, allow all edits during this session",
+          "  3. No",
+        ]);
+        const onSession = dialog("npm test", [
+          "  1. Yes",
+          "❯ 2. Yes, allow all edits during this session",
+          "  3. No",
+        ]);
+        const onDeny = dialog("npm test", [
+          "  1. Yes",
+          "  2. Yes, allow all edits during this session",
+          "❯ 3. No",
+        ]);
+
+        const h = harness(onSession, { label: "Claude Code", harness: "claude" });
+        const [first] = await h.snap();
+        expect(first?.kind === "tool" && first.allowScope).toBe("once");
+
+        // Moving cursor to Deny does not re-issue the card and keeps allowScope === "once".
+        h.state.screen = onDeny;
+        const [second] = await h.snap();
+        expect(second!.id).toBe(first!.id);
+        expect(second?.kind === "tool" && second.allowScope).toBe("once");
+
+        // Clicking Allow while cursor sits on non-once is still refused with unsafe_selection and ZERO keys.
+        expect(await h.resolve(first!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+        expect(h.sentKeys).toEqual([]);
+
+        // Moving cursor back to Yes keeps the same card id and allows cleanly.
+        h.state.screen = onOnce;
+        const [third] = await h.snap();
+        expect(third!.id).toBe(first!.id);
+        expect(await h.resolve(first!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
+        expect(h.sentKeys).toEqual([["enter"]]);
+      });
+
+      it("re-issues a fresh pending.id with supersedes when the same key upgrades from none to once or trust, and refuses clicks on the old id", async () => {
+        // 1. Same key: unparsed options (none) -> once
+        const unparsedOnce = ["────────────────", "Bash command", "  rm -rf dist/", "Do you want to proceed?"].join("\n");
+        const parsedOnce = dialog("rm -rf dist/", ["❯ 1. Yes", "  2. No"]);
+        expect(parseDialog(unparsedOnce, "Claude Code", "claude").key).toBe(parseDialog(parsedOnce, "Claude Code", "claude").key);
+
+        const hOnce = harness(unparsedOnce, { label: "Claude Code", harness: "claude" });
+        const [noneCard] = await hOnce.snap();
+        expect(noneCard?.kind === "tool" && noneCard.allowScope).toBe("none");
+
+        hOnce.state.screen = parsedOnce;
+        const [upgradedOnce] = await hOnce.snap();
+        expect(upgradedOnce!.id).not.toBe(noneCard!.id);
+        expect(upgradedOnce?.kind === "tool" && upgradedOnce.allowScope).toBe("once");
+        expect(upgradedOnce?.kind === "tool" && upgradedOnce.supersedes).toBe(noneCard!.id);
+
+        // Old card id is rejected as superseded not_pending with ZERO keys.
+        expect(await hOnce.resolve(noneCard!.id, "allow")).toMatchObject({ type: "rejected", code: "not_pending", superseded: true });
+        expect(hOnce.sentKeys).toEqual([]);
+
+        // New card id approves cleanly.
+        expect(await hOnce.resolve(upgradedOnce!.id, "allow")).toMatchObject({ type: "resolved", outcome: { outcome: "approved" } });
+        expect(hOnce.sentKeys).toEqual([["enter"]]);
+
+        // 2. Same key: only non-once/deny options (none) -> trust
+        const trustWithoutConfirm = CLAUDE_TRUST_PROMPT.replace("   Yes, I trust this folder\n", "");
+        expect(parseDialog(trustWithoutConfirm, "Claude Code", "claude").key).toBe(
+          parseDialog(CLAUDE_TRUST_PROMPT, "Claude Code", "claude").key,
+        );
+
+        const hTrust = harness(trustWithoutConfirm, { label: "Claude Code", harness: "claude" });
+        const [noneTrust] = await hTrust.snap();
+        expect(noneTrust?.kind === "tool" && noneTrust.allowScope).toBe("none");
+
+        hTrust.state.screen = CLAUDE_TRUST_PROMPT;
+        const [upgradedTrust] = await hTrust.snap();
+        expect(upgradedTrust!.id).not.toBe(noneTrust!.id);
+        expect(upgradedTrust?.kind === "tool" && upgradedTrust.allowScope).toBe("trust");
+        expect(upgradedTrust?.kind === "tool" && upgradedTrust.supersedes).toBe(noneTrust!.id);
+
+        expect(await hTrust.resolve(noneTrust!.id, "allow")).toMatchObject({ type: "rejected", code: "not_pending", superseded: true });
+        expect(hTrust.sentKeys).toEqual([]);
+      });
+
+      it("re-issues with supersedes on same-key once <-> trust transitions and refuses click-time scope mismatch with zero keys (including zero arrow keys)", async () => {
+        // Inline [y/n] on a trust question parses as "once" in Pi; once numbered/unnumbered options render on the same
+        // question line (same key), it parses as "trust" (even when Deny-defaulted).
+        const sameKeyOnceScreen = "Do you trust the files in this folder? [y/n]";
+        const sameKeyTrustDenyDefaulted = [
+          "Do you trust the files in this folder? [y/n]",
+          "❯ No, exit",
+          "  Yes, I trust this folder",
+        ].join("\n");
+        const sameKeyTrustSelected = [
+          "Do you trust the files in this folder? [y/n]",
+          "  No, exit",
+          "❯ Yes, I trust this folder",
+        ].join("\n");
+
+        const parsedOnce = parseDialog(sameKeyOnceScreen, "Pi", "pi");
+        const parsedTrust = parseDialog(sameKeyTrustDenyDefaulted, "Pi", "pi");
+        expect(parsedOnce.key).not.toBeNull();
+        expect(parsedOnce.key).toBe(parsedTrust.key);
+        expect(computeAllowScope(parsedOnce)).toBe("once");
+        expect(computeAllowScope(parsedTrust)).toBe("trust");
+
+        // 1. Poll-time once -> trust -> once re-issues fresh ids with supersedes each time.
+        const hReissue = harness(sameKeyOnceScreen, { label: "Pi", harness: "pi" });
+        const [cOnce] = await hReissue.snap();
+        expect(cOnce?.kind === "tool" && cOnce.allowScope).toBe("once");
+
+        hReissue.state.screen = sameKeyTrustDenyDefaulted;
+        const [cTrust] = await hReissue.snap();
+        expect(cTrust!.id).not.toBe(cOnce!.id);
+        expect(cTrust?.kind === "tool" && cTrust.allowScope).toBe("trust");
+        expect(cTrust?.kind === "tool" && cTrust.supersedes).toBe(cOnce!.id);
+        expect(await hReissue.resolve(cOnce!.id, "allow")).toMatchObject({ type: "rejected", code: "not_pending", superseded: true });
+
+        hReissue.state.screen = sameKeyOnceScreen;
+        const [cOnceAgain] = await hReissue.snap();
+        expect(cOnceAgain!.id).not.toBe(cTrust!.id);
+        expect(cOnceAgain?.kind === "tool" && cOnceAgain.allowScope).toBe("once");
+        expect(cOnceAgain?.kind === "tool" && cOnceAgain.supersedes).toBe(cTrust!.id);
+        expect(hReissue.sentKeys).toEqual([]);
+
+        // 2. Click-time mismatch: Allow once card vs live Deny-defaulted trust dialog (would otherwise send ["down"]!).
+        const hOnceVsTrust = harness(sameKeyOnceScreen, { label: "Pi", harness: "pi" });
+        const [onceCard] = await hOnceVsTrust.snap();
+        expect(onceCard?.kind === "tool" && onceCard.allowScope).toBe("once");
+        hOnceVsTrust.state.screen = sameKeyTrustDenyDefaulted;
+        expect(await hOnceVsTrust.resolve(onceCard!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
+        expect(hOnceVsTrust.sentKeys).toEqual([]);
+
+        // 3. Click-time mismatch: Allow once card vs live trust-highlighted dialog -> dialog_changed, ZERO keys.
+        const hOnceVsTrustSelected = harness(sameKeyOnceScreen, { label: "Pi", harness: "pi" });
+        const [onceCard2] = await hOnceVsTrustSelected.snap();
+        hOnceVsTrustSelected.state.screen = sameKeyTrustSelected;
+        expect(await hOnceVsTrustSelected.resolve(onceCard2!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
+        expect(hOnceVsTrustSelected.sentKeys).toEqual([]);
+
+        // 4. Click-time mismatch: Trust folder card vs live once dialog -> dialog_changed, ZERO keys.
+        const hTrustVsOnce = harness(sameKeyTrustSelected, { label: "Pi", harness: "pi" });
+        const [trustCard] = await hTrustVsOnce.snap();
+        expect(trustCard?.kind === "tool" && trustCard.allowScope).toBe("trust");
+        hTrustVsOnce.state.screen = sameKeyOnceScreen;
+        expect(await hTrustVsOnce.resolve(trustCard!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
+        expect(hTrustVsOnce.sentKeys).toEqual([]);
+      });
+
+      it("keeps allowScope fixed and pending.id stable across transient drops to unparsed options or unrecognised frames, while re-verifying live on click", async () => {
+        // 1. once -> unparsed options (same key, nextScope === "none") -> does NOT re-issue, keeps allowScope === "once".
+        const fullOnce = dialog("echo hi", ["❯ 1. Yes", "  2. No"]);
+        const unparsedOnce = ["────────────────", "Bash command", "  echo hi", "Do you want to proceed?"].join("\n");
+        const hOnce = harness(fullOnce, { label: "Claude Code", harness: "claude" });
+        const [c1] = await hOnce.snap();
+        expect(c1?.kind === "tool" && c1.allowScope).toBe("once");
+
+        hOnce.state.screen = unparsedOnce;
+        const [duringDrop] = await hOnce.snap();
+        expect(duringDrop!.id).toBe(c1!.id);
+        expect(duringDrop?.kind === "tool" && duringDrop.allowScope).toBe("once");
+
+        // Clicking Allow while options are still missing fails closed with unsafe_selection and ZERO keys.
+        expect(await hOnce.resolve(c1!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+        expect(hOnce.sentKeys).toEqual([]);
+
+        // 2. trust -> unrecognised frame -> does NOT re-issue, keeps allowScope === "trust", refuses click during flicker.
+        const hTrust = harness(CLAUDE_TRUST_PROMPT, { label: "Claude Code", harness: "claude" });
+        const [t1] = await hTrust.snap();
+        expect(t1?.kind === "tool" && t1.allowScope).toBe("trust");
+
+        hTrust.state.screen = "⠋ redrawing…";
+        const [tFlicker] = await hTrust.snap();
+        expect(tFlicker!.id).toBe(t1!.id);
+        expect(tFlicker?.kind === "tool" && tFlicker.allowScope).toBe("trust");
+        expect(await hTrust.resolve(t1!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
+        expect(hTrust.sentKeys).toEqual([]);
+      });
+
+      it("refuses direct resolveApproval(allow) on allowScope='none' cards with zero keys", async () => {
+        // 1. Recognised dialog with only session/persistent/deny options (liveScope stays "none") -> unsafe_selection, active preserved for Deny.
+        const nonOnceScreen = dialog("git push", [
+          "❯ 1. Yes, allow all edits during this session",
+          "  2. Yes, and always allow",
+          "  3. No",
+        ]);
+        const h = harness(nonOnceScreen, { label: "Claude Code", harness: "claude" });
+        const [card] = await h.snap();
+        expect(card?.kind === "tool" && card.allowScope).toBe("none");
+
+        expect(await h.resolve(card!.id, "allow")).toMatchObject({
+          type: "rejected",
+          code: "unsafe_selection",
+          message: "This prompt cannot be allowed from Paseo; decide in the terminal.",
+        });
+        expect(h.sentKeys).toEqual([]);
+
+        // Active card was not cleared, so Deny still works.
+        expect(await h.resolve(card!.id, "deny")).toMatchObject({ type: "resolved", outcome: { outcome: "denied" } });
+        expect(h.sentKeys).toEqual([["esc"]]);
+
+        // 2. Recognised allowScope="none" card whose live screen upgraded to "once" before the next poll -> dialog_changed + clears active.
+        const hUpgrade = harness(nonOnceScreen, { label: "Claude Code", harness: "claude" });
+        const [noneBefore] = await hUpgrade.snap();
+        expect(noneBefore?.kind === "tool" && noneBefore.allowScope).toBe("none");
+        hUpgrade.state.screen = dialog("git push", ["❯ 1. Yes", "  2. No"]);
+        expect(await hUpgrade.resolve(noneBefore!.id, "allow")).toMatchObject({ type: "rejected", code: "dialog_changed" });
+        expect(hUpgrade.sentKeys).toEqual([]);
       });
     });
   });

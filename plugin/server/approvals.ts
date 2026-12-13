@@ -5,8 +5,8 @@ import type {
   ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
 import type {
-  ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource, HarnessAdapter, PendingApproval,
-  PendingDecision, QuestionAnswer, ResolveResult,
+  ApprovalAllowScope, ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource,
+  HarnessAdapter, PendingApproval, PendingDecision, QuestionAnswer, ResolveResult,
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { sleep as defaultSleep } from "./backend/async.js";
@@ -33,7 +33,8 @@ const STEADY_DELAY_MS = 1000;
 const UNCERTAIN_POLLS = 2;
 const MAX_DESCRIPTION_CHARS = 2048;
 const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection"]);
-const GONE_REFUSALS = new Set(["unknown_request", "not_pending", "ref_mismatch", "identity_mismatch", "no_session"]);
+const IDENTITY_REFUSALS = new Set(["unknown_request", "ref_mismatch", "identity_mismatch", "no_session"]);
+const NO_LONGER_PENDING_REFUSALS = new Set(["already_resolved", "not_pending"]);
 const SUPERSEDED_WITHDRAW_NOTE = "Replaced by a card with full dialog details";
 
 /** Maximum number of settled (`resolved` / `withdrawn`) cards retained in memory for dedup and late-ack handling. */
@@ -124,7 +125,10 @@ function truncateMiddle(text: string, maxChars: number): string {
 }
 
 /** Formats the complete desktop TUI option list and scope labels as read-only context for mobile approval cards. */
-export function formatApprovalOptions(options: readonly ApprovalOptionDescriptor[]): string {
+export function formatApprovalOptions(
+  options: readonly ApprovalOptionDescriptor[],
+  allowScope?: ApprovalAllowScope,
+): string {
   if (options.length === 0) return "";
   const highlighted = options.filter((opt) => opt.highlighted);
   const workspaceTrustOptions = options.filter((opt) => opt.workspaceTrust === true && opt.scope === "persistent" && !opt.readOnly);
@@ -134,9 +138,12 @@ export function formatApprovalOptions(options: readonly ApprovalOptionDescriptor
       highlighted[0].workspaceTrust === true ||
       (highlighted[0].scope === "deny" && workspaceTrustOptions.length === 1));
   const header = "Options on terminal (read-only):";
-  const hint = confirmable
-    ? ""
-    : 'Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.';
+  const hint =
+    allowScope === "none" || confirmable
+      ? ""
+      : allowScope === "trust"
+        ? 'Select other options in the terminal; "Trust folder" only confirms a workspace-trust option.'
+        : 'Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.';
   const lines = [header];
   let used = header.length + (hint ? hint.length + 1 : 0);
   for (let i = 0; i < options.length; i++) {
@@ -165,21 +172,71 @@ function describeArgs(args: unknown): string {
   return text.length > MAX_DESCRIPTION_CHARS ? `${text.slice(0, MAX_DESCRIPTION_CHARS)}…` : text;
 }
 
-/**
- * Card description: the dialog preview first (it holds the question and the command being approved, so it is never
- * dropped), then the bounded option list, then arguments with whatever room is left.
- */
-function buildToolDescription(entry: PendingApproval): string {
-  const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options) : "";
-  if (!optionsBlock) {
-    const args = describeArgs(entry.args);
-    return [entry.reason, args].filter((part): part is string => !!part).join(DESCRIPTION_SEPARATOR);
+function toolDescriptionPreface(allowScope: ApprovalAllowScope | undefined, canAttachTerminal: boolean): string {
+  if (allowScope === "trust") {
+    return "This choice is saved for this folder and is not a one-time approval.";
   }
-  const reasonBudget = MAX_DESCRIPTION_CHARS - optionsBlock.length - DESCRIPTION_SEPARATOR.length;
-  const reason = entry.reason ? truncateMiddle(entry.reason, reasonBudget) : "";
-  const parts = [reason, optionsBlock].filter((part) => !!part);
-  const used = parts.join(DESCRIPTION_SEPARATOR).length;
-  const argsBudget = MAX_DESCRIPTION_CHARS - used - DESCRIPTION_SEPARATOR.length;
+  if (allowScope === "none") {
+    return canAttachTerminal
+      ? "Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below."
+      : "Answer this prompt in the terminal, or tap Deny below.";
+  }
+  return "";
+}
+
+function toolActions(allowScope: ApprovalAllowScope | undefined): NonNullable<ProviderPermissionRequest["actions"]> {
+  const deny = { id: "deny", label: "Deny", behavior: "deny" as const, variant: "danger" as const };
+  switch (allowScope) {
+    case "once":
+      return [{ id: "allow", label: "Allow once", behavior: "allow", variant: "primary" }, deny];
+    case "trust":
+      return [{ id: "allow", label: "Trust folder", behavior: "allow", variant: "primary" }, deny];
+    case "none":
+      return [deny];
+    default:
+      return [{ id: "allow", label: "Allow", behavior: "allow", variant: "primary" }, deny];
+  }
+}
+
+/**
+ * Card description: any scope preface first (never truncated or dropped), then the dialog preview (it holds the
+ * question and the command being approved), then the bounded option list, then arguments with whatever room is left.
+ */
+function buildToolDescription(entry: PendingApproval, options: { canAttachTerminal: boolean }): string {
+  const preface = toolDescriptionPreface(entry.allowScope, options.canAttachTerminal);
+  const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options, entry.allowScope) : "";
+  const parts: string[] = preface ? [preface] : [];
+  const remaining = (): number => {
+    if (parts.length === 0) return MAX_DESCRIPTION_CHARS;
+    const used = parts.join(DESCRIPTION_SEPARATOR).length;
+    return MAX_DESCRIPTION_CHARS - used - DESCRIPTION_SEPARATOR.length;
+  };
+  if (!optionsBlock) {
+    if (entry.reason) {
+      if (preface) {
+        const budget = remaining();
+        if (budget > 1) parts.push(truncateMiddle(entry.reason, budget));
+      } else {
+        parts.push(entry.reason);
+      }
+    }
+    const rawArgs = serializeArgs(entry.args);
+    if (rawArgs) {
+      if (preface) {
+        const budget = remaining();
+        if (budget > 1) parts.push(truncateText(rawArgs, budget));
+      } else {
+        parts.push(describeArgs(entry.args));
+      }
+    }
+    return parts.join(DESCRIPTION_SEPARATOR);
+  }
+  const reasonBudget = remaining() - optionsBlock.length - DESCRIPTION_SEPARATOR.length;
+  if (entry.reason && reasonBudget > 1) {
+    parts.push(truncateMiddle(entry.reason, reasonBudget));
+  }
+  parts.push(optionsBlock);
+  const argsBudget = remaining();
   const rawArgs = serializeArgs(entry.args);
   if (rawArgs && argsBudget > 1) parts.push(truncateText(rawArgs, argsBudget));
   return parts.join(DESCRIPTION_SEPARATOR);
@@ -329,6 +386,10 @@ export class ApprovalController {
   }
   private approvalContext(): ApprovalContext {
     return { pane: this.session.observation, status: this.session.state.status };
+  }
+  private canAttachTerminal(): boolean {
+    const paneId = this.session.observation.paneId() ?? (this.session.state.binding.terminalId || undefined);
+    return this.session.deps.capabilities?.(paneId)?.terminalAttach === true;
   }
 
   private get sessionId(): string { return this.session.sessionId; }
@@ -511,7 +572,7 @@ export class ApprovalController {
   }
 
   private toolRequest(entry: PendingApproval): ProviderPermissionRequest {
-    const description = buildToolDescription(entry);
+    const description = buildToolDescription(entry, { canAttachTerminal: this.canAttachTerminal() });
     const input = isPlainObject(entry.args) && entry.args.truncated !== true ? (entry.args as ProviderPermissionRequest["input"]) : undefined;
     const detail: ProviderToolCallDetail | undefined =
       entry.detail ??
@@ -533,14 +594,12 @@ export class ApprovalController {
       ...(description ? { description } : {}),
       ...(input ? { input } : {}),
       ...(detail ? { detail } : {}),
-      actions: [
-        { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
-        { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
-      ],
+      actions: toolActions(entry.allowScope),
       metadata: {
         mux: {
           kind: "tool",
           ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}),
+          ...(entry.allowScope ? { allowScope: entry.allowScope } : {}),
           ...(options ? { options } : {}),
         },
       },
@@ -815,6 +874,18 @@ export class ApprovalController {
       this.reemit(card);
       return;
     }
+    if (card.native.kind === "tool" && card.native.allowScope === "none" && decision.type === "allow") {
+      this.reemit(card);
+      this.notice(
+        "approval-not-sent",
+        "warning",
+        "Your decision was not sent",
+        this.canAttachTerminal()
+          ? "This prompt cannot be allowed from Paseo. Answer in the terminal (use Terminal from the chat input) or tap Deny."
+          : "This prompt cannot be allowed from Paseo. Answer in the terminal or tap Deny.",
+      );
+      return;
+    }
     const target = this.target();
     const resolve = this.adapter.resolveApproval;
     card.state = "resolving";
@@ -854,7 +925,16 @@ export class ApprovalController {
       this.startLoop();
     } else if (result.type === "rejected" && result.code === "not_pending" && (result.superseded || this.isSuperseded(permissionId))) {
       await this.withdraw(card, SUPERSEDED_WITHDRAW_NOTE, SUPERSEDED_WITHDRAW_NOTE, { inHandler: true });
-    } else if (result.type === "rejected" && (GONE_REFUSALS.has(result.code) || result.code === "already_resolved")) {
+    } else if (result.type === "rejected" && NO_LONGER_PENDING_REFUSALS.has(result.code)) {
+      const note = "Card withdrawn: this request is no longer waiting for approval";
+      await this.withdraw(card, note, note, { inHandler: true });
+      this.notice(
+        "approval-no-longer-pending",
+        "info",
+        "No longer waiting for approval",
+        result.message || "This request is no longer waiting for approval.",
+      );
+    } else if (result.type === "rejected" && IDENTITY_REFUSALS.has(result.code)) {
       const note = "Card withdrawn: the agent changed; decide in the terminal";
       await this.withdraw(card, note, note, { inHandler: true });
       this.notice("approval-agent-changed", "warning", "The agent changed", "The agent changed; decide in the terminal.");
