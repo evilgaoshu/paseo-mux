@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { BackendError } from "./backend/types.js";
+import { BackendError, type SubscriptionDescriptor } from "./backend/types.js";
 import { z } from "zod";
 import {
   negotiateProviderCapabilities,
@@ -17,7 +17,6 @@ import type { HarnessAdapter, HarnessConfig, PaneObservation } from "./harness/t
 import { probeCliVersions } from "./cli-versions.js";
 import { createResolver, type AdapterResolver } from "./harness/resolve.js";
 import { checkBackendStatus } from "./backend/status.js";
-import type { SubscriptionDescriptor } from "./backend/types.js";
 import { backendKindOfBackendId, isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { listPaneTargets } from "./backend/targets.js";
 import type { AgentInfo } from "./backend/protocol.js";
@@ -26,13 +25,15 @@ import { discoverSessions } from "./discovery.js";
 import { launchAgent, type LaunchResult } from "./launch.js";
 import { resetAgentInPane, type ResetOrigin } from "./reset.js";
 import { liveChat, muxChats, paneProcesses } from "./rpc-chats.js";
-import { MuxHarnessSession, capabilitiesFor, pendingBinding, type SessionDeps } from "./session.js";
+import { MuxHarnessSession } from "./session.js";
+import { capabilitiesFor, pendingBinding, type SessionDeps } from "./session-types.js";
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PaseoSessionApi } from "./host.js";
+import { formatBackendChoiceLabel } from "../shared/experimental.js";
 import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { availableLaunchBackends, type BackendKind } from "../shared/rpc.js";
@@ -125,22 +126,16 @@ function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
   });
 }
 
-const BACKEND_LABELS: Readonly<Record<BackendKind, string>> = {
-  "herdr-core": "herdr-core",
-  rex: "Rex",
-  tmux: "tmux",
-};
-
 function buildLaunchBackendControl(
   available: readonly BackendKind[],
   defaultLaunchBackend: LaunchBackend,
 ): ProviderOptionControl {
   const choices: Array<{ value: string; label: string }> = [
     { value: "auto", label: "Auto" },
-    ...available.map((kind) => ({ value: kind, label: BACKEND_LABELS[kind] })),
+    ...available.map((kind) => ({ value: kind, label: formatBackendChoiceLabel(kind) })),
   ];
   if (defaultLaunchBackend !== "auto" && !available.includes(defaultLaunchBackend)) {
-    choices.push({ value: defaultLaunchBackend, label: `${BACKEND_LABELS[defaultLaunchBackend]} (unavailable)` });
+    choices.push({ value: defaultLaunchBackend, label: formatBackendChoiceLabel(defaultLaunchBackend, { unavailable: true }) });
   }
   return {
     type: "select",
@@ -207,10 +202,12 @@ export function createMuxProvider(
       : undefined;
   return {
     id: `mux-${adapter.id}`,
-    label: `${adapter.label} (Mux)`,
+    label: adapter.experimental ? `${adapter.label} (Mux · Experimental)` : `${adapter.label} (Mux)`,
     description: adapter.launch
-      ? `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex, or tmux)`
-      : "Attach an existing terminal agent pane in herdr-core, Rex, or tmux",
+      ? `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex (Experimental), or tmux)`
+      : adapter.experimental
+        ? "Experimental — attach an existing terminal agent pane in herdr-core, Rex (Experimental), or tmux"
+        : "Attach an existing terminal agent pane in herdr-core, Rex (Experimental), or tmux",
     ...(adapter.icon ? { icon: adapter.icon } : {}),
     ...(adapter.docsUrl ? { docsUrl: adapter.docsUrl } : {}),
     ...(installation ? { installation } : {}),

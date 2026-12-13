@@ -263,8 +263,9 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
         stateDurationSpeech(agent.stateChangedAt, agent.stateChangedExact, nowMs),
       ].filter(Boolean).join(" ");
   const parts = [label, state];
-  const harness = harnessBadgeSpec(agent)?.label;
-  if (harness && harness.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(harness);
+  const badge = harnessBadgeSpec(agent);
+  if (badge?.label && badge.label.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(badge.label);
+  if (badge?.experimental) parts.push("experimental");
   const summary = agentRowSummary(agent);
   if (summary) {
     parts.push(
@@ -304,6 +305,8 @@ export interface HarnessBadgeSpec {
   color: string | null;
   icon?: string;
   glyph?: string;
+  /** True when the adapter is experimental (display-only; never changes provider ID or runtime behavior). */
+  experimental?: boolean;
 }
 
 type HarnessId = HarnessBadgeSpec["id"];
@@ -340,7 +343,7 @@ export function harnessBadgeSpec(agent: { plain?: boolean; kind?: string | null;
     return { ...badge, label: (adapter !== null ? agent.harness?.trim() : null) || badge.label };
   }
   const program = kind && !knownHarness(kind.toLowerCase()) && kind.toLowerCase() !== "antigravity" ? kind.toLowerCase() : null;
-  return { id: "generic", label: kind ?? (agent.harness?.trim() || "Agent"), provider: program, color: null, icon: "Bot" };
+  return { id: "generic", label: kind ?? (agent.harness?.trim() || "Agent"), provider: program, color: null, icon: "Bot", experimental: true };
 }
 
 export function statusTone(status: PaneAgentStatus): StatusTone {
@@ -871,7 +874,7 @@ export function backendOf(item: { backend?: BackendKind; terminalId?: string; wo
 export function backendLabel(backend: BackendKind | null): string {
   if (backend === null) return "Terminal";
   if (backend === "herdr-core") return "herdr-core";
-  if (backend === "rex") return "Rex";
+  if (backend === "rex") return "Rex (Experimental)";
   return "tmux";
 }
 
@@ -894,14 +897,8 @@ export function backendIconSvg(backend: BackendKind): string {
 
 export function describeBackends(backends: BackendsHealth | undefined): string[] {
   if (!backends) return [];
-  const modeLabel =
-    backends.mode === "auto"
-      ? "Auto (herdr-core + Rex + tmux)"
-      : backends.mode === "herdr-core"
-        ? "herdr-core only"
-        : backends.mode === "rex"
-          ? "Rex only"
-          : "tmux only";
+  const modeLabels = { auto: "Auto (herdr-core + Rex (Experimental) + tmux)", "herdr-core": "herdr-core only", rex: "Rex (Experimental) only", tmux: "tmux only" } as const;
+  const modeLabel = modeLabels[backends.mode];
   const hcLine = backends.herdrCore
     ? !backends.herdrCore.enabled
       ? "herdr-core: disabled"
@@ -911,10 +908,10 @@ export function describeBackends(backends: BackendsHealth | undefined): string[]
     : null;
   const rexLine = backends.rex
     ? !backends.rex.enabled
-      ? "Rex: disabled"
+      ? "Rex (Experimental): disabled"
       : backends.rex.available
-        ? `Rex: connected${backends.rex.version ? ` (${backends.rex.version})` : ""} · ${backends.rex.sessions} ${backends.rex.sessions === 1 ? "session" : "sessions"}${backends.rex.remoteSessions && backends.rex.remoteSessions > 0 ? ` (+${backends.rex.remoteSessions} remote)` : ""}`
-        : `Rex: unavailable${backends.rex.error ? ` (${backends.rex.error})` : ""}`
+        ? `Rex (Experimental): connected${backends.rex.version ? ` (${backends.rex.version})` : ""} · ${backends.rex.sessions} ${backends.rex.sessions === 1 ? "session" : "sessions"}${backends.rex.remoteSessions && backends.rex.remoteSessions > 0 ? ` (+${backends.rex.remoteSessions} remote)` : ""}`
+        : `Rex (Experimental): unavailable${backends.rex.error ? ` (${backends.rex.error})` : ""}`
     : null;
   const tmuxLine = !backends.tmux.enabled
     ? "tmux: disabled"

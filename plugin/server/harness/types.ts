@@ -405,6 +405,8 @@ export interface HarnessAdapter {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;
+  /** Display-only flag marking an experimental adapter in provider registration (never changes provider ID or runtime behavior). */
+  readonly experimental?: boolean;
   /** Plugin setting key that enables/disables new work for this adapter; absent = always enabled. */
   readonly settingKey?: HarnessSettingKey;
   /** Plugin-directory-relative path to a self-contained SVG; Paseo shows it beside this harness's chats and import rows. */

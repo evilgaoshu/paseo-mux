@@ -23,7 +23,8 @@ import type { HarnessAdapter, HarnessConfig, TranscriptReader } from "../server/
 import type { LaunchResult } from "../server/launch.js";
 import { paneClaims } from "../server/pane-claims.js";
 import { createMuxProvider } from "../server/provider.js";
-import { capabilitiesFor, type MuxHarnessSession } from "../server/session.js";
+import type { MuxHarnessSession } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 

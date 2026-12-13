@@ -39,7 +39,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | The active conversation has an unfinished or unknown turn; finish it in the terminal | The backend still shows the agent busy; finish or abort in the terminal |
 | Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
 | Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
-| Pi has a terminal draft … / Pi is showing a dialog … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
+| Pi has a terminal draft. … / Pi is showing a dialog; … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
 | Pi appears to have an unsent draft in its terminal editor (degraded backend fallback without the Pi input companion). … | Nothing was written. Clear or send the draft in the terminal, or install/reload the Pi input companion for exact draft and dialog protection. |
 | Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo. | Nothing was written. Clear or send the draft in the terminal, then send again. *(Note: on `herdr-core`, `terminal.read` returns plain text without ANSI color, so single-line drafts cannot be distinguished from placeholder hints and are not caught; multi-line drafts, bash mode, and open menus are still refused.)* |
 | Terminal input is in shell/bash mode ("…"); exit shell mode or clear it in the terminal before sending from Paseo. / Terminal input is in shell/bash mode; exit shell mode in the terminal before sending from Paseo. | Nothing was written. Exit shell/bash mode or clear the input in the terminal, then send again. |
@@ -119,9 +119,9 @@ The **Pi (Mux)** provider status and a warning on the Mux screen report the comp
 | Status | Fix |
 |---|---|
 | not installed | Choose **Install companion** on the Mux screen or **Install** in **Settings → Plugins → Mux**, then run `/reload` in Pi or restart it |
-| outdated | Same button, labelled **Update** |
-| A different file exists at … | A file Mux didn't write is in the way. Inspect it; if it's safe to lose, choose **Replace file**. A directory is never replaced. |
-| Pi isn't set up yet: no Pi profile at … | Pi isn't set up for the daemon's user. Run Pi once, or set `PI_CODING_AGENT_DIR` for the daemon if Pi uses a non-default profile (default `~/.pi/agent`). |
+| outdated | Choose **Update companion** on the Mux screen or **Update** in **Settings → Plugins → Mux** (or the pane's **⋯** sheet), then run `/reload` in Pi or restart it |
+| A different file exists at … | A file Mux didn't write is in the way. Inspect it; if it's safe to lose, choose **Replace file** on the Mux screen (or **Replace** in **Settings → Plugins → Mux**). A directory is never replaced. |
+| Pi isn't set up yet: there is no Pi profile at … | Pi isn't set up for the daemon's user. Run Pi once, or set `PI_CODING_AGENT_DIR` for the daemon if Pi uses a non-default profile (default `~/.pi/agent`). |
 
 Nothing installs the companion automatically; it is written only when you press one of those buttons. To run the installer by hand instead, from the installed plugin directory (the DIRECTORY column of `paseo plugin ls`, or `plugin/` in a clone):
 
@@ -187,16 +187,16 @@ Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and `Rex` (`
 
 | Message | Fix |
 |---|---|
-| No online Paseo host named `<machine>` matched. … | Connect the remote machine's Paseo daemon in Paseo, then either map `<machine>` to that host using **Map host** / **Map to Paseo host** (or **Settings → Plugins → paseo-mux → Remote host aliases**), or set its **host label** to match `<machine>` **exactly (case-sensitive)** — for example `homelab` ≠ `Homelab` and `user@10.0.0.5` ≠ `homelab`. |
-| `<machine>` is aliased to Paseo host `<serverId>`, which is not configured here. … | That saved alias points to a Paseo host that is no longer configured on this client (Mux never falls back to guessing). Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in **Settings → Plugins → paseo-mux → Remote host aliases**. |
+| No online Paseo host matched `<machine>`. … | Connect the remote machine's Paseo daemon in Paseo, then either map `<machine>` to that host using **Map host** / **Map to Paseo host** (or **Settings → Plugins → Mux → Remote host aliases**), or set its **host label** to match `<machine>` **exactly (case-sensitive)** — for example `homelab` ≠ `Homelab` and `user@10.0.0.5` ≠ `homelab`. |
+| `<machine>` is aliased to Paseo host `<serverId>`, which is not configured here. … | That saved alias points to a Paseo host that is no longer configured on this client (Mux never falls back to guessing). Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in **Settings → Plugins → Mux → Remote host aliases**. |
 | Saved alias for `<machine>` points to this host (`<serverId>`), which isn't allowed. … | A remote machine cannot be mapped to the current local Paseo host. Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in Mux settings. |
-| Multiple Paseo hosts match `<machine>`, so Mux won't guess … | Map `<machine>` to the intended Paseo host via **Map host** / **Map to Paseo host** (saved by `serverId`), or rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
+| Multiple Paseo hosts match `<machine>`. … | Map `<machine>` to the intended Paseo host via **Map host** / **Map to Paseo host** (saved by `serverId`), or rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
 | Paseo host `<label>` is offline … | Bring that host online in Paseo. |
-| Paseo host `<label>` is online, but paseo-mux is not installed on it yet. … | Install Paseo + `paseo-mux` on the remote machine (`npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin`) and enable plugins there. |
+| Paseo host `<label>` is online, but paseo-mux is not installed there yet. … | Install Paseo + `paseo-mux` on the remote machine (`npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin`) and enable plugins there. |
 | paseo-mux on Paseo host `<label>` has no terminal backend available … | Ensure `herdr-core`, `rex`, or `tmux` is running and reachable by the remote Paseo daemon's user. |
 | Chat attached on the other host. Its history can take a few seconds to appear. | Normal on the first cross-host attach: Paseo's cross-host client cannot call `mux.chat.ready` directly, so the remote daemon flushes replayed history after its 5 s fallback delay. |
 
-When checking **⋯** details or diagnostics, note that remote workspace/tab IDs include their machine/host prefix (`hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`, `rex:<host>/session:<uuid>`, `rex:<host>/window:<uuid>`). Remote panes cannot be restarted or closed from the local daemon.
+When checking **⋯** details or diagnostics, note that remote workspace/tab IDs include their machine/host prefix (`hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`, `rex:<host>/session:<uuid>`, `rex:<host>/window:<uuid>`). Remote panes cannot be restarted from the local daemon (closing a remote pane via `herdr-core` or `Rex` is supported with live verification).
 
 ## Uninstall
 

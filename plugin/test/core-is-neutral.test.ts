@@ -18,6 +18,18 @@ import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } f
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
+const HARNESS_CORE_FILES = [
+  "types.ts",
+  "resolve.ts",
+  "jsonl-tail.ts",
+  "process-identity.ts",
+  "tui-approvals.ts",
+  "tui-approval-detail.ts",
+  "tui-approval-dialog.ts",
+  "tui-approval-hook.ts",
+  "tui-approval-resolve.ts",
+] as const;
+
 const config: ProviderSessionConfig = {
   cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true,
 };
@@ -281,8 +293,7 @@ describe("neutral core", () => {
     const serverFiles = (await readdir(serverDir))
       .filter((name) => name.endsWith(".ts"))
       .map((name) => join(serverDir, name));
-    const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts", "tui-approvals.ts"]
-      .map((name) => join(harnessDir, name));
+    const harnessCoreFiles = HARNESS_CORE_FILES.map((name) => join(harnessDir, name));
     const kitDir = join(harnessDir, "kit");
     const harnessKitFiles = (await readdir(kitDir))
       .filter((name) => name.endsWith(".ts"))
@@ -339,8 +350,7 @@ describe("neutral core", () => {
     const serverFiles = (await readdir(serverDir))
       .filter((name) => name.endsWith(".ts") && name !== "uninstall-cleanup.ts")
       .map((name) => join(serverDir, name));
-    const harnessCoreFiles = ["types.ts", "resolve.ts", "jsonl-tail.ts", "process-identity.ts", "tui-approvals.ts"]
-      .map((name) => join(harnessDir, name));
+    const harnessCoreFiles = HARNESS_CORE_FILES.map((name) => join(harnessDir, name));
     const kitDir = join(harnessDir, "kit");
     const harnessKitFiles = (await readdir(kitDir))
       .filter((name) => name.endsWith(".ts"))

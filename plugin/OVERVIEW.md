@@ -1,6 +1,6 @@
 # Mux (`paseo-mux`)
 
-Use Paseo on desktop or phone to chat with Claude Code, Codex, Antigravity (`agy`), Pi, and other agents running in **`herdr-core`**, **Rex**, and **tmux** terminal panes. Each agent stays in its terminal pane while the **Mux** screen lists live panes across all active backends and opens chats attached to them.
+Use Paseo on desktop or phone to chat with Claude Code, Codex, Antigravity (`agy`), Pi, and other agents running in **`herdr-core`**, **Rex (Experimental)**, and **tmux** terminal panes. Each agent stays in its terminal pane while the **Mux** screen lists live panes across all active backends and opens chats attached to them. **Rex** and **Generic** are marked **Experimental** — both are functional and usable, but have narrower coverage and lower stability than `tmux` / `herdr-core` and Claude Code / Codex / Antigravity / Pi, and their interfaces may change.
 
 ## Setup
 
@@ -10,16 +10,16 @@ Pi agents support a small optional input companion, an extension Pi loads, for e
 
 ## Chats and terminals
 
-- **Claude Code (Mux)**, **Codex (Mux)**, and **Antigravity (Mux)** tail local JSONL session transcripts, deliver prompts, images, and mid-turn steers through `herdr-core`, Rex, or tmux, send `Esc` for Stop, surface context window and quota telemetry in Context Window (passive local files/hooks for Claude & Codex; manual-only refresh via `/refresh-quota` or Command Center for Antigravity), and show native Paseo scoped approval cards for blocked TUI confirmations (`[Allow once]` / `[Trust folder]` / `[Deny]`, omitting Allow when the screen is unrecognised or offers no one-time allow or workspace-trust option).
+- **Claude Code (Mux)**, **Codex (Mux)**, and **Antigravity (Mux)** tail local JSONL session transcripts, deliver prompts, images, and mid-turn steers through `herdr-core`, Rex (Experimental), or tmux, send `Esc` for Stop, surface context window and quota telemetry in Context Window (passive local files/hooks for Claude & Codex; manual-only refresh via `/refresh-quota` or Command Center for Antigravity), and show native Paseo scoped approval cards for blocked TUI confirmations (`[Allow once]` / `[Trust folder]` / `[Deny]`, omitting Allow when the screen is unrecognised or offers no one-time allow or workspace-trust option).
 - **Pi (Mux)** reads Pi's local session transcript and uses the Pi input companion when loaded for exact draft/dialog guards, live model/thinking controls, and native abort — or falls back to degraded backend delivery (best-effort visible-screen draft checks and `Esc` for Stop) when no companion is active.
-- **Generic (Mux)** shows sampled visible output for other detected agents.
+- **Generic (Mux · Experimental)** shows sampled visible output for other detected agents.
 - The **Mux** screen shows live agents across all active backends grouped by project by default (with grouping and sorting by project, host, agent, backend, or activity), plus search, status/host/backend filters, keyboard shortcuts, and a call-out for agents that need you. Tapping a row opens its chat or (`herdr-core`/`tmux`) terminal; **⋯** holds details and secondary actions.
-- Panes with no detected agent are listed and, on `herdr-core` and `tmux`, open as Paseo terminals (Rex blocks have no interactive CLI attach command); Mux never types into a plain shell.
+- Panes with no detected agent are listed and, on `herdr-core` and `tmux`, open as Paseo terminals (Rex (Experimental) blocks have no interactive CLI attach command); Mux never types into a plain shell.
 
 ## Data, permissions and limits
 
 - **Where data goes.** The plugin makes no network requests of its own. Prompts and images you send are typed into the agent running in the pane, and that agent sends them to its own provider (Anthropic, OpenAI, Google, or whatever Pi is configured for), exactly as if you had typed them in the terminal.
-- **What it reads.** Workspace, pane and process metadata from `herdr-core`'s local Unix socket, Rex's connect-only CLI (`--autostart=false`) and local `tmux`; agent session transcripts under `~/.claude`, `~/.codex`, `~/.pi` and Antigravity's data directory, and Codex's local rate-limit data.
+- **What it reads.** Workspace, pane and process metadata from `herdr-core`'s local Unix socket, Rex's (Experimental) connect-only CLI (`--autostart=false`) and local `tmux`; agent session transcripts under `~/.claude`, `~/.codex`, `~/.pi` and Antigravity's data directory, and Codex's local rate-limit data.
 - **What it writes.** Its own state under `~/.local/state/paseo-mux` (image attachments, quota caches and pane-to-session maps), the Pi input companion when you press **Install companion**, and, only if you run the optional hooks script from the setup guide, small session-reporting hooks for Claude Code (including a status line hook), Codex, Antigravity and Pi. The uninstall script in the setup guide removes all of them.
 - **What it runs.** `tmux` and `rex` commands, and requests over `herdr-core`'s socket, to list panes and send keys to them. It runs `agy -p /usage` only when you run `/refresh-quota` or **Refresh Antigravity quota** from Command Center. It never types into a pane without a detected agent.
 - **Approvals.** Approval cards label their exact scope (**Allow once** for one-time prompts, **Trust folder** for persistent workspace-trust prompts) and omit Allow when the screen is unrecognised or offers no one-time allow or workspace-trust option. Confirming always re-verifies the live terminal dialog, scope, and highlighted option before sending any key.

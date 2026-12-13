@@ -730,7 +730,7 @@ describe("Issue #163 Paseo Composer listDraftControls, session.open & session.co
         choices: [
           { value: "auto", label: "Auto" },
           { value: "herdr-core", label: "herdr-core" },
-          { value: "rex", label: "Rex" },
+          { value: "rex", label: "Rex (Experimental)" },
         ],
       },
     ]);
@@ -777,7 +777,7 @@ describe("Issue #163 Paseo Composer listDraftControls, session.open & session.co
         choices: [
           { value: "auto", label: "Auto" },
           { value: "herdr-core", label: "herdr-core" },
-          { value: "rex", label: "Rex" },
+          { value: "rex", label: "Rex (Experimental)" },
           { value: "tmux", label: "tmux (unavailable)" },
         ],
       },

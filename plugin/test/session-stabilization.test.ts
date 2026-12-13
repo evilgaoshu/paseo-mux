@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { MuxHarnessSession, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import type { SessionDeps } from "../server/session-types.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { BackendError, type SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { classifyPromptDelivery, type PromptExpectation } from "../server/prompt.js";

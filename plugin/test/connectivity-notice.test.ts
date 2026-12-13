@@ -7,11 +7,9 @@ import type { AgentInfo } from "../server/backend/protocol.js";
 import { listPaneTargets } from "../server/backend/targets.js";
 import type { BackendSubscription, SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
-import {
-  MuxHarnessSession,
-  summarizeDisconnectReason,
-  type SessionDeps,
-} from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { summarizeDisconnectReason } from "../server/session-effects.js";
+import type { SessionDeps } from "../server/session-types.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
 

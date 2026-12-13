@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent, type ProviderPrompt, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { pendingBinding, type SessionDeps } from "../server/session-types.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";

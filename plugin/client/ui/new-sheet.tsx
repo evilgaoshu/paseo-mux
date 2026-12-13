@@ -3,6 +3,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { formatBackendChoiceLabel } from "../../shared/experimental.js";
 import { availableLaunchBackends, backendSupportsTerminalAttach, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { cancelPendingTerminalFocus, openWorkspaceTerminal } from "../terminal-focus.js";
@@ -158,13 +159,13 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const backendChoices = useMemo<readonly { value: LaunchBackendWire; label: string }[]>(() => {
     const choices: Array<{ value: LaunchBackendWire; label: string }> = [
       { value: "auto", label: "Auto" },
-      ...launchBackends.map((backend) => ({ value: backend, label: backendLabel(backend) })),
+      ...launchBackends.map((backend) => ({ value: backend, label: formatBackendChoiceLabel(backend) })),
     ];
     if (unavailableDefault) {
-      choices.push({ value: unavailableDefault, label: `${backendLabel(unavailableDefault)} (unavailable)` });
+      choices.push({ value: unavailableDefault, label: formatBackendChoiceLabel(unavailableDefault, { unavailable: true }) });
     }
     if (unavailableWorkspace) {
-      choices.push({ value: unavailableWorkspace, label: `${backendLabel(unavailableWorkspace)} (unavailable)` });
+      choices.push({ value: unavailableWorkspace, label: formatBackendChoiceLabel(unavailableWorkspace, { unavailable: true }) });
     }
     return choices;
   }, [launchBackends, unavailableDefault, unavailableWorkspace]);
@@ -352,8 +353,8 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
             {canAttachTerminal
               ? "An empty pane, opened here as a terminal. Start anything you like in it."
               : workspace && usesSelectedWorkspace && workspace.remoteMachines.length > 0
-                ? `Creates a new terminal pane in Rex on ${workspace.remoteMachines.join(", ")}. Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app.`
-                : "Creates a new terminal pane in Rex. Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app."}
+                ? `Creates a new terminal pane in Rex (Experimental) on ${workspace.remoteMachines.join(", ")}. Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app.`
+                : "Creates a new terminal pane in Rex (Experimental). Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app."}
           </Text>
         ) : null}
       </SheetSection>

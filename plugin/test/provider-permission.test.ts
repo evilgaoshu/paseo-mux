@@ -7,7 +7,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   ProviderEventSchema, ProviderInputSchema, type ProviderConnection, type ProviderEvent, type ProviderPermissionResponse,
 } from "@getpaseo/plugin/server/provider";
-import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import {
   MAX_SETTLED_CARDS,

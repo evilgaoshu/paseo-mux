@@ -23,7 +23,8 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { inspectPiInput } from "../server/harness/pi/input.js";
 import type { HarnessAdapter, PaneObservation } from "../server/harness/types.js";
 import type { LaunchResult } from "../server/launch.js";
-import { MuxHarnessSession, pendingBinding } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { pendingBinding } from "../server/session-types.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FakeApprovals, FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 

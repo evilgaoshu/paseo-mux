@@ -35,11 +35,11 @@ export interface BackendHealthClassification {
 export function backendModeLabel(mode: BackendsHealth["mode"]): string {
   switch (mode) {
     case "auto":
-      return "Auto (herdr-core + Rex + tmux)";
+      return "Auto (herdr-core + Rex (Experimental) + tmux)";
     case "herdr-core":
       return "herdr-core only";
     case "rex":
-      return "Rex only";
+      return "Rex (Experimental) only";
     case "tmux":
       return "tmux only";
   }

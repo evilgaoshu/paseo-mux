@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { Text, View } from "react-native";
 import { Modal } from "@getpaseo/plugin/client/ui";
+import { EXPERIMENTAL_TAG, isExperimentalBackend } from "../../shared/experimental.js";
 import type { BackendKind, BackendsHealth, MuxConnection, OverviewWorkspace } from "../../shared/rpc.js";
 import {
   backendModeLabel,
@@ -18,6 +19,7 @@ export { backendModeLabel };
 export interface BackendStatusRow {
   readonly backend: BackendKind;
   readonly label: string;
+  readonly experimental: boolean;
   readonly version: string | null;
   readonly statusLabel: BackendStatusLabel;
   readonly tone: StatusTone;
@@ -95,6 +97,7 @@ export function backendStatusRows(
     rows.push({
       backend,
       label,
+      experimental: isExperimentalBackend(backend),
       version: entry.enabled && entry.available ? entry.version?.trim() || null : null,
       statusLabel: classification.statusLabel,
       tone: classification.tone,
@@ -200,12 +203,13 @@ export function BackendsSheet({ open, onClose, connection, backends, workspaces,
                     index > 0 && styles.paneRowDivider,
                   ]}
                 >
-                  <View style={[styles.row, { justifyContent: "space-between" }]}>
-                    <View style={[styles.row, styles.grow]}>
+                  <View style={[styles.wrap, { justifyContent: "space-between" }]}>
+                    <View style={[styles.row, styles.grow, { flexWrap: "wrap" }]}>
                       <View style={styles.harnessBadge} accessibilityElementsHidden importantForAccessibility="no">
                         <BackendIcon backend={row.backend} color={backendRowIconColor(row, styles, theme)} size={14} />
                       </View>
                       <Text style={styles.strong} numberOfLines={1}>{row.label}</Text>
+                      {row.experimental ? <Badge label={EXPERIMENTAL_TAG} size="xs" styles={styles} /> : null}
                       {row.version ? <Text style={styles.muted} numberOfLines={1}>{row.version}</Text> : null}
                     </View>
                     <Badge label={row.statusLabel} tone={row.tone} dot size="xs" styles={styles} />

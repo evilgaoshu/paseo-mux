@@ -319,9 +319,9 @@ describe("describeBackends", () => {
         tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
       }),
     ).toEqual([
-      "Backend mode: Auto (herdr-core + Rex + tmux)",
+      "Backend mode: Auto (herdr-core + Rex (Experimental) + tmux)",
       "herdr-core: connected (0.2.0) · 7 terminals (+17 remote)",
-      "Rex: connected (1.0.0) · 2 sessions (+3 remote)",
+      "Rex (Experimental): connected (1.0.0) · 2 sessions (+3 remote)",
       "tmux: available (3.4) · 1 session",
     ]);
 
@@ -333,9 +333,9 @@ describe("describeBackends", () => {
         tmux: { enabled: true, available: true, version: "3.4", sessions: 0, error: null },
       }),
     ).toEqual([
-      "Backend mode: Auto (herdr-core + Rex + tmux)",
+      "Backend mode: Auto (herdr-core + Rex (Experimental) + tmux)",
       "herdr-core: connected (0.2.0) · 1 terminal",
-      "Rex: connected (1.0.0) · 1 session",
+      "Rex (Experimental): connected (1.0.0) · 1 session",
       "tmux: available (3.4) · 0 sessions",
     ]);
   });

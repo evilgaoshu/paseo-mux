@@ -2,7 +2,7 @@
 
 paseo-mux is a Paseo plugin that shows Claude Code, Codex, Antigravity (`agy`) and Pi sessions running in herdr-core, Rex and tmux panes as Paseo chats. It types into live terminals, so a wrong write can run a command in someone's shell or approve something they did not.
 
-All code, tests and `package.json` are under `plugin/`; run every npm command there. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing `server/`: it has the module map, turn lifecycle and delivery codes. Paths below are relative to `plugin/`, except `docs/`, `.github/` and `README*`.
+All code, tests and `package.json` are under `plugin/`; run every npm command there. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing `server/`: it has the module map, turn lifecycle and delivery codes. For incident triage and debugging decision trees, see [docs/RUNBOOK.md](docs/RUNBOOK.md). Paths below are relative to `plugin/`, except `docs/`, `.github/` and `README*`.
 
 ## Commands
 
@@ -74,7 +74,7 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 
 - `server/harness/pi/companion-source.ts` is generated. Edit `harness-extension/pi.ts`, then run `npm run sync:companion-source` (`test/pi-companion-install.test.ts` fails until you do).
 - `server/plugin-version.ts` must match `version` in `package.json` (`test/diagnostics.test.ts`).
-- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) quotes user-facing messages, and `README.zh-CN.md` mirrors `README.md`. Update them together; no test checks either.
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) quotes user-facing messages (`test/troubleshooting-copy.test.ts` verifies quoted messages, Settings breadcrumbs, UI labels and internal anchors against shipped sources). `README.zh-CN.md` mirrors `README.md`; update them together (no test checks README parity).
 
 ## Commits and PRs
 

@@ -13,7 +13,7 @@ import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
 import { type AgentInfo, type IntegrationInfo, IntegrationListResultSchema, type PaneProcessInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import { mergeIntegrations, type PaneBackendClient } from "./backend/composite.js";
 import { bothSucceeded } from "./rpc-backend.js";
-import { livePaneIdentities } from "./finished-unseen.js";
+import { livePaneIdentities } from "./finished-unseen-identity.js";
 import { cacheInfo } from "./activity.js";
 import { summarizePendingDecision } from "./approvals-summary.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";

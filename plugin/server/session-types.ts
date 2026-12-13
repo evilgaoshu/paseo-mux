@@ -1,0 +1,228 @@
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import type { HarnessAdapter, HarnessHostContext, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
+import type { AgentInfo, AgentStatus, PaneProcessInfo } from "./backend/protocol.js";
+import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
+import type { Binding } from "./binding.js";
+import type { TimelineState } from "./timeline.js";
+import type { TurnTracker } from "./turns.js";
+import type { LaunchResult } from "./launch.js";
+import { supportsConfigure, type ModelCache } from "./config.js";
+import { supportsApprovals } from "./approvals.js";
+import type { PaseoSessionApi } from "./host.js";
+import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
+import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
+import { remoteHostOf } from "../shared/remote.js";
+import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { PendingSteerStore } from "./pending-steers.js";
+import type { SubmittedPrompt } from "./submitted-prompt.js";
+
+export interface SessionDeps {
+  adapter: HarnessAdapter;
+  listAgents(signal?: AbortSignal, terminalId?: string): Promise<AgentInfo[]>;
+  request: BackendRequestFn;
+  /** Backend capabilities for this session's pane(s). Absent on legacy/minimal test harnesses (fail-closed for remote panes). */
+  capabilities?: (paneId?: string) => BackendCapabilities;
+  subscribe(subscriptions: SubscriptionDescriptor[], options?: { signal?: AbortSignal }): Promise<BackendSubscription>;
+  emit(event: ProviderEvent): void;
+  /** Claim a validated terminal, releasing the previous terminal after a move. */
+  claimPane?: (terminalId: string) => boolean;
+  /**
+   * New-work routing: whether the backend `agent` kind `kind` routes to this session's adapter (`resolver.select(kind) === adapter`).
+   * Checked on the first validation of a binding (no occupant yet), so a pane detected as a specific kind
+   * after it was listed is not driven by the fallback adapter. Absent = not checked.
+   */
+  routesNewWork?: (kind: string | null | undefined) => boolean;
+  /** Create path: launch a new agent. Absent when the provider cannot create agents. */
+  launch?(config: ProviderSessionConfig, signal: AbortSignal): Promise<LaunchResult>;
+  /** Install-wide model list shared by every session of the provider (catalog source). */
+  modelCache?: ModelCache;
+  /** Bind path: fallback wait before re-sending history if the client never calls `flushHistory` (default {@link BIND_HISTORY_FALLBACK_MS}). */
+  bindHistoryDelayMs?: number;
+  /** Paseo API handle captured from a lifecycle hook, once one has fired. */
+  getPaseo?: () => PaseoSessionApi | null;
+  /** Shared finished-unseen state store (cleared on create/bind/prompt/turn-start; updated on turn completion). */
+  finishedUnseen?: FinishedUnseenStore;
+  /** Shared live pending-steer state store keyed by Paseo `agentId`. */
+  pendingSteers?: PendingSteerStore;
+  /** Tests: override idle grace window before expiring unmatched pending steers (default `PENDING_STEER_IDLE_EXPIRE_MS`). */
+  pendingSteerIdleExpireMs?: number;
+  /** Tests: shorten the transcript-mode idle-settle safety valve (default 3000ms). */
+  transcriptIdleSettleMs?: number;
+  /** Tests: first retry delay of a failed or deferred `agent.metadata.mux` write (default 1000ms, doubling). */
+  metadataRetryBaseMs?: number;
+  /** Tests: override settle delay after bracketed-paste image delivery (default 150ms / 120ms). */
+  imagePasteSettleMs?: number;
+  /** Tests: override settle delay between pasting prompt text and verifying the screen before Enter (default 120ms). */
+  promptSettleMs?: number;
+  /** Capabilities negotiated on the provider connection (gates optional Paseo 0.19+ events like `session.metrics`). */
+  negotiatedCapabilities?: readonly string[];
+  /** Collapse consecutive thinking and exploratory/command tool calls into compact plugin activity groups (default `true`). */
+  compactTimeline?: boolean;
+  /** Tests: replaces the real timer between approval polls. Must resolve on abort. */
+  approvalSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Optional callback fired when a session's pending approval/question card state changes. */
+  onApprovalChange?: () => void;
+  /** Tests: override how long a disconnect must persist before emitting a warning notice (default 5000ms). */
+  connectivityNoticeDelayMs?: number;
+  /** Tests: override minimum cooldown between repeated disconnect notices (default 5m). */
+  connectivityNoticeCooldownMs?: number;
+  /** Tests: override max cached prompt results per session (default {@link MAX_PROMPT_RESULT_CACHE}). */
+  promptResultCacheSize?: number;
+  /** Tests: override how long Stop watches a non-nativeInterrupt backend before emitting `still_working` (default 3000ms). */
+  interruptConfirmMs?: number;
+  /** Tests: override poll cadence while watching a non-nativeInterrupt Stop (default 500ms). */
+  interruptPollMs?: number;
+  /** Tests: clock for the passive quota read throttle (default `Date.now`). */
+  now?: () => number;
+  /** Optional daemon host paths/env forwarded to local adapter helpers (defaults to `os.homedir()` / `process.env`). */
+  host?: HarnessHostContext;
+}
+
+/**
+ * Paseo subscribes to a created session only after registering it, and drops rows emitted before that
+ * (plugin-provider.ts:1116, agent-manager.ts:1320). The client calls `mux.chat.ready` once its create
+ * resolves (so Paseo is listening), which flushes; this fallback covers a client that never does.
+ */
+export const BIND_HISTORY_FALLBACK_MS = 5000;
+
+/** An accepted mid-turn steer; its `text` is the full label, never the truncated wire preview. */
+export interface PendingSteer extends SubmittedPrompt {
+  /** Stable wire item id (`clientMessageId`, or a generated UUID if blank). */
+  id: string;
+  /** ISO-8601 timestamp recorded when the steer was accepted. */
+  queuedAt: string;
+  /** Epoch ms when the session was first observed idle/done with no active turn while still unmatched. */
+  idleSince: number | null;
+}
+
+/** Placeholder binding for a session whose agent is still being launched. */
+export function pendingBinding(adapter: HarnessAdapter, cwd: string): Binding {
+  return { harness: adapter.id, terminalId: "", agentName: null, sessionRef: null, cwd, submittedMessages: {} };
+}
+
+/** One owner for control and observation. Helpers hold only scheduling resources. */
+export interface SessionState {
+  binding: Binding;
+  paneId: string | null;
+  /** Foreground process of the pane as last validated; the pane half of an adapter's input target. */
+  process: PaneProcessInfo | null;
+  reader: TranscriptReader | null;
+  timeline: TimelineState;
+  snapshot: TranscriptSnapshot | null;
+  outcome: "active" | "readonly";
+  connected: boolean;
+  status: AgentStatus;
+  generation: number;
+  admitting: boolean;
+  pending: SubmittedPrompt | null;
+  /** Accepted mid-turn steers awaiting transcript echo correlation to prevent duplicate user bubbles. */
+  pendingSteers: PendingSteer[];
+  turnBaselineEndId: string | null;
+  /** The backend reported `working`/`blocked` while the current Paseo turn was open. */
+  workingSeen: boolean;
+  /**
+   * Set when the transcript ended a Paseo turn before the backend ever reported it working (a Stop that aborts the turn
+   * within milliseconds). The backend's late `working` for that finished turn must not open a new turn: its end is already
+   * consumed, so a phantom turn could never end.
+   */
+  staleWorking: { endId: string | undefined; echoed: boolean } | null;
+  tracker: TurnTracker;
+}
+
+const CAPABILITIES = ["prompt.message", "prompt.image", "request.cancel", "session.can_stop_runtime", "session.list", "session.metrics", "session.persistence", "timeline.plugin"] as const;
+
+/** Capabilities a session of this adapter supports; provider-level negotiation uses the same list. */
+export function capabilitiesFor(adapter: HarnessAdapter): readonly string[] {
+  return [
+    ...CAPABILITIES,
+    ...(adapter.supportsSteer ? ["prompt.steer"] : []),
+    ...(typeof adapter.listCommands === "function" ? ["prompt.command"] : []),
+    ...(supportsConfigure(adapter) ? ["session.configure"] : []),
+    ...(supportsApprovals(adapter) ? ["permission"] : []),
+  ];
+}
+
+export function backendOfTerminalId(terminalId: string): MuxAgentMetadata["backend"] | null {
+  if (isHerdrCoreBackendId(terminalId)) return "herdr-core";
+  if (isRexBackendId(terminalId)) return "rex";
+  if (isTmuxBackendId(terminalId)) return "tmux";
+  return null;
+}
+
+/**
+ * Pure builder for the `agent.metadata.mux` payload mirrored onto a Paseo agent.
+ * Intentionally excludes live polled runtime state (`inputReady`, working/idle, `canSteer`, `canRestart`).
+ * Optional `canConfigureModel` records whether this validated session supports live model/thinking switching
+ * from Paseo (fixed for the lifetime of a validated active session; flips to `false` on freeze).
+ * Returns `null` when `binding.terminalId` does not carry a recognized backend prefix.
+ */
+export function buildMuxAgentMetadata(
+  binding: Pick<Binding, "harness" | "terminalId" | "sessionRef">,
+  pane: Pick<AgentInfo, "pane_id" | "workspace_id"> | null,
+  outcome: MuxAgentMetadata["outcome"],
+  options?: { canConfigureModel?: boolean },
+): MuxAgentMetadata | null {
+  const backend = backendOfTerminalId(binding.terminalId);
+  if (!backend) return null;
+  return {
+    version: MUX_METADATA_VERSION,
+    backend,
+    terminalId: binding.terminalId,
+    paneId: pane?.pane_id || null,
+    workspaceId: pane?.workspace_id || null,
+    harness: binding.harness,
+    outcome,
+    sessionRef: binding.sessionRef ? { kind: binding.sessionRef.kind, value: binding.sessionRef.value } : null,
+    ...(typeof options?.canConfigureModel === "boolean" ? { canConfigureModel: options.canConfigureModel } : {}),
+  };
+}
+
+export function originOptionValue(params: {
+  terminalId: string;
+  paneId: string | null;
+  paseoAgentId: string | null;
+  outcome: SessionState["outcome"];
+  adapter: Pick<HarnessAdapter, "launch">;
+}): { terminalId: string; paneId?: string; agentId: string } | null {
+  if (
+    !params.paseoAgentId ||
+    !params.adapter.launch ||
+    params.outcome !== "active" ||
+    !params.terminalId ||
+    remoteHostOf(params.terminalId) !== null
+  ) {
+    return null;
+  }
+  return {
+    terminalId: params.terminalId,
+    ...(params.paneId ? { paneId: params.paneId } : {}),
+    agentId: params.paseoAgentId,
+  };
+}
+
+/**
+ * True only when this validated session can live-switch model/thinking from Paseo:
+ * active session, adapter implements `configure` + `readConfig`, local pane, and non-degraded control channel.
+ */
+export function canConfigureModel(params: {
+  binding: Pick<Binding, "terminalId" | "occupant">;
+  paneId: string | null;
+  outcome: SessionState["outcome"];
+  adapter: HarnessAdapter;
+  degraded: boolean;
+}): boolean {
+  const { binding, outcome } = params;
+  const occupant = binding.occupant;
+  return (
+    outcome === "active" &&
+    supportsConfigure(params.adapter) &&
+    Boolean(occupant) &&
+    !params.degraded &&
+    !occupant!.instanceId.startsWith("backend:") &&
+    remoteHostOf(binding.terminalId) === null &&
+    (!params.paneId || remoteHostOf(params.paneId) === null)
+  );
+}
+
+export function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }

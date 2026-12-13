@@ -10,13 +10,13 @@ import {
 import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
 import { classifyPromptDelivery } from "../prompt.js";
+import { parseInputBox } from "./prompt-guard-parsers.js";
+import { verifyPastedInput } from "./prompt-guard-verify.js";
 import {
   checkLexicalPromptHazard,
   formatLexicalRejection,
   formatPreSendRejection,
   formatWrittenNotSubmitted,
-  parseInputBox,
-  verifyPastedInput,
   type GuardedPromptHarnessId,
   type ParsedInputBox,
 } from "./prompt-guards.js";

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { MuxHarnessSession, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import type { SessionDeps } from "../server/session-types.js";
 import { bindingOf } from "../server/binding.js";
 import { SocketBackendClient } from "./support/socket-backend-client.js";
 import type { BackendSubscription, SubscriptionEventEnvelope } from "../server/backend/types.js";

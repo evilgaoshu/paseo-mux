@@ -5,7 +5,8 @@ import type { PaneBackendClient } from "../server/backend/composite.js";
 import { AgentInfoSchema, PaneInfoSchema, type AgentInfo, type AgentStatus, type PaneInfo } from "../server/backend/protocol.js";
 import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { persistenceOf } from "../server/binding.js";
-import { DEFAULT_VIEWER_LEASE_TTL_MS, FinishedUnseenStore } from "../server/finished-unseen.js";
+import { FinishedUnseenStore } from "../server/finished-unseen.js";
+import { DEFAULT_VIEWER_LEASE_TTL_MS } from "../server/finished-unseen-identity.js";
 import {
   DEFAULT_MAX_OVERVIEW_BUILD_FAILURES,
   DEFAULT_OVERVIEW_PUSH_COALESCE_MS,

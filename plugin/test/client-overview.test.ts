@@ -1501,7 +1501,7 @@ describe("MuxOverviewScreen virtualized list", () => {
 
     const cases: Array<{ backend: "herdr-core" | "rex" | "tmux"; workspaceId: string; terminalId: string; label: string }> = [
       { backend: "herdr-core", workspaceId: "hc:ws:1", terminalId: "hc:t1", label: "herdr-core" },
-      { backend: "rex", workspaceId: "rex:ws:1", terminalId: "rex:t1", label: "Rex" },
+      { backend: "rex", workspaceId: "rex:ws:1", terminalId: "rex:t1", label: "Rex (Experimental)" },
       { backend: "tmux", workspaceId: "tmux:ws:1", terminalId: "tmux:%1", label: "tmux" },
     ];
     for (const c of cases) {
@@ -2187,14 +2187,75 @@ describe("MuxOverviewScreen virtualized list", () => {
     });
 
     const header = collectElements(tree, (el) => el.props?.accessibilityRole === "header")[0]!;
-    expect(header.props?.accessibilityLabel).toBe("my-awesome-project, herdr-core, Rex, tmux");
+    expect(header.props?.accessibilityLabel).toBe("my-awesome-project, herdr-core, Rex (Experimental), tmux");
     expect(header.props?.style).toBe(realCompactStyles.headerTitleRow);
 
     const badges = collectElements(header, (el) => el.type === Badge);
-    expect(badges.map((b) => b.props?.label)).toEqual(["herdr-core", "Rex", "tmux"]);
+    expect(badges.map((b) => b.props?.label)).toEqual(["herdr-core", "Rex (Experimental)", "tmux"]);
     for (const badge of badges) {
       expect(badge.props?.style).not.toEqual(expect.objectContaining({ flexShrink: 0 }));
     }
+  });
+
+  it("renders a compact Experimental badge on Agent-grouped Generic section headers and avoids duplicating it on rows", async () => {
+    const wsModPath = "../client/ui/workspace-section.js";
+    const { WorkspaceSection: RealWorkspaceSection } = (await vi.importActual(wsModPath)) as {
+      WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
+    };
+    const workspaces: OverviewWorkspace[] = [
+      {
+        workspaceId: "tmux:ws:1",
+        number: 1,
+        label: "repo",
+        focused: true,
+        cwd: "/repo",
+        status: "idle",
+        backend: "tmux",
+        tabs: [
+          {
+            tabId: "t1",
+            number: 1,
+            label: "opencode",
+            focused: true,
+            status: "idle",
+            agents: [
+              piAgent("tmux:%1", {
+                backend: "tmux",
+                kind: "opencode",
+                harness: "Generic",
+                provider: "mux-generic",
+                title: "OpenCode task",
+              }),
+            ],
+          },
+        ],
+      },
+    ];
+    const section = paneSections(workspaces, "all", "", "all", "all", { by: "agent" })[0]!;
+    expect(section.agentBadge?.experimental).toBe(true);
+
+    const tree = RealWorkspaceSection.type({
+      section,
+      skewMs: 0,
+      multiHost: false,
+      multiBackend: false,
+      canEnablePiInput: false,
+      compact: true,
+      theme,
+      styles: new Proxy({}, { get: () => ({}) }),
+      navigation: {},
+      onChanged: vi.fn(),
+      onMore: vi.fn(),
+      onNew: vi.fn(),
+    });
+
+    const header = collectElements(tree, (el) => el.props?.accessibilityRole === "header")[0]!;
+    expect(header.props?.accessibilityLabel).toBe("opencode, Experimental");
+    const headerBadges = collectElements(header, (el) => el.type === Badge);
+    expect(headerBadges.map((b) => [b.props?.label, b.props?.size])).toEqual([["Experimental", "xs"]]);
+    const rows = collectElements(tree, (el) => el.type === PaneRow);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.props?.hideRowExperimental).toBe(true);
   });
 
   it("renders blocked banner variants for 1, 2–3, and >3 blocked agents and opens the exact target without sending keys", async () => {

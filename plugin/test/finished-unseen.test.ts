@@ -3,14 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
+import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import {
   DEFAULT_VIEWER_LEASE_TTL_MS,
-  FinishedUnseenStore,
   livePaneIdentities,
   PLAIN_PANE_VIEWER_GRACE_MS,
   paneSessionKey,
   VIEWER_SEQ_RETENTION_MS,
-} from "../server/finished-unseen.js";
+} from "../server/finished-unseen-identity.js";
 import { AgentInfoSchema, PaneInfoSchema, type AgentInfo, type AgentSessionRef, type AgentStatus, type PaneInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import { MuxHarnessSession } from "../server/session.js";
