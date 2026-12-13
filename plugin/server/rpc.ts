@@ -17,6 +17,7 @@ import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "./rpc-pane-see
 import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersSuggestRpc, registerPaneCloseRpc, registerPaneCreateRpc, registerWorkspaceCreateRpc } from "./rpc-panes.js";
 import { createStatusProbes } from "./rpc-probes.js";
 import { registerCompanionRpc, registerQuotaRefreshRpcs } from "./rpc-quota.js";
+import { registerHooksRpc } from "./rpc-hooks.js";
 import { createReconnector, registerChatReadyRpc, registerChatReconnectRpc } from "./rpc-reconnect.js";
 import { createStatePoller } from "./rpc-state-poll.js";
 import { checkDirectory } from "./rpc-support.js";
@@ -154,6 +155,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerPaneCloseRpc(server, ctx);
   registerCompanionRpc(server, ctx);
   registerQuotaRefreshRpcs(server, ctx);
+  registerHooksRpc(server, ctx);
 
   server.handle(muxPendingSteersRpc, async ({ agentId }) => ctx.pendingSteers.get(agentId));
   server.handle(muxPendingSteersSub, ({ agentId }, context) => {

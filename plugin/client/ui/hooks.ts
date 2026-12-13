@@ -5,7 +5,9 @@ import * as reactQuery from "@tanstack/react-query";
 import {
   muxCompanionRpc,
   muxFoldersSuggestRpc,
+  muxHooksRpc,
   muxOverviewRpc,
+  type MuxHooksOutput,
   type OverviewAgent,
 } from "../../shared/rpc.js";
 import { openMuxTerminal, type ResolveHome } from "../actions.js";
@@ -459,6 +461,55 @@ export function useInstallCompanion() {
         toast.show(`Companion installed, but auto-reload didn't complete${reason} — run /reload in Pi.`, { variant: "warning" });
       } else {
         toast.show("Companion installed. Run /reload in Pi agents, or restart them from ⋯.", { variant: "success" });
+      }
+    },
+    onError: (error) => toast.error(errorMessage(error)),
+  });
+}
+
+export const SESSION_HOOKS_QUERY_KEY = ["mux", "session-hooks"] as const;
+const DIAGNOSTICS_QUERY_KEY = ["mux", "diagnostics"] as const;
+
+export type SessionHooksMutationInput = {
+  action: "install" | "remove";
+  targets?: string[];
+};
+
+/** Read-only status of optional session hooks across all supported agents. Never writes to disk. */
+export function useSessionHooksStatus(enabled = true) {
+  const fetchHooks = useRpc(muxHooksRpc);
+  return useQuery({
+    queryKey: SESSION_HOOKS_QUERY_KEY,
+    enabled,
+    queryFn: () => fetchHooks({ action: "status" }),
+  });
+}
+
+/**
+ * Installs, updates, or removes optional session hooks only after explicit user confirmation.
+ * Updates and invalidates session-hook, overview, and diagnostics queries and surfaces a summary toast.
+ */
+export function useSessionHooksAction() {
+  const run = useRpc(muxHooksRpc);
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  return useMutation({
+    mutationFn: (input: SessionHooksMutationInput) => run(input),
+    onSuccess: (result: MuxHooksOutput) => {
+      const client = queryClient as { setQueryData?: (key: readonly unknown[], value: unknown) => unknown };
+      client.setQueryData?.(SESSION_HOOKS_QUERY_KEY, result);
+      void queryClient.invalidateQueries({ queryKey: SESSION_HOOKS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: OVERVIEW_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: DIAGNOSTICS_QUERY_KEY });
+      if (!result.ok) {
+        toast.error(result.summary || "Session hook update completed with errors.");
+        return;
+      }
+      const hasSkipped = result.results.some((entry) => entry.outcome === "skipped");
+      if (hasSkipped || result.notices.length > 0) {
+        toast.show(result.summary, { variant: "warning" });
+      } else {
+        toast.show(result.summary, { variant: "success" });
       }
     },
     onError: (error) => toast.error(errorMessage(error)),

@@ -40,6 +40,7 @@ let mockOverviewState: {
 };
 
 let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn> };
+const mockSessionHooksStatus: { data?: Record<string, unknown>; error?: unknown } = { data: undefined, error: null };
 let mockRemoteHostsState: TestRemoteHostsState;
 const mockCopyText = vi.fn();
 const mockDisableUsageGuardRpc = vi.fn<(input: unknown) => Promise<unknown>>();
@@ -145,6 +146,7 @@ vi.mock("../client/ui/hooks.js", () => ({
   useOverview: () => mockOverviewState,
   useRemoteHosts: (workspaces: unknown, currentServerId?: string | null, hostFilter?: string, backendFilter?: string) =>
     useRemoteHostsSpy(workspaces, currentServerId, hostFilter, backendFilter),
+  useSessionHooksStatus: () => mockSessionHooksStatus,
   useTick: useTickSpy,
 }));
 
@@ -180,6 +182,7 @@ const WorkspaceSection = () => null;
 const PaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
+const HooksSheet = () => null;
 const FilterSheet = () => null;
 const SortSheet = () => null;
 const RemoteHostAliasSheet = () => null;
@@ -192,6 +195,7 @@ vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ PaneSheet }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
+vi.mock("../client/ui/hooks-sheet.js", () => ({ HooksSheet }));
 vi.mock("../client/ui/filter-sheet.js", () => ({ FilterSheet }));
 vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet }));
 vi.mock("../client/ui/remote-host-alias-picker.js", () => ({ RemoteHostAliasSheet }));
