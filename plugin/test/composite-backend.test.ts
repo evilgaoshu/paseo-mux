@@ -303,6 +303,203 @@ describe("CompositeBackendClient", () => {
     expect(muxSettings.schema.parse({}).backendMode).toBe("auto");
     expect(muxSettings.schema.parse({}).rexBin).toBe("");
   });
+
+  it("routes prefixed tab.list and pane.list strictly to the owning backend (hc:, rex:, tmux:, remote machine IDs) (#327)", async () => {
+    const hcCalls: Array<{ method: string; params?: object }> = [];
+    const rexCalls: Array<{ method: string; params?: object }> = [];
+    const tmuxCalls: Array<{ method: string; params?: object }> = [];
+    const clearCalls = () => {
+      hcCalls.length = 0;
+      rexCalls.length = 0;
+      tmuxCalls.length = 0;
+    };
+
+    const hcTab = { tab_id: "hc:tab:default:1", workspace_id: "hc:ws:default", number: 1, label: "hc", focused: true, agent_status: "idle" as const };
+    const hcRemoteTab = { tab_id: "hc:homelab/tab:default:1", workspace_id: "hc:homelab/ws:default", number: 2, label: "remote", focused: false, agent_status: "idle" as const };
+    const rexTab = { tab_id: "rex:window:w1", workspace_id: "rex:session:s1", number: 1, label: "rex", focused: false, agent_status: "idle" as const };
+    const tmuxTab = { tab_id: "tmux:tab:@0", workspace_id: "tmux:ws:$0", number: 0, label: "tmux", focused: false, agent_status: "idle" as const };
+
+    const hcPane = samplePane("hc:t1", "hc:t1", "hc:ws:default", "hc:tab:default:1", "/work/hc", "claude");
+    const hcRemotePane = samplePane("hc:homelab/t2", "hc:homelab/t2", "hc:homelab/ws:default", "hc:homelab/tab:default:1", "/work/remote", "codex");
+    const rexPane = samplePane("rex:block:b1", "rex:block:b1", "rex:session:s1", "rex:window:w1", "/work/rex", "pi");
+    const tmuxPane = samplePane("tmux:%1", "tmux:%1", "tmux:ws:$0", "tmux:tab:@0", "/work/tmux", "claude");
+
+    // Each backend mirrors real dispatchBackendRequest behavior: ignores foreign workspace_id/tab_id
+    // and returns all of its own tabs/panes, so fan-out would visibly leak foreign rows.
+    const composite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({
+        request: async (method, params) => {
+          hcCalls.push({ method, params });
+          if (method === "tab.list") return { type: "tab_list", tabs: [hcTab, hcRemoteTab] };
+          if (method === "pane.list") return { type: "pane_list", panes: [hcPane, hcRemotePane] };
+          if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: String((params as { pane_id: string }).pane_id), shell_pid: 100, foreground_process_group_id: 101, tty: "/dev/pts/1", foreground_processes: [] } };
+          throw new Error(`unexpected hc ${method}`);
+        },
+      }),
+      rex: mockBackend({
+        request: async (method, params) => {
+          rexCalls.push({ method, params });
+          if (method === "tab.list") return { type: "tab_list", tabs: [rexTab] };
+          if (method === "pane.list") return { type: "pane_list", panes: [rexPane] };
+          if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: String((params as { pane_id: string }).pane_id), shell_pid: 200, foreground_process_group_id: 201, tty: "/dev/pts/2", foreground_processes: [] } };
+          throw new Error(`unexpected rex ${method}`);
+        },
+      }),
+      tmux: mockBackend({
+        request: async (method, params) => {
+          tmuxCalls.push({ method, params });
+          if (method === "tab.list") return { type: "tab_list", tabs: [tmuxTab] };
+          if (method === "pane.list") return { type: "pane_list", panes: [tmuxPane] };
+          if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: String((params as { pane_id: string }).pane_id), shell_pid: 300, foreground_process_group_id: 301, tty: "/dev/pts/3", foreground_processes: [] } };
+          throw new Error(`unexpected tmux ${method}`);
+        },
+      }),
+    });
+
+    // 1. Prefixed tab.list routes only to the owning backend for all three prefixes + remote IDs.
+    const hcTabs = await composite.request("tab.list", { workspace_id: "hc:ws:default" });
+    expect(hcTabs.tabs.map((t) => t.tab_id)).toEqual(["hc:tab:default:1", "hc:homelab/tab:default:1"]);
+    expect(hcCalls).toEqual([{ method: "tab.list", params: { workspace_id: "hc:ws:default" } }]);
+    expect(rexCalls).toEqual([]);
+    expect(tmuxCalls).toEqual([]);
+
+    clearCalls();
+    const hcRemoteTabs = await composite.request("tab.list", { workspace_id: "hc:homelab/ws:default" });
+    expect(hcRemoteTabs.tabs.map((t) => t.tab_id)).toEqual(["hc:tab:default:1", "hc:homelab/tab:default:1"]);
+    expect(hcCalls).toEqual([{ method: "tab.list", params: { workspace_id: "hc:homelab/ws:default" } }]);
+    expect(rexCalls).toEqual([]);
+    expect(tmuxCalls).toEqual([]);
+
+    clearCalls();
+    const rexTabs = await composite.request("tab.list", { workspace_id: "rex:session:s1" });
+    expect(rexTabs.tabs.map((t) => t.tab_id)).toEqual(["rex:window:w1"]);
+    expect(rexCalls).toEqual([{ method: "tab.list", params: { workspace_id: "rex:session:s1" } }]);
+    expect(hcCalls).toEqual([]);
+    expect(tmuxCalls).toEqual([]);
+
+    clearCalls();
+    await composite.request("tab.list", { workspace_id: "rex:yue@100.112.26.64/session:s1" });
+    expect(rexCalls).toEqual([{ method: "tab.list", params: { workspace_id: "rex:yue@100.112.26.64/session:s1" } }]);
+    expect(hcCalls).toEqual([]);
+    expect(tmuxCalls).toEqual([]);
+
+    clearCalls();
+    const tmuxTabs = await composite.request("tab.list", { workspace_id: "tmux:ws:$0" });
+    expect(tmuxTabs.tabs.map((t) => t.tab_id)).toEqual(["tmux:tab:@0"]);
+    expect(tmuxCalls).toEqual([{ method: "tab.list", params: { workspace_id: "tmux:ws:$0" } }]);
+    expect(hcCalls).toEqual([]);
+    expect(rexCalls).toEqual([]);
+
+    // 2. Prefixed pane.list (by workspace_id, by tab_id, and remote machine IDs) routes only to the owning backend.
+    clearCalls();
+    const hcPanes = await composite.request("pane.list", { workspace_id: "hc:ws:default" });
+    expect(hcPanes.panes.map((p) => p.pane_id)).toEqual(["hc:t1", "hc:homelab/t2"]);
+    expect(hcCalls).toEqual([{ method: "pane.list", params: { workspace_id: "hc:ws:default" } }]);
+    expect(rexCalls).toEqual([]);
+    expect(tmuxCalls).toEqual([]);
+
+    clearCalls();
+    await composite.request("pane.list", { tab_id: "hc:homelab/tab:default:1", fresh: true });
+    expect(hcCalls).toEqual([{ method: "pane.list", params: { tab_id: "hc:homelab/tab:default:1", fresh: true } }]);
+    expect(rexCalls).toEqual([]);
+    expect(tmuxCalls).toEqual([]);
+
+    clearCalls();
+    const rexPanes = await composite.request("pane.list", { tab_id: "rex:window:w1" });
+    expect(rexPanes.panes.map((p) => p.pane_id)).toEqual(["rex:block:b1"]);
+    expect(rexCalls).toEqual([{ method: "pane.list", params: { tab_id: "rex:window:w1" } }]);
+    expect(hcCalls).toEqual([]);
+    expect(tmuxCalls).toEqual([]);
+
+    clearCalls();
+    const tmuxPanes = await composite.request("pane.list", { workspace_id: "tmux:ws:$0", tab_id: "tmux:tab:@0" });
+    expect(tmuxPanes.panes.map((p) => p.pane_id)).toEqual(["tmux:%1"]);
+    expect(tmuxCalls).toEqual([{ method: "pane.list", params: { workspace_id: "tmux:ws:$0", tab_id: "tmux:tab:@0" } }]);
+    expect(hcCalls).toEqual([]);
+    expect(rexCalls).toEqual([]);
+
+    // 3. listPanesWithSources honors prefixed IDs and reports only the owning backend in succeededBackends.
+    clearCalls();
+    const sourced = await composite.listPanesWithSources({ workspace_id: "tmux:ws:$0" });
+    expect(sourced.panes.map((p) => p.pane_id)).toEqual(["tmux:%1"]);
+    expect([...sourced.succeededBackends]).toEqual(["tmux"]);
+    expect(tmuxCalls).toEqual([{ method: "pane.list", params: { workspace_id: "tmux:ws:$0" } }]);
+    expect(hcCalls).toEqual([]);
+    expect(rexCalls).toEqual([]);
+
+    // 4. Unscoped and unprefixed/unknown-prefix tab.list & pane.list still fan out to all enabled backends and merge.
+    clearCalls();
+    const allTabs = await composite.request("tab.list");
+    expect(allTabs.tabs.map((t) => t.tab_id)).toEqual(["hc:tab:default:1", "hc:homelab/tab:default:1", "rex:window:w1", "tmux:tab:@0"]);
+    expect(hcCalls).toHaveLength(1);
+    expect(rexCalls).toHaveLength(1);
+    expect(tmuxCalls).toHaveLength(1);
+
+    clearCalls();
+    const unknownPrefixTabs = await composite.request("tab.list", { workspace_id: "screen:ws:1" });
+    expect(unknownPrefixTabs.tabs.map((t) => t.tab_id)).toEqual(["hc:tab:default:1", "hc:homelab/tab:default:1", "rex:window:w1", "tmux:tab:@0"]);
+    expect(hcCalls).toHaveLength(1);
+    expect(rexCalls).toHaveLength(1);
+    expect(tmuxCalls).toHaveLength(1);
+
+    clearCalls();
+    const allPanes = await composite.request("pane.list", {});
+    expect(allPanes.panes.map((p) => p.pane_id)).toEqual(["hc:t1", "hc:homelab/t2", "rex:block:b1", "tmux:%1"]);
+    expect(hcCalls.filter((c) => c.method === "pane.list")).toHaveLength(1);
+    expect(rexCalls.filter((c) => c.method === "pane.list")).toHaveLength(1);
+    expect(tmuxCalls.filter((c) => c.method === "pane.list")).toHaveLength(1);
+
+    clearCalls();
+    const unprefixedPanes = await composite.request("pane.list", { workspace_id: "plain-ws" });
+    expect(unprefixedPanes.panes.map((p) => p.pane_id)).toEqual(["hc:t1", "hc:homelab/t2", "rex:block:b1", "tmux:%1"]);
+    expect(hcCalls.filter((c) => c.method === "pane.list")).toHaveLength(1);
+    expect(rexCalls.filter((c) => c.method === "pane.list")).toHaveLength(1);
+    expect(tmuxCalls.filter((c) => c.method === "pane.list")).toHaveLength(1);
+  });
+
+  it("rejects prefixed tab.list/pane.list on disabled, unavailable, or conflicting backends without leaking other backends (#327)", async () => {
+    const tmuxHit = vi.fn(async (method: string) =>
+      method === "tab.list"
+        ? { type: "tab_list", tabs: [{ tab_id: "tmux:tab:@0", workspace_id: "tmux:ws:$0", number: 0, label: "win", focused: true, agent_status: "idle" }] }
+        : { type: "pane_list", panes: [samplePane("tmux:%1", "tmux:%1", "tmux:ws:$0", "tmux:tab:@0")] },
+    );
+
+    // 1. Disabled owning backend throws instead of returning another backend's items.
+    const tmuxOnly = createCompositeBackend({
+      mode: "tmux",
+      herdrCore: mockBackend({ request: async () => { throw new Error("must not be called"); } }),
+      rex: mockBackend({ request: async () => { throw new Error("must not be called"); } }),
+      tmux: mockBackend({ request: tmuxHit }),
+    });
+    await expect(tmuxOnly.request("tab.list", { workspace_id: "hc:ws:default" })).rejects.toThrow(/herdr-core backend is disabled/);
+    await expect(tmuxOnly.request("pane.list", { tab_id: "rex:window:w1" })).rejects.toThrow(/rex backend is disabled/i);
+    await expect(tmuxOnly.listPanesWithSources({ workspace_id: "hc:homelab/ws:default" })).rejects.toThrow(/herdr-core backend is disabled/);
+    expect(tmuxHit).not.toHaveBeenCalled();
+
+    // 2. Unavailable/failing owning backend propagates its error strictly (never masked by healthy siblings).
+    const autoComposite = createCompositeBackend({
+      mode: "auto",
+      herdrCore: mockBackend({ request: async () => { throw new Error("herdr-core socket timeout"); } }),
+      rex: mockBackend({ request: async () => { throw new Error("rex unavailable"); } }),
+      tmux: mockBackend({ request: tmuxHit }),
+    });
+    await expect(autoComposite.request("tab.list", { workspace_id: "hc:homelab/ws:default" })).rejects.toThrow("herdr-core socket timeout");
+    await expect(autoComposite.request("pane.list", { workspace_id: "rex:session:s1" })).rejects.toThrow("rex unavailable");
+    expect(tmuxHit).not.toHaveBeenCalled();
+
+    // 3. Conflicting backend prefixes or conflicting backend + ID prefix reject without touching any backend.
+    await expect(
+      autoComposite.request("pane.list", { workspace_id: "hc:ws:default", tab_id: "tmux:tab:@0" }),
+    ).rejects.toThrow(/Conflicting backend prefixes/i);
+    await expect(
+      autoComposite.request("pane.list", { backend: "tmux", workspace_id: "hc:ws:default" }),
+    ).rejects.toThrow(/conflicts with requested backend tmux/i);
+    await expect(
+      autoComposite.listPanesWithSources({ backend: "tmux", tab_id: "rex:window:w1" }),
+    ).rejects.toThrow(/conflicts with requested backend tmux/i);
+    expect(tmuxHit).not.toHaveBeenCalled();
+  });
 });
 
 describe("tri-backend RPC overview, diagnostics, and client helpers", () => {

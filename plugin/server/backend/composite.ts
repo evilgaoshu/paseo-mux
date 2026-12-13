@@ -11,6 +11,7 @@ import type { BackendSubscription, ReconnectOptions, RequestOptions, Subscriptio
 import {
   GuardedSendKeysResultSchema,
   IntegrationListResultSchema,
+  PaneListResultSchema,
   PingResultSchema,
   type AgentInfo,
   type GuardedSendKeysResult,
@@ -103,6 +104,30 @@ function targetIdsOf(params: Record<string, unknown> | undefined): string[] {
   return ids;
 }
 
+/** Resolve the single owning backend slot for prefixed IDs in RPC params, throwing on conflicting prefixes. */
+function ownerOfTargetIds(ids: readonly string[]): BackendSlot | null {
+  let owner: BackendSlot | null = null;
+  for (const id of ids) {
+    const kind = backendKindOfBackendId(id);
+    if (!kind) continue;
+    if (owner !== null && owner !== kind) {
+      throw new Error(`Conflicting backend prefixes in request parameters: ${owner} vs ${kind}`);
+    }
+    owner = kind;
+  }
+  return owner;
+}
+
+/** Validate and extract an explicit `backend` selector from RPC params, if provided. */
+function explicitBackendOf(rawParams: Record<string, unknown> | undefined): BackendSlot | null {
+  if (!rawParams || !("backend" in rawParams) || rawParams.backend === undefined) return null;
+  const targetBackend = rawParams.backend;
+  if (targetBackend !== "herdr-core" && targetBackend !== "rex" && targetBackend !== "tmux") {
+    throw new Error(`Unknown terminal backend: ${String(targetBackend)}`);
+  }
+  return targetBackend;
+}
+
 export interface CompositeBackendOptions {
   mode: BackendMode;
   herdrCore?: PaneBackendClient | null;
@@ -180,7 +205,9 @@ function defaultCapabilitiesForSlot(slot: BackendSlot, paneId?: string): Backend
  * Multi-backend composite client running **herdr-core + Rex + tmux simultaneously** under
  * `backendMode: "auto"` (or restricted to `"herdr-core"` / `"rex"` / `"tmux"`).
  *
- * - List methods fan out to all enabled backends and merge results with graceful partial availability.
+ * - Unscoped list methods fan out to all enabled backends and merge results with graceful partial
+ *   availability; prefixed `tab.list` / `pane.list` route strictly to the owning backend, and
+ *   prefixed `agent.list` queries the owning backend strictly with higher-priority dedup.
  * - Duplicate live processes (`host + pid + non-null tty`) deduplicate with priority
  *   `herdr-core` > `rex` > `tmux`.
  * - Targeted methods route by ID prefix (`hc:` -> herdr-core, `rex:` -> Rex, `tmux:` -> tmux).
@@ -327,6 +354,25 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     params?: BackendParams["pane.list"],
     reqOptions?: RequestOptions,
   ): Promise<{ panes: PaneInfo[]; succeededBackends: ReadonlySet<BackendSlot> }> {
+    const rawParams = params as Record<string, unknown> | undefined;
+    const idOwner = ownerOfTargetIds(targetIdsOf(rawParams));
+    const explicitBackend = explicitBackendOf(rawParams);
+    if (explicitBackend && idOwner !== null && idOwner !== explicitBackend) {
+      throw new Error(`Target ID belongs to ${idOwner}, which conflicts with requested backend ${explicitBackend}`);
+    }
+    const owner = explicitBackend ?? idOwner;
+    if (owner) {
+      let forwardParams = params;
+      if (explicitBackend && rawParams) {
+        const { backend: _stripped, ...rest } = rawParams;
+        forwardParams = rest as BackendParams["pane.list"];
+      }
+      const parsed = PaneListResultSchema.parse(
+        await requireBackend(owner).request("pane.list", forwardParams, reqOptions),
+      );
+      everAvailable.add(owner);
+      return { panes: parsed.panes, succeededBackends: new Set<BackendSlot>([owner]) };
+    }
     const { value, succeededBackends } = await requestListWithSources("pane.list", params, reqOptions);
     return { panes: value.panes, succeededBackends };
   }
@@ -387,38 +433,26 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
   ): Promise<BackendResults[M]> {
     if (method === "ping") return (await ping(reqOptions)) as BackendResults[M];
     const rawParams = params as Record<string, unknown> | undefined;
-    if (rawParams && "backend" in rawParams && rawParams.backend !== undefined) {
-      const targetBackend = rawParams.backend;
-      if (targetBackend !== "herdr-core" && targetBackend !== "rex" && targetBackend !== "tmux") {
-        throw new Error(`Unknown terminal backend: ${String(targetBackend)}`);
+    const ids = targetIdsOf(rawParams);
+    const idOwner = ownerOfTargetIds(ids);
+    const explicitBackend = explicitBackendOf(rawParams);
+    if (explicitBackend) {
+      if (idOwner !== null && idOwner !== explicitBackend) {
+        throw new Error(`Target ID belongs to ${idOwner}, which conflicts with requested backend ${explicitBackend}`);
       }
       if (method === "workspace.create" || method === "pane.list") {
-        const { backend: _stripped, ...rest } = rawParams;
-        return requireBackend(targetBackend).request(method, rest as BackendParams[M], reqOptions);
+        const { backend: _stripped, ...rest } = rawParams!;
+        return requireBackend(explicitBackend).request(method, rest as BackendParams[M], reqOptions);
       }
     }
-    const ids = targetIdsOf(rawParams);
-    if (method === "agent.list" && ids.length > 0) {
-      const owner: BackendSlot | null = ids.some(isHerdrCoreBackendId) ? "herdr-core"
-        : ids.some(isRexBackendId) ? "rex"
-        : ids.some(isTmuxBackendId) ? "tmux"
-        : null;
-      if (owner) {
-        return (await targetedCompositeAgentList(enabledBackends, owner, params as BackendParams["agent.list"], reqOptions)) as BackendResults[M];
-      }
+    if (method === "agent.list" && idOwner) {
+      return (await targetedCompositeAgentList(enabledBackends, idOwner, params as BackendParams["agent.list"], reqOptions)) as BackendResults[M];
+    }
+    if (idOwner) {
+      return requireBackend(idOwner).request(method, params, reqOptions);
     }
     if (isListMethod(method)) {
       return (await requestList(method, params as BackendParams[typeof method] | undefined, reqOptions)) as BackendResults[M];
-    }
-
-    if (ids.some(isHerdrCoreBackendId)) {
-      return requireBackend("herdr-core").request(method, params, reqOptions);
-    }
-    if (ids.some(isRexBackendId)) {
-      return requireBackend("rex").request(method, params, reqOptions);
-    }
-    if (ids.some(isTmuxBackendId)) {
-      return requireBackend("tmux").request(method, params, reqOptions);
     }
 
     const enabled = enabledBackends();
