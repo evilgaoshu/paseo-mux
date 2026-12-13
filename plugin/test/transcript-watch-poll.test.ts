@@ -25,7 +25,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 const { FileTail } = await import("../server/file-tail.js");
-const { openPiTranscript } = await import("../server/harness/pi/adapter.js");
+const { openPiTranscript } = await import("../server/harness/pi/transcript-reader.js");
 
 class FakeWatcher implements WatchHandle {
   closed = false;

@@ -1,7 +1,7 @@
 import { appendFile, mkdtemp, open, readFile, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PiTranscriptSnapshot } from "../server/harness/pi/adapter.js";
+import type { PiTranscriptSnapshot } from "../server/harness/pi/transcript-reader.js";
 
 const hashCounts = vi.hoisted(() => ({ sha256: 0 }));
 
@@ -16,7 +16,7 @@ vi.mock("node:crypto", async (importOriginal) => {
   };
 });
 
-const { openPiTranscript } = await import("../server/harness/pi/adapter.js");
+const { openPiTranscript } = await import("../server/harness/pi/transcript-reader.js");
 
 const dirs: string[] = [];
 async function sandbox() {

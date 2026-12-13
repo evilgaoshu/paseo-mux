@@ -27,7 +27,7 @@ vi.mock("../server/timeline.js", async (importOriginal) => {
 const { bindingOf } = await import("../server/binding.js");
 const { MuxHarnessSession } = await import("../server/session.js");
 const { openJsonlTranscript, parseJsonlRecords } = await import("../server/harness/jsonl-tail.js");
-const { openPiTranscript } = await import("../server/harness/pi/adapter.js");
+const { openPiTranscript } = await import("../server/harness/pi/transcript-reader.js");
 const { makeFakeAdapter } = await import("./fake-harness.js");
 
 const sessionConfig: ProviderSessionConfig = {

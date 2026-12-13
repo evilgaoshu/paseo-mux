@@ -5,7 +5,6 @@
     "client/ui/pane-sheet.tsx": 905,
     "client/ui/remote-hosts.ts": 1065,
     "client/view.ts": 1152,
-    "server/backend/composite.ts": 952,
-    "server/harness/pi/adapter.ts": 1173
+    "server/backend/composite.ts": 952
   }
 }
