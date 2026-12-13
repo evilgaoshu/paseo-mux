@@ -18,7 +18,7 @@ import type {
   HookApprovalDetailLookupResult,
   HookApprovalDetailQuery,
   TuiApprovalHookDetailSource,
-} from "../tui-approvals.js";
+} from "../tui-approval-hook.js";
 import type { HarnessHostContext } from "../types.js";
 import { claudeConfigDir, isValidClaudeSessionId, normalizeClaudeSessionPath } from "./paths.js";
 

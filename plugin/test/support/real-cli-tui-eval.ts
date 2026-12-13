@@ -14,7 +14,7 @@ import type {
   GuardedPromptHarnessId,
   PastedInputFailureReason,
 } from "../../server/harness/prompt-guards.js";
-import { parseDialog } from "../../server/harness/tui-approvals.js";
+import { parseDialog } from "../../server/harness/tui-approval-dialog.js";
 import { detectTmuxScreenStatus } from "../../server/tmux/detect.js";
 import {
   createDeterministicTuiReplayDriver,
