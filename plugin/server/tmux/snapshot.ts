@@ -15,6 +15,7 @@ import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backe
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { resolveLayeredSessionRef } from "../backend/session-ref.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
+import { createLogger, extractErrorCode } from "../log.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import type { HookStatusComparison } from "../../shared/rpc.js";
 import { isShellProcess } from "../shell.js";
@@ -35,6 +36,7 @@ import { safeRawListPanes, TMUX_ABORT_MESSAGE, type RawTmuxPane, type TmuxExecFn
 /** Default TTL (ms) for caching full `TmuxClient.snapshotState()` results and serving `pane.process_info({ cached: true })`. */
 export const DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS = 1500;
 const SNAPSHOT_PANE_CONCURRENCY = 8;
+const log = createLogger("backend");
 
 interface InspectedPane {
   raw: RawTmuxPane;
@@ -301,6 +303,11 @@ export class TmuxSnapshotStore {
       if (prevAgent !== null) {
         detectedKind = prevAgent;
         preservedUnknown = true;
+        log.debug(
+          "tmux_pane_stale_foreground_unknown",
+          { paneId: nsPaneId, preservedAgent: prevAgent },
+          { key: `tmux_pane_stale_foreground_unknown:${nsPaneId}` },
+        );
       }
     }
     return { raw, nsPaneId, proc, detectedKind, ...(preservedUnknown ? { preservedUnknown: true } : {}) };
@@ -319,7 +326,17 @@ export class TmuxSnapshotStore {
     const [screenText, agentSession] = await Promise.all([
       this.execTmux(["capture-pane", "-p", "-t", raw.id], { signal: options.signal })
         .then(({ stdout }) => stdout)
-        .catch(() => null),
+        .catch((err) => {
+          if (!this.scope?.disposed && !options.signal?.aborted) {
+            const backendErrorCode = extractErrorCode(err);
+            log.debug(
+              "tmux_capture_pane_failed",
+              { paneId: entry.nsPaneId, backendErrorCode },
+              { key: `tmux_capture_pane_failed:${entry.nsPaneId}:${backendErrorCode}` },
+            );
+          }
+          return null;
+        }),
       resolveLayeredSessionRef({
         agentKind: detectedKind,
         argvSourcePrefix: "tmux",

@@ -6,6 +6,7 @@ import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
+import { createLogger, extractErrorCode } from "../log.js";
 import type {
   AgentInfo,
   AgentStatus,
@@ -49,6 +50,7 @@ import type { HerdrCoreRpc } from "./rpc.js";
 
 /** Bounded concurrency when mapping terminals during a full snapshot (matches `tmux/snapshot.ts`). */
 const SNAPSHOT_TERMINAL_CONCURRENCY = 8;
+const log = createLogger("backend");
 
 /** Snapshot/spaces caching, terminal mapping and process identity of `HerdrCoreClient`. */
 export class HerdrCoreSnapshots {
@@ -160,7 +162,15 @@ export class HerdrCoreSnapshots {
     const isRemote = addr.includes("/") || isRemoteHcAddress(term.address);
     if (isRemote || typeof term.pid !== "number" || term.pid <= 0) return null;
     const key = term.address || addr;
-    const resolved = await this.config.resolveTty(term.pid).catch(() => null);
+    const resolved = await this.config.resolveTty(term.pid).catch((err) => {
+      const backendErrorCode = extractErrorCode(err);
+      log.debug(
+        "hc_tty_resolve_failed",
+        { paneId: toHcPaneId(key), pid: term.pid, backendErrorCode },
+        { key: `hc_tty_resolve_failed:${key}:${backendErrorCode}` },
+      );
+      return null;
+    });
     const trimmed = resolved?.trim() || null;
     if (trimmed) {
       this.addresses.lastTtyByAddr.set(key, { pid: term.pid, tty: trimmed });
@@ -701,7 +711,15 @@ export class HerdrCoreSnapshots {
           this.spacesCache = { spaces, version, fetchedAt: this.config.now() };
         }
         return spaces;
-      } catch {
+      } catch (err) {
+        if (!this.scope?.disposed) {
+          const backendErrorCode = extractErrorCode(err);
+          log.warn(
+            "hc_spaces_fetch_failed",
+            { backendErrorCode },
+            { key: `hc_spaces_fetch_failed:${backendErrorCode}` },
+          );
+        }
         return [];
       }
     })().finally(() => {
