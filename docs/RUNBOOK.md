@@ -1,0 +1,488 @@
+# Maintainer Runbook
+
+For maintainers and contributors. Use this runbook to localize a production or QA failure to a concrete cause, source file, and regression test within **one hour**.
+
+- End-user symptoms and fixes live in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+- Module layout, turn lifecycle, and delivery contracts live in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Before you start: what observability exists today
+
+Collect these three artefacts first:
+
+1. **Redacted diagnostics JSON** (`mux.diagnostics` RPC, or **Settings → Plugins → Mux → Diagnostics → Bug report info → Copy diagnostics**). Allowlisted fields are constructed in `plugin/server/diagnostics.ts` (schema in `plugin/shared/rpc.ts`, handler in `plugin/server/rpc-overview.ts`):
+   - `pluginVersion`, `nodeVersion`, `piEnabled`, `enabledHarnesses`
+   - `backend`: `{ connected, version, error }` (`error` capped at 300 chars)
+   - `backends`: `{ mode, herdrCore?, tmux, rex? }` — per backend: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `version`, `terminals` / `sessions`, `remoteTerminals` / `remoteSessions`, `error`
+   - `companion` and `companions[id]`: `{ state: "current" | "outdated" | "missing" | "foreign" | "unknown", path? }`
+   - `sessionHooks[id]`: `{ state: "not_installed" | "current" | "outdated" | "unknown", available }`
+   - `paseoUsageGuard`: `{ configPath, usageEnabled, safe, warning }`
+   - `cliVersions`, `compatWarnings`
+   - `hookStatusComparison` (local tmux + Claude shadow counters only)
+   - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }`
+   - `counts`: `{ agents, inputReady, degraded, readOnly, unknown }`
+2. **Plugin logs** (`paseo plugin logs paseo-mux` and `$PASEO_HOME/daemon.log`).
+   - **Important current limitation (tracked in [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):** `PluginServerContext` exposes no `logger`, and `plugin/server/` contains only **three** `console.*` calls in total:
+     - `plugin/server/metadata-mirror.ts`: `[paseo-mux] failed to mirror agent metadata for <agentId>: <detail>` (`console.warn`)
+     - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> invoked (<adapter.id>)` (`console.log`)
+     - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> (<adapter.id>) failed: <detail>` (`console.error`)
+   - Prompt delivery failures, chat freezes, approval refusals, dedup drops, session-ref misses, and badge transitions emit **no** server log lines today. Check `paseo plugin logs paseo-mux` for uncaught exceptions, bundle/startup failures, or those three lines, then rely on the exact UI error/notice text, `mux.diagnostics`, and backend CLI / state-file probes below.
+3. **Exact chat error / notice text and client console** (client `console.warn` only logs `[mux] Reconnect failed for <agentId>: <reason>` in `plugin/client/home.tsx` and `[mux] Couldn't refresh <label> quota: <message>` in `plugin/client/shortcuts.ts`).
+
+---
+
+## 1. Prompt delivery failures (`not_written` / `written_not_submitted` / `delivery_uncertain`)
+
+All failed `session.prompt_result` events carry `PromptErrorCode` (`plugin/server/harness/types.ts`): `"not_written" | "written_not_submitted" | "delivery_uncertain"`. Never retry `written_not_submitted` or `delivery_uncertain` — `PromptController` caches them for up to 64 `clientMessageId` entries per session (`MAX_PROMPT_RESULT_CACHE`, `plugin/server/prompt.ts`), while `not_written` is intentionally uncached so retries proceed once the blocker clears.
+
+### Start here
+
+1. Check `paseo plugin logs paseo-mux` for uncaught exceptions (note: `PromptController.emitResult` in `plugin/server/prompt.ts` emits no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+2. Check `mux.diagnostics`:
+   - `backend.connected` and `backends.<name>.{available, reason, error}`
+   - `agents[]` entry for the pane: `inputReady`, `inputMode` (`"companion" | "degraded" | "readonly" | null`), `blockingSubprocess`
+   - `companions.pi.state` (for Pi)
+3. Inspect the exact `ProviderError.code` and message on the failed prompt or `session.notice` (`id: "prompt-uncertain"`).
+
+### Decision tree
+
+```
+Prompt failed
+├─ Code is `not_written` (0 bytes reached PTY; safe to retry)
+│  ├─ Message says "This pane conversation is read-only..." / "This conversation is read-only..."
+│  │  └─ Session is frozen → jump to Section 2. (`plugin/server/prompt.ts`)
+│  ├─ Message says "Input is suspended until the terminal backend and the bound native session are reconciled"
+│  │  └─ Transient disconnect (`state.connected === false`); check `diagnostics.backends.*` (`plugin/server/prompt.ts`, `plugin/server/live-session.ts`)
+│  ├─ Message says "Agent is already working" / "Waiting for approval..." / "The active conversation has an unfinished or unknown turn..." / steer gate message
+│  │  └─ Admission or steer state check rejected before write (`plugin/server/prompt.ts`)
+│  ├─ Message says "Terminal input already has a draft..." / "...shell/bash mode..." / "...open completion menu..." / "Prompt ends with \"@...\"" / "Prompt starts with \"!\"" / "Prompt contains a control character"
+│  │  └─ Pre-send TUI box check or lexical guard (`plugin/server/harness/tui-prompt.ts`, `plugin/server/harness/prompt-guards.ts`, `plugin/server/harness/pi/adapter.ts`)
+│  ├─ Message says "Local image and file attachments cannot be sent to a remote terminal pane"
+│  │  └─ Remote pane attachment guard (`plugin/server/prompt.ts`)
+│  ├─ Message mentions transcript too large / cannot be read safely
+│  │  └─ Unreadable transcript gate (`plugin/server/prompt.ts`, `plugin/server/harness/transcript-unreadable.ts`)
+│  ├─ Backend returned a `DEFINITE_PRE_WRITE_ERRORS` code (`agent_not_ready`, `agent_blocked`, `agent_not_found`, `pane_not_found`, `process_changed`, `empty_agent_prompt`, `invalid_params`, `ambiguous_agent_target`, `hc_unsupported`, `unknown_method`)
+│  │  └─ Check tmux copy-mode/dead pane (`plugin/server/tmux/exec.ts`), Rex password input (`plugin/server/rex/parse.ts`) or multi-line without bracketed paste (`plugin/server/rex/agents.ts`), bare shell foreground (`plugin/server/shell.ts`), or live occupant re-check (`plugin/server/harness/tui-prompt.ts`, `plugin/server/backend/types.ts`)
+│  └─ Pi with companion: `wrote === false` (`no_socket`, `connect_refused`, `verifiedToken` mismatch, or companion `type: "rejected"`)
+│     └─ Inspect `diagnostics.companions.pi.state` and `pi-input-<pid>/sock` (`plugin/server/harness/pi/input.ts`)
+│
+├─ Code is `written_not_submitted` (text or image paths ARE in the input box; Enter NOT sent)
+│  ├─ TUI non-steer split-verify path on `tmux` or `Rex` (`ansiScreenRead && guardedWrite !== "none"`):
+│  │  ├─ "...a completion menu opened after pasting" (`completion_menu`)
+│  │  ├─ "...the terminal switched to shell/bash mode after pasting" (`bash_mode`)
+│  │  ├─ "...the input box did not match the pasted text" (`mismatch` — hidden draft, dropped chars, or collapsed paste badge count mismatch)
+│  │  └─ "...Paseo could not verify the input box after pasting" (`unrecognised` — post-paste `pane.read` failed or box chrome lost; note `readVisibleScreen` swallows read errors)
+│  │     └─ `plugin/server/harness/tui-prompt.ts`, `plugin/server/harness/prompt-guards.ts`
+│  ├─ `pane.guarded_send_keys(["enter"])` returned `type: "rejected"`:
+│  │  ├─ `screen_changed` ("...the terminal screen changed before Enter could be sent")
+│  │  ├─ `process_changed` ("...the foreground process changed before Enter could be sent")
+│  │  └─ `unavailable` ("...Paseo could not verify the terminal before pressing Enter: <detail>" — e.g. tmux copy-mode, Rex password mode, `foreground_unknown`)
+│  │     └─ `plugin/server/backend/guarded-write.ts`, `plugin/server/tmux/client.ts`, `plugin/server/rex/client.ts`
+│  └─ Image paste succeeded (`pastedCount > 0`), then validation, occupant check, follow-up text, or guarded Enter failed
+│     └─ `plugin/server/prompt.ts`, `plugin/server/harness/tui-prompt.ts`
+│
+└─ Code is `delivery_uncertain` (bytes may have reached or submitted to the agent; NEVER resent)
+   ├─ Notice `id: "prompt-uncertain"` ("Prompt delivery is uncertain"), followed after 15 s (`uncertainSettleMs`) by `session.turn` `state: "failed"` ("Paseo could not confirm the prompt reached the agent; it was not resent. Check the terminal.")
+   │  └─ Reservation settled uncertain in `TurnTracker` (`plugin/server/turns.ts`, `plugin/server/session.ts`)
+   ├─ Backend/transport error NOT in `DEFINITE_PRE_WRITE_ERRORS` after `deliveryStarted = true` (`hc_timeout` [90 s for `terminal.send`], `hc_unavailable`, `hc_closed`, `aborted`, `client_retired`, `payload_too_large`, malformed `agent.prompt` / `guarded_send_keys` reply)
+   │  └─ `plugin/server/prompt.ts`, `plugin/server/harness/tui-prompt.ts`, `plugin/server/herdr-core/transport.ts`
+   ├─ Partial image paste failure after `pastedCount > 0`
+   │  └─ `plugin/server/prompt.ts`
+   ├─ Pi companion failed after `wrote === true` (9 s submit / 5 s steer timeout, `io_error`, `protocol_mismatch`, `malformed_reply`, or companion `type: "uncertain"`)
+   │  └─ `plugin/server/harness/pi/input.ts`
+   └─ Duplicate `clientMessageId` replayed a previously ended non-completed turn (`endedTurnReplay`)
+      └─ `plugin/server/prompt.ts`
+```
+
+### How to reproduce
+
+- **`not_written`**: type a word into a `tmux` Claude/Codex input box without pressing Enter and send from Paseo; send `!ls` or `check @foo`; or enter `tmux` copy-mode (`Ctrl-b [`) and send.
+- **`written_not_submitted`**: on `tmux` or `Rex`, trigger a screen change or popup during the 120 ms post-paste settle window before `pane.guarded_send_keys(["enter"])`.
+- **`delivery_uncertain`**: stop/pause the backend daemon or drop the Pi companion socket mid-write (`wrote === true`).
+
+### Existing tests to consult
+
+- `plugin/test/prompt-delivery-guards.test.ts`
+- `plugin/test/prompt-idempotency.test.ts`
+- `plugin/test/prompt-image.test.ts`
+- `plugin/test/guarded-send-keys.test.ts`
+- `plugin/test/turns.test.ts`
+- `plugin/test/transient-failure-freeze.test.ts`
+- `plugin/test/pi-zero-turn.test.ts`
+
+---
+
+## 2. Chat unexpectedly frozen read-only (`freeze`)
+
+`MuxHarnessSession.freeze(title, description)` (`plugin/server/session.ts`) is **irreversible**: it sets `state.outcome = "readonly"`, sets `state.connected = false`, stops `LiveSession`, withdraws open approval cards, mirrors `outcome: "readonly"` into `agent.metadata.mux`, and emits a single warning `session.notice` (`id: "history-or-agent-unavailable"`).
+
+### Start here
+
+1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions or `[paseo-mux] failed to mirror agent metadata` (note: `freeze()` and `disconnected()` emit no server log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+2. Check `mux.diagnostics`:
+   - `backends.<name>.{available, reason, error}`
+   - `agents[]` for the `paneId` (`inputMode: "readonly"` vs missing pane)
+   - `companions.pi.state` (for Pi)
+3. First confirm whether the chat is **actually frozen** or **transiently disconnected**:
+   - **Frozen:** notice `id: "history-or-agent-unavailable"` (permanent read-only).
+   - **Transient disconnect (NOT frozen):** notice `id: "connectivity"`, title `Disconnected from <backend>` (delayed 5 s, 5 min cooldown; active turn fails after 60 s `reconnectGiveUpMs` in `plugin/server/turns.ts`, or after 30 s `unknownBindingLossMs` of `"unknown"` status, **without** calling `freeze()`). `foreground_unknown`, `/proc` or `ps` probe errors, backend timeouts, and Pi companion socket `timeout`/`io_error` must stay transient and auto-recover every 10 s (`RECONCILE_DISCONNECTED_INTERVAL_MS` in `plugin/server/live-session.ts`).
+
+### Decision tree (by exact freeze notice title)
+
+```
+Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
+├─ "The bound agent was replaced"
+│  ├─ Description: "The foreground process is not the bound harness; input is disabled."
+│  │  └─ Agent exited to shell or another program took foreground (`!pid || !adapter.isOccupant(process)`). Check `pane.process_info` (`plugin/server/session.ts`, `plugin/server/shell.ts`)
+│  ├─ Description: "The foreground process identity changed; no input will be sent to the replacement."
+│  │  └─ Local PID or non-null TTY changed, or remote `procIdentity.pid !== pid` (`plugin/server/session.ts`)
+│  ├─ Description: "The process-local input identity changed; no input will be sent to the replacement."
+│  │  └─ `inspectInput` reported a different PID or `instanceId` (start time / companion token) (`plugin/server/session.ts`)
+│  └─ Agent kind changed on the same terminal (`plugin/server/session.ts`)
+│
+├─ "The native session changed"
+│  └─ Same agent kind, different `sessionRef` (e.g. user ran `/new`, `/clear`, or `/resume` in the terminal) (`plugin/server/session.ts`)
+│
+├─ "The bound agent was restarted"
+│  └─ In-place restart replaced the PID via `pane-claims` (`plugin/server/pane-claims.ts`, `plugin/server/rpc-panes.ts`)
+│
+├─ "This <label> agent is already open in another conversation"
+│  └─ Another live Paseo chat already holds the claim for this pane (`plugin/server/session.ts`)
+│
+├─ "This pane is handled by another provider"
+│  └─ Pane resolved to a different `mux-*` adapter on initial validation (`plugin/server/session.ts`)
+│
+├─ "<label> agent unavailable" ("The bound agent is no longer present or recovery is ambiguous...")
+│  └─ Bound terminal vanished and recovery by `sessionRef` found 0 or >1 matching agents, or the chat never held an `occupant` (`plugin/server/session.ts`)
+│
+├─ "Remote pane cannot be validated locally"
+│  └─ Remote pane whose backend does not support remote process identity (`buildRemoteProcessIdentity` returns `supported: false` in `plugin/server/backend/process-identity.ts`; frozen in `plugin/server/session.ts`)
+│
+├─ "History unavailable"
+│  └─ Missing `sessionRef` for non-lazy `native-ref` adapter, `resolveTranscript` returned `null` on open, or deferred reader failed (`plugin/server/session.ts`, `plugin/server/live-session.ts`) → also see Section 5
+│
+├─ "The <label> transcript is too large for Mux to follow" / "The <label> transcript cannot be read safely"
+│  └─ Transcript exceeded caps (>64 MiB / 50k lines or >4 MiB line) or failed `O_NOFOLLOW` / symlink / regular-file check (`plugin/server/live-session.ts`, `plugin/server/harness/transcript-unreadable.ts`, `plugin/server/file-tail.ts`)
+│
+├─ "The native conversation branched"
+│  └─ Transcript snapshot no longer extends the previous snapshot (`!snapshot.extendsPrevious(previous)`, e.g. Pi tree branch) (`plugin/server/live-session.ts`, `plugin/server/forks.ts`)
+│
+└─ Pi-specific `InputValidationFreezeError` (caught in `session.ts`, `live-session.ts`, `prompt.ts`, `config.ts`)
+   └─ `companion_unavailable`, `companion_incompatible` (SHA-256 mismatch — check `diagnostics.companions.pi.state`), `session_mismatch` (`ref_mismatch`), `process_replaced` (`identity_mismatch`), `remote_unsupported`, `non_interactive` (`plugin/server/harness/pi/input.ts`, `plugin/server/harness/pi/adapter.ts`)
+```
+
+> **Bug signal:** If a chat froze during a backend timeout, `foreground_unknown`, `/proc`/`ps` error, or temporary companion socket timeout, that violates the freeze safety invariant in `AGENTS.md` — check whether a transient error was mistakenly wrapped in `InputValidationFreezeError` or treated as a definitive mismatch in `validateAgent` (`plugin/server/session.ts`).
+
+### How to reproduce
+
+- **Expected freeze:** exit the agent to a bare shell (`"The bound agent was replaced"`), run `/new` in the terminal (`"The native session changed"`), or branch a Pi session (`"The native conversation branched"`).
+- **Regression check (must NOT freeze):** pause or stop `tmux`/`herdr-core`/`Rex` briefly and verify `Disconnected from <backend>` appears and recovers without freezing.
+
+### Existing tests to consult
+
+- `plugin/test/transient-failure-freeze.test.ts`
+- `plugin/test/connectivity-notice.test.ts`
+- `plugin/test/provider-lifecycle.test.ts`
+- `plugin/test/restart.test.ts`
+- `plugin/test/forks.test.ts`
+- `plugin/test/session-metadata.test.ts`
+
+---
+
+## 3. Approval card shows only `[Deny]`, or `Allow` is refused
+
+TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-approvals.ts`) is wired for `claude` (plus optional `claudeHookApprovalDetailSource`), `codex`, and `agy`. `pi` and `generic` do not implement `snapshotApprovals`/`resolveApproval`.
+
+### Start here
+
+1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions (note: `ApprovalController`, `tui-approvals.ts`, and `hook-approval-detail.ts` emit no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+2. Check `mux.diagnostics`:
+   - `sessionHooks.claude.state` (if checking Claude hook detail enrichment)
+   - `backends.<name>.{available, error}`
+   - `compatWarnings`
+3. Capture the live terminal screen (`tmux capture-pane -p -e -t <pane>` or `rex capture`) while the dialog is visible, and inspect the exact card preface or refusal `session.notice` (`approval-not-sent`, `approval-dialog-changed`, `approval-agent-changed`, `approval-no-longer-pending`, `approval-confirming`, `approval-uncertain`).
+
+### Decision tree A — Card shows only `[Deny]` (`effectiveApprovalAllowScope === "none"`)
+
+`toolActions` (`plugin/server/approvals.ts`) omits Allow whenever `effectiveApprovalAllowScope(entry) === "none"` (`entry.truncated ? "none" : entry.allowScope`), computed by `computeAllowScope(dialog)` (`plugin/server/harness/tui-approvals.ts`):
+
+```
+Card omits Allow button (only [Deny] shown)
+├─ Card preface: "Answer this prompt in the terminal..., or tap Deny below."
+│  └─ Dialog unrecognised (`dialog.key === null`) for 3 consecutive blocked polls (`UNRECOGNIZED_BLIND_CARD_POLLS = 3`).
+│     `locateApprovalDialog` returned `null`, `"superseded"` (quoted/earlier dialog), or `"unclear"` (unexplained text below options) — often upstream TUI drift (`plugin/server/backend/approval-anchor.ts`, `plugin/server/harness/tui-approvals.ts`)
+├─ Card preface: "Incomplete dialog: part of this request is cut off in the terminal..."
+│  └─ `truncationReason === "screen_cutoff"`: `isApprovalDialogScreenCutOff` saw a missing top boundary, unmatched closing border `╰──╯`, `Reason:` without header, unmatched dashed divider, or scroll-overflow line (`↑ N more lines` / `↓ N more lines`). Note: Claude hook enrichment NEVER relaxes `screen_cutoff` (`plugin/server/backend/approval-anchor.ts`, `plugin/server/harness/tui-approvals.ts`)
+├─ Card preface: "Truncated preview: part of this request was shortened to fit this card..."
+│  └─ `truncationReason === "card_truncated"`: dialog exceeded `MAX_DIALOG_LINES = 15`, `MAX_DIALOG_CHARS = 1200`, or Claude hook `commandBudget` (`plugin/server/harness/tui-approvals.ts`)
+└─ Dialog parsed cleanly and not truncated, yet still Deny-only
+   ├─ Options only grant beyond once (`grantsBeyondOnce` qualifiers like `session`, `always`, `don't ask`, `remember`, `permanent`, `auto-approve`, `accept edits`, `bypass`, `trust`) or non-plain trust prompt (`trustDialogKind === "other"`, e.g. enabling MCP servers) → all affirmatives marked `readOnly: true` (`plugin/server/harness/approval-options.ts`)
+   ├─ Unrecognised option wording (`scope: null`), empty options, or `harness === null` (`plugin/server/harness/approval-options.ts`)
+   └─ Dialog ambiguously contains BOTH a `once` and a `workspaceTrust` option (`plugin/server/harness/tui-approvals.ts`)
+```
+
+### Decision tree B — Clicking `Allow` is refused (zero keys sent)
+
+```
+User clicked Allow (`Allow once` or `Trust folder`) and it was refused
+├─ Notice `id: "approval-not-sent"` ("Your decision was not sent") — card re-emitted
+│  ├─ Card itself had `effectiveApprovalAllowScope === "none"` (`plugin/server/approvals.ts`)
+│  ├─ `truncated_dialog`: `active.truncated || live.truncated` on re-read (`plugin/server/harness/tui-approvals.ts`)
+│  ├─ `unsafe_selection`:
+│  │  ├─ Highlighted option is `session` or `persistent` (user or CLI moved cursor onto option 2 / "always")
+│  │  ├─ Highlighted option is Deny/unrecognised on a `once` card, or two-step workspace-trust arrow nav failed to land on trust
+│  │  └─ `!live.highlightedOption` (including `ambiguousCursor`: >1 cursor glyph `❯›>▶➤→` in scan region) (`plugin/server/harness/approval-options.ts`, `plugin/server/harness/tui-approvals.ts`)
+│  └─ `unavailable`: `agent.get` / `pane.process_info` / `pane.read` failed, `foreground_unknown`, `tmux` copy-mode or dead pane, or `Rex` hidden password mode (`plugin/server/backend/guarded-write.ts`, `plugin/server/tmux/client.ts`, `plugin/server/rex/client.ts`)
+├─ Notice `id: "approval-dialog-changed"` — card withdrawn
+│  ├─ `dialog_changed`: live `pane.read` produced a different `dialog.key`, card/live scope (`once` vs `trust`) changed, OR `pane.guarded_send_keys` returned `screen_changed` (SHA-256 of `normalizeGuardedApprovalScreen` changed between read and write) (`plugin/server/harness/tui-approvals.ts`, `plugin/server/backend/guarded-write.ts`)
+│  └─ Claude hook-enriched card failed Check #3c: `claudeHookApprovalDetailSource` no longer returned the exact same single `PermissionRequest` (`none`/`ambiguous`/`recordId`/`command` mismatch or `matchesHookCommandOnScreen` failed) (`plugin/server/harness/claude/hook-approval-detail.ts`, `plugin/server/harness/tui-approvals.ts`)
+├─ Notice `id: "approval-agent-changed"` — card withdrawn + reconcile triggered
+│  └─ `identity_mismatch`: live `foreground_process_group_id !== target.pid`, or `pane.guarded_send_keys` returned `process_changed` (`plugin/server/harness/tui-approvals.ts`, `plugin/server/approvals.ts`)
+├─ Notice `id: "approval-no-longer-pending"` — card withdrawn
+│  └─ `already_resolved` (`liveAgent.agent_status !== "blocked"`) or `not_pending` (`plugin/server/approvals.ts`, `plugin/server/harness/tui-approvals.ts`)
+└─ Notice `id: "approval-confirming"` → after 2 polls (`UNCERTAIN_POLLS = 2`), `id: "approval-uncertain"`
+   └─ `pane.guarded_send_keys` threw or returned a malformed reply; keys may have been sent (`plugin/server/approvals.ts`, `plugin/server/harness/tui-approvals.ts`)
+```
+
+### How to reproduce
+
+- **`[Deny]`-only**: shrink the pane height so the dialog's top border scrolls off (`screen_cutoff`), run a >15-line / >1200-char command (`card_truncated`), or capture upstream TUI drift with `node plugin/scripts/capture-tui-fixtures.mjs --diff`.
+- **Allow refused**: trigger a normal `[Allow once]` card, press `Down` in the terminal to highlight a session/always option, then click `Allow once` in Paseo (`unsafe_selection`); or enter `tmux` copy-mode before clicking Allow (`unavailable`).
+
+### Existing tests to consult
+
+- `plugin/test/tui-approvals.test.ts`
+- `plugin/test/tui-fixtures.test.ts`
+- `plugin/test/provider-permission.test.ts`
+- `plugin/test/claude-approval-hook-detail.test.ts`
+- `plugin/test/guarded-send-keys.test.ts`
+
+---
+
+## 4. Duplicate panes, wrongly merged panes, or panes missing from Overview
+
+### Start here
+
+1. Check `paseo plugin logs paseo-mux` for startup/uncaught errors (note: `composite.ts` and `rex/snapshot.ts` emit no log lines on partial failures or dedup misses — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+2. Check `mux.diagnostics`:
+   - `backends.mode` (`auto`, `herdr-core`, `tmux`, `rex`)
+   - `backends.{herdrCore, tmux, rex}`: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `terminals` / `sessions`, `remoteTerminals` / `remoteSessions`, `error`
+   - `enabledHarnesses`
+   - `agents[]` (note: lists non-plain targets only, with `{ paneId, inputReady, inputMode, blockingSubprocess }`)
+3. Run the backend CLIs directly as the daemon user: `tmux ls`, `hc` / socket check, `rex --autostart=false server status`.
+
+### Decision tree
+
+```
+Overview pane list is wrong
+├─ Duplicate rows for the same running agent (e.g. both `hc:...` and `tmux:...`)
+│  └─ Cross-backend dedup (`mergeDeduplicatedItems`, priority `herdr-core > rex > tmux`, `plugin/server/backend/composite.ts`) is fail-open by design.
+│     `sameProcessIdentity` requires `remote`, `host`, `pid` match, matching `instanceId` if both non-null, AND `a.tty !== null && b.tty !== null && a.tty === b.tty`.
+│     Check:
+│     1. Did one backend return `tty: null` (e.g. `/proc/<pid>/fd/0` failed in `plugin/server/herdr-core/snapshot.ts`, or macOS `ps` tty lookup failed, or remote backend omitted tty)?
+│     2. Did `probeProcessIdentity` exceed `PROC_PROBE_TIMEOUT_MS = 1500` ms or throw (returns `null` → duplicate kept)?
+│     3. Did the two backends report different PIDs (shell PID vs foreground pgrp PID) or different `host` strings?
+│     (Note: duplicate *Paseo chats* bound to one `terminalId` are reconciled separately in `reconcileChats` in `plugin/server/rpc-chats.ts` → `duplicateChatIds` in `plugin/server/rpc-overview.ts`.)
+│
+├─ Panes appear wrongly merged or open on the wrong host
+│  ├─ Visually grouped under one section in Overview?
+│  │  └─ Check sort mode: default wide sort is `DEFAULT_OVERVIEW_SORT = { by: "project", dir: "asc" }` (`plugin/client/view.ts`), which groups distinct panes/workspaces sharing a derived project name.
+│  └─ Same ID colliding across hosts?
+│     └─ Check remote ID prefixes in `plugin/shared/remote.ts` and `plugin/server/herdr-core/ids.ts`:
+│        `herdr-core` remote ids MUST carry `<machine>/` (`hc:<machine>/<addr>`, `hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`); `rex` uses `rex:<host>/block:<uuid>`. Also check `resolveRemoteHost()` (`plugin/shared/remote.ts`) for `"ambiguous"` or `"offline"` alias/label matches.
+│
+└─ Panes are missing from Overview (or Import picker)
+   ├─ Missing from **Import picker** only, still visible in Overview?
+   │  └─ `plugin/server/discovery.ts` intentionally excludes plain panes, all remote panes, other adapters (`resolver.select(agent.agent) !== adapter`), and mismatched `cwd`.
+   ├─ Missing in UI, present in backend CLI (`tmux ls` / `hc` / `rex`)?
+   │  ├─ Check active client filters persisted in `OverviewPersistedState` (`filter`, `hostFilter`, `backendFilter`, `search` in `plugin/client/overview-state.ts`).
+   │  ├─ Check `diagnostics.backends.*`:
+   │  │  ├─ `enabled: false` → `backendMode` excludes it (`plugin/server/backend-registry.ts`).
+   │  │  ├─ `reason: "not_installed"` / `"not_running"` / `"failed"` → check exact backend health error (`plugin/server/herdr-core/client.ts`, `plugin/server/rex/client.ts`, `plugin/server/tmux/client.ts`, `plugin/client/backend-health.ts`). Note: Rex requires Superlogical `rex` (`rex version --json`) and never auto-starts (`--autostart=false`).
+   │  │  └─ `available: true` yet panes from one backend vanish while another backend works:
+   │  │     `requestListWithSources` (`plugin/server/backend/composite.ts`) uses `Promise.allSettled` and silently drops a failing backend's errors when >=1 other backend succeeds, while health is cached for `DEFAULT_HEALTH_CACHE_TTL_MS = 10_000` ms (`mux.diagnostics` passes `recheckUnavailable: true`, `mux.overview` does not).
+   │  ├─ Remote **Rex** panes vanished while local Rex panes remain?
+   │  │  └─ `RexHostSnapshots` (`plugin/server/rex/snapshot.ts`, `plugin/server/rex/transport.ts`) evicts a remote host to `emptyHostSnapshot(host)` after `MAX_REMOTE_STALE_FAILURES = 3` failures or `DEFAULT_REMOTE_MAX_STALE_MS = 60_000` ms while `backends.rex.available` stays `true`.
+   │  ├─ Pane appears in Overview with no chat action / `harness: null`?
+   │  │  └─ Harness is disabled in `diagnostics.enabledHarnesses` (`plugin/server/rpc-overview.ts`), or pane is a plain shell (`plain: true`, `plugin/server/backend/targets.ts`).
+   │  └─ Whole Overview stuck stale or stopped updating?
+   │     └─ Overview subscription hub closes after `DEFAULT_MAX_OVERVIEW_BUILD_FAILURES = 4` (`"Overview snapshot failed after N consecutive attempts: ..."`), caps at `MAX_OVERVIEW_SUBSCRIPTIONS = 32` / `MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT = 4` (`plugin/server/rpc-overview-sub.ts`); client shows stale notice after `RECONNECT_GRACE_MS = 1_500` ms (`plugin/client/overview-freshness.ts`).
+   └─ Snapshot freshness lag?
+      └─ Backend `SnapshotCache` TTLs (`plugin/server/backend/snapshot-cache.ts`): `herdr-core` 1200 ms, `tmux` 1500 ms, `rex` local 1500 ms / remote 15 000 ms; overview push coalesce 250 ms / safety snapshot 30 000 ms.
+```
+
+### How to reproduce
+
+- **Duplicates:** run an agent in `tmux` inside a `herdr-core` or `Rex` terminal with one backend returning `tty: null` or timing out (>1500 ms) on `pane.process_identity`.
+- **Missing panes:** switch `backendMode` to a single backend, stop `herdr-core`/`Rex`, trigger 3 remote Rex failures, or leave a chip/host/backend/search filter active in the Overview.
+
+### Existing tests to consult
+
+- `plugin/test/composite-backend.test.ts`
+- `plugin/test/snapshot-cache-and-dedup.test.ts`
+- `plugin/test/backend-health-reasons.test.ts`
+- `plugin/test/server-health-diagnostics.test.ts`
+- `plugin/test/rex-remote-stale-facts.test.ts`
+- `plugin/test/remote-pid-isolation.test.ts`
+- `plugin/test/overview-subscription.test.ts`
+- `plugin/test/client-view.test.ts`
+
+---
+
+## 5. History not loaded (session not identified / unresolved)
+
+`claude`, `codex`, `agy`, and `pi` all use `binding: "native-ref"`, `sessionRefTiming: "lazy"`, `turnEvidence: "transcript"`. A pane can open with `sessionRef === null` in `"status"` mode and lazily adopt its native `sessionRef` on turn 1 (`commitValidated` in `plugin/server/session.ts` → `attachDeferredReader` in `plugin/server/live-session.ts`).
+
+### Start here
+
+1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions (note: `resolveLayeredSessionRef`, path resolvers, `attachDeferredReader`, and `mux.chat.ready` emit no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+2. Check `mux.diagnostics`:
+   - `sessionHooks.<adapter>.state` (`"not_installed" | "current" | "outdated" | "unknown"`)
+   - `companions.pi.state` (for Pi)
+   - `agents[]`: `inputMode` (`"companion" | "degraded" | "readonly"`)
+3. Check the chat for notices (`id: "unresolved-session-ref"`, `id: "degraded-input"`, or freeze `id: "history-or-agent-unavailable"`).
+
+### Decision tree
+
+```
+Chat opened, but prior history is empty or new replies do not appear in timeline
+├─ Chat shows notice `id: "unresolved-session-ref"` ("Codex replies are hidden in this chat")
+│  └─ Codex started with `daemon_auto_start` enabled in `config.toml` on a backend without `capabilities.liveSessionRef` (e.g. `tmux` without `--no-daemon`), OR launched with `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `-a never`.
+│     In daemon mode the foreground Codex PID does not hold the rollout/lock FDs, so `/proc/<pid>/fd` and `lsof` cannot find it (`plugin/server/harness/codex/session-prediction.ts`, `plugin/server/harness/codex/paths.ts`, `plugin/server/session.ts`).
+│
+├─ Bound chat stayed empty for ~5 s, then suddenly loaded
+│  └─ `bind()` holds `pendingHistory` until the client sends `mux.chat.ready({ terminalId })` (`plugin/server/session.ts`, `plugin/server/rpc-reconnect.ts`) or `BIND_HISTORY_FALLBACK_MS = 5000` ms fires (always hits the 5 s fallback for cross-host binds; `plugin/client/ui/remote-open.ts`).
+│
+├─ `sessionRef` was NEVER resolved (`agent_session` null) — walk the 6-layer chain (`resolveLayeredSessionRef`, `plugin/server/backend/session-ref.ts`):
+│  ├─ Layer 1 — Local hook file (`~/.local/state/paseo-mux/{tmux,hc,rex}-sessions/{pane,addr,block}-*.json`, `plugin/server/backend/hook-store.ts`)
+│  │  └─ Missing (check `diagnostics.sessionHooks`), >64 KiB, symlink, wrong `PASEO_MUX_*_STATE_DIR` / `XDG_STATE_HOME`, or `ancestors` PID list does not overlap `liveForegroundPids(proc)`.
+│  ├─ Layer 2 — Live PID session ref reader (Pi only: `discoverPiSessionRef`, `plugin/server/harness/pi/input.ts`)
+│  │  └─ Missing `pi-input-<pid>/sock`, unsafe dir/socket perms (must be owned `0o600`/`0o700`), `mode !== "tui"`, `COMPANION_SHA256` mismatch (`diagnostics.companions.pi.state === "outdated"`), or `processInstanceId` changed.
+│  ├─ Layer 3 — Live OSC 7577 resume record (`herdr-core` `~/.local/state/herdr-core/<session>/terminals.json`, `plugin/server/herdr-core/session-resolve.ts`; Rex `program_resume_records`)
+│  │  └─ Returned `"cleared"` (after `/new` — intentionally suppresses stale launch argv), `"ambiguous"`, or `"absent"`.
+│  ├─ Layer 4 — Foreground CLI argv (`extractSessionRefFromArgv`, `plugin/server/backend/session-ref.ts`)
+│  │  └─ Agent launched without `--resume` / `--session-id` / `--conversation` / `--session` (or skipped because Layer 3 returned `"cleared"`).
+│  ├─ Layer 5 — Native PID session-ID reader (local only):
+│  │  ├─ Claude (`plugin/server/harness/claude/paths.ts`): `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<pid>.json` missing, >64 KiB, symlink, or `record.pid !== pid`.
+│  │  ├─ Codex (`plugin/server/harness/codex/paths.ts`): `/proc/<pid>/fd/*` or macOS `/usr/sbin/lsof` (2 s timeout) found no rollout or `thread-writer-locks/<id>.lock` (fails in daemon mode).
+│  │  └─ Antigravity (`plugin/server/harness/agy/paths.ts`): `/proc/<pid>/fd/*` or cached macOS `lsof` (10 s hit / 2 s miss TTL) found no `${AGY_DATA_DIR:-~/.gemini/antigravity-cli}/presence/<id>.lock`.
+│  └─ Layer 6 — Backend fallback (`readFallback`).
+│
+├─ `sessionRef` IS resolved, but transcript file could not be found or read
+│  ├─ Freeze notice: "History unavailable" / "The <label> transcript is too large..." / "The <label> transcript cannot be read safely"
+│  │  ├─ Symlink or non-regular file: `FileTail` opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (`plugin/server/file-tail.ts`); Pi `safePathState()` (`plugin/server/harness/pi/session-path.ts`) additionally rejects ANY symlinked ancestor directory (`realpath(current) !== current`).
+│  │  ├─ Size / line cap hit: `DEFAULT_MAX_LINE_BYTES = 4 MiB` (`file-tail.ts`); legacy `parseSnapshot` caps at 64 MiB / 50 000 lines; Pi caps at `MAX_PI_TRANSCRIPT_BYTES = 64 MiB`, `MAX_PI_HEADER_BYTES = 1 MiB`, `MAX_PI_ENTRIES = 50_000`.
+│  │  └─ Env / scan budget miss:
+│  │     - Claude: wrong `CLAUDE_CONFIG_DIR` or >`MAX_PROJECT_SCAN = 2048` project dirs (`plugin/server/harness/claude/paths.ts`)
+│  │     - Codex: wrong `CODEX_HOME` or >`MAX_SCANNED_DIRS = 400` date dirs (`plugin/server/harness/codex/paths.ts`)
+│  │     - Antigravity: wrong `AGY_DATA_DIR` (`plugin/server/harness/agy/paths.ts`)
+│  │     - Pi: >`MAX_SCAN_ENTRIES = 4096`, >`MAX_SCAN_MS = 1500` ms, or duplicate session ID (`plugin/server/harness/pi/session-path.ts`)
+│  └─ Partial/missing tail rows without freeze
+│     └─ Incomplete trailing JSONL line is held in `partial` until `\n`; malformed JSON lines are silently skipped (`plugin/server/harness/jsonl-tail.ts`).
+│
+└─ Generic adapter (`plugin/server/harness/generic/adapter.ts`)
+   └─ Uses `binding: "pane"` and `openScreenReader` (screen sample only — never loads native transcript history).
+```
+
+### How to reproduce
+
+- Start `codex` (daemon mode) inside `tmux` without `--no-daemon` and bind it from Mux.
+- Point a transcript file or Pi session parent directory through a symlink.
+- Delete or stale-PID `~/.local/state/paseo-mux/tmux-sessions/pane-*.json` for an externally started Claude session.
+- Append a >4 MiB JSONL line to a transcript fixture.
+
+### Existing tests to consult
+
+- `plugin/test/codex-daemon-session-ref.test.ts`
+- `plugin/test/hook-pid-ancestry.test.ts`
+- `plugin/test/transcript-unreadable.test.ts`
+- `plugin/test/file-tail.test.ts`
+- `plugin/test/jsonl-tail.test.ts`
+- `plugin/test/claude-paths.test.ts`
+- `plugin/test/codex-paths.test.ts`
+- `plugin/test/agy-paths.test.ts`
+- `plugin/test/pi-transcript.test.ts`
+- `plugin/test/provider-bind.test.ts`
+
+---
+
+## 6. `Finished` or `Needs you` badge wrong
+
+### Start here
+
+1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions (note: `FinishedUnseenStore`, `rpc-pane-seen.ts`, `rpc-state-poll.ts`, `notifications.ts`, and backend status classifiers emit no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+2. Check `mux.diagnostics`:
+   - `hookStatusComparison` (local `tmux` + Claude only; omitted if 0 samples or tmux inactive): `agreements`, `noData`, `transientSkew`, `knownDivergences.postApprovalRunning`, `disagreements.{total, hookBlockedScreenIdle, hookWorkingScreenIdle, hookWorkingScreenBlocked, hookIdleScreenWorking, hookIdleScreenBlocked, other}`.
+   - `backends.<name>.{available, error}`
+   - `sessionHooks.claude.state`
+3. Inspect persisted unseen state on disk: `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/finished-unseen.json` (`plugin/shared/persisted-names.ts`, `plugin/server/finished-unseen.ts`).
+
+### Decision tree A — `Finished` (green unseen dot / pill / sidebar `✓` badge) is wrong
+
+`FinishedUnseenStore` (`plugin/server/finished-unseen.ts`) keys entries by `paneSessionKey(terminalId, sessionRef)` (max `MAX_FINISHED_UNSEEN_ENTRIES = 256`). UI shows the badge only when `!plain && finishedUnseen && (status === "idle" || status === "done")` (`plugin/client/helpers.ts`, `plugin/client/badges.ts`).
+
+```
+`Finished` badge is wrong
+├─ Badge APPEARED when it should NOT have (false positive)
+│  ├─ User dismissed a blocked prompt back to `idle` on `tmux` or `Rex`?
+│  │  └─ `statusCompleted` ignores `blocked -> idle`, BUT `TmuxStateTracker.observe` (`plugin/server/tmux/detect.ts`) and `RexBlockRegistry.observe` (`plugin/server/rex/core.ts`) both increment `completionSeq` on `blocked -> idle`, firing `seqCompleted` in `observePane` (`plugin/server/finished-unseen.ts`).
+│  ├─ Chat WAS open on Desktop, yet badge still fired?
+│  │  ├─ Desktop window was unfocused, hidden, or had no input for >5 min (`WINDOW_IDLE_MS = 5 * 60_000`, checked every 10 s in `plugin/client/ui/window-focus.ts`), or the chat DOM sentinel was off-screen (`IntersectionObserver` in `plugin/client/chat-viewer.tsx`), releasing the active-viewer lease.
+│  │  └─ `mux.pane.viewing` subscription dropped (limit 128 global / 32 per client, `plugin/server/rpc-pane-seen.ts`) or unary `mux.pane.seen` renewal (20 s `CHAT_VIEWER_RENEW_MS`) missed the 45 s `DEFAULT_VIEWER_LEASE_TTL_MS` (`plugin/server/finished-unseen.ts`).
+│  └─ Badge stuck after opening chat?
+│     └─ Check `paneSeenNegativeCache` (`plugin/server/rpc-pane-seen.ts`: 15 s initial TTL, exponential backoff up to 90 s on repeated misses) or stale `sessionRef` mismatch between `finished-unseen.json` key and open session.
+│
+└─ Badge DID NOT appear when a turn finished (false negative)
+   ├─ First sight after daemon restart?
+   │  └─ Intentional: `!prev` in `observePane` (`plugin/server/finished-unseen.ts`) seeds the baseline and never marks unseen on first sight.
+   ├─ Unbound pane finished while nobody had Overview open?
+   │  └─ `StatePoller` (`plugin/server/rpc-state-poll.ts`) polls every 5 s (`STATE_POLL_MS`) for 60 s (`DEFAULT_STATE_POLL_LEASE_MS`) or while `mux.overview.subscribe` is active, then downgrades to 30 s (`DEFAULT_BACKGROUND_STATE_POLL_MS`) ONLY if `notificationsEnabled && server.notifications?.send`; otherwise background polling stops.
+   ├─ Pane is `plain`, `stale: true`, or backend reported out-of-order older `stateChangeSeq`?
+   │  └─ Intentionally ignored in `observePane` (`plugin/server/finished-unseen.ts`).
+   ├─ Pane is remote and you are checking a **workspace row** badge?
+   │  └─ Workspace row badges in `plugin/client/badges.ts` intentionally exclude remote panes (`remoteHostOf !== null`) and match local panes by longest-prefix directory without crossing `.worktrees`.
+   └─ Another device (e.g. Desktop or Mobile) still held an active viewer lease (`mux.pane.viewing` / `mux.pane.seen`), suppressing unseen on completion (`plugin/server/finished-unseen.ts`).
+```
+
+### Decision tree B — `Needs you` (`blocked`) badge or notification is wrong
+
+```
+`Needs you` badge is wrong
+├─ Backend is `tmux`
+│  ├─ Check `diagnostics.hookStatusComparison.disagreements` (local Claude with optional hooks installed; sustained requires >=2 polls and >=1500 ms, `plugin/server/tmux/hook-shadow.ts`):
+│  │  ├─ `hookIdleScreenBlocked` / `hookWorkingScreenBlocked` rising → screen scraper false positive.
+│  │  │  Check `detectTmuxScreenStatus` and `looksLikeSelectionMenu` (`plugin/server/tmux/detect.ts`): ANY cursor glyph `[❯›>▶➤→]` on `\d+[.)]` with >=2 numbered options in the bottom 12 lines classifies `"blocked"` (e.g. `/model`, `/resume`, or numbered output with a leading arrow).
+│  │  └─ `hookBlockedScreenIdle` rising → screen scraper missed an approval dialog (likely upstream CLI wording/UI drift; run `node plugin/scripts/capture-tui-fixtures.mjs --diff`).
+│  └─ Non-Claude agent (`codex`, `agy`, `pi`): capture `tmux capture-pane -p -t <pane>` and test against per-agent bottom-line rules in `plugin/server/tmux/detect.ts`.
+│
+├─ Backend is `herdr-core`
+│  └─ Status comes directly from OSC 7501 `term.status.state` (`mapHcStatusState`, `plugin/server/herdr-core/parse.ts`, `plugin/server/herdr-core/snapshot.ts`). Inspect `hc` terminal status directly.
+│
+├─ Backend is `Rex`
+│  └─ Status comes from OSC 7501 `program_status` (`mapRexProgramStatus`, `plugin/server/rex/parse.ts`). Note: `state === "error"` with a truthy `status.kind` ALSO maps to `"blocked"`.
+│
+├─ Overview shows `Needs you` badge, but no `pendingDecision` preview?
+│  └─ `pendingDecision` (`plugin/server/rpc-overview.ts`) is populated ONLY for local, non-plain, `blocked` panes with an open, active, connected `MuxHarnessSession` whose `approvals.currentPendingDecision()` is non-null.
+│
+└─ Chat notice "Needs approval in the terminal" (`id: "blocked"`, `plugin/server/turns.ts`) missing, or push notification missing/duplicate?
+   ├─ Chat notice is intentionally suppressed when interactive approvals are `"on"` (`plugin/server/session.ts`, `plugin/server/approvals.ts`).
+   └─ Push notifications (`plugin/server/notifications.ts`) fire on `non-blocked -> blocked`, or after 2 consecutive `blocked` samples for a newly appearing pane in a baselined scope.
+```
+
+### How to reproduce
+
+- **False-positive `Needs you` on `tmux`**: open `/model` or print a 2-item numbered list prefixed with `❯ 1.` at the bottom of a `tmux` agent pane.
+- **False-positive `Finished`**: dismiss a blocked approval prompt to `idle` on `tmux` or `Rex`, or leave a Desktop browser tab idle for >5 minutes (`WINDOW_IDLE_MS`) before a turn finishes.
+- **Missing `Finished`**: disable notifications, close the Overview screen for >60 s so `StatePoller` stops, and complete a turn in an unbound pane.
+
+### Existing tests to consult
+
+- `plugin/test/finished-unseen.test.ts`
+- `plugin/test/pane-seen-negative-cache.test.ts`
+- `plugin/test/client-chat-viewer.test.ts`
+- `plugin/test/client-badges-shortcuts.test.ts`
+- `plugin/test/server-notifications.test.ts`
+- `plugin/test/background-notifications.test.ts`
+- `plugin/test/poll-lease-and-health-cache.test.ts`
+- `plugin/test/claude-hook-events.test.ts`
+- `plugin/test/tmux-process-detect.test.ts`
+- `plugin/test/cross-host-viewer.test.ts`
