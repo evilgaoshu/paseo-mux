@@ -15,7 +15,7 @@ import { mergeIntegrations, type PaneBackendClient } from "./backend/composite.j
 import { bothSucceeded } from "./rpc-backend.js";
 import { livePaneIdentities } from "./finished-unseen.js";
 import { cacheInfo } from "./activity.js";
-import { summarizePendingDecision } from "./approvals.js";
+import { summarizePendingDecision } from "./approvals-summary.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";

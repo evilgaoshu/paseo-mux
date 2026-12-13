@@ -9,7 +9,6 @@
     "client/ui/pane-sheet.tsx": 919,
     "client/ui/remote-hosts.ts": 1065,
     "client/view.ts": 1152,
-    "server/approvals.ts": 1016,
     "server/backend/composite.ts": 952,
     "server/backend/ps-table-cache.ts": 994,
     "server/finished-unseen.ts": 1055,

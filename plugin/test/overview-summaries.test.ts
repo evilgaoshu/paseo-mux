@@ -11,7 +11,7 @@ import {
   firstMeaningfulLine,
   foldTranscriptLines,
 } from "../server/activity.js";
-import { summarizePendingDecision } from "../server/approvals.js";
+import { summarizePendingDecision } from "../server/approvals-summary.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";

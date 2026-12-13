@@ -10,13 +10,15 @@ import {
 import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import {
-  formatApprovalOptions,
   MAX_SETTLED_CARDS,
   supportsApprovals,
-  parseAnswer,
-  summarizePendingDecision,
-  uniqueHeaders,
 } from "../server/approvals.js";
+import {
+  formatApprovalOptions,
+  parseAnswer,
+  uniqueHeaders,
+} from "../server/approvals-cards.js";
+import { summarizePendingDecision } from "../server/approvals-summary.js";
 import { createTuiApprovalSupport, UNRECOGNIZED_BLIND_CARD_POLLS } from "../server/harness/tui-approvals.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
 import { loadStaticTuiFixture } from "./support/tui-replay.js";
