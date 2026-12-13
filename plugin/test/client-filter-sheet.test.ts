@@ -140,7 +140,7 @@ describe("FilterSheet", () => {
     expect(tabs.map((t) => [t.props?.label, t.props?.selected])).toEqual([
       ["All", true],
       ["herdr-core", false],
-      ["Rex", false],
+      ["Rex (Experimental)", false],
       ["tmux", false],
     ]);
 

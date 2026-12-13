@@ -139,9 +139,9 @@ describe("BackendsSheet", () => {
   it("builds structured backend status rows for connected, available, unavailable, and disabled backends", async () => {
     const { backendModeLabel, backendStatusRows } = await loadBackendsSheet();
 
-    expect(backendModeLabel("auto")).toBe("Auto (herdr-core + Rex + tmux)");
+    expect(backendModeLabel("auto")).toBe("Auto (herdr-core + Rex (Experimental) + tmux)");
     expect(backendModeLabel("herdr-core")).toBe("herdr-core only");
-    expect(backendModeLabel("rex")).toBe("Rex only");
+    expect(backendModeLabel("rex")).toBe("Rex (Experimental) only");
     expect(backendModeLabel("tmux")).toBe("tmux only");
     expect(backendStatusRows(undefined)).toEqual([]);
 
@@ -156,6 +156,7 @@ describe("BackendsSheet", () => {
       {
         backend: "herdr-core",
         label: "herdr-core",
+        experimental: false,
         version: "0.2.0",
         statusLabel: "Connected",
         tone: "success",
@@ -165,6 +166,7 @@ describe("BackendsSheet", () => {
       {
         backend: "rex",
         label: "Rex",
+        experimental: true,
         version: null,
         statusLabel: "Unavailable",
         tone: "danger",
@@ -174,6 +176,7 @@ describe("BackendsSheet", () => {
       {
         backend: "tmux",
         label: "tmux",
+        experimental: false,
         version: null,
         statusLabel: "Disabled",
         tone: "muted",
@@ -272,7 +275,7 @@ describe("BackendsSheet", () => {
     const text = textContent(tree);
     expect(text).toContain("Backends · 4 panes");
     expect(text).not.toContain("Connected · herdr-core 0.2.0 · tmux 3.4");
-    expect(text).toContain("Backend mode: Auto (herdr-core + Rex + tmux)");
+    expect(text).toContain("Backend mode: Auto (herdr-core + Rex (Experimental) + tmux)");
     expect(text).toContain("herdr-core0.2.0");
     expect(text).toContain("3 panes · 1 local · 2 remote");
     expect(text).toContain("Rex");
@@ -288,6 +291,7 @@ describe("BackendsSheet", () => {
     expect(badges.map((el) => ({ label: el.props?.label, tone: el.props?.tone, dot: el.props?.dot }))).toEqual([
       { label: "Online", tone: "success", dot: true },
       { label: "Connected", tone: "success", dot: true },
+      { label: "Experimental", tone: undefined, dot: undefined },
       { label: "Disabled", tone: "muted", dot: true },
       { label: "Available", tone: "success", dot: true },
     ]);
@@ -416,6 +420,7 @@ describe("BackendsSheet", () => {
       {
         backend: "herdr-core",
         label: "herdr-core",
+        experimental: false,
         version: null,
         statusLabel: "Not running",
         tone: "warning",
@@ -425,6 +430,7 @@ describe("BackendsSheet", () => {
       {
         backend: "rex",
         label: "Rex",
+        experimental: true,
         version: null,
         statusLabel: "Not installed",
         tone: "muted",
@@ -434,6 +440,7 @@ describe("BackendsSheet", () => {
       {
         backend: "tmux",
         label: "tmux",
+        experimental: false,
         version: null,
         statusLabel: "Failed",
         tone: "warning",
@@ -464,6 +471,7 @@ describe("BackendsSheet", () => {
     expect(badges.map((el) => ({ label: el.props?.label, tone: el.props?.tone }))).toEqual([
       { label: "Online", tone: "success" },
       { label: "Not running", tone: "warning" },
+      { label: "Experimental", tone: undefined },
       { label: "Not installed", tone: "muted" },
       { label: "Failed", tone: "warning" },
     ]);

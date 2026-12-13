@@ -389,8 +389,8 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(backendOf({ terminalId: "hc:t6" })).toBe("herdr-core");
     expect(backendLabel("tmux")).toBe("tmux");
     expect(backendLabel("herdr-core")).toBe("herdr-core");
-    expect(backendLabel("rex")).toBe("Rex");
-    expect(describeBackends(overview.backends)).toContain("Backend mode: Auto (herdr-core + Rex + tmux)");
+    expect(backendLabel("rex")).toBe("Rex (Experimental)");
+    expect(describeBackends(overview.backends)).toContain("Backend mode: Auto (herdr-core + Rex (Experimental) + tmux)");
     expect(tmuxClientAttachSpec("tmux:%1", "tmux:ws:$0")).toEqual({ command: "tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] });
     expect(tmuxClientAttachSpec("tmux:bad-pane")).toBeNull();
     expect(herdrCoreClientAttachSpec("hc:t6")).toEqual({ command: "herdr-core", args: ["attach", "t6"] });

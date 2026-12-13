@@ -2,18 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import { useRpc, useSettings, type PluginSurfaceProps, type SettingsState } from "@getpaseo/plugin/client";
-import {
-  copyText,
-  Loading,
-  SettingsAction,
-  SettingsCard,
-  SettingsInput,
-  SettingsRow,
-  SettingsSection,
-  SettingsSelect,
-  SettingsSwitch,
-} from "@getpaseo/plugin/client/ui";
+import { copyText, Loading, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { EXPERIMENTAL_TAG } from "../shared/experimental.js";
 import { muxDiagnosticsRpc, muxCompanionRpc, muxRexStatusRpc, type Diagnostics, type PaseoUsageGuard, type RexStatus } from "../shared/rpc.js";
 import { muxSettings, type BackendMode, type HarnessSettingKey, type LaunchBackend } from "../shared/settings.js";
 import { syncRemoteHostAliases } from "./cross-host-viewer.js";
@@ -139,6 +130,7 @@ function HealthCheckResults({
                       <BackendIcon backend={row.backend} color={healthBackendIconColor(row, theme)} size={14} />
                     </View>
                     <Text style={styles.strong} numberOfLines={1}>{row.label}</Text>
+                    {row.experimental ? <Badge label={EXPERIMENTAL_TAG} size="xs" styles={styles} /> : null}
                     {row.version ? <Text style={styles.muted} numberOfLines={1}>{row.version}</Text> : null}
                   </View>
                   <Badge label={row.statusLabel} tone={row.tone} dot size="xs" styles={styles} />
@@ -189,7 +181,10 @@ function HealthCheckResults({
               return (
                 <View key={agent.id} style={[rowPadding, { gap: SPACE.sm }, index > 0 && styles.paneRowDivider]}>
                   <View style={[styles.wrap, { justifyContent: "space-between" }]}>
-                    <Text style={[styles.strong, styles.grow]}>{agent.label}</Text>
+                    <View style={[styles.row, styles.grow, { flexWrap: "wrap" }]}>
+                      <Text style={styles.strong}>{agent.label}</Text>
+                      {agent.experimental ? <Badge label={EXPERIMENTAL_TAG} size="xs" styles={styles} /> : null}
+                    </View>
                     <Badge label={agent.statusLabel} tone={agent.tone} dot size="xs" styles={styles} />
                   </View>
                   {agent.enabled && agent.cliVersionText ? (
@@ -500,7 +495,7 @@ function CopyDiagnostics({ theme, compact }: { theme: PluginSurfaceProps["theme"
         />
       ) : null}
       <Text style={muted}>
-        Plugin version, backend status (herdr-core / Rex / tmux), input companion state, Paseo usage-guard status and, per agent, its pane and input mode (companion, degraded fallback, or read-only). No prompts, transcripts, working folders or environment values; your home directory shows as ~ in paths.
+        Plugin version, backend status (herdr-core / Rex (Experimental) / tmux), input companion state, Paseo usage-guard status and, per agent, its pane and input mode (companion, degraded fallback, or read-only). No prompts, transcripts, working folders or environment values; your home directory shows as ~ in paths.
       </Text>
       {state.status === "copied" ? <Text style={fg}>Copied to the clipboard.</Text> : null}
       {state.status === "failed" ? (
@@ -614,16 +609,16 @@ function PiCompanion({ theme, compact }: { theme: PluginSurfaceProps["theme"]; c
 }
 
 const BACKEND_MODE_OPTIONS: readonly { label: string; value: BackendMode }[] = [
-  { label: "Auto (herdr-core + Rex + tmux)", value: "auto" },
+  { label: "Auto (herdr-core + Rex (Experimental) + tmux)", value: "auto" },
   { label: "herdr-core only", value: "herdr-core" },
-  { label: "Rex only", value: "rex" },
+  { label: "Rex (Experimental) only", value: "rex" },
   { label: "tmux only", value: "tmux" },
 ];
 
 const DEFAULT_LAUNCH_BACKEND_OPTIONS: readonly { label: string; value: LaunchBackend }[] = [
-  { label: "Auto (herdr-core → Rex → tmux)", value: "auto" },
+  { label: "Auto (herdr-core → Rex (Experimental) → tmux)", value: "auto" },
   { label: "herdr-core", value: "herdr-core" },
-  { label: "Rex", value: "rex" },
+  { label: "Rex (Experimental)", value: "rex" },
   { label: "tmux", value: "tmux" },
 ];
 
@@ -925,7 +920,7 @@ function MuxSettingsForm({
         <SettingsCard>
           <SettingsSelect
             label="Backend mode"
-            hint="Auto runs herdr-core, Rex, and tmux side by side. Pick one to limit discovery to it."
+            hint="Auto runs herdr-core, Rex (Experimental), and tmux side by side. Pick one to limit discovery to it."
             value={settings.values.backendMode}
             options={BACKEND_MODE_OPTIONS}
             disabled={settings.saving}
@@ -934,7 +929,7 @@ function MuxSettingsForm({
           {settings.values.backendMode === "auto" ? (
             <SettingsSelect
               label="Default launch backend"
-              hint="Target backend for new agents and terminals when Backend mode is Auto. Auto picks herdr-core, then Rex, then tmux."
+              hint="Target backend for new agents and terminals when Backend mode is Auto. Auto picks herdr-core, then Rex (Experimental), then tmux."
               value={settings.values.defaultLaunchBackend ?? "auto"}
               options={DEFAULT_LAUNCH_BACKEND_OPTIONS}
               disabled={settings.saving}
@@ -952,11 +947,11 @@ function MuxSettingsForm({
           />
           <SettingsInput
             key={`rex-bin:${activeDraft.syncKey}`}
-            label="Rex binary path"
+            label="Rex binary path (Experimental)"
             hint={
               rexStatus?.resolvedPath
-                ? `Optional path to the rex CLI. Empty auto-discovers PATH, ~/.local/bin/rex, and macOS Rex Server.app. Mux never starts a Rex server. Detected: ${rexStatus.resolvedPath}${rexStatus.version ? ` (${rexStatus.version})` : ""}`
-                : "Optional path to the rex CLI. Empty auto-discovers PATH, ~/.local/bin/rex, and macOS Rex Server.app. Mux never starts a Rex server."
+                ? `Optional path to the rex CLI (Rex is experimental). Empty auto-discovers PATH, ~/.local/bin/rex, and macOS Rex Server.app. Mux never starts a Rex server. Detected: ${rexStatus.resolvedPath}${rexStatus.version ? ` (${rexStatus.version})` : ""}`
+                : "Optional path to the rex CLI (Rex is experimental). Empty auto-discovers PATH, ~/.local/bin/rex, and macOS Rex Server.app. Mux never starts a Rex server."
             }
             initialValue={activeDraft.rexBin}
             placeholder="auto"
@@ -1016,7 +1011,7 @@ function MuxSettingsForm({
           {aliasEntries.length === 0 ? (
             <SettingsRow
               label="No remote host aliases"
-              hint="Map a backend machine name (herdr-core or Rex) to a configured Paseo host when its label doesn't match exactly."
+              hint="Map a herdr-core or Rex (Experimental) machine name to a configured Paseo host when its label doesn't match exactly."
             />
           ) : (
             aliasEntries.map(([machine, serverId]) => (
@@ -1037,7 +1032,7 @@ function MuxSettingsForm({
               <SettingsInput
                 key={`remote-alias-machine:${aliasFormKey}`}
                 label="Remote machine name"
-                hint="Exact, case-sensitive machine name reported by herdr-core or Rex (for example homelab or user@10.0.0.5)."
+                hint="Exact, case-sensitive machine name reported by herdr-core or Rex (Experimental) (for example homelab or user@10.0.0.5)."
                 initialValue={aliasMachine}
                 placeholder="homelab"
                 disabled={settings.saving}

@@ -3,30 +3,14 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { isExperimentalHarness, withExperimentalLabel } from "../../shared/experimental.js";
 import { muxAgentRestartRpc, muxChatReadyRpc, muxDuplicatesArchiveRpc, muxOverviewRpc, muxPaneCloseRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
 import {
-  agentLabel,
-  archiveDuplicatesLabel,
-  archiveFailureMessage,
-  backendLabel,
-  backendOf,
-  compactHomePath,
-  configuredRemoteHostAlias,
-  duplicateArchiveSkippedMessage,
-  duplicateChatsToArchive,
-  errorMessage,
-  freshDuplicatesToArchive,
-  isFinishedUnseen,
-  remoteHostOf,
-  PASEO_MUX_INSTALL_COMMAND,
-  isLocalPiAgent,
-  paneCloseToast,
-  plainState,
-  rowActions,
-  statusLabel,
-  statusTone,
-  type CompanionNotice,
+  agentLabel, archiveDuplicatesLabel, archiveFailureMessage, backendLabel, backendOf, compactHomePath,
+  configuredRemoteHostAlias, duplicateArchiveSkippedMessage, duplicateChatsToArchive, errorMessage,
+  freshDuplicatesToArchive, isFinishedUnseen, remoteHostOf, PASEO_MUX_INSTALL_COMMAND, isLocalPiAgent,
+  paneCloseToast, plainState, rowActions, statusLabel, statusTone, type CompanionNotice,
 } from "../helpers.js";
 import { detailLines, type DetailLine } from "../row.js";
 import type { FlatAgent } from "../view.js";
@@ -147,7 +131,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: `paseo-mux on Paseo host ${remoteStatus.hostLabel} has no terminal backend available${remoteStatus.reason ? ` (${remoteStatus.reason})` : ""}. Make tmux, herdr-core or Rex reachable there to open or attach chats here.`,
+        text: `paseo-mux on Paseo host ${remoteStatus.hostLabel} has no terminal backend available${remoteStatus.reason ? ` (${remoteStatus.reason})` : ""}. Make tmux, herdr-core or Rex (Experimental) reachable there to open or attach chats here.`,
         showInstallCommand: false,
       };
     case "ambiguous":
@@ -588,7 +572,9 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, compact, stale, s
     <>
       <View style={styles.sheetMetaRow}>
         <Badge label={statusBadgeLabel} tone={statusBadgeTone} dot={!agent.plain} styles={styles} />
-        {!agent.plain && agent.harness ? <Badge label={agent.harness} styles={styles} /> : null}
+        {!agent.plain && agent.harness ? (
+          <Badge label={withExperimentalLabel(agent.harness, isExperimentalHarness(agent.provider) || isExperimentalHarness(agent.harness))} styles={styles} />
+        ) : null}
         {backend ? (
           <Badge
             label={backendLabel(backend)}

@@ -1,6 +1,7 @@
 import { memo, useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
+import { EXPERIMENTAL_TAG } from "../../shared/experimental.js";
 import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText, type StatusTone } from "../helpers.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection, type SectionNewTarget, type StatusSectionBucket } from "../view.js";
 import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./focus-visible.js";
@@ -203,6 +204,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
       ? sectionBackends.length > 1
       : groupBy !== "backend" && (multiBackend || sectionBackends.length > 1);
   const hideRowHarness = groupBy === "agent" || compact;
+  const showAgentExperimental = groupBy === "agent" && Boolean(section.agentBadge?.experimental);
   const handleNew = useCallback(
     () => onNew(targetWorkspaceId, sectionNewTarget),
     [onNew, targetWorkspaceId, sectionNewTarget],
@@ -264,7 +266,9 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
         ].join(", ")
       : groupBy === "status"
         ? `${title}, ${countLabel}`
-        : title;
+        : showAgentExperimental
+          ? `${title}, ${EXPERIMENTAL_TAG}`
+          : title;
 
   const headerInner = (
     <>
@@ -273,6 +277,8 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
         <Text style={[styles.h2, styles.headerTitleText]} numberOfLines={1}>{title}</Text>
         {groupBy === "status" ? (
           <Badge label={String(items.length)} tone={statusTone} size="xs" styles={styles} />
+        ) : showAgentExperimental ? (
+          <Badge label={EXPERIMENTAL_TAG} size="xs" styles={styles} />
         ) : null}
       </View>
       {groupBy === "project" && sectionBackends.length > 0 ? (
@@ -356,6 +362,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
               showRowProject={showRowProject}
               showRowBackend={showRowBackend}
               hideRowHarness={hideRowHarness}
+              hideRowExperimental={showAgentExperimental}
               canEnablePiInput={canEnablePiInput}
               remoteHosts={remoteHosts}
               compact={compact}

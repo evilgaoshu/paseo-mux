@@ -70,17 +70,22 @@ describe("mux provider registration metadata", () => {
     for (const adapter of harnesses) {
       const provider = createMuxProvider(adapter, async () => "/tmp/unused.sock");
       expect(provider.id).toBe(`mux-${adapter.id}`);
-      expect(provider.label).toBe(`${adapter.label} (Mux)`);
 
       if (launchableIds.has(adapter.id)) {
         expect(adapter.launch).toBeDefined();
+        expect(adapter.experimental).toBeUndefined();
+        expect(provider.label).toBe(`${adapter.label} (Mux)`);
         expect(provider.description).toBe(
-          `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex, or tmux)`,
+          `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex (Experimental), or tmux)`,
         );
       } else {
         expect(adapter.id).toBe("generic");
         expect(adapter.launch).toBeUndefined();
-        expect(provider.description).toBe("Attach an existing terminal agent pane in herdr-core, Rex, or tmux");
+        expect(adapter.experimental).toBe(true);
+        expect(provider.label).toBe("Generic (Mux · Experimental)");
+        expect(provider.description).toBe(
+          "Experimental — attach an existing terminal agent pane in herdr-core, Rex (Experimental), or tmux",
+        );
       }
     }
   });

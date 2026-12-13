@@ -269,7 +269,7 @@ describe("classifyBackendHealth", () => {
       "Was connected earlier · socket closed",
     );
     expect(formatUnavailableBackendDetail({ error: null, wasAvailable: true })).toBe("Was connected earlier");
-    expect(backendModeLabel("auto")).toBe("Auto (herdr-core + Rex + tmux)");
+    expect(backendModeLabel("auto")).toBe("Auto (herdr-core + Rex (Experimental) + tmux)");
   });
 });
 
@@ -285,11 +285,12 @@ describe("buildHealthCheckReport", () => {
 
     expect(report.backends.allUnreachable).toBe(false);
     expect(report.backends.unreachableError).toBeNull();
-    expect(report.backends.modeLabel).toBe("Auto (herdr-core + Rex + tmux)");
+    expect(report.backends.modeLabel).toBe("Auto (herdr-core + Rex (Experimental) + tmux)");
     expect(report.backends.rows).toEqual([
       {
         backend: "herdr-core",
         label: "herdr-core",
+        experimental: false,
         version: "0.3.1",
         statusLabel: "Not running",
         tone: "muted",
@@ -302,6 +303,7 @@ describe("buildHealthCheckReport", () => {
       {
         backend: "rex",
         label: "Rex",
+        experimental: true,
         version: null,
         statusLabel: "Not installed",
         tone: "muted",
@@ -314,6 +316,7 @@ describe("buildHealthCheckReport", () => {
       {
         backend: "tmux",
         label: "tmux",
+        experimental: false,
         version: "3.4",
         statusLabel: "Available",
         tone: "success",
@@ -443,6 +446,7 @@ describe("buildHealthCheckReport", () => {
     expect(pi).toEqual({
       id: "pi",
       label: "Pi",
+      experimental: false,
       enabled: false,
       statusLabel: "Disabled",
       tone: "muted",

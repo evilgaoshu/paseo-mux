@@ -1505,7 +1505,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await page.locator("button, [role='button']").filter({ hasText: /^Done$/ }).last().tap();
 
       const threeBackendHeader = page
-        .locator("[role='heading'][aria-label='my-awesome-project, herdr-core, Rex, tmux']:visible")
+        .locator("[role='heading'][aria-label='my-awesome-project, herdr-core, Rex (Experimental), tmux']:visible")
         .first();
       await threeBackendHeader.waitFor({ state: "visible", timeout: 20_000 });
       await threeBackendHeader.scrollIntoViewIfNeeded();
@@ -1520,13 +1520,13 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       }
 
       const report = await page.evaluate<ThreeBackendHeaderReport>(`(() => {
-        const header = document.querySelector("[role='heading'][aria-label='my-awesome-project, herdr-core, Rex, tmux']");
+        const header = document.querySelector("[role='heading'][aria-label='my-awesome-project, herdr-core, Rex (Experimental), tmux']");
         const hr = header ? header.getBoundingClientRect() : null;
         const titleEl = header
           ? [...header.querySelectorAll("*")].find((c) => c.childElementCount === 0 && (c.textContent || "").trim() === "my-awesome-project")
           : null;
         const tr = titleEl ? titleEl.getBoundingClientRect() : null;
-        const badgeLabels = ["herdr-core", "Rex", "tmux"];
+        const badgeLabels = ["herdr-core", "Rex (Experimental)", "tmux"];
         const badgeRects = header
           ? badgeLabels.map((label) => {
               const el = [...header.querySelectorAll("*")].find((c) => c.childElementCount === 0 && (c.textContent || "").trim() === label);
