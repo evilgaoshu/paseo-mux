@@ -190,13 +190,15 @@ describe("StatWatch fallback poll", () => {
       h.current().fail();
       expect(h.current().closed).toBe(true);
       expect(h.statWatch.pollIntervalMs).toBe(FAST);
-      // The next tick attaches a fresh watcher and notifies, since changes may have been missed meanwhile.
+      // The next tick attaches a fresh watcher and runs poll() without spuriously notifying when unchanged.
       h.notify.mockClear();
+      h.poll.mockClear();
       await advance(FAST);
       expect(h.watchers).toHaveLength(2);
-      expect(h.notify).toHaveBeenCalledTimes(1);
+      expect(h.poll).toHaveBeenCalledTimes(1);
+      expect(h.notify).not.toHaveBeenCalled();
       expect(h.statWatch.pollIntervalMs).toBe(FAST);
-      await advance(HOT);
+      await advance(WARMUP);
       expect(h.statWatch.pollIntervalMs).toBe(IDLE);
     } finally {
       h.statWatch.stop();
@@ -226,6 +228,128 @@ describe("StatWatch fallback poll", () => {
     expect(h.poll).not.toHaveBeenCalled();
     h.watchers[0]!.listener("change", "a.jsonl");
     expect(h.notify).not.toHaveBeenCalled();
+  });
+
+  it("does not spin-notify or skip poll when fs.watch errors asynchronously, and backs off flapping re-attaches", async () => {
+    const watchers: FakeWatcher[] = [];
+    let flapping = true;
+    const notify = vi.fn();
+    let next: StatPollResult | undefined = { changed: false, missing: false };
+    // Follows the StatPollResult contract: poll() notifies listeners itself when the file actually changed.
+    const poll = vi.fn(async () => {
+      const result = next;
+      next = result ? { ...result, changed: false } : result;
+      if (result?.changed) notify();
+      return result;
+    });
+    const statWatch = new StatWatch({
+      path: "/sessions/a.jsonl",
+      fastMs: FAST,
+      idleMs: IDLE,
+      hotMs: HOT,
+      warmupMs: WARMUP,
+      notify,
+      poll,
+      deps: {
+        watch: (dir, listener) => {
+          const watcher = new FakeWatcher(dir, listener);
+          watchers.push(watcher);
+          if (flapping) {
+            queueMicrotask(() => watcher.fail());
+          }
+          return watcher;
+        },
+      },
+    });
+
+    statWatch.start();
+    try {
+      // Flush the microtask error for the initial watcher created in start() (quick loss #1 at t=0).
+      await Promise.resolve();
+      expect(watchers).toHaveLength(1);
+      expect(watchers[0]!.closed).toBe(true);
+      expect(notify).not.toHaveBeenCalled();
+
+      // Ticks at t=2s (loss #2), t=4s (loss #3 -> 10s backoff until t=14s), t=6s (in backoff), t=8s, t=10s:
+      // poll() runs on every fastMs cycle, notify() stays silent while the file is unchanged, and watch creation pauses.
+      await advance(FAST * 5);
+      expect(poll).toHaveBeenCalledTimes(5);
+      expect(notify).not.toHaveBeenCalled();
+      expect(watchers).toHaveLength(3);
+      expect(statWatch.pollIntervalMs).toBe(FAST);
+
+      // While still backed off (t=12s), a real file change IS detected by poll() and calls notify() once.
+      next = { changed: true, missing: false };
+      await advance(FAST);
+      expect(poll).toHaveBeenCalledTimes(6);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(watchers).toHaveLength(3);
+
+      // Backoff expires at t=14s: re-attaches watcher #4, which also fails (loss #4 -> doubled 20s backoff until t=34s).
+      await advance(FAST);
+      expect(poll).toHaveBeenCalledTimes(7);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(watchers).toHaveLength(4);
+      expect(watchers[3]!.closed).toBe(true);
+
+      // During the doubled backoff (t=14s..24s), poll() continues every fastMs with no new watchers or spurious notifies.
+      await advance(FAST * 5);
+      expect(poll).toHaveBeenCalledTimes(12);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(watchers).toHaveLength(4);
+
+      // Once watching stops flapping, the next retry at t=34s attaches cleanly and relaxes after warm-up.
+      flapping = false;
+      await advance(FAST * 5);
+      expect(poll).toHaveBeenCalledTimes(17);
+      expect(watchers).toHaveLength(5);
+      expect(watchers[4]!.closed).toBe(false);
+      expect(notify).toHaveBeenCalledTimes(1);
+
+      await advance(WARMUP);
+      expect(statWatch.pollIntervalMs).toBe(IDLE);
+
+      // Surviving warm-up resets the flap streak: a later single failure recovers immediately on the next fast tick.
+      watchers[4]!.fail();
+      expect(statWatch.pollIntervalMs).toBe(FAST);
+      await advance(FAST);
+      expect(watchers).toHaveLength(6);
+      expect(watchers[5]!.closed).toBe(false);
+    } finally {
+      statWatch.stop();
+    }
+  });
+
+  it("does not distrust a freshly recovered watcher when poll sees a change that happened while unwatched", async () => {
+    const h = harness();
+    h.statWatch.start();
+    try {
+      await advance(WARMUP);
+      expect(h.statWatch.pollIntervalMs).toBe(IDLE);
+
+      h.current().fail();
+      expect(h.statWatch.pollIntervalMs).toBe(FAST);
+
+      // File changed while no watcher was attached; recovery tick attaches watcher #2 and polls the change.
+      h.setNext({ changed: true, missing: false });
+      await advance(FAST);
+      expect(h.watchers).toHaveLength(2);
+      expect(h.watchers[1]!.closed).toBe(false);
+      expect(h.statWatch.pollIntervalMs).toBe(FAST);
+
+      // Watcher #2 was not distrusted, so it relaxes to IDLE once the hot window elapses.
+      await advance(HOT);
+      expect(h.statWatch.pollIntervalMs).toBe(IDLE);
+
+      // A later unannounced change while watcher #2 IS active is still detected as a real miss and recreates it.
+      h.setNext({ changed: true, missing: false });
+      await advance(IDLE, IDLE);
+      expect(h.watchers).toHaveLength(3);
+      expect(h.watchers[1]!.closed).toBe(true);
+      expect(h.watchers[2]!.closed).toBe(false);
+    } finally {
+      h.statWatch.stop();
+    }
   });
 });
 
@@ -408,15 +532,19 @@ describe("StatWatch shared per-directory watcher", () => {
       expect(a.statWatch.pollIntervalMs).toBe(FAST);
       expect(b.statWatch.pollIntervalMs).toBe(FAST);
 
-      // Directory appears: next tick attaches both subscribers to ONE shared watcher and notifies both.
+      // Directory appears: next tick attaches both subscribers to ONE shared watcher and runs their polls.
       missingDir = false;
+      a.poll.mockClear();
+      b.poll.mockClear();
       await advance(FAST);
       expect(pool.watchers).toHaveLength(1);
-      expect(a.notify).toHaveBeenCalledTimes(1);
-      expect(b.notify).toHaveBeenCalledTimes(1);
+      expect(a.poll).toHaveBeenCalledTimes(1);
+      expect(b.poll).toHaveBeenCalledTimes(1);
+      expect(a.notify).not.toHaveBeenCalled();
+      expect(b.notify).not.toHaveBeenCalled();
 
       // Both warm up and relax to IDLE.
-      await advance(HOT);
+      await advance(WARMUP);
       expect(a.statWatch.pollIntervalMs).toBe(IDLE);
       expect(b.statWatch.pollIntervalMs).toBe(IDLE);
 
@@ -428,14 +556,18 @@ describe("StatWatch shared per-directory watcher", () => {
 
       a.notify.mockClear();
       b.notify.mockClear();
+      a.poll.mockClear();
+      b.poll.mockClear();
       await advance(FAST);
       expect(pool.watchers).toHaveLength(2);
       expect(pool.activeWatchers()).toHaveLength(1);
-      expect(a.notify).toHaveBeenCalledTimes(1);
-      expect(b.notify).toHaveBeenCalledTimes(1);
+      expect(a.poll).toHaveBeenCalledTimes(1);
+      expect(b.poll).toHaveBeenCalledTimes(1);
+      expect(a.notify).not.toHaveBeenCalled();
+      expect(b.notify).not.toHaveBeenCalled();
 
       // Unexpected close event also evicts cleanly and recovers onto ONE fresh handle.
-      await advance(HOT);
+      await advance(WARMUP);
       expect(a.statWatch.pollIntervalMs).toBe(IDLE);
       expect(b.statWatch.pollIntervalMs).toBe(IDLE);
 

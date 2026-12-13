@@ -147,13 +147,13 @@ it("polls a missing parent, observes late creation, and stops notifications on c
   tail.subscribe(notify);
   await mkdir(parent);
   await writeFile(path, "ready\n");
-  vi.advanceTimersByTime(20);
-  expect(notify).toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(20);
+  await vi.waitFor(() => expect(notify).toHaveBeenCalled());
   expect((await tail.readDelta()).lines).toEqual(["ready"]);
   tail.close();
   notify.mockClear();
   await appendFile(path, "later\n");
-  vi.advanceTimersByTime(60);
+  await vi.advanceTimersByTimeAsync(60);
   expect(notify).not.toHaveBeenCalled();
   await expect(tail.read()).rejects.toThrow("closed");
 });

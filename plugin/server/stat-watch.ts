@@ -14,6 +14,11 @@ export const DEFAULT_HOT_WINDOW_MS = 30_000;
 /** A new watcher is cross-checked by the fast poll this long before it is trusted (FSEvents starts asynchronously). */
 export const DEFAULT_WATCH_WARMUP_MS = 10_000;
 
+/** After this many consecutive quick watcher losses (before warm-up), pause re-attaching `fs.watch` and rely on `poll()`. */
+const WATCH_FLAP_THRESHOLD = 3;
+/** Upper bound on exponential backoff between re-attach attempts for a flapping watcher. */
+const MAX_WATCH_BACKOFF_MS = 60_000;
+
 /** What one fallback `lstat` poll saw; the poll notifies listeners itself when the file changed. */
 export interface StatPollResult {
   /** The stat key differs from the last observed one (a first observation is not a change). */
@@ -42,7 +47,7 @@ export interface StatWatchOptions {
   idleMs?: number;
   hotMs?: number;
   warmupMs?: number;
-  /** Called on every watcher event for `path` (or an unnamed event) and when a watcher attaches late. */
+  /** Called on every watcher event for `path` (or an unnamed event). */
   notify: () => void;
   /** One fallback stat poll; `undefined` means it was skipped or failed transiently. */
   poll: () => Promise<StatPollResult | undefined>;
@@ -265,6 +270,8 @@ export class StatWatch {
   private period = 0;
   private eventSinceTick = false;
   private lastActivityAt = Number.NEGATIVE_INFINITY;
+  private consecutiveQuickLosses = 0;
+  private watchRetryAfter = Number.NEGATIVE_INFINITY;
   private missing = true;
   private running = false;
   private ticking = false;
@@ -308,13 +315,18 @@ export class StatWatch {
     this.running = true;
     this.missing = true;
     this.lastActivityAt = Number.NEGATIVE_INFINITY;
+    this.consecutiveQuickLosses = 0;
+    this.watchRetryAfter = Number.NEGATIVE_INFINITY;
     this.ensureWatcher();
+    this.lastPollHandle = this.watcherHandle;
     this.reschedule();
   }
 
   stop(): void {
     this.running = false;
     this.closeWatcher();
+    this.consecutiveQuickLosses = 0;
+    this.watchRetryAfter = Number.NEGATIVE_INFINITY;
     clearInterval(this.timer);
     this.timer = undefined;
     this.period = 0;
@@ -343,14 +355,10 @@ export class StatWatch {
 
   private tick(): void {
     if (!this.running) return;
-    const hadWatcher = this.dirEntry !== undefined;
     this.ensureWatcher();
-    if (!hadWatcher && this.dirEntry) {
-      // The parent appeared (or watching recovered): the file may have been created while nothing watched it.
-      this.lastActivityAt = this.now();
-      this.options.notify();
-      this.reschedule();
-      return;
+    if (this.dirEntry && this.now() - this.watcherSince >= Math.max(this.warmupMs, this.fastMs)) {
+      this.consecutiveQuickLosses = 0;
+      this.watchRetryAfter = Number.NEGATIVE_INFINITY;
     }
     if (this.ticking) return;
     this.ticking = true;
@@ -389,6 +397,8 @@ export class StatWatch {
     if (!this.running || this.dirEntry !== entry || this.watcherHandle !== handle) return;
     this.eventSinceTick = true;
     this.trusted = true;
+    this.consecutiveQuickLosses = 0;
+    this.watchRetryAfter = Number.NEGATIVE_INFINITY;
     this.lastActivityAt = this.now();
     this.reschedule();
     this.options.notify();
@@ -405,6 +415,19 @@ export class StatWatch {
 
   private onWatcherLost(entry: SharedDirWatcher): void {
     if (this.dirEntry !== entry) return;
+    const now = this.now();
+    const quickLossWindowMs = Math.max(this.warmupMs, this.fastMs);
+    if (now - this.watcherSince < quickLossWindowMs) {
+      this.consecutiveQuickLosses++;
+      if (this.consecutiveQuickLosses >= WATCH_FLAP_THRESHOLD) {
+        const exponent = Math.min(this.consecutiveQuickLosses - WATCH_FLAP_THRESHOLD, 10);
+        const delay = Math.min(quickLossWindowMs * 2 ** exponent, Math.max(quickLossWindowMs, MAX_WATCH_BACKOFF_MS));
+        this.watchRetryAfter = now + delay;
+      }
+    } else {
+      this.consecutiveQuickLosses = 0;
+      this.watchRetryAfter = Number.NEGATIVE_INFINITY;
+    }
     this.dirEntry = undefined;
     this.watcherHandle = undefined;
     this.lastPollHandle = undefined;
@@ -413,11 +436,11 @@ export class StatWatch {
 
   private ensureWatcher(): void {
     if (!this.running || this.dirEntry) return;
+    if (this.now() < this.watchRetryAfter) return;
     const acquired = SharedDirWatcher.acquire(this.watchFn, this.dir, this.subscriber);
     if (!acquired) return;
     this.dirEntry = acquired.entry;
     this.watcherHandle = acquired.handle;
-    this.lastPollHandle = acquired.handle;
     this.watcherSince = this.now();
   }
 
