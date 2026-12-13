@@ -1,0 +1,183 @@
+import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import type { MuxHarnessSession } from "./session.js";
+
+export type PromptResult = Extract<ProviderEvent, { type: "session.prompt_result" }>["result"];
+
+/** Maximum settled `clientMessageId` outcomes retained per session for idempotent deduplication (FIFO eviction). */
+export const MAX_PROMPT_RESULT_CACHE = 64;
+
+export interface InFlightEntry {
+  readonly promise: Promise<PromptResult | null>;
+  resolve(result: PromptResult | null): void;
+  settled: boolean;
+}
+
+/** How a turn named by a recorded `turn`/`steer` result ended. */
+export interface TurnEnd {
+  readonly state: "completed" | "failed" | "canceled";
+  readonly message?: string;
+}
+
+/** The idempotency record of one `clientMessageId`: its settled result and, for a turn or steer, how that turn ended. */
+interface PromptRecord {
+  readonly result: PromptResult;
+  end?: TurnEnd;
+}
+
+/**
+ * The replay for a duplicate of a prompt whose turn ended other than `completed` (or whose end was never observed).
+ * The text was (or may have been) written, so this is never `not_written`: the daemon must not send it again.
+ */
+function endedTurnReplay(end: TurnEnd | undefined): PromptResult {
+  const what = end === undefined ? "its turn ended with an unknown outcome"
+    : end.state === "canceled" ? "its turn was canceled" : "its turn failed";
+  const detail = end?.message?.trim().replace(/[.!?]+$/, "");
+  return { type: "failed", error: {
+    message: `This message was already handled and ${what}${detail ? `: ${detail}` : ""}. It was not sent again.`,
+    code: "delivery_uncertain",
+  } };
+}
+
+export function dedupKey(clientMessageId: string | undefined | null): string | null {
+  if (typeof clientMessageId !== "string" || clientMessageId.trim().length === 0) return null;
+  return clientMessageId;
+}
+
+/**
+ * Cache every settled delivery outcome where bytes may have reached the terminal (`turn`, `steer`,
+ * and `failed` with `written_not_submitted` or `delivery_uncertain`). `{ type: "completed" }` is
+ * never emitted or cached directly; it is only synthesized on replay when a cached `turn`/`steer`
+ * refers to a turn that has already ended `completed` (any other end replays `delivery_uncertain`).
+ *
+ * Intentionally do NOT cache `failed` with `code: "not_written"`: nothing was written, so legitimate
+ * daemon retries using the same `clientMessageId` (e.g. `steer` → `auto` fallback or queued `handBack`
+ * retries after transient `busy`/`blocked`) must be allowed to proceed.
+ */
+function shouldCachePromptResult(result: PromptResult): boolean {
+  if (result.type === "turn" || result.type === "steer") return true;
+  return result.type === "failed" &&
+    (result.error.code === "written_not_submitted" || result.error.code === "delivery_uncertain");
+}
+
+export class PromptIdempotencyStore {
+  private readonly maxResultCache: number;
+  private readonly results = new Map<string, PromptRecord>();
+  private readonly inFlightById = new Map<string, InFlightEntry>();
+
+  constructor(private readonly session: MuxHarnessSession, maxResultCache?: number) {
+    this.maxResultCache = Math.max(1, maxResultCache ?? MAX_PROMPT_RESULT_CACHE);
+  }
+
+  /**
+   * Project a cached/coalesced result for duplicate replay. A recorded `turn`/`steer` whose turn has already ended is
+   * not replayed as is, or Paseo daemon would wait for a terminal `session.turn` event that will never fire again:
+   * a turn that ended `completed` replays `{ type: "completed" }`; one that failed, was canceled, or whose end was
+   * never observed replays `failed` with `delivery_uncertain`, so the duplicate neither reads as success nor is resent.
+   */
+  private replayResult(result: PromptResult, end: TurnEnd | undefined): PromptResult {
+    if ((result.type !== "turn" && result.type !== "steer") || this.session.state.tracker.activeTurn === result.turnId) {
+      return result;
+    }
+    return end?.state === "completed" ? { type: "completed" } : endedTurnReplay(end);
+  }
+
+  private emitReplay(clientMessageId: string, result: PromptResult, end: TurnEnd | undefined): void {
+    this.session.emit({
+      type: "session.prompt_result",
+      sessionId: this.session.sessionId,
+      clientMessageId,
+      result: this.replayResult(result, end),
+    });
+  }
+
+  /**
+   * Answer a duplicate `clientMessageId` from its idempotency record, or from the in-flight attempt once it settles.
+   * Returns null (synchronously, so no second attempt can slip in) when this id has no outcome and nothing in flight.
+   */
+  replayDuplicate(key: string, clientMessageId: string): Promise<void> | null {
+    const cached = this.results.get(key);
+    if (cached !== undefined) {
+      this.emitReplay(clientMessageId, cached.result, cached.end);
+      return Promise.resolve();
+    }
+    const existing = this.inFlightById.get(key);
+    if (!existing) return null;
+    return existing.promise.then((result) => {
+      if (result === null || this.session.isAborted) return;
+      const record = this.results.get(key);
+      this.emitReplay(clientMessageId, result, record?.result === result ? record.end : undefined);
+    });
+  }
+
+  beginInFlight(key: string): InFlightEntry {
+    let resolve!: (result: PromptResult | null) => void;
+    const promise = new Promise<PromptResult | null>((r) => { resolve = r; });
+    const entry: InFlightEntry = { promise, resolve, settled: false };
+    this.inFlightById.set(key, entry);
+    return entry;
+  }
+
+  finishInFlight(key: string, entry: InFlightEntry): void {
+    if (!entry.settled) {
+      entry.settled = true;
+      entry.resolve(null);
+    }
+    if (this.inFlightById.get(key) === entry) {
+      this.inFlightById.delete(key);
+    }
+  }
+
+  /** Record how a turn ended on every `turn`/`steer` record that names it, so duplicates replay the real outcome. */
+  noteTurnEnded(turnId: string, state: TurnEnd["state"], message?: string): void {
+    for (const record of this.results.values()) {
+      const { result } = record;
+      if ((result.type === "turn" || result.type === "steer") && result.turnId === turnId && !record.end) {
+        record.end = message ? { state, message } : { state };
+      }
+    }
+  }
+
+  /** Single choke point for all session-level `session.prompt_result` emissions (recording, waiter wakeup, emit). */
+  emitResult(clientMessageId: string, result: PromptResult): void {
+    if (this.session.isAborted) return;
+    const key = dedupKey(clientMessageId);
+    if (key !== null) {
+      this.recordResult(key, result);
+      const inflight = this.inFlightById.get(key);
+      if (inflight) {
+        if (!inflight.settled) {
+          inflight.settled = true;
+          inflight.resolve(result);
+        }
+        this.inFlightById.delete(key);
+      }
+    }
+    this.session.emit({
+      type: "session.prompt_result",
+      sessionId: this.session.sessionId,
+      clientMessageId,
+      result,
+    });
+  }
+
+  private recordResult(key: string, result: PromptResult): void {
+    if (!shouldCachePromptResult(result)) return;
+    if (!this.results.has(key) && this.results.size >= this.maxResultCache) {
+      const oldest = this.results.keys().next().value;
+      if (oldest !== undefined) this.results.delete(oldest);
+    }
+    this.results.set(key, { result });
+  }
+
+  /** Release cached results and wake any pending duplicate waiters when the session closes. */
+  clear(): void {
+    for (const entry of this.inFlightById.values()) {
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.resolve(null);
+      }
+    }
+    this.inFlightById.clear();
+    this.results.clear();
+  }
+}
