@@ -75,6 +75,8 @@ export interface LivePaneIdentity {
   /** No agent detected in this pane; its agent may have exited, or detection failed (e.g. a failed process scan). */
   plain?: boolean;
   agentKind?: string | null;
+  /** True when the entry came from stale/preserved data rather than a fresh backend sample. */
+  stale?: boolean;
 }
 
 export interface SetViewingInput {
@@ -214,12 +216,18 @@ export function livePaneIdentities(agents: readonly AgentInfo[], panes: readonly
     sessionRef: sessionRefOf(agent),
     plain: !agent.agent,
     agentKind: agent.agent ?? null,
+    ...(agent.stale ? { stale: true } : {}),
   }));
   const listed = new Set(agents.map((agent) => agent.terminal_id));
   for (const pane of panes) {
     if (listed.has(pane.terminal_id)) continue;
     listed.add(pane.terminal_id);
-    out.push({ terminalId: pane.terminal_id, sessionRef: null, plain: true });
+    out.push({
+      terminalId: pane.terminal_id,
+      sessionRef: null,
+      plain: true,
+      ...(pane.stale ? { stale: true } : {}),
+    });
   }
   return out;
 }
