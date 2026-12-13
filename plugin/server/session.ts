@@ -81,6 +81,8 @@ export interface SessionDeps {
   compactTimeline?: boolean;
   /** Tests: replaces the real timer between approval polls. Must resolve on abort. */
   approvalSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Optional callback fired when a session's pending approval/question card state changes. */
+  onApprovalChange?: () => void;
   /** Tests: override how long a disconnect must persist before emitting a warning notice (default 5000ms). */
   connectivityNoticeDelayMs?: number;
   /** Tests: override minimum cooldown between repeated disconnect notices (default 5m). */

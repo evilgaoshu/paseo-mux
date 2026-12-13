@@ -52,10 +52,19 @@ export const BlockedBannerSingleBody = memo(function BlockedBannerSingleBody({
   const nowMs = Date.now() + skewMs;
   const { label, project, since } = blockedBannerItemParts(item, nowMs);
   const line = [label, project, since].filter(Boolean).join(" · ");
+  const summaryText = item.agent.pendingDecision?.summary.trim() || null;
+  const resolvedSummaryRow =
+    summaryRow !== undefined ? (
+      summaryRow
+    ) : summaryText ? (
+      <Text style={[styles.muted, styles.paneSummary]} numberOfLines={1} testID="mux-banner-summary">
+        {summaryText}
+      </Text>
+    ) : null;
   return (
     <View style={styles.stackTight}>
       <Text style={styles.bannerText} numberOfLines={1}>{line}</Text>
-      {summaryRow}
+      {resolvedSummaryRow}
     </View>
   );
 });
@@ -84,11 +93,21 @@ export const BlockedBannerRow = memo(function BlockedBannerRow({
   useOptionalTick(parseTimestampMs(item.agent.stateChangedAt) !== null ? TICK_SPEECH_MS : null);
   const nowMs = Date.now() + skewMs;
   const { label, meta } = blockedBannerItemParts(item, nowMs);
+  const summaryText = item.agent.pendingDecision?.summary.trim() || null;
+  const resolvedSummaryRow =
+    summaryRow !== undefined ? (
+      summaryRow
+    ) : summaryText ? (
+      <Text style={[styles.muted, styles.paneSummary]} numberOfLines={1} testID="mux-banner-summary">
+        {summaryText}
+      </Text>
+    ) : null;
+  const accessibilityLabel = [`Open ${label}`, summaryText, meta].filter(Boolean).join(", ");
   const handlePress = useCallback(() => onPress(item), [onPress, item]);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={meta ? `Open ${label}, ${meta}` : `Open ${label}`}
+      accessibilityLabel={accessibilityLabel}
       accessibilityHint="Opens its chat"
       onPress={handlePress}
       style={({ pressed, hovered, focused }: WebPressableState) => [
@@ -100,7 +119,7 @@ export const BlockedBannerRow = memo(function BlockedBannerRow({
     >
       <View style={styles.bannerRowMain}>
         <Text style={styles.bannerRowTitle} numberOfLines={1}>{label}</Text>
-        {summaryRow}
+        {resolvedSummaryRow}
         {meta ? (
           <Text style={styles.bannerRowMeta} numberOfLines={1}>{meta}</Text>
         ) : null}

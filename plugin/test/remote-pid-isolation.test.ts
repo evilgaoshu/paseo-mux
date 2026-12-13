@@ -115,6 +115,8 @@ describe("Issue #16: remote pane PID isolation", () => {
           lastUserAt: "2026-10-01T00:01:00Z",
           lastAssistantAt: "2026-10-01T00:02:00Z",
           model: "local-model",
+          lastAssistantExcerpt: null,
+          lastAssistantExcerptAt: null,
           lastUsage: null,
         },
         mtime: "2026-10-01T00:02:00Z",

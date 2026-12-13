@@ -284,6 +284,8 @@ describe("codex transcript parsing", () => {
       lastUserAt: "2026-12-06T08:00:03.000Z",
       lastAssistantAt: "2026-12-06T08:00:04.000Z",
       model: "o3",
+      lastAssistantExcerpt: "hello",
+      lastAssistantExcerptAt: "2026-12-06T08:00:04.000Z",
     });
   });
 
@@ -763,6 +765,8 @@ describe("codex transcript parsing", () => {
       lastUserAt: null,
       lastAssistantAt: null,
       model: null,
+      lastAssistantExcerpt: null,
+      lastAssistantExcerptAt: null,
     });
 
     // Full rollout: only the single real user prompt and assistant message appear; <turn_aborted> does not mark working or lastUserAt.
@@ -787,6 +791,8 @@ describe("codex transcript parsing", () => {
       lastUserAt: "2026-12-12T08:00:01.200Z",
       lastAssistantAt: "2026-12-12T08:00:02.100Z",
       model: "gpt-5.4",
+      lastAssistantExcerpt: `Codex injects: ${envBlock.replace(/\s+/g, " ").trim()}`,
+      lastAssistantExcerptAt: "2026-12-12T08:00:02.000Z",
     });
 
     // Verify incremental line-by-line parity (both foldCodexTimeline and mapCodexRecordsToProviderItems paths).

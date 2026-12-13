@@ -383,6 +383,8 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
       lastUserAt: "2026-10-01T10:00:10.000Z",
       lastAssistantAt: "2026-10-01T10:00:05.000Z",
       model: "claude-opus-4-6",
+      lastAssistantExcerpt: null,
+      lastAssistantExcerptAt: null,
     });
   });
 

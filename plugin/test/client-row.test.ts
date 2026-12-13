@@ -3,7 +3,7 @@ import { overviewAgentSchema } from "../shared/rpc.js";
 import { clockText, clockTextMs, cacheColdAtMs, classifyCache, cacheText, stateDurationText, tickIntervalMs } from "../client/time.js";
 import { detailLines, formatBlockingSubprocess, rowTexts, rowTickIntervalMs } from "../client/row.js";
 import type { FlatAgent } from "../client/view.js";
-import { agentLabel } from "../client/helpers.js";
+import { agentLabel, agentRowSummary, agentSpeech, blockedBannerText } from "../client/helpers.js";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 const item = (extra: object = {}, id = "t1"): FlatAgent => ({
@@ -503,5 +503,145 @@ describe("detailLines Pane/Terminal deduplication (QA-25)", () => {
     const lines = detailLines(item({ paneId: "p1", terminalId: "t1" }, "t1"), NOW);
     expect(lines.filter((l) => l.label === "Pane ID")).toEqual([{ label: "Pane ID", value: "p1" }]);
     expect(lines.filter((l) => l.label === "Terminal")).toEqual([{ label: "Terminal", value: "t1" }]);
+  });
+});
+
+describe("overview pendingDecision and lastReply helpers (#280)", () => {
+  it("agentRowSummary selects trimmed pendingDecision for blocked, lastReply for finished/idle/done, and null otherwise", () => {
+    expect(
+      agentRowSummary(
+        item({
+          status: "blocked",
+          pendingDecision: { kind: "approval", summary: "  Allow git push?  ", observedAt: "2026-11-12T11:59:00Z" },
+          lastReply: { text: "Earlier reply", at: null },
+        }).agent,
+      ),
+    ).toEqual({ kind: "decision", text: "Allow git push?" });
+
+    expect(
+      agentRowSummary(
+        item({
+          status: "blocked",
+          pendingDecision: null,
+          lastReply: { text: "Earlier reply", at: null },
+        }).agent,
+      ),
+    ).toBeNull();
+
+    expect(
+      agentRowSummary(
+        item({
+          status: "idle",
+          finishedUnseen: true,
+          lastReply: { text: "  Finished refactoring.  ", at: "2026-11-12T11:59:00Z" },
+        }).agent,
+      ),
+    ).toEqual({ kind: "reply", text: "Finished refactoring." });
+
+    expect(
+      agentRowSummary(
+        item({
+          status: "done",
+          finishedUnseen: false,
+          lastReply: { text: "Done!", at: null },
+        }).agent,
+      ),
+    ).toEqual({ kind: "reply", text: "Done!" });
+
+    expect(
+      agentRowSummary(
+        item({
+          status: "working",
+          pendingDecision: { kind: "approval", summary: "Ignored", observedAt: "2026-11-12T11:59:00Z" },
+          lastReply: { text: "Ignored", at: null },
+        }).agent,
+      ),
+    ).toBeNull();
+
+    expect(
+      agentRowSummary(
+        plain({
+          status: "blocked",
+          pendingDecision: { kind: "approval", summary: "Ignored", observedAt: "2026-11-12T11:59:00Z" },
+          lastReply: { text: "Ignored", at: null },
+        }).agent,
+      ),
+    ).toBeNull();
+
+    expect(
+      agentRowSummary(
+        item({
+          status: "idle",
+          lastReply: { text: "   ", at: null },
+        }).agent,
+      ),
+    ).toBeNull();
+  });
+
+  it("blockedBannerText formats 1 agent, 2-3 agents, >3 agents with truncation and clean label fallback", () => {
+    expect(blockedBannerText([])).toBe("");
+
+    const singleWithSummary = item({
+      title: "Fix tests",
+      status: "blocked",
+      pendingDecision: { kind: "approval", summary: "Run npm test", observedAt: "2026-11-12T11:59:00Z" },
+    });
+    expect(blockedBannerText([singleWithSummary])).toBe("Fix tests: Run npm test");
+
+    const singleNoSummary = item({ title: "Fix tests", status: "blocked", pendingDecision: null });
+    expect(blockedBannerText([singleNoSummary])).toBe("Fix tests");
+
+    const longSingleSummary = "A".repeat(120);
+    const singleTruncated = blockedBannerText([
+      item({
+        title: "Long",
+        status: "blocked",
+        pendingDecision: { kind: "approval", summary: longSingleSummary, observedAt: "2026-11-12T11:59:00Z" },
+      }),
+    ]);
+    expect(singleTruncated).toBe(`Long: ${"A".repeat(99)}…`);
+    expect(singleTruncated.slice("Long: ".length).length).toBeLessThanOrEqual(100);
+
+    const a1 = item({
+      title: "Alpha",
+      status: "blocked",
+      pendingDecision: { kind: "approval", summary: "B".repeat(60), observedAt: "2026-11-12T11:59:00Z" },
+    }, "t1");
+    const a2 = item({ title: "Beta", status: "blocked", pendingDecision: null }, "t2");
+    const a3 = item({
+      title: "Gamma",
+      status: "blocked",
+      pendingDecision: { kind: "question", summary: "Which branch?", observedAt: "2026-11-12T11:59:00Z" },
+    }, "t3");
+    const a4 = item({ title: "Delta", status: "blocked", pendingDecision: null }, "t4");
+
+    expect(blockedBannerText([a1, a2])).toBe(`Alpha (${"B".repeat(47)}…), Beta`);
+    expect(blockedBannerText([a1, a2, a3])).toBe(`Alpha (${"B".repeat(47)}…), Beta, Gamma (Which branch?)`);
+    expect(blockedBannerText([a1, a2, a3, a4])).toBe(`Alpha (${"B".repeat(47)}…), Beta, Gamma (Which branch?), …`);
+  });
+
+  it("agentSpeech announces approval decisions, question decisions, and last replies", () => {
+    const noCache = classifyCache(null, "blocked", NOW);
+
+    const approval = item({
+      status: "blocked",
+      pendingDecision: { kind: "approval", summary: "Run rm -rf tmp", observedAt: "2026-11-12T11:59:00Z" },
+    });
+    expect(agentSpeech(approval, "Worker", noCache, NOW)).toContain("needs approval: Run rm -rf tmp");
+
+    const question = item({
+      status: "blocked",
+      pendingDecision: { kind: "question", summary: "Keep existing migrations?", observedAt: "2026-11-12T11:59:00Z" },
+    });
+    expect(agentSpeech(question, "Worker", noCache, NOW)).toContain("needs answer: Keep existing migrations?");
+
+    const reply = item({
+      status: "idle",
+      finishedUnseen: true,
+      lastReply: { text: "Updated schema and tests.", at: "2026-11-12T11:59:00Z" },
+    });
+    const replySpeech = agentSpeech(reply, "Worker", classifyCache(null, "idle", NOW), NOW);
+    expect(replySpeech).toContain("finished, unseen");
+    expect(replySpeech).toContain("last reply: Updated schema and tests.");
   });
 });

@@ -609,7 +609,7 @@ describe("neutral core", () => {
         sessionRoots: () => [dir],
         resolveSessionFile: (ref: { kind: "path" | "id"; value: string }) =>
           ref.kind === "id" ? join(dir, `${ref.value}.jsonl`) : ref.value,
-        foldTranscriptLines: (prev: { sessionStartedAt: string | null; lastAssistantAt: string | null; lastUserAt: string | null; model: string | null }, lines: Iterable<string>) => {
+        foldTranscriptLines: (prev: { sessionStartedAt: string | null; lastAssistantAt: string | null; lastUserAt: string | null; model: string | null; lastAssistantExcerpt: string | null; lastAssistantExcerptAt: string | null }, lines: Iterable<string>) => {
           const next = { ...prev };
           for (const raw of lines) {
             if (!raw.trim()) continue;
