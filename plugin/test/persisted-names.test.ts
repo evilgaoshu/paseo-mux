@@ -11,16 +11,25 @@ describe("persisted on-disk names", () => {
   it("installer scripts export the same names the plugin reads and uninstalls", () => {
     expect(tmuxHooks.TMUX_HOOK_MARKER).toBe(names.TMUX_HOOK_MARKER);
     expect(tmuxHooks.HOOK_PID_ANCESTRY_MARKER).toBe(names.HOOK_PID_ANCESTRY_MARKER);
+    expect(tmuxHooks.HOOK_EVENTS_MARKER).toBe(names.HOOK_EVENTS_MARKER);
     expect(tmuxHooks.HOOK_SCRIPT_NAME).toBe(names.HOOK_SCRIPT_NAME);
     expect(tmuxHooks.CLAUDE_STATUSLINE_MARKER).toBe(names.CLAUDE_STATUSLINE_MARKER);
     expect(tmuxHooks.CLAUDE_STATUSLINE_SCRIPT_NAME).toBe(names.CLAUDE_STATUSLINE_SCRIPT_NAME);
     expect(tmuxHooks.PI_HOOK_EXT_NAME).toBe(names.PI_HOOK_EXT_NAME);
+    expect(tmuxHooks.TMUX_EVENTS_SUBDIR).toBe(names.TMUX_EVENTS_SUBDIR);
+    expect(tmuxHooks.HC_EVENTS_SUBDIR).toBe(names.HC_EVENTS_SUBDIR);
+    expect(tmuxHooks.REX_EVENTS_SUBDIR).toBe(names.REX_EVENTS_SUBDIR);
+    expect(tmuxHooks.CLAUDE_HOOK_EVENT_KEYS).toEqual(names.CLAUDE_HOOK_EVENT_KEYS);
     expect(piCompanion.COMPANION_NAME).toBe(names.PI_COMPANION_NAME);
     expect(cleanupCore.STATE_DIR_NAME).toBe(names.STATE_DIR_NAME);
     expect(cleanupCore.FINISHED_UNSEEN_STATE_FILE).toBe(names.FINISHED_UNSEEN_STATE_FILE);
     expect(cleanupCore.KNOWN_STATE_FILES).toContain(names.FINISHED_UNSEEN_STATE_FILE);
     expect(cleanupCore.HOOK_SCRIPT_NAME).toBe(names.HOOK_SCRIPT_NAME);
     expect(cleanupCore.CLAUDE_STATUSLINE_SCRIPT_NAME).toBe(names.CLAUDE_STATUSLINE_SCRIPT_NAME);
+    expect(cleanupCore.TMUX_EVENTS_SUBDIR).toBe(names.TMUX_EVENTS_SUBDIR);
+    expect(cleanupCore.HC_EVENTS_SUBDIR).toBe(names.HC_EVENTS_SUBDIR);
+    expect(cleanupCore.REX_EVENTS_SUBDIR).toBe(names.REX_EVENTS_SUBDIR);
+    expect(cleanupCore.CLAUDE_HOOK_EVENT_KEYS).toEqual(names.CLAUDE_HOOK_EVENT_KEYS);
     expect(cleanupCore.LEGACY_HOOKS_ENTRY).toBe(names.LEGACY_HOOKS_ENTRY);
   });
 

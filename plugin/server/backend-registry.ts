@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import type { HookStatusComparison } from "../shared/rpc.js";
 import type { BackendMode, muxSettings } from "../shared/settings.js";
 import type { AgentProbeTable } from "./backend/agent-probes.js";
 import { createCompositeBackend, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
@@ -24,6 +25,7 @@ export interface SettingsSource<TValues = MuxSettingsValues> {
 export type DisposableBackendClient = PaneBackendClient & {
   dispose(reason?: BackendError): void;
   retireOverviewResources?(): void;
+  getHookStatusComparison?(): HookStatusComparison | null;
 };
 
 export interface BackendRegistryOptions {
@@ -60,6 +62,8 @@ export interface BackendRegistry {
   onInvalidate(listener: () => void): () => void;
   /** Subscribe to any reconciled settings change (including harness flags, default launch backend, and notifications). */
   onSettingsChange(listener: () => void): () => void;
+  /** Read privacy-safe tmux hook-vs-screen shadow comparison counters from an already-active tmux client without starting one. */
+  getHookStatusComparison(): HookStatusComparison | null;
   /** Idempotent shutdown: clears timers, unsubscribes settings, and disposes all active & retired clients. */
   stop(): void;
 }
@@ -550,6 +554,9 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     retiredPinned.clear();
   };
 
+  const getHookStatusComparison = (): HookStatusComparison | null =>
+    activeTmux?.client.getHookStatusComparison?.() ?? null;
+
   return {
     readSettings,
     getHerdrCoreClient,
@@ -559,6 +566,7 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     pin,
     onInvalidate,
     onSettingsChange,
+    getHookStatusComparison,
     stop,
   };
 }

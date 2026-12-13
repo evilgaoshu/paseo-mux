@@ -19,11 +19,32 @@ export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
  * ignore a record left by an agent process that has since exited. Hooks without it are reported as outdated.
  */
 export const HOOK_PID_ANCESTRY_MARKER = "paseo-mux hook records pid ancestry";
+/**
+ * Present in Claude Code hooks that also record async lifecycle events (`UserPromptSubmit`, `PermissionRequest`,
+ * `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`, `Interrupt`). Older Claude hooks without it are
+ * reported as outdated so re-running the installer upgrades them.
+ */
+export const HOOK_EVENTS_MARKER = "paseo-mux hook records lifecycle events";
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
 export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";
 export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
 export const PI_COMPANION_NAME = "paseo-mux-pi-input.ts";
 export const PI_COMPANION_MARKER = "// paseo-mux Pi input companion.";
+/** Subdirectories under `<stateRoot>/<STATE_DIR_NAME>/` storing per-event async hook records. */
+export const TMUX_EVENTS_SUBDIR = "tmux-events";
+export const HC_EVENTS_SUBDIR = "hc-events";
+export const REX_EVENTS_SUBDIR = "rex-events";
+/** All Claude Code hook event keys managed by `install-tmux-hooks.mjs` and removed on uninstall. */
+export const CLAUDE_HOOK_EVENT_KEYS = Object.freeze([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PermissionRequest",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "Stop",
+  "StopFailure",
+  "Interrupt",
+] as const);
 /** Key of our entry in a hooks JSON object written by older installers. */
 export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";

@@ -636,6 +636,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
         agentBaselines[adapter.id] = adapter.cliVersion.verifiedBaseline;
       }
     }
+    const hookStatusComparison = deps.readHookStatusComparison?.() ?? undefined;
     return buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
       nodeVersion: process.version,
@@ -649,6 +650,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       ...(backends ? { backends } : {}),
       ...(cliVersions ? { cliVersions } : {}),
       ...(Object.keys(agentBaselines).length > 0 ? { agentBaselines } : {}),
+      ...(hookStatusComparison ? { hookStatusComparison } : {}),
       agents,
       home: home(),
     });

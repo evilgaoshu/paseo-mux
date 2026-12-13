@@ -1,5 +1,11 @@
-import { TMUX_HOOK_MARKER } from "../../shared/persisted-names.js";
+import { TMUX_EVENTS_SUBDIR, TMUX_HOOK_MARKER } from "../../shared/persisted-names.js";
 import { join } from "node:path";
+import {
+  listHookEventFiles,
+  readValidatedHookEvents,
+  resolveHookEventsDir,
+  type HookEventRecord,
+} from "../backend/hook-events.js";
 import {
   clearHookSessionRecord,
   listHookIntegrations,
@@ -17,6 +23,7 @@ export interface TmuxHookStoreOptions {
   home?: string;
   env?: Readonly<Record<string, string | undefined>>;
   stateDir?: string;
+  eventsDir?: string;
 }
 
 export interface TmuxHookSessionRecord {
@@ -38,6 +45,62 @@ export function tmuxSessionStateDir(opts: TmuxHookStoreOptions = {}): string {
     env: opts.env,
   });
 }
+
+/** Directory holding immutable per-event async hook JSON files for tmux panes. */
+export function tmuxEventsStateDir(opts: TmuxHookStoreOptions = {}): string {
+  return resolveHookEventsDir({
+    subdir: TMUX_EVENTS_SUBDIR,
+    envVar: "PASEO_MUX_TMUX_EVENTS_DIR",
+    explicitDir: opts.eventsDir,
+    home: opts.home,
+    env: opts.env,
+  });
+}
+
+export interface ReadTmuxHookEventsParams {
+  rawPaneId: string;
+  expectedAgent: string;
+  expectedSessionId: string | null | undefined;
+  livePids: ReadonlySet<number> | null | undefined;
+  agentRootPid?: number | null;
+  dirEntries?: readonly string[];
+  readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
+  now?: () => number;
+  ttlMs?: number;
+  pruneStaleFiles?: boolean;
+}
+
+/**
+ * Read and strictly validate async lifecycle hook events for a local tmux pane.
+ * Rejects records missing `ancestors`, mismatched pane/session/agent, or timestamps not after the foreground process start time.
+ */
+export async function readTmuxHookEvents(
+  params: ReadTmuxHookEventsParams,
+  opts: TmuxHookStoreOptions = {},
+): Promise<HookEventRecord[]> {
+  const parsedPane = parseTmuxPaneId(params.rawPaneId);
+  if (!parsedPane) return [];
+  const filePrefix = sanitizePaneFilename(parsedPane);
+  if (!filePrefix) return [];
+  return readValidatedHookEvents({
+    eventsDir: tmuxEventsStateDir(opts),
+    dirEntries: params.dirEntries,
+    filePrefix,
+    idField: "paneId",
+    expectedId: parsedPane,
+    expectedAgent: params.expectedAgent,
+    expectedSessionId: params.expectedSessionId,
+    livePids: params.livePids,
+    agentRootPid: params.agentRootPid,
+    isLocal: true,
+    readProcessStartTimeMs: params.readProcessStartTimeMs,
+    now: params.now,
+    ttlMs: params.ttlMs,
+    pruneStaleFiles: params.pruneStaleFiles,
+  });
+}
+
+export { listHookEventFiles };
 
 /** Path of the JSON file recording the active native session for a tmux pane (`%3` -> `.../pane-3.json`). */
 export function tmuxSessionFilePath(rawPaneId: string, opts: TmuxHookStoreOptions = {}): string | null {

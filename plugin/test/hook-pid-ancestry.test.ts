@@ -10,7 +10,7 @@ import { resolveLayeredSessionRef } from "../server/backend/session-ref.js";
 import { resolveHcSessionRef } from "../server/herdr-core/session-resolve.js";
 import { readTmuxSessionHook } from "../server/tmux/hooks.js";
 import { buildShellHookScript } from "../scripts/install-tmux-hooks.mjs";
-import { HOOK_PID_ANCESTRY_MARKER, HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
+import { HOOK_EVENTS_MARKER, HOOK_PID_ANCESTRY_MARKER, HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
 
 let dir: string;
 beforeEach(async () => {
@@ -165,17 +165,30 @@ describe("hook record pid ancestry", () => {
     expect(await readTmuxSessionHook("%7", { stateDir }, new Set([2 ** 22 + 12345]))).toBeNull();
   });
 
-  it("reports hooks that do not record ancestry as outdated", async () => {
+  it("reports hooks that do not record ancestry (or Claude lifecycle events) as outdated", async () => {
     const fakeHome = join(dir, "home");
     await mkdir(join(fakeHome, ".claude", "hooks"), { recursive: true });
+    await mkdir(join(fakeHome, ".codex", "hooks"), { recursive: true });
     await mkdir(join(fakeHome, ".pi", "agent", "extensions"), { recursive: true });
+    // Older Claude hook with ancestry marker only must now report as outdated so re-running installer upgrades it.
     await writeFile(join(fakeHome, ".claude", "hooks", HOOK_SCRIPT_NAME), `# ${TMUX_HOOK_MARKER}\n# ${HOOK_PID_ANCESTRY_MARKER}\n`);
+    await writeFile(join(fakeHome, ".codex", "hooks", HOOK_SCRIPT_NAME), `# ${TMUX_HOOK_MARKER}\n# ${HOOK_PID_ANCESTRY_MARKER}\n`);
     await writeFile(join(fakeHome, ".pi", "agent", "extensions", PI_HOOK_EXT_NAME), `// ${TMUX_HOOK_MARKER}\n`);
 
-    const list = await listHookIntegrations("tmux hook", { home: fakeHome, env: {} });
-    expect(list.find((i) => i.target === "claude")).toMatchObject({ state: "current" });
-    expect(list.find((i) => i.target === "pi")).toMatchObject({ state: "outdated" });
-    expect(list.find((i) => i.target === "codex")).toMatchObject({ state: "not_installed" });
+    const beforeUpgrade = await listHookIntegrations("tmux hook", { home: fakeHome, env: {} });
+    expect(beforeUpgrade.find((i) => i.target === "claude")).toMatchObject({ state: "outdated" });
+    expect(beforeUpgrade.find((i) => i.target === "codex")).toMatchObject({ state: "current" });
+    expect(beforeUpgrade.find((i) => i.target === "pi")).toMatchObject({ state: "outdated" });
+    expect(beforeUpgrade.find((i) => i.target === "antigravity-cli")).toMatchObject({ state: "not_installed" });
+
+    // Upgraded Claude hook carrying both markers reports current.
+    await writeFile(
+      join(fakeHome, ".claude", "hooks", HOOK_SCRIPT_NAME),
+      `# ${TMUX_HOOK_MARKER}\n# ${HOOK_PID_ANCESTRY_MARKER}\n# ${HOOK_EVENTS_MARKER}\n`,
+    );
+    const afterUpgrade = await listHookIntegrations("tmux hook", { home: fakeHome, env: {} });
+    expect(afterUpgrade.find((i) => i.target === "claude")).toMatchObject({ state: "current" });
+    expect(buildShellHookScript({ agent: "claude", idFields: ["session_id"] })).toContain(HOOK_EVENTS_MARKER);
     expect(buildShellHookScript({ agent: "codex", idFields: ["session_id"] })).toContain(HOOK_PID_ANCESTRY_MARKER);
   });
 });

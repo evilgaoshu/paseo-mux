@@ -2,13 +2,18 @@
 // Optional installer for lightweight tmux session-reporting hooks (Claude Code, Codex, Antigravity CLI, Pi).
 // Every installed hook exits immediately (no-op) when HERDR_ENV=1 or TMUX_PANE is unset, so it never
 // interferes with the backend sessions or plain non-tmux terminals.
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CLAUDE_HOOK_EVENT_KEYS,
   CLAUDE_STATUSLINE_SCRIPT_NAME,
+  HC_EVENTS_SUBDIR,
   HOOK_SCRIPT_NAME,
+  REX_EVENTS_SUBDIR,
+  TMUX_EVENTS_SUBDIR,
   cleanupStateDirs,
   existingFileMode as existingMode,
   isManagedClaudeStatusLine,
@@ -24,9 +29,127 @@ import {
 export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
 /** Marks hooks whose records carry `ancestors`; the plugin reports hooks without it as outdated. */
 export const HOOK_PID_ANCESTRY_MARKER = "paseo-mux hook records pid ancestry";
-export { HOOK_SCRIPT_NAME, CLAUDE_STATUSLINE_SCRIPT_NAME };
+/** Marks Claude Code hooks that also record async lifecycle events; older Claude hooks report as outdated. */
+export const HOOK_EVENTS_MARKER = "paseo-mux hook records lifecycle events";
+export {
+  CLAUDE_HOOK_EVENT_KEYS,
+  CLAUDE_STATUSLINE_SCRIPT_NAME,
+  HC_EVENTS_SUBDIR,
+  HOOK_SCRIPT_NAME,
+  REX_EVENTS_SUBDIR,
+  TMUX_EVENTS_SUBDIR,
+};
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
+
+/**
+ * Official Claude Code version floors for hook events & features (verified against anthropics/claude-code CHANGELOG.md):
+ * - SessionStart:       1.0.62  (installed unconditionally, synchronous — existing behavior)
+ * - async: true floor:  2.1.75  (async hooks added ~2.1.0; 2.1.72 fixed stdin delivery; 2.1.75 suppressed noisy completion
+ *                                messages by default. All new lifecycle hooks require `async: true` -> gated on >= 2.1.75)
+ * - UserPromptSubmit:   1.0.54  (async -> gated on >= 2.1.75)
+ * - PermissionRequest:  2.0.45  (async -> gated on >= 2.1.75)
+ * - PostToolUse:        1.0.x   (async -> gated on >= 2.1.75)
+ * - PostToolUseFailure: ~2.1.0  (async -> gated on >= 2.1.75)
+ * - Stop:               1.0.x   (async -> gated on >= 2.1.75)
+ * - StopFailure:        2.1.78  (added in 2.1.78, async -> gated on >= 2.1.78)
+ * - Interrupt:          2.1.335 (added in 2.1.335, async -> gated on >= 2.1.335)
+ *
+ * Unknown hook event names cause Claude Code to pause on a "Settings Warning" menu at startup.
+ * Therefore when `claude --version` is unavailable or unparsable, ONLY `SessionStart` is registered (fail-closed).
+ */
+export const CLAUDE_LIFECYCLE_HOOK_SPECS = Object.freeze([
+  Object.freeze({ eventKey: "UserPromptSubmit", minVersion: "2.1.75", async: true }),
+  Object.freeze({ eventKey: "PermissionRequest", minVersion: "2.1.75", async: true }),
+  Object.freeze({ eventKey: "PostToolUse", minVersion: "2.1.75", async: true }),
+  Object.freeze({ eventKey: "PostToolUseFailure", minVersion: "2.1.75", async: true }),
+  Object.freeze({ eventKey: "Stop", minVersion: "2.1.75", async: true }),
+  Object.freeze({ eventKey: "StopFailure", minVersion: "2.1.78", async: true }),
+  Object.freeze({ eventKey: "Interrupt", minVersion: "2.1.335", async: true }),
+]);
+
+/**
+ * @typedef {{ major: number; minor: number; patch: number; prerelease?: boolean }} Semver
+ * @typedef {{ eventKey: string; matcher?: string; async?: boolean }} ClaudeLikeHookSpec
+ */
+
+/**
+ * Parse the first `MAJOR.MINOR.PATCH` semver tuple from `claude --version` output (e.g. `"2.1.332 (Claude Code)"`).
+ * Recognises SemVer `-prerelease` suffixes so e.g. `"2.1.335-rc.1"` sorts strictly below `"2.1.335"`.
+ * @param {unknown} raw
+ * @returns {Semver | null}
+ */
+export function parseClaudeSemver(raw) {
+  if (typeof raw !== "string") return null;
+  const match = /\b(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?/.exec(raw);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null;
+  return { major, minor, patch, prerelease: Boolean(match[4]) };
+}
+
+/**
+ * Compare two semver tuples (SemVer 2.0 precedence: a prerelease sorts strictly below its matching release).
+ * @param {Semver} a
+ * @param {Semver} b
+ * @returns {number}
+ */
+export function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  const aPre = Boolean(a.prerelease);
+  const bPre = Boolean(b.prerelease);
+  if (aPre === bPre) return 0;
+  return aPre ? -1 : 1;
+}
+
+/**
+ * Detect installed Claude Code version via `claude --version`. Returns `null` (fail-closed) when `PATH` is empty,
+ * `claude` is missing, times out, fails, or prints an unparsable version string.
+ * @param {Readonly<Record<string, string | undefined>>} env
+ * @returns {Semver | null}
+ */
+export function detectClaudeVersion(env) {
+  if (!env.PATH?.trim()) return null;
+  try {
+    const res = spawnSync("claude", ["--version"], {
+      env: /** @type {NodeJS.ProcessEnv} */ ({ ...env }),
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (res.error || res.status !== 0) return null;
+    return parseClaudeSemver(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Select the Claude hook event specs safe to register for `version`.
+ * `SessionStart` is always registered; lifecycle events are registered only when `version` is parsed and meets each
+ * event's minimum floor.
+ * @param {Semver | null} version
+ * @returns {{ registered: ClaudeLikeHookSpec[]; skipped: Array<{ eventKey: string; minVersion: string }> }}
+ */
+export function selectClaudeHookEvents(version) {
+  /** @type {ClaudeLikeHookSpec[]} */
+  const registered = [{ eventKey: "SessionStart", matcher: "startup|resume|clear|compact|fork", async: false }];
+  /** @type {Array<{ eventKey: string; minVersion: string }>} */
+  const skipped = [];
+  for (const spec of CLAUDE_LIFECYCLE_HOOK_SPECS) {
+    const floor = parseClaudeSemver(spec.minVersion);
+    if (version && floor && compareSemver(version, floor) >= 0) {
+      registered.push({ eventKey: spec.eventKey, async: spec.async });
+    } else {
+      skipped.push({ eventKey: spec.eventKey, minVersion: spec.minVersion });
+    }
+  }
+  return { registered, skipped };
+}
 
 /**
  * @typedef {{
@@ -39,6 +162,10 @@ export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
  *   kind: "claude-settings";
  *   eventKey: string;
  *   matcher: string;
+ *   eventSpecs: readonly ClaudeLikeHookSpec[];
+ *   uninstallEventKeys: readonly string[];
+ *   claudeVersion: Semver | null;
+ *   skippedEvents: ReadonlyArray<{ eventKey: string; minVersion: string }>;
  *   script: string;
  * }} ClaudeTarget
  *
@@ -52,6 +179,8 @@ export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
  *   kind: "codex-hooks";
  *   eventKey: string;
  *   matcher: string | undefined;
+ *   eventSpecs: readonly ClaudeLikeHookSpec[];
+ *   uninstallEventKeys: readonly string[];
  *   script: string;
  * }} CodexTarget
  *
@@ -134,10 +263,11 @@ export function buildShellHookScript({ agent, idFields, pathFields = [], emitEmp
   const exitHelper = emitEmptyJson ? "printf '{}\\n'\n  exit 0" : "exit 0";
   const idList = JSON.stringify(idFields);
   const pathList = JSON.stringify(pathFields);
+  const eventsMarkerLine = agent === "claude" ? `# ${HOOK_EVENTS_MARKER}\n` : "";
   return `#!/bin/sh
 # ${TMUX_HOOK_MARKER} (${agent})
 # ${HOOK_PID_ANCESTRY_MARKER}
-# Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
+${eventsMarkerLine}# Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
 set -eu
 
 noop() {
@@ -152,7 +282,10 @@ REX_ID="\${REX_BLOCK:-}"
 command -v python3 >/dev/null 2>&1 || noop
 
 python3 -c '
-import datetime, json, os, re, sys, tempfile
+import datetime, json, os, re, secrets, sys, tempfile, time
+
+# Capture hook start timestamp immediately before stdin read or process inspection.
+ts_ms = int(time.time() * 1000)
 
 pane_id, hc_id, rex_id, agent = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 id_fields = json.loads(sys.argv[5])
@@ -181,8 +314,20 @@ except Exception:
 if not isinstance(payload, dict):
     raise SystemExit(0)
 
-# Ignore Claude Code subagents that carry agent_id.
-if agent == "claude" and payload.get("agent_id"):
+CLAUDE_LIFECYCLE_EVENTS = {
+    "UserPromptSubmit",
+    "PermissionRequest",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+    "StopFailure",
+    "Interrupt",
+}
+event_name = payload.get("hook_event_name") if isinstance(payload.get("hook_event_name"), str) else None
+is_claude_lifecycle = agent == "claude" and event_name in CLAUDE_LIFECYCLE_EVENTS
+
+# Ignore Claude Code subagents for SessionStart; NEVER ignore PermissionRequest subagents (they appear in the same pane).
+if agent == "claude" and not is_claude_lifecycle and payload.get("agent_id"):
     raise SystemExit(0)
 
 def pick(keys):
@@ -192,22 +337,31 @@ def pick(keys):
             return v.strip()
     return None
 
-value = pick(id_fields)
-kind = "id"
-if not value:
-    value = pick(path_fields)
-    kind = "path"
-if not value:
-    raise SystemExit(0)
+if is_claude_lifecycle:
+    session_id = pick(["session_id"])
+    if not session_id or len(session_id) > 256:
+        raise SystemExit(0)
+    value = session_id
+    kind = "id"
+else:
+    value = pick(id_fields)
+    kind = "id"
+    if not value:
+        value = pick(path_fields)
+        kind = "path"
+    if not value:
+        raise SystemExit(0)
 
 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 # Parent pid chain of this hook (its shell, any shell the agent ran it through, the agent, ...). The plugin accepts
-# the record only while one of these is still the pane foreground job, so a record left by an exited agent is ignored.
-def parent_chain():
+# records only while one of these is still the pane foreground job, so records left by an exited agent are ignored.
+# On non-Linux (macOS), non-codex hooks walk per-pid \`ps -o ppid= -p <pid>\` (~5ms total) instead of full \`ps -A\` (~55ms).
+def parent_chain(need_cmds):
     chain = []
     cmds = []
     table = None
+    ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
     pid = os.getppid()
     while pid > 1 and pid not in chain and len(chain) < 32:
         chain.append(pid)
@@ -217,34 +371,45 @@ def parent_chain():
             with open(f"/proc/{pid}/stat", "r") as fh:
                 stat = fh.read()
             ppid = int(stat[stat.rindex(")") + 1:].split()[1])
-            try:
-                with open(f"/proc/{pid}/cmdline", "rb") as cfh:
-                    cmd = " ".join(p.decode("utf-8", "replace") for p in cfh.read().split(b"\\x00") if p)
-            except Exception:
-                cmd = ""
+            if need_cmds:
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as cfh:
+                        cmd = " ".join(p.decode("utf-8", "replace") for p in cfh.read().split(b"\\x00") if p)
+                except Exception:
+                    cmd = ""
         except Exception:
-            if table is None:
-                table = {}
+            if not need_cmds and table is None and len(chain) <= 12:
                 try:
                     import subprocess
-                    ps = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
-                    out = subprocess.run([ps, "-A", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=2).stdout
-                    for line in out.splitlines():
-                        cols = line.split(None, 2)
-                        if len(cols) >= 2 and cols[0].isdigit() and cols[1].isdigit():
-                            table[int(cols[0])] = (int(cols[1]), cols[2] if len(cols) > 2 else "")
+                    out = subprocess.run([ps_bin, "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=1).stdout.strip()
+                    if out.isdigit():
+                        ppid = int(out)
                 except Exception:
-                    pass
-            entry = table.get(pid)
-            if entry is not None:
-                ppid, cmd = entry
-        cmds.append(cmd)
+                    ppid = None
+            if ppid is None:
+                if table is None:
+                    table = {}
+                    try:
+                        import subprocess
+                        fmt = "pid=,ppid=,command=" if need_cmds else "pid=,ppid="
+                        out = subprocess.run([ps_bin, "-A", "-o", fmt], capture_output=True, text=True, timeout=2).stdout
+                        for line in out.splitlines():
+                            cols = line.split(None, 2) if need_cmds else line.split()
+                            if len(cols) >= 2 and cols[0].isdigit() and cols[1].isdigit():
+                                table[int(cols[0])] = (int(cols[1]), cols[2] if (need_cmds and len(cols) > 2) else "")
+                    except Exception:
+                        pass
+                entry = table.get(pid)
+                if entry is not None:
+                    ppid, cmd = entry
+        if need_cmds:
+            cmds.append(cmd)
         if ppid is None:
             break
         pid = ppid
     return chain, cmds
 
-ancestors, ancestor_cmds = parent_chain()
+ancestors, ancestor_cmds = parent_chain(agent == "codex")
 # Codex shared background daemon (codex app-server --managed-daemon) runs SessionStart hooks for all connected TUIs
 # under the daemon process rather than the foreground TUI; if the daemon was auto-started from pane A, its inherited
 # TMUX_PANE / HC_TERMINAL_ID / REX_BLOCK would overwrite pane A with another pane session. Skip daemon-spawned hooks.
@@ -255,14 +420,18 @@ if agent == "codex":
             raise SystemExit(0)
 xdg = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state")
 
-def write_record(state_dir, filename, record):
+def write_record(state_dir, filename, record, tmp_prefix=".rec-"):
+    if os.path.islink(state_dir):
+        return
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     target = os.path.join(state_dir, filename)
-    fd, tmp = tempfile.mkstemp(prefix=".rec-", suffix=".tmp", dir=state_dir)
+    if os.path.islink(target):
+        return
+    fd, tmp = tempfile.mkstemp(prefix=tmp_prefix, suffix=".tmp", dir=state_dir)
     try:
         os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\\n")
+            fh.write(json.dumps(record, separators=(",", ":")) + "\\n")
         os.replace(tmp, target)
     except Exception:
         try:
@@ -270,47 +439,177 @@ def write_record(state_dir, filename, record):
         except OSError:
             pass
 
-if valid_tmux:
-    state_override = os.environ.get("PASEO_MUX_TMUX_STATE_DIR", "").strip()
-    tmux_dir = os.path.expanduser(state_override) if state_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "tmux-sessions")
-    write_record(tmux_dir, f"pane-{pane_id[1:]}.json", {
-        "paneId": pane_id,
-        "agent": agent,
-        "kind": kind,
-        "value": value,
-        "pid": os.getppid(),
-        "ancestors": ancestors,
-        "updatedAt": now_iso,
-    })
+if is_claude_lifecycle:
+    MAX_TOOL_INPUT_BYTES = 8192
+    EVENT_TTL_MS = 30 * 60 * 1000
+    TMP_TTL_SEC = 5 * 60
+    MAX_EVENTS_PER_PANE = 24
+    MAX_EVENTS_PER_DIR = 256
+    EVENT_FILE_RE = re.compile(r"^(.+)-(\\d+)-(ev|perm)-(\\d+)-[0-9a-f]{8}\\.json$")
 
-if valid_hc:
-    hc_override = os.environ.get("PASEO_MUX_HC_STATE_DIR", "").strip()
-    hc_dir = os.path.expanduser(hc_override) if hc_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "hc-sessions")
-    safe_addr = hc_id.replace("/", "__")
-    write_record(hc_dir, f"addr-{safe_addr}.json", {
-        "address": hc_id,
-        "agent": agent,
-        "kind": kind,
-        "value": value,
+    base_event = {
+        "v": 1,
+        "agent": "claude",
+        "event": event_name,
+        "sessionId": value,
+        "ts": ts_ms,
         "pid": os.getppid(),
         "ancestors": ancestors,
-        "updatedAt": now_iso,
-    })
+    }
+    raw_agent_id = payload.get("agent_id")
+    if isinstance(raw_agent_id, str) and raw_agent_id.strip():
+        base_event["agentId"] = raw_agent_id.strip()[:128]
+    if event_name in ("PermissionRequest", "PostToolUse", "PostToolUseFailure"):
+        tn = payload.get("tool_name")
+        if isinstance(tn, str) and tn.strip():
+            base_event["toolName"] = tn.strip()[:128]
+    if event_name in ("PostToolUse", "PostToolUseFailure"):
+        tid = payload.get("tool_use_id")
+        if isinstance(tid, str) and tid.strip():
+            base_event["toolUseId"] = tid.strip()[:128]
+    # Data minimization: ONLY PermissionRequest may store tool_input; never store prompt, tool_response, error, or last_assistant_message.
+    if event_name == "PermissionRequest" and "tool_input" in payload and payload["tool_input"] is not None:
+        try:
+            serialized_ti = json.dumps(payload["tool_input"], separators=(",", ":"))
+            ti_bytes = len(serialized_ti.encode("utf-8"))
+            if ti_bytes <= MAX_TOOL_INPUT_BYTES:
+                base_event["toolInput"] = payload["tool_input"]
+            else:
+                # Never silently truncate: mark explicitly as truncated and omit partial toolInput.
+                base_event["toolInputTruncated"] = True
+                base_event["toolInputBytes"] = ti_bytes
+        except Exception:
+            base_event["toolInputTruncated"] = True
 
-if valid_rex:
-    rex_override = os.environ.get("PASEO_MUX_REX_STATE_DIR", "").strip()
-    rex_dir = os.path.expanduser(rex_override) if rex_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "rex-sessions")
-    safe_block = rex_id[len("block:"):]
-    write_record(rex_dir, f"block-{safe_block}.json", {
-        "blockId": rex_id,
-        "agent": agent,
-        "kind": kind,
-        "value": value,
-        "pid": os.getppid(),
-        "ancestors": ancestors,
-        "updatedAt": now_iso,
-    })
-' "$PANE_ID" "$HC_ID" "$REX_ID" ${JSON.stringify(agent)} '${idList}' '${pathList}' 2>/dev/null || true
+    tag = "perm" if event_name == "PermissionRequest" else "ev"
+    rand_hex = secrets.token_hex(4)
+
+    def safe_unlink(path):
+        try:
+            if not os.path.islink(path) and os.path.isfile(path):
+                os.unlink(path)
+        except OSError:
+            pass
+
+    def record_event(events_dir, prefix, id_field, id_val):
+        filename = f"{prefix}-{ts_ms}-{tag}-{os.getpid()}-{rand_hex}.json"
+        rec = dict(base_event)
+        rec[id_field] = id_val
+        write_record(events_dir, filename, rec, tmp_prefix=".ev-")
+        # Prune handled PermissionRequest files (deleting toolInput), expired files, and enforce count caps.
+        try:
+            entries = os.listdir(events_dir)
+        except OSError:
+            return
+        now_sec = ts_ms / 1000.0
+        cutoff_ms = ts_ms - EVENT_TTL_MS
+        pane_files = []
+        all_files = []
+        for name in entries:
+            full = os.path.join(events_dir, name)
+            if name.startswith(".ev-") and name.endswith(".tmp"):
+                try:
+                    st = os.lstat(full)
+                    if not os.path.islink(full) and (now_sec - st.st_mtime) > TMP_TTL_SEC:
+                        os.unlink(full)
+                except OSError:
+                    pass
+                continue
+            m = EVENT_FILE_RE.match(name)
+            if not m:
+                continue
+            f_prefix, f_ts_str, f_tag = m.group(1), m.group(2), m.group(3)
+            f_ts = int(f_ts_str)
+            if f_ts < cutoff_ms:
+                safe_unlink(full)
+                continue
+            if tag != "perm" and f_prefix == prefix and f_tag == "perm" and f_ts <= ts_ms:
+                should_prune_perm = False
+                is_main_turn_boundary = (not base_event.get("agentId")) and event_name in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt")
+                if is_main_turn_boundary:
+                    should_prune_perm = True
+                else:
+                    try:
+                        if not os.path.islink(full) and os.path.isfile(full):
+                            with open(full, "r", encoding="utf-8") as pfh:
+                                prec = json.load(pfh)
+                            if isinstance(prec, dict) and prec.get("agentId") == base_event.get("agentId"):
+                                should_prune_perm = True
+                    except Exception:
+                        pass
+                if should_prune_perm:
+                    safe_unlink(full)
+                    continue
+            all_files.append((f_ts, name, full))
+            if f_prefix == prefix:
+                pane_files.append((f_ts, name, full))
+        if len(pane_files) > MAX_EVENTS_PER_PANE:
+            pane_files.sort()
+            for _, _, full in pane_files[:-MAX_EVENTS_PER_PANE]:
+                safe_unlink(full)
+        if len(all_files) > MAX_EVENTS_PER_DIR:
+            all_files.sort()
+            for _, _, full in all_files[:-MAX_EVENTS_PER_DIR]:
+                safe_unlink(full)
+
+    if valid_tmux:
+        ev_override = os.environ.get("PASEO_MUX_TMUX_EVENTS_DIR", "").strip()
+        tmux_ev_dir = os.path.expanduser(ev_override) if ev_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "${TMUX_EVENTS_SUBDIR}")
+        record_event(tmux_ev_dir, f"pane-{pane_id[1:]}", "paneId", pane_id)
+
+    if valid_hc:
+        ev_override = os.environ.get("PASEO_MUX_HC_EVENTS_DIR", "").strip()
+        hc_ev_dir = os.path.expanduser(ev_override) if ev_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "${HC_EVENTS_SUBDIR}")
+        safe_addr = hc_id.replace("/", "__")
+        record_event(hc_ev_dir, f"addr-{safe_addr}", "address", hc_id)
+
+    if valid_rex:
+        ev_override = os.environ.get("PASEO_MUX_REX_EVENTS_DIR", "").strip()
+        rex_ev_dir = os.path.expanduser(ev_override) if ev_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "${REX_EVENTS_SUBDIR}")
+        safe_block = rex_id[len("block:"):]
+        record_event(rex_ev_dir, f"block-{safe_block}", "blockId", rex_id)
+else:
+    if valid_tmux:
+        state_override = os.environ.get("PASEO_MUX_TMUX_STATE_DIR", "").strip()
+        tmux_dir = os.path.expanduser(state_override) if state_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "tmux-sessions")
+        write_record(tmux_dir, f"pane-{pane_id[1:]}.json", {
+            "paneId": pane_id,
+            "agent": agent,
+            "kind": kind,
+            "value": value,
+            "pid": os.getppid(),
+            "ancestors": ancestors,
+            "updatedAt": now_iso,
+        })
+
+    if valid_hc:
+        hc_override = os.environ.get("PASEO_MUX_HC_STATE_DIR", "").strip()
+        hc_dir = os.path.expanduser(hc_override) if hc_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "hc-sessions")
+        safe_addr = hc_id.replace("/", "__")
+        write_record(hc_dir, f"addr-{safe_addr}.json", {
+            "address": hc_id,
+            "agent": agent,
+            "kind": kind,
+            "value": value,
+            "pid": os.getppid(),
+            "ancestors": ancestors,
+            "updatedAt": now_iso,
+        })
+
+    if valid_rex:
+        rex_override = os.environ.get("PASEO_MUX_REX_STATE_DIR", "").strip()
+        rex_dir = os.path.expanduser(rex_override) if rex_override else os.path.join(os.path.expanduser(xdg), "paseo-mux", "rex-sessions")
+        safe_block = rex_id[len("block:"):]
+        write_record(rex_dir, f"block-{safe_block}.json", {
+            "blockId": rex_id,
+            "agent": agent,
+            "kind": kind,
+            "value": value,
+            "pid": os.getppid(),
+            "ancestors": ancestors,
+            "updatedAt": now_iso,
+        })
+' "$PANE_ID" "$HC_ID" "$REX_ID" ${JSON.stringify(agent)} '${idList}' '${pathList}' >/dev/null 2>&1 || true
 
 noop
 `;
@@ -541,14 +840,16 @@ function upsertClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
 }
 
 /**
+ * Upsert one or more hook event registrations for `hookCommand` into a Claude/Codex JSON config in a single atomic
+ * write. Preserves all foreign user hooks on the same events and updates an existing managed entry in-place if its
+ * `async` flag differs from the desired spec.
  * @param {string} configPath
  * @param {string} hookCommand
- * @param {string} eventKey
- * @param {string | undefined} matcher
+ * @param {readonly ClaudeLikeHookSpec[]} eventSpecs
  * @param {boolean} dryRun
  * @returns {"skipped-symlink" | "unchanged" | "updated"}
  */
-function upsertClaudeLikeHookConfig(configPath, hookCommand, eventKey, matcher, dryRun) {
+export function upsertClaudeLikeHookConfig(configPath, hookCommand, eventSpecs, dryRun) {
   if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
   /** @type {Record<string, unknown>} */
@@ -556,25 +857,49 @@ function upsertClaudeLikeHookConfig(configPath, hookCommand, eventKey, matcher, 
     cfg.hooks && typeof cfg.hooks === "object" && !Array.isArray(cfg.hooks)
       ? { .../** @type {Record<string, unknown>} */ (cfg.hooks) }
       : {};
-  const list = Array.isArray(hooks[eventKey]) ? [...hooks[eventKey]] : [];
 
-  const alreadyPresent = list.some(
-    (entry) =>
-      entry &&
-      typeof entry === "object" &&
-      Array.isArray(entry.hooks) &&
-      entry.hooks.some(
-        (/** @type {unknown} */ h) =>
-          Boolean(h) && typeof h === "object" && /** @type {{ command?: unknown }} */ (h).command === hookCommand,
-      ),
-  );
-  if (alreadyPresent) return "unchanged";
+  let changed = false;
+  for (const spec of eventSpecs) {
+    const wantAsync = Boolean(spec.async);
+    /** @type {unknown[]} */
+    const rawList = Array.isArray(hooks[spec.eventKey]) ? /** @type {unknown[]} */ (hooks[spec.eventKey]) : [];
+    let found = false;
+    const nextList = rawList.map((entry) => {
+      if (!entry || typeof entry !== "object" || !Array.isArray(/** @type {{ hooks?: unknown }} */ (entry).hooks)) {
+        return entry;
+      }
+      const entryObj = /** @type {Record<string, unknown> & { hooks: unknown[] }} */ (entry);
+      let entryChanged = false;
+      const nextEntryHooks = entryObj.hooks.map((/** @type {unknown} */ h) => {
+        if (!h || typeof h !== "object" || /** @type {{ command?: unknown }} */ (h).command !== hookCommand) return h;
+        found = true;
+        const currentAsync = Boolean(/** @type {{ async?: unknown }} */ (h).async);
+        if (currentAsync === wantAsync) return h;
+        entryChanged = true;
+        const copy = { .../** @type {Record<string, unknown>} */ (h) };
+        if (wantAsync) copy.async = true;
+        else delete copy.async;
+        return copy;
+      });
+      if (!entryChanged) return entry;
+      changed = true;
+      return { ...entryObj, hooks: nextEntryHooks };
+    });
 
-  list.push({
-    ...(matcher ? { matcher } : {}),
-    hooks: [{ type: "command", command: hookCommand }],
-  });
-  hooks[eventKey] = list;
+    if (!found) {
+      changed = true;
+      const hookEntry = wantAsync
+        ? { type: "command", command: hookCommand, async: true }
+        : { type: "command", command: hookCommand };
+      nextList.push({
+        ...(spec.matcher ? { matcher: spec.matcher } : {}),
+        hooks: [hookEntry],
+      });
+    }
+    hooks[spec.eventKey] = nextList;
+  }
+
+  if (!changed) return "unchanged";
   const next = { ...cfg, hooks };
   if (!dryRun) writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o644));
   return "updated";
@@ -612,13 +937,23 @@ function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
 /**
  * @param {Readonly<Record<string, string | undefined>>} env
  * @param {string} home
+ * @param {{ claudeVersion?: string | Semver | null; skipVersionDetect?: boolean }} [options]
  * @returns {HookTarget[]}
  */
-export function planTargets(env, home) {
+export function planTargets(env, home, options = {}) {
   const claudeDir = resolveDir(env.CLAUDE_CONFIG_DIR, path.join(home, ".claude"), home);
   const codexDir = resolveDir(env.CODEX_HOME, path.join(home, ".codex"), home);
   const agyDir = resolveDir(env.ANTIGRAVITY_CLI_CONFIG_DIR, path.join(home, ".gemini", "config"), home);
   const piDir = resolveDir(env.PI_CODING_AGENT_DIR, path.join(home, ".pi", "agent"), home);
+  const claudeVersion =
+    options.claudeVersion !== undefined
+      ? typeof options.claudeVersion === "string"
+        ? parseClaudeSemver(options.claudeVersion)
+        : options.claudeVersion
+      : options.skipVersionDetect
+        ? null
+        : detectClaudeVersion(env);
+  const claudeSelection = selectClaudeHookEvents(claudeVersion);
   return [
     {
       id: "claude",
@@ -630,6 +965,10 @@ export function planTargets(env, home) {
       kind: "claude-settings",
       eventKey: "SessionStart",
       matcher: "startup|resume|clear|compact|fork",
+      eventSpecs: claudeSelection.registered,
+      uninstallEventKeys: CLAUDE_HOOK_EVENT_KEYS,
+      claudeVersion,
+      skippedEvents: claudeSelection.skipped,
       script: buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
     },
     {
@@ -640,6 +979,8 @@ export function planTargets(env, home) {
       kind: "codex-hooks",
       eventKey: "SessionStart",
       matcher: undefined,
+      eventSpecs: [{ eventKey: "SessionStart" }],
+      uninstallEventKeys: ["SessionStart"],
       script: buildShellHookScript({ agent: "codex", idFields: ["session_id"], pathFields: ["transcript_path"] }),
     },
     {
@@ -670,7 +1011,7 @@ export function planTargets(env, home) {
  * @param {readonly string[]} argv
  * @param {Readonly<Record<string, string | undefined>>} [env]
  * @param {string} [home]
- * @param {{ stateCleanupScope?: "hooks" | "all" }} [options]
+ * @param {{ stateCleanupScope?: "hooks" | "all"; claudeVersion?: string | Semver | null }} [options]
  * @returns {number}
  */
 export function main(argv, env = process.env, home = os.homedir(), options = {}) {
@@ -690,7 +1031,10 @@ export function main(argv, env = process.env, home = os.homedir(), options = {})
   const statusOnly = argv.includes("--status");
   const force = argv.includes("--force");
   const optional = argv.includes("--optional");
-  const targets = planTargets(env, home);
+  const targets = planTargets(env, home, {
+    ...(options.claudeVersion !== undefined ? { claudeVersion: options.claudeVersion } : {}),
+    ...(uninstall || statusOnly ? { skipVersionDetect: true } : {}),
+  });
 
   if (statusOnly) {
     const summary = targets.map((t) => ({
@@ -717,7 +1061,7 @@ export function main(argv, env = process.env, home = os.homedir(), options = {})
             const res = removeAgyHookConfig(target.configFile, { dryRun });
             if (res === "skipped-symlink") console.log(`skipped symlinked config: ${target.configFile}`);
           } else {
-            const hookRes = removeClaudeLikeHookConfig(target.configFile, target.hookFile, target.eventKey, {
+            const hookRes = removeClaudeLikeHookConfig(target.configFile, target.hookFile, target.uninstallEventKeys, {
               dryRun,
               removeIfEmpty: target.kind === "codex-hooks",
             });
@@ -777,10 +1121,17 @@ export function main(argv, env = process.env, home = os.homedir(), options = {})
         const res =
           target.kind === "agy-hooks"
             ? upsertAgyHookConfig(target.configFile, target.hookFile, dryRun)
-            : upsertClaudeLikeHookConfig(target.configFile, target.hookFile, target.eventKey, target.matcher, dryRun);
+            : upsertClaudeLikeHookConfig(target.configFile, target.hookFile, target.eventSpecs, dryRun);
         configNote = ` (${path.basename(target.configFile)}: ${res})`;
       }
       console.log(`${dryRun ? "[dry-run] would install" : "installed"} ${target.id}: ${target.hookFile}${configNote}`);
+      if (target.kind === "claude-settings" && target.skippedEvents.length > 0) {
+        const verLabel = target.claudeVersion
+          ? `${target.claudeVersion.major}.${target.claudeVersion.minor}.${target.claudeVersion.patch}`
+          : "unknown";
+        const skippedSummary = target.skippedEvents.map((s) => `${s.eventKey} (>=${s.minVersion})`).join(", ");
+        console.log(`note ${target.id} (version ${verLabel}): skipped unsupported hook events: ${skippedSummary}`);
+      }
 
       if (target.statusLineFile && target.statusLineScript && target.configFile) {
         if (hasForeignClaudeStatusLine(target.configFile, target.statusLineFile)) {

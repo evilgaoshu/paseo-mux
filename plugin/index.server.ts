@@ -152,6 +152,7 @@ export default function contribute(server: PluginServerContext) {
     rexFocusArgs,
     tmuxClient: () => registry.getTmuxClient(),
     tmuxAttachArgs,
+    readHookStatusComparison: () => registry.getHookStatusComparison(),
     subscribeBackendInvalidation: (listener) => registry.onInvalidate(listener),
     subscribeSettingsChange: (listener) => registry.onSettingsChange(listener),
     subscribeOverviewDirty: (listener) => {

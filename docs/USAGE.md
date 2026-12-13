@@ -121,7 +121,19 @@ The plugin reads the **daemon's** environment, not your shell's: set `HC_SOCKET`
 
 ## Session hooks (optional)
 
-`node plugin/scripts/install-tmux-hooks.mjs --optional` installs small hooks that tell Mux exactly which transcript belongs to which pane. Without them Mux matches transcripts by process and folder, which can be ambiguous when several agents share one folder. Restart agents after installing. `node plugin/scripts/uninstall-hooks.mjs` removes every hook, cache and companion the plugin installed.
+`node plugin/scripts/install-tmux-hooks.mjs --optional` installs small hooks (only when you run the script; the plugin itself never modifies agent config files) that tell Mux exactly which transcript belongs to which pane. Without them Mux matches transcripts by process and folder, which can be ambiguous when several agents share one folder. For Claude Code, the installer also registers version-gated `async: true` lifecycle hooks (`UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop` on Claude `>= 2.1.75`; `StopFailure` on `>= 2.1.78`; `Interrupt` on `>= 2.1.335`) that produce no stdout and preserve any existing user hooks on the same events. Restart agents after installing.
+
+- **What hook data is stored locally** (all under `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/`, directory mode `0700`, file mode `0600`):
+  - `{tmux,hc,rex}-sessions/`: one JSON file per pane/block recording the pane ID, agent kind, native session ID/path, parent PID ancestry, and timestamp.
+  - `{tmux,hc,rex}-events/`: immutable per-event JSON files for Claude lifecycle hooks recording pane ID, agent kind, event name, `sessionId`, hook start timestamp, parent PID ancestry, optional `agentId` (for subagent approval prompts), optional `toolName` / `toolUseId`, and `toolInput` **only** on `PermissionRequest` (capped at 8 KiB; oversized inputs are flagged `toolInputTruncated: true` without storing partial input). Prompt text, tool output, error text, and assistant replies are **never** stored.
+  - `claude-quota.json` (when the optional Claude statusLine helper is installed and no custom user statusLine exists): rate-limit percentages and reset timestamps.
+- **How long it is kept (TTL & automatic cleanup)**:
+  - `PermissionRequest` event files (and their `toolInput`) are deleted automatically as soon as the request is resolved by a subsequent `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`, `Interrupt`, or `UserPromptSubmit` event (or scrubbed on read if async hooks completed out of order).
+  - All lifecycle event files expire after **30 minutes** and are capped at **24 files per pane** and **256 files per backend directory** (oldest files pruned automatically).
+- **How to delete it**:
+  - `node plugin/scripts/install-tmux-hooks.mjs --uninstall` removes all managed hook registrations (including all 8 Claude hook events), managed hook scripts, and hook-written state (`*-sessions/`, `*-events/`, `claude-quota.json`) while preserving your own hooks and unrelated files.
+  - `node plugin/scripts/uninstall-hooks.mjs` (or `paseo plugin remove paseo-mux`) removes every hook, event/session cache, attachment cache, and Pi companion the plugin installed.
+  - You can also delete `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/{tmux,hc,rex}-events/` manually at any time.
 
 ## For orchestrators: identifying Mux agents
 

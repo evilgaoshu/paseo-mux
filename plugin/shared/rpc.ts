@@ -413,6 +413,30 @@ export const sessionHookStatusSchema = z.object({
 export type SessionHookStatus = z.infer<typeof sessionHookStatusSchema>;
 
 /**
+ * Privacy-safe aggregate counters from tmux hook-vs-screen shadow comparison (pure integer counts only;
+ * never carries commands, prompts, paths, pane IDs, or session IDs).
+ */
+export const hookStatusComparisonSchema = z.object({
+  agreements: z.number().int().nonnegative(),
+  noData: z.number().int().nonnegative(),
+  transientSkew: z.number().int().nonnegative(),
+  knownDivergences: z.object({
+    /** Hook still reports `blocked` (`PermissionRequest`) while screen is `working` (command running before `PostToolUse`). */
+    postApprovalRunning: z.number().int().nonnegative(),
+  }),
+  disagreements: z.object({
+    total: z.number().int().nonnegative(),
+    hookBlockedScreenIdle: z.number().int().nonnegative(),
+    hookWorkingScreenIdle: z.number().int().nonnegative(),
+    hookWorkingScreenBlocked: z.number().int().nonnegative(),
+    hookIdleScreenWorking: z.number().int().nonnegative(),
+    hookIdleScreenBlocked: z.number().int().nonnegative(),
+    other: z.number().int().nonnegative(),
+  }),
+});
+export type HookStatusComparison = z.infer<typeof hookStatusComparisonSchema>;
+
+/**
  * Everything a bug report needs from the daemon side, and nothing else: no prompts, titles, folders,
  * transcript text, environment values or file contents. The server builds it from an allowlist
  * (`server/diagnostics.ts`), and the schema strips any other key.
@@ -445,6 +469,8 @@ export const diagnosticsSchema = z.object({
   cliVersions: cliVersionsSchema.optional(),
   /** Non-blocking compatibility warnings when detected upstream versions drift from verified baselines. */
   compatWarnings: z.array(compatWarningSchema).optional(),
+  /** Optional tmux-only hook-vs-screen shadow comparison counters (omitted when zero samples recorded). */
+  hookStatusComparison: hookStatusComparisonSchema.optional(),
   agents: z.array(z.object({
     paneId: z.string(),
     inputReady: z.boolean().nullable(),
