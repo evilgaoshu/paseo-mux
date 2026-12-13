@@ -1,3 +1,4 @@
+const { spawn } = require("node:child_process");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { homedir } = require("node:os");
 const { join, resolve } = require("node:path");
@@ -25,6 +26,8 @@ if (process.argv.includes("--version") || process.argv.includes("-v")) {
 const BRACKET_START = "\x1b[200~";
 const BRACKET_END = "\x1b[201~";
 const RULE = "─".repeat(60);
+const DASHED_RULE = "╌".repeat(60);
+const ESC_FLUSH_MS = 120;
 
 const cwd = process.cwd();
 const home = process.env.HOME || homedir();
@@ -43,6 +46,7 @@ mkdirSync(gateDir, { recursive: true });
 
 let sessionSeq = 0;
 let entrySeq = 0;
+let approvalSeq = 0;
 let currentSessionId = "";
 let transcriptPath = "";
 let lastUuid = null;
@@ -50,8 +54,11 @@ let working = false;
 let draft = "";
 let inBracketedPaste = false;
 let rawCarry = "";
+let escFlushTimer = null;
 const queuedSteers = [];
 let activeTimer = null;
+let activeApproval = null;
+const runningHookProcs = new Set();
 
 function logEvent(event) {
   const payload = {
@@ -119,6 +126,179 @@ function initSession(reason, resumeSessionId = null) {
   }
   writePidSession(currentSessionId);
   logEvent({ event: "session_init", reason, oldSessionId, newSessionId: currentSessionId });
+  fireLifecycleHooks("SessionStart", reason, {
+    hook_event_name: "SessionStart",
+    session_id: currentSessionId,
+    transcript_path: transcriptPath,
+    cwd,
+    source: reason,
+  });
+}
+
+function readConfiguredHooks(eventName, matchSubject = "") {
+  const settingsPath = join(claudeConfigDir, "settings.json");
+  if (!existsSync(settingsPath)) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(settingsPath, "utf8"));
+  } catch {
+    return [];
+  }
+  const entries = parsed?.hooks?.[eventName];
+  if (!Array.isArray(entries)) return [];
+  const matched = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const matcher = typeof entry.matcher === "string" ? entry.matcher : "";
+    if (matcher) {
+      try {
+        if (!new RegExp(matcher).test(matchSubject)) continue;
+      } catch {
+        continue;
+      }
+    }
+    const hooks = Array.isArray(entry.hooks) ? entry.hooks : [];
+    for (const h of hooks) {
+      if (h?.type !== "command" || typeof h.command !== "string" || !h.command.trim()) continue;
+      matched.push({
+        command: h.command,
+        async: Boolean(h.async),
+        timeoutSec: typeof h.timeout === "number" && Number.isFinite(h.timeout) && h.timeout > 0 ? h.timeout : 600,
+      });
+    }
+  }
+  return matched;
+}
+
+function killHookProc(child) {
+  if (!child) return;
+  try {
+    if (child.pid) process.kill(-child.pid, "SIGTERM");
+    else child.kill("SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function fireLifecycleHooks(eventName, matchSubject, stdinPayload) {
+  const hooks = readConfiguredHooks(eventName, matchSubject);
+  if (hooks.length === 0) return;
+  const serialized = `${JSON.stringify(stdinPayload)}\n`;
+  for (const hook of hooks) {
+    const child = spawn("/bin/sh", ["-c", hook.command], {
+      cwd,
+      env: process.env,
+      stdio: ["pipe", "ignore", "ignore"],
+      detached: true,
+    });
+    runningHookProcs.add(child);
+    const timer = setTimeout(() => {
+      killHookProc(child);
+    }, Math.max(1000, Math.round(hook.timeoutSec * 1000)));
+    timer.unref?.();
+    child.on("close", () => {
+      clearTimeout(timer);
+      runningHookProcs.delete(child);
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      runningHookProcs.delete(child);
+    });
+    try {
+      child.stdin.on("error", () => {});
+      child.stdin.end(serialized, "utf8");
+    } catch {
+      // ignore EPIPE if hook exited early
+    }
+  }
+  logEvent({
+    event: "lifecycle_hook_fired",
+    hookEvent: eventName,
+    count: hooks.length,
+    ...(typeof stdinPayload.tool_name === "string" ? { toolName: stdinPayload.tool_name } : {}),
+    ...(typeof stdinPayload.agent_id === "string" ? { agentId: stdinPayload.agent_id } : {}),
+  });
+}
+
+function parseApproveHookTrigger(promptText) {
+  let m = /^APPROVE_HOOK_SUBAGENT_WAIT:(\d+):([^:\s]+):([^:\s]+):(.+)$/.exec(promptText);
+  if (m) {
+    return {
+      isSubagent: true,
+      waitMs: Number.parseInt(m[1], 10),
+      agentId: m[2],
+      toolName: m[3],
+      payload: m[4],
+    };
+  }
+  m = /^APPROVE_HOOK_SUBAGENT:([^:\s]+):([^:\s]+):(.+)$/.exec(promptText);
+  if (m) {
+    return {
+      isSubagent: true,
+      waitMs: null,
+      agentId: m[1],
+      toolName: m[2],
+      payload: m[3],
+    };
+  }
+  m = /^APPROVE_HOOK_WAIT:(\d+):([^:\s]+):(.+)$/.exec(promptText);
+  if (m) {
+    return {
+      isSubagent: false,
+      waitMs: Number.parseInt(m[1], 10),
+      agentId: null,
+      toolName: m[2],
+      payload: m[3],
+    };
+  }
+  m = /^APPROVE_HOOK:([^:\s]+):(.+)$/.exec(promptText);
+  if (m) {
+    return {
+      isSubagent: false,
+      waitMs: null,
+      agentId: null,
+      toolName: m[1],
+      payload: m[2],
+    };
+  }
+  return null;
+}
+
+function buildToolInput(toolName, payload) {
+  if (toolName === "Bash") {
+    return { command: payload, description: `Run ${payload}` };
+  }
+  if (toolName === "Edit") {
+    return { file_path: payload, old_string: "before", new_string: "after" };
+  }
+  if (toolName === "Write") {
+    return { file_path: payload, content: "hello\n" };
+  }
+  if (toolName === "NotebookEdit") {
+    return { notebook_path: payload, new_source: "print(1)" };
+  }
+  return { command: payload };
+}
+
+function parsePermissionDecisionOutput(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  const hso = parsed?.hookSpecificOutput;
+  if (hso?.hookEventName !== "PermissionRequest") return null;
+  const decision = hso.decision;
+  if (!decision || typeof decision !== "object") return null;
+  if (decision.behavior !== "allow" && decision.behavior !== "deny") return null;
+  return decision;
 }
 
 function appendJsonl(entry) {
@@ -171,6 +351,30 @@ function emitOscStatus(state) {
 }
 
 function render() {
+  if (activeApproval?.dialogVisible) {
+    emitOscStatus("blocked");
+    const header = activeApproval.isSubagent
+      ? ` ${activeApproval.toolName === "Bash" ? "Bash command" : activeApproval.toolName} · from the ${activeApproval.agentType} agent`
+      : ` ${activeApproval.toolName === "Bash" ? "Bash command" : activeApproval.toolName}`;
+    const lines = [
+      RULE,
+      header,
+      ` Run ${activeApproval.payload}`,
+      "",
+      DASHED_RULE,
+      ` ${activeApproval.payload}`,
+      DASHED_RULE,
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. Yes, and always allow similar commands in this project",
+      "   3. No",
+      "",
+      " Esc to cancel",
+    ];
+    process.stdout.write(`\x1b[2J\x1b[H${lines.join("\n")}\n`);
+    return;
+  }
   emitOscStatus(working ? "working" : "idle");
   const lines = [];
   if (working) {
@@ -185,10 +389,17 @@ function render() {
   process.stdout.write(`\x1b[2J\x1b[H${lines.join("\n")}\n`);
 }
 
-function finishTurn(promptText) {
-  appendAssistantTurnEnd(`echo: ${promptText}`);
+function finishTurn(promptText, replyText = `echo: ${promptText}`) {
+  appendAssistantTurnEnd(replyText);
   working = false;
   render();
+  fireLifecycleHooks("Stop", "", {
+    hook_event_name: "Stop",
+    session_id: currentSessionId,
+    transcript_path: transcriptPath,
+    cwd,
+    stop_hook_active: false,
+  });
   logEvent({ event: "turn_completed", text: promptText, queuedCount: queuedSteers.length });
 
   if (queuedSteers.length > 0) {
@@ -201,11 +412,322 @@ function finishTurn(promptText) {
   }
 }
 
+function completeApprovalAllow(approval, source) {
+  if (activeApproval === approval) activeApproval = null;
+  logEvent({
+    event: "tool_executed",
+    toolName: approval.toolName,
+    command: approval.payload,
+    source,
+    isSubagent: approval.isSubagent,
+    agentId: approval.agentId,
+  });
+  fireLifecycleHooks("PostToolUse", approval.toolName, {
+    hook_event_name: "PostToolUse",
+    session_id: currentSessionId,
+    transcript_path: transcriptPath,
+    cwd,
+    tool_name: approval.toolName,
+    tool_input: approval.toolInput,
+    tool_use_id: `toolu_fake_${process.pid}_${approval.id}`,
+    ...(approval.isSubagent ? { agent_id: approval.agentId, agent_type: approval.agentType } : {}),
+  });
+  finishTurn(approval.promptText, `allowed(${source}): ${approval.payload}`);
+}
+
+function completeApprovalDeny(approval, source, interrupt, message) {
+  if (activeApproval === approval) activeApproval = null;
+  logEvent({
+    event: "tool_denied",
+    toolName: approval.toolName,
+    command: approval.payload,
+    source,
+    interrupt: Boolean(interrupt),
+    message: message ?? null,
+    isSubagent: approval.isSubagent,
+    agentId: approval.agentId,
+  });
+  finishTurn(approval.promptText, interrupt ? `interrupted(${source}): ${approval.payload}` : `denied(${source}): ${approval.payload}`);
+}
+
+function startApprovalTurn(promptText, trigger) {
+  const toolInput = buildToolInput(trigger.toolName, trigger.payload);
+  const approval = {
+    id: ++approvalSeq,
+    promptText,
+    toolName: trigger.toolName,
+    payload: trigger.payload,
+    toolInput,
+    isSubagent: trigger.isSubagent,
+    agentId: trigger.agentId,
+    agentType: trigger.isSubagent ? "general-purpose" : null,
+    // Mirror real Claude Code 2.1.332 (§2 Q1 & Live verification 1a / 5b):
+    // main thread renders the terminal dialog concurrently with the hook;
+    // subagents await the PermissionRequest hook before showing the dialog.
+    dialogVisible: !trigger.isSubagent,
+    resolved: false,
+    hookProc: null,
+    hookPid: null,
+    hookActive: false,
+    hookTimeoutTimer: null,
+  };
+  activeApproval = approval;
+  render();
+
+  const hooks = readConfiguredHooks("PermissionRequest", trigger.toolName).filter((h) => !h.async);
+  if (hooks.length === 0) {
+    if (!approval.dialogVisible) {
+      approval.dialogVisible = true;
+      render();
+      logEvent({
+        event: "subagent_dialog_shown",
+        agentId: approval.agentId,
+        toolName: approval.toolName,
+        command: approval.payload,
+      });
+    }
+    return;
+  }
+
+  const hook = hooks[0];
+  const hookEnv =
+    trigger.waitMs !== null && Number.isFinite(trigger.waitMs)
+      ? { ...process.env, PASEO_MUX_HOOK_WAIT_MS: String(trigger.waitMs) }
+      : { ...process.env };
+  const hookStdin = {
+    session_id: currentSessionId,
+    transcript_path: transcriptPath,
+    cwd,
+    permission_mode: "default",
+    hook_event_name: "PermissionRequest",
+    tool_name: approval.toolName,
+    tool_input: approval.toolInput,
+    permission_suggestions: [],
+    ...(approval.isSubagent ? { agent_id: approval.agentId, agent_type: approval.agentType } : {}),
+  };
+
+  const hookStartedAt = Date.now();
+  const child = spawn("/bin/sh", ["-c", hook.command], {
+    cwd,
+    env: hookEnv,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: true,
+  });
+  runningHookProcs.add(child);
+  approval.hookProc = child;
+  approval.hookPid = child.pid ?? null;
+  approval.hookActive = true;
+
+  logEvent({
+    event: "hook_spawned",
+    hookEvent: "PermissionRequest",
+    hookPid: approval.hookPid,
+    toolName: approval.toolName,
+    command: approval.payload,
+    isSubagent: approval.isSubagent,
+    agentId: approval.agentId,
+    hasToolUseId: Object.hasOwn(hookStdin, "tool_use_id"),
+    timeoutSec: hook.timeoutSec,
+    dialogVisible: approval.dialogVisible,
+  });
+
+  let stdout = "";
+  let stderr = "";
+  let timedOut = false;
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+
+  approval.hookTimeoutTimer = setTimeout(() => {
+    timedOut = true;
+    killHookProc(child);
+  }, Math.max(1000, Math.round(hook.timeoutSec * 1000)));
+  approval.hookTimeoutTimer.unref?.();
+
+  child.on("close", (exitCode, signal) => {
+    if (approval.hookTimeoutTimer) {
+      clearTimeout(approval.hookTimeoutTimer);
+      approval.hookTimeoutTimer = null;
+    }
+    runningHookProcs.delete(child);
+    approval.hookActive = false;
+    approval.hookProc = null;
+    const elapsedMs = Date.now() - hookStartedAt;
+    const decision = exitCode === 0 ? parsePermissionDecisionOutput(stdout) : null;
+
+    if (approval.resolved) {
+      logEvent({
+        event: "hook_exited_after_terminal",
+        hookPid: approval.hookPid,
+        toolName: approval.toolName,
+        command: approval.payload,
+        isSubagent: approval.isSubagent,
+        agentId: approval.agentId,
+        exitCode: exitCode ?? null,
+        signal: signal ?? null,
+        stdout,
+        stderr,
+        elapsedMs,
+      });
+      if (decision) {
+        logEvent({
+          event: "hook_decision_received",
+          hookPid: approval.hookPid,
+          toolName: approval.toolName,
+          command: approval.payload,
+          isSubagent: approval.isSubagent,
+          agentId: approval.agentId,
+          behavior: decision.behavior,
+          message: typeof decision.message === "string" ? decision.message : null,
+          interrupt: Boolean(decision.interrupt),
+          hasUpdatedPermissions: Object.hasOwn(decision, "updatedPermissions"),
+          hasUpdatedInput: Object.hasOwn(decision, "updatedInput"),
+          rawDecision: decision,
+          exitCode: exitCode ?? null,
+          elapsedMs,
+          ignoredLate: true,
+        });
+      }
+      return;
+    }
+
+    if (decision) {
+      approval.resolved = true;
+      logEvent({
+        event: "hook_decision_received",
+        hookPid: approval.hookPid,
+        toolName: approval.toolName,
+        command: approval.payload,
+        isSubagent: approval.isSubagent,
+        agentId: approval.agentId,
+        behavior: decision.behavior,
+        message: typeof decision.message === "string" ? decision.message : null,
+        interrupt: Boolean(decision.interrupt),
+        hasUpdatedPermissions: Object.hasOwn(decision, "updatedPermissions"),
+        hasUpdatedInput: Object.hasOwn(decision, "updatedInput"),
+        rawDecision: decision,
+        exitCode: exitCode ?? null,
+        elapsedMs,
+        ignoredLate: false,
+      });
+      if (decision.behavior === "allow") {
+        completeApprovalAllow(approval, "hook");
+      } else {
+        completeApprovalDeny(
+          approval,
+          "hook",
+          Boolean(decision.interrupt),
+          typeof decision.message === "string" ? decision.message : null,
+        );
+      }
+      return;
+    }
+
+    const dialogVisibleBeforeExit = approval.dialogVisible;
+    logEvent({
+      event: "hook_fallback_to_tui",
+      hookPid: approval.hookPid,
+      toolName: approval.toolName,
+      command: approval.payload,
+      isSubagent: approval.isSubagent,
+      agentId: approval.agentId,
+      exitCode: exitCode ?? null,
+      signal: signal ?? null,
+      stdout,
+      stderr,
+      elapsedMs,
+      timedOut,
+      dialogVisibleBeforeExit,
+    });
+
+    if (!approval.dialogVisible) {
+      approval.dialogVisible = true;
+      render();
+      logEvent({
+        event: "subagent_dialog_shown",
+        agentId: approval.agentId,
+        toolName: approval.toolName,
+        command: approval.payload,
+      });
+    }
+  });
+
+  child.on("error", (err) => {
+    if (approval.hookTimeoutTimer) {
+      clearTimeout(approval.hookTimeoutTimer);
+      approval.hookTimeoutTimer = null;
+    }
+    runningHookProcs.delete(child);
+    approval.hookActive = false;
+    approval.hookProc = null;
+    if (approval.resolved) return;
+    const dialogVisibleBeforeExit = approval.dialogVisible;
+    logEvent({
+      event: "hook_fallback_to_tui",
+      hookPid: approval.hookPid,
+      toolName: approval.toolName,
+      command: approval.payload,
+      isSubagent: approval.isSubagent,
+      agentId: approval.agentId,
+      exitCode: null,
+      signal: null,
+      stdout,
+      stderr: String(err),
+      elapsedMs: Date.now() - hookStartedAt,
+      timedOut: false,
+      dialogVisibleBeforeExit,
+    });
+    if (!approval.dialogVisible) {
+      approval.dialogVisible = true;
+      render();
+      logEvent({
+        event: "subagent_dialog_shown",
+        agentId: approval.agentId,
+        toolName: approval.toolName,
+        command: approval.payload,
+      });
+    }
+  });
+
+  try {
+    child.stdin.on("error", () => {});
+    child.stdin.end(`${JSON.stringify(hookStdin)}\n`, "utf8");
+  } catch {
+    // ignore EPIPE if hook exited immediately
+  }
+}
+
 function startTurn(promptText) {
   working = true;
   appendUserMessage(promptText);
-  render();
+  fireLifecycleHooks("UserPromptSubmit", "", {
+    hook_event_name: "UserPromptSubmit",
+    session_id: currentSessionId,
+    transcript_path: transcriptPath,
+    cwd,
+    prompt: promptText,
+  });
   logEvent({ event: "turn_started", text: promptText });
+
+  const approveTrigger = parseApproveHookTrigger(promptText);
+  if (approveTrigger) {
+    // Emit `working` briefly before mounting the approval dialog / firing PermissionRequest,
+    // matching real Claude Code (which enters `working` on prompt submit before invoking a tool)
+    // and allowing herdr-core `terminal.send` to observe `state=working` immediately.
+    render();
+    activeTimer = setTimeout(() => {
+      activeTimer = null;
+      startApprovalTurn(promptText, approveTrigger);
+    }, 150);
+    return;
+  }
+
+  render();
 
   const holdMatch = /\bHOLD:([A-Za-z0-9._-]+)\b/.exec(promptText);
   if (holdMatch) {
@@ -263,7 +785,52 @@ function handleSubmittedLine(rawLine) {
   startTurn(text);
 }
 
+function handleStandaloneEsc() {
+  logEvent({
+    event: "esc_received",
+    whileWorking: working,
+    dialogOpen: Boolean(activeApproval?.dialogVisible),
+    hookActive: Boolean(activeApproval?.hookActive),
+  });
+  if (activeApproval && !activeApproval.resolved) {
+    const approval = activeApproval;
+    approval.resolved = true;
+    // Mirror real Claude Code 2.1.332 (§2 Live verification 1d): terminal Esc aborts the hook signal.
+    if (approval.hookProc) {
+      killHookProc(approval.hookProc);
+    }
+    completeApprovalDeny(approval, "terminal", true, "Cancelled in terminal.");
+    return;
+  }
+  if (working && activeTimer) {
+    clearInterval(activeTimer);
+    clearTimeout(activeTimer);
+    activeTimer = null;
+    finishTurn("interrupted", "interrupted(esc)");
+  }
+}
+
+function clearEscFlushTimer() {
+  if (escFlushTimer) {
+    clearTimeout(escFlushTimer);
+    escFlushTimer = null;
+  }
+}
+
+function scheduleEscFlush() {
+  clearEscFlushTimer();
+  if (rawCarry !== "\x1b") return;
+  escFlushTimer = setTimeout(() => {
+    escFlushTimer = null;
+    if (rawCarry === "\x1b") {
+      rawCarry = "";
+      handleStandaloneEsc();
+    }
+  }, ESC_FLUSH_MS);
+}
+
 function processInputChunk(chunk) {
+  clearEscFlushTimer();
   let buf = rawCarry + chunk;
   rawCarry = "";
   let changedDraft = false;
@@ -299,6 +866,7 @@ function processInputChunk(chunk) {
 
     if (buf[0] === "\x1b" && buf.length < BRACKET_START.length && BRACKET_START.startsWith(buf)) {
       rawCarry = buf;
+      scheduleEscFlush();
       break;
     }
 
@@ -311,13 +879,31 @@ function processInputChunk(chunk) {
     }
     if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && buf.startsWith("\n")) buf = buf.slice(1);
+      if (activeApproval?.dialogVisible && !activeApproval.resolved) {
+        const approval = activeApproval;
+        approval.resolved = true;
+        draft = "";
+        changedDraft = false;
+        // Mirror real Claude Code 2.1.332 (§2 Live verification 1c):
+        // terminal Allow (`1. Yes` / Enter) does NOT kill the running PermissionRequest hook process.
+        logEvent({
+          event: "terminal_dialog_answered",
+          answer: "allow",
+          toolName: approval.toolName,
+          command: approval.payload,
+          hookPid: approval.hookPid,
+          hookStillRunning: Boolean(approval.hookActive),
+        });
+        completeApprovalAllow(approval, "terminal");
+        continue;
+      }
       const line = draft;
       changedDraft = false;
       handleSubmittedLine(line);
       continue;
     }
     if (ch === "\x7f" || ch === "\x08") {
-      if (draft.length > 0) {
+      if (!activeApproval?.dialogVisible && draft.length > 0) {
         draft = draft.slice(0, -1);
         changedDraft = true;
       }
@@ -327,12 +913,16 @@ function processInputChunk(chunk) {
       if (buf.startsWith("[")) {
         const m = /^\[[0-9;?]*[A-Za-z~]/.exec(buf);
         if (m) buf = buf.slice(m[0].length);
+      } else {
+        handleStandaloneEsc();
       }
       continue;
     }
     if (ch >= " " || ch === "\t") {
-      draft += ch;
-      changedDraft = true;
+      if (!activeApproval?.dialogVisible) {
+        draft += ch;
+        changedDraft = true;
+      }
     }
   }
 
@@ -342,11 +932,20 @@ function processInputChunk(chunk) {
 }
 
 function cleanupAndExit(code) {
+  clearEscFlushTimer();
   if (activeTimer) {
     clearInterval(activeTimer);
     clearTimeout(activeTimer);
     activeTimer = null;
   }
+  if (activeApproval?.hookTimeoutTimer) {
+    clearTimeout(activeApproval.hookTimeoutTimer);
+    activeApproval.hookTimeoutTimer = null;
+  }
+  for (const proc of runningHookProcs) {
+    killHookProc(proc);
+  }
+  runningHookProcs.clear();
   try {
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
   } catch {
