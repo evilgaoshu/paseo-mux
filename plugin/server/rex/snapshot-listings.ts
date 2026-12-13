@@ -61,6 +61,18 @@ export async function rawListSessionsFor(
   }
 }
 
+function normalizeWindowId(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const id = raw.startsWith("window:") ? raw : `window:${raw}`;
+  return isValidRexWindowId(id) ? id : null;
+}
+
+function normalizeBlockId(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const id = raw.startsWith("block:") ? raw : `block:${raw}`;
+  return isValidRexBlockId(id) ? id : null;
+}
+
 export function parseWindowsAndEmbeddedBlocks(
   host: string | null,
   sessionId: string,
@@ -68,7 +80,7 @@ export function parseWindowsAndEmbeddedBlocks(
 ): { windows: RawRexWindow[]; blocks: RawRexBlock[]; hasEmbeddedLayers: boolean; focusedBlockIds: Set<string> } {
   const parsed = parseJsonSafe(stdout);
   const root = asRecord(parsed);
-  const activeWindowId = asString(root?.active_window_id) ?? null;
+  const activeWindowId = normalizeWindowId(asString(root?.active_window_id));
   const list = Array.isArray(parsed)
     ? parsed
     : Array.isArray(root?.windows)
@@ -83,11 +95,9 @@ export function parseWindowsAndEmbeddedBlocks(
   for (let i = 0; i < list.length; i++) {
     const rec = asRecord(list[i]);
     if (!rec) continue;
-    const rawId = asString(rec.window_id) ?? asString(rec.id);
-    if (!rawId) continue;
-    const id = rawId.startsWith("window:") ? rawId : `window:${rawId}`;
-    if (!isValidRexWindowId(id)) continue;
-    const focusedBlock = asString(rec.focused_block_id);
+    const id = normalizeWindowId(asString(rec.window_id) ?? asString(rec.id));
+    if (!id) continue;
+    const focusedBlock = normalizeBlockId(asString(rec.focused_block_id));
     if (focusedBlock && (!activeWindowId || id === activeWindowId)) {
       focusedBlockIds.add(focusedBlock);
     }
@@ -111,10 +121,8 @@ export function parseWindowsAndEmbeddedBlocks(
           if (!bRec) continue;
           const creator = asString(bRec.creator_name) ?? asString(bRec.creator);
           if (creator && creator !== "com.superlogical.terminal") continue;
-          const rawBlockId = asString(bRec.block_id) ?? asString(bRec.id);
-          if (!rawBlockId) continue;
-          const blockId = rawBlockId.startsWith("block:") ? rawBlockId : `block:${rawBlockId}`;
-          if (!isValidRexBlockId(blockId) || seenBlockIds.has(blockId)) continue;
+          const blockId = normalizeBlockId(asString(bRec.block_id) ?? asString(bRec.id));
+          if (!blockId || seenBlockIds.has(blockId)) continue;
           seenBlockIds.add(blockId);
           blocks.push({
             host,
@@ -143,11 +151,6 @@ export async function rawListSessionLayoutFor(
   try {
     const winRes = await deps.transport.runServerFor(host, ["window", "ls", "-s", sessionId, "--json"], {
       signal: options.signal,
-    }).catch((error) => {
-      if (isAbortedOrRetiredError(error)) throw error;
-      if (behavior.listingState) behavior.listingState.ok = false;
-      if (host !== null && behavior.throwOnRemoteError) throw error;
-      return { stdout: "", stderr: "" };
     });
     const { windows, blocks, hasEmbeddedLayers, focusedBlockIds } = parseWindowsAndEmbeddedBlocks(
       host,
@@ -173,12 +176,9 @@ export async function rawListSessionLayoutFor(
       if (!rec) continue;
       const creator = asString(rec.creator_name) ?? asString(rec.creator);
       if (creator && creator !== "com.superlogical.terminal") continue;
-      const rawId = asString(rec.block_id) ?? asString(rec.id);
-      const rawWid = asString(rec.window_id) ?? asString(rec.windowId);
-      if (!rawId || !rawWid) continue;
-      const id = rawId.startsWith("block:") ? rawId : `block:${rawId}`;
-      const windowId = rawWid.startsWith("window:") ? rawWid : `window:${rawWid}`;
-      if (!isValidRexBlockId(id) || !isValidRexWindowId(windowId)) continue;
+      const id = normalizeBlockId(asString(rec.block_id) ?? asString(rec.id));
+      const windowId = normalizeWindowId(asString(rec.window_id) ?? asString(rec.windowId));
+      if (!id || !windowId) continue;
       fallbackBlocks.push({
         host,
         id,
@@ -197,7 +197,7 @@ export async function rawListSessionLayoutFor(
     if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
       return { windows: [], blocks: [] };
     }
-    return { windows: [], blocks: [] };
+    throw error;
   }
 }
 
@@ -218,6 +218,7 @@ export async function rawListWindowsFor(
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
       if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
+      throw error;
     }
   }
   return out;
