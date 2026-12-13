@@ -1042,7 +1042,7 @@ esac
     expect(activeAgentTab).toBeUndefined();
   }, 60_000);
 
-  it("keeps Backend selector visible & switchable in `+ New` for an existing workspace (PR #166) and opens only the close confirmation dialog on inline `×` (PR #178)", async () => {
+  it("keeps Backend selector visible & switchable in `+ New` for an existing workspace (PR #166) and houses Close pane inside `More` PaneSheet", async () => {
     await openMuxOverview(desktopPage, "e2e-ws");
 
     // 1. `+ New` selecting an existing workspace (`e2e-ws`) keeps `BACKEND` (`Auto` / `herdr-core` / `tmux`) visible & switchable.
@@ -1075,33 +1075,7 @@ esac
     await desktopPage.keyboard.press("Escape");
     await dialog.waitFor({ state: "detached", timeout: 10_000 });
 
-    // 2. Inline `×` on a pane row reveals on row hover/focus and opens ONLY the standalone Close confirmation dialog (never full PaneSheet).
-    const closeRowBtn = desktopPage
-      .locator("button[aria-label^='Close '], [role='button'][aria-label^='Close ']")
-      .filter({ hasNotText: /menu/i })
-      .last();
-    await closeRowBtn.waitFor({ state: "visible", timeout: 10_000 });
-    await closeRowBtn.hover();
-    await closeRowBtn.click();
-
-    await waitFor(
-      "standalone Close confirmation dialog",
-      async () => {
-        const count = await desktopPage.locator("[role='dialog']").count();
-        return count > 0 ? count : undefined;
-      },
-      10_000,
-    );
-    const closeDialogTexts = await desktopPage.locator("[role='dialog']").allInnerTexts();
-    expect(closeDialogTexts).toHaveLength(1);
-    expect(closeDialogTexts[0]).toMatch(/Close .+\?/);
-    expect(closeDialogTexts[0]).toContain("This terminates the terminal process");
-    expect(closeDialogTexts[0]).not.toContain("Open in terminal");
-    expect(closeDialogTexts[0]).not.toContain("ATTACH FROM ANY TERMINAL");
-    await desktopPage.keyboard.press("Escape");
-    await desktopPage.locator("[role='dialog']").first().waitFor({ state: "detached", timeout: 10_000 });
-
-    // 3. Open desktop PaneSheet (`More for ...`) and capture screenshot after fade-in settles.
+    // 2. Open desktop PaneSheet (`More for ...`), verify Close pane lives inside Danger zone with inline confirmation, and capture screenshot after fade-in settles.
     const moreBtn = desktopPage.locator("button[aria-label^='More for '], [role='button'][aria-label^='More for ']").first();
     await moreBtn.waitFor({ state: "visible", timeout: 10_000 });
     await moreBtn.click();
@@ -1109,6 +1083,16 @@ esac
     await paneDialog.waitFor({ state: "visible", timeout: 10_000 });
     await desktopPage.waitForTimeout(300);
     await desktopPage.screenshot({ path: shot("05-pane-sheet-1280.png") });
+    await paneDialog.locator("button, [role='button']").filter({ hasText: /^Close pane$/ }).first().click();
+    await waitFor(
+      "inline Close confirmation inside PaneSheet",
+      async () => {
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = await paneDialog.innerText();
+        return text.includes("This terminates the terminal process") ? true : undefined;
+      },
+      10_000,
+    );
     await desktopPage.keyboard.press("Escape");
     await paneDialog.waitFor({ state: "detached", timeout: 10_000 });
   }, 60_000);
@@ -1953,7 +1937,7 @@ esac
         await waitFor("paseo daemon stopped", () => (!groupAlive(prevPgid) ? true : undefined), 15_000);
       }
 
-      // 2. Past the 1.5s anti-flicker grace window, the header MUST show Reconnecting… (or stale) and disable inline Close.
+      // 2. Past the 1.5s anti-flicker grace window, the header MUST show Reconnecting… (or stale) and disable Close pane inside Details.
       await waitFor(
         "overview header showing Reconnecting… / stale after daemon disconnect",
         async () => {
@@ -1962,17 +1946,6 @@ esac
         },
         20_000,
       );
-
-      const staleCloseButtons = await page
-        .locator("[aria-label$='(unavailable while reconnecting)']:visible")
-        .evaluateAll((els) =>
-          els.map((el) => ({
-            label: el.getAttribute("aria-label") ?? "",
-            disabled: el.getAttribute("aria-disabled") === "true" || (el as HTMLButtonElement).disabled === true,
-          })),
-        );
-      expect(staleCloseButtons.length).toBeGreaterThan(0);
-      expect(staleCloseButtons.every((b) => b.disabled)).toBe(true);
 
       // Opening Details (`More for ...`) MUST still work while reconnecting, with Close pane disabled and reason shown.
       const moreBtn = page.locator("button[aria-label^='More for ']:visible, [role='button'][aria-label^='More for ']:visible").first();
