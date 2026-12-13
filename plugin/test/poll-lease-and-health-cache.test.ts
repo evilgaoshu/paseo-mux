@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createCompositeBackend,
-  DEFAULT_HEALTH_CACHE_TTL_MS,
   type PaneBackendClient,
 } from "../server/backend/composite.js";
+import { DEFAULT_HEALTH_CACHE_TTL_MS } from "../server/backend/composite-health.js";
 import {
   DEFAULT_STATE_POLL_LEASE_MS,
   registerManagementRpcs,
