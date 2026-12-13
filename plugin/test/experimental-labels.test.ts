@@ -17,7 +17,8 @@ import { buildHealthCheckReport } from "../client/health-check.js";
 import { agentSpeech, harnessBadgeSpec } from "../client/helpers.js";
 import { backendLabel, describeBackends } from "../client/helpers-backend.js";
 import { classifyCache } from "../client/time.js";
-import { BACKEND_FILTERS, OVERVIEW_GROUP_OPTIONS, backendSummary, type FlatAgent } from "../client/view.js";
+import { BACKEND_FILTERS, OVERVIEW_GROUP_OPTIONS, type FlatAgent } from "../client/view.js";
+import { backendSummary } from "../client/view-summary.js";
 
 function sampleFlatAgent(overrides: Partial<FlatAgent["agent"]> = {}): FlatAgent {
   return {

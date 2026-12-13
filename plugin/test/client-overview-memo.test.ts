@@ -15,7 +15,8 @@ import {
   stabilizeSections,
   stabilizeSkewMs,
 } from "../client/ui/overview-stability.js";
-import { groupedSections, type FlatAgent, type OverviewSort, type PaneSection } from "../client/view.js";
+import type { FlatAgent, OverviewSort } from "../client/view.js";
+import { groupedSections, type PaneSection } from "../client/view-sections.js";
 import { muxOverviewOutputSchema, overviewAgentSchema, type MuxOverview, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import { act, findHost, renderTree, spyMemoComponent, type MountedTree } from "./support/react-test-harness.js";
 

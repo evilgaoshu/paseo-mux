@@ -10,7 +10,8 @@ import {
   type BackendStatusLabel,
 } from "../backend-health.js";
 import { remoteHostOf, type StatusTone } from "../helpers.js";
-import { dedupedPanesOf, indexOverview, paneBackend } from "../view.js";
+import { paneBackend } from "../view.js";
+import { dedupedPanesOf, indexOverview } from "../view-index.js";
 import { BackendIcon, Badge, Button, ErrorText, SheetSection } from "./primitives.js";
 import { SPACE, toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 

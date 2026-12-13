@@ -12,7 +12,8 @@ import { errorMessage, TERMINAL_LAUNCH_ID, type LaunchAgentOption } from "../hel
 import { backendLabel, backendOf } from "../helpers-backend.js";
 import { compactHomePath, shortPath, validateFolder, workspaceText } from "../helpers-place.js";
 import { agentBlockedReason } from "../helpers-row-actions.js";
-import type { FlatAgent, SectionNewTarget } from "../view.js";
+import type { FlatAgent } from "../view.js";
+import type { SectionNewTarget } from "../view-sections.js";
 import { useResolveHome } from "./hooks.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
