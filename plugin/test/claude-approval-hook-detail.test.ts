@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { summarizePendingDecision } from "../server/approvals.js";
+import { summarizePendingDecision } from "../server/approvals-summary.js";
 import {
   listPendingHookPermissions,
   resolveLocalPaneHookEventsTarget,

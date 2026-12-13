@@ -2,11 +2,10 @@ import type {
   ProviderPermissionRequest,
   ProviderPermissionResponse,
   ProviderSessionConfig,
-  ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
 import type {
-  ApprovalAllowScope, ApprovalContext, ConfigTarget, Decision, DecisionOutcome, DecisionRecord, DecisionSource,
-  HarnessAdapter, PendingApproval, PendingDecision, QuestionAnswer, ResolveResult,
+  ApprovalContext, ConfigTarget, DecisionOutcome, DecisionRecord,
+  HarnessAdapter, PendingDecision, ResolveResult,
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { sleep as defaultSleep } from "./backend/async.js";
@@ -15,12 +14,15 @@ import {
   DECISION_PLUGIN_ID,
   DECISION_ROW_KIND,
   DECISION_ROW_VERSION,
-  type ApprovalOptionDescriptor,
-  type ApprovalOptionScope,
   type DecisionRowData,
 } from "../shared/decision.js";
-import type { OverviewPendingDecision } from "../shared/rpc.js";
-import { OVERVIEW_SUMMARY_MAX_CHARS, cleanIso, cleanSummaryText, firstMeaningfulLine } from "./activity.js";
+import {
+  buildDecisionRow,
+  buildPermissionRequest,
+  buildPermissionResponse,
+  effectiveApprovalAllowScope,
+  parsePermissionDecision,
+} from "./approvals-cards.js";
 
 /** Approvals need both halves of the adapter contract. */
 export function supportsApprovals(adapter: HarnessAdapter): boolean {
@@ -31,7 +33,6 @@ const BURST_DELAYS_MS = [250, 500];
 const STEADY_DELAY_MS = 1000;
 /** After an uncertain write the harness is polled this many times before the card is shown again. */
 const UNCERTAIN_POLLS = 2;
-const MAX_DESCRIPTION_CHARS = 2048;
 const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection", "truncated_dialog"]);
 const IDENTITY_REFUSALS = new Set(["unknown_request", "ref_mismatch", "identity_mismatch", "no_session"]);
 const NO_LONGER_PENDING_REFUSALS = new Set(["already_resolved", "not_pending"]);
@@ -61,315 +62,7 @@ interface Card {
 
 export type ApprovalsEnabled = "unknown" | "on" | "off";
 
-/** Unique, non-empty Paseo header per question; Paseo keys answers by header. */
-export function uniqueHeaders(questions: ReadonlyArray<{ question: string; header?: string }>): string[] {
-  const used = new Set<string>();
-  return questions.map((item) => {
-    const base = item.header?.trim() || item.question.trim().slice(0, 40) || "Question";
-    let header = base;
-    for (let n = 2; used.has(header); n++) header = `${base} (${n})`;
-    used.add(header);
-    return header;
-  });
-}
-
-/** `"A, B, custom"` -> labels merged greedily (a label may contain ", ") plus leftover custom text. */
-export function parseAnswer(raw: string, labels: readonly string[], multi: boolean): { selected: string[]; custom: string | undefined } {
-  const text = raw.trim();
-  if (labels.includes(text)) return { selected: [text], custom: undefined };
-  if (!multi) return { selected: [], custom: text || undefined };
-  const tokens = text === "" ? [] : text.split(", ");
-  const selected: string[] = [];
-  const leftover: string[] = [];
-  for (let i = 0; i < tokens.length;) {
-    let matched = -1;
-    for (let j = tokens.length - 1; j >= i; j--) {
-      if (labels.includes(tokens.slice(i, j + 1).join(", "))) { matched = j; break; }
-    }
-    if (matched >= 0) { selected.push(tokens.slice(i, matched + 1).join(", ")); i = matched + 1; }
-    else { leftover.push(tokens[i]); i++; }
-  }
-  return { selected, custom: leftover.length ? leftover.join(", ") : undefined };
-}
-
-function optionScopeBadge(opt: ApprovalOptionDescriptor): string {
-  if (opt.workspaceTrust) return "Trust folder · persistent";
-  switch (opt.scope) {
-    case "once": return "Allow once";
-    case "session": return "Session · terminal only";
-    case "persistent": return "Persistent · terminal only";
-    case "deny": return "Deny";
-    case null: return "Read-only · terminal only";
-  }
-}
-
-/** Per-option label cap in the card's option list; the full dialog (with the command) is in the preview above it. */
-const MAX_OPTION_LABEL_CHARS = 80;
-/** Cap for the whole option list, so it can never crowd the dialog preview (≤ 1200 chars) out of the description. */
-const MAX_OPTIONS_BLOCK_CHARS = 640;
-const DESCRIPTION_SEPARATOR = "\n\n";
-
-function truncateText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  if (maxChars <= 1) return text.slice(0, maxChars);
-  return `${text.slice(0, maxChars - 1).trimEnd()}…`;
-}
-
-/** Keeps both ends: a dialog preview has the command above the question and the options below it. */
-function truncateMiddle(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  if (maxChars <= 3) return text.slice(0, maxChars);
-  const keep = maxChars - 3; // "\n…\n"
-  const head = Math.ceil(keep / 2);
-  return `${text.slice(0, head)}\n…\n${text.slice(text.length - (keep - head))}`;
-}
-
-const TRUNCATED_DESCRIPTION_NOTE = "Preview truncated — inspect the full request in the terminal.";
-
-/** Formats the complete desktop TUI option list and scope labels as read-only context for mobile approval cards. */
-export function formatApprovalOptions(
-  options: readonly ApprovalOptionDescriptor[],
-  allowScope?: ApprovalAllowScope,
-): string {
-  if (options.length === 0) return "";
-  const highlighted = options.filter((opt) => opt.highlighted);
-  const workspaceTrustOptions = options.filter((opt) => opt.workspaceTrust === true && opt.scope === "persistent" && !opt.readOnly);
-  const confirmable =
-    highlighted.length === 1 &&
-    (highlighted[0].scope === "once" ||
-      highlighted[0].workspaceTrust === true ||
-      (highlighted[0].scope === "deny" && workspaceTrustOptions.length === 1));
-  const header = "Options on terminal (read-only):";
-  const hint =
-    allowScope === "none" || confirmable
-      ? ""
-      : allowScope === "trust"
-        ? 'Select other options in the terminal; "Trust folder" only confirms a workspace-trust option.'
-        : 'Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.';
-  const lines = [header];
-  let used = header.length + (hint ? hint.length + 1 : 0);
-  for (let i = 0; i < options.length; i++) {
-    const opt = options[i];
-    const line = `${opt.highlighted ? "▸" : " "} ${opt.index}. ${truncateText(opt.label, MAX_OPTION_LABEL_CHARS)} [${optionScopeBadge(opt)}]`;
-    const more = `  … ${options.length - i} more option(s) in the terminal`;
-    const reserve = i < options.length - 1 ? more.length + 1 : 0;
-    if (used + line.length + 1 + reserve > MAX_OPTIONS_BLOCK_CHARS) {
-      lines.push(more);
-      break;
-    }
-    lines.push(line);
-    used += line.length + 1;
-  }
-  if (hint) lines.push(hint);
-  return lines.join("\n");
-}
-
-function serializeArgs(args: unknown): string {
-  if (args === undefined) return "";
-  try { return typeof args === "string" ? args : JSON.stringify(args, null, 2) ?? ""; } catch { return ""; }
-}
-
-function effectiveApprovalAllowScope(entry: PendingApproval): ApprovalAllowScope | undefined {
-  return entry.truncated ? "none" : entry.allowScope;
-}
-
-function toolDescriptionPreface(
-  allowScope: ApprovalAllowScope | undefined,
-  canAttachTerminal: boolean,
-  truncated?: boolean,
-  truncationReason?: PendingApproval["truncationReason"],
-): string {
-  if (truncated) {
-    const attachHint = canAttachTerminal ? " (use Terminal from the chat input)" : "";
-    return truncationReason === "card_truncated"
-      ? `Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal${attachHint}, or tap Deny below.`
-      : `Incomplete dialog: part of this request is cut off in the terminal. Inspect and decide in the terminal${attachHint}, or tap Deny below.`;
-  }
-  if (allowScope === "trust") {
-    return "This choice is saved for this folder and is not a one-time approval.";
-  }
-  if (allowScope === "none") {
-    return canAttachTerminal
-      ? "Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below."
-      : "Answer this prompt in the terminal, or tap Deny below.";
-  }
-  return "";
-}
-
-function toolActions(allowScope: ApprovalAllowScope | undefined): NonNullable<ProviderPermissionRequest["actions"]> {
-  const deny = { id: "deny", label: "Deny", behavior: "deny" as const, variant: "danger" as const };
-  switch (allowScope) {
-    case "once":
-      return [{ id: "allow", label: "Allow once", behavior: "allow", variant: "primary" }, deny];
-    case "trust":
-      return [{ id: "allow", label: "Trust folder", behavior: "allow", variant: "primary" }, deny];
-    case "none":
-      return [deny];
-    default:
-      return [{ id: "allow", label: "Allow", behavior: "allow", variant: "primary" }, deny];
-  }
-}
-
-/**
- * Card description: any scope/truncation preface first (never truncated or dropped), then the dialog preview
- * (it holds the question and the command being approved), then the bounded option list, then arguments with
- * whatever room is left, plus a truncation note whenever this formatter had to shorten or omit content.
- */
-function buildToolDescription(entry: PendingApproval, options: { canAttachTerminal: boolean }): string {
-  const allowScope = effectiveApprovalAllowScope(entry);
-  const preface = toolDescriptionPreface(allowScope, options.canAttachTerminal, entry.truncated, entry.truncationReason);
-  const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options, allowScope) : "";
-  const argsAlreadyTruncated = isPlainObject(entry.args) && entry.args.truncated === true;
-  const rawArgs = argsAlreadyTruncated ? "" : serializeArgs(entry.args);
-  const parts: string[] = preface ? [preface] : [];
-  const remainingFrom = (current: readonly string[], reserve = 0): number => {
-    const used = current.length === 0 ? 0 : current.join(DESCRIPTION_SEPARATOR).length + DESCRIPTION_SEPARATOR.length;
-    return MAX_DESCRIPTION_CHARS - used - reserve;
-  };
-  if (!optionsBlock) {
-    const baseReasonBudget = remainingFrom(parts);
-    const willTruncateReason = Boolean(entry.reason && entry.reason.length > baseReasonBudget);
-    const provisional = [...parts];
-    if (entry.reason && baseReasonBudget > 1) {
-      provisional.push(truncateMiddle(entry.reason, baseReasonBudget));
-    }
-    const provisionalArgsBudget = remainingFrom(provisional);
-    const willTruncateOrDropArgs = Boolean(rawArgs && (provisionalArgsBudget <= 1 || rawArgs.length > provisionalArgsBudget));
-    const needsTruncatedNote = !entry.truncated && (willTruncateReason || argsAlreadyTruncated || willTruncateOrDropArgs);
-    const noteReserve = needsTruncatedNote ? TRUNCATED_DESCRIPTION_NOTE.length + DESCRIPTION_SEPARATOR.length : 0;
-    if (entry.reason) {
-      const budget = remainingFrom(parts, noteReserve);
-      if (budget > 1) parts.push(truncateMiddle(entry.reason, budget));
-    }
-    if (rawArgs) {
-      const budget = remainingFrom(parts, noteReserve);
-      if (budget > 1) parts.push(truncateText(rawArgs, budget));
-    }
-    if (needsTruncatedNote) parts.push(TRUNCATED_DESCRIPTION_NOTE);
-    return parts.join(DESCRIPTION_SEPARATOR);
-  }
-  const optionsReserve = optionsBlock.length + DESCRIPTION_SEPARATOR.length;
-  const baseReasonBudget = remainingFrom(parts, optionsReserve);
-  const willTruncateReason = Boolean(entry.reason && entry.reason.length > baseReasonBudget);
-  const provisional = [...parts];
-  if (entry.reason && baseReasonBudget > 1) {
-    provisional.push(truncateMiddle(entry.reason, baseReasonBudget));
-  }
-  provisional.push(optionsBlock);
-  const provisionalArgsBudget = remainingFrom(provisional);
-  const willTruncateOrDropArgs = Boolean(rawArgs && (provisionalArgsBudget <= 1 || rawArgs.length > provisionalArgsBudget));
-  const needsTruncatedNote = !entry.truncated && (willTruncateReason || argsAlreadyTruncated || willTruncateOrDropArgs);
-  const noteReserve = needsTruncatedNote ? TRUNCATED_DESCRIPTION_NOTE.length + DESCRIPTION_SEPARATOR.length : 0;
-  const reasonBudget = remainingFrom(parts, optionsReserve + noteReserve);
-  if (entry.reason && reasonBudget > 1) {
-    parts.push(truncateMiddle(entry.reason, reasonBudget));
-  }
-  parts.push(optionsBlock);
-  const argsBudget = remainingFrom(parts, noteReserve);
-  if (rawArgs && argsBudget > 1) parts.push(truncateText(rawArgs, argsBudget));
-  if (needsTruncatedNote) parts.push(TRUNCATED_DESCRIPTION_NOTE);
-  return parts.join(DESCRIPTION_SEPARATOR);
-}
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
-
-const DETAIL_BODY_KEYS = ["command", "filePath", "path", "pattern", "query", "text"] as const;
-const ARGS_BODY_KEYS = ["command", "cmd", "file_path", "filePath", "path", "url", "query", "pattern", "prompt", "description"] as const;
-
-/**
- * Produce a display-only single-line overview summary for an active pending approval or question.
- * Never serialises full tool arguments; returns `null` when no safe summary or timestamp can be formed.
- */
-export function summarizePendingDecision(decision: PendingDecision): OverviewPendingDecision | null {
-  const observedAt = cleanIso(decision.createdAt);
-  if (!observedAt) return null;
-
-  if (decision.kind === "question") {
-    const first = decision.questions[0];
-    const summary =
-      firstMeaningfulLine(first?.question) ??
-      firstMeaningfulLine(first?.header) ??
-      cleanSummaryText(decision.toolName);
-    return summary ? { kind: "question", summary, observedAt } : null;
-  }
-
-  const tool = cleanSummaryText(decision.toolName, 40);
-  let label: string | null = null;
-  let body: string | null = null;
-
-  // When an approval card carries an explicit screen-only overview source (e.g. when the card
-  // detail/reason was enriched from a local hook payload), NEVER read the enriched `detail`,
-  // `reason`, or `args` into overview summaries.
-  const hasOverviewSource = decision.overviewSummarySource !== undefined;
-  const summaryDetail = hasOverviewSource ? (decision.overviewSummarySource?.detail ?? undefined) : decision.detail;
-  const summaryReason = hasOverviewSource ? (decision.overviewSummarySource?.reason ?? undefined) : decision.reason;
-  const summaryArgs = hasOverviewSource ? undefined : decision.args;
-
-  if (summaryDetail) {
-    if (summaryDetail.type === "shell") {
-      body = firstMeaningfulLine(summaryDetail.command);
-    } else if (summaryDetail.type === "plain_text") {
-      body = firstMeaningfulLine(summaryDetail.text);
-      const detailLabel = cleanSummaryText(summaryDetail.label, 40);
-      if (detailLabel && !/^approval details(?:\s*\((?:incomplete|truncated)\))?$/i.test(detailLabel)) {
-        label = detailLabel;
-      }
-    } else {
-      const detailObj = summaryDetail as Record<string, unknown>;
-      for (const key of DETAIL_BODY_KEYS) {
-        const candidate = firstMeaningfulLine(detailObj[key]);
-        if (candidate) {
-          body = candidate;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!body && summaryArgs !== undefined) {
-    if (isPlainObject(summaryArgs) && summaryArgs.truncated !== true) {
-      for (const key of ARGS_BODY_KEYS) {
-        const value = summaryArgs[key];
-        if (typeof value === "string") {
-          const candidate = firstMeaningfulLine(value);
-          if (candidate) {
-            body = candidate;
-            break;
-          }
-        }
-      }
-    } else if (typeof summaryArgs === "string") {
-      body = firstMeaningfulLine(summaryArgs);
-    }
-  }
-
-  if (!body) {
-    body = firstMeaningfulLine(summaryReason) ?? firstMeaningfulLine(decision.title);
-  }
-
-  const basePrefix = label ?? tool;
-  const truncationTag = decision.truncated
-    ? decision.truncationReason === "card_truncated"
-      ? "truncated"
-      : "incomplete"
-    : null;
-  const prefix =
-    basePrefix && truncationTag && !/\((?:incomplete|truncated)\)$/i.test(basePrefix)
-      ? `${basePrefix} (${truncationTag})`
-      : basePrefix;
-  let rawSummary: string | null;
-  if (prefix && body) {
-    const bodyLower = body.toLowerCase();
-    const prefixLower = prefix.toLowerCase();
-    rawSummary = bodyLower === prefixLower || bodyLower.startsWith(`${prefixLower}:`) ? body : `${prefix}: ${body}`;
-  } else {
-    rawSummary = body ?? prefix;
-  }
-
-  const summary = cleanSummaryText(rawSummary, OVERVIEW_SUMMARY_MAX_CHARS);
-  return summary ? { kind: "approval", summary, observedAt } : null;
-}
 
 /** Turns a harness's pending approvals and questions into Paseo permission cards, and decisions back into the harness. Owned by one session. */
 export class ApprovalController {
@@ -605,66 +298,8 @@ export class ApprovalController {
 
   // ---- cards ---------------------------------------------------------------------------------------------------
 
-  private requestOf(entry: PendingDecision): { request: ProviderPermissionRequest; headers: string[] } {
-    if (entry.kind === "tool") return { request: this.toolRequest(entry), headers: [] };
-    const headers = uniqueHeaders(entry.questions);
-    const request: ProviderPermissionRequest = {
-      id: entry.id, name: entry.toolName, kind: "question",
-      title: entry.questions[0]?.question ?? "Question",
-      input: { questions: entry.questions.map((item, index) => ({
-        question: item.question, header: headers[index],
-        options: item.options.map((option) => ({ label: option.label, ...(option.description ? { description: option.description } : {}) })),
-        multiSelect: item.multi, allowOther: true, allowEmpty: item.multi, dismissLabel: "Chat instead",
-      })) },
-      metadata: { mux: { kind: "question", questionIds: entry.questions.map((item) => item.id), headers } },
-    };
-    return { request, headers };
-  }
-
-  private toolRequest(entry: PendingApproval): ProviderPermissionRequest {
-    const allowScope = effectiveApprovalAllowScope(entry);
-    const description = buildToolDescription(entry, { canAttachTerminal: this.canAttachTerminal() });
-    const input = isPlainObject(entry.args) && entry.args.truncated !== true ? (entry.args as ProviderPermissionRequest["input"]) : undefined;
-    const detail: ProviderToolCallDetail | undefined =
-      entry.detail ??
-      (!input && entry.reason
-        ? { type: "plain_text", label: entry.toolName, text: truncateText(entry.reason, 400) }
-        : undefined);
-    const options = entry.options?.length
-      ? entry.options.map((opt) => ({
-        index: opt.index,
-        label: opt.label,
-        scope: opt.scope,
-        highlighted: opt.highlighted,
-        readOnly: opt.readOnly,
-        ...(opt.workspaceTrust ? { workspaceTrust: true } : {}),
-      }))
-      : undefined;
-    return {
-      id: entry.id, name: entry.toolName, kind: "tool", title: entry.title || `Allow tool: ${entry.toolName}`,
-      ...(description ? { description } : {}),
-      ...(input ? { input } : {}),
-      ...(detail ? { detail } : {}),
-      actions: toolActions(allowScope),
-      metadata: {
-        mux: {
-          kind: "tool",
-          ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}),
-          ...(allowScope ? { allowScope } : {}),
-          ...(options ? { options } : {}),
-          ...(entry.truncated
-            ? {
-                truncated: true,
-                ...(entry.truncationReason ? { truncationReason: entry.truncationReason } : {}),
-              }
-            : {}),
-        },
-      },
-    };
-  }
-
   private show(entry: PendingDecision): void {
-    const { request, headers } = this.requestOf(entry);
+    const { request, headers } = buildPermissionRequest(entry, { canAttachTerminal: this.canAttachTerminal() });
     const card: Card = { id: entry.id, native: entry, request, headers, state: "open", visible: true, hold: 0, resolvedEmitted: false };
     this.cards.set(entry.id, card);
     this.session.emit({ type: "session.permission", sessionId: this.sessionId, request });
@@ -722,39 +357,6 @@ export class ApprovalController {
 
   // ---- rows ----------------------------------------------------------------------------------------------------
 
-  private rowOf(
-    card: Card,
-    outcome: DecisionRowData["outcome"],
-    source: DecisionSource,
-    extra: {
-      answer?: QuestionAnswer[];
-      optionLabel?: string;
-      optionScope?: ApprovalOptionScope;
-      note?: string;
-      at?: string;
-    } = {},
-  ): DecisionRowData {
-    const native = card.native;
-    const answers = extra.answer && native.kind === "question"
-      ? extra.answer.flatMap((answer) => {
-        const index = native.questions.findIndex((item) => item.id === answer.id);
-        if (index < 0) return [];
-        return [{ header: card.headers[index], selected: [...answer.selectedOptions], ...(answer.customInput ? { custom: answer.customInput } : {}) }];
-      })
-      : undefined;
-    const optionLabel = extra.optionLabel?.trim();
-    return {
-      kind: native.kind, outcome, source,
-      title: card.request.title ?? native.toolName,
-      agentLabel: this.adapter.label,
-      ...(answers?.length ? { answers } : {}),
-      ...(optionLabel ? { optionLabel } : {}),
-      ...(extra.optionScope !== undefined ? { optionScope: extra.optionScope } : {}),
-      ...(extra.note ? { note: extra.note } : {}),
-      at: extra.at ?? new Date().toISOString(),
-    };
-  }
-
   private emitRow(id: string, data: DecisionRowData): void {
     this.session.emit({ type: "timeline.item", sessionId: this.sessionId, timestamp: data.at, item: {
       type: "plugin", id, pluginId: DECISION_PLUGIN_ID, kind: DECISION_ROW_KIND, version: DECISION_ROW_VERSION,
@@ -774,28 +376,6 @@ export class ApprovalController {
   }
 
   // ---- outcomes decided away from this Paseo click ----------------------------------------------------------------
-
-  private responseFor(card: Card, record: DecisionRecord): ProviderPermissionResponse {
-    const mux = { outcome: record.outcome, source: record.source };
-    switch (record.outcome) {
-      case "approved": return { behavior: "allow", selectedActionId: "allow" };
-      case "denied": return { behavior: "deny", selectedActionId: "deny", message: "Denied in the terminal" };
-      case "cancelled": return { behavior: "deny", message: "Cancelled in the terminal", interrupt: true };
-      case "chat": return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers: {}, mux } };
-      case "answered":
-      case "timed_out": {
-        const answers: Record<string, string> = {};
-        const questions = card.native.kind === "question" ? card.native.questions : [];
-        for (const answer of record.answer ?? []) {
-          const index = questions.findIndex((item) => item.id === answer.id);
-          if (index < 0) continue;
-          const parts = [...answer.selectedOptions, ...(answer.customInput ? [answer.customInput] : [])];
-          answers[card.headers[index]] = questions[index].multi ? parts.join(", ") : (answer.customInput ?? answer.selectedOptions.join(", "));
-        }
-        return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers, mux } };
-      }
-    }
-  }
 
   private settleCard(card: Card, state: "resolved" | "withdrawn"): void {
     card.state = state;
@@ -830,7 +410,7 @@ export class ApprovalController {
     if (!options.inHandler) card.answering = true;
     this.settleCard(card, "resolved");
     this.syncConfirmingNotice();
-    this.record(card, this.rowOf(card, record.outcome as DecisionOutcome, record.source, {
+    this.record(card, buildDecisionRow(card, this.adapter.label, record.outcome as DecisionOutcome, record.source, {
       answer: record.answer,
       optionLabel: record.optionLabel,
       optionScope: record.optionScope,
@@ -838,7 +418,7 @@ export class ApprovalController {
       at: record.at,
     }));
     if (options.inHandler) { this.emitResolved(card.id, card); return; }
-    await this.answerPaseo(card, this.responseFor(card, record));
+    await this.answerPaseo(card, buildPermissionResponse(card, record));
   }
 
   /** Our own decision landed but its reply was lost (uncertain write): the card is gone from Paseo already. */
@@ -846,7 +426,7 @@ export class ApprovalController {
     if (card.state === "resolved" || card.state === "withdrawn") return;
     this.settleCard(card, "resolved");
     this.syncConfirmingNotice();
-    this.record(card, this.rowOf(card, record.outcome, record.source, {
+    this.record(card, buildDecisionRow(card, this.adapter.label, record.outcome, record.source, {
       answer: record.answer,
       optionLabel: record.optionLabel,
       optionScope: record.optionScope,
@@ -863,7 +443,7 @@ export class ApprovalController {
     if (willAnswer) card.answering = true;
     this.settleCard(card, "withdrawn");
     this.syncConfirmingNotice();
-    this.record(card, this.rowOf(card, "withdrawn", "system", { note }));
+    this.record(card, buildDecisionRow(card, this.adapter.label, "withdrawn", "system", { note }));
     if (!willAnswer) { this.emitResolved(card.id, card); return; }
     await this.answerPaseo(card, { behavior: "deny", message });
   }
@@ -895,37 +475,11 @@ export class ApprovalController {
 
   // ---- Paseo's decision -----------------------------------------------------------------------------------------
 
-  private decisionOf(card: Card, response: ProviderPermissionResponse): Decision | { invalid: string } {
-    const native = card.native;
-    if (native.kind === "tool") {
-      if (response.behavior === "allow") return { type: "allow" };
-      const feedback = typeof response.message === "string" ? response.message.trim() : "";
-      return feedback ? { type: "deny", feedback } : { type: "deny" };
-    }
-    if (response.behavior === "deny") return { type: "chat" };
-    const raw = response.updatedInput?.answers;
-    const given = isPlainObject(raw) ? raw : {};
-    const answers: QuestionAnswer[] = [];
-    for (let i = 0; i < native.questions.length; i++) {
-      const item = native.questions[i];
-      const value = given[card.headers[i]];
-      if (typeof value !== "string") {
-        if (!item.multi) return { invalid: `No answer was given for "${card.headers[i]}".` };
-        answers.push({ id: item.id, selectedOptions: [] });
-        continue;
-      }
-      const parsed = parseAnswer(value, item.options.map((option) => option.label), item.multi);
-      if (!item.multi && !parsed.selected.length && !parsed.custom) return { invalid: `No answer was given for "${card.headers[i]}".` };
-      answers.push({ id: item.id, selectedOptions: parsed.selected, ...(parsed.custom ? { customInput: parsed.custom } : {}) });
-    }
-    return { type: "answer", answers };
-  }
-
   /** `session.permission` from Paseo: the user decided in Paseo (or Paseo is acknowledging a decision we made). */
   async respond(permissionId: string, response: ProviderPermissionResponse): Promise<void> {
     const card = this.cards.get(permissionId);
     if (card?.state !== "open") { this.emitResolved(permissionId, card); return; }
-    const decision = this.decisionOf(card, response);
+    const decision = parsePermissionDecision(card, response);
     if ("invalid" in decision) {
       this.notice("approval-answer-invalid", "warning", "That answer could not be used", `${decision.invalid} The question is shown again.`);
       this.reemit(card);
@@ -959,7 +513,7 @@ export class ApprovalController {
     const seen = card.outcomeSeen;
     if (result.type === "resolved") {
       this.settleCard(card, "resolved");
-      this.record(card, this.rowOf(card, result.outcome.outcome, result.outcome.source, {
+      this.record(card, buildDecisionRow(card, this.adapter.label, result.outcome.outcome, result.outcome.source, {
         answer: result.outcome.answer,
         optionLabel: result.outcome.optionLabel,
         optionScope: result.outcome.optionScope,
