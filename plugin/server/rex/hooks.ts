@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import { REX_EVENTS_SUBDIR } from "../../shared/persisted-names.js";
+import { resolveHookEventsDir } from "../backend/hook-events.js";
 import {
   clearHookSessionRecord,
   DEFAULT_HOOK_AGENTS,
@@ -13,6 +15,8 @@ import { isValidRexBlockId, parseRexPaneId, sanitizeRexBlockFilename } from "./i
 export interface RexHookStoreOptions {
   /** Override `~/.local/state/paseo-mux/rex-sessions` for deterministic tests. */
   hookStateDir?: string;
+  /** Override `~/.local/state/paseo-mux/rex-events` for deterministic tests. */
+  hookEventsDir?: string;
   home?: string;
   env?: Readonly<Record<string, string | undefined>>;
 }
@@ -32,6 +36,18 @@ export function rexHookStateDir(opts: RexHookStoreOptions = {}): string {
     subdir: "rex-sessions",
     envVar: "PASEO_MUX_REX_STATE_DIR",
     explicitDir: opts.hookStateDir,
+    resolveExplicitDir: true,
+    home: opts.home,
+    env: opts.env,
+  });
+}
+
+/** Directory holding immutable per-event async hook JSON files for local Rex blocks (`~/.local/state/paseo-mux/rex-events`). */
+export function rexEventsStateDir(opts: RexHookStoreOptions = {}): string {
+  return resolveHookEventsDir({
+    subdir: REX_EVENTS_SUBDIR,
+    envVar: "PASEO_MUX_REX_EVENTS_DIR",
+    explicitDir: opts.hookEventsDir,
     resolveExplicitDir: true,
     home: opts.home,
     env: opts.env,

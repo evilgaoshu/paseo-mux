@@ -25,8 +25,14 @@ export interface SettingsSource<TValues = MuxSettingsValues> {
 export type DisposableBackendClient = PaneBackendClient & {
   dispose(reason?: BackendError): void;
   retireOverviewResources?(): void;
+  invalidateSnapshots?(): void;
   getHookStatusComparison?(): HookStatusComparison | null;
 };
+
+export interface BackendClientRuntimeOptions {
+  /** Live getter for the experimental `preferHookStatus` setting (defaults to `false`). */
+  readonly preferHookStatus: () => boolean;
+}
 
 export interface BackendRegistryOptions {
   settings: SettingsSource<MuxSettingsValues>;
@@ -36,9 +42,9 @@ export interface BackendRegistryOptions {
   onInvalidate?: () => void;
   onSettingsChange?: () => void;
   /** Optional factories for tests; default to the real driver constructors. */
-  createHerdrCore?: (socketPath: string) => DisposableBackendClient;
-  createRex?: (rexBin: string) => DisposableBackendClient;
-  createTmux?: () => DisposableBackendClient;
+  createHerdrCore?: (socketPath: string, runtime: BackendClientRuntimeOptions) => DisposableBackendClient;
+  createRex?: (rexBin: string, runtime: BackendClientRuntimeOptions) => DisposableBackendClient;
+  createTmux?: (runtime: BackendClientRuntimeOptions) => DisposableBackendClient;
 }
 
 export interface BackendRegistry {
@@ -114,30 +120,41 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
   const probes = options.probes;
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_SETTINGS_RECONCILE_DEBOUNCE_MS);
 
+  let preferHookStatus = false;
+  const runtimeOptions: BackendClientRuntimeOptions = {
+    preferHookStatus: () => preferHookStatus,
+  };
+
   const createHerdrCore: (socketPath: string) => DisposableBackendClient =
-    options.createHerdrCore ??
-    ((socketPath) =>
-      createHerdrCoreClient({
-        ...(socketPath ? { socketPath } : {}),
-        env,
-        ...(probes ? { probes } : {}),
-      }));
+    options.createHerdrCore !== undefined
+      ? (socketPath) => options.createHerdrCore!(socketPath, runtimeOptions)
+      : (socketPath) =>
+          createHerdrCoreClient({
+            ...(socketPath ? { socketPath } : {}),
+            env,
+            ...(probes ? { probes } : {}),
+            preferHookStatus: runtimeOptions.preferHookStatus,
+          });
 
   const createRex: (rexBin: string) => DisposableBackendClient =
-    options.createRex ??
-    ((rexBin) =>
-      createRexClient({
-        ...(rexBin ? { rexBin } : {}),
-        env,
-        ...(probes ? { probes } : {}),
-      }));
+    options.createRex !== undefined
+      ? (rexBin) => options.createRex!(rexBin, runtimeOptions)
+      : (rexBin) =>
+          createRexClient({
+            ...(rexBin ? { rexBin } : {}),
+            env,
+            ...(probes ? { probes } : {}),
+            preferHookStatus: runtimeOptions.preferHookStatus,
+          });
 
   const createTmux: () => DisposableBackendClient =
-    options.createTmux ??
-    (() =>
-      createTmuxClient({
-        ...(probes ? { probes } : {}),
-      }));
+    options.createTmux !== undefined
+      ? () => options.createTmux!(runtimeOptions)
+      : () =>
+          createTmuxClient({
+            ...(probes ? { probes } : {}),
+            preferHookStatus: runtimeOptions.preferHookStatus,
+          });
 
   let stopped = false;
   let hasSubscribedPush = false;
@@ -219,6 +236,9 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     const nextSettingsKey = serializeSettingsValues(values);
     const settingsChanged = lastSettingsKey !== null && lastSettingsKey !== nextSettingsKey;
     lastSettingsKey = nextSettingsKey;
+    const nextPreferHookStatus = values.preferHookStatus === true;
+    const preferHookStatusChanged = nextPreferHookStatus !== preferHookStatus;
+    preferHookStatus = nextPreferHookStatus;
     const nextConfig = normalizeBackendConfig(values);
     const useHerdrCore = nextConfig.mode === "auto" || nextConfig.mode === "herdr-core";
     const useRex = nextConfig.mode === "auto" || nextConfig.mode === "rex";
@@ -260,6 +280,12 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
 
     for (const entry of toRetire) {
       retireEntry(entry);
+    }
+
+    if (preferHookStatusChanged) {
+      for (const entry of [activeHc, activeRex, activeTmux, ...retiredPinned]) {
+        entry?.client.invalidateSnapshots?.();
+      }
     }
 
     if (invalidated) {

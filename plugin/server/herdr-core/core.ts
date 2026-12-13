@@ -1,6 +1,8 @@
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { homedir } from "node:os";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { isPreferHookStatusEnabled, type PreferHookStatusSetting } from "../backend/hook-status.js";
+import type { AgentStatus } from "../backend/protocol.js";
 import type { HcSessionResolveOptions } from "./session-resolve.js";
 import {
   DEFAULT_HC_MAX_BUFFER_BYTES,
@@ -23,6 +25,8 @@ export interface HerdrCoreClientOptions {
   stateDir?: string;
   /** Override `~/.local/state/paseo-mux/hc-sessions` for session hooks. */
   hookStateDir?: string;
+  /** Override `~/.local/state/paseo-mux/hc-events` for local lifecycle hook events. */
+  hookEventsDir?: string;
   /** Host home/env overrides (for tests). */
   home?: string;
   env?: Readonly<Record<string, string | undefined>>;
@@ -30,6 +34,12 @@ export interface HerdrCoreClientOptions {
   resolveTty?: (pid: number) => Promise<string | null>;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
+  /** Injectable local process start-time reader (ms since epoch) for hook event validation. */
+  readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
+  /** Experimental opt-in (default `false`): prefer validated local lifecycle hook events over terminal status. */
+  preferHookStatus?: PreferHookStatusSetting;
+  /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
+  hookStatusTimeoutMs?: number;
   /** TTL in ms for caching `buildSnapshot()` results (default 1200ms; `0` disables caching). */
   snapshotCacheTtlMs?: number;
   /** Clock in ms (for tests). Defaults to `Date.now`. */
@@ -52,12 +62,16 @@ export interface HerdrCoreConfig {
   readonly sessionResolveOpts: HcSessionResolveOptions;
   readonly resolveTty: (pid: number) => Promise<string | null>;
   readonly readProcessInstanceId?: LocalProcessIdentityReader;
+  readonly readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
+  readonly hookStatusTimeoutMs?: number;
   readonly snapshotCacheTtlMs: number;
   readonly now: () => number;
   readonly reconnectBaseDelayMs: number;
   readonly reconnectMaxDelayMs: number;
   readonly maxBufferBytes: number;
   readonly maxEventQueue: number;
+  /** Whether opt-in hook-first status detection is currently enabled. */
+  preferHookStatus(): boolean;
   /** The injected probe table, else the registered default (resolved on every call). */
   getProbes(): AgentProbeTable;
 }
@@ -66,6 +80,7 @@ export function resolveHerdrCoreConfig(options: HerdrCoreClientOptions = {}): He
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
   const explicitProbes = options.probes;
+  const preferHookStatusSetting = options.preferHookStatus;
   return {
     socketPath: resolveHerdrCoreSocketPath({
       socketPath: options.socketPath,
@@ -79,32 +94,133 @@ export function resolveHerdrCoreConfig(options: HerdrCoreClientOptions = {}): He
       home,
       env,
       hookStateDir: options.hookStateDir,
+      hookEventsDir: options.hookEventsDir,
       hcStateDir: options.stateDir,
       session: options.session,
       probes: options.probes,
     },
     resolveTty: options.resolveTty ?? defaultResolveTty,
     readProcessInstanceId: options.readProcessInstanceId,
+    readProcessStartTimeMs: options.readProcessStartTimeMs,
+    hookStatusTimeoutMs: options.hookStatusTimeoutMs,
     snapshotCacheTtlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS),
     now: options.now ?? Date.now,
     reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS,
     reconnectMaxDelayMs: options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_MS,
     maxBufferBytes: Math.max(1, options.maxBufferBytes ?? DEFAULT_HC_MAX_BUFFER_BYTES),
     maxEventQueue: Math.max(1, options.maxEventQueue ?? DEFAULT_HC_MAX_EVENT_QUEUE),
+    preferHookStatus: () => isPreferHookStatusEnabled(preferHookStatusSetting),
     getProbes: () => explicitProbes ?? getDefaultAgentProbes(),
   };
 }
 
-/** Per-terminal-address bookkeeping: revisions, pending launches and the last resolved TTY. */
+export interface TrackedHcStatusState {
+  status: AgentStatus;
+  stateChangeSeq: number;
+  completionSeq: number | null;
+}
+
+/** Per-terminal-address bookkeeping: revisions, pending launches, hook-first status counters, and the last resolved TTY. */
 export class HcAddressState {
   readonly revisionByAddr = new Map<string, number>();
   readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
+  readonly statusByAddr = new Map<string, TrackedHcStatusState>();
 
   prune(addr: string): void {
     this.revisionByAddr.delete(addr);
     this.pendingLaunches.delete(addr);
     this.lastTtyByAddr.delete(addr);
+    this.statusByAddr.delete(addr);
+  }
+
+  /**
+   * Track monotonic `state_change_seq` and `completion_seq` when opt-in hook-first status is active on a local
+   * terminal, so hook-driven `working -> idle` transitions advance counters even when `herdr-core` `turn` is unchanged.
+   * When seeding a terminal whose effective hook status already differs from `fallbackStatus`, bumps `stateChangeSeq`
+   * and signals `statusChanged: true` so revision/seq-keyed consumers observe the change.
+   */
+  observeStatus(
+    address: string,
+    status: AgentStatus,
+    turn: number,
+    options?: { fallbackStatus?: AgentStatus },
+  ): TrackedHcStatusState & { statusChanged: boolean } {
+    const prev = this.statusByAddr.get(address);
+    if (!prev) {
+      const fallback = options?.fallbackStatus;
+      const seededDiffers = fallback !== undefined && fallback !== status;
+      const stateChangeSeq = seededDiffers ? turn + 1 : turn;
+      let completionSeq: number | null = (status === "idle" || status === "done") && turn > 0 ? turn : null;
+      if (seededDiffers) {
+        const completed =
+          ((fallback === "working" || fallback === "blocked") && (status === "idle" || status === "done")) ||
+          (fallback === "idle" && status === "done");
+        if (completed) {
+          completionSeq = stateChangeSeq;
+        }
+      }
+      const initial: TrackedHcStatusState = {
+        status,
+        stateChangeSeq,
+        completionSeq,
+      };
+      this.statusByAddr.set(address, initial);
+      return { ...initial, statusChanged: seededDiffers };
+    }
+
+    const statusChanged = prev.status !== status;
+    let stateChangeSeq = Math.max(prev.stateChangeSeq, turn);
+    let completionSeq = prev.completionSeq;
+
+    if (statusChanged) {
+      if (stateChangeSeq <= prev.stateChangeSeq) {
+        stateChangeSeq = prev.stateChangeSeq + 1;
+      }
+      const completed =
+        ((prev.status === "working" || prev.status === "blocked") && (status === "idle" || status === "done")) ||
+        (prev.status === "idle" && status === "done");
+      if (completed) {
+        completionSeq = stateChangeSeq;
+      }
+    }
+    if ((status === "idle" || status === "done") && turn > 0) {
+      completionSeq = completionSeq !== null ? Math.max(completionSeq, turn) : turn;
+    }
+
+    const next: TrackedHcStatusState = { status, stateChangeSeq, completionSeq };
+    this.statusByAddr.set(address, next);
+    return { ...next, statusChanged };
+  }
+
+  /**
+   * Floor `state_change_seq` and `completion_seq` when `preferHookStatus` is toggled back OFF for a terminal
+   * that previously had hook-first counters, updating the tracked status to `fallbackStatus` without regressing
+   * counters or spuriously bumping `completionSeq`. Returns `null` when this terminal never used hook-first status
+   * (preserving byte-identical flag-off behavior).
+   */
+  syncFallbackStatus(
+    address: string,
+    fallbackStatus: AgentStatus,
+    turn: number,
+  ): TrackedHcStatusState | null {
+    const prev = this.statusByAddr.get(address);
+    if (!prev) return null;
+    const turnCompletion = (fallbackStatus === "idle" || fallbackStatus === "done") && turn > 0 ? turn : null;
+    const stateChangeSeq = Math.max(prev.stateChangeSeq, turn);
+    const completionSeq =
+      turnCompletion !== null
+        ? prev.completionSeq !== null
+          ? Math.max(prev.completionSeq, turnCompletion)
+          : turnCompletion
+        : prev.completionSeq;
+    const next: TrackedHcStatusState = {
+      status: fallbackStatus,
+      stateChangeSeq,
+      completionSeq,
+    };
+    this.statusByAddr.set(address, next);
+    return next;
   }
 
   nextRevision(address: string): number {
@@ -117,5 +233,6 @@ export class HcAddressState {
     this.revisionByAddr.clear();
     this.pendingLaunches.clear();
     this.lastTtyByAddr.clear();
+    this.statusByAddr.clear();
   }
 }

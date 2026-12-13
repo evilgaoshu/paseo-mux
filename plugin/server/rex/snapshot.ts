@@ -6,7 +6,9 @@ import type {
 } from "../backend/protocol.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
+import { listHookEventFilesBounded } from "../backend/hook-status.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
+import { rexEventsStateDir } from "./hooks.js";
 import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import type { RexIncrementalEventResult, RexObserverSnapshot } from "./observer.js";
 import { MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
@@ -50,6 +52,8 @@ export interface RexBlockInspectOptions {
   prevState?: RexBlockInspectState;
   /** Prior host-level consecutive failure count coordinated with `MAX_REMOTE_STALE_FAILURES`. */
   hostFailures?: number;
+  /** Pre-fetched `rex-events/` filename listing shared across local blocks in one snapshot (always `undefined` for remote hosts). */
+  hookDirEntries?: readonly string[];
 }
 
 /** Inspects one block into its pane, agent, process info, and raw inspect state (`RexInspector.inspectBlock`). */
@@ -571,6 +575,10 @@ export class RexHostSnapshots {
         ? (observedSnap.fetchedAt >= cachedSnap.fetchedAt ? observedSnap : cachedSnap)
         : (observedSnap ?? cachedSnap ?? undefined);
     const hostFailures = host ? (this.remoteFailureCount.get(host) ?? 0) : 0;
+    const hookDirEntries =
+      host === null && this.config.preferHookStatus() && blocks.length > 0
+        ? await listHookEventFilesBounded(rexEventsStateDir(this.config.hookOpts), this.config.hookStatusTimeoutMs)
+        : undefined;
 
     const inspected = await mapConcurrent(blocks, host ? 2 : 8, async (block) => {
       if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
@@ -579,6 +587,7 @@ export class RexHostSnapshots {
         live: Boolean(behavior.live),
         prevState: prevSnap?.blockStateByPaneId.get(paneId),
         hostFailures,
+        ...(hookDirEntries !== undefined ? { hookDirEntries } : {}),
       });
     });
 

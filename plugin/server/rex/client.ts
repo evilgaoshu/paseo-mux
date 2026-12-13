@@ -45,6 +45,7 @@ import { listHookIntegrations } from "../backend/hook-store.js";
 import {
   clearRexSessionHook,
   readRexSessionHook,
+  rexEventsStateDir,
   rexHookStateDir,
   rexSessionHookFilePath,
   writeRexSessionHook,
@@ -152,6 +153,7 @@ export {
   parseRexWorkspaceTarget,
   readRexSessionHook,
   REX_ID_PREFIX,
+  rexEventsStateDir,
   rexFocusArgs,
   rexFocusCommand,
   rexHookStateDir,
@@ -258,6 +260,11 @@ export class RexClient implements PaneBackend {
   /** Number of currently tracked active subscriptions. */
   get activeSubscriptionCount(): number {
     return this.activeSubscriptions.size;
+  }
+
+  /** Drop cached local snapshots so the next read observes updated runtime settings immediately. */
+  invalidateSnapshots(): void {
+    this.snapshots.invalidateHostCache(null);
   }
 
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */

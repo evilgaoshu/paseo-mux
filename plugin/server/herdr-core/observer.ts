@@ -1,6 +1,7 @@
 import { connect, type Socket } from "node:net";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
+import type { AgentStatus } from "../backend/protocol.js";
 import {
   BackendError,
   type BackendSubscription,
@@ -551,6 +552,7 @@ export class HerdrCoreObserver {
 
             // Wait for hello (id 1) and subscribe (id 2) acknowledgements.
             const knownTerminals = new Map<string, HcTerminal>();
+            const lastStatusByAddr = new Map<string, AgentStatus>();
             let subscribed = false;
             while (!closed && !subscribed) {
               const item = await nextItem();
@@ -587,6 +589,7 @@ export class HerdrCoreObserver {
                 self.snapshots.invalidate();
                 const snapTerms = (msg.params?.terminals as HcTerminal[] | undefined) ?? [];
                 knownTerminals.clear();
+                lastStatusByAddr.clear();
                 for (const t of snapTerms) {
                   if (t?.address) knownTerminals.set(t.address, t);
                 }
@@ -595,7 +598,7 @@ export class HerdrCoreObserver {
               }
               if (msg.method !== "event" || !msg.params) continue;
 
-              const translated = await self.translateNotification(msg.params, knownTerminals);
+              const translated = await self.translateNotification(msg.params, knownTerminals, lastStatusByAddr);
               for (const ev of translated) {
                 if (closed) return;
                 yield ev;
@@ -626,6 +629,7 @@ export class HerdrCoreObserver {
   private async translateNotification(
     params: Record<string, unknown>,
     knownTerminals: Map<string, HcTerminal>,
+    lastStatusByAddr: Map<string, AgentStatus>,
   ): Promise<SubscriptionEventEnvelope[]> {
     // Real herdr-core 0.1.x sends `{ seq, terminal: string, type, data: {...} }`; keep `kind`/`event` and
     // top-level field fallbacks for older/synthetic callers.
@@ -659,6 +663,7 @@ export class HerdrCoreObserver {
 
     if (kind === "finished" || kind === "removed" || kind === "lost") {
       knownTerminals.delete(addr);
+      lastStatusByAddr.delete(addr);
       this.addresses.prune(addr);
       const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
       const spaceId = prev?.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -720,9 +725,13 @@ export class HerdrCoreObserver {
 
     const mapped = await this.snapshots.mapTerminal(nextTerm);
     const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
-    const prevStatus = prevKind !== null ? mapHcStatusState(prev?.status) : "unknown";
+    // Track last emitted effective status so hook-first transitions emit `pane.agent_status_changed` when a
+    // `herdr-core` event arrives; hook-only transitions without a `herdr-core` socket event are picked up by polling.
+    const prevStatus: AgentStatus =
+      lastStatusByAddr.get(addr) ?? (prevKind !== null ? mapHcStatusState(prev?.status) : "unknown");
     const nextKind = mapped.pane.agent ?? null;
     const nextStatus = mapped.pane.agent_status;
+    lastStatusByAddr.set(addr, nextStatus);
     const events: SubscriptionEventEnvelope[] = [];
 
     if (kind === "created" || prevKind !== nextKind) {

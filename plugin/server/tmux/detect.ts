@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import type { HookDerivedStatus } from "../backend/hook-events.js";
+import { resolveHookFirstStatus } from "../backend/hook-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import { isShellProcess } from "../shell.js";
@@ -234,8 +236,10 @@ export class TmuxStateTracker {
     paneId: string,
     agent: TmuxDetectedAgentKind | null,
     screenText: string | null,
+    options?: { hookStatus?: HookDerivedStatus },
   ): {
     state: TrackedPaneState;
+    screenStatus: AgentStatus;
     agentChanged: boolean;
     statusChanged: boolean;
     previousAgent: TmuxDetectedAgentKind | null;
@@ -249,7 +253,7 @@ export class TmuxStateTracker {
     const changedSinceLastSample =
       prev !== undefined && prev.screenHash !== null && screenHash !== null && prev.screenHash !== screenHash;
 
-    const status: AgentStatus =
+    const screenStatus: AgentStatus =
       agent === null
         ? "unknown"
         : screenText !== null
@@ -257,6 +261,11 @@ export class TmuxStateTracker {
           : prev?.status && prev.status !== "unknown"
             ? prev.status
             : "idle";
+
+    const status: AgentStatus =
+      agent !== null && options?.hookStatus
+        ? resolveHookFirstStatus(screenStatus, options.hookStatus)
+        : screenStatus;
 
     const agentChanged = previousAgent !== agent;
     const statusChanged = previousStatus !== status;
@@ -292,7 +301,7 @@ export class TmuxStateTracker {
     };
     this.states.set(paneId, state);
 
-    return { state, agentChanged, statusChanged, previousAgent, previousStatus };
+    return { state, screenStatus, agentChanged, statusChanged, previousAgent, previousStatus };
   }
 
   prune(livePaneIds: ReadonlySet<string>): void {

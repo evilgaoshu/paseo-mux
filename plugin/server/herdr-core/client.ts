@@ -173,6 +173,11 @@ export class HerdrCoreClient implements PaneBackend {
     this.observer.disposeMuxAppDocSubscription();
   }
 
+  /** Drop cached snapshots so the next read observes updated runtime settings immediately. */
+  invalidateSnapshots(): void {
+    this.snapshots.invalidate();
+  }
+
   /** Close all active subscriptions, the persistent RPC socket, and abort any in-flight requests. Idempotent. */
   dispose(reason?: BackendError): void {
     if (this.scope.disposed) return;
