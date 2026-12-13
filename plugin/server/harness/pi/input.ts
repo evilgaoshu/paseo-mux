@@ -8,11 +8,14 @@ import { randomUUID } from "node:crypto";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
 import { monotonicNow } from "../../backend/ps-table-cache.js";
+import { createLogger } from "../../log.js";
 import { InputValidationFreezeError, type ConfigureResult, type HarnessConfig, type HarnessModel, type InterruptResult, type PromptDelivery } from "../types.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
 import { COMPANION_SHA256 } from "./companion-hash.js";
 import { normalizePiSessionPath } from "./session-path.js";
+
+const log = createLogger("prompt");
 
 const PROTOCOL = 1;
 const MAX_REPLY_CHARS = 4 * 1024 * 1024;
@@ -307,12 +310,22 @@ const SEPARATOR = "|";
  * On macOS the start time may come from the 500 ms shared `ps` table, but `processInstanceId` also checks that the pid
  * exists now, so an exited Pi is refused; only a pid reused within the TTL slips through, as with 1 s `lstart`.
  */
-async function verifiedToken(pid: number, instanceId: string, deps: PiInputDeps): Promise<{ token: string } | { message: string }> {
+async function verifiedToken(
+  pid: number,
+  instanceId: string,
+  deps: PiInputDeps,
+): Promise<{ token: string } | { reason: "invalid_instance" | "process_replaced" | "identity_probe_failed"; message: string }> {
   const split = instanceId.lastIndexOf(SEPARATOR);
-  if (!Number.isSafeInteger(pid) || pid <= 0 || split <= 0) return { message: "Pi input requires a verified process instance; reconnect first." };
+  if (!Number.isSafeInteger(pid) || pid <= 0 || split <= 0) {
+    return { reason: "invalid_instance", message: "Pi input requires a verified process instance; reconnect first." };
+  }
   try {
-    if (await deps.processIdentity(pid) !== instanceId.slice(0, split)) return { message: "The Pi process was replaced; reconnect first." };
-  } catch { return { message: "The Pi process identity could not be verified; nothing was sent." }; }
+    if (await deps.processIdentity(pid) !== instanceId.slice(0, split)) {
+      return { reason: "process_replaced", message: "The Pi process was replaced; reconnect first." };
+    }
+  } catch {
+    return { reason: "identity_probe_failed", message: "The Pi process identity could not be verified; nothing was sent." };
+  }
   return { token: instanceId.slice(split + 1) };
 }
 
@@ -395,27 +408,95 @@ export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?:
 
 /** A definite pre-write failure is rejected; any ambiguous post-write state is uncertain. */
 export async function submitPiInput(pid: number, ref: AgentSessionRef, instanceId: string, text: string, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PromptDelivery> {
-  if (!text.trim()) return { type: "rejected", message: "Prompt text must not be empty." };
+  if (!text.trim()) {
+    log.warn("pi_companion_rejected", { adapter: "pi", op: "submit", pid, reason: "empty_prompt", wrote: false, outcome: "rejected" });
+    return { type: "rejected", message: "Prompt text must not be empty." };
+  }
   const verified = await verifiedToken(pid, instanceId, deps);
-  if ("message" in verified) return { type: "rejected", message: verified.message };
+  if ("message" in verified) {
+    log.warn("pi_companion_rejected", { adapter: "pi", op: "submit", pid, reason: verified.reason, wrote: false, outcome: "rejected" });
+    return { type: "rejected", message: verified.message };
+  }
   const outcome = await call(pid, "submit", { ref, instanceId: verified.token, text }, signal, deps);
-  if (outcome.type === "failed") return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  if (outcome.type === "failed") {
+    log.warn("pi_companion_call_failed", {
+      adapter: "pi",
+      op: "submit",
+      pid,
+      failureKind: outcome.kind,
+      wrote: outcome.wrote,
+      outcome: outcome.wrote ? "uncertain" : "rejected",
+    });
+    return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  }
   if (outcome.reply.type === "accepted") return { type: "accepted" };
   const refused = refusal(outcome.reply);
-  if (refused) return { type: "rejected", message: refused.message };
+  if (refused) {
+    log.warn("pi_companion_refused", {
+      adapter: "pi",
+      op: "submit",
+      pid,
+      refusalCode: refused.code,
+      wrote: true,
+      outcome: "rejected",
+    });
+    return { type: "rejected", message: refused.message };
+  }
+  log.warn("pi_companion_uncertain", {
+    adapter: "pi",
+    op: "submit",
+    pid,
+    reason: outcome.reply.type === "uncertain" ? "companion_uncertain" : "unrecognized_reply",
+    wrote: true,
+    outcome: "uncertain",
+  });
   return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply; delivery is uncertain. Do not retry automatically.") };
 }
 
 /** Mid-turn steering via Pi's `sendUserMessage(..., { deliverAs: "steer" })` while streaming. */
 export async function steerPiInput(pid: number, ref: AgentSessionRef, instanceId: string, text: string, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<PromptDelivery> {
-  if (!text.trim()) return { type: "rejected", message: "Prompt text must not be empty." };
+  if (!text.trim()) {
+    log.warn("pi_companion_rejected", { adapter: "pi", op: "steer", pid, reason: "empty_prompt", wrote: false, outcome: "rejected" });
+    return { type: "rejected", message: "Prompt text must not be empty." };
+  }
   const verified = await verifiedToken(pid, instanceId, deps);
-  if ("message" in verified) return { type: "rejected", message: verified.message };
+  if ("message" in verified) {
+    log.warn("pi_companion_rejected", { adapter: "pi", op: "steer", pid, reason: verified.reason, wrote: false, outcome: "rejected" });
+    return { type: "rejected", message: verified.message };
+  }
   const outcome = await call(pid, "steer", { ref, instanceId: verified.token, text }, signal, deps);
-  if (outcome.type === "failed") return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  if (outcome.type === "failed") {
+    log.warn("pi_companion_call_failed", {
+      adapter: "pi",
+      op: "steer",
+      pid,
+      failureKind: outcome.kind,
+      wrote: outcome.wrote,
+      outcome: outcome.wrote ? "uncertain" : "rejected",
+    });
+    return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  }
   if (outcome.reply.type === "accepted") return { type: "accepted" };
   const refused = refusal(outcome.reply);
-  if (refused) return { type: "rejected", message: refused.message };
+  if (refused) {
+    log.warn("pi_companion_refused", {
+      adapter: "pi",
+      op: "steer",
+      pid,
+      refusalCode: refused.code,
+      wrote: true,
+      outcome: "rejected",
+    });
+    return { type: "rejected", message: refused.message };
+  }
+  log.warn("pi_companion_uncertain", {
+    adapter: "pi",
+    op: "steer",
+    pid,
+    reason: outcome.reply.type === "uncertain" ? "companion_uncertain" : "unrecognized_reply",
+    wrote: true,
+    outcome: "uncertain",
+  });
   return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized steer reply; delivery is uncertain. Do not retry automatically.") };
 }
 
@@ -479,12 +560,43 @@ export async function configurePi(pid: number, ref: AgentSessionRef, instanceId:
 /** Stop through Pi's own `abort()`, bound to the verified process, generation and session. No terminal key is sent. */
 export async function abortPi(pid: number, ref: AgentSessionRef, instanceId: string, signal?: AbortSignal, deps: PiInputDeps = defaultDeps()): Promise<InterruptResult> {
   const verified = await verifiedToken(pid, instanceId, deps);
-  if ("message" in verified) return { type: "rejected", message: verified.message };
+  if ("message" in verified) {
+    log.warn("pi_companion_rejected", { adapter: "pi", op: "abort", pid, reason: verified.reason, wrote: false, outcome: "rejected" });
+    return { type: "rejected", message: verified.message };
+  }
   const outcome = await call(pid, "abort", { ref, instanceId: verified.token }, signal, deps);
-  if (outcome.type === "failed") return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  if (outcome.type === "failed") {
+    log.warn("pi_companion_call_failed", {
+      adapter: "pi",
+      op: "abort",
+      pid,
+      failureKind: outcome.kind,
+      wrote: outcome.wrote,
+      outcome: outcome.wrote ? "uncertain" : "rejected",
+    });
+    return { type: outcome.wrote ? "uncertain" : "rejected", message: outcome.message };
+  }
   const { type } = outcome.reply;
   if (type === "stopped" || type === "requested" || type === "idle") return { type };
   const refused = refusal(outcome.reply);
-  if (refused) return { type: "rejected", message: refused.message };
+  if (refused) {
+    log.warn("pi_companion_refused", {
+      adapter: "pi",
+      op: "abort",
+      pid,
+      refusalCode: refused.code,
+      wrote: true,
+      outcome: "rejected",
+    });
+    return { type: "rejected", message: refused.message };
+  }
+  log.warn("pi_companion_uncertain", {
+    adapter: "pi",
+    op: "abort",
+    pid,
+    reason: outcome.reply.type === "uncertain" ? "companion_uncertain" : "unrecognized_reply",
+    wrote: true,
+    outcome: "uncertain",
+  });
   return { type: "uncertain", message: uncertainText(outcome.reply, "Pi did not confirm the Stop; check the terminal.") };
 }
