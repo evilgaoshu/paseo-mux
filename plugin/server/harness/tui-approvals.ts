@@ -1181,10 +1181,16 @@ export function createTuiApprovalSupport(
       const active = state.active;
       const prevScope: ApprovalAllowScope = active?.pending.allowScope ?? "none";
       const screenScope = computeAllowScope(dialog);
+      const hookCardTruncated =
+        active !== null &&
+        active.hookDetail !== null &&
+        active.truncated &&
+        !dialog.truncated;
       const scopeReissue =
         active !== null &&
         active.key !== null &&
         dialog.key === active.key &&
+        !hookCardTruncated &&
         screenScope !== "none" &&
         screenScope !== prevScope;
       // For hook-backed cards whose command exceeded card budget (card_truncated) while the screen itself was not
@@ -1299,11 +1305,21 @@ export function createTuiApprovalSupport(
             if (lookup.status !== "none") break;
           }
         }
-        if (waited && lookup.status === "matched" && !signal?.aborted) {
+        if (waited && !signal?.aborted) {
           // Re-read the live screen after a bounded wait so we only match against what is currently visible.
           try {
             const refreshedScreen = await readVisibleScreen(ctx, paneId, signal);
-            dialog = parseDialog(refreshedScreen, options.label, options.harness);
+            const refreshed = parseDialog(refreshedScreen, options.label, options.harness);
+            if (
+              refreshed.key === null ||
+              refreshed.key === state.lastResolvedKey ||
+              refreshed.key !== dialog.key
+            ) {
+              // The prompt disappeared, was already resolved, or changed during the bounded wait:
+              // never emit a blind/unchecked card from this path; let the next poll run the full checks.
+              return { ...snapshot(), pending: [] };
+            }
+            dialog = refreshed;
           } catch {
             // If re-read fails after waiting, fail closed and fall back to screen without hook detail.
             lookup = { status: "unavailable" };

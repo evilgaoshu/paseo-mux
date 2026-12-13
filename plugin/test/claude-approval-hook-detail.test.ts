@@ -543,6 +543,21 @@ describe("Claude hook approval detail source (4-rule validation, concurrency, to
       mk({ event: "PostToolUse", ts: 1002, fileName: "e1.json", toolName: "Bash" }),
     ]);
     expect(afterOne.map((e) => e.fileName)).toEqual(["p2.json"]);
+
+    // An unrelated auto-approved tool (e.g. Read) finishing MUST NOT pop a live pending Bash PermissionRequest.
+    const withUnrelatedRead = listPendingHookPermissions([
+      mk({ ts: 1000, fileName: "bash-perm.json", toolName: "Bash", toolInput: { command: "rm -rf build" } }),
+      mk({ event: "PostToolUse", ts: 1001, fileName: "read-post.json", toolName: "Read", toolUseId: "toolu_read_1" }),
+    ]);
+    expect(withUnrelatedRead.map((e) => e.fileName)).toEqual(["bash-perm.json"]);
+
+    // A subsequent Bash PostToolUse DOES clear the pending Bash PermissionRequest.
+    const afterBashPost = listPendingHookPermissions([
+      mk({ ts: 1000, fileName: "bash-perm.json", toolName: "Bash", toolInput: { command: "rm -rf build" } }),
+      mk({ event: "PostToolUse", ts: 1001, fileName: "read-post.json", toolName: "Read", toolUseId: "toolu_read_1" }),
+      mk({ event: "PostToolUse", ts: 1002, fileName: "bash-post.json", toolName: "Bash", toolUseId: "toolu_bash_1" }),
+    ]);
+    expect(afterBashPost).toEqual([]);
   });
 });
 
@@ -862,6 +877,64 @@ describe("TUI approval hook enrichment, Allow re-verification, cut-off refusal, 
     const allowRes = await rig.resolve(pending.id, "allow");
     expect(allowRes).toMatchObject({ type: "rejected", code: "truncated_dialog" });
     expect(rig.sentKeys).toEqual([]);
+
+    // Subsequent polls while the same dialog remains on screen MUST keep `pending.id` stable
+    // (never minting new ids or triggering an infinite reissue/withdrawal loop because screenScope === "once").
+    const snap2 = await rig.snap(0);
+    const snap3 = await rig.snap(0);
+    if (snap2 === "unsupported" || snap3 === "unsupported") return;
+    expect(snap2.pending).toHaveLength(1);
+    expect(snap3.pending).toHaveLength(1);
+    expect(snap2.pending[0]!.id).toBe(pending.id);
+    expect(snap3.pending[0]!.id).toBe(pending.id);
+    expect((snap2.pending[0] as PendingApproval).supersedes).toBeUndefined();
+    expect((snap3.pending[0] as PendingApproval).supersedes).toBeUndefined();
+  });
+
+  it("emits zero blind or stale cards when the prompt is dismissed or changes during the bounded hook wait", async () => {
+    const idleScreen = loadStaticTuiFixture("claude", "idle").screen;
+    let attempts = 0;
+    const rig = makeApprovalHarness({
+      screen: CLAUDE_WRAPPED_BASH_SCREEN,
+      hookDetailSource: {
+        readPendingCommand: async () => {
+          attempts += 1;
+          if (attempts === 1) return { status: "none", hooksInstalled: true };
+          return { status: "matched", detail: { recordId: "rec-after-dismiss", toolName: "Bash", command: WRAPPED_COMMAND } };
+        },
+      },
+      hookWaitDelaysMs: [40, 40],
+      sleep: async () => {
+        // User dismissed the approval dialog in the terminal during the bounded hook wait.
+        rig.setScreen(idleScreen);
+      },
+    });
+
+    const snap = await rig.snap(null);
+    expect(snap).not.toBe("unsupported");
+    if (snap === "unsupported") return;
+    expect(snap.pending).toEqual([]);
+
+    // Also verify when the dialog switches to a DIFFERENT dialog during the bounded wait:
+    // never emit an unchecked card from the post-wait branch; wait for next poll's full checks.
+    let changeAttempts = 0;
+    const changedRig = makeApprovalHarness({
+      screen: CLAUDE_WRAPPED_BASH_SCREEN,
+      hookDetailSource: {
+        readPendingCommand: async () => {
+          changeAttempts += 1;
+          if (changeAttempts === 1) return { status: "none", hooksInstalled: true };
+          return { status: "matched", detail: { recordId: "rec-changed", toolName: "Bash", command: WRAPPED_COMMAND } };
+        },
+      },
+      hookWaitDelaysMs: [40],
+      sleep: async () => {
+        changedRig.setScreen(CLAUDE_APPROVAL_BASH);
+      },
+    });
+    const changedSnap = await changedRig.snap(null);
+    if (changedSnap === "unsupported") return;
+    expect(changedSnap.pending).toEqual([]);
   });
 
   it("full disk-backed flow: enriches from real tmux-events JSON file and refuses Allow if a concurrent subagent record appears on disk", async () => {

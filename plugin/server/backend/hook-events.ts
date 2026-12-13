@@ -408,15 +408,21 @@ export function listPendingHookPermissions(events: readonly HookEventRecord[]): 
       case "PostToolUseFailure": {
         const queue = pendingByScope.get(scopeKey);
         if (!queue || queue.length === 0) break;
+        let removeIdx = -1;
         if (ev.toolUseId) {
-          const matchIdx = queue.findIndex((item) => item.toolUseId === ev.toolUseId);
-          if (matchIdx >= 0) {
-            queue.splice(matchIdx, 1);
+          removeIdx = queue.findIndex((item) => item.toolUseId === ev.toolUseId);
+        }
+        if (removeIdx < 0) {
+          if (ev.toolName) {
+            // Match the earliest queued permission for the same tool (or without a toolName);
+            // never let an unrelated auto-approved tool (e.g. Read) pop a live Bash PermissionRequest.
+            removeIdx = queue.findIndex((item) => !item.toolName || item.toolName === ev.toolName);
           } else {
-            queue.shift();
+            removeIdx = 0;
           }
-        } else {
-          queue.shift();
+        }
+        if (removeIdx >= 0) {
+          queue.splice(removeIdx, 1);
         }
         if (queue.length === 0) pendingByScope.delete(scopeKey);
         break;
