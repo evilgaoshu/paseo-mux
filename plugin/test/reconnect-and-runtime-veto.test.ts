@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { capabilitiesFor } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { muxChatReconnectRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";

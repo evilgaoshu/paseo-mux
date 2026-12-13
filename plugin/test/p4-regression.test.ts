@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderPersistence, type ProviderPrompt, type ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
-import { MuxHarnessSession, pendingBinding, type SessionDeps } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { pendingBinding, type SessionDeps } from "../server/session-types.js";
 import { bindingOf, parseBinding, persistenceOf } from "../server/binding.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";

@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openPiTranscript, piAdapter } from "../server/harness/pi/adapter.js";
 import { findPiForks } from "../server/harness/pi/forks.js";
-import { capabilitiesFor } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import {
   isOfficialPiRef,
   MAX_PI_TRANSCRIPT_BYTES, piAgentDir, piDefaultSessionDir, piSessionDir, resolvePiSession,

@@ -9,7 +9,8 @@ import {
 import { bindingOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { PendingSteerStore } from "../server/pending-steers.js";
-import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";

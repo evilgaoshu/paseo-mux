@@ -1,7 +1,8 @@
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QuotaSnapshot, TranscriptSnapshot } from "../server/harness/types.js";
-import { MuxHarnessSession, PASSIVE_QUOTA_READ_INTERVAL_MS } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { PASSIVE_QUOTA_READ_INTERVAL_MS } from "../server/session-telemetry.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 
