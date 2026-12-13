@@ -5,13 +5,12 @@ import type { DisposeScope } from "../backend/dispose-scope.js";
 import { toRexPaneId } from "./ids.js";
 import type { RexIncrementalEventResult, RexObserverSnapshot } from "./observer.js";
 import { REX_ABORT_MESSAGE } from "./transport.js";
+import type { HostSnapshot, RawRexBlock } from "./parse.js";
 import type {
-  HostSnapshot,
   ParsedRexEvent,
-  RawRexBlock,
   RexBlockRefreshRequest,
   RexBlockRefreshScope,
-} from "./parse.js";
+} from "./parse-events.js";
 import type { RexBlockRegistry, RexCoreConfig } from "./core.js";
 import type { InspectedRexBlock } from "./session-resolve.js";
 import type {

@@ -9,14 +9,16 @@ import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import { toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
   asRecord,
-  extractProgramStatusRecordsMap,
-  mapRexProgramStatus,
-  parseProcessPayload,
-  parseProgramStatusPayload,
   rexBlockLabelName,
   type RawRexBlock,
   type RexBlockInspectState,
 } from "./parse.js";
+import {
+  extractProgramStatusRecordsMap,
+  mapRexProgramStatus,
+  parseProcessPayload,
+  parseProgramStatusPayload,
+} from "./parse-inspect.js";
 import type { RexBlockInspectOptions } from "./snapshot.js";
 import { MAX_REMOTE_STALE_FAILURES } from "./transport.js";
 

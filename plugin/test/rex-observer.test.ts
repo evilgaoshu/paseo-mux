@@ -12,7 +12,7 @@ import {
   isRelevantRexEvent,
   type RexChildProcess,
 } from "../server/rex/observer.js";
-import { parseRexEvent } from "../server/rex/parse.js";
+import { parseRexEvent } from "../server/rex/parse-events.js";
 import { createRexClient } from "../server/rex/client.js";
 
 class FakeRexChild extends EventEmitter implements RexChildProcess {

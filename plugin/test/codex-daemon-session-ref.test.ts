@@ -20,7 +20,7 @@ import {
 } from "../server/harness/codex/session-prediction.js";
 import { readHcPersistedResumeRef, readHcPersistedResumeState, resolveHcSessionRef } from "../server/herdr-core/session-resolve.js";
 import { createRexClient } from "../server/rex/client.js";
-import { extractResumeRecords } from "../server/rex/parse.js";
+import { extractResumeRecords } from "../server/rex/parse-inspect.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { readTmuxSessionHook } from "../server/tmux/hooks.js";
 import { mockBackendRequest } from "./fake-backend.js";

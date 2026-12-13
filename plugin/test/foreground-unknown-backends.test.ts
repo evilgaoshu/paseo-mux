@@ -19,7 +19,7 @@ import { createTmuxProcessInspector, inspectTmuxPaneProcess, type TmuxPaneSeed }
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { buildProcessInfo, type HcTerminal } from "../server/herdr-core/parse.js";
 import { createRexClient } from "../server/rex/client.js";
-import { parseProcessPayload } from "../server/rex/parse.js";
+import { parseProcessPayload } from "../server/rex/parse-inspect.js";
 import "../server/harness/registry.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import { createTuiPromptSupport } from "../server/harness/tui-prompt.js";

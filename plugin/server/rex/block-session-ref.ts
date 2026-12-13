@@ -5,7 +5,8 @@ import { blockCallJsonResult } from "./block-call.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import { readRexSessionHook } from "./hooks.js";
 import { toRexPaneId } from "./ids.js";
-import { extractResumeRecords, type RawRexBlock, type RexBlockInspectState } from "./parse.js";
+import type { RawRexBlock, RexBlockInspectState } from "./parse.js";
+import { extractResumeRecords } from "./parse-inspect.js";
 
 export interface RexSessionRefDeps {
   config: RexCoreConfig;
