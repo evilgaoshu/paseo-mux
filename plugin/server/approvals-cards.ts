@@ -165,6 +165,30 @@ function toolDescriptionPreface(
   return "";
 }
 
+function transportDescriptionPreface(
+  entry: PendingApproval,
+  allowScope: ApprovalAllowScope | undefined,
+): string {
+  if (entry.transport === "hook") {
+    const waitSeconds =
+      typeof entry.waitMs === "number" && Number.isFinite(entry.waitMs) && entry.waitMs > 0
+        ? Math.max(1, Math.round(entry.waitMs / 1000))
+        : null;
+    const waitSuffix = waitSeconds !== null ? ` in ${waitSeconds}s` : "";
+    const scopePart = !entry.truncated && allowScope === "once" ? " · one-time allow only" : "";
+    return entry.subagent === true
+      ? `Via hook (subagent)${scopePart} · falls back to terminal${waitSuffix}.`
+      : `Via hook${scopePart} · falls back to terminal${waitSuffix} (or decide in the terminal).`;
+  }
+  if (entry.transport === "screen") {
+    if (!entry.truncated && (allowScope === "once" || allowScope === "trust")) {
+      return "Via screen · sends a guarded terminal keystroke.";
+    }
+    return "";
+  }
+  return "";
+}
+
 function toolActions(allowScope: ApprovalAllowScope | undefined): NonNullable<ProviderPermissionRequest["actions"]> {
   const deny = { id: "deny", label: "Deny", behavior: "deny" as const, variant: "danger" as const };
   switch (allowScope) {
@@ -186,7 +210,9 @@ function toolActions(allowScope: ApprovalAllowScope | undefined): NonNullable<Pr
  */
 function buildToolDescription(entry: PendingApproval, options: { canAttachTerminal: boolean }): string {
   const allowScope = effectiveApprovalAllowScope(entry);
-  const preface = toolDescriptionPreface(allowScope, options.canAttachTerminal, entry.truncated, entry.truncationReason);
+  const basePreface = toolDescriptionPreface(allowScope, options.canAttachTerminal, entry.truncated, entry.truncationReason);
+  const channelPreface = transportDescriptionPreface(entry, allowScope);
+  const preface = basePreface && channelPreface ? `${basePreface}\n${channelPreface}` : basePreface || channelPreface;
   const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options, allowScope) : "";
   const argsAlreadyTruncated = isPlainObject(entry.args) && entry.args.truncated === true;
   const rawArgs = argsAlreadyTruncated ? "" : serializeArgs(entry.args);

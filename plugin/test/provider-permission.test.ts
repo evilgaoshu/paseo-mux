@@ -15,6 +15,7 @@ import {
   supportsApprovals,
 } from "../server/approvals.js";
 import {
+  buildPermissionRequest,
   formatApprovalOptions,
   parseAnswer,
   uniqueHeaders,
@@ -2058,4 +2059,240 @@ it("summarizePendingDecision strips generic Approval details (incomplete|truncat
     summary: "Create file (truncated): fixture.txt",
     observedAt: AT,
   });
+});
+
+it("adds agent-neutral transport prefaces for hook and screen cards without clobbering safety prefaces or legacy cards", () => {
+  // 1. Hook main thread: 30s default, custom waitMs, sub-second waitMs rounded up to 1s, and omitted waitMs
+  const hookMain30 = buildPermissionRequest(
+    tool("hook-main-30", {
+      transport: "hook",
+      allowScope: "once",
+      waitMs: 30_000,
+      reason: "Run test suite",
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect((hookMain30.metadata as { mux?: { transport?: string } }).mux?.transport).toBe("hook");
+  expect(hookMain30.description).toBe(
+    "Via hook · one-time allow only · falls back to terminal in 30s (or decide in the terminal).\n\nRun test suite",
+  );
+  expect(hookMain30.actions).toEqual([
+    { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+    { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+  ]);
+
+  const hookMainCustom = buildPermissionRequest(
+    tool("hook-main-45", {
+      transport: "hook",
+      allowScope: "once",
+      waitMs: 45_000,
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: false },
+  ).request;
+  expect(hookMainCustom.description).toBe(
+    "Via hook · one-time allow only · falls back to terminal in 45s (or decide in the terminal).",
+  );
+
+  const hookMainSubSecond = buildPermissionRequest(
+    tool("hook-main-fast", {
+      transport: "hook",
+      allowScope: "once",
+      waitMs: 250,
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: false },
+  ).request;
+  expect(hookMainSubSecond.description).toBe(
+    "Via hook · one-time allow only · falls back to terminal in 1s (or decide in the terminal).",
+  );
+
+  const hookMainNoWait = buildPermissionRequest(
+    tool("hook-main-nowait", {
+      transport: "hook",
+      allowScope: "once",
+      waitMs: undefined,
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(hookMainNoWait.description).toBe(
+    "Via hook · one-time allow only · falls back to terminal (or decide in the terminal).",
+  );
+
+  // 2. Hook subagent: 10s cap and omitted waitMs
+  const hookSub10 = buildPermissionRequest(
+    tool("hook-sub-10", {
+      transport: "hook",
+      subagent: true,
+      allowScope: "once",
+      waitMs: 10_000,
+      reason: "Explore files",
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(hookSub10.description).toBe(
+    "Via hook (subagent) · one-time allow only · falls back to terminal in 10s.\n\nExplore files",
+  );
+
+  const hookSubNoWait = buildPermissionRequest(
+    tool("hook-sub-nowait", {
+      transport: "hook",
+      subagent: true,
+      allowScope: "once",
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(hookSubNoWait.description).toBe(
+    "Via hook (subagent) · one-time allow only · falls back to terminal.",
+  );
+
+  // 3. Hook truncated / Deny-only: safety guidance leads verbatim, hook line follows on \n WITHOUT "one-time allow only", Allow omitted, <= 2048 chars
+  const hookTruncMain = buildPermissionRequest(
+    tool("hook-trunc-main", {
+      transport: "hook",
+      allowScope: "once",
+      truncated: true,
+      truncationReason: "card_truncated",
+      waitMs: 30_000,
+      reason: "x".repeat(2500),
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(hookTruncMain.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+  expect(hookTruncMain.description!.length).toBeLessThanOrEqual(2048);
+  expect(
+    hookTruncMain.description!.startsWith(
+      "Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.\nVia hook · falls back to terminal in 30s (or decide in the terminal).",
+    ),
+  ).toBe(true);
+  expect(hookTruncMain.description).not.toContain("one-time allow only");
+
+  const hookTruncSub = buildPermissionRequest(
+    tool("hook-trunc-sub", {
+      transport: "hook",
+      subagent: true,
+      allowScope: "none",
+      truncated: true,
+      truncationReason: "card_truncated",
+      waitMs: 10_000,
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: false },
+  ).request;
+  expect(hookTruncSub.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+  expect(hookTruncSub.description).toBe(
+    "Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal, or tap Deny below.\nVia hook (subagent) · falls back to terminal in 10s.",
+  );
+  expect(hookTruncSub.description).not.toContain("one-time allow only");
+
+  const hookDenyOnly = buildPermissionRequest(
+    tool("hook-deny-only", {
+      transport: "hook",
+      allowScope: "none",
+      waitMs: undefined,
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: false },
+  ).request;
+  expect(hookDenyOnly.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+  expect(hookDenyOnly.description).toBe(
+    "Answer this prompt in the terminal, or tap Deny below.\nVia hook · falls back to terminal (or decide in the terminal).",
+  );
+  expect(hookDenyOnly.description).not.toContain("one-time allow only");
+
+  // 4. Screen transport: once, trust (trust warning leads + screen line), none/truncated (screen line omitted)
+  const screenOnce = buildPermissionRequest(
+    tool("screen-once", {
+      transport: "screen",
+      allowScope: "once",
+      reason: "Run command",
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect((screenOnce.metadata as { mux?: { transport?: string } }).mux?.transport).toBe("screen");
+  expect(screenOnce.description).toBe("Via screen · sends a guarded terminal keystroke.\n\nRun command");
+
+  const screenTrust = buildPermissionRequest(
+    tool("screen-trust", {
+      transport: "screen",
+      allowScope: "trust",
+      reason: "Trust workspace",
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(screenTrust.description).toBe(
+    "This choice is saved for this folder and is not a one-time approval.\nVia screen · sends a guarded terminal keystroke.\n\nTrust workspace",
+  );
+  expect(
+    screenTrust.description!.startsWith("This choice is saved for this folder and is not a one-time approval."),
+  ).toBe(true);
+
+  const screenNone = buildPermissionRequest(
+    tool("screen-none", {
+      transport: "screen",
+      allowScope: "none",
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(screenNone.description).toBe(
+    "Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below.",
+  );
+  expect(screenNone.description).not.toContain("Via screen");
+
+  const screenTrunc = buildPermissionRequest(
+    tool("screen-trunc", {
+      transport: "screen",
+      allowScope: "once",
+      truncated: true,
+      truncationReason: "screen_cutoff",
+      reason: undefined,
+      args: undefined,
+    }),
+    { canAttachTerminal: false },
+  ).request;
+  expect(screenTrunc.description).toBe(
+    "Incomplete dialog: part of this request is cut off in the terminal. Inspect and decide in the terminal, or tap Deny below.",
+  );
+  expect(screenTrunc.description).not.toContain("Via screen");
+
+  // 5. Legacy / undefined transport: 100% unchanged
+  const legacyOnce = buildPermissionRequest(
+    tool("legacy-once", {
+      transport: undefined,
+      allowScope: "once",
+      reason: "Run legacy",
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(legacyOnce.description).toBe("Run legacy");
+  expect((legacyOnce.metadata as { mux: Record<string, unknown> }).mux).not.toHaveProperty("transport");
+
+  const legacyTrust = buildPermissionRequest(
+    tool("legacy-trust", {
+      transport: undefined,
+      allowScope: "trust",
+      reason: "Trust legacy",
+      args: undefined,
+    }),
+    { canAttachTerminal: true },
+  ).request;
+  expect(legacyTrust.description).toBe(
+    "This choice is saved for this folder and is not a one-time approval.\n\nTrust legacy",
+  );
 });

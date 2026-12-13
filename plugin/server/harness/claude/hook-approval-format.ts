@@ -685,7 +685,12 @@ export function buildHookPendingApproval(
   requestId: string,
   admittedAt: number,
   card: HookCardTemplate,
+  options?: { readonly subagent?: boolean; readonly waitMs?: number },
 ): PendingApproval {
+  const waitMs =
+    typeof options?.waitMs === "number" && Number.isFinite(options.waitMs) && options.waitMs > 0
+      ? options.waitMs
+      : undefined;
   return {
     id: requestId,
     kind: "tool",
@@ -699,6 +704,8 @@ export function buildHookPendingApproval(
       ? { truncated: true, ...(card.truncationReason ? { truncationReason: card.truncationReason } : {}) }
       : {}),
     transport: "hook",
+    ...(options?.subagent ? { subagent: true } : {}),
+    ...(waitMs !== undefined ? { waitMs } : {}),
     createdAt: new Date(admittedAt).toISOString(),
   };
 }

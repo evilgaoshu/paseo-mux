@@ -34,6 +34,7 @@ import {
 import {
   HOOK_MAX_ANCESTORS,
   HOOK_MAX_CLOCK_SKEW_MS,
+  buildHookPendingApproval,
   evaluateConfirmationTransition,
   type HookConfirmationTracker,
 } from "../server/harness/claude/hook-approval-format.js";
@@ -936,9 +937,129 @@ describe("3. Tool filtering (§7.3) & wait caps (§7.1)", () => {
       expect(card.name).toBe(tc.toolName);
       expect((card.metadata as { mux?: { transport?: string } }).mux?.transport).toBe("hook");
       expect(card.detail?.type).toBe(tc.expectedDetailType);
+      expect(card.description!.startsWith("Via hook · one-time allow only · falls back to terminal in 30s (or decide in the terminal).")).toBe(true);
       expect(conn.sent).toHaveLength(0);
       await rig.cleanup();
     }
+  });
+
+  it("populates subagent and waitMs on hook PendingApproval and renders channel prefaces for main, custom wait, subagent, and truncated cards without leaking tool_input", async () => {
+    // Unit check on buildHookPendingApproval optional metadata
+    const formatted = formatClaudeHookApprovalCard("Bash", { command: "echo ok" }, "sub-9", "Explore");
+    expect(formatted.ok).toBe(true);
+    if (formatted.ok) {
+      const noOpts = buildHookPendingApproval("hook-approval:u1", BASE_NOW, formatted.card);
+      expect(noOpts.transport).toBe("hook");
+      expect(noOpts.subagent).toBeUndefined();
+      expect(noOpts.waitMs).toBeUndefined();
+
+      const invalidWait = buildHookPendingApproval("hook-approval:u2", BASE_NOW, formatted.card, {
+        subagent: false,
+        waitMs: 0,
+      });
+      expect(invalidWait.subagent).toBeUndefined();
+      expect(invalidWait.waitMs).toBeUndefined();
+
+      const withOpts = buildHookPendingApproval("hook-approval:u3", BASE_NOW, formatted.card, {
+        subagent: true,
+        waitMs: 10_000,
+      });
+      expect(withOpts.subagent).toBe(true);
+      expect(withOpts.waitMs).toBe(10_000);
+    }
+
+    // 1. Main thread custom wait (45s) + subagent (10s cap) on the same runtime
+    const rig = await createRig({ getWaitSeconds: () => 45 });
+    const connMain = new FakeHookConnection("pref-main");
+    await rig.runtime.handleRequest(
+      makeWireRequest({ toolName: "Bash", toolInput: { command: "npm test", description: "Run unit tests" } }),
+      connMain,
+    );
+    const connSub = new FakeHookConnection("pref-sub");
+    await rig.runtime.handleRequest(
+      makeWireRequest({
+        agentId: "sub-explore-1",
+        agentType: "Explore",
+        toolName: "Bash",
+        toolInput: { command: "git status" },
+      }),
+      connSub,
+    );
+
+    await vi.waitFor(() => expect(rig.permissions()).toHaveLength(2));
+    const cards = rig.permissions();
+    const mainCard = cards.find((c) => c.title === "Claude Code: Allow Bash")!;
+    const subCard = cards.find((c) => c.title === "Claude Code (subagent · Explore): Allow Bash")!;
+    expect(mainCard).toBeDefined();
+    expect(subCard).toBeDefined();
+    expect((mainCard.metadata as { mux?: { transport?: string } }).mux?.transport).toBe("hook");
+    expect(mainCard.description).toBe(
+      "Via hook · one-time allow only · falls back to terminal in 45s (or decide in the terminal).\n\nRun unit tests",
+    );
+    expect((subCard.metadata as { mux?: { transport?: string } }).mux?.transport).toBe("hook");
+    expect(subCard.description).toBe(
+      "Via hook (subagent) · one-time allow only · falls back to terminal in 10s.",
+    );
+    await rig.cleanup();
+
+    // 2. Truncated hook cards (main thread + subagent): truncation preface leads, hook line omits "one-time allow only", Allow omitted, zero tool_input leak in overviewSummarySource
+    const secret = "TOP_SECRET_TOKEN_991122";
+    const oversizedCmd = `echo ${secret} && ${"a".repeat(MAX_DIALOG_CHARS + 200)}`;
+    const rigTrunc = await createRig({ getWaitSeconds: () => 30 });
+    const connTruncMain = new FakeHookConnection("pref-trunc-main");
+    await rigTrunc.runtime.handleRequest(
+      makeWireRequest({ toolName: "Bash", toolInput: { command: oversizedCmd, description: `Run ${secret}` } }),
+      connTruncMain,
+    );
+    const connTruncSub = new FakeHookConnection("pref-trunc-sub");
+    await rigTrunc.runtime.handleRequest(
+      makeWireRequest({
+        agentId: "sub-trunc-1",
+        agentType: "Worker",
+        toolName: "Bash",
+        toolInput: { command: oversizedCmd },
+      }),
+      connTruncSub,
+    );
+
+    await vi.waitFor(() => expect(rigTrunc.permissions()).toHaveLength(2));
+    const truncMain = rigTrunc.permissions().find((c) => c.title === "Claude Code: Allow Bash")!;
+    const truncSub = rigTrunc.permissions().find((c) => c.title === "Claude Code (subagent · Worker): Allow Bash")!;
+
+    expect(truncMain.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+    expect(
+      truncMain.description!.startsWith(
+        "Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.\nVia hook · falls back to terminal in 30s (or decide in the terminal).",
+      ),
+    ).toBe(true);
+    expect(truncMain.description).not.toContain("one-time allow only");
+
+    expect(truncSub.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+    expect(
+      truncSub.description!.startsWith(
+        "Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.\nVia hook (subagent) · falls back to terminal in 10s.",
+      ),
+    ).toBe(true);
+    expect(truncSub.description).not.toContain("one-time allow only");
+
+    // Verify overview summary leaks zero tool_input
+    const snap = await rigTrunc.runtime.approvalSupport.snapshotApprovals!(
+      { pid: OCCUPANT_PID, ref: { kind: "id", value: VALID_SESSION_ID }, instanceId: INSTANCE_ID_1 },
+      null,
+      undefined,
+      { pane: rigTrunc.session.observation, status: "blocked" },
+    );
+    expect(snap).not.toBe("unsupported");
+    if (snap !== "unsupported") {
+      expect(snap.pending).toHaveLength(2);
+      for (const pending of snap.pending) {
+        const overview = summarizePendingDecision(pending);
+        expect(overview).not.toBeNull();
+        expect(overview!.summary).not.toContain(secret);
+        expect(JSON.stringify(overview)).not.toContain(secret);
+      }
+    }
+    await rigTrunc.cleanup();
   });
 
   it("enforces subagent 10 s cap, main-thread wait, and PASEO_MUX_HOOK_WAIT_MS override bounds (100..120_000)", async () => {

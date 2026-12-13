@@ -90,17 +90,25 @@ function describeAnswers(data: DecisionRowData): string {
 /** One-line human summary; the only wording the row ever shows. */
 export function describeDecision(data: DecisionRowData): string {
   const at = where(data);
-  if (data.transport === "hook" && data.confirmation) {
+  if (data.confirmation) {
     const agent = data.agentLabel ?? "the agent";
+    const via =
+      data.transport === "hook"
+        ? " via hook"
+        : data.transport === "screen"
+          ? " via screen"
+          : data.transport === "companion"
+            ? " via companion"
+            : "";
     switch (data.confirmation) {
       case "pending":
-        if (data.outcome === "approved") return `Allow sent to ${agent} via hook`;
-        if (data.outcome === "denied") return `Deny sent to ${agent} via hook`;
+        if (data.outcome === "approved") return `Allow sent to ${agent}${via}`;
+        if (data.outcome === "denied") return `Deny sent to ${agent}${via}`;
         break;
       case "contradicted":
         return "The terminal answered first; Paseo's choice was not applied";
       case "unconfirmed":
-        return `Sent via hook; ${agent} did not confirm. Check the terminal`;
+        return `Sent${via}; ${agent} did not confirm. Check the terminal`;
       case "confirmed":
         break;
     }

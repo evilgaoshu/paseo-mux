@@ -282,6 +282,10 @@ export interface PendingApproval {
   supersedes?: string;
   /** Agent-neutral delivery channel for this approval card. */
   transport?: ApprovalTransport;
+  /** True when this pending approval originates from a subagent rather than the main thread. */
+  subagent?: boolean;
+  /** Bounded wait duration in ms before automatic fallback to the terminal dialog, when known. */
+  waitMs?: number;
   createdAt: string;
 }
 export interface PendingQuestionItem {
