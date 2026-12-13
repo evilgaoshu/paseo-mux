@@ -25,6 +25,11 @@ export const HOOK_PID_ANCESTRY_MARKER = "paseo-mux hook records pid ancestry";
  * reported as outdated so re-running the installer upgrades them.
  */
 export const HOOK_EVENTS_MARKER = "paseo-mux hook records lifecycle events";
+/**
+ * Present in hooks that support synchronous permission decisions over the local Unix decision socket.
+ * Hooks without it continue working for session discovery and display-only card enrichment.
+ */
+export const HOOK_APPROVAL_DECISION_MARKER = "paseo-mux hook supports permission decisions";
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
 export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";
@@ -35,6 +40,9 @@ export const PI_COMPANION_MARKER = "// paseo-mux Pi input companion.";
 export const TMUX_EVENTS_SUBDIR = "tmux-events";
 export const HC_EVENTS_SUBDIR = "hc-events";
 export const REX_EVENTS_SUBDIR = "rex-events";
+/** Dedicated `0700` subdirectory and `0600` Unix socket filename for synchronous hook approval decisions. */
+export const HOOK_DECISION_SOCKET_SUBDIR = "hook";
+export const HOOK_DECISION_SOCKET_NAME = "s";
 /** All Claude Code hook event keys managed by `install-tmux-hooks.mjs` and removed on uninstall. */
 export const CLAUDE_HOOK_EVENT_KEYS = Object.freeze([
   "SessionStart",

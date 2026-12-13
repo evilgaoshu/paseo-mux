@@ -1,8 +1,10 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { main as runTmuxHooks } from "../scripts/install-tmux-hooks.mjs";
+import { computeHookSocketFallbackDir, HOOK_DECISION_SOCKET_NAME, HOOK_DECISION_SOCKET_SUBDIR } from "../server/hook-socket-path.mjs";
 import { cleanupStateDirs } from "../server/uninstall-cleanup-core.mjs";
 import {
   cleanupHooksIfPluginRemoved,
@@ -486,5 +488,100 @@ describe("uninstall-cleanup", () => {
     expect(fullRes.removedFiles).toContain(agyQuota);
     expect(fullRes.removedFiles).toContain(finishedUnseen);
     expect(fs.existsSync(sb.stateBase)).toBe(false);
+  });
+
+  it("removes hook decision Unix sockets in <stateBase>/hook/s and /tmp fallback dir while skipping symlinks, regular files, FIFOs, foreign owners, and unknown sockets", () => {
+    const createUnixSocket = (sockPath: string) => {
+      execFileSync(
+        "python3",
+        ["-c", "import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(sys.argv[1]); s.close()", sockPath],
+      );
+    };
+
+    // Use short /tmp sandbox so Unix socket paths stay well under macOS's 104-byte sun_path limit.
+    const root = fs.mkdtempSync(path.join("/tmp", "pmx-cln-"));
+    dirs.push(root);
+    const home = path.join(root, "h");
+    const xdgState = path.join(root, "st");
+    const stateBase = path.join(xdgState, "paseo-mux");
+    const hookDir = path.join(stateBase, HOOK_DECISION_SOCKET_SUBDIR);
+    fs.mkdirSync(hookDir, { recursive: true, mode: 0o700 });
+
+    const primarySock = path.join(hookDir, HOOK_DECISION_SOCKET_NAME);
+    createUnixSocket(primarySock);
+    expect(fs.lstatSync(primarySock).isSocket()).toBe(true);
+
+    const fallbackDir = computeHookSocketFallbackDir(stateBase);
+    dirs.push(fallbackDir);
+    fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+    const fallbackSock = path.join(fallbackDir, HOOK_DECISION_SOCKET_NAME);
+    createUnixSocket(fallbackSock);
+    expect(fs.lstatSync(fallbackSock).isSocket()).toBe(true);
+
+    // scope='hooks' cleans both primary <stateBase>/hook/s and deterministic /tmp fallback/s and removes empty dirs
+    const hookRes = cleanupStateDirs({ env: { HOME: home, XDG_STATE_HOME: xdgState }, home, scope: "hooks" });
+    expect(hookRes.removedFiles).toContain(primarySock);
+    expect(hookRes.removedFiles).toContain(fallbackSock);
+    expect(fs.existsSync(primarySock)).toBe(false);
+    expect(fs.existsSync(hookDir)).toBe(false);
+    expect(fs.existsSync(fallbackSock)).toBe(false);
+    expect(fs.existsSync(fallbackDir)).toBe(false);
+
+    // Now test safety guards: regular file named 's', unknown socket name, symlinked 's', FIFO 's', symlinked hook dir, and UID mismatch.
+    // 1. Regular file named 's' and unknown socket 'other.sock' must NEVER be deleted
+    fs.mkdirSync(hookDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(primarySock, "not-a-socket\n");
+    const otherSock = path.join(hookDir, "other.sock");
+    createUnixSocket(otherSock);
+    const resNonSock = cleanupStateDirs({ env: { HOME: home, XDG_STATE_HOME: xdgState }, home, scope: "all" });
+    expect(resNonSock.removedFiles).not.toContain(primarySock);
+    expect(resNonSock.removedFiles).not.toContain(otherSock);
+    expect(fs.readFileSync(primarySock, "utf8")).toBe("not-a-socket\n");
+    expect(fs.lstatSync(otherSock).isSocket()).toBe(true);
+    expect(fs.existsSync(hookDir)).toBe(true);
+
+    // 2. Symlink named 's' pointing to a real socket outside must NEVER be deleted
+    const externalSock = path.join(root, "ext.sock");
+    createUnixSocket(externalSock);
+    fs.unlinkSync(primarySock);
+    fs.unlinkSync(otherSock);
+    fs.symlinkSync(externalSock, primarySock);
+    cleanupStateDirs({ env: { HOME: home, XDG_STATE_HOME: xdgState }, home, scope: "all" });
+    expect(fs.lstatSync(primarySock).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(externalSock).isSocket()).toBe(true);
+
+    // 3. FIFO named 's' must NEVER be deleted (when mkfifo is available)
+    fs.unlinkSync(primarySock);
+    let mkfifoOk = false;
+    try {
+      execFileSync("mkfifo", [primarySock]);
+      mkfifoOk = true;
+    } catch {
+      // Skip FIFO sub-assertion if mkfifo is unavailable.
+    }
+    if (mkfifoOk) {
+      expect(fs.lstatSync(primarySock).isFIFO()).toBe(true);
+      cleanupStateDirs({ env: { HOME: home, XDG_STATE_HOME: xdgState }, home, scope: "all" });
+      expect(fs.lstatSync(primarySock).isFIFO()).toBe(true);
+      fs.unlinkSync(primarySock);
+    }
+
+    // 4. UID mismatch skips cleanup even on a real Unix socket
+    createUnixSocket(primarySock);
+    const wrongUid = (process.getuid ? process.getuid() : 0) + 1;
+    cleanupStateDirs({ env: { HOME: home, XDG_STATE_HOME: xdgState }, home, scope: "all", getuid: () => wrongUid });
+    expect(fs.lstatSync(primarySock).isSocket()).toBe(true);
+    fs.unlinkSync(primarySock);
+    fs.rmdirSync(hookDir);
+
+    // 5. Symlinked hook/ directory must NEVER be traversed or removed
+    const targetDir = path.join(root, "real-hook-target");
+    fs.mkdirSync(targetDir, { mode: 0o700 });
+    const targetSock = path.join(targetDir, HOOK_DECISION_SOCKET_NAME);
+    createUnixSocket(targetSock);
+    fs.symlinkSync(targetDir, hookDir);
+    cleanupStateDirs({ env: { HOME: home, XDG_STATE_HOME: xdgState }, home, scope: "all" });
+    expect(fs.lstatSync(hookDir).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(targetSock).isSocket()).toBe(true);
   });
 });

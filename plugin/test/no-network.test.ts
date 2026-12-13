@@ -60,6 +60,7 @@ const NET_ALLOWED: Record<string, string> = {
   "server/herdr-core/transport.ts": "type-only Socket import for the Unix-socket transport",
   "server/harness/pi/input.ts": "Pi input companion Unix socket (client side)",
   "harness-extension/pi.ts": "Pi input companion Unix socket (server side, inside Pi)",
+  "server/hook-decision-server.ts": "synchronous hook approval decisions over local 0600 Unix domain socket",
 };
 
 const GLOBAL_NETWORK_CONSTRUCTORS = new Set(["WebSocket", "XMLHttpRequest", "EventSource"]);
