@@ -869,33 +869,45 @@ describe("nightly-compat-issue", () => {
     expect(body.length).toBeLessThanOrEqual(60_000);
   });
 
-  it("keeps ci-nightly-compat.yml real-cli job hardened, SHA-pinned, and wired to report (#192)", async () => {
-    const workflowPath = fileURLToPath(new URL("../../.github/workflows/ci-nightly-compat.yml", import.meta.url));
-    const yaml = await readFile(workflowPath, "utf8");
+  it("keeps the real-CLI canary hardened, SHA-pinned, and wired to the nightly report and the release gate (#192)", async () => {
+    const workflow = (name: string) => readFile(fileURLToPath(new URL(`../../.github/workflows/${name}`, import.meta.url)), "utf8");
+    const yaml = await workflow("ci-nightly-compat.yml");
+    const canary = await workflow("real-cli-canary.yml");
+    const gate = await workflow("release-gate.yml");
 
-    // Extract the `real-cli:` job section up to the `report:` job.
+    // The canary job lives in the reusable real-cli-canary.yml; it only blocks when the caller asks it to.
+    expect(canary).toMatch(/on:\s*\n\s+workflow_call:/);
+    expect(canary).not.toMatch(/pull_request/);
+    expect(canary).toMatch(/continue-on-error:\s*\$\{\{\s*!inputs\.blocking\s*\}\}/);
+    expect(canary).toMatch(/permissions:\s*\n\s+contents:\s*read/);
+    expect(canary).not.toMatch(/issues:\s*write/);
+    expect(canary).not.toContain("secrets.");
+    expect(canary).toMatch(/LANG:\s*["']?C\.UTF-8["']?/);
+    expect(canary).toMatch(/persist-credentials:\s*false/);
+    expect(canary).not.toContain("--include-prompts");
+    expect(canary).toContain("node scripts/nightly-real-cli-check.mjs");
+    expect(canary).toContain("real-cli-report");
+    expect(canary).toContain("real-cli-captured-screens");
+
+    // The nightly calls it without blocking; the release gate calls it blocking.
     const realCliMatch = yaml.match(/\n {2}real-cli:\n([\s\S]*?)\n {2}report:\n/);
     expect(realCliMatch, "real-cli job must exist before report job").not.toBeNull();
     const realCliBlock = realCliMatch![1];
-
-    expect(realCliBlock).toMatch(/continue-on-error:\s*true/);
+    expect(realCliBlock).toContain("uses: ./.github/workflows/real-cli-canary.yml");
+    expect(realCliBlock).toMatch(/blocking:\s*false/);
     expect(realCliBlock).toMatch(/permissions:\s*\n\s+contents:\s*read/);
-    expect(realCliBlock).not.toMatch(/issues:\s*write/);
-    expect(realCliBlock).not.toContain("secrets.");
-    expect(realCliBlock).toMatch(/LANG:\s*["']?C\.UTF-8["']?/);
-    expect(realCliBlock).toMatch(/persist-credentials:\s*false/);
-    expect(realCliBlock).not.toContain("--include-prompts");
-    expect(realCliBlock).toContain("node scripts/nightly-real-cli-check.mjs");
-    expect(realCliBlock).toContain("real-cli-report");
-    expect(realCliBlock).toContain("real-cli-captured-screens");
+    expect(gate).toMatch(/uses: \.\/\.github\/workflows\/real-cli-canary\.yml\s*\n\s+with:\s*\n\s+blocking:\s*true/);
+    expect(gate).not.toMatch(/pull_request/);
+    expect(gate).not.toMatch(/^\s*continue-on-error:/m);
 
-    // Every `uses:` across the entire workflow must be pinned to a 40-hex commit SHA.
-    const usesLines = [...yaml.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1]);
-    expect(usesLines.length).toBeGreaterThan(0);
-    for (const actionRef of usesLines) {
-      expect(actionRef, `action ${actionRef} must be pinned to a 40-hex SHA`).toMatch(
-        /^[^@]+@[0-9a-f]{40}$/,
-      );
+    // Every external `uses:` must be pinned to a 40-hex commit SHA (local reusable workflows are files in this repo).
+    for (const text of [yaml, canary, gate]) {
+      const usesLines = [...text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1]);
+      expect(usesLines.length).toBeGreaterThan(0);
+      for (const actionRef of usesLines) {
+        if (actionRef.startsWith("./.github/workflows/")) continue;
+        expect(actionRef, `action ${actionRef} must be pinned to a 40-hex SHA`).toMatch(/^[^@]+@[0-9a-f]{40}$/);
+      }
     }
 
     // `report:` job depends on both `compat` and `real-cli` and wires REAL_CLI_REPORT_PATH.
