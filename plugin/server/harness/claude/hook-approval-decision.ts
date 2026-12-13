@@ -666,7 +666,13 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         const meta = getMeta(entry);
         if (!meta) continue;
         if (!entry.agentId) hasActiveMainThreadHook = true;
-        hookPending.push(buildHookPendingApproval(entry.requestId, entry.admittedAt, meta.card));
+        const waitMs = Math.max(0, entry.expiresAt - entry.admittedAt);
+        hookPending.push(
+          buildHookPendingApproval(entry.requestId, entry.admittedAt, meta.card, {
+            subagent: entry.agentId.length > 0,
+            waitMs,
+          }),
+        );
       }
 
       let tuiPending: PendingDecision[] = [];

@@ -1,17 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { DecisionRowData } from "../shared/decision.js";
+import {
+  DECISION_ROW_VERSION,
+  DecisionRowSchema,
+  describeDecision,
+  type ApprovalTransport,
+  type DecisionConfirmation,
+  type DecisionRowData,
+} from "../shared/decision.js";
 import {
   COLLAPSED_OPTION_LINES,
   COLLAPSED_TITLE_LINES,
+  buildDecisionAccessibilityLabel,
+  decisionBadgeColors,
   decisionColors,
+  decisionConfirmationBadge,
   decisionPresentation,
+  decisionTransportBadge,
   formatDecisionTime,
   isLongDecisionContent,
   isLongDecisionOption,
   isLongDecisionTitle,
 } from "../client/decision.js";
-import { contrastRatio, derivePalette, type ThemeColors } from "../client/ui/theme-colors.js";
+import {
+  compositeOver,
+  contrastRatio,
+  derivePalette,
+  parseColor,
+  type ThemeColors,
+} from "../client/ui/theme-colors.js";
 
 // Controllable hook state so we can render DecisionRow and exercise tap-to-expand without a DOM.
 let stateSlots: unknown[] = [];
@@ -166,6 +183,211 @@ describe("decision presentation helpers", () => {
     expect(isLongDecisionContent("Short title", "Short option")).toBe(false);
     expect(isLongDecisionContent("Short title", "x".repeat(81))).toBe(true);
     expect(isLongDecisionContent("x".repeat(141), "Short option")).toBe(true);
+  });
+
+  it("maps confirmation states in decisionPresentation so pending and unconfirmed are never success", () => {
+    for (const outcome of ["approved", "denied", "answered", "cancelled"] as const) {
+      expect(decisionPresentation(outcome, "pending")).toEqual({ tone: "muted", icon: "Clock" });
+      expect(decisionPresentation(outcome, "unconfirmed")).toEqual({ tone: "warning", icon: "CircleHelp" });
+      expect(decisionPresentation(outcome, "contradicted")).toEqual({ tone: "danger", icon: "TriangleAlert" });
+      expect(decisionPresentation(outcome, "confirmed")).toEqual(decisionPresentation(outcome));
+      expect(decisionPresentation(outcome, undefined)).toEqual(decisionPresentation(outcome));
+    }
+    expect(decisionPresentation("approved", "pending").tone).not.toBe("success");
+    expect(decisionPresentation("approved", "pending").tone).not.toBe("accent");
+    expect(decisionPresentation("approved", "unconfirmed").tone).not.toBe("success");
+    expect(decisionPresentation("approved", "unconfirmed").icon).not.toBe("CircleCheck");
+  });
+
+  it("returns transport badges only for Paseo-initiated rows and resolves confirmation badges + Paseo pill colors", () => {
+    expect(decisionTransportBadge({ source: "paseo", transport: "hook" })).toEqual({
+      icon: "Zap",
+      label: "via hook",
+      tone: "muted",
+    });
+    expect(decisionTransportBadge({ source: "paseo", transport: "screen" })).toEqual({
+      icon: "Terminal",
+      label: "via screen",
+      tone: "muted",
+    });
+    expect(decisionTransportBadge({ source: "paseo", transport: "companion" })).toEqual({
+      icon: "Link2",
+      label: "via companion",
+      tone: "muted",
+    });
+    expect(decisionTransportBadge({ source: "paseo", transport: undefined })).toBeNull();
+    for (const source of ["terminal", "system"] as const) {
+      for (const transport of [undefined, "hook", "screen", "companion"] as const) {
+        expect(decisionTransportBadge({ source, transport })).toBeNull();
+      }
+    }
+
+    expect(decisionConfirmationBadge({ outcome: "approved", confirmation: undefined })).toBeNull();
+    expect(decisionConfirmationBadge({ outcome: "approved", confirmation: "pending" })).toEqual({
+      icon: "Clock",
+      label: "Awaiting confirmation",
+      tone: "muted",
+    });
+    expect(decisionConfirmationBadge({ outcome: "approved", confirmation: "confirmed" })).toEqual({
+      icon: "Check",
+      label: "Confirmed",
+      tone: "success",
+    });
+    expect(decisionConfirmationBadge({ outcome: "answered", confirmation: "confirmed" })).toEqual({
+      icon: "Check",
+      label: "Confirmed",
+      tone: "success",
+    });
+    expect(decisionConfirmationBadge({ outcome: "denied", confirmation: "confirmed" })).toEqual({
+      icon: "Check",
+      label: "Confirmed",
+      tone: "muted",
+    });
+    expect(decisionConfirmationBadge({ outcome: "approved", confirmation: "unconfirmed" })).toEqual({
+      icon: "CircleHelp",
+      label: "Unconfirmed",
+      tone: "warning",
+    });
+    expect(decisionConfirmationBadge({ outcome: "denied", confirmation: "contradicted" })).toEqual({
+      icon: "TriangleAlert",
+      label: "Not applied",
+      tone: "danger",
+    });
+
+    for (const colors of [DARK_COLORS, LIGHT_COLORS]) {
+      const palette = derivePalette(colors);
+      expect(decisionBadgeColors(colors, palette, "muted")).toEqual({
+        backgroundColor: palette.surface3,
+        borderColor: palette.pillBorder,
+        icon: colors.foregroundMuted,
+        text: colors.foregroundMuted,
+      });
+      expect(decisionBadgeColors(colors, palette, "success")).toEqual({
+        backgroundColor: palette.successTint,
+        borderColor: "transparent",
+        icon: palette.statusSuccess,
+        text: palette.statusSuccess,
+      });
+      expect(decisionBadgeColors(colors, palette, "warning")).toEqual({
+        backgroundColor: palette.warningTint,
+        borderColor: "transparent",
+        icon: palette.statusWarning,
+        text: palette.statusWarning,
+      });
+      expect(decisionBadgeColors(colors, palette, "danger")).toEqual({
+        backgroundColor: palette.dangerTint,
+        borderColor: "transparent",
+        icon: palette.statusDanger,
+        text: palette.statusDanger,
+      });
+      expect(decisionBadgeColors(colors, palette, "danger", true)).toEqual({
+        backgroundColor: palette.dangerTint,
+        borderColor: palette.statusDanger,
+        icon: palette.statusDanger,
+        text: palette.statusDanger,
+      });
+    }
+  });
+
+  it("generalizes describeDecision across all transports and confirmations without altering legacy or hook wording", () => {
+    expect(DECISION_ROW_VERSION).toBe(1);
+    const transports: ReadonlyArray<ApprovalTransport | undefined> = [undefined, "hook", "screen", "companion"];
+    const confirmations: ReadonlyArray<DecisionConfirmation | undefined> = [
+      undefined,
+      "pending",
+      "confirmed",
+      "unconfirmed",
+      "contradicted",
+    ];
+
+    for (const transport of transports) {
+      const via = transport ? ` via ${transport}` : "";
+      for (const confirmation of confirmations) {
+        for (const outcome of ["approved", "denied"] as const) {
+          const data: DecisionRowData = {
+            kind: "tool",
+            outcome,
+            source: "paseo",
+            title: "Claude Code: Allow Bash",
+            agentLabel: "Claude Code",
+            ...(transport ? { transport } : {}),
+            ...(confirmation ? { confirmation } : {}),
+            at: "2026-11-12T13:10:00.000Z",
+          };
+          const text = describeDecision(data);
+          if (confirmation === "pending") {
+            expect(text).toBe(outcome === "approved" ? `Allow sent to Claude Code${via}` : `Deny sent to Claude Code${via}`);
+            expect(text).not.toContain("Approved");
+            expect(text).not.toContain("Denied");
+          } else if (confirmation === "unconfirmed") {
+            expect(text).toBe(`Sent${via}; Claude Code did not confirm. Check the terminal`);
+            expect(text).not.toContain("Approved");
+          } else if (confirmation === "contradicted") {
+            expect(text).toBe("The terminal answered first; Paseo's choice was not applied");
+          } else {
+            expect(text).toBe(outcome === "approved" ? "Approved in Paseo" : "Denied in Paseo");
+          }
+        }
+      }
+    }
+  });
+
+  it("builds accessibility labels identically for legacy rows and cleanly integrates transport + confirmation badges", () => {
+    expect(
+      buildDecisionAccessibilityLabel({
+        summary: "Approved in Paseo",
+        transportBadge: null,
+        confirmationBadge: null,
+        timeText: "13:10",
+        title: "Claude Code: Allow Bash",
+        optionText: "Yes (Allow once)",
+      }),
+    ).toBe("Approved in Paseo, 13:10, Claude Code: Allow Bash, Yes (Allow once)");
+
+    expect(
+      buildDecisionAccessibilityLabel({
+        summary: "Approved in Paseo",
+        transportBadge: { icon: "Zap", label: "via hook", tone: "muted" },
+        confirmationBadge: null,
+        timeText: "2:14 PM",
+        title: "Claude Code: Allow Bash",
+      }),
+    ).toBe("Approved in Paseo via hook, 2:14 PM, Claude Code: Allow Bash");
+
+    expect(
+      buildDecisionAccessibilityLabel({
+        summary: "Allow sent to Claude Code via hook",
+        transportBadge: { icon: "Zap", label: "via hook", tone: "muted" },
+        confirmationBadge: { icon: "Clock", label: "Awaiting confirmation", tone: "muted" },
+        timeText: "13:10",
+        title: "Claude Code: Allow Bash",
+      }),
+    ).toBe("Allow sent to Claude Code via hook, Awaiting confirmation, 13:10, Claude Code: Allow Bash");
+
+    expect(
+      buildDecisionAccessibilityLabel({
+        summary: "The terminal answered first; Paseo's choice was not applied",
+        transportBadge: { icon: "Zap", label: "via hook", tone: "muted" },
+        confirmationBadge: { icon: "TriangleAlert", label: "Not applied", tone: "danger" },
+        timeText: "13:10",
+        title: "Claude Code: Allow Bash",
+      }),
+    ).toBe("The terminal answered first; Paseo's choice was not applied, via hook, Not applied, 13:10, Claude Code: Allow Bash");
+  });
+
+  it("strips unknown tool_input fields in DecisionRowSchema so raw hook payloads never reach DecisionRow", () => {
+    const parsed = DecisionRowSchema.parse({
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "Claude Code: Allow Bash",
+      transport: "hook",
+      confirmation: "pending",
+      at: "2026-11-12T13:10:00.000Z",
+      tool_input: { command: "echo SUPER_SECRET_TOKEN" },
+    });
+    expect("tool_input" in parsed).toBe(false);
+    expect(JSON.stringify(parsed)).not.toContain("SUPER_SECRET_TOKEN");
   });
 });
 
@@ -511,5 +733,194 @@ describe("DecisionRow component", () => {
     const pressed = flatten(styleFn({ pressed: true, hovered: true, focused: false }));
     expect(pressed).toMatchObject({ opacity: 0.8 });
     expect(pressed.backgroundColor).toBeUndefined();
+  });
+
+  it("renders every transport × confirmation × outcome combination with accurate badges, tones, and decorative hidden icons", async () => {
+    const palette = derivePalette(DARK_COLORS);
+    const transports: ReadonlyArray<ApprovalTransport | undefined> = [undefined, "hook", "screen", "companion"];
+    const confirmations: ReadonlyArray<DecisionConfirmation | undefined> = [
+      undefined,
+      "pending",
+      "confirmed",
+      "unconfirmed",
+      "contradicted",
+    ];
+    const timeText = formatDecisionTime("2026-11-12T13:10:00.000Z", new Date(NOW), NOW)!;
+
+    for (const transport of transports) {
+      for (const confirmation of confirmations) {
+        for (const outcome of ["approved", "denied"] as const) {
+          resetHooks();
+          const data: DecisionRowData = {
+            kind: "tool",
+            outcome,
+            source: "paseo",
+            title: "Claude Code: Allow Bash",
+            agentLabel: "Claude Code",
+            ...(transport ? { transport } : {}),
+            ...(confirmation ? { confirmation } : {}),
+            at: "2026-11-12T13:10:00.000Z",
+          };
+          const tree = await renderDecisionRow(data);
+          const icons = collectElements(tree, (el) => el.type === "Icon");
+          const texts = collectElements(tree, (el) => el.type === "Text").map(textContent);
+          const transportBadge = decisionTransportBadge(data);
+          const confirmationBadge = decisionConfirmationBadge(data);
+          const expectedBadgeCount = (transportBadge ? 1 : 0) + (confirmationBadge ? 1 : 0);
+
+          expect(icons).toHaveLength(1 + expectedBadgeCount);
+          const hiddenIconWrappers = collectElements(
+            tree,
+            (el) =>
+              el.type === "View" &&
+              collectElements(el.props?.children, (c) => c.type === "Icon").length === 1 &&
+              el.props?.accessibilityElementsHidden === true &&
+              el.props?.importantForAccessibility === "no",
+          );
+          expect(hiddenIconWrappers).toHaveLength(1 + expectedBadgeCount);
+
+          const expectedPres = decisionPresentation(outcome, confirmation);
+          expect(icons[0]!.props?.name).toBe(expectedPres.icon);
+
+          if (confirmation === "pending") {
+            expect(icons[0]!.props?.name).toBe("Clock");
+            expect(icons[0]!.props?.name).not.toBe("CircleCheck");
+            expect(icons[0]!.props?.color).not.toBe(palette.statusSuccess);
+            expect(texts[0]).not.toContain("Approved");
+            expect(texts).toContain("Awaiting confirmation");
+          } else if (confirmation === "unconfirmed") {
+            expect(icons[0]!.props?.name).toBe("CircleHelp");
+            expect(icons[0]!.props?.name).not.toBe("CircleCheck");
+            expect(icons[0]!.props?.color).toBe(palette.statusWarning);
+            expect(texts[0]).not.toContain("Approved");
+            expect(texts).toContain("Unconfirmed");
+          } else if (confirmation === "contradicted") {
+            expect(icons[0]!.props?.name).toBe("TriangleAlert");
+            expect(icons[0]!.props?.color).toBe(palette.statusDanger);
+            expect(texts).toContain("Not applied");
+          } else if (confirmation === "confirmed") {
+            expect(texts).toContain("Confirmed");
+          }
+
+          if (transportBadge) {
+            expect(texts).toContain(transportBadge.label);
+          }
+
+          expect(tree.props?.accessibilityLabel).toBe(
+            buildDecisionAccessibilityLabel({
+              summary: describeDecision(data),
+              transportBadge,
+              confirmationBadge,
+              timeText,
+              title: data.title,
+              optionText: null,
+            }),
+          );
+        }
+      }
+    }
+  });
+
+  it("renders prominent danger surface, bold summary, Not applied pill, and WCAG AA contrast for contradicted rows in dark and light themes", async () => {
+    for (const [theme, colors] of [
+      [darkTheme, DARK_COLORS],
+      [lightTheme, LIGHT_COLORS],
+    ] as const) {
+      resetHooks();
+      const palette = derivePalette(colors);
+      const data: DecisionRowData = {
+        kind: "tool",
+        outcome: "approved",
+        source: "paseo",
+        title: "Claude Code: Allow Bash",
+        optionLabel: "Yes",
+        optionScope: "once",
+        note: "Terminal prompt won the race",
+        agentLabel: "Claude Code",
+        transport: "hook",
+        confirmation: "contradicted",
+        at: "2026-11-12T13:10:00.000Z",
+      };
+      const tree = await renderDecisionRow(data, { theme });
+
+      expect(tree.props?.style).toMatchObject({
+        backgroundColor: palette.dangerTint,
+        borderRadius: 6,
+        borderLeftWidth: 3,
+        borderLeftColor: palette.statusDanger,
+      });
+
+      const icons = collectElements(tree, (el) => el.type === "Icon");
+      expect(icons[0]!.props).toEqual({ name: "TriangleAlert", size: 14, color: palette.statusDanger });
+
+      const textNodes = collectElements(tree, (el) => el.type === "Text");
+      const summaryNode = textNodes.find((el) => textContent(el) === "The terminal answered first; Paseo's choice was not applied")!;
+      expect(summaryNode).toBeDefined();
+      expect(summaryNode.props?.style).toMatchObject({ color: palette.statusDanger, fontWeight: "600" });
+
+      const notAppliedPill = collectElements(
+        tree,
+        (el) =>
+          el.type === "View" &&
+          collectElements(el.props?.children, (c) => c.type === "Text" && textContent(c) === "Not applied").length === 1 &&
+          (el.props?.style as Record<string, unknown> | undefined)?.borderRadius === 9999,
+      );
+      expect(notAppliedPill).toHaveLength(1);
+      expect(notAppliedPill[0]!.props?.style).toMatchObject({
+        backgroundColor: palette.dangerTint,
+        borderColor: palette.statusDanger,
+      });
+
+      const titleNode = textNodes.find((el) => textContent(el) === "Claude Code: Allow Bash")!;
+      const optionNode = textNodes.find((el) => textContent(el) === "Yes (Allow once)")!;
+      const noteNode = textNodes.find((el) => textContent(el) === "Terminal prompt won the race")!;
+      const timeText = formatDecisionTime(data.at, new Date(NOW), NOW)!;
+      const timeNode = textNodes.find((el) => textContent(el) === timeText)!;
+      for (const secondary of [titleNode, optionNode, noteNode, timeNode]) {
+        expect(secondary.props?.style).toMatchObject({ color: colors.foreground });
+      }
+
+      const parsedTint = parseColor(palette.dangerTint)!;
+      for (const baseSurface of [colors.surface0, colors.surface1]) {
+        const compositedBg = compositeOver(palette.statusDanger, parsedTint.alpha, baseSurface);
+        expect(contrastRatio(palette.statusDanger, compositedBg)!).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(colors.foreground, compositedBg)!).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it("preserves identical legacy row rendering with zero extra badges and hides transport badges on terminal/system rows", async () => {
+    const legacy: DecisionRowData = {
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "Allow tool: bash",
+      at: "2026-11-12T13:10:00.000Z",
+    };
+    const legacyTree = await renderDecisionRow(legacy);
+    const timeText = formatDecisionTime(legacy.at, new Date(NOW), NOW)!;
+    expect(collectElements(legacyTree, (el) => el.type === "Icon")).toHaveLength(1);
+    expect(collectElements(legacyTree, (el) => el.type === "Text").map(textContent)).toEqual([
+      "Approved in Paseo",
+      timeText,
+      "Allow tool: bash",
+    ]);
+    expect(legacyTree.props?.accessibilityLabel).toBe(`Approved in Paseo, ${timeText}, Allow tool: bash`);
+    expect((legacyTree.props?.style as Record<string, unknown> | undefined)?.backgroundColor).toBeUndefined();
+
+    for (const source of ["terminal", "system"] as const) {
+      resetHooks();
+      const nonPaseoTree = await renderDecisionRow({
+        kind: "tool",
+        outcome: "approved",
+        source,
+        transport: "hook",
+        title: "Allow tool: bash",
+        agentLabel: "Claude Code",
+        at: "2026-11-12T13:10:00.000Z",
+      });
+      expect(collectElements(nonPaseoTree, (el) => el.type === "Icon")).toHaveLength(1);
+      expect(collectElements(nonPaseoTree, (el) => el.type === "Text").map(textContent)).not.toContain("via hook");
+    }
   });
 });

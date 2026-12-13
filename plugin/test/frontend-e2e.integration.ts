@@ -31,6 +31,7 @@ import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc } from "../shared/pending-steers.js";
 import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
 import { UPSTREAM_BASELINES } from "../server/compat.js";
+import { resolveHookSocketPath } from "../server/hook-socket-path.mjs";
 import {
   assertDaemonLogClean,
   assertPluginLogsClean,
@@ -711,7 +712,7 @@ esac
       "send-keys",
       "-t",
       claudeTrustPaneId.slice("tmux:".length),
-      `bash -c 'printf "{\\"pid\\":%s,\\"sessionId\\":\\"${claudeSessionId}\\"}\\n" "$$" > "${claudeSessionsDir}/$$.json"; printf "\\033[2J\\033[H"; cat "${trustScreenCopy}"; exec -a claude /bin/sleep 300'`,
+      `bash -c 'printf "{\\"pid\\":%s,\\"sessionId\\":\\"${claudeSessionId}\\"}\\n" "$$" > "${claudeSessionsDir}/$$.json"; printf "\\033[2J\\033[H"; cat "${trustScreenCopy}"; exec -a claude /bin/sleep 600'`,
       "Enter",
     ]);
 
@@ -932,7 +933,8 @@ esac
         const text = await readPageText(desktopPage);
         const hasPrompt = text.includes("Yes, I trust this folder") || text.includes("Quick safety check") || text.includes("trust this folder");
         const hasPreface = text.includes("This choice is saved for this folder and is not a one-time approval.");
-        return hasPrompt && hasPreface ? true : undefined;
+        const hasChannel = text.includes("Via screen · sends a guarded terminal keystroke.");
+        return hasPrompt && hasPreface && hasChannel ? true : undefined;
       },
       20_000,
     ).catch(async (error) => {
@@ -1887,6 +1889,375 @@ esac
     await desktopPage.keyboard.press("Escape");
     await newDialog.waitFor({ state: "detached", timeout: 10_000 });
   }, 60_000);
+
+  it("renders live hook approval card, updates DecisionRow confirmation in place without duplicating rows, and fits 360px narrow mobile", async () => {
+    const rawPane = claudeTrustPaneId.slice("tmux:".length);
+    const paneNum = rawPane.replace(/^%/, "");
+    const claudeSessionId = "e2e-claude-session-1";
+    const claudeSessionsDir = join(root, "h", ".claude", "sessions");
+    const sessionFiles = readdirSync(claudeSessionsDir).filter((name) => name.endsWith(".json"));
+    let claudePid = 0;
+    for (const file of sessionFiles) {
+      const parsed = JSON.parse(await readFile(join(claudeSessionsDir, file), "utf8")) as { pid?: number; sessionId?: string };
+      if (parsed.sessionId === claudeSessionId && typeof parsed.pid === "number" && parsed.pid > 0) {
+        claudePid = parsed.pid;
+        break;
+      }
+    }
+    expect(claudePid, "live stub claude PID").toBeGreaterThan(0);
+
+    const resolvedSocket = resolveHookSocketPath({ env, home: env.HOME });
+    expect(resolvedSocket.ok, "hook decision socket path resolution").toBe(true);
+    if (!resolvedSocket.ok) throw new Error(resolvedSocket.message);
+    const hookSocketPath = resolvedSocket.socketPath;
+    await waitFor("hook decision Unix socket listening", () => (existsSync(hookSocketPath) ? true : undefined), 15_000);
+
+    const eventsDir = join(root, "s", "paseo-mux", "tmux-events");
+    await mkdir(eventsDir, { recursive: true, mode: 0o700 });
+    await chmod(eventsDir, 0o700);
+
+    const openSockets = new Set<net.Socket>();
+    const sendHookPermissionRequest = (params: {
+      nonce: string;
+      toolName: "Bash" | "Edit" | "Write" | "NotebookEdit";
+      toolInput: Record<string, unknown>;
+    }): { reply: Promise<Record<string, unknown>>; close: () => void } => {
+      const sock = net.createConnection({ path: hookSocketPath });
+      openSockets.add(sock);
+      sock.setEncoding("utf8");
+      const reply = new Promise<Record<string, unknown>>((resolveReply, rejectReply) => {
+        let buffer = "";
+        sock.once("connect", () => {
+          const wire = {
+            v: 1,
+            nonce: params.nonce,
+            agent: "claude",
+            event: "PermissionRequest",
+            pane: { tmux: rawPane },
+            sessionId: claudeSessionId,
+            ts: Date.now(),
+            pid: claudePid,
+            ancestors: [claudePid],
+            toolName: params.toolName,
+            toolInput: params.toolInput,
+          };
+          sock.write(`${JSON.stringify(wire)}\n`);
+        });
+        sock.on("data", (chunk: string) => {
+          buffer += chunk;
+          const nl = buffer.indexOf("\n");
+          if (nl < 0) return;
+          const line = buffer.slice(0, nl).trim();
+          sock.end();
+          try {
+            resolveReply(JSON.parse(line) as Record<string, unknown>);
+          } catch (err) {
+            rejectReply(err);
+          }
+        });
+        sock.once("error", rejectReply);
+        sock.once("close", () => {
+          openSockets.delete(sock);
+        });
+      });
+      return {
+        reply,
+        close: () => {
+          openSockets.delete(sock);
+          if (!sock.destroyed) sock.destroy();
+        },
+      };
+    };
+
+    const writePostToolUseEvent = async (toolName: string, hexTag: string): Promise<void> => {
+      const ts = Date.now() + 50;
+      const filePath = join(eventsDir, `pane-${paneNum}-${ts}-ev-${claudePid}-${hexTag}.json`);
+      const record = {
+        v: 1,
+        paneId: rawPane,
+        agent: "claude",
+        event: "PostToolUse",
+        sessionId: claudeSessionId,
+        ts,
+        pid: claudePid,
+        ancestors: [claudePid],
+        toolName,
+      };
+      await writeFile(filePath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+      await chmod(filePath, 0o600);
+    };
+
+    const countTextOccurrences = async (page: Page, target: string): Promise<number> =>
+      await page.evaluate<number>(
+        `(() => {
+          const target = ${JSON.stringify(target)};
+          let count = 0;
+          for (const el of document.querySelectorAll("*")) {
+            if (el.childElementCount === 0 && (el.textContent || "").trim() === target) count += 1;
+          }
+          return count;
+        })()`,
+      );
+
+    let mobileContext: BrowserContext | null = null;
+    try {
+      // Navigate Desktop (1280×800) to `E2E Trust Approval` chat so an active-viewing lease is held.
+      const wsRow = desktopPage.getByTestId("sidebar-project-workspace-list-scroll").getByText("work", { exact: true }).last();
+      await wsRow.waitFor({ state: "visible", timeout: 15_000 });
+      await wsRow.click();
+      const trustTab = desktopPage.getByTestId(`workspace-tab-agent_${trustAgentId}`);
+      await trustTab.waitFor({ state: "visible", timeout: 15_000 });
+      await trustTab.click();
+      await desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().waitFor({
+        state: "visible",
+        timeout: 15_000,
+      });
+      await desktopPage.waitForTimeout(500);
+
+      // 1. Live hook approval card (Bash) -> click Allow once -> pending -> PostToolUse -> confirmed IN PLACE (1 row, no duplicate).
+      const req1 = sendHookPermissionRequest({
+        nonce: "fe-hook-1",
+        toolName: "Bash",
+        toolInput: { command: "echo hook-confirm-e2e" },
+      });
+      await waitFor(
+        "live hook approval card rendered on desktop",
+        async () => {
+          const text = await readPageText(desktopPage);
+          const hasHookPreface = text.includes("Via hook · one-time allow only · falls back to terminal in 30s (or decide in the terminal).");
+          const hasCmd = text.includes("echo hook-confirm-e2e");
+          return hasHookPreface && hasCmd ? true : undefined;
+        },
+        20_000,
+      );
+      const allowOnceBtn1 = desktopPage.getByRole("button", { name: "Allow once", exact: true }).last();
+      await allowOnceBtn1.waitFor({ state: "visible", timeout: 10_000 });
+      await desktopPage.screenshot({ path: shot("08a-hook-approval-card-1280.png") });
+      await allowOnceBtn1.click();
+
+      const reply1 = await req1.reply;
+      expect(reply1).toMatchObject({ v: 1, nonce: "fe-hook-1", action: "allow" });
+      expect(reply1).not.toHaveProperty("updatedPermissions");
+      expect(reply1).not.toHaveProperty("updatedInput");
+
+      await waitFor(
+        "pending hook DecisionRow rendered after Allow",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("Allow sent to Claude Code via hook") &&
+            text.includes("via hook") &&
+            text.includes("Awaiting confirmation") &&
+            !text.includes("Approved in Paseo")
+            ? true
+            : undefined;
+        },
+        15_000,
+      );
+
+      await writePostToolUseEvent("Bash", "a1b2c3d1");
+      await waitFor(
+        "hook DecisionRow updated in place from pending to confirmed",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("Approved in Paseo") &&
+            text.includes("Confirmed") &&
+            !text.includes("Allow sent to Claude Code via hook")
+            ? true
+            : undefined;
+        },
+        15_000,
+      );
+      expect(await countTextOccurrences(desktopPage, "Claude Code: Allow Bash"), "no duplicate row after confirmation update").toBe(1);
+
+      // 2. Live hook approval (Edit) -> click Deny -> contradicting PostToolUse -> contradicted IN PLACE.
+      const req2 = sendHookPermissionRequest({
+        nonce: "fe-hook-2",
+        toolName: "Edit",
+        toolInput: { file_path: "/tmp/hook-e2e.ts", old_string: "a", new_string: "b" },
+      });
+      await waitFor(
+        "live hook Edit approval card rendered",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("Claude Code: Allow Edit") && text.includes("Via hook · one-time allow only") ? true : undefined;
+        },
+        15_000,
+      );
+      await desktopPage.getByRole("button", { name: "Deny", exact: true }).last().click();
+      const reply2 = await req2.reply;
+      expect(reply2).toMatchObject({ v: 1, nonce: "fe-hook-2", action: "deny" });
+
+      await writePostToolUseEvent("Edit", "a1b2c3d2");
+      await waitFor(
+        "hook DecisionRow updated in place to contradicted",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("The terminal answered first; Paseo's choice was not applied") && text.includes("Not applied")
+            ? true
+            : undefined;
+        },
+        15_000,
+      );
+      expect(await countTextOccurrences(desktopPage, "Claude Code: Allow Edit"), "no duplicate row after contradicted update").toBe(1);
+
+      // 3. Live hook approval (Write) -> click Allow once -> no PostToolUse -> settles to unconfirmed after 15s window.
+      const req3 = sendHookPermissionRequest({
+        nonce: "fe-hook-3",
+        toolName: "Write",
+        toolInput: { file_path: "/tmp/hook-unconfirmed.txt", content: "hi" },
+      });
+      await waitFor(
+        "live hook Write approval card rendered",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("Claude Code: Allow Write") && text.includes("Via hook · one-time allow only") ? true : undefined;
+        },
+        15_000,
+      );
+      await desktopPage.getByRole("button", { name: "Allow once", exact: true }).last().click();
+      const reply3 = await req3.reply;
+      expect(reply3).toMatchObject({ v: 1, nonce: "fe-hook-3", action: "allow" });
+
+      await waitFor(
+        "hook DecisionRow settled to unconfirmed after confirmation window",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("Sent via hook; Claude Code did not confirm. Check the terminal") && text.includes("Unconfirmed")
+            ? true
+            : undefined;
+        },
+        25_000,
+      );
+      expect(await countTextOccurrences(desktopPage, "Claude Code: Allow Write"), "no duplicate row after unconfirmed update").toBe(1);
+
+      // 4. Live hook approval (NotebookEdit) -> click Allow once -> stays pending so all 4 confirmation states are visible together.
+      const req4 = sendHookPermissionRequest({
+        nonce: "fe-hook-4",
+        toolName: "NotebookEdit",
+        toolInput: { notebook_path: "/tmp/demo.ipynb", new_source: "print(1)" },
+      });
+      await waitFor(
+        "live hook NotebookEdit approval card rendered",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("Claude Code: Allow NotebookEdit") && text.includes("Via hook · one-time allow only")
+            ? true
+            : undefined;
+        },
+        15_000,
+      );
+      await desktopPage.getByRole("button", { name: "Allow once", exact: true }).last().click();
+      const reply4 = await req4.reply;
+      expect(reply4).toMatchObject({ v: 1, nonce: "fe-hook-4", action: "allow" });
+
+      await waitFor(
+        "all 4 confirmation states visible together on desktop",
+        async () => {
+          const text = await readPageText(desktopPage);
+          return text.includes("Confirmed") &&
+            text.includes("Not applied") &&
+            text.includes("Unconfirmed") &&
+            text.includes("Awaiting confirmation")
+            ? true
+            : undefined;
+        },
+        15_000,
+      );
+      await desktopPage.waitForTimeout(250);
+      await desktopPage.screenshot({ path: shot("08b-decision-rows-1280.png") });
+
+      // 5. Narrow mobile (360×800): verify DecisionRows & badges fit with zero horizontal overflow, plus live hook card.
+      const narrowWidth = 360;
+      mobileContext = await browser!.newContext({
+        viewport: { width: narrowWidth, height: 800 },
+        isMobile: true,
+        hasTouch: true,
+      });
+      const mobilePage = await preparePage(mobileContext, origin, browserLogs, "mobile-360-decisions");
+      await approvePluginIfPrompted(mobilePage);
+      await openMuxOverview(mobilePage, "e2e-ws");
+      const openBlockedBtn = mobilePage.locator("button, [role='button']").filter({ hasText: /^Open$/ }).first();
+      await openBlockedBtn.waitFor({ state: "visible", timeout: 15_000 });
+      await openBlockedBtn.tap();
+
+      await waitFor(
+        "360px mobile renders DecisionRows with transport and confirmation badges",
+        async () => {
+          const text = await readPageText(mobilePage);
+          return text.includes("The terminal answered first; Paseo's choice was not applied") &&
+            text.includes("Sent via hook; Claude Code did not confirm. Check the terminal") &&
+            text.includes("via hook") &&
+            text.includes("Not applied") &&
+            text.includes("Unconfirmed")
+            ? true
+            : undefined;
+        },
+        20_000,
+      );
+      await mobilePage.waitForTimeout(250);
+      expect(
+        await mobilePage.evaluate<number>("document.documentElement.scrollWidth"),
+        "360px mobile DecisionRow horizontal overflow",
+      ).toBeLessThanOrEqual(narrowWidth);
+
+      const badgeRects = await mobilePage.evaluate<Array<{ text: string; left: number; right: number; width: number }>>(
+        `(() => {
+          const labels = new Set(["via hook", "Confirmed", "Not applied", "Unconfirmed", "Awaiting confirmation"]);
+          const out = [];
+          for (const el of document.querySelectorAll("*")) {
+            if (el.childElementCount !== 0) continue;
+            const text = (el.textContent || "").trim();
+            if (!labels.has(text)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            out.push({ text, left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) });
+          }
+          return out;
+        })()`,
+      );
+      expect(badgeRects.length, "visible decision badges on 360px mobile").toBeGreaterThanOrEqual(4);
+      for (const rect of badgeRects) {
+        expect(rect.left, `360px badge "${rect.text}" left`).toBeGreaterThanOrEqual(0);
+        expect(rect.right, `360px badge "${rect.text}" right`).toBeLessThanOrEqual(narrowWidth + 1);
+      }
+      await mobilePage.getByText("Sent via hook; Claude Code did not confirm. Check the terminal", { exact: false }).first().scrollIntoViewIfNeeded();
+      await mobilePage.waitForTimeout(250);
+      await mobilePage.screenshot({ path: shot("08c-decision-rows-360.png") });
+
+      // Live hook approval card on 360px mobile: verify channel preface + buttons fit without overflow, then Deny cleanly.
+      const req5 = sendHookPermissionRequest({
+        nonce: "fe-hook-5",
+        toolName: "Bash",
+        toolInput: { command: "echo mobile-hook-card" },
+      });
+      await waitFor(
+        "live hook approval card rendered on 360px mobile",
+        async () => {
+          const text = await readPageText(mobilePage);
+          return text.includes("Via hook · one-time allow only · falls back to terminal in 30s (or decide in the terminal).") &&
+            text.includes("echo mobile-hook-card")
+            ? true
+            : undefined;
+        },
+        15_000,
+      );
+      await mobilePage.waitForTimeout(250);
+      expect(
+        await mobilePage.evaluate<number>("document.documentElement.scrollWidth"),
+        "360px mobile live hook card horizontal overflow",
+      ).toBeLessThanOrEqual(narrowWidth);
+      await mobilePage.screenshot({ path: shot("08d-hook-approval-card-360.png") });
+
+      await mobilePage.getByRole("button", { name: "Deny", exact: true }).last().tap();
+      const reply5 = await req5.reply;
+      expect(reply5).toMatchObject({ v: 1, nonce: "fe-hook-5", action: "deny" });
+    } finally {
+      for (const sock of openSockets) {
+        if (!sock.destroyed) sock.destroy();
+      }
+      await mobileContext?.close().catch(() => {});
+    }
+  }, 120_000);
 
   it("logged zero uncaught page errors, browser console violations, or daemon/plugin runtime failures", async () => {
     browserLogs.assertClean();

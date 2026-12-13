@@ -900,7 +900,8 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
           const text = await readPageText(page);
           const hasPrompt = text.includes("Yes, I trust this folder") || text.includes("Quick safety check");
           const hasPreface = text.includes("This choice is saved for this folder and is not a one-time approval.");
-          return hasPrompt && hasPreface ? true : undefined;
+          const hasChannel = text.includes("Via screen · sends a guarded terminal keystroke.");
+          return hasPrompt && hasPreface && hasChannel ? true : undefined;
         },
         20_000,
       );
@@ -1662,24 +1663,39 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(sentKeys).toContain("down");
       expect(sentKeys).toContain("enter");
 
-      // 2. Mobile live approval action card clears (Trust folder/Deny buttons and action prompt detach; resolved history may remain).
+      // 2. Mobile live approval action card clears and renders the settled `via screen` DecisionRow.
       await waitFor(
-        "Mobile approval action card cleared",
+        "Mobile approval action card cleared and settled via screen row visible",
         async () => {
           const allowCount = await mobilePage.getByRole("button", { name: "Trust folder", exact: true }).count();
           const text = await readPageText(mobilePage);
-          return allowCount === 0 && !text.includes("How would you like to proceed?") ? true : undefined;
+          return allowCount === 0 &&
+            !text.includes("How would you like to proceed?") &&
+            text.includes("Approved in Paseo") &&
+            text.includes("via screen")
+            ? true
+            : undefined;
         },
         20_000,
       );
+      expect(
+        await mobilePage.evaluate<number>("document.documentElement.scrollWidth"),
+        "Mobile settled via screen DecisionRow horizontal overflow",
+      ).toBeLessThanOrEqual(IPHONE_15_PRO.viewport.width);
 
-      // 3. Desktop live approval action card AND sidebar blocked badge clear in real time (without touching Desktop).
+      // 3. Desktop live approval action card AND sidebar blocked badge clear in real time (without touching Desktop),
+      // and Desktop also renders the settled `via screen` DecisionRow.
       await waitFor(
-        "Desktop approval action card cleared in real time",
+        "Desktop approval action card cleared in real time and settled via screen row visible",
         async () => {
           const allowCount = await desktopPage.getByRole("button", { name: "Trust folder", exact: true }).count();
           const text = await readPageText(desktopPage);
-          return allowCount === 0 && !text.includes("How would you like to proceed?") ? true : undefined;
+          return allowCount === 0 &&
+            !text.includes("How would you like to proceed?") &&
+            text.includes("Approved in Paseo") &&
+            text.includes("via screen")
+            ? true
+            : undefined;
         },
         20_000,
       );
