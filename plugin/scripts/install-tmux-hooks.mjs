@@ -51,6 +51,8 @@ export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
 export const CLAUDE_PERMISSION_DECISION_MIN_VERSION = "2.1.332";
 /** Per-hook timeout (seconds) registered on synchronous PermissionRequest entries (above max 120s wait). */
 export const CLAUDE_PERMISSION_DECISION_TIMEOUT_SEC = 150;
+/** Per-hook timeout (seconds) registered on Antigravity CLI (`agy`) synchronous session hooks. */
+export const AGY_HOOK_TIMEOUT_SEC = 5;
 
 /**
  * Official Claude Code version floors for hook events & features (verified against anthropics/claude-code CHANGELOG.md):
@@ -350,16 +352,30 @@ CLAUDE_LIFECYCLE_EVENTS = {
 event_name = payload.get("hook_event_name") if isinstance(payload.get("hook_event_name"), str) else None
 is_claude_lifecycle = agent == "claude" and event_name in CLAUDE_LIFECYCLE_EVENTS
 
-# Ignore Claude Code subagents for SessionStart; NEVER ignore PermissionRequest subagents (they appear in the same pane).
-if agent == "claude" and not is_claude_lifecycle and payload.get("agent_id"):
-    raise SystemExit(0)
-
 def pick(keys):
     for k in keys:
         v = payload.get(k)
         if isinstance(v, str) and v.strip():
             return v.strip()
     return None
+
+# Ignore Claude Code and Codex subagents for SessionStart; NEVER ignore Claude PermissionRequest subagents (they appear in the same pane).
+if agent in ("claude", "codex") and not is_claude_lifecycle and payload.get("agent_id"):
+    raise SystemExit(0)
+
+# Antigravity (agy) guards (run before parent_chain / ps / disk I/O):
+# 1. Subagent guard: ignore subagent hooks (rootConversationId != conversationId) so they never overwrite the main pane session mapping.
+# 2. PreInvocation fast-exit: skip invocationNum > 0 so multi-step turns do not incur ps + disk writes on every LLM step.
+if agent == "agy":
+    root_cid = pick(["rootConversationId", "root_conversation_id"])
+    conv_id = pick(["conversationId", "conversation_id"])
+    if root_cid and (not conv_id or root_cid != conv_id):
+        raise SystemExit(0)
+    inv_num = payload.get("invocationNum")
+    if inv_num is None:
+        inv_num = payload.get("invocation_num")
+    if isinstance(inv_num, (int, float)) and not isinstance(inv_num, bool) and inv_num > 0:
+        raise SystemExit(0)
 
 if is_claude_lifecycle:
     session_id = pick(["session_id"])
@@ -1232,29 +1248,61 @@ export function upsertClaudeLikeHookConfig(configPath, hookCommand, eventSpecs, 
 }
 
 /**
+ * Build the Antigravity CLI (`agy`) `hooks.json` entry under `LEGACY_HOOKS_ENTRY` (`"paseo-mux-tmux"`).
+ * `SessionStart` and `PreInvocation` take flat handler arrays (never matcher groups).
+ * @param {string} hookCommand
+ */
+function buildAgyHookEntry(hookCommand) {
+  const handler = { type: "command", command: hookCommand, timeout: AGY_HOOK_TIMEOUT_SEC };
+  return {
+    SessionStart: [{ ...handler }],
+    PreInvocation: [{ ...handler }],
+  };
+}
+
+/**
+ * @param {unknown} actual
+ * @param {string} hookCommand
+ * @returns {boolean}
+ */
+function isDesiredAgyHookEntry(actual, hookCommand) {
+  if (!actual || typeof actual !== "object" || Array.isArray(actual)) return false;
+  const obj = /** @type {Record<string, unknown>} */ (actual);
+  const keys = Object.keys(obj);
+  if (keys.length !== 2 || !Object.hasOwn(obj, "SessionStart") || !Object.hasOwn(obj, "PreInvocation")) return false;
+  for (const key of ["SessionStart", "PreInvocation"]) {
+    const list = obj[key];
+    if (!Array.isArray(list) || list.length !== 1) return false;
+    const item = list[0];
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const h = /** @type {Record<string, unknown>} */ (item);
+    const hKeys = Object.keys(h);
+    if (
+      hKeys.length !== 3 ||
+      h.type !== "command" ||
+      h.command !== hookCommand ||
+      h.timeout !== AGY_HOOK_TIMEOUT_SEC
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * @param {string} configPath
  * @param {string} hookCommand
  * @param {boolean} dryRun
  * @returns {"skipped-symlink" | "unchanged" | "updated"}
  */
-function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
+export function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
   if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
   const existing = cfg["paseo-mux-tmux"];
-  const desired = {
-    event: "PreInvocation",
-    command: hookCommand,
-  };
-  if (
-    existing &&
-    typeof existing === "object" &&
-    "command" in existing &&
-    "event" in existing &&
-    existing.command === desired.command &&
-    existing.event === desired.event
-  ) {
+  if (isDesiredAgyHookEntry(existing, hookCommand)) {
     return "unchanged";
   }
+  const desired = buildAgyHookEntry(hookCommand);
   const next = { ...cfg, "paseo-mux-tmux": desired };
   if (!dryRun) writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o644));
   return "updated";
