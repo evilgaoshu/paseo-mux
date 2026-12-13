@@ -55,7 +55,7 @@ Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quo
 ### 3. Both `Chat` & `Terminal`
 **Full Paseo Chat + Live Terminal**
 
-Not limited to terminal mirroring or chat-only wrappers: every agent pane opens as a **rich Paseo Chat** (history, images/files, mid-turn Steer, Stop, approvals), and every **`herdr-core` / `tmux`** pane also opens as a **live Terminal** (plus plain shells/editors/builds) on desktop & phone — driving the exact same process. *(Rex blocks are GUI-managed and have no CLI terminal attach.)*
+Not limited to terminal mirroring or chat-only wrappers: every agent pane opens as a **Paseo Chat** (with transcript history where the session is identified, plus images/files, mid-turn Steer, Stop, and approvals on supported adapters; screen samples for Generic), and every **`herdr-core` / `tmux`** pane also opens as a **live Terminal** (plus plain shells/editors/builds) on desktop & phone — driving the exact same process. *(Rex blocks are GUI-managed and have no CLI terminal attach.)*
 
 </td>
 </tr>
@@ -75,7 +75,7 @@ Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in an
 
 ### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
 
-Click **Chat** on any agent row to open a running multiplexer agent as a full Paseo chat with its conversation history, tool calls, file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, alongside the active `Live:` model pill.
+Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls once its session is identified (see [below](#mux-or-paseos-built-in-agents) for Codex/Pi/Generic caveats), file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, alongside the active `Live:` model pill.
 
 ![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](docs/images/showcase-desktop-chat.png)
 
@@ -97,7 +97,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 
 | Workflow | What you can do in Paseo |
 |---|---|
-| **Full Agent Chats** | Attach to running agents (loading prior conversation history) or launch fresh ones via **+ New**. Stream full transcripts with tool calls, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`; `[Deny]`-only when unrecognised or no one-time/trust option exists), inspect context & quota telemetry, and switch Pi models/thinking live. |
+| **Full Agent Chats** | Attach to running agents (loading prior history when the session is identified; Generic is screen-sampled only) or launch fresh ones via **+ New**. Read native transcripts with tool calls on supported adapters, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`; `[Deny]`-only when unrecognised or no one-time/trust option exists), inspect context & quota telemetry, and switch Pi models/thinking live. |
 | **Live Terminals** | Open any `tmux` or `herdr-core` agent pane (**Terminal** on the row or composer) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. *(Rex blocks are GUI-managed and don't support CLI terminal attach.)* |
 | **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view; group & sort by **Project** (default, local and matched hosts first), **Host**, **Agent**, **Backend**, or **Activity**; filter inline by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), or open **Filter** for **Host** (`local` + remote `herdr-core` & `Rex` machines with cross-host chat attach) and **Backend**. |
 | **Cross-Device Sync** | Blocked agents trigger a top **Needs you** call-out, sidebar/workspace attention badges, and optional native notifications; turns that finish while you are away get a green **Finished** dot stored on the daemon so desktop and phone stay in sync. |
@@ -131,8 +131,8 @@ Paseo can run Claude Code, Codex, Antigravity, Pi and others as daemon-managed s
 |---|---|---|
 | **Who starts the agent** | Paseo daemon, when you start a chat | You, in a `herdr-core`, Rex or `tmux` pane (or **+ New** on the Mux screen) |
 | **Use from terminal too** | No, lives only in Paseo | Yes — terminal, Paseo Chat, and (`herdr-core`/`tmux`) Paseo Terminal all drive the same process |
-| **Agents started elsewhere** | Not visible | Listed and attachable (SSH, scripts, existing tmux sessions) with prior history loaded |
-| **Timeline** | Streamed from the agent | Read from the agent's own transcript, tool calls included (Generic: screen samples) |
+| **Agents started elsewhere** | Not visible | Listed and attachable (SSH, scripts, existing tmux sessions). Prior history loads when the session is identified — reliably on Claude Code & Antigravity; Pi needs the companion (or `--session`/hook); some externally started Codex sessions lack history until identified (e.g. daemon mode without `--no-daemon`, see [Troubleshooting](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)); Generic is screen-sampled only |
+| **Timeline** | Streamed from the agent | Read from the agent's own transcript once the session is identified, tool calls included (Generic: screen samples) |
 | **Sending & Stop** | Through the agent's API | Typed into the pane; Stop sends `Esc` (Pi: via input companion, or degraded backend fallback + `Esc`) |
 | **Approvals** | Paseo permission prompts | Terminal's own dialog as a scoped card (`[Allow once]` / `[Trust folder]` / `[Deny]`; `[Deny]`-only when unrecognised or no one-time/trust option exists) |
 | **Model, mode, thinking** | Picked in Paseo profiles | Set in the terminal (Pi: live model and thinking controls in Paseo) |
@@ -185,7 +185,7 @@ Paseo's own daemon usage polling reads agent OAuth credentials; disable it in `~
   ```bash
   node plugin/scripts/install-tmux-hooks.mjs --optional
   ```
-- **Using Pi?** Pi panes on `herdr-core`, `Rex`, and `tmux` work out of the box via degraded backend fallback (with best-effort visible-screen draft checks and `Esc` Stop). Open **Mux** in the sidebar (or **Settings → Plugins → Mux**) and click **Install companion** to enable exact draft/dialog protection, native companion abort, and live model/thinking controls. The plugin never installs it automatically.
+- **Using Pi?** Pi panes on `herdr-core`, `Rex`, and `tmux` work out of the box via degraded backend fallback (with best-effort visible-screen draft checks and `Esc` Stop). Open **Mux** in the sidebar (or **Settings → Plugins → Mux**) and click **Install companion** to enable automatic session-file discovery, exact draft/dialog protection, native companion abort, and live model/thinking controls. The plugin never installs it automatically.
 
 <details>
 <summary><strong>Update & Uninstall</strong></summary>

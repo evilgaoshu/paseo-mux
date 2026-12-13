@@ -55,7 +55,7 @@
 ### 3. 同时支持 `Chat` 与 `Terminal`
 **完整对话界面 + 实时终端双模式**
 
-既不是纯终端镜像，也不止于聊天封装：每个 Agent 面板都能以**完整 Paseo Chat** 打开（历史记录、图片/文件、运行中 Steer、Stop、审批），`herdr-core` 与 `tmux` 面板还支持随时一键切回**实时 Terminal**（含普通 Shell/编辑器面板），桌面端与手机端共同操控同一个进程。*（Rex 块由 Rex GUI 托管，不提供 CLI 终端 attach。）*
+既不是纯终端镜像，也不止于聊天封装：每个 Agent 面板都能以 **Paseo Chat** 打开（已识别会话时载入历史记录，并在支持的适配器上提供图片/文件、运行中 Steer、Stop 与审批；Generic 为屏幕采样），`herdr-core` 与 `tmux` 面板还支持随时一键切回**实时 Terminal**（含普通 Shell/编辑器面板），桌面端与手机端共同操控同一个进程。*（Rex 块由 Rex GUI 托管，不提供 CLI 终端 attach。）*
 
 </td>
 </tr>
@@ -75,7 +75,7 @@
 
 ### 2. 完整 Agent Chat —— 原生时间线、工具调用与运行中 Steer
 
-点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为完整 Paseo 对话打开，自动加载历史记录、工具调用、可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer** 与 **Stop**（`Esc`）。输入框旁还提供直达底层面板的 **Terminal** 胶囊，以及带 `Live:` 前缀的实时模型信息胶囊。
+点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开：在识别到对应会话后载入原生历史记录与工具调用（Codex/Pi/Generic 边界见[下文](#选择-mux-还是-paseo-内置-agent)），并支持可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测。输入框旁还提供直达底层面板的 **Terminal** 胶囊，以及带 `Live:` 前缀的实时模型信息胶囊。
 
 ![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图，含工具调用、结构化回复及底部 Mux 胶囊](docs/images/showcase-desktop-chat.png)
 
@@ -97,7 +97,7 @@
 
 | 场景 | 在 Paseo 中可直接完成的操作 |
 |---|---|
-| **完整 Agent Chat** | 一键附着到正在运行的终端 Agent（自动加载历史对话），或通过 **+ New** 启动新会话。支持完整时间线与工具调用展示、发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、标注授权范围的终端审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`；无法识别或无单次/信任选项时仅提供 `[Deny]`）、上下文/配额遥测，以及 Pi 模型与思考级别实时切换。 |
+| **完整 Agent Chat** | 一键附着到正在运行的终端 Agent（在识别到会话时加载历史对话；Generic 仅提供屏幕采样），或通过 **+ New** 启动新会话。在支持的适配器上读取原生时间线与工具调用，发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、标注授权范围的终端审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`；无法识别或无单次/信任选项时仅提供 `[Deny]`）、上下文/配额遥测，以及 Pi 模型与思考级别实时切换。 |
 | **实时 Terminal** | 随时点击行尾或输入框旁的 **Terminal** 切回 Agent 所在的 `tmux` / `herdr-core` 真实终端，或在 **Terminals** 标签下直接打开普通 Shell、编辑器和构建面板。关闭 Paseo 终端标签只会断开 attach 客户端，后台面板与 Agent 继续运行；Mux 绝不会向普通 Shell 注入按键。*（Rex 块由 GUI 托管，不支持 CLI 终端 attach。）* |
 | **多主机与多后端聚合** | 同屏汇总 `herdr-core`、`Rex`、`tmux` 面板，支持按 **Project**（默认，本机与已匹配主机优先）、**Host**、**Agent**、**Backend** 或 **Activity** 分组与排序；顶部单行按 **Status**（`Needs you`、`Finished`、`Working`、`Idle`、`Terminals`）快速筛选，并可通过 **Filter** 弹窗按 **Host**（`local` 与远程 `herdr-core` / `Rex` 主机，支持跨主机附着 Chat）及 **Backend** 精细过滤。 |
 | **桌面与手机状态同步** | 卡在确认弹窗的 Agent 会在顶部 **Needs you** 横幅高亮提示，并在侧边栏与工作区行显示状态角标及可选原生通知；你在后台未查看时完成的回复会打上绿色 **Finished** 未读圆点，由 Daemon 持久化并在桌面端与手机端实时同步。 |
@@ -131,8 +131,8 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 |---|---|---|
 | **由谁启动** | Paseo Daemon 在新建聊天时拉起 | 你在 `herdr-core`、Rex 或 `tmux` 中启动（或在 Mux 页点 **+ New**） |
 | **终端是否同时可用** | 否，仅存在于 Paseo 中 | 是：原生终端、Paseo Chat 与（`herdr-core`/`tmux`）Paseo Terminal 共享同一进程，随时切换 |
-| **外部启动的 Agent** | 不可见 | 自动发现并可附着（SSH、脚本、历史 tmux 会话），完整载入先前记录 |
-| **对话时间线** | 由 Agent API 流式输出 | 读取 Agent 自身本地记录，包含工具调用（Generic 为屏幕采样） |
+| **外部启动的 Agent** | 不可见 | 自动发现并可附着（SSH、脚本、已有 tmux 会话）。识别到会话后即可载入历史记录：Claude Code 与 Antigravity 可稳定载入；Pi 需要 Companion（或 `--session`/Hook）；部分外部启动的 Codex 会话在识别到会话 ID 前无法载入历史（如未加 `--no-daemon` 的后台守护模式，见[排查说明](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)）；Generic 仅做屏幕采样 |
+| **对话时间线** | 由 Agent API 流式输出 | 在识别到会话后读取 Agent 自身本地记录，包含工具调用（Generic 为屏幕采样） |
 | **输入与停止** | 通过 Agent API | 经安全校验写入面板；Stop 发送 `Esc`（Pi 优先通过 Companion，否则降级后端回退 + `Esc`） |
 | **权限审批** | Paseo 内置权限提示 | 将终端原生确认弹窗转为标注范围的卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`；无法识别或无单次/信任选项时仅提供 `[Deny]`） |
 | **模型 / 模式 / 思考** | 在 Paseo Profile 中配置 | 在终端内设置（Pi 支持在 Paseo 内实时调整模型与思考级别） |
@@ -185,7 +185,7 @@ Paseo Daemon 自带的用量轮询会读取 Agent 的 OAuth 凭证，请在 `~/.
   ```bash
   node plugin/scripts/install-tmux-hooks.mjs --optional
   ```
-- **使用 Pi？** 运行在 `herdr-core`、`Rex` 和 `tmux` 中的 Pi 面板默认即可通过降级后端回退收发消息（附带尽力而为的可见屏幕草稿检测与 `Esc` 停止）；如需精确草稿/弹窗防护、原生 Companion 中止以及实时模型与思考深度控制，可在侧边栏打开 **Mux**（或进入 **Settings → Plugins → Mux**）手动点击 **Install companion**，插件绝不会自动静默安装。
+- **使用 Pi？** 运行在 `herdr-core`、`Rex` 和 `tmux` 中的 Pi 面板默认即可通过降级后端回退收发消息（附带尽力而为的可见屏幕草稿检测与 `Esc` 停止）；如需自动发现会话文件、精确草稿/弹窗防护、原生 Companion 中止以及实时模型与思考深度控制，可在侧边栏打开 **Mux**（或进入 **Settings → Plugins → Mux**）手动点击 **Install companion**，插件绝不会自动静默安装。
 
 <details>
 <summary><strong>更新与彻底卸载</strong></summary>

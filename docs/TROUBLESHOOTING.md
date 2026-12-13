@@ -106,7 +106,7 @@ Mux never guesses transcripts by folder or timestamp. To show replies in Paseo C
 
 ## Agent is read-only
 
-On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without exact dialog guards, native abort, or live model/thinking controls. A row or chat goes **read-only** only on a definitive mismatch, missing agent, or non-recoverable companion/validation failure (for example an outdated companion or an unsupported remote pane) — never because a backend or process check timed out.
+On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without automatic session-file discovery (unless started with `--session` or an optional session hook), exact dialog guards, native abort, or live model/thinking controls. A row or chat goes **read-only** only on a definitive mismatch, missing agent, or non-recoverable companion/validation failure (for example an outdated companion or an unsupported remote pane) — never because a backend or process check timed out.
 
 1. Make sure the companion is current ([below](#pi-input-companion)).
 2. Run `/reload` in Pi (or click **Reload** in the row's **⋯** sheet when idle), then reopen the agent from the Mux screen. An already-open chat stays in its previous mode.
