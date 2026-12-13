@@ -133,9 +133,12 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  * Shared guarded prompt delivery for TUI harnesses (Claude Code, Codex, Antigravity):
  *
  * (a) Pre-send draft / mode / popup check (all backends): reads the visible terminal screen with ANSI
- *     attributes preserved (`strip_ansi: false`) so dim placeholder suggestions are distinguished from
- *     real user drafts; refuses with `rejected` when a leftover draft, bash/shell mode, or open
- *     completion menu is visible. Unrecognisable or ambiguous unstyled boxes never block blindly.
+ *     attributes preserved (`strip_ansi: false`, e.g. `tmux capture-pane -p -e` / `rex capture --format=vt`,
+ *     tracking SGR state across lines) so dim placeholder suggestions are distinguished from real user
+ *     drafts; refuses with `rejected` when a leftover draft, bash/shell mode, or open completion menu is
+ *     visible. `herdr-core` `terminal.read` returns plain text without ANSI attributes, so unstyled
+ *     single-line text yields `unknown` (never blocking blindly on dynamic placeholders; multi-line drafts,
+ *     bash mode, and open menus are still rejected).
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
  *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
  *     `/command` prompts stay allowed.
@@ -146,13 +149,18 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     `written_not_submitted` when images were already pasted).
  * (d) Split paste -> verify -> guarded Enter (backends with `ansiScreenRead` + `guardedWrite` for
  *     non-steer prompts when the input box was recognised): writes text without Enter, settles, re-reads
- *     and verifies the input box holds the exact text (with strict attachment-only prefixes when images
- *     were pasted) and no completion popup or bash mode opened, then submits Enter via
- *     `pane.guarded_send_keys` pinned to the post-paste screen hash and foreground PID (marking the
- *     prompt submitted on `ok`). Refusals return `written_not_submitted` without pressing Enter. Steer
- *     and an unrecognised box on those backends still run (a), (b), and (c), then `agent.prompt`;
- *     non-ANSI backends such as `herdr-core` (`ansiScreenRead: false`, atomic `terminal.send`) use (a)
- *     and (b), then `agent.prompt` with `expected_pid`.
+ *     and verifies the input box holds the exact text (allowing only image attachment chips/paths as
+ *     prefixes after image paste, and allowing a bare `/command` slash menu only when the uniquely
+ *     highlighted row matches that exact command or its alias) with no other completion menu and no
+ *     bash/shell mode active, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste
+ *     screen hash and foreground PID (marking the prompt submitted on `ok`). When box chrome is recognised
+ *     on an unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
+ *     and submitted while real drafts fail with `written_not_submitted`. Any post-paste, post-attachment
+ *     fallback, or guarded-Enter refusal returns `written_not_submitted` without pressing Enter. Mid-turn
+ *     `steer` (which runs while the screen is actively streaming) and prompts with an unrecognised box run
+ *     (a), (b), and (c), then delegate to `agent.prompt`; non-ANSI backends such as `herdr-core`
+ *     (`ansiScreenRead: false`, atomic `terminal.send`) run (a) and (b), then `agent.prompt` with
+ *     `expected_pid`.
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,

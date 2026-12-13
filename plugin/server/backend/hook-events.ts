@@ -1,3 +1,16 @@
+/**
+ * Reader and 4-rule validator for optional lifecycle hook event files written by the managed hook
+ * script (`scripts/install-tmux-hooks.mjs --optional`).
+ *
+ * On-disk storage contract (enforced by the writer):
+ * - Each lifecycle event is written atomically as one immutable `0600` JSON file (no read-modify-write
+ *   on a shared file) inside `0700` directories `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/{tmux,hc,rex}-events/`.
+ * - Data minimization: only `PermissionRequest` may store `toolInput` (capped at 8 KiB, marked
+ *   `toolInputTruncated: true` when larger, and pruned immediately on resolution events); prompts,
+ *   tool outputs, errors, and assistant messages are never written.
+ * - Retention: files expire after 30 minutes (`HOOK_EVENT_TTL_MS`) and are capped by the writer at
+ *   24 per pane and 256 per directory.
+ */
 import { lstat, readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { HC_EVENTS_SUBDIR, REX_EVENTS_SUBDIR, TMUX_EVENTS_SUBDIR } from "../../shared/persisted-names.js";

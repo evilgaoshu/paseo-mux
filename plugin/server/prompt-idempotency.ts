@@ -59,6 +59,18 @@ function shouldCachePromptResult(result: PromptResult): boolean {
     (result.error.code === "written_not_submitted" || result.error.code === "delivery_uncertain");
 }
 
+/**
+ * Deduplicates incoming prompts by non-empty `clientMessageId` before admission checks run.
+ *
+ * Scope & retention:
+ * - Bounded FIFO cache (`MAX_PROMPT_RESULT_CACHE`, default 64 entries) valid only within one
+ *   in-memory session instance: never persisted across session reopen/restart, retained across
+ *   `freeze()`, and cleared on `close()`.
+ * - Settled cache hits re-emit `session.prompt_result` only (no extra `session.turn` or
+ *   `session.notice`) without touching the backend.
+ * - Concurrent duplicates arriving while the first attempt is admitting or delivering coalesce
+ *   onto the in-flight entry and receive the same `session.prompt_result`.
+ */
 export class PromptIdempotencyStore {
   private readonly maxResultCache: number;
   private readonly results = new Map<string, PromptRecord>();

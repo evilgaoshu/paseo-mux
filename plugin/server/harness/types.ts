@@ -338,15 +338,29 @@ export type InterruptResult =
   | { type: "fallback"; keys: readonly string[] }
   | { type: "rejected" | "uncertain"; message: string };
 /**
- * Delivery-safety classification for `ProviderError.code` on prompt failures:
- * - `"not_written"` — nothing was written to the terminal/agent; safe to resend.
+ * Delivery-safety classification for `ProviderError.code` on failed `session.prompt_result` events
+ * (always paired with a self-explanatory `message`):
+ * - `"not_written"` — nothing was written to the terminal/agent; safe to resend (pre-write
+ *   validation/state guards, `Unknown session`, pre-send input check rejection/freeze, definite
+ *   pre-write backend rejection).
  * - `"written_not_submitted"` — text or image paths were written into the terminal input box,
- *   but Enter was not sent; do not resend, submit or clear in the terminal.
+ *   but Enter was not sent; do not resend, submit or clear in the terminal (post-paste pre-Enter
+ *   guards, mixed image+text rejection after paste, `PromptDelivery` `"written_not_submitted"`).
  * - `"delivery_uncertain"` — bytes may have been written or submitted and delivery could not
- *   be confirmed; do not resend, check the terminal.
+ *   be confirmed; do not resend, check the terminal (steer `"uncertain"` or post-delivery throw,
+ *   `bindingLost` while pending after delivery started, uncertain auto turn failure).
  */
 export type PromptErrorCode = "not_written" | "written_not_submitted" | "delivery_uncertain";
 
+/**
+ * Outcome returned by `HarnessAdapter.submitPrompt`:
+ * - `"accepted"` — prompt was written and submitted to the agent.
+ * - `"rejected"` — nothing was written to the terminal; reserved turn is released and retries are safe.
+ * - `"written_not_submitted"` — text or attachments were written into the terminal input box, Enter
+ *   was refused, reserved turn is released, and the prompt must never be resent.
+ * - `"uncertain"` — bytes may have been written or submitted and delivery could not be confirmed;
+ *   never resend.
+ */
 export type PromptDelivery =
   | { type: "accepted" }
   | { type: "rejected"; message: string }

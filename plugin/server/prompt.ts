@@ -166,6 +166,12 @@ export class PromptController {
     }
   }
 
+  /**
+   * Admission gate before any bytes are written: verifies the session is `active` and `connected`,
+   * enforces delivery-mode rules (`auto` requires no running turn and an idle/done agent; `steer`
+   * requires adapter support and an active non-pending turn), revalidates the live binding, runs
+   * the adapter's pre-send input check (`checkPromptInput`), and reserves a turn in `TurnTracker`.
+   */
   private async admit(prompt: ProviderPrompt, progress: DeliveryProgress): Promise<void> {
     const session = this.session;
     const state = session.state;
