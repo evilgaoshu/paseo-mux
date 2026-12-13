@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import {
   computeAllowScope,
-  createTuiApprovalSupport,
   isOneTimeAllowOption,
   parseDialog,
+} from "../server/harness/tui-approval-dialog.js";
+import {
+  createTuiApprovalSupport,
   UNRECOGNIZED_BLIND_CARD_POLLS,
 } from "../server/harness/tui-approvals.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";

@@ -20,15 +20,15 @@ import {
   resolveClaudeHookSessionId,
 } from "../server/harness/claude/hook-approval-detail.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import {
-  createTuiApprovalSupport,
   formatHeadTailCommand,
   matchesHookCommandOnScreen,
-  parseDialog,
   sanitizeHookCommand,
   type HookApprovalDetailLookupResult,
   type TuiApprovalHookDetailSource,
-} from "../server/harness/tui-approvals.js";
+} from "../server/harness/tui-approval-hook.js";
+import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, HarnessAdapter, PendingApproval } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import {
