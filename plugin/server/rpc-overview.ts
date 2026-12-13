@@ -5,7 +5,7 @@ import type { BackendMode } from "../shared/settings.js";
 import { sessionRefOf } from "./binding.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeRexBinaryStatus } from "./cli-versions.js";
-import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
+import { buildDiagnostics, formatHookStatusComparisonSummary, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { disablePaseoUsagePolling } from "./paseo-usage-guard.js";
 import { processInstanceId } from "./backend/process-instance.js";
@@ -652,7 +652,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       }
     }
     const hookStatusComparison = deps.readHookStatusComparison?.() ?? undefined;
-    return buildDiagnostics({
+    const diagnostics = buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
       nodeVersion: process.version,
       piEnabled,
@@ -669,5 +669,13 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       agents,
       home: home(),
     });
+    if (diagnostics.hookStatusComparison) {
+      try {
+        deps.log?.(formatHookStatusComparisonSummary(diagnostics.hookStatusComparison));
+      } catch {
+        // Never allow a logger failure to break `mux.diagnostics`.
+      }
+    }
+    return diagnostics;
   });
 }

@@ -22,6 +22,121 @@ const MAX_SUBPROCESS_CMD_CHARS = 80;
 export const MAX_CLI_VERSION_CHARS = 120;
 const SAFE_AGENT_CLI_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
+const HOOK_DISAGREEMENT_CATEGORIES = [
+  "hookBlockedScreenIdle",
+  "hookWorkingScreenIdle",
+  "hookWorkingScreenBlocked",
+  "hookIdleScreenWorking",
+  "hookIdleScreenBlocked",
+  "other",
+] as const;
+
+const safeNonNegInt = (value: unknown): number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+
+/**
+ * Strict integer-only privacy allowlist for `hookStatusComparison`.
+ * Always recomputes `comparedSamples`, `agreementRateBps`, and `agreementRatePct` from sanitized
+ * `agreements` and `disagreements.total` (never trusting spoofed derived rates or floats), and clamps
+ * `totalObservations` to at least `agreements + noData + postApprovalRunning + disagreements.total`.
+ */
+export function sanitizeHookStatusComparison(
+  raw: HookStatusComparison | null | undefined,
+): HookStatusComparison | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rawKnown = raw.knownDivergences && typeof raw.knownDivergences === "object" ? raw.knownDivergences : undefined;
+  const rawDis = raw.disagreements && typeof raw.disagreements === "object" ? raw.disagreements : undefined;
+  const agreements = safeNonNegInt(raw.agreements);
+  const noData = safeNonNegInt(raw.noData);
+  const transientSkew = safeNonNegInt(raw.transientSkew);
+  const postApprovalRunning = safeNonNegInt(rawKnown?.postApprovalRunning);
+  const hookBlockedScreenIdle = safeNonNegInt(rawDis?.hookBlockedScreenIdle);
+  const hookWorkingScreenIdle = safeNonNegInt(rawDis?.hookWorkingScreenIdle);
+  const hookWorkingScreenBlocked = safeNonNegInt(rawDis?.hookWorkingScreenBlocked);
+  const hookIdleScreenWorking = safeNonNegInt(rawDis?.hookIdleScreenWorking);
+  const hookIdleScreenBlocked = safeNonNegInt(rawDis?.hookIdleScreenBlocked);
+  const other = safeNonNegInt(rawDis?.other);
+  const categorySum =
+    hookBlockedScreenIdle +
+    hookWorkingScreenIdle +
+    hookWorkingScreenBlocked +
+    hookIdleScreenWorking +
+    hookIdleScreenBlocked +
+    other;
+  const totalDisagreements = Math.max(safeNonNegInt(rawDis?.total), categorySum);
+  const comparedSamples = agreements + totalDisagreements;
+  const totalObservations = Math.max(
+    safeNonNegInt(raw.totalObservations),
+    agreements + noData + postApprovalRunning + totalDisagreements,
+  );
+  const agreementRateBps =
+    comparedSamples > 0
+      ? Number((BigInt(agreements) * 10_000n) / BigInt(comparedSamples))
+      : undefined;
+  const agreementRatePct =
+    comparedSamples > 0
+      ? Number((BigInt(agreements) * 100n) / BigInt(comparedSamples))
+      : undefined;
+  return {
+    totalObservations,
+    comparedSamples,
+    ...(agreementRateBps !== undefined ? { agreementRateBps } : {}),
+    ...(agreementRatePct !== undefined ? { agreementRatePct } : {}),
+    agreements,
+    noData,
+    transientSkew,
+    knownDivergences: {
+      postApprovalRunning,
+    },
+    disagreements: {
+      total: totalDisagreements,
+      hookBlockedScreenIdle,
+      hookWorkingScreenIdle,
+      hookWorkingScreenBlocked,
+      hookIdleScreenWorking,
+      hookIdleScreenBlocked,
+      other,
+    },
+  };
+}
+
+/**
+ * Formats a compact, single-line privacy-safe summary of `hookStatusComparison` suitable for
+ * `paseo plugin logs paseo-mux`. Sanitizes every field through the integer allowlist first.
+ */
+export function formatHookStatusComparisonSummary(comparison: HookStatusComparison): string {
+  const sanitized = sanitizeHookStatusComparison(comparison);
+  const agreements = sanitized?.agreements ?? 0;
+  const noData = sanitized?.noData ?? 0;
+  const transientSkew = sanitized?.transientSkew ?? 0;
+  const postApprovalRunning = sanitized?.knownDivergences.postApprovalRunning ?? 0;
+  const totalObservations = sanitized?.totalObservations ?? 0;
+  const comparedSamples = sanitized?.comparedSamples ?? 0;
+  const agreementRateBps = sanitized?.agreementRateBps;
+  const totalDisagreements = sanitized?.disagreements.total ?? 0;
+
+  let agreementText: string;
+  if (comparedSamples === 0 || agreementRateBps === undefined) {
+    agreementText = "n/a (0/0)";
+  } else {
+    const whole = Math.floor(agreementRateBps / 100);
+    const frac = String(agreementRateBps % 100).padStart(2, "0");
+    agreementText = `${whole}.${frac}% (${agreements}/${comparedSamples})`;
+  }
+
+  let disagreementText = String(totalDisagreements);
+  if (sanitized && totalDisagreements > 0) {
+    const nonZero = HOOK_DISAGREEMENT_CATEGORIES
+      .filter((key) => sanitized.disagreements[key] > 0)
+      .map((key) => `${key}=${sanitized.disagreements[key]}`);
+    if (nonZero.length > 0) {
+      disagreementText = `${totalDisagreements} (${nonZero.join(", ")})`;
+    }
+  }
+
+  return `[paseo-mux] hookStatusComparison: agreement=${agreementText} total=${totalObservations} noData=${noData} transientSkew=${transientSkew} postApprovalRunning=${postApprovalRunning} disagreements=${disagreementText}`;
+}
+
 export interface DiagnosticsInput {
   pluginVersion: string;
   nodeVersion?: string | null;
@@ -246,45 +361,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       : {}),
     ...(input.agentBaselines ? { agentBaselines: input.agentBaselines } : {}),
   });
-  const safeNonNegInt = (value: unknown): number =>
-    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
-  const hookStatusComparison: HookStatusComparison | undefined = (() => {
-    const raw = input.hookStatusComparison;
-    if (!raw || typeof raw !== "object") return undefined;
-    const rawKnown = raw.knownDivergences && typeof raw.knownDivergences === "object" ? raw.knownDivergences : undefined;
-    const rawDis = raw.disagreements && typeof raw.disagreements === "object" ? raw.disagreements : undefined;
-    const hookBlockedScreenIdle = safeNonNegInt(rawDis?.hookBlockedScreenIdle);
-    const hookWorkingScreenIdle = safeNonNegInt(rawDis?.hookWorkingScreenIdle);
-    const hookWorkingScreenBlocked = safeNonNegInt(rawDis?.hookWorkingScreenBlocked);
-    const hookIdleScreenWorking = safeNonNegInt(rawDis?.hookIdleScreenWorking);
-    const hookIdleScreenBlocked = safeNonNegInt(rawDis?.hookIdleScreenBlocked);
-    const other = safeNonNegInt(rawDis?.other);
-    const categorySum =
-      hookBlockedScreenIdle +
-      hookWorkingScreenIdle +
-      hookWorkingScreenBlocked +
-      hookIdleScreenWorking +
-      hookIdleScreenBlocked +
-      other;
-    const rawTotal = safeNonNegInt(rawDis?.total);
-    return {
-      agreements: safeNonNegInt(raw.agreements),
-      noData: safeNonNegInt(raw.noData),
-      transientSkew: safeNonNegInt(raw.transientSkew),
-      knownDivergences: {
-        postApprovalRunning: safeNonNegInt(rawKnown?.postApprovalRunning),
-      },
-      disagreements: {
-        total: Math.max(rawTotal, categorySum),
-        hookBlockedScreenIdle,
-        hookWorkingScreenIdle,
-        hookWorkingScreenBlocked,
-        hookIdleScreenWorking,
-        hookIdleScreenBlocked,
-        other,
-      },
-    };
-  })();
+  const hookStatusComparison = sanitizeHookStatusComparison(input.hookStatusComparison);
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
     ...(nodeVersion !== undefined ? { nodeVersion } : {}),

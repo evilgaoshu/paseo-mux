@@ -614,4 +614,146 @@ describe("buildHealthCheckReport", () => {
       },
     ]);
   });
+
+  it("appends hook-status-comparison configuration row with floored match rate and integer breakdown when present, and omits it when absent", () => {
+    const absent = buildHealthCheckReport(baseDiagnostics());
+    expect(absent.configuration.map((item) => item.id)).toEqual(["paseo-usage-polling"]);
+
+    // 197/200 -> 98.5% match, success tone, non-zero disagreement breakdown only
+    const highMatch = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusComparison: {
+          totalObservations: 215,
+          comparedSamples: 200,
+          agreementRateBps: 9850,
+          agreementRatePct: 98,
+          agreements: 197,
+          noData: 10,
+          transientSkew: 2,
+          knownDivergences: { postApprovalRunning: 3 },
+          disagreements: {
+            total: 3,
+            hookBlockedScreenIdle: 1,
+            hookWorkingScreenIdle: 2,
+            hookWorkingScreenBlocked: 0,
+            hookIdleScreenWorking: 0,
+            hookIdleScreenBlocked: 0,
+            other: 0,
+          },
+        },
+      }),
+    );
+    expect(highMatch.configuration).toHaveLength(2);
+    expect(highMatch.configuration[1]).toEqual({
+      id: "hook-status-comparison",
+      label: "Hook status comparison",
+      statusLabel: "98.5% match",
+      tone: "success",
+      detail:
+        "200 compared (197 agreed, 3 disagreed) · noData 10 · transientSkew 2 · postApprovalRunning 3 · disagreements: hookBlockedScreenIdle=1, hookWorkingScreenIdle=2",
+      action: null,
+    });
+
+    // 999/1000 floors to 99.9% match (never rounds up to 100% match); works even if older daemon omits optional derived fields
+    const nearPerfect = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusComparison: {
+          agreements: 999,
+          noData: 0,
+          transientSkew: 0,
+          knownDivergences: { postApprovalRunning: 0 },
+          disagreements: {
+            total: 1,
+            hookBlockedScreenIdle: 0,
+            hookWorkingScreenIdle: 0,
+            hookWorkingScreenBlocked: 0,
+            hookIdleScreenWorking: 0,
+            hookIdleScreenBlocked: 0,
+            other: 1,
+          },
+        },
+      }),
+    );
+    expect(nearPerfect.configuration[1]?.statusLabel).toBe("99.9% match");
+    expect(nearPerfect.configuration[1]?.tone).toBe("success");
+
+    // 1000/1000 -> 100% match
+    const perfect = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusComparison: {
+          agreements: 1000,
+          noData: 0,
+          transientSkew: 0,
+          knownDivergences: { postApprovalRunning: 0 },
+          disagreements: {
+            total: 0,
+            hookBlockedScreenIdle: 0,
+            hookWorkingScreenIdle: 0,
+            hookWorkingScreenBlocked: 0,
+            hookIdleScreenWorking: 0,
+            hookIdleScreenBlocked: 0,
+            other: 0,
+          },
+        },
+      }),
+    );
+    expect(perfect.configuration[1]?.statusLabel).toBe("100% match");
+    expect(perfect.configuration[1]?.tone).toBe("success");
+    expect(perfect.configuration[1]?.detail).not.toContain("disagreements:");
+
+    // Low match (2/4 -> 50% match) -> warning tone
+    const lowMatch = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusComparison: {
+          agreements: 2,
+          noData: 1,
+          transientSkew: 1,
+          knownDivergences: { postApprovalRunning: 1 },
+          disagreements: {
+            total: 2,
+            hookBlockedScreenIdle: 0,
+            hookWorkingScreenIdle: 1,
+            hookWorkingScreenBlocked: 0,
+            hookIdleScreenWorking: 0,
+            hookIdleScreenBlocked: 1,
+            other: 0,
+          },
+        },
+      }),
+    );
+    expect(lowMatch.configuration[1]?.statusLabel).toBe("50% match");
+    expect(lowMatch.configuration[1]?.tone).toBe("warning");
+    expect(lowMatch.configuration[1]?.detail).toContain("hookWorkingScreenIdle=1, hookIdleScreenBlocked=1");
+
+    // Zero compared samples -> "No compared samples" with muted tone
+    const noCompared = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusComparison: {
+          totalObservations: 5,
+          comparedSamples: 0,
+          agreements: 0,
+          noData: 5,
+          transientSkew: 0,
+          knownDivergences: { postApprovalRunning: 0 },
+          disagreements: {
+            total: 0,
+            hookBlockedScreenIdle: 0,
+            hookWorkingScreenIdle: 0,
+            hookWorkingScreenBlocked: 0,
+            hookIdleScreenWorking: 0,
+            hookIdleScreenBlocked: 0,
+            other: 0,
+          },
+        },
+      }),
+    );
+    expect(noCompared.configuration[1]).toEqual({
+      id: "hook-status-comparison",
+      label: "Hook status comparison",
+      statusLabel: "No compared samples",
+      tone: "muted",
+      detail: "0 compared · noData 5 · transientSkew 0 · postApprovalRunning 0",
+      action: null,
+    });
+  });
 });

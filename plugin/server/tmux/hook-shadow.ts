@@ -158,7 +158,20 @@ export class TmuxHookShadowTracker {
       this.disagreements.hookIdleScreenWorking +
       this.disagreements.hookIdleScreenBlocked +
       this.disagreements.other;
+    const comparedSamples = this.agreements + totalDisagreements;
+    const agreementRateBps =
+      comparedSamples > 0
+        ? Number((BigInt(this.agreements) * 10_000n) / BigInt(comparedSamples))
+        : undefined;
+    const agreementRatePct =
+      comparedSamples > 0
+        ? Number((BigInt(this.agreements) * 100n) / BigInt(comparedSamples))
+        : undefined;
     return {
+      totalObservations: this.totalObservations,
+      comparedSamples,
+      ...(agreementRateBps !== undefined ? { agreementRateBps } : {}),
+      ...(agreementRatePct !== undefined ? { agreementRatePct } : {}),
       agreements: this.agreements,
       noData: this.noData,
       transientSkew: this.transientSkew,

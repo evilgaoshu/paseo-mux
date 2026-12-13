@@ -60,3 +60,7 @@ export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";
 export const USAGE_GUARD_DISABLE_RPC_NAME = "mux.usage-guard.disable";
 /** Filename prefix for backups created before updating Paseo's `config.json`. */
 export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
+/** Host-scoped settings id registered with Paseo (`settings.mux-connection.*`). Changing it orphans saved user settings. */
+export const MUX_SETTINGS_ID = "mux-connection";
+/** Experimental setting key controlling hook-first status detection (defaults to `false`). */
+export const PREFER_HOOK_STATUS_SETTING_KEY = "preferHookStatus";

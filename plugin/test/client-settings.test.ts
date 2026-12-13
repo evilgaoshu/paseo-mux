@@ -211,6 +211,7 @@ beforeEach(() => {
       enablePi: true,
       compactTimeline: true,
       notificationsEnabled: true,
+      preferHookStatus: false,
       remoteHostAliases: {},
     },
     save: vi.fn(async () => true),
@@ -522,6 +523,81 @@ describe("MuxSettings Notifications toggle (Issue #194)", () => {
     expect(collectElements(afterToggle, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
     const applyAction = collectElements(afterToggle, (el) => el.type === "SettingsAction" && el.props?.label === "Apply paths")[0]!;
     expect(applyAction.props?.disabled).toBe(false);
+  });
+});
+
+describe("MuxSettings Experimental preferHookStatus toggle", () => {
+  it("renders Experimental section between Notifications and Pi companion / Diagnostics, defaults to false, saves updates, and rebases dirty path drafts", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    mockSettingsState.revision = "rev-1";
+    // Even if an older payload omits preferHookStatus, the switch must default to false.
+    const { preferHookStatus: _omitted, ...withoutPreferHookStatus } = mockSettingsState.values as Record<string, unknown>;
+    mockSettingsState.values = withoutPreferHookStatus;
+
+    const tree = await renderSettings();
+    const sectionTitles = collectElements(tree, (el) => el.type === "SettingsSection").map((el) => el.props?.title);
+    const notifIdx = sectionTitles.indexOf("Notifications");
+    const expIdx = sectionTitles.indexOf("Experimental");
+    const piIdx = sectionTitles.indexOf("Pi input companion");
+    const diagIdx = sectionTitles.indexOf("Diagnostics");
+    expect(notifIdx).toBeGreaterThanOrEqual(0);
+    expect(expIdx).toBe(notifIdx + 1);
+    expect(piIdx).toBeGreaterThan(expIdx);
+    expect(diagIdx).toBeGreaterThan(expIdx);
+
+    const section = collectElements(tree, (el) => el.type === "SettingsSection" && el.props?.title === "Experimental")[0]!;
+    const toggle = collectElements(
+      section,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Hook-first status detection (Experimental)",
+    )[0]!;
+    expect(toggle).toBeDefined();
+    expect(toggle.props?.value).toBe(false);
+    expect(toggle.props?.disabled).toBe(false);
+    const hint = String(toggle.props?.hint ?? "");
+    expect(hint).toContain("validated local lifecycle hook events");
+    expect(hint).toContain("screen detection");
+    expect(hint).toContain("optional hooks");
+
+    // Edit a path input so the draft is dirty before toggling preferHookStatus.
+    const hcInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
+    (hcInput.props!.onChangeText as (v: string) => void)("/draft.sock");
+
+    const dirtyTree = await renderSettings();
+    const dirtyToggle = collectElements(
+      dirtyTree,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Hook-first status detection (Experimental)",
+    )[0]!;
+
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-2";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (dirtyToggle.props!.onValueChange as (next: boolean) => Promise<void>)(true);
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ preferHookStatus: true }),
+      "rev-1",
+    );
+    expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+
+    // Dirty path draft rebased cleanly onto rev-2 without showing a stale conflict banner.
+    const afterToggle = await renderSettings();
+    expect(collectElements(afterToggle, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    const updatedToggle = collectElements(
+      afterToggle,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Hook-first status detection (Experimental)",
+    )[0]!;
+    expect(updatedToggle.props?.value).toBe(true);
+
+    // Disables while settings are saving.
+    mockSettingsState.saving = true;
+    const savingTree = await renderSettings();
+    const savingToggle = collectElements(
+      savingTree,
+      (el) => el.type === "SettingsSwitch" && el.props?.label === "Hook-first status detection (Experimental)",
+    )[0]!;
+    expect(savingToggle.props?.disabled).toBe(true);
   });
 });
 
@@ -1261,5 +1337,42 @@ describe("MuxSettings on-demand Health Check", () => {
     expect(fixedText).toContain("Restart the Paseo daemon");
     expect(fixedText).toContain("config.json.paseo-mux-backup-");
     expect(fixedText).toContain("Safe");
+  });
+
+  it("renders hookStatusComparison row inside Health Check CONFIGURATION when present", async () => {
+    mockRpcFn.mockResolvedValueOnce(
+      sampleDiagnostics({
+        hookStatusComparison: {
+          totalObservations: 215,
+          comparedSamples: 200,
+          agreementRateBps: 9850,
+          agreementRatePct: 98,
+          agreements: 197,
+          noData: 10,
+          transientSkew: 2,
+          knownDivergences: { postApprovalRunning: 3 },
+          disagreements: {
+            total: 3,
+            hookBlockedScreenIdle: 1,
+            hookWorkingScreenIdle: 2,
+            hookWorkingScreenBlocked: 0,
+            hookIdleScreenWorking: 0,
+            hookIdleScreenBlocked: 0,
+            other: 0,
+          },
+        },
+      }),
+    );
+    const initialTree = await renderSettings();
+    const runAction = collectElements(initialTree, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
+    await (runAction.props!.onPress as () => Promise<void>)();
+
+    const checkedTree = await renderSettings();
+    const diag = collectElements(checkedTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const txt = textContent(diag);
+    expect(txt).toContain("Hook status comparison");
+    expect(txt).toContain("98.5% match");
+    expect(txt).toContain("200 compared (197 agreed, 3 disagreed)");
+    expect(txt).toContain("hookBlockedScreenIdle=1, hookWorkingScreenIdle=2");
   });
 });

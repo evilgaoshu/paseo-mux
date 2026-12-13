@@ -153,6 +153,7 @@ export default function contribute(server: PluginServerContext) {
     tmuxClient: () => registry.getTmuxClient(),
     tmuxAttachArgs,
     readHookStatusComparison: () => registry.getHookStatusComparison(),
+    log: env.VITEST ? undefined : (message) => console.log(message),
     subscribeBackendInvalidation: (listener) => registry.onInvalidate(listener),
     subscribeSettingsChange: (listener) => registry.onSettingsChange(listener),
     subscribeOverviewDirty: (listener) => {
