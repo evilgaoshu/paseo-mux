@@ -119,13 +119,13 @@ export async function enrichLocalProcess(
   config: Pick<RexCoreConfig, "readProcArgv" | "readProcTty">,
   proc: PaneProcessInfo,
   procRaw: unknown,
-  options: { skipTty?: boolean } = {},
+  options: { skipTty?: boolean; skipArgv?: boolean } = {},
 ): Promise<void> {
   const fg = proc.foreground_processes[0];
   const rawObj = asRecord(procRaw);
   const fgRaw = asRecord(rawObj?.foreground) ?? asRecord(rawObj?.foreground_process);
   const hasExplicitMultiArgv = Array.isArray(fgRaw?.argv) && fgRaw.argv.length > 1;
-  const needArgv = Boolean(fg && !hasExplicitMultiArgv);
+  const needArgv = !options.skipArgv && Boolean(fg && !hasExplicitMultiArgv);
   const needTty = !options.skipTty && !proc.tty;
   if (!needArgv && !needTty) return;
 

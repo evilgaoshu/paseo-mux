@@ -560,8 +560,8 @@ export class RexClient implements PaneBackend {
     return this.snapshots.listTabs(options);
   }
 
-  listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
-    return this.snapshots.listPanes(options, fresh);
+  listPanes(options: RequestOptions = {}, fresh = false, paneId?: string): Promise<PaneListResult> {
+    return this.snapshots.listPanes(options, fresh, paneId);
   }
 
   /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
@@ -681,8 +681,8 @@ export class RexClient implements PaneBackend {
    * the overview cache. A remote host that cannot be reached throws instead of yielding an empty list: an outage must
    * surface as a disconnect, never as "agent unavailable".
    */
-  agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
-    return this.agents.agentList(options, terminalId);
+  agentList(options: RequestOptions = {}, terminalId?: string, paneOnly = false): Promise<AgentListResult> {
+    return this.agents.agentList(options, terminalId, paneOnly);
   }
 
   agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {

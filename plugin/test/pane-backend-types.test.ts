@@ -268,6 +268,10 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
     expect(b.listPanes).toHaveBeenCalledWith(opts, false);
     expect(await dispatchBackendRequest(b, "test", "pane.list", { fresh: true }, opts)).toEqual(SAMPLE_RESULTS["pane.list"]);
     expect(b.listPanes).toHaveBeenLastCalledWith(opts, true);
+    expect(await dispatchBackendRequest(b, "test", "pane.list", { fresh: true, pane_id: "tmux:%1" }, opts)).toEqual(
+      SAMPLE_RESULTS["pane.list"],
+    );
+    expect(b.listPanes).toHaveBeenLastCalledWith(opts, true, "tmux:%1");
 
     expect(await dispatchBackendRequest(b, "test", "pane.close", { pane_id: "tmux:%1" }, opts)).toEqual(
       SAMPLE_RESULTS["pane.close"],
@@ -324,6 +328,10 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
       SAMPLE_RESULTS["agent.list"],
     );
     expect(b.agentList).toHaveBeenCalledWith(opts, "tmux:%1");
+    expect(await dispatchBackendRequest(b, "test", "agent.list", { terminal_id: "tmux:%1", pane_only: true }, opts)).toEqual(
+      SAMPLE_RESULTS["agent.list"],
+    );
+    expect(b.agentList).toHaveBeenLastCalledWith(opts, "tmux:%1", true);
 
     expect(await dispatchBackendRequest(b, "test", "agent.get", { target: "tmux:%1" }, opts)).toEqual(
       SAMPLE_RESULTS["agent.get"],

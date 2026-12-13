@@ -458,7 +458,7 @@ export class HerdrCoreAgents {
     return mapped.agent;
   }
 
-  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+  async agentList(options: RequestOptions = {}, terminalId?: string, paneOnly = false): Promise<AgentListResult> {
     const addr = terminalId ? parseHcPaneId(terminalId) : null;
     if (addr) {
       const liveTerm = await this.fetchLiveTerminal(addr, options);
@@ -469,6 +469,7 @@ export class HerdrCoreAgents {
           throw new BackendError("unavailable", `Could not inspect foreground process for herdr-core terminal ${terminalId}`);
         }
       }
+      if (paneOnly) return { type: "agent_list", agents: [] };
     }
     const { agents } = await this.snapshots.buildSnapshot(options, Boolean(terminalId));
     return { type: "agent_list", agents };

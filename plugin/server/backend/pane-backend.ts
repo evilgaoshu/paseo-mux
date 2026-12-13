@@ -35,8 +35,8 @@ export interface BackendParams {
   "tab.list": { workspace_id?: string };
   "tab.create": { workspace_id?: string; cwd?: string; label?: string; focus?: boolean };
   "tab.close": { tab_id: string };
-  /** `backend` scopes listing to a single backend in the composite backend without fan-out or cross-backend dedup. `fresh`: bypass short-lived snapshot caches and list live. */
-  "pane.list": { workspace_id?: string; tab_id?: string; backend?: BackendKind; fresh?: boolean };
+  /** `backend` scopes listing to a single backend in the composite backend without fan-out or cross-backend dedup. `fresh`: bypass short-lived snapshot caches and list live. `pane_id`: narrow a live existence/mapping check to one pane instead of inspecting every pane on every host. */
+  "pane.list": { workspace_id?: string; tab_id?: string; pane_id?: string; backend?: BackendKind; fresh?: boolean };
   /** `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group matches this PID immediately before closing. */
   "pane.close": { pane_id: string; expected_pid?: number };
   /** `cached`: an overview read that may be served from a backend's short-lived cache; otherwise read live. */
@@ -92,7 +92,8 @@ export interface BackendParams {
    * Enforced before writing by herdr-core, Rex, and tmux; backends without it must reject (`invalid_params`) rather than ignore it.
    */
   "pane.send_text": { pane_id: string; text: string; bracketed?: boolean; expected_pid?: number };
-  "agent.list": { terminal_id?: string };
+  /** `terminal_id`: live validation of one pane (may fall back to full host for moved-session recovery unless `pane_only: true`). */
+  "agent.list": { terminal_id?: string; pane_only?: boolean };
   "agent.get": { target: string };
   "agent.rename": { target: string; name: string | null };
   "agent.start": {
@@ -263,7 +264,7 @@ export interface PaneBackend {
   listTabs(options?: RequestOptions): Promise<TabListResult>;
   createTab(params: { workspaceId?: string; cwd?: string; label?: string }, options?: RequestOptions): Promise<TabCreatedResult>;
   closeTab(tabId: string, options?: RequestOptions): Promise<OkResult>;
-  listPanes(options?: RequestOptions, fresh?: boolean): Promise<PaneListResult>;
+  listPanes(options?: RequestOptions, fresh?: boolean, paneId?: string): Promise<PaneListResult>;
   /** Optional: backends without a pane-close primitive reject `pane.close` as unknown. */
   closePane?(paneId: string, options?: ClosePaneOptions): Promise<OkResult>;
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
@@ -279,8 +280,8 @@ export interface PaneBackend {
     options?: GuardedSendKeysOptions,
   ): Promise<GuardedSendKeysResult>;
   sendText(paneId: string, text: string, options?: SendTextOptions, bracketed?: boolean): Promise<OkResult>;
-  /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly. */
-  agentList(options?: RequestOptions, terminalId?: string): Promise<AgentListResult>;
+  /** `terminalId`: a session validating its bound pane; a backend may read that pane's host live and strictly. `paneOnly`: skip full-host fallback when the target pane has no agent. */
+  agentList(options?: RequestOptions, terminalId?: string, paneOnly?: boolean): Promise<AgentListResult>;
   agentGet(target: string, options?: RequestOptions): Promise<AgentInfoResult>;
   renameAgent(target: string, name: string | null, options?: RequestOptions): Promise<AgentInfoResult>;
   startAgent(params: StartAgentParams, options?: RequestOptions): Promise<AgentStartedResult>;
@@ -325,8 +326,12 @@ export function dispatchBackendRequest<M extends BackendMethod>(
         );
       case "tab.close":
         return backend.closeTab(String(raw.tab_id ?? ""), options);
-      case "pane.list":
-        return backend.listPanes(options, raw.fresh === true);
+      case "pane.list": {
+        const paneId = str(raw.pane_id);
+        return paneId !== undefined
+          ? backend.listPanes(options, raw.fresh === true, paneId)
+          : backend.listPanes(options, raw.fresh === true);
+      }
       case "pane.close": {
         if (!backend.closePane) break;
         let expectedPid: number | undefined;
@@ -448,7 +453,9 @@ export function dispatchBackendRequest<M extends BackendMethod>(
         );
       }
       case "agent.list":
-        return backend.agentList(options, str(raw.terminal_id));
+        return raw.pane_only === true
+          ? backend.agentList(options, str(raw.terminal_id), true)
+          : backend.agentList(options, str(raw.terminal_id));
       case "agent.get":
         return backend.agentGet(String(raw.target ?? ""), options);
       case "agent.rename":

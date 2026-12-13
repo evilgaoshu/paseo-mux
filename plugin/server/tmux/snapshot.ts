@@ -198,6 +198,27 @@ export class TmuxSnapshotStore {
     return undefined;
   }
 
+  /**
+   * Live single-pane agent inspection for `agent.list({ terminal_id, pane_only: true })`: inspects only
+   * `rawPaneId` without running `capture-pane` on unrelated panes. Throws `unavailable` when live foreground
+   * inspection fails for a non-dead pane, matching `TmuxClient.agentList`.
+   */
+  async getPaneAgent(rawPaneId: string, options: RequestOptions = {}): Promise<AgentInfo | null> {
+    if (this.scope?.disposed || options.signal?.aborted) {
+      throw this.abortError(options.signal);
+    }
+    const rawPanes = await safeRawListPanes(this.execTmux, options);
+    const raw = rawPanes.find((p) => p.id === rawPaneId);
+    if (!raw) return null;
+    const probes = this.getProbes();
+    const inspected = await this.inspectPane(raw, probes, options, false);
+    if (inspected.proc.foreground_unknown && !raw.paneDead) {
+      throw new BackendError("unavailable", `Could not inspect foreground process for tmux pane ${toTmuxPaneId(raw.id)}`);
+    }
+    const enriched = await this.enrichPane(inspected, probes, options);
+    return this.buildPane(enriched).agent;
+  }
+
   private async inspectPane(
     raw: RawTmuxPane,
     probes: AgentProbeTable,

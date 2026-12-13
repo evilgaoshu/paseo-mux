@@ -390,15 +390,22 @@ export class TmuxClient implements PaneBackend {
     return this.layout.closeTab(tabId, options);
   }
 
-  listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
-    return this.layout.listPanes(options, fresh);
+  listPanes(options: RequestOptions = {}, fresh = false, paneId?: string): Promise<PaneListResult> {
+    return this.layout.listPanes(options, fresh, paneId);
   }
 
   closePane(paneId: string, options: ClosePaneOptions = {}): Promise<{ type: "ok" }> {
     return this.layout.closePane(paneId, options);
   }
 
-  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+  async agentList(options: RequestOptions = {}, terminalId?: string, paneOnly = false): Promise<AgentListResult> {
+    if (paneOnly && terminalId) {
+      const rawTarget = parseTmuxPaneId(terminalId);
+      if (rawTarget) {
+        const agent = await this.snapshots.getPaneAgent(rawTarget, options);
+        return { type: "agent_list", agents: agent ? [agent] : [] };
+      }
+    }
     const snap = await this.snapshots.get(options, Boolean(terminalId));
     if (terminalId) {
       const rawTarget = parseTmuxPaneId(terminalId);

@@ -151,10 +151,35 @@ export class RexInspector {
         unsupportedReason: "Rex remote process API does not expose a process start-time or instance identity",
       });
     }
-    const { process_info: proc } = await this.paneProcessInfo(paneId, options, cached);
+    if (cached) {
+      const snap = this.snapshots.cachedHostSnapshotForOverview(null);
+      if (snap) {
+        const hit = snap.processByPaneId.get(paneId);
+        if (hit) {
+          const pid = hit.foreground_process_group_id ?? hit.shell_pid ?? null;
+          return buildLocalProcessIdentity({
+            pid,
+            tty: hit.tty ?? null,
+            cached: true,
+            readProcessInstanceId: this.config.readProcessInstanceId,
+          });
+        }
+      }
+    }
+    const block = await this.resolveBlockTarget(paneId, options, !cached);
+    const procRes = await blockCallJsonResult(this.transport, block.host, block.sessionId, block.id, "process", options);
+    if (procRes.status === "not_found") {
+      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    }
+    if (procRes.status === "failed") {
+      throw procRes.error;
+    }
+    const procRaw = procRes.status === "ok" ? procRes.value : null;
+    const proc = parseProcessPayload(toRexPaneId(block.id, block.host), procRaw, null);
     if (!cached && proc.foreground_unknown) {
       throw new BackendError("unavailable", `Could not verify foreground process identity for Rex pane ${paneId}`);
     }
+    await enrichLocalProcess(this.config, proc, procRaw, { skipArgv: true });
     const pid = proc.foreground_process_group_id ?? (cached ? proc.shell_pid : null) ?? null;
     return buildLocalProcessIdentity({
       pid,
@@ -245,11 +270,11 @@ export class RexInspector {
     return parseRexSizePayload(raw);
   }
 
-  /** Live, uncached foreground process group check performed immediately before guarded text writes. */
-  async inspectLiveForegroundPid(
+  /** Live, uncached foreground process payload check (`block call process` only, without `program_status` or `ps` argv scan). */
+  async inspectLiveForegroundProcess(
     block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
     options: RequestOptions,
-  ): Promise<number | null> {
+  ): Promise<PaneProcessInfo> {
     const paneId = toRexPaneId(block.id, block.host);
     const procRes = await blockCallJsonResult(this.transport, block.host, block.sessionId, block.id, "process", options);
     if (procRes.status === "not_found") {
@@ -258,8 +283,15 @@ export class RexInspector {
     if (procRes.status === "failed") {
       throw procRes.error;
     }
-    const procRaw = procRes.status === "ok" ? procRes.value : null;
-    const proc = parseProcessPayload(paneId, procRaw, null);
+    return parseProcessPayload(paneId, procRes.status === "ok" ? procRes.value : null, null);
+  }
+
+  /** Live, uncached foreground process group check performed immediately before guarded text writes. */
+  async inspectLiveForegroundPid(
+    block: Pick<RawRexBlock, "host" | "sessionId" | "id">,
+    options: RequestOptions,
+  ): Promise<number | null> {
+    const proc = await this.inspectLiveForegroundProcess(block, options);
     return proc.foreground_process_group_id ?? null;
   }
 
@@ -304,6 +336,8 @@ export class RexInspector {
         const hit = cached.blocks.find((b) => b.id === target.id);
         if (hit) return hit;
       }
+      const known = this.snapshots.knownBlockTarget(toRexPaneId(target.id, target.host), target.host);
+      if (known) return known;
     }
     const blocks = await this.snapshots.rawListBlocksFor(target.host, options, { throwOnRemoteError: fresh });
     const match = blocks.find((b) => b.id === target.id);
