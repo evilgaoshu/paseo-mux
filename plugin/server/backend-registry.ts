@@ -7,8 +7,11 @@ import { createCompositeBackend, type CompositeBackendClient, type PaneBackendCl
 import { mergeHookStatusResolutionStats } from "./backend/hook-status.js";
 import { BackendError, ClientRetiredError } from "./backend/types.js";
 import { createHerdrCoreClient } from "./herdr-core/client.js";
+import { createLogger } from "./log.js";
 import { createRexClient } from "./rex/client.js";
 import { createTmuxClient } from "./tmux/client.js";
+
+const log = createLogger("hook-status");
 
 /** Default debounce window (ms) for coalescing rapid `settings.subscribe()` bursts before retiring clients. */
 export const DEFAULT_SETTINGS_RECONCILE_DEBOUNCE_MS = 100;
@@ -126,6 +129,7 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_SETTINGS_RECONCILE_DEBOUNCE_MS);
 
   let preferHookStatus = false;
+  let initializedPreferHookStatus = false;
   const runtimeOptions: BackendClientRuntimeOptions = {
     preferHookStatus: () => preferHookStatus,
   };
@@ -242,9 +246,25 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     const settingsChanged = lastSettingsKey !== null && lastSettingsKey !== nextSettingsKey;
     lastSettingsKey = nextSettingsKey;
     const nextPreferHookStatus = values.preferHookStatus === true;
+    const prevPreferHookStatus = preferHookStatus;
     const preferHookStatusChanged = nextPreferHookStatus !== preferHookStatus;
     preferHookStatus = nextPreferHookStatus;
     const nextConfig = normalizeBackendConfig(values);
+    if (!initializedPreferHookStatus) {
+      initializedPreferHookStatus = true;
+      log.info("prefer_hook_status_config", {
+        phase: "startup",
+        enabled: preferHookStatus,
+        backendMode: nextConfig.mode,
+      });
+    } else if (preferHookStatusChanged) {
+      log.info("prefer_hook_status_config", {
+        phase: "changed",
+        previous: prevPreferHookStatus,
+        enabled: preferHookStatus,
+        backendMode: nextConfig.mode,
+      });
+    }
     const useHerdrCore = nextConfig.mode === "auto" || nextConfig.mode === "herdr-core";
     const useRex = nextConfig.mode === "auto" || nextConfig.mode === "rex";
     const useTmux = nextConfig.mode === "auto" || nextConfig.mode === "tmux";
@@ -288,9 +308,17 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     }
 
     if (preferHookStatusChanged) {
+      let invalidatedClients = 0;
       for (const entry of [activeHc, activeRex, activeTmux, ...retiredPinned]) {
-        entry?.client.invalidateSnapshots?.();
+        if (entry?.client.invalidateSnapshots) {
+          entry.client.invalidateSnapshots();
+          invalidatedClients += 1;
+        }
       }
+      log.info("prefer_hook_status_invalidated", {
+        enabled: preferHookStatus,
+        invalidatedClients,
+      });
     }
 
     if (invalidated) {

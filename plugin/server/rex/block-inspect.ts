@@ -1,5 +1,6 @@
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import {
+  observeHookStatusDecision,
   readLocalPaneHookStatusDetailed,
   resolveHookFirstStatusWithOutcome,
   UNKNOWN_HOOK_STATUS,
@@ -104,13 +105,30 @@ export function buildInspectedBlock(
   let status: AgentStatus = fallbackStatus;
   let hookOverrode = false;
   if (agentKind !== null && config.preferHookStatus()) {
+    const hookDecisionCtx = {
+      paneId,
+      backend: "rex" as const,
+      agent: agentKind,
+      fallbackSource: "osc" as const,
+    };
     if (block.host !== null) {
       config.hookResolution.recordFallback("remotePane");
+      observeHookStatusDecision(
+        hookDecisionCtx,
+        { status: fallbackStatus, source: "fallback", fallbackReason: "remotePane" },
+        fallbackStatus,
+      );
     } else if (state.stale) {
       config.hookResolution.recordFallback("stalePane");
+      observeHookStatusDecision(
+        hookDecisionCtx,
+        { status: fallbackStatus, source: "fallback", fallbackReason: "stalePane" },
+        fallbackStatus,
+      );
     } else if (hookResult) {
       const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult);
       config.hookResolution.recordOutcome(outcome);
+      observeHookStatusDecision(hookDecisionCtx, outcome, fallbackStatus, hookResult.hook);
       status = outcome.status;
       hookOverrode = outcome.source === "hook" && status !== fallbackStatus;
     }

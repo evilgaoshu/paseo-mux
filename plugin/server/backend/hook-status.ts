@@ -6,6 +6,8 @@ import {
   type HookStatusResolution,
 } from "../../shared/observability.js";
 import { remoteHostOf } from "../../shared/remote.js";
+import { createLogger, extractErrorCode, safeFileName } from "../log.js";
+import { observability } from "../observability.js";
 import { extractAgentRootPid } from "./blocking-subprocess-tree.js";
 import {
   deriveHookStatus,
@@ -18,6 +20,108 @@ import {
 } from "./hook-events.js";
 import { liveForegroundPids } from "./hook-store.js";
 import type { AgentStatus, PaneProcessInfo } from "./protocol.js";
+
+const log = createLogger("hook-status");
+const HOOK_DECISION_RATE_WINDOW_MS = 60_000;
+const MAX_TRACKED_PANES = 512;
+
+export interface HookFirstDecisionContext {
+  paneId: string;
+  backend: "tmux" | "herdr-core" | "rex";
+  agent?: string | null;
+  fallbackSource: "screen" | "osc";
+}
+
+const WARN_FALLBACK_REASONS: ReadonlySet<HookStatusFallbackReason> = new Set<HookStatusFallbackReason>([
+  "parseOrReadError",
+  "timeout",
+  "fallbackBlockedGuard",
+  "foregroundUnknown",
+  "sessionMismatch",
+  "ancestorsMismatch",
+  "processStartMismatch",
+  "idOrAgentMismatch",
+]);
+
+const lastDecisionSigByPane = new Map<string, string>();
+
+function setBoundedDecisionSig(paneId: string, sig: string): void {
+  if (lastDecisionSigByPane.has(paneId)) {
+    lastDecisionSigByPane.delete(paneId);
+  } else if (lastDecisionSigByPane.size >= MAX_TRACKED_PANES) {
+    const oldest = lastDecisionSigByPane.keys().next().value;
+    if (oldest !== undefined) lastDecisionSigByPane.delete(oldest);
+  }
+  lastDecisionSigByPane.set(paneId, sig);
+}
+
+/** Reset per-pane hook-status transition cache (intended for unit tests). */
+export function resetHookStatusObservabilityForTests(): void {
+  lastDecisionSigByPane.clear();
+}
+
+/**
+ * Record and transition-log a hook-first status decision (`hook_applied` vs `hook_fallback`) using the
+ * canonical outcome produced by `resolveHookFirstStatusWithOutcome` (or an explicit skipped-pane fallback).
+ */
+export function observeHookStatusDecision(
+  context: HookFirstDecisionContext,
+  outcome: HookStatusResolutionOutcome,
+  fallbackStatus: AgentStatus,
+  hook?: HookDerivedStatus | null,
+): void {
+  if (outcome.source === "hook") {
+    observability.recordHookStatusApplied();
+    const eventKind = hook?.latestEvent ?? "none";
+    const sig = `applied:${outcome.status}:${fallbackStatus}:${eventKind}`;
+    if (lastDecisionSigByPane.get(context.paneId) !== sig) {
+      setBoundedDecisionSig(context.paneId, sig);
+      log.info(
+        "hook_applied",
+        {
+          paneId: context.paneId,
+          backend: context.backend,
+          ...(context.agent ? { agent: context.agent } : {}),
+          hookStatus: outcome.status,
+          fallbackStatus,
+          fallbackSource: context.fallbackSource,
+          eventKind,
+        },
+        {
+          key: `decision:${context.paneId}:applied`,
+          windowMs: HOOK_DECISION_RATE_WINDOW_MS,
+          maxInWindow: 5,
+        },
+      );
+    }
+    return;
+  }
+
+  const reason: HookStatusFallbackReason = outcome.fallbackReason ?? "noEvents";
+  observability.recordHookStatusFallback(reason);
+  const sig = `fallback:${reason}:${outcome.status}`;
+  if (lastDecisionSigByPane.get(context.paneId) !== sig) {
+    setBoundedDecisionSig(context.paneId, sig);
+    const fields = {
+      paneId: context.paneId,
+      backend: context.backend,
+      ...(context.agent ? { agent: context.agent } : {}),
+      reason,
+      fallbackStatus: outcome.status,
+      fallbackSource: context.fallbackSource,
+    };
+    const rateLimit = {
+      key: `decision:${context.paneId}:fallback:${reason}`,
+      windowMs: HOOK_DECISION_RATE_WINDOW_MS,
+      maxInWindow: 3,
+    };
+    if (WARN_FALLBACK_REASONS.has(reason)) {
+      log.warn("hook_fallback", fields, rateLimit);
+    } else {
+      log.info("hook_fallback", fields, rateLimit);
+    }
+  }
+}
 
 /** Default bounded read timeout (ms) for hook-first status reads so slow or wedged disk I/O never stalls snapshots. */
 export const DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS = 500;
@@ -111,10 +215,35 @@ export async function listHookEventFilesBoundedDetailed(
   timeoutMs: number = DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS,
   listFn: (dir: string) => Promise<HookEventListingResult> = listHookEventFilesDetailed,
 ): Promise<HookEventDirListing> {
+  const dir = safeFileName(eventsDir);
+  let settled = false;
   let readPromise: Promise<HookEventDirListing>;
   try {
-    readPromise = listFn(eventsDir).catch((): HookEventDirListing => ({ ok: false, reason: "parseOrReadError" }));
-  } catch {
+    readPromise = listFn(eventsDir).then(
+      (res) => {
+        settled = true;
+        return res;
+      },
+      (err): HookEventDirListing => {
+        settled = true;
+        const errorCode = extractErrorCode(err);
+        observability.recordHookValidationRejection("read_failed");
+        log.warn(
+          "hook_events_list_failed",
+          { dir, errorCode },
+          { key: `list_failed:${dir}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+        );
+        return { ok: false, reason: "parseOrReadError" };
+      },
+    );
+  } catch (err) {
+    const errorCode = extractErrorCode(err);
+    observability.recordHookValidationRejection("read_failed");
+    log.warn(
+      "hook_events_list_failed",
+      { dir, errorCode },
+      { key: `list_failed:${dir}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+    );
     return { ok: false, reason: "parseOrReadError" };
   }
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -125,7 +254,18 @@ export async function listHookEventFilesBoundedDetailed(
     return await Promise.race([
       readPromise,
       new Promise<HookEventDirListing>((resolve) => {
-        timer = setTimeout(() => resolve({ ok: false, reason: "timeout" }), timeoutMs);
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            observability.recordHookValidationRejection("timeout");
+            log.warn(
+              "hook_events_list_timeout",
+              { dir, timeoutMs },
+              { key: `list_timeout:${dir}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+            );
+          }
+          resolve({ ok: false, reason: "timeout" });
+        }, timeoutMs);
         timer.unref?.();
       }),
     ]);
@@ -145,10 +285,35 @@ export async function listHookEventFilesBounded(
   timeoutMs: number = DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS,
   listFn: (dir: string) => Promise<string[]> = listHookEventFiles,
 ): Promise<string[]> {
+  const dir = safeFileName(eventsDir);
+  let settled = false;
   let readPromise: Promise<string[]>;
   try {
-    readPromise = listFn(eventsDir).catch(() => []);
-  } catch {
+    readPromise = listFn(eventsDir).then(
+      (entries) => {
+        settled = true;
+        return entries;
+      },
+      (err) => {
+        settled = true;
+        const errorCode = extractErrorCode(err);
+        observability.recordHookValidationRejection("read_failed");
+        log.warn(
+          "hook_events_list_failed",
+          { dir, errorCode },
+          { key: `list_failed:${dir}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+        );
+        return [];
+      },
+    );
+  } catch (err) {
+    const errorCode = extractErrorCode(err);
+    observability.recordHookValidationRejection("read_failed");
+    log.warn(
+      "hook_events_list_failed",
+      { dir, errorCode },
+      { key: `list_failed:${dir}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+    );
     return [];
   }
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -159,7 +324,18 @@ export async function listHookEventFilesBounded(
     return await Promise.race([
       readPromise,
       new Promise<string[]>((resolve) => {
-        timer = setTimeout(() => resolve([]), timeoutMs);
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            observability.recordHookValidationRejection("timeout");
+            log.warn(
+              "hook_events_list_timeout",
+              { dir, timeoutMs },
+              { key: `list_timeout:${dir}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+            );
+          }
+          resolve([]);
+        }, timeoutMs);
         timer.unref?.();
       }),
     ]);
@@ -248,6 +424,7 @@ export async function readLocalPaneHookStatusDetailed(
   const eventsDir = params.eventsDir || target.eventsDir;
   const dirEntries = params.dirListing?.ok ? params.dirListing.entries : params.dirEntries;
 
+  let settled = false;
   let readPromise: Promise<HookStatusReadResult>;
   try {
     readPromise = readValidatedHookEventsDetailed({
@@ -265,8 +442,10 @@ export async function readLocalPaneHookStatusDetailed(
       now: params.now,
       ttlMs: params.ttlMs,
       pruneStaleFiles: params.pruneStaleFiles,
+      paneId: params.paneId,
     })
       .then((res): HookStatusReadResult => {
+        settled = true;
         if (res.events.length === 0) {
           return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: res.emptyReason ?? "noEvents" };
         }
@@ -276,8 +455,25 @@ export async function readLocalPaneHookStatusDetailed(
         }
         return { hook, fallbackReason: null };
       })
-      .catch((): HookStatusReadResult => ({ hook: UNKNOWN_HOOK_STATUS, fallbackReason: "parseOrReadError" }));
-  } catch {
+      .catch((err): HookStatusReadResult => {
+        if (!settled) {
+          settled = true;
+          const errorCode = extractErrorCode(err);
+          log.warn(
+            "hook_status_read_failed",
+            { paneId: params.paneId, agent: params.expectedAgent, errorCode },
+            { key: `read_err:${params.paneId}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+          );
+        }
+        return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "parseOrReadError" };
+      });
+  } catch (err) {
+    const errorCode = extractErrorCode(err);
+    log.warn(
+      "hook_status_read_failed",
+      { paneId: params.paneId, agent: params.expectedAgent, errorCode },
+      { key: `read_err:${params.paneId}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+    );
     return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "parseOrReadError" };
   }
 
@@ -291,7 +487,17 @@ export async function readLocalPaneHookStatusDetailed(
     return await Promise.race([
       readPromise,
       new Promise<HookStatusReadResult>((resolve) => {
-        timer = setTimeout(() => resolve({ hook: UNKNOWN_HOOK_STATUS, fallbackReason: "timeout" }), timeoutMs);
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            log.warn(
+              "hook_status_read_timeout",
+              { paneId: params.paneId, agent: params.expectedAgent, timeoutMs },
+              { key: `read_timeout:${params.paneId}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
+            );
+          }
+          resolve({ hook: UNKNOWN_HOOK_STATUS, fallbackReason: "timeout" });
+        }, timeoutMs);
         timer.unref?.();
       }),
     ]);

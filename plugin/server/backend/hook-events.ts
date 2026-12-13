@@ -15,8 +15,27 @@ import { lstat, readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { HC_EVENTS_SUBDIR, REX_EVENTS_SUBDIR, TMUX_EVENTS_SUBDIR } from "../../shared/persisted-names.js";
 import { remoteHostOf } from "../../shared/remote.js";
+import { createLogger, extractErrorCode, safeFileName } from "../log.js";
+import { observability } from "../observability.js";
 import { resolveHookStateDir, type HookStoreHostOptions, type ResolveHookStateDirParams } from "./hook-store.js";
 import { readLocalProcessStartTimeMs } from "./process-start-time.js";
+
+const log = createLogger("hook-status");
+const HOOK_EVENT_REJECT_RATE_WINDOW_MS = 60_000;
+
+export type HookEventRejectionReason =
+  | "symlink_or_unsafe"
+  | "oversized"
+  | "parse_error"
+  | "expired_ttl"
+  | "future_skew"
+  | "pane_mismatch"
+  | "agent_mismatch"
+  | "session_mismatch"
+  | "pid_ancestry_mismatch"
+  | "predates_process_start"
+  | "process_start_unknown"
+  | "read_failed";
 
 /** Default TTL (30 minutes) after which hook lifecycle event files are treated as expired and pruned. */
 export const HOOK_EVENT_TTL_MS = 30 * 60 * 1000;
@@ -127,6 +146,8 @@ export interface ReadHookEventsOptions {
   ttlMs?: number;
   /** When true (default), best-effort unlink expired files and superseded `PermissionRequest` files. */
   pruneStaleFiles?: boolean;
+  /** Optional namespaced pane ID for structured rejection logging (defaults to `<idField>:<expectedId>`). */
+  paneId?: string;
 }
 
 /** Resolved local backend hook events directory and record identity fields for one local pane. */
@@ -221,10 +242,17 @@ export async function listHookEventFilesDetailed(eventsDir: string): Promise<Hoo
   try {
     return { ok: true, entries: await readdir(eventsDir) };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === "ENOENT") {
+    const errorCode = extractErrorCode(error);
+    if (errorCode === "ENOENT") {
       return { ok: false, reason: "noEvents" };
     }
+    observability.recordHookValidationRejection("read_failed");
+    const dir = safeFileName(eventsDir);
+    log.warn(
+      "hook_events_dir_read_failed",
+      { dir, errorCode },
+      { key: `dir_read_failed:${dir}:${errorCode}`, windowMs: HOOK_EVENT_REJECT_RATE_WINDOW_MS, maxInWindow: 1 },
+    );
     return { ok: false, reason: "parseOrReadError" };
   }
 }
@@ -319,6 +347,28 @@ export async function readValidatedHookEventsDetailed(
   const prune = opts.pruneStaleFiles !== false;
   const readStartTime = opts.readProcessStartTimeMs ?? readLocalProcessStartTimeMs;
 
+  const paneKey = opts.paneId || `${opts.idField}:${opts.expectedId}`;
+  const recordRejection = (reason: HookEventRejectionReason, fileName: string, errorCode?: string): void => {
+    observability.recordHookValidationRejection(reason);
+    const fields = {
+      paneId: paneKey,
+      agent: opts.expectedAgent,
+      reason,
+      file: safeFileName(fileName),
+      ...(errorCode ? { errorCode } : {}),
+    };
+    const rateLimit = {
+      key: `reject:${paneKey}:${reason}`,
+      windowMs: HOOK_EVENT_REJECT_RATE_WINDOW_MS,
+      maxInWindow: 1,
+    };
+    if (reason === "expired_ttl") {
+      log.debug("hook_event_rejected", fields, rateLimit);
+    } else {
+      log.warn("hook_event_rejected", fields, rateLimit);
+    }
+  };
+
   let primaryRejection: { fileTs: number; reason: HookEventsEmptyReason } | null = null;
   const noteRejection = (fileTs: number, reason: HookEventsEmptyReason): void => {
     if (
@@ -340,6 +390,7 @@ export async function readValidatedHookEventsDetailed(
     const fullPath = join(opts.eventsDir, name);
     if (nowMs - fileTs > ttlMs) {
       noteRejection(fileTs, "expired");
+      recordRejection("expired_ttl", name);
       if (prune) void safeUnlinkRegular(fullPath);
       continue;
     }
@@ -361,116 +412,158 @@ export async function readValidatedHookEventsDetailed(
 
   const valid: HookEventRecord[] = [];
   for (const cand of candidates) {
+    let text: string;
     try {
       const stat = await lstat(cand.fullPath);
-      if (!stat.isFile() || stat.size > MAX_HOOK_EVENT_FILE_BYTES) {
+      if (!stat.isFile()) {
         noteRejection(cand.fileTs, "parseOrReadError");
+        recordRejection("symlink_or_unsafe", cand.name);
         continue;
       }
-      const raw = JSON.parse(await readFile(cand.fullPath, "utf8")) as unknown;
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      if (stat.size > MAX_HOOK_EVENT_FILE_BYTES) {
         noteRejection(cand.fileTs, "parseOrReadError");
+        recordRejection("oversized", cand.name);
         continue;
       }
-      const rec = raw as Record<string, unknown>;
-
-      if (rec.v !== 1) {
-        noteRejection(cand.fileTs, "parseOrReadError");
-        continue;
-      }
-      if (rec[opts.idField] !== opts.expectedId) {
-        noteRejection(cand.fileTs, "idOrAgentMismatch");
-        continue;
-      }
-      if (rec.agent !== opts.expectedAgent) {
-        noteRejection(cand.fileTs, "idOrAgentMismatch");
-        continue;
-      }
-      if (typeof rec.event !== "string" || !HOOK_LIFECYCLE_EVENTS.has(rec.event)) {
-        noteRejection(cand.fileTs, "parseOrReadError");
-        continue;
-      }
-      if (rec.sessionId !== expectedSessionId) {
-        noteRejection(cand.fileTs, "sessionMismatch");
-        continue;
-      }
-      if (typeof rec.ts !== "number" || !Number.isSafeInteger(rec.ts) || rec.ts <= 0) {
-        noteRejection(cand.fileTs, "parseOrReadError");
-        continue;
-      }
-      if (nowMs - rec.ts > ttlMs) {
-        noteRejection(cand.fileTs, "expired");
-        if (prune) void safeUnlinkRegular(cand.fullPath);
-        continue;
-      }
-      if (rec.ts > nowMs + HOOK_EVENT_MAX_FUTURE_SKEW_MS) {
-        noteRejection(cand.fileTs, "expired");
-        continue;
-      }
-
-      const ancestors = parseRequiredAncestors(rec.ancestors);
-      if (!ancestors) {
-        noteRejection(cand.fileTs, "ancestorsMismatch");
-        continue;
-      }
-      const matchedPids = ancestors.filter((pid) => opts.livePids!.has(pid));
-      if (matchedPids.length === 0) {
-        noteRejection(cand.fileTs, "ancestorsMismatch");
-        continue;
-      }
-
-      // Verify event timestamp is strictly after the live foreground process start time.
-      // When `agentRootPid` is known and live, prefer it so a restarted agent under a long-lived shell wrapper
-      // cannot inherit pre-restart events from the old agent.
-      const checkPid =
-        opts.agentRootPid && opts.livePids.has(opts.agentRootPid) ? opts.agentRootPid : matchedPids[0]!;
-      const startMs = await getStartTimeMs(checkPid);
-      if (startMs === null || rec.ts <= startMs) {
-        noteRejection(cand.fileTs, "processStartMismatch");
-        continue;
-      }
-
-      const eventName = rec.event as HookLifecycleEventName;
-      const parsed: HookEventRecord = {
-        v: 1,
-        id: opts.expectedId,
-        agent: opts.expectedAgent,
-        event: eventName,
-        sessionId: expectedSessionId,
-        ts: rec.ts,
-        pid: typeof rec.pid === "number" && Number.isSafeInteger(rec.pid) && rec.pid > 0 ? rec.pid : ancestors[0]!,
-        ancestors,
-        fileName: cand.name,
-      };
-      if (typeof rec.agentId === "string" && rec.agentId.trim()) {
-        parsed.agentId = rec.agentId.trim();
-      }
-      if (typeof rec.toolName === "string" && rec.toolName.trim()) {
-        parsed.toolName = rec.toolName.trim();
-      }
-      if (typeof rec.toolUseId === "string" && rec.toolUseId.trim()) {
-        parsed.toolUseId = rec.toolUseId.trim();
-      }
-      if ((eventName === "PostToolUse" || eventName === "PostToolUseFailure") && rec.prunedPerm === true) {
-        parsed.prunedPerm = true;
-      }
-      if (eventName === "PermissionRequest") {
-        if (rec.toolInputTruncated === true) {
-          parsed.toolInputTruncated = true;
-          if (typeof rec.toolInputBytes === "number" && Number.isSafeInteger(rec.toolInputBytes) && rec.toolInputBytes >= 0) {
-            parsed.toolInputBytes = rec.toolInputBytes;
-          }
-        } else if (rec.toolInput !== undefined) {
-          parsed.toolInput = rec.toolInput;
-        }
-      }
-      valid.push(parsed);
+      text = await readFile(cand.fullPath, "utf8");
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ENOENT") {
+      const errorCode = extractErrorCode(error);
+      if (errorCode !== "ENOENT") {
         noteRejection(cand.fileTs, "parseOrReadError");
+        recordRejection("read_failed", cand.name, errorCode);
+      }
+      continue;
+    }
+
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text) as unknown;
+    } catch {
+      noteRejection(cand.fileTs, "parseOrReadError");
+      recordRejection("parse_error", cand.name);
+      continue;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      noteRejection(cand.fileTs, "parseOrReadError");
+      recordRejection("parse_error", cand.name);
+      continue;
+    }
+    const rec = raw as Record<string, unknown>;
+
+    if (rec.v !== 1) {
+      noteRejection(cand.fileTs, "parseOrReadError");
+      recordRejection("parse_error", cand.name);
+      continue;
+    }
+    if (rec[opts.idField] !== opts.expectedId) {
+      noteRejection(cand.fileTs, "idOrAgentMismatch");
+      recordRejection("pane_mismatch", cand.name);
+      continue;
+    }
+    if (rec.agent !== opts.expectedAgent) {
+      noteRejection(cand.fileTs, "idOrAgentMismatch");
+      recordRejection("agent_mismatch", cand.name);
+      continue;
+    }
+    if (typeof rec.event !== "string" || !HOOK_LIFECYCLE_EVENTS.has(rec.event)) {
+      noteRejection(cand.fileTs, "parseOrReadError");
+      recordRejection("parse_error", cand.name);
+      continue;
+    }
+    if (rec.sessionId !== expectedSessionId) {
+      noteRejection(cand.fileTs, "sessionMismatch");
+      recordRejection("session_mismatch", cand.name);
+      continue;
+    }
+    if (typeof rec.ts !== "number" || !Number.isSafeInteger(rec.ts) || rec.ts <= 0) {
+      noteRejection(cand.fileTs, "parseOrReadError");
+      recordRejection("parse_error", cand.name);
+      continue;
+    }
+    if (nowMs - rec.ts > ttlMs) {
+      noteRejection(cand.fileTs, "expired");
+      recordRejection("expired_ttl", cand.name);
+      if (prune) void safeUnlinkRegular(cand.fullPath);
+      continue;
+    }
+    if (rec.ts > nowMs + HOOK_EVENT_MAX_FUTURE_SKEW_MS) {
+      noteRejection(cand.fileTs, "expired");
+      recordRejection("future_skew", cand.name);
+      continue;
+    }
+
+    const ancestors = parseRequiredAncestors(rec.ancestors);
+    if (!ancestors) {
+      noteRejection(cand.fileTs, "ancestorsMismatch");
+      recordRejection("pid_ancestry_mismatch", cand.name);
+      continue;
+    }
+    const matchedPids = ancestors.filter((pid) => opts.livePids!.has(pid));
+    if (matchedPids.length === 0) {
+      noteRejection(cand.fileTs, "ancestorsMismatch");
+      recordRejection("pid_ancestry_mismatch", cand.name);
+      continue;
+    }
+
+    // Verify event timestamp is strictly after the live foreground process start time.
+    // When `agentRootPid` is known and live, prefer it so a restarted agent under a long-lived shell wrapper
+    // cannot inherit pre-restart events from the old agent.
+    const checkPid =
+      opts.agentRootPid && opts.livePids.has(opts.agentRootPid) ? opts.agentRootPid : matchedPids[0]!;
+    let startMs: number | null;
+    try {
+      startMs = await getStartTimeMs(checkPid);
+    } catch (error) {
+      noteRejection(cand.fileTs, "parseOrReadError");
+      recordRejection("read_failed", cand.name, extractErrorCode(error));
+      continue;
+    }
+    if (startMs === null) {
+      noteRejection(cand.fileTs, "processStartMismatch");
+      recordRejection("process_start_unknown", cand.name);
+      continue;
+    }
+    if (rec.ts <= startMs) {
+      noteRejection(cand.fileTs, "processStartMismatch");
+      recordRejection("predates_process_start", cand.name);
+      continue;
+    }
+
+    const eventName = rec.event as HookLifecycleEventName;
+    const parsed: HookEventRecord = {
+      v: 1,
+      id: opts.expectedId,
+      agent: opts.expectedAgent,
+      event: eventName,
+      sessionId: expectedSessionId,
+      ts: rec.ts,
+      pid: typeof rec.pid === "number" && Number.isSafeInteger(rec.pid) && rec.pid > 0 ? rec.pid : ancestors[0]!,
+      ancestors,
+      fileName: cand.name,
+    };
+    if (typeof rec.agentId === "string" && rec.agentId.trim()) {
+      parsed.agentId = rec.agentId.trim();
+    }
+    if (typeof rec.toolName === "string" && rec.toolName.trim()) {
+      parsed.toolName = rec.toolName.trim();
+    }
+    if (typeof rec.toolUseId === "string" && rec.toolUseId.trim()) {
+      parsed.toolUseId = rec.toolUseId.trim();
+    }
+    if ((eventName === "PostToolUse" || eventName === "PostToolUseFailure") && rec.prunedPerm === true) {
+      parsed.prunedPerm = true;
+    }
+    if (eventName === "PermissionRequest") {
+      if (rec.toolInputTruncated === true) {
+        parsed.toolInputTruncated = true;
+        if (typeof rec.toolInputBytes === "number" && Number.isSafeInteger(rec.toolInputBytes) && rec.toolInputBytes >= 0) {
+          parsed.toolInputBytes = rec.toolInputBytes;
+        }
+      } else if (rec.toolInput !== undefined) {
+        parsed.toolInput = rec.toolInput;
       }
     }
+    valid.push(parsed);
   }
 
   if (valid.length === 0) {

@@ -746,6 +746,18 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
         };
       }
     }
+    if (raw.hookStatus && typeof raw.hookStatus === "object") {
+      const fallbacksByReason = sanitizeCodeCounts(raw.hookStatus.fallbacksByReason);
+      const validationRejections = sanitizeCodeCounts(raw.hookStatus.validationRejections);
+      const sustainedDisagreements = sanitizeCodeCounts(raw.hookStatus.sustainedDisagreements);
+      out.hookStatus = {
+        applied: safeNonNegInt(raw.hookStatus.applied),
+        fallbacks: safeNonNegInt(raw.hookStatus.fallbacks),
+        ...(fallbacksByReason ? { fallbacksByReason } : {}),
+        ...(validationRejections ? { validationRejections } : {}),
+        ...(sustainedDisagreements ? { sustainedDisagreements } : {}),
+      };
+    }
     return Object.keys(out).length > 0 ? out : undefined;
   })();
   return diagnosticsSchema.parse({
