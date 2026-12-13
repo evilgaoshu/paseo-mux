@@ -88,6 +88,7 @@ import {
   rexPaneWriteBlockReason,
 } from "./parse.js";
 import {
+  parseRexServerRestoreDisabled,
   RexBlockRegistry,
   RexTransport,
   resolveRexCoreConfig,
@@ -231,7 +232,13 @@ export class RexClient implements PaneBackend {
     });
   }
 
-  capabilities(_paneId?: string): BackendCapabilities {
+  capabilities(paneId?: string): BackendCapabilities {
+    const target = paneId ? parseRexPaneTarget(paneId) : null;
+    const hostKey = target?.host ?? "";
+    const liveSessionRef = !(
+      this.blocks.hostResumeUnsupported.has(hostKey) ||
+      (hostKey === "" && this.blocks.localRestoreDisabled === true)
+    );
     return {
       closePane: true,
       processIdentity: { local: true, remote: false },
@@ -241,6 +248,7 @@ export class RexClient implements PaneBackend {
       // `com.superlogical.terminal.format` (`vt`, fallback `rex capture --format=vt`) preserves ANSI/VT attributes.
       ansiScreenRead: true,
       nativeInterrupt: false,
+      liveSessionRef,
     };
   }
 
@@ -272,6 +280,7 @@ export class RexClient implements PaneBackend {
       });
       version = parseRexVersionJson(stdout);
       if (!version) {
+        this.blocks.localRestoreDisabled = null;
         return {
           installed: false,
           running: false,
@@ -283,6 +292,7 @@ export class RexClient implements PaneBackend {
       }
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
+      this.blocks.localRestoreDisabled = null;
       return {
         installed: false,
         running: false,
@@ -298,6 +308,26 @@ export class RexClient implements PaneBackend {
     try {
       const { stdout } = await this.transport.runServerFor(null, ["server", "status", "--json"], { signal: options.signal });
       const statusObj = asRecord(parseJsonSafe(stdout));
+      const apiRevision = asNumber(statusObj?.api_revision);
+      if (apiRevision !== undefined) {
+        if (apiRevision < 24) this.blocks.hostResumeUnsupported.add("");
+        else this.blocks.hostResumeUnsupported.delete("");
+      }
+      const serverPid = asNumber(statusObj?.pid);
+      if (serverPid !== undefined && Number.isSafeInteger(serverPid) && serverPid > 0) {
+        try {
+          const serverArgv = await this.config.readProcArgv(serverPid);
+          if (!this.scope.disposed) {
+            this.blocks.localRestoreDisabled = parseRexServerRestoreDisabled(serverArgv);
+          }
+        } catch {
+          if (!this.scope.disposed) {
+            this.blocks.localRestoreDisabled = null;
+          }
+        }
+      } else {
+        this.blocks.localRestoreDisabled = null;
+      }
       const reportedSessions = asNumber(statusObj?.sessions) ?? asNumber(statusObj?.session_count);
       const reportedBlocks = asNumber(statusObj?.blocks) ?? asNumber(statusObj?.block_count);
       const localSessions = reportedSessions === undefined ? (await this.snapshots.rawListSessionsFor(null, options).catch(() => [])).length : reportedSessions;
@@ -325,6 +355,7 @@ export class RexClient implements PaneBackend {
       };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
+      this.blocks.localRestoreDisabled = null;
       if (isRexServerUnreachable(error)) {
         return {
           installed: true,

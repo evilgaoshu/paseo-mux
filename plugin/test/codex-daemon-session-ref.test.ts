@@ -1,14 +1,23 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildShellHookScript } from "../scripts/install-tmux-hooks.mjs";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import { extractSessionRefFromArgv, resolveLayeredSessionRef } from "../server/backend/session-ref.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
+import {
+  CODEX_NO_LIVE_CHANNEL_DESCRIPTION,
+  CODEX_SUPPRESSED_FLAG_DESCRIPTION,
+  CODEX_UNRESOLVED_SESSION_TITLE,
+  parseCodexDaemonAutoStartConfig,
+  predictCodexUnresolvableSessionRef,
+  readCodexDaemonAutoStart,
+} from "../server/harness/codex/session-prediction.js";
 import { readHcPersistedResumeRef, readHcPersistedResumeState, resolveHcSessionRef } from "../server/herdr-core/session-resolve.js";
 import { createRexClient } from "../server/rex/client.js";
 import { extractResumeRecords } from "../server/rex/parse.js";
@@ -714,6 +723,543 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
         });
         await session.live.reconcile();
         expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref")).toHaveLength(0);
+      } finally {
+        session.close();
+      }
+    });
+  });
+
+  describe("Early open-time unresolved-session-ref prediction (#281)", () => {
+    const capsWith = (liveSessionRef: boolean | undefined): BackendCapabilities => ({
+      closePane: true,
+      processIdentity: { local: true, remote: true },
+      guardedWrite: "atomic",
+      terminalAttach: true,
+      ansiScreenRead: true,
+      ...(liveSessionRef !== undefined ? { liveSessionRef } : {}),
+    });
+
+    function createCodexSession(opts: {
+      agent: AgentInfo;
+      argv: string[];
+      capabilities?: (paneId?: string) => BackendCapabilities;
+      host?: { home: string; env: Readonly<Record<string, string | undefined>> };
+      isRemoteIdentity?: { host: string; pid: number; instanceId: string };
+    }) {
+      const events: ProviderEvent[] = [];
+      let currentAgent = opts.agent;
+      const adapterWithFakePid = {
+        ...codexAdapter,
+        inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}:fixed` }),
+        resolveTranscript: async () => null,
+        submitPrompt: async () => ({ type: "accepted" as const }),
+      };
+      const session = new MuxHarnessSession("sess-early-codex", bindingOf(currentAgent, adapterWithFakePid), {
+        adapter: adapterWithFakePid,
+        ...(opts.capabilities ? { capabilities: opts.capabilities } : {}),
+        ...(opts.host ? { host: opts.host } : {}),
+        listAgents: async () => [currentAgent],
+        request: mockBackendRequest(async (method) => {
+          if (method === "agent.get") return { type: "agent_info", agent: currentAgent };
+          if (method === "agent.list") return { type: "agent_list", agents: [currentAgent] };
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: currentAgent.pane_id,
+                shell_pid: 100,
+                foreground_process_group_id: 200,
+                tty: "/dev/pts/1",
+                foreground_processes: [{ pid: 200, name: "codex", argv0: opts.argv[0] ?? "codex", argv: opts.argv }],
+              },
+            };
+          }
+          if (method === "pane.process_identity") {
+            if (opts.isRemoteIdentity) {
+              return {
+                type: "pane_process_identity",
+                supported: true,
+                remote: true,
+                host: opts.isRemoteIdentity.host,
+                pid: opts.isRemoteIdentity.pid,
+                instanceId: opts.isRemoteIdentity.instanceId,
+                tty: "/dev/pts/1",
+              };
+            }
+            return {
+              type: "pane_process_identity",
+              supported: true,
+              remote: false,
+              host: null,
+              pid: 200,
+              instanceId: "200:fixed",
+              tty: "/dev/pts/1",
+            };
+          }
+          return { type: "ok" };
+        }),
+        subscribe: async () => ({
+          [Symbol.asyncIterator]: async function* () {},
+          close() {},
+        }),
+        emit: (ev) => {
+          events.push(ev);
+        },
+        bindHistoryDelayMs: 5,
+      });
+      return {
+        session,
+        events,
+        setAgent(next: AgentInfo) {
+          currentAgent = next;
+        },
+      };
+    }
+
+    describe("parseCodexDaemonAutoStartConfig & readCodexDaemonAutoStart", () => {
+      it("parses [features], dotted keys, inline tables, comments, and rejects non-booleans / multiline inline tables", () => {
+        expect(parseCodexDaemonAutoStartConfig("")).toBe("enabled");
+        expect(parseCodexDaemonAutoStartConfig('model = "gpt-5"\n[features]\nmulti_agent = true\n')).toBe("enabled");
+        expect(parseCodexDaemonAutoStartConfig("[features]\ndaemon_auto_start = false # disable\n")).toBe("disabled");
+        expect(parseCodexDaemonAutoStartConfig("[features]\ndaemon_auto_start = true\n")).toBe("enabled");
+        expect(parseCodexDaemonAutoStartConfig("features.daemon_auto_start = false\n")).toBe("disabled");
+        expect(parseCodexDaemonAutoStartConfig("features.daemon_auto_start = true # inline\n")).toBe("enabled");
+        expect(parseCodexDaemonAutoStartConfig('features = { multi_agent = true, daemon_auto_start = false }\n')).toBe("disabled");
+        expect(parseCodexDaemonAutoStartConfig('features = { label = "a,b#c", daemon_auto_start = true }\n')).toBe("enabled");
+        // Unterminated / multiline inline table -> unknown
+        expect(parseCodexDaemonAutoStartConfig("features = {\n  daemon_auto_start = true\n}\n")).toBe("unknown");
+        // Non-boolean value -> unknown
+        expect(parseCodexDaemonAutoStartConfig('[features]\ndaemon_auto_start = "false"\n')).toBe("unknown");
+        expect(parseCodexDaemonAutoStartConfig("features.daemon_auto_start = 0\n")).toBe("unknown");
+        // Conflicting declarations -> unknown
+        expect(parseCodexDaemonAutoStartConfig("features.daemon_auto_start = true\n[features]\ndaemon_auto_start = false\n")).toBe("unknown");
+        // Multiline string containing fake [features] must not fool parser
+        expect(
+          parseCodexDaemonAutoStartConfig('developer_instructions = """\n[features]\ndaemon_auto_start = false\n"""\n'),
+        ).toBe("enabled");
+      });
+
+      it("handles ENOENT, empty file, symlinks, directories, oversized files, and unreadable files safely", async () => {
+        const missingHome = join(dir, "missing-home");
+        expect(await readCodexDaemonAutoStart({ home: missingHome, env: {} })).toBe("enabled");
+
+        const emptyHome = join(dir, "empty-home");
+        await mkdir(join(emptyHome, ".codex"), { recursive: true });
+        await writeFile(join(emptyHome, ".codex", "config.toml"), "");
+        expect(await readCodexDaemonAutoStart({ home: emptyHome, env: {} })).toBe("enabled");
+
+        // Symlink -> unknown (O_NOFOLLOW)
+        const symHome = join(dir, "sym-home");
+        await mkdir(join(symHome, ".codex"), { recursive: true });
+        const target = join(dir, "real-config.toml");
+        await writeFile(target, "[features]\ndaemon_auto_start = true\n");
+        await symlink(target, join(symHome, ".codex", "config.toml"));
+        expect(await readCodexDaemonAutoStart({ home: symHome, env: {} })).toBe("unknown");
+
+        // Directory at config.toml -> unknown
+        const dirHome = join(dir, "dir-home");
+        await mkdir(join(dirHome, ".codex", "config.toml"), { recursive: true });
+        expect(await readCodexDaemonAutoStart({ home: dirHome, env: {} })).toBe("unknown");
+
+        // Oversized (> 256 KiB) -> unknown
+        const bigHome = join(dir, "big-home");
+        await mkdir(join(bigHome, ".codex"), { recursive: true });
+        await writeFile(join(bigHome, ".codex", "config.toml"), "a".repeat(257 * 1024));
+        expect(await readCodexDaemonAutoStart({ home: bigHome, env: {} })).toBe("unknown");
+
+        // Unreadable (chmod 000 on POSIX non-root) -> unknown
+        if (process.platform !== "win32" && process.getuid?.() !== 0) {
+          const permHome = join(dir, "perm-home");
+          await mkdir(join(permHome, ".codex"), { recursive: true });
+          const cfgPath = join(permHome, ".codex", "config.toml");
+          await writeFile(cfgPath, "[features]\ndaemon_auto_start = true\n");
+          await chmod(cfgPath, 0o000);
+          try {
+            expect(await readCodexDaemonAutoStart({ home: permHome, env: {} })).toBe("unknown");
+          } finally {
+            await chmod(cfgPath, 0o600);
+          }
+        }
+      });
+    });
+
+    describe("predictCodexUnresolvableSessionRef", () => {
+      it("handles wrappers (node, env), embedded-forcing flags, suppressing flags, profiles, and remote guard", async () => {
+        const cleanHost = { home: join(dir, "clean-home"), env: {} };
+
+        // Embedded-forcing flags -> false even when liveSessionRef === false
+        for (const argv of [
+          ["codex", "--no-daemon"],
+          ["codex", "-c", "model_reasoning_effort=high"],
+          ["codex", "--config=model=gpt-5"],
+          ["codex", "--enable", "multi_agent"],
+          ["codex", "--disable", "daemon_auto_start"],
+          ["codex", "--strict-config"],
+          ["codex", "--oss"],
+          ["codex", "--dangerously-bypass-hook-trust"],
+          ["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js", "--no-daemon"],
+          ["env", "FOO=bar", "codex", "--no-daemon"],
+        ]) {
+          expect(await predictCodexUnresolvableSessionRef(argv, capsWith(false), { isRemote: false, host: cleanHost })).toBe(false);
+        }
+
+        // Wrapper overriding CODEX_HOME -> unknown
+        expect(
+          await predictCodexUnresolvableSessionRef(["env", "CODEX_HOME=/other", "codex"], capsWith(false), { isRemote: false, host: cleanHost }),
+        ).toBe("unknown");
+
+        // Profile flag -> unknown
+        expect(await predictCodexUnresolvableSessionRef(["codex", "-p", "work"], capsWith(false), { isRemote: false, host: cleanHost })).toBe(
+          "unknown",
+        );
+        expect(
+          await predictCodexUnresolvableSessionRef(["codex", "--profile=work"], capsWith(true), { isRemote: false, host: cleanHost }),
+        ).toBe("unknown");
+
+        // Suppressing flags on liveSessionRef === true -> unresolvable with flag wording
+        for (const argv of [
+          ["codex", "--dangerously-bypass-approvals-and-sandbox"],
+          ["codex", "--yolo"],
+          ["codex", "-a", "never"],
+          ["codex", "-a=never"],
+          ["codex", "-anever"],
+          ["codex", "--ask-for-approval", "never"],
+          ["codex", "--ask-for-approval=never"],
+          ["node", "/path/codex.js", "-a", "never"],
+        ]) {
+          expect(await predictCodexUnresolvableSessionRef(argv, capsWith(true), { isRemote: false, host: cleanHost })).toEqual({
+            unresolvable: true,
+            notice: {
+              title: CODEX_UNRESOLVED_SESSION_TITLE,
+              description: CODEX_SUPPRESSED_FLAG_DESCRIPTION,
+            },
+          });
+        }
+
+        // Last -a wins: `-a never -a on-request` -> false; `-m never` -> false; `-- -a never` -> false
+        expect(
+          await predictCodexUnresolvableSessionRef(["codex", "-a", "never", "-a", "on-request"], capsWith(true), {
+            isRemote: false,
+            host: cleanHost,
+          }),
+        ).toBe(false);
+        expect(
+          await predictCodexUnresolvableSessionRef(["codex", "-m", "never"], capsWith(true), { isRemote: false, host: cleanHost }),
+        ).toBe(false);
+        expect(
+          await predictCodexUnresolvableSessionRef(["codex", "--", "-a", "never"], capsWith(true), { isRemote: false, host: cleanHost }),
+        ).toBe(false);
+
+        // Missing liveSessionRef or empty argv -> unknown
+        expect(await predictCodexUnresolvableSessionRef(["codex"], capsWith(undefined), { isRemote: false, host: cleanHost })).toBe("unknown");
+        expect(await predictCodexUnresolvableSessionRef(["codex"], undefined, { isRemote: false, host: cleanHost })).toBe("unknown");
+        expect(await predictCodexUnresolvableSessionRef([], capsWith(false), { isRemote: false, host: cleanHost })).toBe("unknown");
+
+        // Remote pane -> "unknown" immediately WITHOUT touching local config.toml (even with invalid/unreadable local config)
+        const remoteGuardHome = join(dir, "remote-guard");
+        await mkdir(join(remoteGuardHome, ".codex"), { recursive: true });
+        await writeFile(join(remoteGuardHome, ".codex", "config.toml"), "[features]\ndaemon_auto_start = true\n");
+        let envTouched = false;
+        const poisonedHost = {
+          get home(): string {
+            envTouched = true;
+            return remoteGuardHome;
+          },
+          env: {},
+        };
+        expect(await predictCodexUnresolvableSessionRef(["codex"], capsWith(false), { isRemote: true, host: poisonedHost })).toBe("unknown");
+        expect(envTouched).toBe(false);
+      });
+    });
+
+    it("(a) emits backend-channel warning at open on tmux (liveSessionRef: false) + daemon Codex, stays active, accepts prompts, and does NOT duplicate after turn 1", async () => {
+      const cleanHost = { home: join(dir, "tmux-open-home"), env: {} };
+      const { session, events, setAgent } = createCodexSession({
+        agent: sampleCodexAgent({ agent_status: "idle", state_change_seq: 1, completion_seq: 0, agent_session: null }),
+        argv: ["codex"],
+        capabilities: () => capsWith(false),
+        host: cleanHost,
+      });
+
+      try {
+        await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+        expect(session.state.outcome).toBe("active");
+
+        const openNotices = events.filter(
+          (e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref" && !e.notice.dismissed,
+        );
+        expect(openNotices).toHaveLength(1);
+        expect(openNotices[0]).toMatchObject({
+          type: "session.notice",
+          notice: {
+            id: "unresolved-session-ref",
+            severity: "warning",
+            title: CODEX_UNRESOLVED_SESSION_TITLE,
+            description: CODEX_NO_LIVE_CHANNEL_DESCRIPTION,
+          },
+        });
+
+        // Chat remains interactive (not frozen)
+        await session.prompt({
+          clientMessageId: "c-open-1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "hello" }] },
+        });
+        expect(events.some((e) => e.type === "session.prompt_result" && e.result.type === "turn")).toBe(true);
+
+        // Turn 1 completes with null sessionRef -> must NOT emit a second warning
+        setAgent(sampleCodexAgent({ agent_status: "working", state_change_seq: 2, completion_seq: 0, agent_session: null }));
+        await session.live.reconcile();
+        setAgent(sampleCodexAgent({ agent_status: "done", state_change_seq: 3, completion_seq: 1, agent_session: null }));
+        await session.live.reconcile();
+        const afterTurnNotices = events.filter(
+          (e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref" && !e.notice.dismissed,
+        );
+        expect(afterTurnNotices).toHaveLength(1);
+      } finally {
+        session.close();
+      }
+    });
+
+    it("(b) does NOT emit early notice on local herdr-core (liveSessionRef: true) with normal codex", async () => {
+      const cleanHost = { home: join(dir, "hc-open-home"), env: {} };
+      const { session, events } = createCodexSession({
+        agent: sampleCodexAgent({ terminal_id: "hc:t1", pane_id: "hc:t1", agent_session: null }),
+        argv: ["codex", "-m", "gpt-5.4"],
+        capabilities: () => capsWith(true),
+        host: cleanHost,
+      });
+
+      try {
+        await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+        expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref")).toHaveLength(0);
+      } finally {
+        session.close();
+      }
+    });
+
+    it("(c) does NOT emit early notice on liveSessionRef: false when launched with --no-daemon or embedded-forcing flags", async () => {
+      const cleanHost = { home: join(dir, "nodaemon-home"), env: {} };
+      for (const argv of [
+        ["codex", "--no-daemon"],
+        ["codex", "-c", "model_reasoning_effort=high"],
+        ["codex", "--oss"],
+      ]) {
+        const { session, events } = createCodexSession({
+          agent: sampleCodexAgent({ agent_session: null }),
+          argv,
+          capabilities: () => capsWith(false),
+          host: cleanHost,
+        });
+        try {
+          await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+          expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref")).toHaveLength(0);
+        } finally {
+          session.close();
+        }
+      }
+    });
+
+    it("(d) emits flag-worded notice at open on liveSessionRef: true for suppressing flags, and NOT for -a never -a on-request or -m never", async () => {
+      const cleanHost = { home: join(dir, "flag-open-home"), env: {} };
+      for (const argv of [
+        ["codex", "--dangerously-bypass-approvals-and-sandbox"],
+        ["codex", "--yolo"],
+        ["codex", "-a", "never"],
+        ["codex", "--ask-for-approval=never"],
+      ]) {
+        const { session, events } = createCodexSession({
+          agent: sampleCodexAgent({ terminal_id: "hc:t2", pane_id: "hc:t2", agent_session: null }),
+          argv,
+          capabilities: () => capsWith(true),
+          host: cleanHost,
+        });
+        try {
+          await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+          const notices = events.filter(
+            (e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref" && !e.notice.dismissed,
+          );
+          expect(notices).toHaveLength(1);
+          expect(notices[0]).toMatchObject({
+            type: "session.notice",
+            notice: {
+              id: "unresolved-session-ref",
+              severity: "warning",
+              title: CODEX_UNRESOLVED_SESSION_TITLE,
+              description: CODEX_SUPPRESSED_FLAG_DESCRIPTION,
+            },
+          });
+        } finally {
+          session.close();
+        }
+      }
+
+      for (const argv of [
+        ["codex", "-a", "never", "-a", "on-request"],
+        ["codex", "-m", "never"],
+      ]) {
+        const { session, events } = createCodexSession({
+          agent: sampleCodexAgent({ terminal_id: "hc:t2", pane_id: "hc:t2", agent_session: null }),
+          argv,
+          capabilities: () => capsWith(true),
+          host: cleanHost,
+        });
+        try {
+          await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+          expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref")).toHaveLength(0);
+        } finally {
+          session.close();
+        }
+      }
+    });
+
+    it("(e) defers early notice on daemon_auto_start=false, unreadable config, -p profile, remote pane, or missing liveSessionRef, and still emits fallback notice after turn 1", async () => {
+      // 1. daemon_auto_start = false in [features]
+      const disabledHome = join(dir, "disabled-home");
+      await mkdir(join(disabledHome, ".codex"), { recursive: true });
+      await writeFile(join(disabledHome, ".codex", "config.toml"), "[features]\ndaemon_auto_start = false\n");
+
+      // 2. symlinked (unreadable) config.toml
+      const symHome = join(dir, "sym-session-home");
+      await mkdir(join(symHome, ".codex"), { recursive: true });
+      const realCfg = join(dir, "target-cfg.toml");
+      await writeFile(realCfg, "[features]\ndaemon_auto_start = true\n");
+      await symlink(realCfg, join(symHome, ".codex", "config.toml"));
+
+      const cleanHome = join(dir, "profile-home");
+
+      const cases: Array<{
+        label: string;
+        agent: AgentInfo;
+        argv: string[];
+        capabilities?: (paneId?: string) => BackendCapabilities;
+        host?: { home: string; env: Readonly<Record<string, string | undefined>> };
+        isRemoteIdentity?: { host: string; pid: number; instanceId: string };
+      }> = [
+        {
+          label: "daemon_auto_start=false",
+          agent: sampleCodexAgent({ agent_session: null }),
+          argv: ["codex"],
+          capabilities: () => capsWith(false),
+          host: { home: disabledHome, env: {} },
+        },
+        {
+          label: "symlinked config.toml",
+          agent: sampleCodexAgent({ agent_session: null }),
+          argv: ["codex"],
+          capabilities: () => capsWith(false),
+          host: { home: symHome, env: {} },
+        },
+        {
+          label: "-p work profile",
+          agent: sampleCodexAgent({ agent_session: null }),
+          argv: ["codex", "-p", "work"],
+          capabilities: () => capsWith(false),
+          host: { home: cleanHome, env: {} },
+        },
+        {
+          label: "missing liveSessionRef",
+          agent: sampleCodexAgent({ agent_session: null }),
+          argv: ["codex"],
+          capabilities: () => capsWith(undefined),
+          host: { home: cleanHome, env: {} },
+        },
+        {
+          label: "remote pane (never reads local config)",
+          agent: sampleCodexAgent({ terminal_id: "hc:box/t1", pane_id: "hc:box/t1", agent_session: null }),
+          argv: ["codex"],
+          capabilities: () => capsWith(false),
+          isRemoteIdentity: { host: "box", pid: 200, instanceId: "remote:box:200:1" },
+          host: {
+            get home(): string {
+              throw new Error("remote pane must never read local host.home");
+            },
+            env: {},
+          },
+        },
+      ];
+
+      for (const tc of cases) {
+        const { session, events, setAgent } = createCodexSession(tc);
+        try {
+          await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+          // Must stay quiet on cold open
+          expect(
+            events.filter((e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref"),
+            `${tc.label}: unexpected early notice`,
+          ).toHaveLength(0);
+
+          // Turn 1 completes with null sessionRef -> fallback notice MUST fire once
+          setAgent({ ...tc.agent, agent_status: "working", state_change_seq: 2, completion_seq: 0, agent_session: null });
+          await session.live.reconcile();
+          setAgent({ ...tc.agent, agent_status: "done", state_change_seq: 3, completion_seq: 1, agent_session: null });
+          await session.live.reconcile();
+
+          const fallbackNotices = events.filter(
+            (e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref" && !e.notice.dismissed,
+          );
+          expect(fallbackNotices, `${tc.label}: expected post-turn fallback notice`).toHaveLength(1);
+          expect(fallbackNotices[0]).toMatchObject({
+            type: "session.notice",
+            notice: {
+              id: "unresolved-session-ref",
+              severity: "warning",
+              title: codexAdapter.unresolvedSessionNotice!.title,
+              description: codexAdapter.unresolvedSessionNotice!.description,
+            },
+          });
+        } finally {
+          session.close();
+        }
+      }
+    });
+
+    it("(f) dismisses open-time notice if a session ref is later adopted, and never emits two un-dismissed notices", async () => {
+      const cleanHost = { home: join(dir, "dismiss-home"), env: {} };
+      const { session, events, setAgent } = createCodexSession({
+        agent: sampleCodexAgent({ agent_status: "idle", state_change_seq: 1, completion_seq: 0, agent_session: null }),
+        argv: ["codex"],
+        capabilities: () => capsWith(false),
+        host: cleanHost,
+      });
+
+      try {
+        await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+        await session.live.reconcile();
+
+        const emittedBefore = events.filter(
+          (e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref" && !e.notice.dismissed,
+        );
+        expect(emittedBefore).toHaveLength(1);
+
+        // Late adoption dismisses the open-time notice automatically
+        setAgent(
+          sampleCodexAgent({
+            agent_status: "done",
+            state_change_seq: 2,
+            completion_seq: 1,
+            agent_session: { source: "tmux:codex", agent: "codex", kind: "id", value: "01a26a41-late-7000-8000-000000000010" },
+          }),
+        );
+        await session.live.reconcile();
+
+        const unDismissed = events.filter(
+          (e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref" && !e.notice.dismissed,
+        );
+        const dismissed = events.filter(
+          (e) => e.type === "session.notice" && e.notice.id === "unresolved-session-ref" && e.notice.dismissed === true,
+        );
+        expect(unDismissed).toHaveLength(1);
+        expect(dismissed).toHaveLength(1);
+        expect(dismissed[0]).toMatchObject({
+          type: "session.notice",
+          notice: {
+            id: "unresolved-session-ref",
+            severity: "warning",
+            title: CODEX_UNRESOLVED_SESSION_TITLE,
+            dismissed: true,
+          },
+        });
       } finally {
         session.close();
       }

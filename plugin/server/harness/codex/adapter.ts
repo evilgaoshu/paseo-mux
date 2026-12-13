@@ -22,6 +22,7 @@ import {
   type CodexPathContext,
 } from "./paths.js";
 import { createCodexIncrementalParser } from "./transcript.js";
+import { CODEX_UNRESOLVED_SESSION_TITLE, predictCodexUnresolvableSessionRef } from "./session-prediction.js";
 
 export interface CodexTranscriptLocator extends TranscriptLocator {
   sessionId?: string;
@@ -135,10 +136,11 @@ export const codexAdapter: CodexAdapter = {
   binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: {
-    title: "Codex replies are hidden in this chat",
+    title: CODEX_UNRESOLVED_SESSION_TITLE,
     description:
       "Codex is running against its shared background daemon without reporting a session ID to this terminal, so Paseo cannot locate its transcript file. Launch Codex via Mux (+ New) or restart it with `codex --no-daemon` to show replies here.",
   },
+  predictUnresolvableSessionRef: predictCodexUnresolvableSessionRef,
   turnEvidence: "transcript",
   launch: {
     kind: "codex",

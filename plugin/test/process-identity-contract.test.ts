@@ -92,6 +92,16 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        liveSessionRef: true,
+      });
+      expect(hc.capabilities("hc:box/t1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: false,
+        nativeInterrupt: true,
+        liveSessionRef: false,
       });
       expect(rex.capabilities()).toEqual({
         closePane: true,
@@ -100,6 +110,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        liveSessionRef: true,
       });
       expect(tmux.capabilities()).toEqual({
         closePane: true,
@@ -108,6 +119,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        liveSessionRef: false,
       });
 
       const remoteCapableRex: PaneBackendClient = {
@@ -118,6 +130,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
           terminalAttach: false,
           ansiScreenRead: true,
           nativeInterrupt: false,
+          liveSessionRef: true,
         }),
         request: mockBackendRequest(async () => ({ type: "ok" })),
         ping: async () => ({ type: "pong", version: "1.0.1", protocol: 1 }),
@@ -140,6 +153,16 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        liveSessionRef: true,
+      });
+      expect(composite.capabilities("hc:box/t1")).toEqual({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: false,
+        nativeInterrupt: true,
+        liveSessionRef: false,
       });
       expect(composite.capabilities("rex:host-a/block:b1")).toEqual({
         closePane: true,
@@ -148,6 +171,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        liveSessionRef: true,
       });
       expect(composite.capabilities("tmux:%1")).toEqual({
         closePane: true,
@@ -156,6 +180,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        liveSessionRef: false,
       });
 
       // Aggregate capability across enabled backends
@@ -166,6 +191,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: true,
+        liveSessionRef: true,
       });
 
       // Disabled backend returns conservative none capabilities for its paneId
@@ -177,6 +203,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: false,
         ansiScreenRead: false,
         nativeInterrupt: false,
+        liveSessionRef: false,
       });
       expect(tmuxOnly.capabilities()).toEqual({
         closePane: true,
@@ -185,7 +212,188 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        liveSessionRef: false,
       });
+    });
+
+    it("resolves per-pane liveSessionRef on default slot capabilities when a mock backend omits capabilities()", () => {
+      const bareClient = (): PaneBackendClient => ({
+        request: mockBackendRequest(async () => ({ type: "ok" })),
+        ping: async () => ({ type: "pong", version: "1.0.0", protocol: 1 }),
+        integrationList: async () => ({ type: "integration_list", integrations: [] }),
+        subscribe: emptySubscription,
+      });
+      const composite = createCompositeBackend({
+        mode: "auto",
+        herdrCore: bareClient(),
+        rex: bareClient(),
+        tmux: bareClient(),
+      });
+
+      expect(composite.capabilities("hc:t1").liveSessionRef).toBe(true);
+      expect(composite.capabilities("hc:box/t1").liveSessionRef).toBe(false);
+      expect(composite.capabilities("rex:block:b1").liveSessionRef).toBe(true);
+      expect(composite.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
+      expect(composite.capabilities("tmux:%1").liveSessionRef).toBe(false);
+      expect(composite.capabilities().liveSessionRef).toBe(true);
+    });
+
+    it("RexClient tracks local --restore=false, api_revision < 24, and per-host program_resume_records support (#281)", async () => {
+      let serverRunning = true;
+      let apiRevision = 31;
+      let serverArgv: string[] | null = ["rex", "server", "run", "--restore=false", "--no-fs"];
+      const rex = createRexClient({
+        execRex: async (args) => {
+          if (args.includes("version")) return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+          if (args.includes("server") && args.includes("status")) {
+            if (!serverRunning) {
+              const err = Object.assign(new Error("server unreachable"), { code: 4 });
+              throw err;
+            }
+            return {
+              stdout: JSON.stringify({
+                pid: 4242,
+                rex_version: "1.0.1",
+                api_revision: apiRevision,
+                session_count: 1,
+                block_count: 1,
+              }),
+              stderr: "",
+            };
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+        readProcArgv: async (pid) => (pid === 4242 ? serverArgv : null),
+      });
+
+      // Before any status probe, default is optimistic true.
+      expect(rex.capabilities().liveSessionRef).toBe(true);
+      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
+      expect(rex.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
+
+      // Local --restore=false flips local panes to false, leaving remote panes unaffected.
+      await rex.ping();
+      expect(rex.capabilities().liveSessionRef).toBe(false);
+      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
+      expect(rex.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
+
+      // Last --restore flag before `--` wins (`--restore=false --restore=true` -> enabled; `-- --restore=false` ignored).
+      serverArgv = ["rex", "server", "run", "--restore=false", "--restore=true", "--", "--restore=false"];
+      await rex.rexStatus();
+      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
+
+      // Case-insensitive `--restore=0` / `--restore=F` disable restore.
+      serverArgv = ["rex", "server", "run", "--restore=F"];
+      await rex.rexStatus();
+      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
+
+      // Server stopping resets localRestoreDisabled to unknown -> true.
+      serverRunning = false;
+      await rex.rexStatus();
+      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
+
+      // Old Rex server (`api_revision < 24`) disables local liveSessionRef, leaving remote panes true.
+      serverRunning = true;
+      apiRevision = 23;
+      serverArgv = ["rex", "server", "run"];
+      await rex.rexStatus();
+      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
+      expect(rex.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
+
+      // Upgrade to `api_revision >= 24` restores local liveSessionRef.
+      apiRevision = 24;
+      await rex.rexStatus();
+      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
+
+      rex.dispose();
+    });
+
+    it("RexClient marks a remote host's liveSessionRef false when program_resume_records returns method_not_found (#281)", async () => {
+      let remoteResumeSupported = false;
+      const rex = createRexClient({
+        includeRemoteHosts: true,
+        execRex: async (args) => {
+          const serverIdx = args.indexOf("-S");
+          const host = serverIdx >= 0 ? args[serverIdx + 1] : null;
+          const rest = args.filter((a, i) => a !== "--autostart=false" && a !== "-S" && i !== serverIdx + 1);
+          if (rest[0] === "hosts") {
+            return { stdout: JSON.stringify({ hosts: [{ label: "box" }] }), stderr: "" };
+          }
+          if (rest[0] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                sessions: host === "box" ? [{ session_id: "session:s-remote", label: "remote" }] : [],
+              }),
+              stderr: "",
+            };
+          }
+          if (rest[0] === "window" && rest[1] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                active_window_id: "window:w-remote",
+                windows: [
+                  {
+                    window_id: "window:w-remote",
+                    label: "main",
+                    focused_block_id: "block:b-remote",
+                    layers: [
+                      {
+                        blocks: [
+                          {
+                            block_id: "block:b-remote",
+                            creator_name: "com.superlogical.terminal",
+                            label: "codex",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          if (rest[0] === "block" && rest[1] === "call") {
+            const method = rest[rest.indexOf("-b") + 2];
+            if (method === "process") {
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: 100, name: "bash" },
+                  foreground: { pid: 200, name: "codex", argv: ["codex"] },
+                }),
+                stderr: "",
+              };
+            }
+            if (method === "pwd") return { stdout: JSON.stringify({ pwd: "/repo" }), stderr: "" };
+            if (method === "title") return { stdout: JSON.stringify({ title: "Codex" }), stderr: "" };
+            if (method === "program_status") {
+              return { stdout: JSON.stringify({ records: [{ app: "codex", state: "idle" }] }), stderr: "" };
+            }
+            if (method === "program_resume_records") {
+              if (!remoteResumeSupported) {
+                const err = Object.assign(new Error("method_not_found"), { stderr: "no handler for method program_resume_records" });
+                throw err;
+              }
+              return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+            }
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+
+      expect(rex.capabilities("rex:block:b-local").liveSessionRef).toBe(true);
+      expect(rex.capabilities("rex:box/block:b-remote").liveSessionRef).toBe(true);
+
+      await rex.agentList({}, "rex:box/block:b-remote");
+      expect(rex.capabilities("rex:box/block:b-remote").liveSessionRef).toBe(false);
+      expect(rex.capabilities("rex:block:b-local").liveSessionRef).toBe(true);
+
+      // Recovers once the remote server answers `program_resume_records` cleanly.
+      remoteResumeSupported = true;
+      await rex.agentList({}, "rex:box/block:b-remote");
+      expect(rex.capabilities("rex:box/block:b-remote").liveSessionRef).toBe(true);
+
+      rex.dispose();
     });
   });
 

@@ -1099,6 +1099,11 @@ export class RexInspector {
           "program_resume_records",
           options,
         );
+        const hostKey = block.host ?? "";
+        if (resumeRes.status === "unsupported") {
+          this.blocks.hostResumeUnsupported.add(hostKey);
+          return { kind: "absent" };
+        }
         if (resumeRes.status === "failed") {
           const prevFgPid = prevState?.proc.foreground_processes[0]?.pid ?? null;
           const nextFgPid = fgProc?.pid ?? null;
@@ -1108,6 +1113,7 @@ export class RexInspector {
           return { kind: "absent" };
         }
         if (resumeRes.status !== "ok") return { kind: "absent" };
+        this.blocks.hostResumeUnsupported.delete(hostKey);
         const probes = this.config.getProbes();
         const matches: Array<{ chosen: boolean; info: AgentSessionInfo }> = [];
         for (const rec of extractResumeRecords(resumeRes.value)) {
