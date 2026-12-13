@@ -17,6 +17,7 @@ import {
   BackendError,
   isAbortedOrRetiredError,
   type AgentPromptParams,
+  type BackendProbeFailureReason,
   type BackendSubscription,
   type RequestOptions,
   type SubscriptionDescriptor,
@@ -106,7 +107,18 @@ export interface HerdrCoreStatusInfo {
   liveTerminals: number;
   /** Remote live terminal count from the already-cached snapshot, when available. */
   remoteTerminals?: number;
+  reason?: BackendProbeFailureReason;
   diagnostic?: string;
+}
+
+function errnoCodeOf(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string") return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
 }
 
 /**
@@ -173,7 +185,18 @@ export class HerdrCoreClient implements PaneBackend {
   /** Probe `herdr-core` daemon availability, version, and live terminal count. */
   async hcStatus(options: RequestOptions = {}): Promise<HerdrCoreStatusInfo> {
     try {
-      const status = (await this.rpc.rpcCall("server.status", {}, DEFAULT_REQUEST_TIMEOUT_MS, options.signal)) as {
+      const rawStatus = await this.rpc.rpcCall("server.status", {}, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
+      if (!rawStatus || typeof rawStatus !== "object" || Array.isArray(rawStatus)) {
+        return {
+          available: false,
+          socketPath: this.socketPath,
+          version: null,
+          liveTerminals: 0,
+          reason: "failed",
+          diagnostic: "herdr-core server.status returned an unexpected response",
+        };
+      }
+      const status = rawStatus as {
         version?: string;
         live?: number;
       };
@@ -188,17 +211,19 @@ export class HerdrCoreClient implements PaneBackend {
       return {
         available: true,
         socketPath: this.socketPath,
-        version: typeof status?.version === "string" ? status.version : null,
-        liveTerminals: typeof status?.live === "number" ? status.live : 0,
+        version: typeof status.version === "string" ? status.version : null,
+        liveTerminals: typeof status.live === "number" ? status.live : 0,
         ...(remoteTerminals !== undefined ? { remoteTerminals } : {}),
       };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
+      const errno = errnoCodeOf(error);
       return {
         available: false,
         socketPath: this.socketPath,
         version: null,
         liveTerminals: 0,
+        reason: errno === "ENOENT" ? "not_running" : "failed",
         diagnostic: error instanceof Error ? error.message : String(error),
       };
     }
@@ -208,7 +233,9 @@ export class HerdrCoreClient implements PaneBackend {
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.hcStatus(options);
     if (!status.available) {
-      throw new BackendError("hc_unavailable", status.diagnostic ?? `herdr-core unreachable at ${this.socketPath}`);
+      throw new BackendError("hc_unavailable", status.diagnostic ?? `herdr-core unreachable at ${this.socketPath}`, {
+        healthReason: status.reason ?? "failed",
+      });
     }
     const cleanVer = (status.version ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "");
     return {

@@ -4,7 +4,7 @@ Find the message or symptom below. Normal behaviour is described in [USAGE.md](U
 
 ## No terminal backend is reachable
 
-The Mux screen or a provider status lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`. With **Backend mode** `Auto`, one answering backend is enough.
+The Mux screen or a provider status lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`. With **Backend mode** `Auto`, one answering backend is enough — unconfigured optional backends that are simply **Not installed** or **Not running** stay muted in **Backends** and **Diagnostics** without turning the header yellow. A backend shows a warning if it **Failed** (timeout, permission error, connection refused, or unparsable output), if you explicitly configured it (single-backend mode, socket/binary path, default launch backend, or `HC_SOCKET`), or if it was previously connected during the current plugin run and later dropped. If no backend is reachable at all, the header shows **No backend reachable** in red.
 
 | Backend | Check, as the daemon's user |
 |---|---|
@@ -67,8 +67,9 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 ## Session hook missing or outdated
 
 > Optional tmux session hook for "claude" is not installed …
+> Optional tmux session hook for "claude" could not be checked
 
-Hooks are optional; without them Mux matches transcripts by process and folder. Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it also updates outdated hooks), then restart the agent.
+Hooks are optional; without them Mux matches transcripts by process and folder (when multiple agents share one folder, the hook lets Mux match each pane to the right transcript). Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it also updates outdated hooks), then restart the agent. If Diagnostics or provider status reports **Couldn't check**, verify read permissions on the agent's config directory and hook script.
 
 ## Codex replies are hidden in this chat
 
@@ -184,7 +185,7 @@ Then `/reload` or restart Pi. Agents keep running; they only lose the Paseo side
 
 Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues> with:
 
-1. **Settings → Plugins → Mux → Diagnostics → Copy diagnostics**. It holds versions, backend and companion state and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
+1. **Settings → Plugins → Mux → Diagnostics → Run check** (to inspect Environment, Terminal backends, Agents, and Configuration directly) and **Copy diagnostics** (to attach the redacted JSON report). It holds plugin/Node/CLI versions, backend health reasons, companion and optional session hook states, Paseo usage-guard status, and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
 2. What you did, what you expected, and the exact message.
 3. `paseo plugin logs paseo-mux` and the relevant part of `$PASEO_HOME/daemon.log`.
 4. Paseo, backend and agent versions, and your **Backend mode**.

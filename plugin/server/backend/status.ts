@@ -43,6 +43,12 @@ export async function checkBackendStatus(
       diagnostic: `Optional ${backend} session hook for "${integration}" is outdated; update with scripts/install-tmux-hooks.mjs`,
     };
   }
+  if (info?.state === "unknown") {
+    return {
+      available: true,
+      diagnostic: `Optional ${backend} session hook for "${integration}" could not be checked`,
+    };
+  }
   return {
     available: true,
     diagnostic: `Optional ${backend} session hook for "${integration}" is not installed (run scripts/install-tmux-hooks.mjs for full JSONL transcript binding)`,

@@ -26,7 +26,7 @@ export interface ManagementDeps {
    * `enabled` gates each adapter's overview presence (defaults to true). `piEnabled` is preserved for
    * backward-compatible clients. `backendMode` selects `"auto"` (herdr-core + Rex + tmux) or one of `"herdr-core"`, `"rex"`, `"tmux"`.
    */
-  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; defaultLaunchBackend?: LaunchBackend; rexBin?: string; notificationsEnabled?: boolean; enabled?(adapterId: string): boolean }>;
+  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; defaultLaunchBackend?: LaunchBackend; herdrCoreSocketPath?: string; rexBin?: string; notificationsEnabled?: boolean; enabled?(adapterId: string): boolean }>;
   /**
    * One backend used as-is instead of composing the configured ones (tests). `connect` resolves its version, or
    * throws when it is unreachable. Production leaves it out and supplies the clients below.

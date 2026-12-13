@@ -938,3 +938,231 @@ describe("MuxSettings Remote host aliases (#248)", () => {
     );
   });
 });
+
+describe("MuxSettings on-demand Health Check", () => {
+  function sampleDiagnostics(overrides: Record<string, unknown> = {}) {
+    return {
+      pluginVersion: "0.6.4",
+      nodeVersion: "v22.14.0",
+      piEnabled: true,
+      enabledHarnesses: { claude: true, codex: true, agy: false, pi: true, generic: true },
+      backend: { connected: true, version: "tmux 3.4", error: null },
+      companion: { state: "missing", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" },
+      companions: { pi: { state: "missing", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" } },
+      sessionHooks: {
+        claude: { state: "not_installed", available: true },
+        codex: { state: "outdated", available: true },
+        agy: { state: "not_installed", available: true },
+      },
+      paseoUsageGuard: {
+        configPath: "~/.paseo/config.json",
+        usageEnabled: false,
+        safe: true,
+        warning: null,
+      },
+      backends: {
+        mode: "auto",
+        herdrCore: {
+          enabled: true,
+          available: false,
+          reason: "not_running",
+          configured: false,
+          wasAvailable: false,
+          version: null,
+          terminals: 0,
+          error: "socket missing",
+        },
+        rex: {
+          enabled: true,
+          available: false,
+          reason: "not_installed",
+          configured: false,
+          wasAvailable: false,
+          version: null,
+          sessions: 0,
+          error: "rex not found",
+        },
+        tmux: {
+          enabled: true,
+          available: true,
+          reason: "ready",
+          configured: false,
+          wasAvailable: true,
+          version: "3.4",
+          sessions: 2,
+          error: null,
+        },
+      },
+      cliVersions: {
+        paseo: "0.21.0",
+        backends: { herdrCore: null, rex: null, tmux: "tmux 3.4" },
+        agents: { claude: "2.1.0", codex: null, agy: "1.4.2", pi: "0.55.0" },
+      },
+      compatWarnings: [],
+      agents: [],
+      counts: { agents: 0, inputReady: 0, degraded: 0, readOnly: 0, unknown: 0 },
+      ...overrides,
+    };
+  }
+
+  it("does not run on mount, runs on Run check click, renders all 4 groups, and copies session hook command with no hook install button", async () => {
+    const initialTree = await renderSettings();
+    expect(mockRpcFn).not.toHaveBeenCalled();
+
+    const diagSection = collectElements(initialTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const runAction = collectElements(diagSection, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
+    expect(runAction.props?.actionLabel).toBe("Run check");
+    expect(textContent(diagSection)).not.toContain("ENVIRONMENT");
+
+    mockRpcFn.mockResolvedValueOnce(sampleDiagnostics());
+    await (runAction.props!.onPress as () => Promise<void>)();
+    expect(mockRpcFn).toHaveBeenCalledTimes(1);
+    expect(mockRpcFn).toHaveBeenCalledWith({});
+
+    const checkedTree = await renderSettings();
+    const checkedDiag = collectElements(checkedTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const headers = collectElements(
+      checkedDiag,
+      (el) => el.type === "Text" && el.props?.accessibilityRole === "header",
+    ).map(textContent);
+    expect(headers).toEqual(["ENVIRONMENT", "TERMINAL BACKENDS", "AGENTS", "CONFIGURATION"]);
+
+    const txt = textContent(checkedDiag);
+    expect(txt).toContain("Mux plugin");
+    expect(txt).toContain("0.6.4");
+    expect(txt).toContain("v22.14.0");
+    expect(txt).toContain("Not running");
+    expect(txt).toContain("Not installed");
+    expect(txt).toContain("Available");
+    expect(txt).toContain("Version not detected");
+    expect(txt).toContain("Optional hook not installed");
+    expect(txt).toContain("Session hook outdated");
+    expect(txt).toContain("node plugin/scripts/install-tmux-hooks.mjs --optional");
+    expect(txt).toContain("Usage polling is disabled in ~/.paseo/config.json.");
+
+    // Hook controls are copy-only: never offer an install/update button for hooks.
+    const diagButtons = collectElements(
+      checkedDiag,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button",
+    );
+    const copyClaudeBtn = diagButtons.find(
+      (el) => el.props?.accessibilityLabel === "Copy session hook command for Claude Code",
+    );
+    expect(copyClaudeBtn).toBeDefined();
+    expect(textContent(copyClaudeBtn)).toBe("Copy command");
+    expect(diagButtons.some((el) => /install.*hook|update.*hook/i.test(String(el.props?.accessibilityLabel ?? "")))).toBe(false);
+
+    (copyClaudeBtn!.props!.onPress as () => void)();
+    await Promise.resolve();
+    expect(mockCopyText).toHaveBeenCalledExactlyOnceWith("node plugin/scripts/install-tmux-hooks.mjs --optional");
+
+    const afterCopyTree = await renderSettings();
+    const afterCopyDiag = collectElements(afterCopyTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const copiedBtn = collectElements(
+      afterCopyDiag,
+      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Copy session hook command for Claude Code",
+    )[0];
+    expect(textContent(copiedBtn)).toBe("Copied");
+  });
+
+  it("supports companion Install, Update, and Replace-with-confirmation inside Health Check and refreshes diagnostics on success", async () => {
+    // 1) Missing companion -> Install button triggers install and refreshes diagnostics onSuccess
+    mockRpcFn.mockResolvedValueOnce(
+      sampleDiagnostics({
+        companions: { pi: { state: "missing", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" } },
+      }),
+    );
+    const tree1 = await renderSettings();
+    const run1 = collectElements(tree1, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
+    await (run1.props!.onPress as () => Promise<void>)();
+
+    const missingTree = await renderSettings();
+    const diagMissing = collectElements(missingTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const installBtn = collectElements(
+      diagMissing,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button" && textContent(el) === "Install",
+    )[0];
+    expect(installBtn).toBeDefined();
+
+    (installBtn!.props!.onPress as () => void)();
+    expect(mockInstallState.mutate).toHaveBeenCalledWith("install", expect.objectContaining({ onSuccess: expect.any(Function) }));
+
+    // Simulate onSuccess refreshing diagnostics to "outdated"
+    mockRpcFn.mockResolvedValueOnce(
+      sampleDiagnostics({
+        companions: { pi: { state: "outdated", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" } },
+      }),
+    );
+    const installOpts = mockInstallState.mutate.mock.calls[0]![1] as { onSuccess?: () => void };
+    installOpts.onSuccess?.();
+    await Promise.resolve();
+    expect(mockRpcFn).toHaveBeenCalledTimes(2);
+
+    // 2) Outdated companion -> Update button
+    const outdatedTree = await renderSettings();
+    const diagOutdated = collectElements(outdatedTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const updateBtn = collectElements(
+      diagOutdated,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button" && textContent(el) === "Update",
+    )[0];
+    expect(updateBtn).toBeDefined();
+
+    // 3) Foreign companion -> Replace requires inline confirmation Banner (never auto-replaces)
+    mockRpcFn.mockResolvedValueOnce(
+      sampleDiagnostics({
+        companions: { pi: { state: "foreign", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" } },
+      }),
+    );
+    const runForeign = collectElements(outdatedTree, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
+    await (runForeign.props!.onPress as () => Promise<void>)();
+
+    const foreignTree = await renderSettings();
+    const diagForeign = collectElements(foreignTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const replaceTrigger = collectElements(
+      diagForeign,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button" && textContent(el) === "Replace",
+    )[0];
+    expect(replaceTrigger).toBeDefined();
+    mockInstallState.mutate.mockClear();
+    (replaceTrigger!.props!.onPress as () => void)();
+    expect(mockInstallState.mutate).not.toHaveBeenCalled();
+
+    const confirmTree = await renderSettings();
+    const diagConfirm = collectElements(confirmTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const confirmBanner = collectElements(diagConfirm, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(confirmBanner).toBeDefined();
+    expect(textContent(confirmBanner)).toContain("Replace existing file?");
+    const confirmBtn = collectElements(
+      confirmBanner,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button" && textContent(el) === "Replace",
+    )[0];
+    expect(confirmBtn).toBeDefined();
+    (confirmBtn!.props!.onPress as () => void)();
+    expect(mockInstallState.mutate).toHaveBeenCalledWith("replace", expect.objectContaining({ onSuccess: expect.any(Function) }));
+  });
+
+  it("renders Health Check cleanly in compact (390px) layout with stacked hook command box", async () => {
+    mockRpcFn.mockResolvedValueOnce(sampleDiagnostics());
+    const initialTree = await renderSettings({ compact: true });
+    const runAction = collectElements(initialTree, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
+    await (runAction.props!.onPress as () => Promise<void>)();
+
+    const compactTree = await renderSettings({ compact: true });
+    const diag = collectElements(compactTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const codeBoxes = collectElements(
+      diag,
+      (el) =>
+        el.type === "View" &&
+        Array.isArray(el.props?.style) &&
+        el.props.style.some(
+          (entry) =>
+            entry &&
+            typeof entry === "object" &&
+            (entry as { flexDirection?: string }).flexDirection === "column" &&
+            (entry as { alignItems?: string }).alignItems === "stretch",
+        ),
+    );
+    expect(codeBoxes.length).toBeGreaterThan(0);
+    expect(textContent(codeBoxes[0])).toContain("node plugin/scripts/install-tmux-hooks.mjs --optional");
+  });
+});
