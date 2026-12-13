@@ -22,6 +22,7 @@ const USER_SCRIPTS = ["scripts/install-tmux-hooks.mjs", "scripts/uninstall-hooks
 
 /** Development and CI scripts: never run on a user's machine by the plugin or the setup guide. Not scanned. */
 const DEV_SCRIPTS: Record<string, string> = {
+  "scripts/bench-agy-hook.mjs": "local micro-benchmark for agy hook POSIX sh fast-exit vs python3 latency",
   "scripts/capture-tui-fixtures.mjs": "records TUI fixtures; serves a throwaway 127.0.0.1 HTTP stub to the agent CLIs",
   "scripts/nightly-real-cli-check.mjs": "nightly CI canary",
   "scripts/read-compat.mjs": "CI helper that prints pinned upstream versions",
