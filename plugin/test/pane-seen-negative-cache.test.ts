@@ -10,7 +10,8 @@ import {
 } from "../server/rpc.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
-import { DEFAULT_VIEWER_LEASE_TTL_MS, FinishedUnseenStore } from "../server/finished-unseen.js";
+import { FinishedUnseenStore } from "../server/finished-unseen.js";
+import { DEFAULT_VIEWER_LEASE_TTL_MS } from "../server/finished-unseen-identity.js";
 import type { AgentInfo, AgentSessionRef } from "../server/backend/protocol.js";
 import type { MuxHarnessSession } from "../server/session.js";
 import { muxOverviewRpc, muxPaneSeenRpc } from "../shared/rpc.js";
