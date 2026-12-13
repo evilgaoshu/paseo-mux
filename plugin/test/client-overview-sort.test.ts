@@ -3,7 +3,7 @@ import {
   deriveProject,
   isMeaningfulWorkspaceLabel,
   projectNameFromPath,
-} from "../client/helpers.js";
+} from "../client/helpers-place.js";
 import {
   DEFAULT_OVERVIEW_SORT,
   defaultSortDirection,

@@ -25,7 +25,7 @@ import {
 } from "../shared/rpc.js";
 import { muxSettings } from "../shared/settings.js";
 import { herdrCoreClientAttachSpec, openMuxTerminal, tmuxClientAttachSpec } from "../client/actions.js";
-import { backendLabel, backendOf, describeBackends } from "../client/helpers.js";
+import { backendLabel, backendOf, describeBackends } from "../client/helpers-backend.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
 function mockBackend(handlers: {

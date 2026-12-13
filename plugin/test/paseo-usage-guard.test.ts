@@ -12,7 +12,7 @@ import {
 import { registerManagementRpcs } from "../server/rpc.js";
 import { PASEO_CONFIG_BACKUP_PREFIX } from "../shared/persisted-names.js";
 import { muxOverviewRpc, muxUsageGuardDisableRpc } from "../shared/rpc.js";
-import { usageGuardBanner } from "../client/helpers.js";
+import { usageGuardBanner } from "../client/helpers-backend.js";
 import {
   beginUsageGuardFix,
   dismissUsageGuardFix,

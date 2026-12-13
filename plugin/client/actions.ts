@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { errorMessage, remoteHostOf, needsHomeExpansion, validateFolder } from "./helpers.js";
+import { errorMessage, remoteHostOf } from "./helpers.js";
+import { needsHomeExpansion, validateFolder } from "./helpers-place.js";
 import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { LaunchBackendWire, OverviewAgent } from "../shared/rpc.js";
 

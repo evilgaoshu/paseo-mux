@@ -10,14 +10,9 @@ import {
 } from "../../shared/rpc.js";
 import { openMuxTerminal, type ResolveHome } from "../actions.js";
 import { openWorkspaceTerminal } from "../terminal-focus.js";
-import {
-  backendLabel,
-  backendOf,
-  errorMessage,
-  OVERVIEW_QUERY_KEY,
-  OVERVIEW_STALE_MS,
-  type CompanionAction,
-} from "../helpers.js";
+import { errorMessage, OVERVIEW_QUERY_KEY, OVERVIEW_STALE_MS } from "../helpers.js";
+import { backendLabel, backendOf } from "../helpers-backend.js";
+import type { CompanionAction } from "../helpers-companion.js";
 import type { Navigation } from "./styles.js";
 import { useViewedAgentIds, useViewedTerminalIds } from "../viewed-agents.js";
 import {

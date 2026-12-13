@@ -12,7 +12,9 @@ import {
   formatUnavailableBackendDetail,
   type BackendStatusLabel,
 } from "./backend-health.js";
-import { usageGuardBanner, type CompanionAction, type StatusTone } from "./helpers.js";
+import type { StatusTone } from "./helpers.js";
+import { usageGuardBanner } from "./helpers-backend.js";
+import type { CompanionAction } from "./helpers-companion.js";
 
 /** Manual copyable command for installing or updating optional agent session hooks (never executed automatically). */
 export const SESSION_HOOK_INSTALL_COMMAND = "node plugin/scripts/install-tmux-hooks.mjs --optional";

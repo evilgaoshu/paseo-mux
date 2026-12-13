@@ -1,7 +1,8 @@
 import { memo, useCallback, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { agentLabel, deriveProject } from "../helpers.js";
+import { agentLabel } from "../helpers.js";
+import { deriveProject } from "../helpers-place.js";
 import { agoText, stateDurationText, TICK_SPEECH_MS } from "../time.js";
 import { parseTimestampMs, type FlatAgent } from "../view.js";
 import * as overviewHooks from "./hooks.js";

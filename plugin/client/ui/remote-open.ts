@@ -6,14 +6,8 @@ import { muxChatReadyRpc, type OverviewAgent } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
 import { recordOpenedRemoteChat } from "../cross-host-viewer.js";
 import { cancelPendingTerminalFocus } from "../terminal-focus.js";
-import {
-  errorMessage,
-  localTerminalIdOnRemote,
-  remoteHostOf,
-  rowActions,
-  type RemoteHostTargetState,
-  type RowActions,
-} from "../helpers.js";
+import { errorMessage, localTerminalIdOnRemote, remoteHostOf } from "../helpers.js";
+import { rowActions, type RemoteHostTargetState, type RowActions } from "../helpers-row-actions.js";
 import type { Navigation } from "./styles.js";
 import { useMarkPaneSeen } from "./base-hooks.js";
 import { getPaseoClientFn, type RemoteHostsState } from "./remote-hosts.js";

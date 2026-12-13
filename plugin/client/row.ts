@@ -1,6 +1,7 @@
 import type { BlockingSubprocess } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
-import { agentSpeech, isFinishedUnseen, paneText, plainState, shortPath, statusLabel, tabText, workspaceText } from "./helpers.js";
+import { agentSpeech, isFinishedUnseen, statusLabel } from "./helpers.js";
+import { paneText, plainState, shortPath, tabText, workspaceText } from "./helpers-place.js";
 import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, TICK_SLOW_MS, TICK_SPEECH_MS, tickIntervalMs, type CacheState } from "./time.js";
 
 /** Format a display-only longest-running descendant subprocess (e.g. `npm test · 42s`). */

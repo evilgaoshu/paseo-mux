@@ -2,7 +2,7 @@ import { useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { BackendKind } from "../../shared/rpc.js";
-import { backendLabel } from "../helpers.js";
+import { backendLabel } from "../helpers-backend.js";
 import { LOCAL_HOST, type BackendFilter, type HostFilter } from "../view.js";
 import { BackendIcon, Button, Chip, HostIcon, SheetSection } from "./primitives.js";
 import { SPACE, toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";

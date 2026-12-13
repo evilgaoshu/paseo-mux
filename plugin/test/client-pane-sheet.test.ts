@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  companionNotice,
   PASEO_MUX_INSTALL_COMMAND,
   type RemoteHostConnectionStatus,
-  type RemoteHostTargetState,
 } from "../client/helpers.js";
+import { companionNotice } from "../client/helpers-companion.js";
+import type { RemoteHostTargetState } from "../client/helpers-row-actions.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import { boundChats } from "./remote-fixtures.js";
 
