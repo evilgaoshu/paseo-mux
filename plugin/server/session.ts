@@ -183,7 +183,7 @@ export class MuxHarnessSession {
       return;
     }
     try {
-      const listed = await this.adapter.listCommands({ cwd, host: { home: homedir(), env: process.env } });
+      const listed = await this.adapter.listCommands({ cwd, host: this.deps.host ?? { home: homedir(), env: process.env } });
       if (this.isAborted) return;
       const seen = new Set<string>();
       const commands: ProviderCommand[] = [];

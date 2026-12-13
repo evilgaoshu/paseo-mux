@@ -175,7 +175,7 @@ export class SessionTelemetry {
     if (!force && this.passiveQuota && session.now() - this.passiveQuota.readAt < PASSIVE_QUOTA_READ_INTERVAL_MS) return;
     this.passiveQuotaReading = true;
     const generation = session.state.generation;
-    const host = { home: homedir(), env: process.env };
+    const host = session.deps.host ?? { home: homedir(), env: process.env };
     const snapshot = this.lastPassiveSnapshot;
     const settle = (quota: QuotaSnapshot | null) => {
       if (!session.current(generation)) return;
