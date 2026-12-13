@@ -4,6 +4,7 @@ import {
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type ClosePaneOptions,
   type GuardedSendKeysOptions,
   type InterruptPaneOptions,
   type PaneBackend,
@@ -292,8 +293,8 @@ export class HerdrCoreClient implements PaneBackend {
     return this.snapshots.listTabs(options);
   }
 
-  listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
-    return this.snapshots.listPanes(options);
+  listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+    return this.snapshots.listPanes(options, fresh);
   }
 
   /**
@@ -328,7 +329,7 @@ export class HerdrCoreClient implements PaneBackend {
     return this.agents.closeTab(tabId, options);
   }
 
-  closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  closePane(paneId: string, options: ClosePaneOptions = {}): Promise<{ type: "ok" }> {
     return this.agents.closePane(paneId, options);
   }
 

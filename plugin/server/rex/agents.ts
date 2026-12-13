@@ -1,7 +1,6 @@
 import { sleep } from "../backend/async.js";
-import type { SendKeysOptions } from "../backend/pane-backend.js";
+import type { ClosePaneOptions, SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
 import { BackendError, isAbortedOrRetiredError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { SendTextOptions } from "../backend/pane-backend.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -209,8 +208,24 @@ export class RexAgents {
     return { type: "ok" };
   }
 
-  async closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
-    const block = await this.inspector.resolveBlockTarget(paneId, options);
+  async closePane(paneId: string, options: ClosePaneOptions = {}): Promise<{ type: "ok" }> {
+    if (
+      options.expectedPid !== undefined &&
+      (!Number.isSafeInteger(options.expectedPid) || options.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
+    }
+    const block = await this.inspector.resolveBlockTarget(paneId, options, Boolean(options.expectedPid));
+    if (options.expectedPid !== undefined) {
+      const nsPaneId = toRexPaneId(block.id, block.host);
+      const live = await this.inspector.inspectLiveForeground(block, options);
+      if (live.proc.foreground_unknown) {
+        throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`);
+      }
+      if (live.proc.foreground_process_group_id !== options.expectedPid) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+    }
     await this.transport.runServerFor(block.host, ["block", "close", "-s", block.sessionId, block.id], {
       signal: options.signal,
     });

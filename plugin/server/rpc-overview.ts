@@ -1,12 +1,14 @@
 import { isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type SessionHookStatus } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaneCloseIdentity, type SessionHookStatus } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { sessionRefOf } from "./binding.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeRexBinaryStatus } from "./cli-versions.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
+import { processInstanceId } from "./backend/process-instance.js";
+import { isDefaultBlockingSubprocessReaderDisabled } from "./backend/ps-table-cache.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
 import { type AgentInfo, type IntegrationInfo, IntegrationListResultSchema, type PaneProcessInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import { mergeIntegrations, type PaneBackendClient } from "./backend/composite.js";
@@ -104,11 +106,20 @@ export async function buildOverviewSnapshot(
     const rexBinCommand = rexPath && isAbsolute(rexPath) ? shellQuoteArg(rexPath) : "rex";
     const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
     const fetchedProcesses = await paneProcesses(chats, live, resolver, active.req);
+    for (const [terminalId, proc] of fetchedProcesses) {
+      const target = live.get(terminalId);
+      if (target && !processCache.has(target.pane_id)) {
+        processCache.set(target.pane_id, Promise.resolve(proc));
+      }
+    }
     const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
     if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
       const ownerIds = [...reconciled.values()].map((entry) => entry.owner.agentId);
       void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
     }
+    const localAgents = agents.filter(
+      (agent) => (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null,
+    );
     const workingAgents = agents.filter((agent) => !isPlain(agent) && agent.agent_status === "working");
     const isRestartEligible = (agent: AgentInfo): boolean => {
       if (isPlain(agent)) return false;
@@ -129,10 +140,47 @@ export async function buildOverviewSnapshot(
           return [agent.terminal_id, proc];
         }),
       ).then((entries) => new Map(entries)),
+      Promise.all(
+        localAgents.map((agent) =>
+          fetchedProcesses.has(agent.terminal_id)
+            ? Promise.resolve(fetchedProcesses.get(agent.terminal_id) ?? null)
+            : fetchCachedPaneProcess(active.req, agent.pane_id, processCache),
+        ),
+      ),
     ]);
     const cachedProcesses = new Map(
       await Promise.all([...processCache.entries()].map(async ([paneId, pending]): Promise<[string, PaneProcessInfo | null]> => [paneId, await pending])),
     );
+    const localInstanceIds = new Map<number, string | null>();
+    if (deps.readProcessInstanceId || !isDefaultBlockingSubprocessReaderDisabled()) {
+      const uniqueLocalPids = new Set<number>();
+      for (const agent of localAgents) {
+        const proc = fetchedProcesses.get(agent.terminal_id) ?? cachedProcesses.get(agent.pane_id) ?? null;
+        if (!proc) continue;
+        if (
+          !proc.foreground_unknown &&
+          typeof proc.foreground_process_group_id === "number" &&
+          Number.isSafeInteger(proc.foreground_process_group_id) &&
+          proc.foreground_process_group_id > 0
+        ) {
+          uniqueLocalPids.add(proc.foreground_process_group_id);
+        }
+        if (typeof proc.shell_pid === "number" && Number.isSafeInteger(proc.shell_pid) && proc.shell_pid > 0) {
+          uniqueLocalPids.add(proc.shell_pid);
+        }
+      }
+      const readId = deps.readProcessInstanceId ?? ((pid: number) => processInstanceId(pid));
+      await Promise.all(
+        [...uniqueLocalPids].map(async (pid) => {
+          try {
+            const id = await readId(pid);
+            localInstanceIds.set(pid, id?.trim() ? id.trim().slice(0, 160) : null);
+          } catch {
+            localInstanceIds.set(pid, null);
+          }
+        }),
+      );
+    }
     const facts = new Map(await Promise.all(agents.map(async (agent): Promise<[string, AgentFacts]> => {
       const owner = ownerAdapter(reconciled, agent, resolver);
       // A pane with no agent has no session file: nothing is read for it.
@@ -270,6 +318,7 @@ export async function buildOverviewSnapshot(
               : null;
             const processInfo = fetchedProcesses.get(agent.terminal_id) ?? cachedProcesses.get(agent.pane_id) ?? null;
             const isRemote = (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null;
+            const isLocal = !isRemote;
             let pendingDecision: OverviewAgent["pendingDecision"] = null;
             if (!plain && !isRemote && agent.agent_status === "blocked" && bound && deps.openSessions) {
               const matching = deps.openSessions
@@ -288,6 +337,34 @@ export async function buildOverviewSnapshot(
               !plain && !isRemote && fact.transcriptRead && fact.summary.lastAssistantExcerpt
                 ? { text: fact.summary.lastAssistantExcerpt, at: fact.summary.lastAssistantExcerptAt }
                 : null;
+            const fgPid =
+              processInfo &&
+              !processInfo.foreground_unknown &&
+              typeof processInfo.foreground_process_group_id === "number" &&
+              Number.isSafeInteger(processInfo.foreground_process_group_id) &&
+              processInfo.foreground_process_group_id > 0
+                ? processInfo.foreground_process_group_id
+                : null;
+            const shellPid =
+              processInfo &&
+              typeof processInfo.shell_pid === "number" &&
+              Number.isSafeInteger(processInfo.shell_pid) &&
+              processInfo.shell_pid > 0
+                ? processInfo.shell_pid
+                : null;
+            const closeIdentity: PaneCloseIdentity | undefined =
+              isLocal && (!plain || processInfo !== null || program !== null)
+                ? {
+                    plain,
+                    agentKind: plain ? null : (agent.agent ?? null),
+                    sessionRef: plain ? null : sessionRefOf(agent),
+                    ...(plain ? { isShell: program?.isShell ?? false, program: program?.name ?? null } : {}),
+                    pid: fgPid,
+                    processInstanceId: fgPid !== null ? (localInstanceIds.get(fgPid) ?? null) : null,
+                    shellPid,
+                    shellInstanceId: shellPid !== null ? (localInstanceIds.get(shellPid) ?? null) : null,
+                  }
+                : undefined;
             const sampledPid = processInfo
               ? (processInfo.foreground_process_group_id && processInfo.foreground_process_group_id > 0
                   ? processInfo.foreground_process_group_id
@@ -356,6 +433,7 @@ export async function buildOverviewSnapshot(
               lastReply,
               ...(sampledPid ? { pid: sampledPid } : {}),
               ...(sampledTty ? { tty: sampledTty } : {}),
+              ...(closeIdentity ? { closeIdentity } : {}),
             };
           }),
         }));

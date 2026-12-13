@@ -151,6 +151,17 @@ Installing from a directory (`paseo plugin install /path`) skips this step; run 
 | … stopped, but starting it again failed: … | Run the command shown in the pane |
 | … input couldn't be verified after 30 s | Pi: check the companion is current |
 
+## Overview shows Reconnecting… or Close pane is refused
+
+| Message | Fix |
+|---|---|
+| `Reconnecting… · updated …` (header badge) / `Reconnecting — wait for fresh data before restarting or closing this pane.` | The Paseo host disconnected or the overview subscription is reconnecting while showing cached data. **Close pane** and **Restart** stay disabled until a fresh snapshot arrives (brief reconnects under 1.5 s do not flicker). Viewing details and opening chats remain available. |
+| `Overview may be stale — refresh before restarting or closing this pane.` | The latest overview fetch returned an error while showing cached data. Tap **Refresh** (or **Retry**) before closing or restarting a pane. |
+| `This pane no longer matches the selected terminal; nothing was closed.` | The pane exited, moved, or `terminalId` and `paneId` no longer refer to the same live pane; Mux refreshed the list and left everything untouched. |
+| `The agent is no longer running in this pane; nothing was closed.` / `A different agent is now running in this pane; nothing was closed.` / `The agent exited to a shell prompt; nothing was closed.` / `The session running in this pane changed; nothing was closed.` | The pane's occupant changed after the overview snapshot was taken; check the refreshed list before closing. |
+| `The process running in this pane changed; nothing was closed.` / `A foreground program is now running in this shell pane; nothing was closed.` / `The shell in this pane was restarted or replaced; nothing was closed.` / `A different program is now running in this pane; nothing was closed.` | The live process (PID or start time) changed in the pane (for example a program started in a plain shell, a PID was reused, or the tmux server restarted); nothing was closed or archived. |
+| `Could not verify the foreground process in this pane.` / `Could not inspect the live process in this pane (…).` | Live process inspection failed or returned unknown; Mux did not close the pane automatically. Check what is running and tap **Close anyway** only if you are sure you want to terminate it. |
+
 ## Starting a new agent fails
 
 | Message | Fix |

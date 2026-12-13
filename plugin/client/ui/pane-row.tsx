@@ -155,7 +155,7 @@ export const PaneRowContent = memo(function PaneRowContent({
  * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
  * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
-export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, summaryRow, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, stale = false, summaryRow, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
   item: FlatAgent;
   skewMs: number;
   first: boolean;
@@ -164,6 +164,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   showRowBackend?: boolean;
   hideRowHarness?: boolean;
   canEnablePiInput?: boolean;
+  stale?: boolean;
   /** Optional extra summary line rendered under the title (e.g. pending decision or last reply). */
   summaryRow?: ReactNode;
   remoteHosts?: RemoteHostsState | null;
@@ -397,11 +398,14 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
         {!compact && actions.closePane && onClosePane ? (
           <IconButton
             icon="X"
-            label={`Close ${label}`}
-            disabled={busy}
+            label={stale ? `Close ${label} (unavailable while reconnecting)` : `Close ${label}`}
+            disabled={busy || stale}
             dimmed={rowCloseDimmed}
             onFocusChange={setCloseFocused}
-            onPress={() => onClosePane(item)}
+            onPress={() => {
+              if (busy || stale) return;
+              onClosePane(item);
+            }}
             styles={styles}
           />
         ) : null}

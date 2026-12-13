@@ -575,11 +575,13 @@ it("a pane-mode chat stays live when the process cannot be read", async () => {
   expect(row.paseoAgentId).toBe("bound");
 });
 
-it("a pane-mode chat that never bound a process stays live and costs no process read", async () => {
+it("a pane-mode chat that never bound a process stays live and costs no reconciliation process read", async () => {
   const row = await paneRow({ pid: 99 })([paneChat("never-validated", null)]);
   expect(row.paseoAgentId).toBe("never-validated");
-  // Only the chat's own pane is the question here; a pane with no agent is read for its program name, which is unrelated.
-  expect(fake.requestsFor("pane.process_info").filter((request) => request.params.pane_id === "p1")).toHaveLength(0);
+  // Overview performs at most one deduplicated cached read for `closeIdentity`, never an extra paneProcesses read.
+  const p1Reads = fake.requestsFor("pane.process_info").filter((request) => request.params.pane_id === "p1");
+  expect(p1Reads).toHaveLength(1);
+  expect(p1Reads[0]?.params.cached).toBe(true);
 });
 
 it("overview reports the companion state, including when the check fails or the backend is unavailable", async () => {
@@ -713,7 +715,16 @@ it("mux.companion auto-reloads an idle local target pane on install/reload and s
 });
 
 describe("mux.pane.close", () => {
-  const replyCloseOk = () => fake.reply("pane.close", { type: "ok" });
+  const seedLivePane = () => {
+    fake.reply("pane.list", {
+      type: "pane_list",
+      panes: [pane("p1", "tab1", "/first")],
+    });
+  };
+  const replyCloseOk = () => {
+    seedLivePane();
+    fake.reply("pane.close", { type: "ok" });
+  };
 
   it("rejects remote panes cleanly without touching the backend", async () => {
     replyCloseOk();
@@ -825,6 +836,7 @@ describe("mux.pane.close", () => {
   });
 
   it("propagates backend close failure without clearing finishedUnseen or archiving chats", async () => {
+    seedLivePane();
     fake.replyError("pane.close", "pane_not_found", "pane already gone");
     const finishedUnseen = new FinishedUnseenStore();
     finishedUnseen.markTurnCompleted("t-p1", null);

@@ -34,8 +34,9 @@ export async function buildLocalProcessIdentity(params: {
   if (params.cached) {
     return { type: "pane_process_identity", supported: true, remote: false, host: null, pid, instanceId: null, tty };
   }
-  const reader = params.readProcessInstanceId ?? processInstanceId;
-  const instanceId = await reader(pid);
+  const instanceId = params.readProcessInstanceId
+    ? await params.readProcessInstanceId(pid)
+    : await processInstanceId(pid, { fresh: true });
   return { type: "pane_process_identity", supported: true, remote: false, host: null, pid, instanceId, tty };
 }
 

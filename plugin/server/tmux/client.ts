@@ -4,6 +4,7 @@ import {
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type ClosePaneOptions,
   type GuardedSendKeysOptions,
   type PaneBackend,
   type SendKeysOptions,
@@ -181,6 +182,7 @@ export class TmuxClient implements PaneBackend {
     this.layout = new TmuxLayout({
       execTmux: this.execTmux,
       snapshots: this.snapshots,
+      processes: this.processes,
       scope: this.scope,
       now: options.now,
       sleep: (ms, signal) => sleepFn(ms, this.scope.effectiveSignal(signal)),
@@ -380,11 +382,11 @@ export class TmuxClient implements PaneBackend {
     return this.layout.closeTab(tabId, options);
   }
 
-  listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
-    return this.layout.listPanes(options);
+  listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+    return this.layout.listPanes(options, fresh);
   }
 
-  closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  closePane(paneId: string, options: ClosePaneOptions = {}): Promise<{ type: "ok" }> {
     return this.layout.closePane(paneId, options);
   }
 
@@ -547,9 +549,9 @@ export class TmuxClient implements PaneBackend {
     return this.paneIo.agentPrompt(params, options);
   }
 
-  /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached). */
-  snapshotState(options: RequestOptions = {}): Promise<TmuxObserverSnapshot> {
-    return this.snapshots.snapshotState(options);
+  /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
+  snapshotState(options: RequestOptions = {}, fresh = false): Promise<TmuxObserverSnapshot> {
+    return this.snapshots.snapshotState(options, fresh);
   }
 }
 

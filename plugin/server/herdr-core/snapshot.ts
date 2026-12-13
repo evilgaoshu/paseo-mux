@@ -269,8 +269,8 @@ export class HerdrCoreSnapshots {
     return { type: "tab_list", tabs };
   }
 
-  async listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
-    const { panes } = await this.buildSnapshot(options);
+  async listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+    const { panes } = await this.buildSnapshot(options, fresh);
     return { type: "pane_list", panes };
   }
 

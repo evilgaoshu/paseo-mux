@@ -106,6 +106,16 @@ interface ErrorBackoffTracker {
 
 const overviewErrorBackoff = new WeakMap<object, ErrorBackoffTracker>();
 
+/** Resets the exponential error-backoff tracker for an overview query cache entry (e.g. when the host reconnects). */
+export function resetOverviewErrorBackoff(query: OverviewRefetchQuery | null | undefined): void {
+  if (!query || typeof query !== "object" || !query.state) return;
+  const { errorUpdateCount = 0, dataUpdateCount = 0 } = query.state;
+  overviewErrorBackoff.set(query, {
+    lastDataUpdateCount: dataUpdateCount,
+    errorBaseline: errorUpdateCount,
+  });
+}
+
 /** Capped exponential backoff interval for foreground overview polling while consecutive fetches fail. */
 export function overviewErrorRefetchMs(consecutiveErrors: number): number {
   const step = Math.max(1, Math.min(consecutiveErrors, 10));

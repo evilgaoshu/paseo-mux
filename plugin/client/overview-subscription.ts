@@ -72,12 +72,16 @@ function writeOverviewSnapshot(snapshot: MuxOverview): void {
   }
 }
 
-function setStatus(next: OverviewSubscriptionStatus): void {
-  if (status === next) return;
-  status = next;
+function notifyStatusListeners(next: OverviewSubscriptionStatus): void {
   for (const listener of [...statusListeners]) {
     listener(next);
   }
+}
+
+function setStatus(next: OverviewSubscriptionStatus): void {
+  if (status === next) return;
+  status = next;
+  notifyStatusListeners(next);
 }
 
 function clearRetryTimer(): void {
@@ -139,9 +143,14 @@ function handleSubscriptionFailure(gen: number, error: unknown): void {
   activeHandle = null;
   safeCloseSubscriptionHandle(handle);
   if (isUnsupportedSubscriptionError(error)) {
+    const flippedPermanent = !permanentlyUnsupported;
     permanentlyUnsupported = true;
     clearRetryTimer();
-    setStatus("fallback");
+    if (status === "fallback") {
+      if (flippedPermanent) notifyStatusListeners(status);
+    } else {
+      setStatus("fallback");
+    }
     return;
   }
   setStatus("fallback");
@@ -309,6 +318,23 @@ export function getOverviewSubscriptionStatus(): OverviewSubscriptionStatus {
   return status;
 }
 
+/** True when the overview subscription is in transient fallback waiting to retry (not permanently unsupported). */
+export function isOverviewSubscriptionTransientFallback(): boolean {
+  return status === "fallback" && !permanentlyUnsupported && subscriber !== null;
+}
+
+/**
+ * Immediately clears any pending retry backoff and reopens the overview subscription when consumers are active
+ * and the host supports subscriptions. Returns `true` if a reconnect attempt started, `false` otherwise.
+ */
+export function reconnectOverviewSubscriptionNow(): boolean {
+  if (activeConsumers <= 0 || !subscriber || permanentlyUnsupported) return false;
+  clearRetryTimer();
+  retryAttempt = 0;
+  openSubscription();
+  return true;
+}
+
 /** Subscribes to status transitions; returns an unsubscribe function. */
 export function subscribeOverviewSubscriptionStatus(
   listener: (next: OverviewSubscriptionStatus) => void,
@@ -327,6 +353,34 @@ export function useOverviewSubscriptionStatus(): OverviewSubscriptionStatus {
     return subscribeOverviewSubscriptionStatus(setCurrent);
   }, []);
   return current;
+}
+
+export interface OverviewSubscriptionSnapshot {
+  readonly status: OverviewSubscriptionStatus;
+  readonly transientFallback: boolean;
+}
+
+function getOverviewSubscriptionSnapshot(): OverviewSubscriptionSnapshot {
+  return {
+    status: getOverviewSubscriptionStatus(),
+    transientFallback: isOverviewSubscriptionTransientFallback(),
+  };
+}
+
+/** React hook tracking both overview subscription status and whether a `"fallback"` is transient vs permanently unsupported. */
+export function useOverviewSubscriptionSnapshot(): OverviewSubscriptionSnapshot {
+  const [snapshot, setSnapshot] = useState<OverviewSubscriptionSnapshot>(getOverviewSubscriptionSnapshot);
+  useEffect(() => {
+    const sync = () => {
+      const next = getOverviewSubscriptionSnapshot();
+      setSnapshot((prev) =>
+        prev.status === next.status && prev.transientFallback === next.transientFallback ? prev : next,
+      );
+    };
+    sync();
+    return subscribeOverviewSubscriptionStatus(sync);
+  }, []);
+  return snapshot;
 }
 
 /** Resets all module state (intended for unit tests). */

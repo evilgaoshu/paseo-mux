@@ -129,9 +129,9 @@ export class TmuxSnapshotStore {
     return this.cache.fresh();
   }
 
-  /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached). */
-  async snapshotState(options: RequestOptions = {}): Promise<TmuxObserverSnapshot> {
-    const { panes, agents } = await this.get(options, false);
+  /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
+  async snapshotState(options: RequestOptions = {}, fresh = false): Promise<TmuxObserverSnapshot> {
+    const { panes, agents } = await this.get(options, fresh);
     return { panes, agents };
   }
 

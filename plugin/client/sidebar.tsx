@@ -61,7 +61,7 @@ export function MuxSidebarItem({ host, theme, currentScreen, openScreen }: Plugi
     setLocalHostId(host?.id);
   }, [host?.id]);
   const open = useCallback(() => openScreen({ screenId: OVERVIEW_SCREEN_ID }), [openScreen]);
-  const { query } = useOverview();
+  const { query } = useOverview(host?.id);
   const workspaces = query.data?.workspaces ?? EMPTY_WORKSPACES;
   const { blocked, finished } = useMemo(
     () => overviewAttentionCounts(workspaces),
@@ -129,7 +129,7 @@ export function MuxWorkspaceRowBadge({ workspaceId, host }: PluginWorkspaceRowBa
     () => extractWorkspaceDirectories(rawWorkspaceGroups),
     [rawWorkspaceGroups],
   );
-  const { query } = useOverview();
+  const { query } = useOverview(host?.id);
   const workspaces = query.data?.workspaces ?? EMPTY_WORKSPACES;
   const { blocked, finished } = useMemo(
     () => cachedWorkspaceAttentionCounts(workspaces, workspace?.directory, allWorkspaceDirectories),

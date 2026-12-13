@@ -277,25 +277,25 @@ export class RexHostSnapshots {
     return { type: "tab_list", tabs };
   }
 
-  async listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
-    const { panes } = await this.snapshotState(options);
+  async listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+    const { panes } = await this.snapshotState(options, fresh);
     return { type: "pane_list", panes };
   }
 
   /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
-  async snapshotState(options: RequestOptions = {}): Promise<RexObserverSnapshot> {
-    const snap = await this.fullSnapshot(options);
+  async snapshotState(options: RequestOptions = {}, fresh = false): Promise<RexObserverSnapshot> {
+    const snap = await this.fullSnapshot(options, fresh);
     return { panes: snap.panes, agents: snap.agents };
   }
 
-  private async fullSnapshot(options: RequestOptions): Promise<HostSnapshot> {
-    const localPromise = this.getHostSnapshot(null, options);
+  private async fullSnapshot(options: RequestOptions, fresh = false): Promise<HostSnapshot> {
+    const localPromise = this.getHostSnapshot(null, options, fresh);
     // Prevent unhandled rejection if `rawListRemoteHosts` aborts/throws before `localPromise` is awaited below.
     localPromise.catch(() => undefined);
     const remoteHosts = this.config.includeRemoteHosts ? await this.rawListRemoteHosts(options) : [];
     const [localSnap, ...remoteSnaps] = await Promise.all([
       localPromise,
-      ...remoteHosts.map((host) => this.getHostSnapshot(host, options)),
+      ...remoteHosts.map((host) => this.getHostSnapshot(host, options, fresh)),
     ]);
     const sessions: RawRexSession[] = [];
     const windows: RawRexWindow[] = [];
@@ -370,16 +370,28 @@ export class RexHostSnapshots {
     });
   }
 
-  private async getHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
+  private async getHostSnapshot(host: string | null, options: RequestOptions, fresh = false): Promise<HostSnapshot> {
     const effective = this.scope.effectiveSignal(options.signal);
     if (effective.aborted) {
       throw this.scope.abortError(REX_ABORT_MESSAGE, effective);
     }
     const cache = this.hostCache(host ?? "");
-    const fresh = cache.fresh();
     if (fresh) {
-      if (!fresh.stale || host === null) return fresh;
-      if (this.isUsableRemoteStaleSnapshot(host, fresh)) return fresh;
+      if (host === null) {
+        return cache.bypass(() => this.fetchHostSnapshot(null, options, { live: true }), effective);
+      }
+      return cache.bypass(
+        () =>
+          this.fetchHostSnapshot(host, options, { live: true, throwOnRemoteError: false }).catch(
+            (): HostSnapshot => emptyHostSnapshot(host),
+          ),
+        effective,
+      );
+    }
+    const freshSnap = cache.fresh();
+    if (freshSnap) {
+      if (!freshSnap.stale || host === null) return freshSnap;
+      if (this.isUsableRemoteStaleSnapshot(host, freshSnap)) return freshSnap;
       return emptyHostSnapshot(host);
     }
 

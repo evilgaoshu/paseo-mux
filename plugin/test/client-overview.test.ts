@@ -200,6 +200,13 @@ function collectElements(node: unknown, predicate: (el: ElementNode) => boolean,
     if (predicate(el)) out.push(el);
     if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
     if (el.type === "FlatList" && el.props) collectElements(flatListContent(el.props), predicate, out);
+    const memoInner =
+      el.type && typeof el.type === "object" && "type" in el.type
+        ? (el.type as { type?: unknown }).type
+        : null;
+    if (typeof memoInner === "function" && memoInner.name === "OverviewStatusBadge" && el.props) {
+      collectElements((memoInner as (props: Record<string, unknown>) => unknown)(el.props), predicate, out);
+    }
   }
   return out;
 }

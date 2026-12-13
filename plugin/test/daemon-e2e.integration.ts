@@ -504,6 +504,122 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
     }
   }, 60_000);
 
+  it("verifies live pane identity before closing: refuses stale close after process replacement, allows same-shell command completion, and accepts fresh identity", async () => {
+    const before = await call(muxOverviewRpc, {});
+    const ws = before.workspaces.find((w) => w.label === "e2e");
+    expect(ws).toBeDefined();
+
+    const paneA = await call(muxPaneCreateRpc, { workspaceId: ws!.workspaceId });
+    const paneB = await call(muxPaneCreateRpc, { workspaceId: ws!.workspaceId });
+    const rawA = paneA.paneId.slice("tmux:".length);
+    const rawB = paneB.paneId.slice("tmux:".length);
+
+    const listTmuxPanes = async () => {
+      const { stdout } = await tmux(["list-panes", "-a", "-F", "#{pane_id}"]);
+      return stdout.trim().split("\n").map((line) => line.trim()).filter(Boolean);
+    };
+
+    try {
+      // Wait for both newly created shell panes to report populated local `closeIdentity`.
+      const initialIdentities = await waitFor(
+        "closeIdentity populated for paneA and paneB",
+        async () => {
+          const ov = await call(muxOverviewRpc, {});
+          const all = ov.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
+          const a = all.find((item) => item.terminalId === paneA.terminalId);
+          const b = all.find((item) => item.terminalId === paneB.terminalId);
+          if (
+            a?.closeIdentity?.plain &&
+            a.closeIdentity.isShell &&
+            a.closeIdentity.processInstanceId &&
+            a.closeIdentity.shellInstanceId &&
+            b?.closeIdentity?.plain &&
+            b.closeIdentity.isShell &&
+            b.closeIdentity.processInstanceId &&
+            b.closeIdentity.shellInstanceId
+          ) {
+            return { a: a.closeIdentity, b: b.closeIdentity };
+          }
+          return undefined;
+        },
+        15_000,
+      );
+
+      // 1. Mismatched `terminalId` and `paneId` MUST be refused without closing either pane.
+      const mismatchRes = await call(muxPaneCloseRpc, {
+        terminalId: paneA.terminalId,
+        paneId: paneB.paneId,
+        expected: initialIdentities.a,
+      });
+      expect(mismatchRes).toMatchObject({ closed: false, status: "changed", archived: [], archiveFailures: [] });
+      const panesAfterMismatch = await listTmuxPanes();
+      expect(panesAfterMismatch).toContain(rawA);
+      expect(panesAfterMismatch).toContain(rawB);
+
+      // 2. Plain shell runs a short command and returns to the SAME shell prompt -> stale pre-command identity STILL closes cleanly.
+      await tmux(["send-keys", "-t", rawB, "true", "Enter"]);
+      await new Promise((r) => setTimeout(r, 300));
+      const sameShellRes = await call(muxPaneCloseRpc, {
+        terminalId: paneB.terminalId,
+        paneId: paneB.paneId,
+        expected: initialIdentities.b,
+      });
+      expect(sameShellRes).toEqual({ closed: true, archived: [], archiveFailures: [] });
+      expect(await listTmuxPanes()).not.toContain(rawB);
+
+      // 3. Replace foreground process in paneA (`sleep 60`) -> closing with the stale shell identity MUST be refused.
+      await tmux(["send-keys", "-t", rawA, "sleep 60", "Enter"]);
+      const sleepIdentity = await waitFor(
+        "paneA foreground changed to sleep",
+        async () => {
+          const ov = await call(muxOverviewRpc, {});
+          const a = ov.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((item) => item.terminalId === paneA.terminalId);
+          if (
+            a?.closeIdentity?.plain &&
+            a.closeIdentity.isShell === false &&
+            a.closeIdentity.processInstanceId &&
+            a.closeIdentity.processInstanceId !== initialIdentities.a.processInstanceId
+          ) {
+            return a.closeIdentity;
+          }
+          return undefined;
+        },
+        15_000,
+      );
+
+      const staleCloseRes = await call(muxPaneCloseRpc, {
+        terminalId: paneA.terminalId,
+        paneId: paneA.paneId,
+        expected: initialIdentities.a,
+      });
+      expect(staleCloseRes).toMatchObject({ closed: false, status: "changed", archived: [], archiveFailures: [] });
+      expect(staleCloseRes.reason).toBeTruthy();
+      expect(await listTmuxPanes()).toContain(rawA);
+
+      // Even `confirmUnverified: true` MUST NEVER bypass a confirmed process change.
+      const forcedStaleRes = await call(muxPaneCloseRpc, {
+        terminalId: paneA.terminalId,
+        paneId: paneA.paneId,
+        expected: initialIdentities.a,
+        confirmUnverified: true,
+      });
+      expect(forcedStaleRes).toMatchObject({ closed: false, status: "changed", archived: [], archiveFailures: [] });
+      expect(await listTmuxPanes()).toContain(rawA);
+
+      // 4. Closing with the fresh identity for `sleep 60` succeeds.
+      const freshCloseRes = await call(muxPaneCloseRpc, {
+        terminalId: paneA.terminalId,
+        paneId: paneA.paneId,
+        expected: sleepIdentity,
+      });
+      expect(freshCloseRes).toEqual({ closed: true, archived: [], archiveFailures: [] });
+      expect(await listTmuxPanes()).not.toContain(rawA);
+    } finally {
+      await tmux(["kill-pane", "-t", rawA]).catch(() => {});
+      await tmux(["kill-pane", "-t", rawB]).catch(() => {});
+    }
+  }, 60_000);
+
   it("reloads the plugin and keeps its settings and the live tmux layout", async () => {
     const before = await call(muxOverviewRpc, {});
     const reloaded = await client.reloadPlugin(PLUGIN_ID);

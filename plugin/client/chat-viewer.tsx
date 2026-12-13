@@ -23,6 +23,7 @@ import {
   isViewerSubscriptionAvailable,
   noteViewerSubscriptionError,
   openPaneViewingSubscription,
+  subscribeViewerHostRecovery,
 } from "./viewer-subscription.js";
 
 interface WebSentinelElement {
@@ -202,6 +203,7 @@ function MuxChatViewerActive({
     let timer: ReturnType<typeof setInterval> | null = null;
     let releaseViewed: (() => void) | null = null;
     let unsubscribeAgent: (() => void) | null = null;
+    let currentObservedEl: WebSentinelElement | null = null;
     let localTerminalId: string | null = null;
     let settled = false;
 
@@ -395,6 +397,7 @@ function MuxChatViewerActive({
     const acquireLease = (observedEl: WebSentinelElement | null) => {
       if (holding) return;
       holding = true;
+      currentObservedEl = observedEl;
       const gen = ++leaseGen;
       usingRpcFallback = false;
       hasRpcLease = false;
@@ -465,6 +468,7 @@ function MuxChatViewerActive({
     const releaseLease = () => {
       if (!holding) return;
       holding = false;
+      currentObservedEl = null;
       leaseGen += 1;
       pendingUpgradeGen += 1;
       clearUpgradeRetryTimer();
@@ -527,7 +531,22 @@ function MuxChatViewerActive({
       acquireLease(null);
     }
 
+    const unsubscribeHostRecovery = subscribeViewerHostRecovery((recoveredHostId) => {
+      if (recoveredHostId && hostId && recoveredHostId !== hostId) return;
+      if (!holding || !usingRpcFallback) return;
+      if (isViewerSubscriptionAvailable()) {
+        clearUpgradeRetryTimer();
+        upgradeRetryAttempt = 0;
+        if (!pendingUpgradeHandle) {
+          attemptUpgradeToSubscription(leaseGen, currentObservedEl);
+        }
+      } else {
+        send(true);
+      }
+    });
+
     return () => {
+      unsubscribeHostRecovery();
       observer?.disconnect();
       releaseLease();
     };

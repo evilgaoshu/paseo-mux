@@ -269,6 +269,17 @@ function createHarness(opts: {
           },
         };
       }
+      if (method === "pane.process_identity") {
+        return {
+          type: "pane_process_identity",
+          supported: true,
+          remote: false,
+          host: null,
+          pid: 100,
+          instanceId: "100@start",
+          tty: "/dev/pts/1",
+        };
+      }
       throw new Error(`unexpected backend method: ${method}`);
     }),
     ping: async () => ({ type: "pong", version: "3.4", protocol: 1, capabilities: { tmuxVersion: "3.4", sessions: workspaces.length } }),

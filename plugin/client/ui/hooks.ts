@@ -24,16 +24,30 @@ import {
   acquireOverviewSubscription,
   getOverviewSubscriptionStatus,
   isOverviewSubscriptionManaged,
-  useOverviewSubscriptionStatus,
+  reconnectOverviewSubscriptionNow,
+  useOverviewSubscriptionSnapshot,
 } from "../overview-subscription.js";
+import {
+  classifyOverviewFreshness,
+  hostRecoveryCoordinator,
+  nextReconnectEpisode,
+  resolveCurrentHostStatus,
+  type CurrentHostStatus,
+  type HostStatusSummary,
+  type OverviewFreshness,
+  type ReconnectEpisode,
+} from "../overview-freshness.js";
+import { notifyViewerHostRecovery } from "../viewer-subscription.js";
 import {
   clearFinishedUnseenInOverview,
   OVERVIEW_RETRY_COUNT,
   overviewRefetchInterval,
   overviewRetryDelay,
+  resetOverviewErrorBackoff,
   useAppForeground,
   useMarkPaneSeen,
   type OverviewCache,
+  type OverviewRefetchQuery,
 } from "./base-hooks.js";
 import { useWindowAttention } from "./window-focus.js";
 
@@ -45,11 +59,13 @@ export {
   OVERVIEW_RETRY_COUNT,
   overviewErrorRefetchMs,
   overviewRetryDelay,
+  resetOverviewErrorBackoff,
   useAppForeground,
   useMarkPaneSeen,
   type OverviewCache,
   type OverviewRefetchQuery,
 } from "./base-hooks.js";
+export type { CurrentHostStatus, OverviewFreshness } from "../overview-freshness.js";
 export {
   OPTIMISTIC_BIND_TTL_MS,
   REMOTE_HOST_QUERY_KEY_PREFIX,
@@ -76,6 +92,29 @@ export {
 
 const { usePaseo, useRpc } = pluginClient;
 const { useMutation, useQuery, useQueryClient } = reactQuery;
+const EMPTY_HOST_LIST: readonly HostStatusSummary[] = [];
+
+function useSafeHostList(): readonly HostStatusSummary[] {
+  try {
+    const hostsFn = (pluginClient as Record<string, unknown>).useHosts;
+    if (typeof hostsFn === "function") {
+      const hosts = (hostsFn as () => unknown)();
+      return Array.isArray(hosts) ? (hosts as readonly HostStatusSummary[]) : EMPTY_HOST_LIST;
+    }
+  } catch {
+    // Older Paseo client or unit-test mock without `useHosts`.
+  }
+  return EMPTY_HOST_LIST;
+}
+
+/**
+ * Safely reads the connection status of `hostId` from Paseo's `useHosts()` hook.
+ * Returns `null` on older Paseo hosts without `useHosts` or when `hostId` is omitted/unmatched.
+ */
+export function useCurrentHostStatus(hostId?: string | null): CurrentHostStatus {
+  const hosts = useSafeHostList();
+  return resolveCurrentHostStatus(hosts, hostId);
+}
 
 /**
  * Query options for `useOverview`: disables fetching when backgrounded/hidden (`foreground = false`), pauses periodic
@@ -100,7 +139,8 @@ export function overviewQueryOptions(foreground: boolean, active = foreground, s
 }
 
 /** The overview, driven by the host push subscription when live (falling back to foreground polling), plus a manual refresh whose spinner lasts until that fetch lands. */
-export function useOverview() {
+export function useOverview(hostId?: string | null) {
+  const normalizedHostId = hostId ?? null;
   const fetchOverview = useRpc(muxOverviewRpc);
   const queryClient = useQueryClient();
   const queryClientRef = useRef(queryClient);
@@ -108,7 +148,8 @@ export function useOverview() {
   const foreground = useAppForeground();
   const attended = useWindowAttention(foreground);
   const activePolling = foreground && attended;
-  const subStatus = useOverviewSubscriptionStatus();
+  const hostStatus = useCurrentHostStatus(normalizedHostId);
+  const { status: subStatus, transientFallback: subTransientFallback } = useOverviewSubscriptionSnapshot();
   const subscriptionManaged = isOverviewSubscriptionManaged(subStatus);
   const viewed = useViewedAgentIds();
   const viewedTerminals = useViewedTerminalIds();
@@ -123,12 +164,36 @@ export function useOverview() {
     select,
   });
   const [manual, setManual] = useState(false);
+  const [, setGraceVersion] = useState(0);
   const mounted = useRef(true);
   const manualSeq = useRef(0);
   const prevActivePolling = useRef(activePolling);
+  const { refetch } = query;
+  const refetchRef = useRef(refetch);
+  refetchRef.current = refetch;
+  const latestRecoveryStateRef = useRef<{
+    hostId: string | null;
+    hostStatus: CurrentHostStatus;
+    activePolling: boolean;
+  }>({ hostId: normalizedHostId, hostStatus, activePolling });
+  latestRecoveryStateRef.current = { hostId: normalizedHostId, hostStatus, activePolling };
+  const deferredRecoveryTimerRef = useRef<{ hostId: string | null; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const episodeRef = useRef<{ hostId: string | null; episode: ReconnectEpisode | null }>({
+    hostId: normalizedHostId,
+    episode: null,
+  });
+
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      const pending = deferredRecoveryTimerRef.current;
+      if (pending) {
+        clearTimeout(pending.timer);
+        deferredRecoveryTimerRef.current = null;
+        hostRecoveryCoordinator.cancelDeferred(pending.hostId);
+      }
+    };
   }, []);
   useEffect(() => {
     if (!activePolling) return;
@@ -140,7 +205,55 @@ export function useOverview() {
       },
     });
   }, [activePolling]);
-  const { refetch } = query;
+  useEffect(() => {
+    const executeHostRecoverySync = (recoveredHostId: string | null) => {
+      notifyViewerHostRecovery(recoveredHostId);
+      const client = queryClientRef.current as {
+        getQueryCache?: () => {
+          find?: (filters: { queryKey: readonly unknown[] }) => OverviewRefetchQuery | undefined;
+        };
+      } | null;
+      const entry = client?.getQueryCache?.()?.find?.({ queryKey: OVERVIEW_QUERY_KEY });
+      if (entry) resetOverviewErrorBackoff(entry);
+      if (!reconnectOverviewSubscriptionNow()) {
+        void Promise.resolve(refetchRef.current({ cancelRefetch: false })).catch(() => undefined);
+      }
+    };
+
+    if (!activePolling || hostStatus !== "online") {
+      const pending = deferredRecoveryTimerRef.current;
+      if (pending && pending.hostId === normalizedHostId) {
+        clearTimeout(pending.timer);
+        deferredRecoveryTimerRef.current = null;
+        hostRecoveryCoordinator.cancelDeferred(normalizedHostId);
+      }
+    }
+
+    const decision = hostRecoveryCoordinator.observe(normalizedHostId, hostStatus, activePolling, Date.now());
+    if (decision.action === "sync") {
+      executeHostRecoverySync(normalizedHostId);
+    } else if (decision.action === "defer") {
+      const prev = deferredRecoveryTimerRef.current;
+      if (prev) {
+        clearTimeout(prev.timer);
+        hostRecoveryCoordinator.cancelDeferred(prev.hostId);
+      }
+      const timer = setTimeout(() => {
+        deferredRecoveryTimerRef.current = null;
+        const latest = latestRecoveryStateRef.current;
+        const followUp = hostRecoveryCoordinator.consumeDeferred(
+          normalizedHostId,
+          latest.hostId === normalizedHostId ? latest.hostStatus : null,
+          latest.activePolling,
+          Date.now(),
+        );
+        if (followUp.action === "sync") {
+          executeHostRecoverySync(normalizedHostId);
+        }
+      }, decision.deferMs);
+      deferredRecoveryTimerRef.current = { hostId: normalizedHostId, timer };
+    }
+  }, [normalizedHostId, hostStatus, activePolling]);
   useEffect(() => {
     const wasActive = prevActivePolling.current;
     prevActivePolling.current = activePolling;
@@ -155,6 +268,59 @@ export function useOverview() {
       }
     }
   }, [activePolling, refetch]);
+
+  const nowMs = Date.now();
+  const hasData = Boolean(query.data);
+  const lastUpdatedAt = query.dataUpdatedAt ?? 0;
+  const dataUpdateCount = (query as { dataUpdateCount?: number }).dataUpdateCount;
+  const prevEpisode = episodeRef.current.hostId === normalizedHostId ? episodeRef.current.episode : null;
+  const episode = nextReconnectEpisode(prevEpisode, {
+    hasData,
+    hostStatus,
+    subscriptionStatus: subStatus,
+    subscriptionTransientFallback: subTransientFallback,
+    nowMs,
+    lastUpdatedAt,
+    dataUpdateCount,
+    queryError: query.error,
+  });
+  episodeRef.current = { hostId: normalizedHostId, episode };
+  const rawFreshness = classifyOverviewFreshness({
+    hasData,
+    lastUpdatedAt,
+    queryError: query.error,
+    episode,
+    nowMs,
+  });
+  const freshness = useMemo<OverviewFreshness>(
+    () => ({
+      kind: rawFreshness.kind,
+      stale: rawFreshness.stale,
+      reconnecting: rawFreshness.reconnecting,
+      reason: rawFreshness.reason,
+      graceRemainingMs: rawFreshness.graceRemainingMs,
+    }),
+    [
+      rawFreshness.kind,
+      rawFreshness.stale,
+      rawFreshness.reconnecting,
+      rawFreshness.reason,
+      rawFreshness.graceRemainingMs,
+    ],
+  );
+  const episodeSinceMs = episode?.sinceMs ?? null;
+  const hasGracePending = rawFreshness.graceRemainingMs !== null;
+  const graceRemainingMsRef = useRef<number | null>(rawFreshness.graceRemainingMs);
+  graceRemainingMsRef.current = rawFreshness.graceRemainingMs;
+  useEffect(() => {
+    if (episodeSinceMs === null || !hasGracePending) return;
+    const delayMs = Math.max(0, graceRemainingMsRef.current ?? 0);
+    const timer = setTimeout(() => {
+      setGraceVersion((n) => n + 1);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [episodeSinceMs, hasGracePending]);
+
   const refresh = useCallback(() => {
     const seq = ++manualSeq.current;
     setManual(true);
@@ -164,7 +330,7 @@ export function useOverview() {
         if (mounted.current && manualSeq.current === seq) setManual(false);
       });
   }, [refetch]);
-  return { query, refresh, refreshing: manual };
+  return { query, refresh, refreshing: manual, freshness };
 }
 
 /** Hides `finishedUnseen` for every agent in `viewed` and every terminal in `viewedTerminals` (chats open and focused on this client); returns `data` itself when nothing changes. */
