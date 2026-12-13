@@ -17,7 +17,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/evilgaoshu/paseo-mux/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/evilgaoshu/paseo-mux/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-3B4A44?style=flat-square)](LICENSE)
 
-[核心优势](#核心优势) · [界面实拍](#界面实拍) · [支持的 Agent 与后端](#支持的-agent-与后端) · [Mux 与内置 Agent 对比](#选择-mux-还是-paseo-内置-agent) · [安全机制](#安全设计) · [安装](#安装) · [架构](#架构)
+[核心优势](#核心优势) · [界面实拍](#界面实拍) · [支持的 Agent 与后端](#支持的-agent-与后端) · [Mux 与内置 Agent 对比](#选择-mux-还是-paseo-内置-agent) · [安全机制](#安全设计) · [已知限制](#已知限制) · [安装](#安装) · [架构](#架构)
 
 </div>
 
@@ -47,7 +47,7 @@
 ### 2. 主流 CLI Agent 全覆盖
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / 其他`**
 
-为 Claude Code、Codex、Antigravity、Pi 提供原生适配器（完整 JSONL 时间线、工具调用、上下文/配额遥测、标注授权范围的终端审批卡、Pi 实时模型与思考控制），并通过 **Generic (Mux)** 发现白名单内的通用终端 Agent（`omp`、`opencode`、`gemini`、`aider`），提供仅附着的屏幕采样会话。
+为 Claude Code、Codex、Antigravity 与 Pi 提供原生适配器，支持完整 JSONL 时间线、工具调用、代码 diff、上下文/配额遥测、标注授权范围的终端审批卡与 Pi 实时模型/思考控制；同时通过 **Generic (Mux)** 发现其他白名单 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）。
 
 </td>
 <td width="33%" valign="top">
@@ -55,7 +55,7 @@
 ### 3. 同时支持 `Chat` 与 `Terminal`
 **完整对话界面 + 实时终端双模式**
 
-既不是纯终端镜像，也不止于聊天封装：每个 Agent 面板都能以 **Paseo Chat** 打开（已识别会话时载入历史记录，并在支持的适配器上提供图片/文件、运行中 Steer、Stop 与审批；Generic 为屏幕采样），`herdr-core` 与 `tmux` 面板还支持随时一键切回**实时 Terminal**（含普通 Shell/编辑器面板），桌面端与手机端共同操控同一个进程。*（Rex 块由 Rex GUI 托管，不提供 CLI 终端 attach。）*
+既不是纯终端镜像，也不止于聊天封装：既可以将 Agent 面板作为完整的 **Paseo Chat** 打开（历史记录、图片/文件、运行中 Steer、Stop 与权限审批），也能随时切回**实时 Terminal**（含普通 Shell、编辑器与构建面板），桌面端与手机端共同操控同一个进程。各后端与适配器的能力边界见[已知限制](#已知限制)。
 
 </td>
 </tr>
@@ -69,19 +69,19 @@
 
 ### 1. Mux 总览界面 —— 一屏掌控所有 Agent 与 Terminal
 
-从 Paseo 侧边栏、命令中心或任意 Mux 聊天的输入框 **Mux** 胶囊进入总览页。每个 Agent 行都提供 **Chat**（进入或按需自动附着完整对话），`tmux` 与 `herdr-core` 行还提供 **Terminal**（进入实时终端）；普通 `tmux` / `herdr-core` Shell 面板则直接作为 Paseo 终端打开。
+从 Paseo 侧边栏、命令中心或任意 Mux 聊天的输入框 **Mux** 胶囊进入总览页。每个 Agent 行都提供 **Chat**（进入或按需自动附着完整对话），支持终端附着的后端还提供 **Terminal**（进入实时终端）；普通 Shell 面板则直接作为 Paseo 终端打开。
 
 ![Paseo 桌面端 Mux 总览真实运行截图：包含 Needs you 提示横幅、Status 筛选、Antigravity/Claude Code/Codex 列表以及 Chat 和 Terminal 按钮](docs/images/showcase-desktop-mux.png)
 
 ### 2. 完整 Agent Chat —— 原生时间线、工具调用与运行中 Steer
 
-点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开：在识别到对应会话后载入原生历史记录与工具调用（Codex/Pi/Generic 边界见[下文](#选择-mux-还是-paseo-内置-agent)），并支持可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测。输入框旁还提供直达底层面板的 **Terminal** 胶囊，以及带 `Live:` 前缀的实时模型信息胶囊。
+点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开，提供原生对话历史与工具调用、可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测（各适配器边界见[已知限制](#已知限制)）。输入框旁还提供直达底层面板的 **Terminal** 胶囊，以及带 `Live:` 前缀的实时模型信息胶囊。
 
 ![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图，含工具调用、结构化回复及底部 Mux 胶囊](docs/images/showcase-desktop-chat.png)
 
 ### 3. 实时 Terminal —— 同一进程，随时切回原生终端
 
-点击行尾的 **Terminal** 按钮、聊天输入框旁的 **Terminal** 胶囊或右侧终端标签页，即可在 Paseo 内直连**同一个正在运行的 `tmux` / `herdr-core` 面板**。关闭终端标签页仅会 detach，不会终止后台面板或 Agent 进程。*（Rex 块没有交互式 CLI attach 命令，如需直接操作终端请在 Rex 应用内打开。）*
+点击行尾的 **Terminal** 按钮、聊天输入框旁的 **Terminal** 胶囊或右侧终端标签页，即可在 Paseo 内直连**同一个正在运行的 `tmux` / `herdr-core` 面板**。关闭终端标签页仅会 detach，不会终止后台面板或 Agent 进程。
 
 ![Paseo 桌面端实时 Terminal 标签页附着到同一个 Claude Code tmux 面板的真实截图，展示与 Chat 中完全同步的 Claude Code TUI 输出](docs/images/showcase-desktop-terminal.png)
 
@@ -97,8 +97,8 @@
 
 | 场景 | 在 Paseo 中可直接完成的操作 |
 |---|---|
-| **完整 Agent Chat** | 一键附着到正在运行的终端 Agent（在识别到会话时加载历史对话；Generic 仅提供屏幕采样），或通过 **+ New** 启动新会话。在支持的适配器上读取原生时间线与工具调用，发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、标注授权范围的终端审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`；无法识别或无单次/信任选项时仅提供 `[Deny]`）、上下文/配额遥测，以及 Pi 模型与思考级别实时切换。 |
-| **实时 Terminal** | 随时点击行尾或输入框旁的 **Terminal** 切回 Agent 所在的 `tmux` / `herdr-core` 真实终端，或在 **Terminals** 标签下直接打开普通 Shell、编辑器和构建面板。关闭 Paseo 终端标签只会断开 attach 客户端，后台面板与 Agent 继续运行；Mux 绝不会向普通 Shell 注入按键。*（Rex 块由 GUI 托管，不支持 CLI 终端 attach。）* |
+| **完整 Agent Chat** | 一键附着到正在运行的终端 Agent 并载入历史对话，或通过 **+ New** 启动新会话。支持读取原生时间线与工具调用、发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、标注授权范围的终端审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、上下文/配额遥测，以及 Pi 模型与思考级别实时切换。 |
+| **实时 Terminal** | 随时点击行尾或输入框旁的 **Terminal** 切回 Agent 所在的 `tmux` / `herdr-core` 真实终端，或在 **Terminals** 标签下直接打开普通 Shell、编辑器和构建面板。关闭 Paseo 终端标签只会断开 attach 客户端，后台面板与 Agent 继续运行；Mux 绝不会向普通 Shell 注入按键。 |
 | **多主机与多后端聚合** | 同屏汇总 `herdr-core`、`Rex`、`tmux` 面板，支持按 **Project**（默认，本机与已匹配主机优先）、**Host**、**Agent**、**Backend** 或 **Activity** 分组与排序；顶部单行按 **Status**（`Needs you`、`Finished`、`Working`、`Idle`、`Terminals`）快速筛选，并可通过 **Filter** 弹窗按 **Host**（`local` 与远程 `herdr-core` / `Rex` 主机，支持跨主机附着 Chat）及 **Backend** 精细过滤。 |
 | **桌面与手机状态同步** | 卡在确认弹窗的 Agent 会在顶部 **Needs you** 横幅高亮提示，并在侧边栏与工作区行显示状态角标及可选原生通知；你在后台未查看时完成的回复会打上绿色 **Finished** 未读圆点，由 Daemon 持久化并在桌面端与手机端实时同步。 |
 
@@ -111,10 +111,12 @@
 | **Claude Code (Mux)** | 本地 JSONL 会话记录 | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 上下文与配额遥测、`/` 命令、标注授权范围的审批卡片（`Allow once` / `Trust folder` / `Deny`） |
 | **Codex (Mux)** | 本地 rollout JSONL | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 上下文与配额遥测、`/` 命令、标注授权范围的审批卡片（`Allow once` / `Trust folder` / `Deny`） |
 | **Antigravity (Mux)** | 本地 `agy` 会话记录 | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 手动刷新配额、`/` 命令、标注授权范围的审批卡片（`Allow once` / `Trust folder` / `Deny`） |
-| **Pi (Mux)** | Pi 会话文件 | Pi Input Companion UDS；未安装时回退到后端输入（尽力而为的可见屏幕草稿检测 + `Esc` 停止） | 安装 Companion 后支持实时模型/思考深度控制与原生中止 |
-| **Generic (Mux)** | 终端可见屏幕采样 | 面板输入；`Esc` 停止 | 仅附着发现白名单通用 CLI（`omp`、`opencode`、`gemini`、`aider`）；不支持启动、重启或审批卡片 |
+| **Pi (Mux)** | Pi 会话文件 | Pi Input Companion UDS（或后端回退 + `Esc` 停止） | 安装 Companion 后支持实时模型/思考深度控制与原生中止 |
+| **Generic (Mux)**（**Experimental**） | 终端可见屏幕采样 | 面板输入；`Esc` 停止 | 仅附着发现白名单通用 CLI（`omp`、`opencode`、`gemini`、`aider`） |
 
-**支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，支持 Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（仅连接模式 CLI + NDJSON 事件流，支持本地与远程主机，仅支持 Chat，无 CLI 终端 attach） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，支持 Chat + 实时 Terminal）。
+**支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（**Experimental** —— 仅连接模式 CLI + NDJSON 事件流，支持本地与远程主机，Chat） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，Chat + 实时 Terminal）。
+
+> **Experimental** 表示功能可用，但覆盖面和稳定性低于 `tmux` / `herdr-core` 与 Claude Code / Codex / Antigravity（`agy`） / Pi，接口或行为可能变化。详见[已知限制](#已知限制)。
 
 ---
 
@@ -130,11 +132,11 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 | 对比维度 | Paseo 内置 Agent | 通过 Mux |
 |---|---|---|
 | **由谁启动** | Paseo Daemon 在新建聊天时拉起 | 你在 `herdr-core`、Rex 或 `tmux` 中启动（或在 Mux 页点 **+ New**） |
-| **终端是否同时可用** | 否，仅存在于 Paseo 中 | 是：原生终端、Paseo Chat 与（`herdr-core`/`tmux`）Paseo Terminal 共享同一进程，随时切换 |
-| **外部启动的 Agent** | 不可见 | 自动发现并可附着（SSH、脚本、已有 tmux 会话）。识别到会话后即可载入历史记录：Claude Code 与 Antigravity 可稳定载入；Pi 需要 Companion（或 `--session`/Hook）；部分外部启动的 Codex 会话在识别到会话 ID 前无法载入历史（如未加 `--no-daemon` 的后台守护模式，见[排查说明](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)）；Generic 仅做屏幕采样 |
-| **对话时间线** | 由 Agent API 流式输出 | 在识别到会话后读取 Agent 自身本地记录，包含工具调用（Generic 为屏幕采样） |
-| **输入与停止** | 通过 Agent API | 经安全校验写入面板；Stop 发送 `Esc`（Pi 优先通过 Companion，否则降级后端回退 + `Esc`） |
-| **权限审批** | Paseo 内置权限提示 | 将终端原生确认弹窗转为标注范围的卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`；无法识别或无单次/信任选项时仅提供 `[Deny]`） |
+| **终端是否同时可用** | 否，仅存在于 Paseo 中 | 是：原生终端、Paseo Chat 与 Paseo Terminal（`herdr-core` / `tmux`）共享同一进程，随时切换 |
+| **外部启动的 Agent** | 不可见 | 自动发现并可附着（SSH、脚本、已有复用器会话），识别到会话后载入历史记录（Codex、Pi 与 Generic 边界见[已知限制](#已知限制)） |
+| **对话时间线** | 由 Agent API 流式输出 | 读取 Agent 自身本地会话记录，包含工具调用 |
+| **输入与停止** | 通过 Agent API | 经安全校验投递至面板；Stop 发送 `Esc`（Pi 安装 Companion 后经其收发与中止） |
+| **权限审批** | Paseo 内置权限提示 | 将终端原生确认弹窗转为标注授权范围的卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`） |
 | **模型 / 模式 / 思考** | 在 Paseo Profile 中配置 | 在终端内设置（Pi 支持在 Paseo 内实时调整模型与思考级别） |
 | **全局总览** | Paseo Workspaces | **Mux** 总览页：跨后端、跨主机聚合全部面板，含分组排序、状态筛选、搜索与快捷键 |
 
@@ -150,14 +152,34 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 
 ![四阶段安全流水线：身份校验、发送前守卫、校验后投递、安全审批](docs/images/safety-pipeline.svg)
 
-> [!IMPORTANT]
-> **已知后端差异说明：** 在 `tmux` 与 `Rex` 上，发送前会保留 ANSI 颜色属性以区分暗色占位提示与真实草稿，并在两者上均执行「粘贴 → 校验屏幕哈希 → 受保护回车」；而在 `herdr-core` 上，`terminal.read` 会剥离 ANSI 颜色，因此无法区分单行草稿与占位提示（多行草稿、Bash 模式与打开的补全菜单仍会被拦截）。`herdr-core`/`Rex` 下发送过程中若同时在终端打字仍可能交错。附件仅支持图片、文件与文本。
+各后端投递差异、草稿拦截边界与审批卡片回退规则见[已知限制](#已知限制)。
+
+---
+
+## 已知限制
+
+| 后端 / 适配器 | 限制说明 | 原因 | 应对方式 / 详情 |
+|---|---|---|---|
+| **`herdr-core`** | 发送前无法拦截单行终端草稿（多行草稿、Bash 模式与打开的补全菜单仍会被拦截）；提示词通过单步后端调用发送，不会在粘贴与回车之间重校验屏幕哈希，发送过程中同时在终端打字可能交错。 | `herdr-core` 的 `terminal.read` 会剥离 ANSI 颜色属性，无法区分单行草稿与暗色占位提示；投递走 `herdr-core` 单步接口，而非 `tmux` 与 `Rex` 的两步粘贴 + 哈希校验流程。 | 发送前先在终端清理单行草稿，并避免发送中同时打字。见[消息被 Paseo 拒绝](docs/TROUBLESHOOTING.md#messages-from-paseo-are-refused)与[限制说明](docs/USAGE.md#limits)。 |
+| **`Rex`**（**Experimental**） | 仅支持 Chat，Paseo 内不提供 **Terminal** / **Open in terminal** 附着；仅连接模式（绝不自动启动）。虽通过 ANSI 颜色拦截残留草稿并在回车前校验粘贴文本的屏幕哈希，但发送过程中在终端打字仍可能交错。 | Rex 块由 GUI 托管，不提供交互式 CLI attach 命令；Mux 始终使用 `--autostart=false` 探测且无法在发送期间锁定并发键盘输入。 | 直接操作终端请使用 Rex 应用，并确保 Rex 服务已运行。见[缺少 Terminal / Open in terminal](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing)与[无法连接终端后端](docs/TROUBLESHOOTING.md#no-terminal-backend-is-reachable)。 |
+| **`tmux`** | 未安装可选会话 Hook 时，同目录多 Agent 只能按进程与目录匹配；未加 `--no-daemon` 的守护模式 Codex 在 `tmux` 中无法上报会话 ID。 | 缺少会话 Hook 时同目录多实例存在歧义；`tmux` 不会设置 `OSC7577_TOKEN` 或捕获守护模式 Codex 的 OSC 7577 序列。 | 运行 `node plugin/scripts/install-tmux-hooks.mjs --optional` 启用精确绑定；通过 **+ New** 或 `codex --no-daemon` 启动 Codex。见[会话 Hook 缺失或过期](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated)与[Codex 回复未显示](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)。 |
+| **`Claude Code`** | 载入历史记录需先识别会话（未装 Hook 时同目录多 Agent 可能有歧义）；模型、模式与思考级别需在终端内设置。 | Mux 读取本地 JSONL 记录而不接管其 TUI 选项控制；同目录多个实例共享同一工作目录。 | 同目录多 Agent 建议安装可选 Hook（`install-tmux-hooks.mjs --optional`）；在终端或用 `/` 命令切换模型/模式。见[可选会话 Hook](docs/USAGE.md#session-hooks-optional)。 |
+| **`Codex`** | 部分外部启动的会话在识别到会话 ID 前缺少历史记录且隐藏回复（典型场景：在 `tmux` 中未加 `--no-daemon` 的守护模式、带 `--yolo` / `-a never` 等跳过审批标志、开启 `--restore=false` 的 `Rex`，或远程 `herdr-core`）。模型与模式需在终端内设置。 | 开启 `daemon_auto_start` 后，共享后台守护进程持有 rollout JSONL 与文件锁而非前台 TUI 进程；Mux 绝不按目录或时间戳猜测会话文件。 | 通过 **+ New** 启动（自动附带 `--no-daemon`）、手动使用 `codex --no-daemon` / `codex resume <id>`，或在本地 `herdr-core` / 默认 `Rex` 中运行标准 `codex`。见[Codex 回复未显示](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)。 |
+| **`Antigravity (agy)`** | 不会在后台自动轮询配额；模型与模式需在终端内设置。 | `paseo-mux` 自身不发起后台厂商 API 请求，仅在用户显式触发时调用 CLI 刷新 `agy` 配额。 | 通过 `/refresh-quota`、命令中心或 `Mod+Shift+U` 手动刷新配额。见[Providers](docs/USAGE.md#providers)与[快捷键](docs/USAGE.md#keyboard-shortcuts)。 |
+| **`Pi`** | 未安装可选 Pi Input Companion（或远程面板）时，Pi 运行在降级后端回退模式：不自动发现会话文件（除非带 `--session` 或安装了会话 Hook），仅提供尽力而为的可见屏幕草稿检测与 `Esc` 停止，且无精确草稿/弹窗防护、原生中止或实时模型/思考控制。审批弹窗保留在终端内处理。 | 自动会话发现、精确草稿/弹窗守卫、原生中止与实时模型/思考切换依赖本地 Pi Companion Unix Socket，插件绝不会静默安装。 | 在 **Mux**（或 **Settings → Plugins → Mux**）中点击 **Install companion**，随后在 Pi 内执行 `/reload` 或重启。见[Agent 只读或降级](docs/TROUBLESHOOTING.md#agent-is-read-only)与[Pi Input Companion](docs/TROUBLESHOOTING.md#pi-input-companion)。 |
+| **`Generic (Mux)`**（**Experimental**） | 仅做可见屏幕采样（无原生时间线与历史记录）；仅附着发现白名单 CLI（`omp`、`opencode`、`gemini`、`aider`）；不支持 `+ New` 启动、重启、图片/文件、运行中 Steer 或审批卡片。 | 通用 CLI 无专用日志解析器与 TUI 协议适配器，Mux 仅在打开时及每回合结束时至多采样一次屏幕。 | 需要持续输出、审批或交互控制时请打开该面板的 **Terminal**。见[Generic 屏幕采样](docs/USAGE.md#generic-screen-samples)。 |
+| **权限审批（全部）** | 终端弹窗无法识别、顶部被截断、卡片预览被截短或没有单次允许/信任目录选项时，卡片回退为仅提供 **`[Deny]`**（隐藏 Allow）。发送按键前若屏幕、弹窗或进程发生变化，Allow 会被拒绝且零按键发送。 | 安全不变量：仅当实时弹窗与卡片一致且高亮项确认为单次允许（或 `[Trust folder]` 对应的信任目录项）时，Mux 才会发送 Allow 按键。 | 请直接在终端内查看并操作，或点击 **Deny**。见[Allow 或 Deny 被拒绝](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused)。 |
+| **附件类型（全部）** | 仅支持图片、文件与文本（图片/文件支持 Claude Code、Codex 与 Antigravity），不支持其他附件类型。 | 消息经由终端 TUI 投递，终端仅接受文本、粘贴图片或文件路径。 | 其他资源请以本地文件路径形式传入。见[限制说明](docs/USAGE.md#limits)。 |
+| **远程面板（`herdr-core` 与 `Rex`）** | 跨主机附着 Chat 要求远程主机已运行安装 `paseo-mux` 的 Paseo Daemon，并通过显式别名或精确区分大小写的主机标签匹配。无法从本地 Daemon 重启或启动（`+ New`）远程面板（经 `herdr-core` 或 `Rex` 实时校验后支持关闭远程面板），且首次跨主机附着的历史记录约需 5 秒显示。 | 本地 Daemon 不猜测远程主机，也不执行远程重启或启动；首次跨主机附着时 Paseo 多主机客户端无法直接调用 `mux.chat.ready`，远端 Daemon 会在 5 秒回退延迟后回放历史。 | 使用 **Map host** / **Remote host aliases** 映射主机，并在对应主机的 Paseo 中重启或启动远程面板（`herdr-core` 的 **Open in terminal** 无需远程 Daemon）。见[远程主机 Chat 无法附着](docs/TROUBLESHOOTING.md#remote-host-chats-cant-attach)与[远程主机说明](docs/USAGE.md#remote-hosts-herdr-core--rex)。 |
 
 ---
 
 ## 安装
 
-**前置条件：** [Paseo](https://paseo.sh) `>= 0.20.0`（App 需 `>= 0.20.0` 以启用输入框胶囊与阅读中未读抑制；Daemon 最低 `>= 0.19.0`，并开启 **Settings → Plugins → Enable plugins**）、Daemon 宿主机已安装 Node（`^22.13.0 || >=24.3.0`），以及 `herdr-core`、`rex` 或 `tmux` 中的至少一个。*（插件以当前用户身份非沙盒运行。）*
+**前置条件**（*插件以当前用户身份非沙盒运行*）：
+- [Paseo](https://paseo.sh) `>= 0.20.0`（App 需 `>= 0.20.0` 以启用输入框胶囊与阅读中未读抑制；Daemon 最低 `>= 0.19.0`），并开启 **Settings → Plugins → Enable plugins**
+- Daemon 宿主机已安装 Node `^22.13.0 || >=24.3.0`
+- 已安装 `herdr-core`、`rex` 或 `tmux` 中的至少一个
 
 ### 1. 安装插件
 
@@ -185,7 +207,7 @@ Paseo Daemon 自带的用量轮询会读取 Agent 的 OAuth 凭证，请在 `~/.
   ```bash
   node plugin/scripts/install-tmux-hooks.mjs --optional
   ```
-- **使用 Pi？** 运行在 `herdr-core`、`Rex` 和 `tmux` 中的 Pi 面板默认即可通过降级后端回退收发消息（附带尽力而为的可见屏幕草稿检测与 `Esc` 停止）；如需自动发现会话文件、精确草稿/弹窗防护、原生 Companion 中止以及实时模型与思考深度控制，可在侧边栏打开 **Mux**（或进入 **Settings → Plugins → Mux**）手动点击 **Install companion**，插件绝不会自动静默安装。
+- **使用 Pi？** Pi 默认即可通过后端回退收发消息；如需自动发现会话文件、精确草稿/弹窗防护、原生中止与实时模型/思考控制，可在 **Mux**（或 **Settings → Plugins → Mux**）中点击 **Install companion**（插件绝不会自动静默安装）。
 
 <details>
 <summary><strong>更新与彻底卸载</strong></summary>

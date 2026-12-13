@@ -17,7 +17,7 @@ A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting with and contr
 [![CI](https://img.shields.io/github/actions/workflow/status/evilgaoshu/paseo-mux/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/evilgaoshu/paseo-mux/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-3B4A44?style=flat-square)](LICENSE)
 
-[Why paseo-mux](#why-paseo-mux) · [Showcase](#showcase) · [Providers](#supported-agents--backends) · [Mux vs. Built-in](#mux-or-paseos-built-in-agents) · [Safety](#safety-by-design) · [Install](#install) · [Architecture](#architecture)
+[Why paseo-mux](#why-paseo-mux) · [Showcase](#showcase) · [Providers](#supported-agents--backends) · [Mux vs. Built-in](#mux-or-paseos-built-in-agents) · [Safety](#safety-by-design) · [Limitations](#known-limitations) · [Install](#install) · [Architecture](#architecture)
 
 </div>
 
@@ -47,7 +47,7 @@ Runs all three simultaneously (`Auto` mode) with deterministic cross-backend ded
 ### 2. All Major CLI Agents
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / Others`**
 
-Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quota telemetry, scoped terminal approval cards, Pi live model & thinking controls), while **Generic (Mux)** discovers allowlisted generic CLI agents (`omp`, `opencode`, `gemini`, `aider`) for attach-only screen-sample chats.
+Dedicated adapters read native JSONL transcripts with tool calls, diffs, context/quota telemetry, scoped terminal approval cards, and Pi live model & thinking controls — plus **Generic (Mux)** discovery for additional CLI agents (`omp`, `opencode`, `gemini`, `aider`).
 
 </td>
 <td width="33%" valign="top">
@@ -55,7 +55,7 @@ Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quo
 ### 3. Both `Chat` & `Terminal`
 **Full Paseo Chat + Live Terminal**
 
-Not limited to terminal mirroring or chat-only wrappers: every agent pane opens as a **Paseo Chat** (with transcript history where the session is identified, plus images/files, mid-turn Steer, Stop, and approvals on supported adapters; screen samples for Generic), and every **`herdr-core` / `tmux`** pane also opens as a **live Terminal** (plus plain shells/editors/builds) on desktop & phone — driving the exact same process. *(Rex blocks are GUI-managed and have no CLI terminal attach.)*
+Not limited to terminal mirroring or chat-only wrappers: open agent panes as full **Paseo Chats** (history, images/files, mid-turn Steer, Stop, and approvals) and jump straight into their **live Terminal** (plus plain shells, editors, and builds) on desktop & phone — driving the exact same process. See [Known limitations](#known-limitations) for per-backend and per-adapter boundaries.
 
 </td>
 </tr>
@@ -69,19 +69,19 @@ All screenshots below are live captures from Paseo running `paseo-mux`.
 
 ### 1. Mux Overview — Every Agent & Terminal in One Dashboard
 
-Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any chat composer. Every agent row gives you one-click access to its full Paseo **Chat** (attaching automatically on demand if no chat exists yet), and `tmux` / `herdr-core` rows also offer their live **Terminal**, while plain `tmux` / `herdr-core` shells open directly as Paseo terminals.
+Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any chat composer. Every agent row gives you one-click access to its full Paseo **Chat** (attaching automatically on demand if no chat exists yet) and, on backends with terminal attach, its live **Terminal** — while plain shells open directly as Paseo terminals.
 
 ![Real Paseo Desktop running the Mux Overview screen with Needs you banner, Status filters, Antigravity, Claude Code, Codex, and Chat + Terminal actions](docs/images/showcase-desktop-mux.png)
 
 ### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
 
-Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls once its session is identified (see [below](#mux-or-paseos-built-in-agents) for Codex/Pi/Generic caveats), file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, alongside the active `Live:` model pill.
+Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls, clickable file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry (see [Known limitations](#known-limitations) for per-adapter details). The composer also includes a live **Terminal** pill to jump straight to the underlying pane alongside the active `Live:` model pill.
 
 ![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](docs/images/showcase-desktop-chat.png)
 
 ### 3. Live Terminal — Same Process, Zero Context Switch
 
-Click **Terminal** on a row (or in the chat composer / sibling terminal tab) to interact directly with the **exact same live `tmux` / `herdr-core` pane** inside Paseo. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. *(Rex blocks have no interactive CLI attach command; use the Rex app for direct terminal access.)*
+Click **Terminal** on a row (or in the chat composer / sibling terminal tab) to interact directly with the **exact same live `tmux` / `herdr-core` pane** inside Paseo. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched.
 
 ![Real Paseo Desktop Live Terminal tab attached to the exact same Claude Code tmux pane showing the identical reply in Claude Code TUI](docs/images/showcase-desktop-terminal.png)
 
@@ -97,8 +97,8 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 
 | Workflow | What you can do in Paseo |
 |---|---|
-| **Full Agent Chats** | Attach to running agents (loading prior history when the session is identified; Generic is screen-sampled only) or launch fresh ones via **+ New**. Read native transcripts with tool calls on supported adapters, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`; `[Deny]`-only when unrecognised or no one-time/trust option exists), inspect context & quota telemetry, and switch Pi models/thinking live. |
-| **Live Terminals** | Open any `tmux` or `herdr-core` agent pane (**Terminal** on the row or composer) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. *(Rex blocks are GUI-managed and don't support CLI terminal attach.)* |
+| **Full Agent Chats** | Attach to running agents with prior history or launch fresh ones via **+ New**. Read native transcripts and tool calls, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), inspect context & quota telemetry, and switch Pi models/thinking live. |
+| **Live Terminals** | Open any `tmux` or `herdr-core` agent pane (**Terminal** on the row or composer) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. |
 | **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view; group & sort by **Project** (default, local and matched hosts first), **Host**, **Agent**, **Backend**, or **Activity**; filter inline by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), or open **Filter** for **Host** (`local` + remote `herdr-core` & `Rex` machines with cross-host chat attach) and **Backend**. |
 | **Cross-Device Sync** | Blocked agents trigger a top **Needs you** call-out, sidebar/workspace attention badges, and optional native notifications; turns that finish while you are away get a green **Finished** dot stored on the daemon so desktop and phone stay in sync. |
 
@@ -111,10 +111,12 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | **Claude Code (Mux)** | Local JSONL transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, scoped approval cards (`Allow once` / `Trust folder` / `Deny`) |
 | **Codex (Mux)** | Local rollout JSONL | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, scoped approval cards (`Allow once` / `Trust folder` / `Deny`) |
 | **Antigravity (Mux)** | Local `agy` transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Manual quota refresh, `/` commands, scoped approval cards (`Allow once` / `Trust folder` / `Deny`) |
-| **Pi (Mux)** | Pi session file | Pi input companion UDS; falls back to backend input with best-effort screen draft check & `Esc` stop | Live model & thinking-level controls and native abort (with companion) |
-| **Generic (Mux)** | Visible screen samples | Pane input; `Esc` stops | Attach-only discovery for allowlisted CLIs (`omp`, `opencode`, `gemini`, `aider`); no launch, restart, or approval cards |
+| **Pi (Mux)** | Pi session file | Pi input companion UDS (or backend fallback + `Esc` stop) | Live model & thinking-level controls and native abort (with companion) |
+| **Generic (Mux)** (**Experimental**) | Visible screen samples | Pane input; `Esc` stops | Attach-only discovery for allowlisted CLIs (`omp`, `opencode`, `gemini`, `aider`) |
 
-**Supported Backends:** `herdr-core` (JSON-RPC 2.0 Unix socket, local & remote hosts, Chat + Live Terminal) · **[Rex](https://superlogical.ai/rex)** (connect-only CLI + NDJSON stream, local & remote hosts, Chat only — no CLI terminal attach) · **tmux** (CLI + shared `/proc` scan + optional exact-binding hooks, Chat + Live Terminal).
+**Supported Backends:** `herdr-core` (JSON-RPC 2.0 Unix socket, local & remote hosts, Chat + Live Terminal) · **[Rex](https://superlogical.ai/rex)** (**Experimental** — connect-only CLI + NDJSON stream, local & remote hosts, Chat) · **tmux** (CLI + shared `/proc` scan + optional exact-binding hooks, Chat + Live Terminal).
+
+> **Experimental** means functional, but coverage and stability are lower than `tmux` / `herdr-core` and Claude Code / Codex / Antigravity (`agy`) / Pi, and interfaces or behavior may change. See [Known limitations](#known-limitations) for details.
 
 ---
 
@@ -130,11 +132,11 @@ Paseo can run Claude Code, Codex, Antigravity, Pi and others as daemon-managed s
 | | Paseo Built-in Agent | Through Mux |
 |---|---|---|
 | **Who starts the agent** | Paseo daemon, when you start a chat | You, in a `herdr-core`, Rex or `tmux` pane (or **+ New** on the Mux screen) |
-| **Use from terminal too** | No, lives only in Paseo | Yes — terminal, Paseo Chat, and (`herdr-core`/`tmux`) Paseo Terminal all drive the same process |
-| **Agents started elsewhere** | Not visible | Listed and attachable (SSH, scripts, existing tmux sessions). Prior history loads when the session is identified — reliably on Claude Code & Antigravity; Pi needs the companion (or `--session`/hook); some externally started Codex sessions lack history until identified (e.g. daemon mode without `--no-daemon`, see [Troubleshooting](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)); Generic is screen-sampled only |
-| **Timeline** | Streamed from the agent | Read from the agent's own transcript once the session is identified, tool calls included (Generic: screen samples) |
-| **Sending & Stop** | Through the agent's API | Typed into the pane; Stop sends `Esc` (Pi: via input companion, or degraded backend fallback + `Esc`) |
-| **Approvals** | Paseo permission prompts | Terminal's own dialog as a scoped card (`[Allow once]` / `[Trust folder]` / `[Deny]`; `[Deny]`-only when unrecognised or no one-time/trust option exists) |
+| **Use from terminal too** | No, lives only in Paseo | Yes — native terminal, Paseo Chat, and Paseo Terminal (`herdr-core` / `tmux`) all drive the same process |
+| **Agents started elsewhere** | Not visible | Listed and attachable (SSH, scripts, existing multiplexer sessions), with prior history loaded once the session is identified (see [Known limitations](#known-limitations) for Codex, Pi, and Generic) |
+| **Timeline** | Streamed from the agent | Read from the agent's native transcript, tool calls included |
+| **Sending & Stop** | Through the agent's API | Guarded delivery into the pane; Stop sends `Esc` (Pi uses its input companion when installed) |
+| **Approvals** | Paseo permission prompts | Terminal's own dialog surfaced as a scoped card (`[Allow once]` / `[Trust folder]` / `[Deny]`) |
 | **Model, mode, thinking** | Picked in Paseo profiles | Set in the terminal (Pi: live model and thinking controls in Paseo) |
 | **Overview** | Paseo workspaces | **Mux** screen: every pane across backends & hosts, who needs you, grouping/sorting, search, filters, and shortcuts |
 
@@ -150,14 +152,34 @@ Typing into live terminals requires strict guardrails. `paseo-mux` verifies proc
 
 ![Four-stage safety pipeline: Identity Check, Pre-Send Guards, Verified Delivery, and Safe Approvals](docs/images/safety-pipeline.svg)
 
-> [!IMPORTANT]
-> **Known backend caveats:** Leftover terminal drafts are caught before sending on `tmux` and `Rex` (using ANSI color attributes to distinguish dim placeholders from real drafts), and both `tmux` and `Rex` verify pasted text against the screen hash before pressing Enter. On `herdr-core`, `terminal.read` strips ANSI colors, so single-line drafts cannot be distinguished from placeholder hints and are not blocked (multi-line drafts, bash mode, and open menus are still caught). Typing in the terminal mid-send can still interleave on `herdr-core`/`Rex`. Attachments support images, files, and text only.
+For backend-specific delivery differences, draft-guard boundaries, and approval card fallbacks, see [Known limitations](#known-limitations).
+
+---
+
+## Known limitations
+
+| Backend / Adapter | Limitation | Why | Workaround / Details |
+|---|---|---|---|
+| **`herdr-core`** | Single-line leftover terminal drafts are not blocked before sending (multi-line drafts, bash mode, and open menus are still caught). Prompts are sent in a single backend call without re-verifying pasted text against the screen hash before Enter, and typing in the terminal mid-send can interleave. | `herdr-core`'s `terminal.read` strips ANSI color attributes, so single-line drafts cannot be distinguished from dim placeholder hints; delivery uses `herdr-core`'s single-step prompt call rather than two-step paste + hash verification (which `tmux` and `Rex` perform). | Clear single-line drafts in the terminal first and avoid typing mid-send. See [Messages from Paseo are refused](docs/TROUBLESHOOTING.md#messages-from-paseo-are-refused) and [Limits](docs/USAGE.md#limits). |
+| **`Rex`** (**Experimental**) | Chat only — no **Terminal** / **Open in terminal** attach in Paseo; connect-only (never auto-started). Although leftover drafts are caught via ANSI colors and pasted text is verified against the screen hash before Enter, typing in the terminal mid-send can still interleave. | Rex blocks are GUI-managed with no interactive CLI attach command; Mux always probes Rex with `--autostart=false` and cannot lock out concurrent terminal typing during send. | Use the Rex app for direct terminal access and ensure the Rex server is running. See [Terminal / Open in terminal is missing](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) and [No terminal backend is reachable](docs/TROUBLESHOOTING.md#no-terminal-backend-is-reachable). |
+| **`tmux`** | Multi-agent folders without session hooks rely on process/folder matching; daemon-mode Codex without `--no-daemon` cannot report its session ID in `tmux`. | Without optional session hooks, multiple agents in one directory can be ambiguous; `tmux` does not set `OSC7577_TOKEN` or capture OSC 7577 resume sequences. | Install hooks with `node plugin/scripts/install-tmux-hooks.mjs --optional`; start Codex via **+ New** or `codex --no-daemon`. See [Session hook missing or outdated](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) and [Codex replies are hidden in this chat](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat). |
+| **`Claude Code`** | Prior history requires session identification (multi-agent folders without hooks may be ambiguous); model, mode, and thinking are set in the terminal. | Mux reads Claude's local JSONL transcript without replacing its TUI controls; multiple sessions in one folder share the same working directory. | Install optional session hooks (`install-tmux-hooks.mjs --optional`) for multi-agent folders; change model/mode in the terminal or via `/` commands. See [Session hooks (optional)](docs/USAGE.md#session-hooks-optional). |
+| **`Codex`** | Some externally started sessions lack prior history and hide replies in Chat until a session ID is identified (notably daemon-mode Codex without `--no-daemon` in `tmux`, with bypass flags like `--yolo` / `-a never`, on `Rex` with `--restore=false`, or on remote `herdr-core`). Model/mode stay in the terminal. | With `daemon_auto_start`, a shared background daemon holds rollout JSONL files and locks instead of the foreground TUI process, and Mux never guesses transcripts by folder or timestamp. | Launch Codex via **+ New** (passes `--no-daemon`), start with `codex --no-daemon` / `codex resume <id>`, or run standard `codex` in local `herdr-core` / default `Rex`. See [Codex replies are hidden in this chat](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat). |
+| **`Antigravity (agy)`** | Quota is not polled automatically in the background; model/mode stay in the terminal. | `paseo-mux` makes no background vendor API calls of its own; refreshing `agy` quota runs the CLI only on explicit user action. | Refresh quota manually via `/refresh-quota`, Command Center, or `Mod+Shift+U`. See [Providers](docs/USAGE.md#providers) and [Keyboard shortcuts](docs/USAGE.md#keyboard-shortcuts). |
+| **`Pi`** | Without the optional Pi input companion (or on remote panes), Pi runs in degraded backend fallback: no automatic session-file discovery (unless started with `--session` or a session hook), only best-effort visible-screen draft checks and `Esc` Stop, and no exact draft/dialog protection, native abort, or live model/thinking controls. Approval dialogs stay in the terminal. | Automatic session discovery, exact draft/dialog guards, native abort, and live model/thinking controls require the local Pi companion Unix socket, which Mux never installs automatically. | Click **Install companion** in **Mux** (or **Settings → Plugins → Mux**), then run `/reload` in Pi or restart it. See [Agent is read-only](docs/TROUBLESHOOTING.md#agent-is-read-only) and [Pi input companion](docs/TROUBLESHOOTING.md#pi-input-companion). |
+| **`Generic (Mux)`** (**Experimental**) | Screen-sampled only (no native transcript or prior conversation history); attach-only for allowlisted CLIs (`omp`, `opencode`, `gemini`, `aider`); no `+ New` launch, restart, images/files, mid-turn Steer, or approval cards. | Generic CLIs have no dedicated transcript parser or TUI protocol adapter; Mux captures one screen sample on open and at most one per completed turn. | Open the pane's **Terminal** for continuous output, approvals, or interactive controls. See [Generic screen samples](docs/USAGE.md#generic-screen-samples). |
+| **Approvals (All)** | Approval cards fall back to **`[Deny]`-only** (omitting Allow) when a terminal dialog is unrecognised, cut off above the visible screen, truncated to fit the card, or offers no one-time allow or workspace-trust option. Any screen, dialog, or process change before sending refuses Allow with zero keys sent. | Safety invariant: Mux only sends Allow when the live dialog matches the card and the highlighted option is confirmed as a one-time yes (or workspace-trust on `[Trust folder]`). | Inspect and answer the prompt directly in the terminal, or tap **Deny**. See [Allow or Deny was refused](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused). |
+| **Attachments (All)** | Attachments support images, files, and text only (images/files on Claude Code, Codex, and Antigravity); no other attachment types. | Prompts are delivered into terminal TUIs, which only accept text, pasted images, or file paths. | Pass other assets as local file paths. See [Limits](docs/USAGE.md#limits). |
+| **Remote panes (`herdr-core` & `Rex`)** | Cross-host chat attach requires a remote Paseo daemon with `paseo-mux` installed and matched by an explicit alias or exact case-sensitive host label. Remote panes cannot be restarted or launched (`+ New`) from the local daemon (closing a remote pane via `herdr-core` or `Rex` is supported with live verification), and first cross-host attach history takes ~5 s to appear. | The local daemon never guesses remote hosts or runs remote restarts/launches; on first cross-host attach, Paseo's multi-host client cannot call `mux.chat.ready` directly, so the remote daemon flushes history after its 5 s fallback delay. | Map hosts via **Map host** / **Remote host aliases**; restart or launch remote panes from that host's own Paseo (`herdr-core` **Open in terminal** works without a remote daemon). See [Remote host chats can't attach](docs/TROUBLESHOOTING.md#remote-host-chats-cant-attach) and [Remote hosts (`herdr-core` & `Rex`)](docs/USAGE.md#remote-hosts-herdr-core--rex). |
 
 ---
 
 ## Install
 
-**Prerequisites:** [Paseo](https://paseo.sh) `>= 0.20.0` (app `>= 0.20.0` for composer pills and active-reading unread suppression; daemon `>= 0.19.0`) with **Settings → Plugins → Enable plugins** turned on, Node (`^22.13.0 || >=24.3.0`) on the daemon host, and at least one of `herdr-core`, `rex`, or `tmux`. *(Plugins run unsandboxed as your user.)*
+**Prerequisites** (*plugins run unsandboxed as your user*):
+- [Paseo](https://paseo.sh) `>= 0.20.0` (app `>= 0.20.0` for composer pills and active-reading unread suppression; daemon `>= 0.19.0`) with **Settings → Plugins → Enable plugins** turned on
+- Node `^22.13.0 || >=24.3.0` on the daemon host
+- At least one of `herdr-core`, `rex`, or `tmux`
 
 ### 1. Install the plugin
 
@@ -167,7 +189,7 @@ paseo plugin install git:evilgaoshu/paseo-mux:plugin
 
 ### 2. Disable Paseo's built-in usage polling
 
-Paseo's own daemon usage polling reads agent OAuth credentials; disable it in `~/.paseo/config.json` (the Mux screen warns until you do):
+Paseo's daemon usage polling reads agent OAuth credentials; disable it in `~/.paseo/config.json` (the Mux screen warns until you do):
 
 ```json
 {
@@ -185,7 +207,7 @@ Paseo's own daemon usage polling reads agent OAuth credentials; disable it in `~
   ```bash
   node plugin/scripts/install-tmux-hooks.mjs --optional
   ```
-- **Using Pi?** Pi panes on `herdr-core`, `Rex`, and `tmux` work out of the box via degraded backend fallback (with best-effort visible-screen draft checks and `Esc` Stop). Open **Mux** in the sidebar (or **Settings → Plugins → Mux**) and click **Install companion** to enable automatic session-file discovery, exact draft/dialog protection, native companion abort, and live model/thinking controls. The plugin never installs it automatically.
+- **Using Pi?** Pi works out of the box via backend fallback; to enable automatic session-file discovery, exact draft/dialog protection, native abort, and live model/thinking controls, open **Mux** (or **Settings → Plugins → Mux**) and click **Install companion** (never installed automatically).
 
 <details>
 <summary><strong>Update & Uninstall</strong></summary>
