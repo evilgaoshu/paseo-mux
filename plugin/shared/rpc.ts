@@ -1,6 +1,9 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { observabilityDiagnosticsSchema } from "./observability.js";
 import { USAGE_GUARD_DISABLE_RPC_NAME } from "./persisted-names.js";
+
+export * from "./observability.js";
 
 /**
  * P3.7 management RPC contracts, shared by server handlers (`server.handle`) and the client (`useRpc`).
@@ -524,11 +527,20 @@ export const diagnosticsSchema = z.object({
   compatWarnings: z.array(compatWarningSchema).optional(),
   /** Optional tmux-only hook-vs-screen shadow comparison counters (omitted when zero samples recorded). */
   hookStatusComparison: hookStatusComparisonSchema.optional(),
+  /** Optional privacy-safe observability counters and bounded summaries (omitted when empty). */
+  observability: observabilityDiagnosticsSchema.optional(),
   agents: z.array(z.object({
     paneId: z.string(),
     inputReady: z.boolean().nullable(),
     inputMode: inputModeSchema.nullable().optional(),
     blockingSubprocess: blockingSubprocessSchema.optional(),
+    agent: z.string().nullable().optional(),
+    status: z.string().optional(),
+    plain: z.boolean().optional(),
+    pid: z.number().int().positive().nullable().optional(),
+    tty: z.string().nullable().optional(),
+    finishedUnseen: z.boolean().optional(),
+    sessionRefLayer: z.string().nullable().optional(),
   })),
   counts: z.object({
     agents: z.number().int(),
