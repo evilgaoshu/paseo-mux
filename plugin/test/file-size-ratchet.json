@@ -3,7 +3,6 @@
   "files": {
     "client/cross-host-viewer.ts": 1018,
     "client/helpers.ts": 934,
-    "client/home.tsx": 935,
     "client/overview.tsx": 1106,
     "client/settings.tsx": 1138,
     "client/ui/pane-sheet.tsx": 905,
@@ -11,8 +10,8 @@
     "client/view.ts": 1152,
     "server/backend/composite.ts": 952,
     "server/harness/codex/to-provider-items.ts": 1069,
-    "server/harness/pi/adapter.ts": 1180,
-    "server/provider.ts": 930,
+    "server/harness/pi/adapter.ts": 1173,
+    "server/provider.ts": 922,
     "server/rex/parse.ts": 980,
     "server/rex/snapshot.ts": 1047
   }

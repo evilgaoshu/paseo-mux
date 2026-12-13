@@ -213,21 +213,13 @@ export function createMuxProvider(
     ...(installation ? { installation } : {}),
     ...(adapter.catalogRefresh ? { catalogRefresh: adapter.catalogRefresh } : {}),
     async getCatalogCacheKey(options: ProviderCatalogOptions): Promise<string | undefined> {
-      const adapterKey = await adapter.getCatalogCacheKey?.({
-        scope: options.scope,
-        cwd: options.scope === "workspace" ? options.cwd : undefined,
-      });
+      const adapterKey = await adapter.getCatalogCacheKey?.({ scope: options.scope, cwd: options.scope === "workspace" ? options.cwd : undefined });
       if (adapterKey === undefined) return undefined;
       const launch = options.launch
-        ? {
-            command: options.launch.command,
-            args: options.launch.args,
-            env: Object.entries(options.launch.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-          }
+        ? { command: options.launch.command, args: options.launch.args, env: Object.entries(options.launch.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) }
         : null;
-      return createHash("sha256")
-        .update(JSON.stringify([adapter.id, adapterKey, launch]))
-        .digest("hex");
+      const observed = modelCache.observedKey();
+      return createHash("sha256").update(JSON.stringify([adapter.id, adapterKey, launch, ...(observed ? [observed] : [])])).digest("hex");
     },
     async status() {
       try {

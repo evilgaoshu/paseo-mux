@@ -1370,12 +1370,11 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
     });
   }, 120_000);
 
-  it("verifies 375pt mobile viewport 3-backend workspace header readability and long runtime model pill truncation (#251)", async () => {
+  it("verifies 375pt mobile viewport 3-backend workspace header readability and chat composer without mux-model pill (#251)", async () => {
     const width = 375;
     const height = 812;
     const threeBackendCwd = "/tmp/e2e-3-backends/my-awesome-project";
     const longRawModel = "anthropic/claude-opus-4-6-20260514-experimental-long";
-    const longExpectedFull = "claude-opus-4-6-20260514-experimental-long · high";
 
     const patchThreeBackendAndLongModel = (raw: string): string => {
       let parsed: unknown;
@@ -1562,7 +1561,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       }
       await page.screenshot({ path: shot("19-overview-375-3backends.png") });
 
-      // Open `E2E Fake Claude` chat to verify truncated long runtime model badge + full accessibility label at 375pt.
+      // Open `E2E Fake Claude` chat to verify no `mux-model` pill is rendered and the 375pt composer does not overflow.
       const fakeRow = page
         .locator("button[aria-label*='E2E Fake Claude']:visible, [role='button'][aria-label*='E2E Fake Claude']:visible")
         .first();
@@ -1570,36 +1569,15 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await fakeRow.scrollIntoViewIfNeeded();
       await fakeRow.tap();
 
-      const modelPill = page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']:visible").first();
-      await modelPill.waitFor({ state: "visible", timeout: 15_000 });
+      const homePill = page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first();
+      await homePill.waitFor({ state: "visible", timeout: 15_000 });
       await page.waitForTimeout(250);
+      expect(await page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']").count()).toBe(0);
       expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
-
-      const pillBox = await modelPill.boundingBox();
-      expect(pillBox, "375pt model pill box").not.toBeNull();
-      expect(pillBox!.x).toBeGreaterThanOrEqual(0);
-      expect(pillBox!.x + pillBox!.width).toBeLessThanOrEqual(width + 1);
-      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-      const pillText = (await modelPill.innerText()).trim();
-      expect(pillText.length, "truncated model pill label length").toBeLessThanOrEqual(17);
-      expect(pillText, "truncated model pill has Live: prefix").toMatch(/^Live: /);
-      expect(pillText, "truncated model pill preserves thinking suffix").toMatch(/… · high$/);
-      expect(await modelPill.getAttribute("aria-label")).toBe(`Live: ${longExpectedFull}`);
-      // Verify the truncated label actually fits inside Paseo's 160px ComposerPill without host CSS clipping off ` · high`.
-      const pillOverflow = await page.evaluate<{ scrollW: number; clientW: number } | null>(`(() => {
-        const el = document.querySelector("[data-testid='plugin-composer-pill-paseo-mux-mux-model']");
-        if (!el) return null;
-        const textEl = [...el.querySelectorAll("*")].find((c) => c.childElementCount === 0 && (c.textContent || "").trim().length > 0);
-        return textEl ? { scrollW: textEl.scrollWidth, clientW: textEl.clientWidth } : null;
-      })()`);
-      expect(pillOverflow, "375pt model pill text measurement").not.toBeNull();
-      expect(pillOverflow!.scrollW, "truncated model pill must fit inside ComposerPill without clipping suffix").toBeLessThanOrEqual(
-        pillOverflow!.clientW + 1,
-      );
       await page.screenshot({ path: shot("20-chat-model-pill-375.png") });
 
       // Return to Overview so `MuxChatViewer` cleanly releases its lease before context teardown.
-      await page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().tap();
+      await homePill.tap();
       await page.getByText("mob-ws", { exact: false }).first().waitFor({ state: "visible", timeout: 15_000 });
       await page.waitForTimeout(250);
     } finally {

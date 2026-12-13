@@ -356,16 +356,17 @@ describe("provider metadata (docsUrl, installation, getCatalogCacheKey)", () => 
     expect(await provider.getCatalogCacheKey!({ scope: "global" })).toMatch(SHA256_HEX_RE);
   });
 
-  it("pi getCatalogCacheKey returns undefined and generic returns a deterministic static key", async () => {
+  it("pi getCatalogCacheKey hashes local Pi catalog files and generic returns a deterministic static key", async () => {
     const piProvider = createMuxProvider(piAdapter, async () => "/tmp/unused.sock");
-    expect(await piProvider.getCatalogCacheKey!({ scope: "global" })).toBeUndefined();
-    expect(
-      await piProvider.getCatalogCacheKey!({
-        scope: "workspace",
-        cwd: "/work",
-        launch: { command: "pi", args: [], env: {} },
-      }),
-    ).toBeUndefined();
+    const piKey1 = await piProvider.getCatalogCacheKey!({ scope: "global" });
+    const piKey2 = await piProvider.getCatalogCacheKey!({
+      scope: "workspace",
+      cwd: "/work",
+      launch: { command: "pi", args: [], env: {} },
+    });
+    expect(piKey1).toMatch(SHA256_HEX_RE);
+    expect(piKey2).toMatch(SHA256_HEX_RE);
+    expect(piKey1).not.toBe(piKey2);
 
     const genericProvider = createMuxProvider(genericAdapter, async () => "/tmp/unused.sock");
     const g1 = await genericProvider.getCatalogCacheKey!({ scope: "global" });

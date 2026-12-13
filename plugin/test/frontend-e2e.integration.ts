@@ -949,45 +949,32 @@ esac
     await desktopPage.getByRole("button", { name: "Deny", exact: true }).last().waitFor({ state: "visible", timeout: 10_000 });
     await desktopPage.screenshot({ path: shot("02-tui-approval-card-1280.png") });
 
-    // Verify declarative `mux-home`, `mux-terminal`, and `mux-model` pills on the Mux Claude chat (#194/#195/#263):
-    // `mux-terminal` and `mux-model` sit after `mux-home`, `mux-model` has `Live:` prefix and opens a rich info popover.
+    // Verify declarative `mux-home` and `mux-terminal` pills on the Mux Claude chat (`mux-model` pill is removed;
+    // the active runtime model is surfaced directly in Paseo's native bottom-left model selector).
     const homePill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible");
     const terminalPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-terminal']:visible");
-    const modelPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-model']:visible");
     await homePill.waitFor({ state: "visible", timeout: 15_000 });
     await terminalPill.waitFor({ state: "visible", timeout: 15_000 });
-    await modelPill.waitFor({ state: "visible", timeout: 15_000 });
+    expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model").count()).toBe(0);
     // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
     expect((await terminalPill.innerText()).trim()).toBe("Terminal");
-    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-    expect((await modelPill.innerText()).trim()).toBe("Live: claude-opu…");
-    expect(await modelPill.getAttribute("aria-label")).toBe("Live: claude-opus-4-6");
     const homeBox = await homePill.boundingBox();
     const terminalBox = await terminalPill.boundingBox();
-    const modelBox = await modelPill.boundingBox();
     expect(homeBox).not.toBeNull();
     expect(terminalBox).not.toBeNull();
-    expect(modelBox).not.toBeNull();
     expect(terminalBox!.x).toBeGreaterThan(homeBox!.x);
-    expect(modelBox!.x).toBeGreaterThan(terminalBox!.x);
-    expect(await modelPill.locator("svg").count()).toBe(1);
 
-    await modelPill.click();
-    const modelPopover = desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model-popover");
-    try {
-      await modelPopover.waitFor({ state: "visible", timeout: 10_000 });
-      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-      const popoverText = await modelPopover.innerText();
-      expect(popoverText).toContain("Live terminal session");
-      expect(popoverText).toContain("claude-opus-4-6");
-      expect(popoverText).toContain("Pane");
-      expect(popoverText).toContain("Reported by the live TUI. Change models in the terminal.");
-      expect(popoverText).not.toContain("model picker");
-      expect(await modelPopover.locator("[aria-disabled='true'], [role='menuitem']").count()).toBe(0);
-    } finally {
-      await desktopPage.keyboard.press("Escape").catch(() => {});
-      await modelPopover.waitFor({ state: "detached", timeout: 10_000 }).catch(() => {});
-    }
+    await waitFor(
+      "native Paseo composer model selector to display runtime model claude-opus-4-6",
+      async () => {
+        const selector = desktopPage.locator("[data-testid='combined-model-selector']:visible").first();
+        if ((await selector.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = (await selector.innerText()).trim();
+        return text.includes("claude-opus-4-6") ? text : undefined;
+      },
+      15_000,
+    );
   }, 60_000);
 
   it("switches to active `paseo/terminal` tab and displays `.xterm` when clicking Terminal on a workspace with an existing chat tab (PR #175)", async () => {

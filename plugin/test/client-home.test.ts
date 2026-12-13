@@ -395,35 +395,6 @@ function resetAllMounted(): void {
   pendingEffects = [];
 }
 
-function collectElements(
-  node: unknown,
-  predicate: (el: ElementNode) => boolean,
-  out: ElementNode[] = [],
-): ElementNode[] {
-  if (!node || typeof node !== "object") return out;
-  if (Array.isArray(node)) {
-    for (const child of node) collectElements(child, predicate, out);
-    return out;
-  }
-  const el = node as ElementNode;
-  if ("type" in el) {
-    if (predicate(el)) out.push(el);
-    if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
-  }
-  return out;
-}
-
-function collectText(node: unknown): string[] {
-  return collectElements(node, (el) => el.type === "Text").map((el) => {
-    const children = el.props?.children;
-    if (typeof children === "string" || typeof children === "number") return String(children);
-    if (Array.isArray(children)) {
-      return children.filter((c) => typeof c === "string" || typeof c === "number").join("");
-    }
-    return "";
-  });
-}
-
 interface MockAgentSnapshot {
   id: string;
   provider: string;
@@ -613,18 +584,10 @@ async function loadHomeModule() {
     MAX_RUNTIME_MODEL_BADGE_LENGTH: number;
     AGENT_DETAIL_FOREGROUND_COOLDOWN_MS: number;
     AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS: number;
-    formatRuntimeModelFullLabel: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined) => string | null;
-    formatRuntimeModelBadge: (runtimeInfo: { model?: string | null; thinkingOptionId?: string | null } | null | undefined, maxLength?: number) => string | null;
     formatReconnectSkipReason: (reason: unknown) => string;
-    resolveCanConfigureModel: (
-      meta: { readonly terminalId: string; readonly canConfigureModel: boolean | null } | null | undefined,
-    ) => boolean | null;
-    formatModelPopoverHint: (canConfigureModel: boolean | null | undefined) => string;
     needsReconnect: (agent: { status?: string | null; lastError?: string | null } | null | undefined) => boolean;
     MuxHomePill: (props: Record<string, unknown>) => unknown;
     MuxTerminalPill: (props: Record<string, unknown>) => unknown;
-    MuxModelPill: (props: Record<string, unknown>) => unknown;
-    MuxModelPopover: (props: Record<string, unknown>) => unknown;
     MuxReconnectPill: (props: Record<string, unknown>) => unknown;
   };
 }
@@ -676,21 +639,8 @@ describe("Declarative Mux composer pills", () => {
     vi.useRealTimers();
   });
 
-  it("formats runtime model badges and reconnect predicates with exact rules", async () => {
-    const { formatRuntimeModelBadge, formatRuntimeModelFullLabel, needsReconnect } = await loadHomeModule();
-    expect(formatRuntimeModelBadge(null)).toBeNull();
-    expect(formatRuntimeModelBadge({ model: "" })).toBeNull();
-    expect(formatRuntimeModelBadge({ model: "native-default", thinkingOptionId: "high" })).toBeNull();
-    expect(formatRuntimeModelBadge({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" })).toBe("claude-op… · high");
-    expect(formatRuntimeModelBadge({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "off" })).toBe("claude-opus-4-6");
-    expect(formatRuntimeModelBadge({ model: "openai/gpt-5.4", thinkingOptionId: "high" })).toBe("gpt-5.4 · high");
-    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-high", thinkingOptionId: "high" })).toBe("gemini-4-ne…-high");
-    expect(formatRuntimeModelBadge({ model: "google/gemini-4-neon-HIGH", thinkingOptionId: "high" })).toBe("gemini-4-ne…-HIGH");
-    // Full untruncated formatter keeps exact model id + thinking without duplicating embedded suffixes.
-    expect(formatRuntimeModelFullLabel({ model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" })).toBe("claude-opus-4-6 · high");
-    expect(formatRuntimeModelFullLabel({ model: "google/gemini-4-neon-high", thinkingOptionId: "high" })).toBe("gemini-4-neon-high");
-    expect(formatRuntimeModelFullLabel({ model: "google/gemini-4-neon-HIGH", thinkingOptionId: "high" })).toBe("gemini-4-neon-HIGH");
-
+  it("evaluates reconnect predicates with exact rules", async () => {
+    const { needsReconnect } = await loadHomeModule();
     expect(needsReconnect(null)).toBe(false);
     expect(needsReconnect({ status: "idle", lastError: "old error" })).toBe(false);
     expect(needsReconnect({ status: "error", lastError: null })).toBe(true);
@@ -737,345 +687,8 @@ describe("Declarative Mux composer pills", () => {
     expect(mockAgentsList).not.toHaveBeenCalled();
   });
 
-  it("renders MuxModelPill with no dropdown/picker look, opens read-only MuxModelPopover, and never scans agents.list", async () => {
-    const { MuxModelPill } = await loadHomeModule();
-    expect(typeof MuxModelPill).toBe("function");
-
-    // Non-Mux chat renders null without fetching anything.
-    mockAgentSnapshots.set("native-1", { id: "native-1", provider: "claude", workspaceId: "ws-1", status: "idle" });
-    const nativeRoot = createInstance(MuxModelPill, makePillProps({ agentId: "native-1" }));
-    expect(renderInstance(nativeRoot)).toBeNull();
-    expect(mockAgentRefresh).not.toHaveBeenCalled();
-
-    // Live Mux chat: Paseo 0.20/0.21 `useAgent` omits `runtimeInfo`, so `ref.refresh()` fetches this single agent.
-    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
-    mockFullAgents.set("mux-a", {
-      id: "mux-a",
-      provider: "mux-claude",
-      workspaceId: "ws-1",
-      status: "idle",
-      runtimeInfo: { model: "native-default", thinkingOptionId: null },
-    });
-    const openScreen = vi.fn();
-    const openPopover = vi.fn();
-    const root = createInstance(MuxModelPill, makePillProps({ agentId: "mux-a", openScreen, openPopover }));
-    expect(renderInstance(root)).toBeNull();
-    await flushMicrotasks();
-    expect(mockAgentRefresh).toHaveBeenCalledExactlyOnceWith("mux-a");
-    expect(mockAgentsList).not.toHaveBeenCalled();
-    // native-default hides the badge.
-    expect(renderInstance(root)).toBeNull();
-
-    // Agent updates with concrete model + thinking (new snapshot object triggers single-agent refresh).
-    mockFullAgents.set("mux-a", {
-      id: "mux-a",
-      provider: "mux-claude",
-      workspaceId: "ws-1",
-      status: "idle",
-      runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" },
-      metadata: {
-        mux: {
-          backend: "tmux",
-          terminalId: "tmux:%0",
-          paneId: "tmux:%0",
-          workspaceId: "tmux:ws:$0",
-          canConfigureModel: false,
-        },
-      },
-    });
-    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
-    renderInstance(root);
-    await flushMicrotasks();
-    const pill1 = renderInstance(root) as ElementNode;
-    expect(pill1).not.toBeNull();
-    expect(pill1.type).toBe("ComposerPill");
-    expect(pill1.props).toMatchObject({
-      icon: "Cpu",
-      label: "Live: cla… · high",
-      title: "Live: claude-opus-4-6 · high",
-      onPress: expect.any(Function),
-    });
-    // Must NOT carry a menu or disabled items.
-    expect(pill1.props).not.toHaveProperty("behavior");
-    expect(pill1.props).not.toHaveProperty("items");
-
-    // Tapping opens read-only popover and never navigates away.
-    (pill1.props!.onPress as () => void)();
-    expect(openScreen).not.toHaveBeenCalled();
-    expect(openPopover).toHaveBeenCalledTimes(1);
-    const PopoverComponent = openPopover.mock.calls[0]![0] as (p: Record<string, unknown>) => unknown;
-    expect(typeof PopoverComponent).toBe("function");
-
-    const popoverRoot = createInstance(PopoverComponent, {
-      agentId: "mux-a",
-      workspaceId: "ws-1",
-      theme: darkTheme,
-      host: { id: "local", label: "Local" },
-      layout: { compact: false, platform: "web" },
-      close: vi.fn(),
-      openScreen,
-    });
-    const popoverTexts = collectText(renderInstance(popoverRoot));
-    expect(popoverTexts).toContain("Live terminal session");
-    expect(popoverTexts).toContain("Model");
-    expect(popoverTexts).toContain("anthropic/claude-opus-4-6");
-    expect(popoverTexts).toContain("Thinking");
-    expect(popoverTexts).toContain("high");
-    expect(popoverTexts).toContain("Pane");
-    expect(popoverTexts).toContain("tmux:%0 · local");
-    expect(popoverTexts).toContain("Reported by the live TUI. Change models in the terminal.");
-    expect(popoverTexts.some((t) => /model picker/i.test(t))).toBe(false);
-
-    // Model already ending with `-high` does not duplicate suffix, and clearing thinking updates popover live.
-    mockFullAgents.set("mux-a", {
-      id: "mux-a",
-      provider: "mux-claude",
-      workspaceId: "ws-1",
-      status: "idle",
-      runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: "high" },
-      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
-    });
-    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
-    renderInstance(root);
-    await flushMicrotasks();
-    expect((renderInstance(root) as ElementNode).props).toMatchObject({
-      label: "Live: gemin…-high",
-      title: "Live: gemini-4-neon-high",
-    });
-
-    mockFullAgents.set("mux-a", {
-      id: "mux-a",
-      provider: "mux-claude",
-      workspaceId: "ws-1",
-      status: "idle",
-      runtimeInfo: { model: "google/gemini-4-neon-high", thinkingOptionId: null },
-      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
-    });
-    mockAgentSnapshots.set("mux-a", { id: "mux-a", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
-    renderInstance(root);
-    await flushMicrotasks();
-    expect((renderInstance(root) as ElementNode).props).toMatchObject({
-      label: "Live: gemini-4-n…",
-      title: "Live: gemini-4-neon-high",
-    });
-    const updatedPopoverTexts = collectText(renderInstance(popoverRoot));
-    expect(updatedPopoverTexts).toContain("google/gemini-4-neon-high");
-    expect(updatedPopoverTexts).not.toContain("Thinking");
-
-    // Archiving removes the model pill cleanly.
-    mockAgentSnapshots.set("mux-a", {
-      id: "mux-a",
-      provider: "mux-claude",
-      workspaceId: "ws-1",
-      status: "idle",
-      archivedAt: "2026-12-12T00:00:00Z",
-    });
-    expect(renderInstance(root)).toBeNull();
-  });
-
-  it("shows accurate MuxModelPopover copy for live Pi, degraded Pi, remote Pi, non-Pi adapters, and unknown/older metadata", async () => {
-    const { MuxModelPopover, resolveCanConfigureModel, formatModelPopoverHint } = await loadHomeModule();
-    expect(typeof MuxModelPopover).toBe("function");
-
-    // Pure helper checks across true / false / null / remote override.
-    expect(resolveCanConfigureModel({ terminalId: "tmux:%0", canConfigureModel: true })).toBe(true);
-    expect(resolveCanConfigureModel({ terminalId: "tmux:%0", canConfigureModel: false })).toBe(false);
-    expect(resolveCanConfigureModel({ terminalId: "tmux:%0", canConfigureModel: null })).toBeNull();
-    expect(resolveCanConfigureModel(null)).toBeNull();
-    expect(resolveCanConfigureModel({ terminalId: "hc:remote-box/t1", canConfigureModel: true })).toBe(false);
-    expect(resolveCanConfigureModel({ terminalId: "rex:remote-box/block:b1", canConfigureModel: null })).toBe(false);
-
-    expect(formatModelPopoverHint(true)).toBe("Reported by the live TUI. Use Paseo’s model picker below to change models.");
-    expect(formatModelPopoverHint(false)).toBe("Reported by the live TUI. Change models in the terminal.");
-    expect(formatModelPopoverHint(null)).toBe("Reported by the live TUI.");
-    expect(formatModelPopoverHint(undefined)).toBe("Reported by the live TUI.");
-
-    const openPopoverFor = async (
-      agentId: string,
-      agent: Omit<MockAgentSnapshot, "id" | "workspaceId" | "status">,
-    ) => {
-      const full: MockAgentSnapshot = { id: agentId, workspaceId: "ws-1", status: "idle", ...agent };
-      mockAgentSnapshots.set(agentId, full);
-      mockFullAgents.set(agentId, full);
-      const popoverRoot = createInstance(MuxModelPopover, {
-        agentId,
-        workspaceId: "ws-1",
-        theme: darkTheme,
-        host: { id: "local", label: "Local" },
-        layout: { compact: false, platform: "web" },
-        close: vi.fn(),
-        openScreen: vi.fn(),
-      });
-      renderInstance(popoverRoot);
-      await flushMicrotasks();
-      return { popoverRoot, texts: collectText(renderInstance(popoverRoot)) };
-    };
-
-    // 1. Live local Pi (active companion -> canConfigureModel: true) directs user to Paseo's model picker.
-    const livePi = await openPopoverFor("pi-live", {
-      provider: "mux-pi",
-      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: "medium" },
-      metadata: {
-        mux: {
-          version: 1,
-          backend: "tmux",
-          terminalId: "tmux:%1",
-          paneId: "tmux:%1",
-          workspaceId: "tmux:ws:$0",
-          harness: "pi",
-          outcome: "active",
-          sessionRef: { kind: "path", value: "/tmp/pi.jsonl" },
-          canConfigureModel: true,
-        },
-      },
-    });
-    expect(livePi.texts).toContain("Reported by the live TUI. Use Paseo’s model picker below to change models.");
-    expect(livePi.texts.some((t) => /in the terminal/i.test(t))).toBe(false);
-
-    // Live update when live Pi freezes (canConfigureModel flips true -> false) updates the popover copy.
-    const frozenPiSnapshot: MockAgentSnapshot = {
-      id: "pi-live",
-      provider: "mux-pi",
-      workspaceId: "ws-1",
-      status: "idle",
-      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: "medium" },
-      metadata: {
-        mux: {
-          version: 1,
-          backend: "tmux",
-          terminalId: "tmux:%1",
-          paneId: "tmux:%1",
-          workspaceId: "tmux:ws:$0",
-          harness: "pi",
-          outcome: "readonly",
-          sessionRef: { kind: "path", value: "/tmp/pi.jsonl" },
-          canConfigureModel: false,
-        },
-      },
-    };
-    mockAgentSnapshots.set("pi-live", frozenPiSnapshot);
-    mockFullAgents.set("pi-live", frozenPiSnapshot);
-    const frozenTexts = collectText(renderInstance(livePi.popoverRoot));
-    expect(frozenTexts).toContain("Reported by the live TUI. Change models in the terminal.");
-    expect(frozenTexts.some((t) => /model picker/i.test(t))).toBe(false);
-
-    // 2. Degraded local Pi (no companion -> canConfigureModel: false) tells user to change models in the terminal.
-    const degradedPi = await openPopoverFor("pi-degraded", {
-      provider: "mux-pi",
-      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
-      metadata: {
-        mux: {
-          version: 1,
-          backend: "herdr-core",
-          terminalId: "hc:t2",
-          paneId: "hc:t2",
-          workspaceId: "hc:ws:main",
-          harness: "pi",
-          outcome: "active",
-          sessionRef: { kind: "path", value: "/tmp/pi.jsonl" },
-          canConfigureModel: false,
-        },
-      },
-    });
-    expect(degradedPi.texts).toContain("Reported by the live TUI. Change models in the terminal.");
-    expect(degradedPi.texts.some((t) => /model picker/i.test(t))).toBe(false);
-
-    // 3. Remote Pi (both herdr-core and Rex remote panes, even if canConfigureModel is omitted) -> terminal only.
-    const remotePiHc = await openPopoverFor("pi-remote-hc", {
-      provider: "mux-pi",
-      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
-      metadata: {
-        mux: {
-          version: 1,
-          backend: "herdr-core",
-          terminalId: "hc:devbox/t3",
-          paneId: "hc:devbox/t3",
-          workspaceId: "hc:devbox/ws:main",
-          harness: "pi",
-          outcome: "active",
-          sessionRef: null,
-          canConfigureModel: false,
-        },
-      },
-    });
-    expect(remotePiHc.texts).toContain("Reported by the live TUI. Change models in the terminal.");
-    expect(remotePiHc.texts.some((t) => /model picker/i.test(t))).toBe(false);
-
-    const remotePiRexLegacy = await openPopoverFor("pi-remote-rex", {
-      provider: "mux-pi",
-      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
-      metadata: {
-        mux: {
-          version: 1,
-          backend: "rex",
-          terminalId: "rex:devbox/block:b9",
-          paneId: "rex:devbox/block:b9",
-          workspaceId: "rex:devbox/ws:s1",
-          harness: "pi",
-          outcome: "active",
-          sessionRef: null,
-        },
-      },
-    });
-    expect(remotePiRexLegacy.texts).toContain("Reported by the live TUI. Change models in the terminal.");
-    expect(remotePiRexLegacy.texts.some((t) => /model picker/i.test(t))).toBe(false);
-
-    // 4. Non-Pi adapters (claude, codex, agy, generic) -> terminal only.
-    for (const adapter of ["claude", "codex", "agy", "generic"] as const) {
-      const nonPi = await openPopoverFor(`non-pi-${adapter}`, {
-        provider: `mux-${adapter}`,
-        runtimeInfo: { model: "test/model-1", thinkingOptionId: null },
-        metadata: {
-          mux: {
-            version: 1,
-            backend: "tmux",
-            terminalId: `tmux:%${adapter}`,
-            paneId: `tmux:%${adapter}`,
-            workspaceId: "tmux:ws:$0",
-            harness: adapter,
-            outcome: "active",
-            sessionRef: null,
-            canConfigureModel: false,
-          },
-        },
-      });
-      expect(nonPi.texts).toContain("Reported by the live TUI. Change models in the terminal.");
-      expect(nonPi.texts.some((t) => /model picker/i.test(t))).toBe(false);
-    }
-
-    // 5. Missing/unknown capability field (older server or missing metadata.mux) -> neutral copy (never claims picker works).
-    const olderPi = await openPopoverFor("pi-older-server", {
-      provider: "mux-pi",
-      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: null },
-      metadata: {
-        mux: {
-          version: 1,
-          backend: "tmux",
-          terminalId: "tmux:%8",
-          paneId: "tmux:%8",
-          workspaceId: "tmux:ws:$0",
-          harness: "pi",
-          outcome: "active",
-          sessionRef: null,
-        },
-      },
-    });
-    expect(olderPi.texts).toContain("Reported by the live TUI.");
-    expect(olderPi.texts.some((t) => /model picker/i.test(t))).toBe(false);
-    expect(olderPi.texts.some((t) => /in the terminal/i.test(t))).toBe(false);
-
-    const noMetaClaude = await openPopoverFor("claude-no-meta", {
-      provider: "mux-claude",
-      runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: null },
-      metadata: {},
-    });
-    expect(noMetaClaude.texts).toContain("Reported by the live TUI.");
-    expect(noMetaClaude.texts.some((t) => /model picker/i.test(t))).toBe(false);
-    expect(noMetaClaude.texts.some((t) => /in the terminal/i.test(t))).toBe(false);
-  });
-
-  it("deduplicates single-agent refresh across MuxModelPill and MuxReconnectPill and refreshes Pi catalog on mux-pi", async () => {
-    const { MuxModelPill, MuxReconnectPill } = await loadHomeModule();
+  it("deduplicates single-agent refresh across MuxTerminalPill and MuxReconnectPill and refreshes catalog for unlisted models/thinking across mux-* providers", async () => {
+    const { MuxTerminalPill, MuxReconnectPill } = await loadHomeModule();
     const sharedSnapshot: MockAgentSnapshot = { id: "pi-1", provider: "mux-pi", workspaceId: "ws-1", status: "idle" };
     mockAgentSnapshots.set("pi-1", sharedSnapshot);
     mockFullAgents.set("pi-1", {
@@ -1083,12 +696,14 @@ describe("Declarative Mux composer pills", () => {
       provider: "mux-pi",
       workspaceId: "ws-1",
       status: "idle",
-      runtimeInfo: { model: "anthropic/claude-sonnet-4-6", thinkingOptionId: "medium" },
+      cwd: "/repo",
+      runtimeInfo: { model: "newapi/deepseek-v4.1-flash", thinkingOptionId: "medium" },
+      metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0" } },
     });
 
-    const modelRoot = createInstance(MuxModelPill, makePillProps({ agentId: "pi-1" }));
+    const terminalRoot = createInstance(MuxTerminalPill, makePillProps({ agentId: "pi-1" }));
     const reconnectRoot = createInstance(MuxReconnectPill, makePillProps({ agentId: "pi-1" }));
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     await flushMicrotasks();
 
@@ -1096,15 +711,26 @@ describe("Declarative Mux composer pills", () => {
     expect(mockAgentRefresh).toHaveBeenCalledExactlyOnceWith("pi-1");
     expect(mockAgentsList).not.toHaveBeenCalled();
 
-    // Render with fetched runtimeInfo -> triggers catalog refresh for mux-pi's unlisted model.
-    const pill = renderInstance(modelRoot) as ElementNode;
-    expect(pill.props).toMatchObject({
-      label: "Live: c… · medium",
-      title: "Live: claude-sonnet-4-6 · medium",
-    });
+    // Re-render with fetched runtimeInfo -> triggers catalog refresh for unlisted runtime model + thinking.
+    expect(renderInstance(reconnectRoot)).toBeNull();
     await flushMicrotasks();
     expect(mockProvidersRefresh).toHaveBeenCalledExactlyOnceWith({ providers: ["mux-pi"] });
-    expect(renderInstance(reconnectRoot)).toBeNull();
+
+    // Non-Pi Mux chats also trigger catalog refresh when their runtime model/thinking is missing from Paseo's list.
+    mockAgentSnapshots.set("claude-1", { id: "claude-1", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
+    mockFullAgents.set("claude-1", {
+      id: "claude-1",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      runtimeInfo: { model: "claude-opus-4-6", thinkingOptionId: "high" },
+    });
+    const claudeRoot = createInstance(MuxReconnectPill, makePillProps({ agentId: "claude-1" }));
+    renderInstance(claudeRoot);
+    await flushMicrotasks();
+    renderInstance(claudeRoot);
+    await flushMicrotasks();
+    expect(mockProvidersRefresh).toHaveBeenCalledWith({ providers: ["mux-claude"] });
   });
 
   it("renders MuxTerminalPill only for terminalAttach-capable backends (hiding Rex) and opens terminal", async () => {
@@ -1391,73 +1017,7 @@ describe("Declarative Mux composer pills", () => {
     }
   });
 
-  it("truncates long runtime model badge names while preserving thinking effort suffix and puts full name in ComposerPill title/accessibilityLabel (#251)", async () => {
-    const {
-      MAX_RUNTIME_MODEL_BADGE_LENGTH,
-      formatRuntimeModelBadge,
-      formatRuntimeModelFullLabel,
-      MuxModelPill,
-    } = await loadHomeModule();
-
-    // Long model with separate thinking effort preserves ` · high` suffix and fits within MAX_RUNTIME_MODEL_BADGE_LENGTH.
-    const longWithThinking = {
-      model: "anthropic/claude-opus-4-6-20260514-experimental-long",
-      thinkingOptionId: "high",
-    };
-    const truncated = formatRuntimeModelBadge(longWithThinking)!;
-    expect(truncated.length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
-    expect(truncated).toContain("…");
-    expect(truncated.endsWith(" · high")).toBe(true);
-    expect(formatRuntimeModelFullLabel(longWithThinking)).toBe("claude-opus-4-6-20260514-experimental-long · high");
-
-    // Long model with embedded thinking suffix preserves `-high` rather than chopping it off.
-    const longEmbedded = {
-      model: "google/very-long-experimental-gemini-4-neon-preview-high",
-      thinkingOptionId: "high",
-    };
-    const truncatedEmbedded = formatRuntimeModelBadge(longEmbedded)!;
-    expect(truncatedEmbedded.length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
-    expect(truncatedEmbedded).toContain("…");
-    expect(truncatedEmbedded.endsWith("-high")).toBe(true);
-
-    // Long model without thinking truncates cleanly with ellipsis.
-    const longNoThinking = {
-      model: "accounts/fireworks/models/deepseek-r1-0528-distill-qwen-32b",
-      thinkingOptionId: null,
-    };
-    const truncatedNoThinking = formatRuntimeModelBadge(longNoThinking)!;
-    expect(truncatedNoThinking.length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
-    expect(truncatedNoThinking.endsWith("…")).toBe(true);
-
-    // Pathological very long thinking suffix still keeps the suffix intact.
-    const hugeThinking = formatRuntimeModelBadge({
-      model: "anthropic/claude-opus-4-6-20260514-experimental-long",
-      thinkingOptionId: "extra-super-ultra-high-reasoning",
-    })!;
-    expect(hugeThinking.endsWith(" · extra-super-ultra-high-reasoning")).toBe(true);
-
-    // MuxModelPill renders truncated label and full untruncated name in title (mapped to accessibilityLabel by ComposerPill).
-    mockAgentSnapshots.set("mux-long", { id: "mux-long", provider: "mux-claude", workspaceId: "ws-1", status: "idle" });
-    mockFullAgents.set("mux-long", {
-      id: "mux-long",
-      provider: "mux-claude",
-      workspaceId: "ws-1",
-      status: "idle",
-      runtimeInfo: longWithThinking,
-    });
-    const root = createInstance(MuxModelPill, makePillProps({ agentId: "mux-long" }));
-    renderInstance(root);
-    await flushMicrotasks();
-    const pill = renderInstance(root) as ElementNode;
-    expect(pill.type).toBe("ComposerPill");
-    expect(pill.props).toMatchObject({
-      label: `Live: ${formatRuntimeModelBadge(longWithThinking, MAX_RUNTIME_MODEL_BADGE_LENGTH - "Live: ".length)}`,
-      title: "Live: claude-opus-4-6-20260514-experimental-long · high",
-    });
-    expect(String(pill.props?.label ?? "").length).toBeLessThanOrEqual(MAX_RUNTIME_MODEL_BADGE_LENGTH);
-  });
-
-  it("gates useMuxAgentDetail and Pi catalog refresh on foreground state across AppState & visibilityState with cooldown on foreground catch-up (#251)", async () => {
+  it("gates useMuxAgentDetail and catalog refresh on foreground state across AppState & visibilityState with cooldown on foreground catch-up (#251)", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);
     const visibilityListeners = new Set<() => void>();
@@ -1472,7 +1032,7 @@ describe("Declarative Mux composer pills", () => {
       for (const listener of [...visibilityListeners]) listener();
     };
 
-    const { AGENT_DETAIL_FOREGROUND_COOLDOWN_MS, MuxModelPill, MuxReconnectPill } = await loadHomeModule();
+    const { AGENT_DETAIL_FOREGROUND_COOLDOWN_MS, MuxTerminalPill, MuxReconnectPill } = await loadHomeModule();
 
     // Mounted while Web tab is hidden -> zero refresh or catalog requests sent!
     const snap1: MockAgentSnapshot = { id: "bg-1", provider: "mux-pi", workspaceId: "ws-1", status: "idle" };
@@ -1482,12 +1042,14 @@ describe("Declarative Mux composer pills", () => {
       provider: "mux-pi",
       workspaceId: "ws-1",
       status: "idle",
+      cwd: "/repo",
       runtimeInfo: { model: "anthropic/claude-opus-4-6", thinkingOptionId: "high" },
+      metadata: { mux: { backend: "tmux", terminalId: "tmux:%1", paneId: "tmux:%1", workspaceId: "tmux:ws:$0" } },
     });
 
-    const modelRoot = createInstance(MuxModelPill, makePillProps({ agentId: "bg-1" }));
+    const terminalRoot = createInstance(MuxTerminalPill, makePillProps({ agentId: "bg-1" }));
     const reconnectRoot = createInstance(MuxReconnectPill, makePillProps({ agentId: "bg-1" }));
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     await flushMicrotasks();
     expect(mockAgentRefresh).not.toHaveBeenCalled();
@@ -1495,39 +1057,39 @@ describe("Declarative Mux composer pills", () => {
 
     // Snapshot updates while still hidden -> still zero requests!
     mockAgentSnapshots.set("bg-1", { id: "bg-1", provider: "mux-pi", workspaceId: "ws-1", status: "running" });
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     await flushMicrotasks();
     expect(mockAgentRefresh).not.toHaveBeenCalled();
 
     // Tab becomes visible -> exactly ONE shared catch-up refresh across both pills (and catalog refresh catches up).
     setVisibility("visible");
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     await flushMicrotasks();
     expect(mockAgentRefresh).toHaveBeenCalledTimes(1);
-    renderInstance(modelRoot);
+    renderInstance(reconnectRoot);
     await flushMicrotasks();
     expect(mockProvidersRefresh).toHaveBeenCalledTimes(1);
 
     // Rapid background -> foreground flap within cooldown (via RN AppState) -> ZERO extra refresh requests!
     setMockAppState("background");
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     vi.advanceTimersByTime(AGENT_DETAIL_FOREGROUND_COOLDOWN_MS - 1_000);
     setMockAppState("active");
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     await flushMicrotasks();
     expect(mockAgentRefresh).toHaveBeenCalledTimes(1);
 
     // Background -> foreground AFTER cooldown elapsed -> ONE shared catch-up refresh!
     setMockAppState("background");
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     vi.advanceTimersByTime(AGENT_DETAIL_FOREGROUND_COOLDOWN_MS);
     setMockAppState("active");
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     await flushMicrotasks();
     expect(mockAgentRefresh).toHaveBeenCalledTimes(2);
@@ -1535,15 +1097,15 @@ describe("Declarative Mux composer pills", () => {
     // If a new snapshot arrived while backgrounded and user returns WITHIN cooldown, catch up once immediately
     // (still deduplicated across both pills) so runtimeInfo/lastError never stay stale.
     setMockAppState("background");
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     mockAgentSnapshots.set("bg-1", { id: "bg-1", provider: "mux-pi", workspaceId: "ws-1", status: "closed" });
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     expect(mockAgentRefresh).toHaveBeenCalledTimes(2);
     vi.advanceTimersByTime(1_000);
     setMockAppState("active");
-    renderInstance(modelRoot);
+    renderInstance(terminalRoot);
     renderInstance(reconnectRoot);
     await flushMicrotasks();
     expect(mockAgentRefresh).toHaveBeenCalledTimes(3);

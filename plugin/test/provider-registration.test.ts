@@ -5,7 +5,6 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { describe, expect, it, vi } from "vitest";
 import { ModelCache } from "../server/config.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { piAdapter } from "../server/harness/pi/adapter.js";
 import { harnesses } from "../server/harness/registry.js";
 import { createMuxProvider } from "../server/provider.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
@@ -107,12 +106,6 @@ describe("mux provider registration metadata", () => {
     const genericCatalog = await readProviderCatalog(genericAdapter);
     expect(genericCatalog).toEqual({
       models: [{ id: NATIVE_DEFAULT_MODEL, label: "Attach existing terminal pane only", isDefault: true }],
-      modes: [],
-    });
-
-    const piCatalog = await readProviderCatalog(piAdapter);
-    expect(piCatalog).toEqual({
-      models: [{ id: NATIVE_DEFAULT_MODEL, label: "Configured default", isDefault: true }],
       modes: [],
     });
 
