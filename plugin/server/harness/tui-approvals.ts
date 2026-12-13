@@ -29,6 +29,7 @@ import {
   type ApprovalHarnessId,
 } from "./approval-options.js";
 import type {
+  ApprovalAllowScope,
   ApprovalContext,
   ApprovalOptionDescriptor,
   ApprovalOptionScope,
@@ -571,8 +572,28 @@ export function isOneTimeAllowOption(option: string | null): boolean {
   return ONE_TIME_ALLOW_RE.test(text) && !grantsBeyondOnce(text);
 }
 
+function isConfirmableOnceOption(opt: ApprovalOptionDescriptor | null | undefined): boolean {
+  return Boolean(opt && opt.scope === "once" && !opt.readOnly && isOneTimeAllowOption(opt.label));
+}
+
 function isWorkspaceTrustOption(opt: ApprovalOptionDescriptor | null | undefined): boolean {
   return opt?.workspaceTrust === true && opt.scope === "persistent" && !opt.readOnly;
+}
+
+/**
+ * Determine what the card's Allow button may confirm across all parsed options of a dialog:
+ * - `"once"` when a confirmable one-time allow option exists (and no workspace-trust option)
+ * - `"trust"` when a workspace-trust option exists (and no confirmable one-time option)
+ * - `"none"` when the dialog is unrecognised, ambiguous (both once and trust), or has no confirmable allow option
+ */
+export function computeAllowScope(dialog: ParsedDialog): ApprovalAllowScope {
+  if (dialog.key === null) return "none";
+  const hasOnce = dialog.options.some((opt) => isConfirmableOnceOption(opt));
+  const hasTrust = dialog.options.some((opt) => isWorkspaceTrustOption(opt));
+  if (hasOnce && hasTrust) return "none";
+  if (hasTrust) return "trust";
+  if (hasOnce) return "once";
+  return "none";
 }
 
 /**
@@ -728,16 +749,27 @@ export function createTuiApprovalSupport(
       }
       const nextReason = dialog.options.length > 0 || dialog.key === null ? dialog.contextPreview : dialog.preview;
       const active = state.active;
+      const prevScope: ApprovalAllowScope = active?.pending.allowScope ?? "none";
+      const nextScope = computeAllowScope(dialog);
+      const scopeReissue =
+        active !== null &&
+        active.key !== null &&
+        dialog.key === active.key &&
+        nextScope !== "none" &&
+        nextScope !== prevScope;
       // Paseo never re-renders a card it already shows, so a different decision — including a blind card
-      // (`active.key === null`) upgrading to a recognised dialog (`dialog.key !== null`) — must get a fresh
-      // `pending.id`. A transient unrecognised flicker after a recognised card (`active.key !== null`,
-      // `dialog.key === null`) and repeated unrecognised frames (`null` -> `null`) keep their existing id.
+      // (`active.key === null`) upgrading to a recognised dialog (`dialog.key !== null`) or an actionable
+      // scope change (`none -> once`, `none -> trust`, `once <-> trust`) — must get a fresh `pending.id`.
+      // A transient unrecognised flicker after a recognised card (`active.key !== null`, `dialog.key === null`),
+      // a drop to `"none"` (`once -> none`, `trust -> none`), cursor movement on the same dialog, and repeated
+      // unrecognised frames (`null` -> `null`) keep their existing id and fixed `allowScope`.
       const sameDecision =
         active !== null &&
+        !scopeReissue &&
         (dialog.key === null || (active.key !== null && active.key === dialog.key));
       if (active && sameDecision) {
         if (dialog.key !== null) state.unrecognizedPolls = 0;
-        // Same blocked dialog episode (spinner, status bar redraw, or transient unrecognised flicker): keep `pending.id` stable.
+        // Same blocked dialog episode (spinner, status bar redraw, or transient unrecognised flicker): keep `pending.id` and `allowScope` stable.
         const keepTitle = active.key !== null && dialog.key === null;
         const nextPending: PendingApproval = {
           ...active.pending,
@@ -770,7 +802,10 @@ export function createTuiApprovalSupport(
       } else {
         state.unrecognizedPolls = 0;
       }
-      const supersededBlindId = active && active.key === null && dialog.key !== null ? active.pending.id : undefined;
+      const supersededId =
+        active && ((active.key === null && dialog.key !== null) || scopeReissue)
+          ? active.pending.id
+          : undefined;
       state.lastResolvedKey = null;
       state.lastResolvedFingerprint = null;
       state.active = {
@@ -780,10 +815,11 @@ export function createTuiApprovalSupport(
           kind: "tool",
           toolName: options.label,
           title: dialog.title,
+          allowScope: nextScope,
           ...(nextReason ? { reason: nextReason } : {}),
           ...(dialog.detail ? { detail: dialog.detail } : {}),
           ...(dialog.options.length > 0 ? { options: dialog.options } : {}),
-          ...(supersededBlindId ? { supersedes: supersededBlindId } : {}),
+          ...(supersededId ? { supersedes: supersededId } : {}),
           createdAt: new Date().toISOString(),
         },
       };
@@ -982,102 +1018,179 @@ export function createTuiApprovalSupport(
         return { ok: true, result: writeResult };
       };
 
-      // Live pre-write safety check #4: Allow presses Enter, so the cursor must sit on a one-time "yes"
-      // or a workspace-trust answer (when a workspace-trust dialog defaults to Deny, move to it and verify first).
+      // Live pre-write safety check #4: Allow must match the scope advertised on the card (`"once"` vs `"trust"`)
+      // before sending ANY key (including arrow keys in workspace-trust navigation).
       if (decision.type === "allow") {
-        const selected = live.highlightedOption;
-        if (!selected) {
-          return {
-            type: "rejected",
-            code: "unsafe_selection",
-            message: "Could not see which option is selected in the terminal; decide in the terminal.",
-          };
-        }
-        // The one persistent answer mobile may confirm: "yes" on a workspace-trust dialog (an agent launched from
-        // Paseo can be stuck on it at startup). The card labels it persistent; the label must be the exact trust answer.
-        const workspaceTrust = isWorkspaceTrustOption(selected);
-        if (!workspaceTrust && (selected.scope === "session" || selected.scope === "persistent")) {
-          return {
-            type: "rejected",
-            code: "unsafe_selection",
-            message: `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a one-time allow; decide in the terminal.`,
-          };
-        }
-        const navTarget = !workspaceTrust ? findNavigableWorkspaceTrustTarget(live.options, selected) : null;
-        if (!workspaceTrust && !navTarget && (selected.scope !== "once" || selected.readOnly || !isOneTimeAllowOption(selected.label))) {
-          return {
-            type: "rejected",
-            code: "unsafe_selection",
-            message: `The terminal has "${selected.label.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`,
-          };
-        }
-        if (navTarget) {
-          // Two-step verified navigation: send only the arrow key(s) first, re-read the screen to prove the
-          // cursor actually landed on the workspace-trust option, and only then confirm with Enter.
-          // Never combine arrow + Enter in one write (e.g. Claude Code can drop early Down keys on render,
-          // which would confirm "No, exit" and terminate the session).
-          const navWrite = await sendGuardedKeys(navTarget.navKeys, liveScreenText);
-          if (!navWrite.ok) return navWrite.response;
+        const cardScope: ApprovalAllowScope = active.pending.allowScope ?? "none";
+        const liveScope = computeAllowScope(live);
 
-          let settled = false;
-          for (const delayMs of WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS) {
-            try {
-              await sleep(delayMs, signal);
-            } catch {
-              return {
-                type: "rejected",
-                code: "unavailable",
-                message: "Approval was cancelled before confirming.",
-              };
-            }
-            if (signal?.aborted) {
-              return {
-                type: "rejected",
-                code: "unavailable",
-                message: "Approval was cancelled before confirming.",
-              };
-            }
-            let nextScreenText: string;
-            try {
-              nextScreenText = await readVisibleScreen(ctx, paneId, signal);
-            } catch (error) {
-              return {
-                type: "rejected",
-                code: "unavailable",
-                message: `Could not verify terminal selection after moving cursor: ${error instanceof Error ? error.message : String(error)}`,
-              };
-            }
-            if (!isStillActive()) return notPending();
-            const nextLive = parseDialog(nextScreenText, options.label, options.harness);
-            if (nextLive.key !== active.key) {
-              clearIfActive();
-              return {
-                type: "rejected",
-                code: "dialog_changed",
-                message: "The terminal now shows a different request; review the new card or decide in the terminal.",
-              };
-            }
-            const nextSelected = nextLive.highlightedOption;
-            if (nextSelected && isWorkspaceTrustOption(nextSelected) && nextSelected.label === navTarget.target.label) {
-              liveScreenText = nextScreenText;
-              live = nextLive;
-              settled = true;
-              break;
-            }
-            if (nextSelected && nextSelected.label !== selected.label) {
-              return {
-                type: "rejected",
-                code: "unsafe_selection",
-                message: `The terminal moved to "${nextSelected.label.slice(0, 80)}" instead of "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
-              };
-            }
+        if (cardScope === "none") {
+          if (active.key === null || liveScope !== "none") {
+            clearIfActive();
+            return {
+              type: "rejected",
+              code: "dialog_changed",
+              message: "The terminal now shows a different request; review the new card or decide in the terminal.",
+            };
           }
-          if (!settled) {
+          return {
+            type: "rejected",
+            code: "unsafe_selection",
+            message: "This prompt cannot be allowed from Paseo; decide in the terminal.",
+          };
+        }
+
+        if (cardScope === "once") {
+          if (liveScope === "trust") {
+            clearIfActive();
+            return {
+              type: "rejected",
+              code: "dialog_changed",
+              message: "The terminal options changed; review the new card or decide in the terminal.",
+            };
+          }
+          const selected = live.highlightedOption;
+          if (!selected) {
             return {
               type: "rejected",
               code: "unsafe_selection",
-              message: `Could not move the terminal selection to "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
+              message: "Could not see which option is selected in the terminal; decide in the terminal.",
             };
+          }
+          if (isWorkspaceTrustOption(selected)) {
+            clearIfActive();
+            return {
+              type: "rejected",
+              code: "dialog_changed",
+              message: "The terminal options changed; review the new card or decide in the terminal.",
+            };
+          }
+          if (selected.scope === "session" || selected.scope === "persistent") {
+            return {
+              type: "rejected",
+              code: "unsafe_selection",
+              message: `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a one-time allow; decide in the terminal.`,
+            };
+          }
+          if (!isConfirmableOnceOption(selected)) {
+            return {
+              type: "rejected",
+              code: "unsafe_selection",
+              message: `The terminal has "${selected.label.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`,
+            };
+          }
+        } else {
+          // cardScope === "trust"
+          if (liveScope === "once") {
+            clearIfActive();
+            return {
+              type: "rejected",
+              code: "dialog_changed",
+              message: "The terminal options changed; review the new card or decide in the terminal.",
+            };
+          }
+          const selected = live.highlightedOption;
+          if (!selected) {
+            return {
+              type: "rejected",
+              code: "unsafe_selection",
+              message: "Could not see which option is selected in the terminal; decide in the terminal.",
+            };
+          }
+          if (isConfirmableOnceOption(selected)) {
+            clearIfActive();
+            return {
+              type: "rejected",
+              code: "dialog_changed",
+              message: "The terminal options changed; review the new card or decide in the terminal.",
+            };
+          }
+          // The one persistent answer mobile may confirm: "yes" on a workspace-trust dialog (an agent launched from
+          // Paseo can be stuck on it at startup). The card labels it persistent; the label must be the exact trust answer.
+          const workspaceTrust = isWorkspaceTrustOption(selected);
+          const navTarget = !workspaceTrust ? findNavigableWorkspaceTrustTarget(live.options, selected) : null;
+          if (!workspaceTrust && !navTarget) {
+            if (selected.scope === "session" || selected.scope === "persistent") {
+              return {
+                type: "rejected",
+                code: "unsafe_selection",
+                message: `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a workspace-trust option; decide in the terminal.`,
+              };
+            }
+            return {
+              type: "rejected",
+              code: "unsafe_selection",
+              message: `The terminal has "${selected.label.slice(0, 80)}" selected, not a workspace-trust option; decide in the terminal.`,
+            };
+          }
+          if (navTarget) {
+            // Two-step verified navigation: send only the arrow key(s) first, re-read the screen to prove the
+            // cursor actually landed on the workspace-trust option, and only then confirm with Enter.
+            // Never combine arrow + Enter in one write (e.g. Claude Code can drop early Down keys on render,
+            // which would confirm "No, exit" and terminate the session).
+            const navWrite = await sendGuardedKeys(navTarget.navKeys, liveScreenText);
+            if (!navWrite.ok) return navWrite.response;
+
+            let settled = false;
+            for (const delayMs of WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS) {
+              try {
+                await sleep(delayMs, signal);
+              } catch {
+                return {
+                  type: "rejected",
+                  code: "unavailable",
+                  message: "Approval was cancelled before confirming.",
+                };
+              }
+              if (signal?.aborted) {
+                return {
+                  type: "rejected",
+                  code: "unavailable",
+                  message: "Approval was cancelled before confirming.",
+                };
+              }
+              let nextScreenText: string;
+              try {
+                nextScreenText = await readVisibleScreen(ctx, paneId, signal);
+              } catch (error) {
+                return {
+                  type: "rejected",
+                  code: "unavailable",
+                  message: `Could not verify terminal selection after moving cursor: ${error instanceof Error ? error.message : String(error)}`,
+                };
+              }
+              if (!isStillActive()) return notPending();
+              const nextLive = parseDialog(nextScreenText, options.label, options.harness);
+              if (nextLive.key !== active.key) {
+                clearIfActive();
+                return {
+                  type: "rejected",
+                  code: "dialog_changed",
+                  message: "The terminal now shows a different request; review the new card or decide in the terminal.",
+                };
+              }
+              const nextSelected = nextLive.highlightedOption;
+              if (nextSelected && isWorkspaceTrustOption(nextSelected) && nextSelected.label === navTarget.target.label) {
+                liveScreenText = nextScreenText;
+                live = nextLive;
+                settled = true;
+                break;
+              }
+              if (nextSelected && nextSelected.label !== selected.label) {
+                return {
+                  type: "rejected",
+                  code: "unsafe_selection",
+                  message: `The terminal moved to "${nextSelected.label.slice(0, 80)}" instead of "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
+                };
+              }
+            }
+            if (!settled) {
+              return {
+                type: "rejected",
+                code: "unsafe_selection",
+                message: `Could not move the terminal selection to "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
+              };
+            }
           }
         }
       }

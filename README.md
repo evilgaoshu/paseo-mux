@@ -47,7 +47,7 @@ Runs all three simultaneously (`Auto` mode) with deterministic cross-backend ded
 ### 2. All Major CLI Agents
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / Others`**
 
-Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quota telemetry, `[Allow]`/`[Deny]` terminal approvals, Pi live model & thinking controls), while **Generic (Mux)** discovers allowlisted generic CLI agents (`omp`, `opencode`, `gemini`, `aider`) for attach-only screen-sample chats.
+Dedicated adapters read native JSONL transcripts (tool calls, diffs, context/quota telemetry, scoped terminal approval cards, Pi live model & thinking controls), while **Generic (Mux)** discovers allowlisted generic CLI agents (`omp`, `opencode`, `gemini`, `aider`) for attach-only screen-sample chats.
 
 </td>
 <td width="33%" valign="top">
@@ -75,7 +75,7 @@ Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in an
 
 ### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
 
-Click **Chat** on any agent row to open a running multiplexer agent as a full Paseo chat with its conversation history, tool calls, file links, `[Allow]`/`[Deny]` approval cards, images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, alongside the active `Live:` model pill.
+Click **Chat** on any agent row to open a running multiplexer agent as a full Paseo chat with its conversation history, tool calls, file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, alongside the active `Live:` model pill.
 
 ![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](docs/images/showcase-desktop-chat.png)
 
@@ -97,7 +97,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 
 | Workflow | What you can do in Paseo |
 |---|---|
-| **Full Agent Chats** | Attach to running agents (loading prior conversation history) or launch fresh ones via **+ New**. Stream full transcripts with tool calls, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer `[Allow]`/`[Deny]` approval cards, inspect context & quota telemetry, and switch Pi models/thinking live. |
+| **Full Agent Chats** | Attach to running agents (loading prior conversation history) or launch fresh ones via **+ New**. Stream full transcripts with tool calls, send prompts/images/files, **Steer** mid-turn, hit **Stop** (`Esc` or Pi companion abort), answer scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`; `[Deny]`-only when unrecognised or no one-time/trust option exists), inspect context & quota telemetry, and switch Pi models/thinking live. |
 | **Live Terminals** | Open any `tmux` or `herdr-core` agent pane (**Terminal** on the row or composer) or plain shell/editor/build pane (**Terminals** chip) as a native Paseo terminal. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched. Mux never types into a plain shell. *(Rex blocks are GUI-managed and don't support CLI terminal attach.)* |
 | **Multi-Host & Multi-Backend** | Aggregate `herdr-core`, `Rex`, and `tmux` panes in one view; group & sort by **Project** (default, local and matched hosts first), **Host**, **Agent**, **Backend**, or **Activity**; filter inline by **Status** (`Needs you`, `Finished`, `Working`, `Idle`, `Terminals`), or open **Filter** for **Host** (`local` + remote `herdr-core` & `Rex` machines with cross-host chat attach) and **Backend**. |
 | **Cross-Device Sync** | Blocked agents trigger a top **Needs you** call-out, sidebar/workspace attention badges, and optional native notifications; turns that finish while you are away get a green **Finished** dot stored on the daemon so desktop and phone stay in sync. |
@@ -108,9 +108,9 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 
 | Provider | Timeline Source | Chat Input & Stop | Extras |
 |---|---|---|---|
-| **Claude Code (Mux)** | Local JSONL transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, `[Allow]`/`[Deny]` approval cards |
-| **Codex (Mux)** | Local rollout JSONL | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, `[Allow]`/`[Deny]` approval cards |
-| **Antigravity (Mux)** | Local `agy` transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Manual quota refresh, `/` commands, `[Allow]`/`[Deny]` approval cards |
+| **Claude Code (Mux)** | Local JSONL transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, scoped approval cards (`Allow once` / `Trust folder` / `Deny`) |
+| **Codex (Mux)** | Local rollout JSONL | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Context & quota telemetry, `/` commands, scoped approval cards (`Allow once` / `Trust folder` / `Deny`) |
+| **Antigravity (Mux)** | Local `agy` transcript | Prompts, images, files & mid-turn steers via pane; `Esc` stops | Manual quota refresh, `/` commands, scoped approval cards (`Allow once` / `Trust folder` / `Deny`) |
 | **Pi (Mux)** | Pi session file | Pi input companion UDS; falls back to backend input with best-effort screen draft check & `Esc` stop | Live model & thinking-level controls and native abort (with companion) |
 | **Generic (Mux)** | Visible screen samples | Pane input; `Esc` stops | Attach-only discovery for allowlisted CLIs (`omp`, `opencode`, `gemini`, `aider`); no launch, restart, or approval cards |
 
@@ -134,7 +134,7 @@ Paseo can run Claude Code, Codex, Antigravity, Pi and others as daemon-managed s
 | **Agents started elsewhere** | Not visible | Listed and attachable (SSH, scripts, existing tmux sessions) with prior history loaded |
 | **Timeline** | Streamed from the agent | Read from the agent's own transcript, tool calls included (Generic: screen samples) |
 | **Sending & Stop** | Through the agent's API | Typed into the pane; Stop sends `Esc` (Pi: via input companion, or degraded backend fallback + `Esc`) |
-| **Approvals** | Paseo permission prompts | Terminal's own dialog as an `[Allow]`/`[Deny]` card (one-time confirm only) |
+| **Approvals** | Paseo permission prompts | Terminal's own dialog as a scoped card (`[Allow once]` / `[Trust folder]` / `[Deny]`; `[Deny]`-only when unrecognised or no one-time/trust option exists) |
 | **Model, mode, thinking** | Picked in Paseo profiles | Set in the terminal (Pi: live model and thinking controls in Paseo) |
 | **Overview** | Paseo workspaces | **Mux** screen: every pane across backends & hosts, who needs you, grouping/sorting, search, filters, and shortcuts |
 
