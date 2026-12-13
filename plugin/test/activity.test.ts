@@ -24,6 +24,8 @@ describe("foldTranscriptLines", () => {
       lastAssistantAt: "2026-11-12T10:02:00.000Z",
       lastUserAt: "2026-11-12T10:03:00.000Z",
       model: "anthropic/claude-x",
+      lastAssistantExcerpt: null,
+      lastAssistantExcerptAt: null,
     });
     expect(lastRequestAt(summary)).toBe("2026-11-12T10:03:00.000Z");
   });

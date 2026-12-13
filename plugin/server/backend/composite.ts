@@ -294,6 +294,7 @@ const NONE_CAPABILITIES: BackendCapabilities = {
   terminalAttach: false,
   ansiScreenRead: false,
   nativeInterrupt: false,
+  liveSessionRef: false,
 };
 
 const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
@@ -302,7 +303,7 @@ const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
   atomic: 2,
 };
 
-function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
+function defaultCapabilitiesForSlot(slot: BackendSlot, paneId?: string): BackendCapabilities {
   return {
     closePane: true,
     processIdentity: { local: true, remote: false },
@@ -310,6 +311,7 @@ function defaultCapabilitiesForSlot(slot: BackendSlot): BackendCapabilities {
     terminalAttach: slot !== "rex",
     ansiScreenRead: slot !== "herdr-core",
     nativeInterrupt: slot === "herdr-core",
+    liveSessionRef: slot === "rex" || (slot === "herdr-core" && (!paneId || remoteHostOf(paneId) === null)),
   };
 }
 
@@ -360,7 +362,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     paneId?: string,
   ): BackendCapabilities => {
     if (!client) return NONE_CAPABILITIES;
-    return client.capabilities ? client.capabilities(paneId) : defaultCapabilitiesForSlot(slot);
+    return client.capabilities ? client.capabilities(paneId) : defaultCapabilitiesForSlot(slot, paneId);
   };
 
   function capabilities(paneId?: string): BackendCapabilities {
@@ -390,6 +392,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       terminalAttach: all.some((c) => c.terminalAttach),
       ansiScreenRead: all.some((c) => c.ansiScreenRead),
       nativeInterrupt: all.some((c) => Boolean(c.nativeInterrupt)),
+      liveSessionRef: all.some((c) => Boolean(c.liveSessionRef)),
     };
   }
 

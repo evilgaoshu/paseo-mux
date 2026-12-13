@@ -438,6 +438,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       paneMain: { flex: 1, minWidth: 0, paddingVertical: SPACE.sm, gap: 2 },
       paneTitleRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm, minWidth: 0 },
       paneTitle: { color: c.foreground, fontSize: 14, fontWeight: "600" as const, flexShrink: 1, minWidth: 0 },
+      paneSummary: { fontSize: 12, lineHeight: 16, minWidth: 0, flexShrink: 1 },
       paneHarness: { color: c.foregroundMuted, fontSize: 12, flexShrink: 2, minWidth: 0, maxWidth: (compact ? "35%" : "30%") as "35%" | "30%" },
       paneHostBadge: { flexShrink: 2, minWidth: 0, maxWidth: (compact ? "35%" : "30%") as "35%" | "30%" },
       paneMetaBadge: { flexShrink: 2, minWidth: 0, maxWidth: (compact ? "35%" : "30%") as "35%" | "30%" },

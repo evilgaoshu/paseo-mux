@@ -47,11 +47,96 @@ export function laterIso(a: string | null | undefined, b: string | null | undefi
   return y > x ? (b ?? null) : (a ?? null);
 }
 
-export const EMPTY_SUMMARY: TranscriptSummary = { sessionStartedAt: null, lastAssistantAt: null, lastUserAt: null, model: null };
+/** Maximum characters for single-line overview summary fields (`pendingDecision.summary` and `lastReply.text`). */
+export const OVERVIEW_SUMMARY_MAX_CHARS = 160;
+
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g;
+const ANSI_DCS_RE = /\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)/g;
+const ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const ANSI_ESC2_RE = /\x1b[@-Z\\-_]/g;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const BOX_BORDER_LINE_RE = /^[─━═\-┌┐└┘├┤┬┴┼╭╮╰╯│┃|+=\s]+$/;
+
+function sliceSurrogateSafe(text: string, limit: number): string {
+  if (limit <= 0) return "";
+  let end = Math.min(limit, text.length);
+  if (end > 0 && end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function stripAnsiEscapes(text: string): string {
+  return text
+    .replace(ANSI_OSC_RE, "")
+    .replace(ANSI_DCS_RE, "")
+    .replace(ANSI_CSI_RE, "")
+    .replace(ANSI_ESC2_RE, "");
+}
+
+function normalizeSummaryWhitespace(text: string): string {
+  return stripAnsiEscapes(text)
+    .replace(/[\r\n\t]/g, " ")
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Sanitise untrusted text for a single-line overview summary: strips ANSI escapes and C0/C1 control characters,
+ * collapses whitespace, returns `null` when empty, and caps to `maxChars` with a trailing ellipsis.
+ */
+export function cleanSummaryText(value: unknown, maxChars = OVERVIEW_SUMMARY_MAX_CHARS): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = normalizeSummaryWhitespace(value);
+  if (!cleaned) return null;
+  if (cleaned.length <= maxChars) return cleaned;
+  if (maxChars <= 1) return sliceSurrogateSafe(cleaned, maxChars) || null;
+  return `${sliceSurrogateSafe(cleaned, maxChars - 1).trimEnd()}…`;
+}
+
+/**
+ * Extract the first meaningful non-empty, non-box-border line from untrusted multiline text,
+ * sanitised and capped to `maxChars`.
+ */
+export function firstMeaningfulLine(value: unknown, maxChars = OVERVIEW_SUMMARY_MAX_CHARS): string | null {
+  if (typeof value !== "string") return null;
+  for (const rawLine of stripAnsiEscapes(value).split(/\r?\n/)) {
+    const normalized = normalizeSummaryWhitespace(rawLine);
+    if (!normalized || BOX_BORDER_LINE_RE.test(normalized)) continue;
+    return cleanSummaryText(normalized, maxChars);
+  }
+  return null;
+}
+
+export const EMPTY_SUMMARY: TranscriptSummary = {
+  sessionStartedAt: null,
+  lastAssistantAt: null,
+  lastUserAt: null,
+  model: null,
+  lastAssistantExcerpt: null,
+  lastAssistantExcerptAt: null,
+};
 
 /** The last API request: the newest of the last assistant message and the last user or tool-result message. */
 export function lastRequestAt(summary: TranscriptSummary): string | null {
   return laterIso(summary.lastAssistantAt, summary.lastUserAt);
+}
+
+function extractAssistantContentExcerpt(content: unknown): string | null {
+  if (typeof content === "string") return cleanSummaryText(content);
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block !== "object" || block === null || Array.isArray(block)) continue;
+    const part = block as Record<string, unknown>;
+    if (part.type === "text" && typeof part.text === "string") {
+      const cleaned = normalizeSummaryWhitespace(part.text);
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+  return parts.length > 0 ? cleanSummaryText(parts.join(" ")) : null;
 }
 
 /**
@@ -83,6 +168,13 @@ export function foldTranscriptLines(previous: TranscriptSummary, lines: Iterable
         next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
         const recorded = typeof message.provider === "string" && typeof message.model === "string" ? cleanModel(`${message.provider}/${message.model}`) : null;
         if (recorded) next.model = recorded;
+        if (message.stopReason !== "error") {
+          const excerpt = extractAssistantContentExcerpt(message.content);
+          if (excerpt) {
+            next.lastAssistantExcerpt = excerpt;
+            next.lastAssistantExcerptAt = at;
+          }
+        }
       } else if (message.role === "user" || message.role === "toolResult") {
         next.lastUserAt = laterIso(next.lastUserAt, at);
       }
@@ -333,19 +425,36 @@ export class TranscriptSummaryCache {
       const info = await handle.stat();
       // The handle must be the very file that was checked (a parent swapped after the check opens another inode), a regular
       // file, and not a second name for a file elsewhere (a hardlink out of the session directory).
-      if (!info.isFile() || info.nlink !== 1 || info.dev !== checked.dev || info.ino !== checked.ino) return null;
-      if (process.platform === "linux" && (await readlink(`/proc/self/fd/${handle.fd}`).catch(() => null)) !== path) return null;
+      if (!info.isFile() || info.nlink !== 1 || info.dev !== checked.dev || info.ino !== checked.ino) {
+        this.entries.delete(path);
+        return null;
+      }
+      if (process.platform === "linux" && (await readlink(`/proc/self/fd/${handle.fd}`).catch(() => null)) !== path) {
+        this.entries.delete(path);
+        return null;
+      }
       // Resolve again now that the file is open: the same real path, still inside the root, and the name still points at the
       // inode we hold. A directory swapped in before the open must be swapped back before this point to get past it.
-      if ((await realpath(path).catch(() => null)) !== path || !(await insideRealRoots(path, roots))) return null;
+      if ((await realpath(path).catch(() => null)) !== path || !(await insideRealRoots(path, roots))) {
+        this.entries.delete(path);
+        return null;
+      }
       const after = await lstat(path).catch(() => null);
-      if (!after || after.dev !== info.dev || after.ino !== info.ino) return null;
+      if (!after || after.dev !== info.dev || after.ino !== info.ino) {
+        this.entries.delete(path);
+        return null;
+      }
       const cached = this.entries.get(path);
       const sameFolder = cached !== undefined && cached.fold === fold;
-      const fresh = (): TranscriptRead | null => cached && sameFolder ? { summary: cached.summary, mtime: new Date(info.mtimeMs).toISOString() } : null;
-      if (cached && sameFolder && cached.ino === info.ino && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return fresh();
+      const sameOrGrown = cached !== undefined && sameFolder && cached.ino === info.ino && info.size >= cached.size;
+      const fresh = (): TranscriptRead | null =>
+        sameOrGrown ? { summary: cached.summary, mtime: new Date(info.mtimeMs).toISOString() } : null;
+      if (sameOrGrown && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return fresh();
       const failure = this.failed.get(path);
-      if (failure && ((failure.size === info.size && failure.mtimeMs === info.mtimeMs) || this.clock() < failure.until)) return fresh();
+      if (failure && ((failure.size === info.size && failure.mtimeMs === info.mtimeMs) || this.clock() < failure.until)) {
+        if (!sameOrGrown) this.entries.delete(path);
+        return fresh();
+      }
       try {
         // Appended to the same file: read only the new bytes. Anything else (a replaced inode, a shrink, or the same size with a
         // new mtime, which is an in-place rewrite) is read afresh; a same-size touch of a file past the full-read limit keeps
@@ -363,6 +472,7 @@ export class TranscriptSummaryCache {
         while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value as string);
         return { summary: entry.summary, mtime: new Date(info.mtimeMs).toISOString() };
       } catch {
+        if (!sameOrGrown) this.entries.delete(path);
         this.failed.set(path, { size: info.size, mtimeMs: info.mtimeMs, until: this.clock() + FAIL_BACKOFF_MS });
         while (this.failed.size > this.maxEntries) this.failed.delete(this.failed.keys().next().value as string);
         return fresh();

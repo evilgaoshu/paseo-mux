@@ -13,6 +13,7 @@ import { mergeIntegrations, type PaneBackendClient } from "./backend/composite.j
 import { bothSucceeded } from "./rpc-backend.js";
 import { livePaneIdentities } from "./finished-unseen.js";
 import { cacheInfo } from "./activity.js";
+import { summarizePendingDecision } from "./approvals.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
@@ -268,6 +269,25 @@ export async function buildOverviewSnapshot(
               ? attach.tmuxArgsFor(agent.terminal_id, { workspaceId: agent.workspace_id, tabId: agent.tab_id })
               : null;
             const processInfo = fetchedProcesses.get(agent.terminal_id) ?? cachedProcesses.get(agent.pane_id) ?? null;
+            const isRemote = (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null;
+            let pendingDecision: OverviewAgent["pendingDecision"] = null;
+            if (!plain && !isRemote && agent.agent_status === "blocked" && bound && deps.openSessions) {
+              const matching = deps.openSessions
+                .byAgentId(bound.owner.agentId)
+                .filter(
+                  (session) =>
+                    !session.isAborted &&
+                    session.state.outcome === "active" &&
+                    session.state.connected &&
+                    session.state.binding.terminalId === agent.terminal_id,
+                );
+              const pending = matching.at(-1)?.approvals.currentPendingDecision() ?? null;
+              pendingDecision = pending ? summarizePendingDecision(pending) : null;
+            }
+            const lastReply: OverviewAgent["lastReply"] =
+              !plain && !isRemote && fact.transcriptRead && fact.summary.lastAssistantExcerpt
+                ? { text: fact.summary.lastAssistantExcerpt, at: fact.summary.lastAssistantExcerptAt }
+                : null;
             const sampledPid = processInfo
               ? (processInfo.foreground_process_group_id && processInfo.foreground_process_group_id > 0
                   ? processInfo.foreground_process_group_id
@@ -311,7 +331,7 @@ export async function buildOverviewSnapshot(
               })(),
               inputMode: inputReady.get(agent.terminal_id) ?? null,
               canRestart: isRestartEligible(agent) && !isKnownDirectLaunch(restartProcesses.get(agent.terminal_id)),
-              sessionRef: !plain && (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null ? sessionRefOf(agent) : null,
+              sessionRef: !plain && isRemote ? sessionRefOf(agent) : null,
               paneNumber: paneNumber.get(agent.pane_id) ?? null,
               paneLabel: paneLabel.get(agent.pane_id) ?? null,
               plain,
@@ -332,6 +352,8 @@ export async function buildOverviewSnapshot(
               blockingSubprocess: !plain && agent.agent_status === "working"
                 ? (blockingSubprocesses.get(agent.terminal_id) ?? null)
                 : null,
+              pendingDecision,
+              lastReply,
               ...(sampledPid ? { pid: sampledPid } : {}),
               ...(sampledTty ? { tty: sampledTty } : {}),
             };

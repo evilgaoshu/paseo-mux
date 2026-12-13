@@ -220,6 +220,8 @@ describe("BackendsSheet", () => {
       finishedUnseen: false,
       sessionRef: null,
       blockingSubprocess: null,
+      pendingDecision: null,
+      lastReply: null,
     });
     const workspaces = [
       {

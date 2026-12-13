@@ -288,6 +288,10 @@ export class RexBlockRegistry {
    * from post-`/new` `[]` (suppress stale launch `argv`).
    */
   readonly liveResumePidByBlock = new Map<string, number>();
+  /** Hosts (`""` = local) known not to support `program_resume_records` (`api_revision < 24` or `method_not_found`). */
+  readonly hostResumeUnsupported = new Set<string>();
+  /** Whether the local Rex server was started with `--restore=false`, or `null` when unknown. */
+  localRestoreDisabled: boolean | null = null;
 
   /** Every per-block store; all are keyed by Rex pane id. */
   private stores(): ReadonlyArray<{ keys(): Iterable<string>; delete(key: string): boolean; clear(): void }> {
@@ -331,6 +335,9 @@ export class RexBlockRegistry {
       const parsedHost = parseRexPaneTarget(key)?.host;
       return Boolean(parsedHost && !liveHosts.has(parsedHost));
     });
+    for (const host of [...this.hostResumeUnsupported]) {
+      if (host && !liveHosts.has(host)) this.hostResumeUnsupported.delete(host);
+    }
   }
 
   nextRevision(paneKey: string): number {
@@ -342,7 +349,39 @@ export class RexBlockRegistry {
   /** Dispose: drop every per-block entry, the status counters included. */
   clear(): void {
     for (const store of this.stores()) store.clear();
+    this.hostResumeUnsupported.clear();
+    this.localRestoreDisabled = null;
   }
+}
+
+/**
+ * Inspect a local Rex server process's `argv` for `--restore` boolean flags before `--`.
+ * Returns `true` when the last `--restore` flag disables restore (`--restore=false|0|f`),
+ * `false` when restore is enabled (default or `--restore` / `--restore=true|1|t`),
+ * or `null` when `argv` is unavailable or contains an unrecognised `--restore=` value.
+ */
+export function parseRexServerRestoreDisabled(argv: readonly string[] | null | undefined): boolean | null {
+  if (!argv || argv.length === 0) return null;
+  let disabled: boolean | null = false;
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === "--") break;
+    if (token === "--restore") {
+      disabled = false;
+      continue;
+    }
+    if (token.startsWith("--restore=")) {
+      const value = token.slice("--restore=".length).trim().toLowerCase();
+      if (value === "false" || value === "0" || value === "f") {
+        disabled = true;
+      } else if (value === "true" || value === "1" || value === "t") {
+        disabled = false;
+      } else {
+        disabled = null;
+      }
+    }
+  }
+  return disabled;
 }
 
 /** `rex` binary discovery and CLI invocation (`--autostart=false`, `-S <host>`, per-host timeouts, dispose signal). */

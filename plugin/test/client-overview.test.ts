@@ -379,6 +379,71 @@ describe("MuxOverviewScreen banners", () => {
     expect(banners).toHaveLength(5);
   });
 
+  it("displays pendingDecision.summary in the blocked banner slots and omits it cleanly when null (#280)", async () => {
+    const blockedBannerModPath = "../client/ui/blocked-banner.js";
+    const { BlockedBannerRow, BlockedBannerSingleBody } = (await import(blockedBannerModPath)) as {
+      BlockedBannerRow: { type: (props: Record<string, unknown>) => unknown };
+      BlockedBannerSingleBody: { type: (props: Record<string, unknown>) => unknown };
+    };
+    const singleWithSummary = await renderOverview({
+      connection: { status: "connected", version: "0.1.0" },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", {
+          status: "blocked",
+          title: "Deploy worker",
+          pendingDecision: { kind: "approval", summary: "Run kubectl apply", observedAt: "2026-11-12T12:00:00Z" },
+        }),
+      ]),
+    });
+    const singleBodyEl = collectElements(singleWithSummary, (el) => el.type === BlockedBannerSingleBody)[0]!;
+    const renderedSingle = BlockedBannerSingleBody.type(singleBodyEl.props as Record<string, unknown>);
+    const singleSummary = collectElements(renderedSingle, (el) => el.props?.testID === "mux-banner-summary");
+    expect(singleSummary).toHaveLength(1);
+    expect(singleSummary[0]?.props?.children).toBe("Run kubectl apply");
+    expect(singleSummary[0]?.props?.numberOfLines).toBe(1);
+
+    const singleFallback = await renderOverview({
+      connection: { status: "connected", version: "0.1.0" },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", { status: "blocked", title: "Deploy worker", pendingDecision: null }),
+      ]),
+    });
+    const fallbackBodyEl = collectElements(singleFallback, (el) => el.type === BlockedBannerSingleBody)[0]!;
+    const renderedFallback = BlockedBannerSingleBody.type(fallbackBodyEl.props as Record<string, unknown>);
+    expect(collectElements(renderedFallback, (el) => el.props?.testID === "mux-banner-summary")).toEqual([]);
+
+    const multipleBlocked = await renderOverview({
+      connection: { status: "connected", version: "0.1.0" },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", {
+          status: "blocked",
+          title: "Alpha",
+          pendingDecision: { kind: "approval", summary: "Run npm publish", observedAt: "2026-11-12T12:00:00Z" },
+        }),
+        piAgent("hc:t2", { status: "blocked", title: "Beta", pendingDecision: null }),
+        piAgent("hc:t3", {
+          status: "blocked",
+          title: "Gamma",
+          pendingDecision: { kind: "question", summary: "Target prod?", observedAt: "2026-11-12T12:00:00Z" },
+        }),
+        piAgent("hc:t4", { status: "blocked", title: "Delta", pendingDecision: null }),
+      ]),
+    });
+    const bannerRows = collectElements(multipleBlocked, (el) => el.type === BlockedBannerRow);
+    expect(bannerRows).toHaveLength(3);
+    const renderedRows = bannerRows.map((row) => BlockedBannerRow.type(row.props as Record<string, unknown>));
+    const rowSummaries = renderedRows.map((tree) => collectElements(tree, (el) => el.props?.testID === "mux-banner-summary")[0]?.props?.children ?? null);
+    expect(rowSummaries).toEqual(["Run npm publish", null, "Target prod?"]);
+    const firstPressable = collectElements(renderedRows[0], (el) => el.props?.accessibilityRole === "button")[0];
+    expect(firstPressable?.props?.accessibilityLabel).toContain("Run npm publish");
+  });
+
   it("does not show a top degraded-input warning banner on the overview (rows and PaneSheet already surface degraded state)", async () => {
     for (const state of ["current", "missing"] as const) {
       const degradedTree = await renderOverview({

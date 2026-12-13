@@ -739,6 +739,8 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       lastUserAt: "2026-12-06T08:20:03.000Z",
       lastAssistantAt: "2026-12-06T08:20:04.000Z",
       model: "gemini-3.1-pro",
+      lastAssistantExcerpt: "done",
+      lastAssistantExcerptAt: "2026-12-06T08:20:04.000Z",
     });
 
     // Direct usage folding verifies token sums.
@@ -756,6 +758,8 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       lastUserAt: "2026-12-06T08:21:00.000Z",
       lastAssistantAt: null,
       model: null,
+      lastAssistantExcerpt: null,
+      lastAssistantExcerptAt: null,
     });
   });
 
