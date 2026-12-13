@@ -84,8 +84,8 @@ export async function applyRexBlockEvent(
       lastFreshAt: config.now(),
       consecutiveFailures: 0,
     };
-    const hookStatus = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
-    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus) };
+    const hookResult = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
+    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult) };
   }
 
   if (event.kind === "block_title_changed") {
@@ -93,8 +93,8 @@ export async function applyRexBlockEvent(
       ...state,
       titleRaw: event.title,
     };
-    const hookStatus = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
-    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus) };
+    const hookResult = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
+    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult) };
   }
 
   if (event.kind === "block_pwd_changed") {
@@ -114,8 +114,8 @@ export async function applyRexBlockEvent(
       pwd: event.pwd,
       proc: nextProc,
     };
-    const hookStatus = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
-    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus) };
+    const hookResult = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
+    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult) };
   }
 
   if (event.kind === "block_label_changed") {
@@ -125,8 +125,8 @@ export async function applyRexBlockEvent(
       ...state,
       block: { ...state.block, label: event.label },
     };
-    const hookStatus = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
-    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus) };
+    const hookResult = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
+    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult) };
   }
 
   if (event.kind === "block_process_changed") {
@@ -197,8 +197,8 @@ export async function applyRexBlockEvent(
       lastFreshAt: config.now(),
       consecutiveFailures: 0,
     };
-    const hookStatus = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
-    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus) };
+    const hookResult = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
+    return { kind: "patched", inspected: buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult) };
   }
 
   if (event.kind === "block_child_exited") {
@@ -438,6 +438,6 @@ export async function refreshRexBlockState(
     lastFreshAt,
     consecutiveFailures,
   };
-  const hookStatus = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
-  return buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus);
+  const hookResult = config.preferHookStatus() ? await resolveRexLocalHookStatus(config, nextState) : undefined;
+  return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult);
 }

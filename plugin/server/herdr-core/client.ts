@@ -12,6 +12,7 @@ import {
   type SendTextOptions,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
+import type { HookStatusResolution } from "../../shared/observability.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
 import { listHookIntegrations } from "../backend/hook-store.js";
 import {
@@ -176,6 +177,11 @@ export class HerdrCoreClient implements PaneBackend {
   /** Drop cached snapshots so the next read observes updated runtime settings immediately. */
   invalidateSnapshots(): void {
     this.snapshots.invalidate();
+  }
+
+  /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
+  getHookStatusResolution(): HookStatusResolution | null {
+    return this.snapshots.getHookStatusResolution();
   }
 
   /** Close all active subscriptions, the persistent RPC socket, and abort any in-flight requests. Idempotent. */

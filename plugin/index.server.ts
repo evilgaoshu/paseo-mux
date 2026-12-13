@@ -197,6 +197,7 @@ export default function contribute(server: PluginServerContext) {
     tmuxClient: () => registry.getTmuxClient(),
     tmuxAttachArgs,
     readHookStatusComparison: () => registry.getHookStatusComparison(),
+    readHookStatusResolution: () => registry.getHookStatusResolution(),
     log: env.VITEST ? undefined : (message) => console.log(message),
     readHookDecisionStats: () => hookBroker.stats(),
     readObservabilityDiagnostics: () => observability.snapshot({ sessions: openSessions.sessionCounts() }),

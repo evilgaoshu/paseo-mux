@@ -211,14 +211,62 @@ export function resolveHookEventsDir(params: ResolveHookStateDirParams): string 
   return resolveHookStateDir(params);
 }
 
-/** Read the filenames inside a hook events directory once; returns `[]` when absent or unreadable. */
-export async function listHookEventFiles(eventsDir: string): Promise<string[]> {
+/** Discriminated result from listing a hook events directory. */
+export type HookEventListingResult =
+  | { readonly ok: true; readonly entries: string[] }
+  | { readonly ok: false; readonly reason: "noEvents" | "parseOrReadError" };
+
+/** Read filenames inside a hook events directory, distinguishing absent directory (`ENOENT`) from I/O errors. */
+export async function listHookEventFilesDetailed(eventsDir: string): Promise<HookEventListingResult> {
   try {
-    return await readdir(eventsDir);
-  } catch {
-    return [];
+    return { ok: true, entries: await readdir(eventsDir) };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      return { ok: false, reason: "noEvents" };
+    }
+    return { ok: false, reason: "parseOrReadError" };
   }
 }
+
+/** Read the filenames inside a hook events directory once; returns `[]` when absent or unreadable. */
+export async function listHookEventFiles(eventsDir: string): Promise<string[]> {
+  const result = await listHookEventFilesDetailed(eventsDir);
+  return result.ok ? result.entries : [];
+}
+
+/** Primary reason why `readValidatedHookEventsDetailed` returned zero validated events. */
+export type HookEventsEmptyReason =
+  | "noEvents"
+  | "expired"
+  | "sessionMismatch"
+  | "ancestorsMismatch"
+  | "processStartMismatch"
+  | "idOrAgentMismatch"
+  | "parseOrReadError"
+  | "missingSessionId"
+  | "foregroundUnknown"
+  | "remotePane";
+
+/** Result of `readValidatedHookEventsDetailed` with an exact empty reason when zero records validated. */
+export interface ReadValidatedHookEventsResult {
+  readonly events: HookEventRecord[];
+  readonly emptyReason: HookEventsEmptyReason | null;
+}
+
+/** Tie-breaker ranking by furthest validation stage reached for candidates with equal filename timestamps. */
+const REJECTION_STAGE: Readonly<Record<HookEventsEmptyReason, number>> = {
+  noEvents: 0,
+  remotePane: 0,
+  missingSessionId: 0,
+  foregroundUnknown: 0,
+  parseOrReadError: 1,
+  idOrAgentMismatch: 2,
+  sessionMismatch: 3,
+  expired: 4,
+  ancestorsMismatch: 5,
+  processStartMismatch: 6,
+};
 
 /**
  * Strictly parse `ancestors`. Unlike legacy `SessionStart` records, lifecycle event records MUST carry a valid,
@@ -244,31 +292,43 @@ async function safeUnlinkRegular(fullPath: string): Promise<void> {
 }
 
 /**
- * Read and strictly validate hook lifecycle events for one local pane.
- *
- * A record is accepted ONLY if ALL hold:
- * 1. Pane is local (`isLocal === true`) and `record[idField] === expectedId` and `record.agent === expectedAgent`
- * 2. `record.sessionId === expectedSessionId` (non-empty bound session ID required)
- * 3. `record.ancestors` is present, valid, and contains a live foreground PID in `livePids`
- * 4. `record.ts` is strictly after the live foreground process's start time (`ts > processStartMs`) and within TTL
- *
- * Records missing `ancestors` are always rejected. Remote panes return `[]` without touching disk or local PIDs.
- * Returned records are sorted ascending by hook start timestamp (`ts`) and tolerate out-of-order writes and duplicates.
+ * Read and strictly validate hook lifecycle events for one local pane, returning both the validated
+ * records and the primary reason when zero records passed validation.
  */
-export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Promise<HookEventRecord[]> {
-  if (!opts.isLocal) return [];
+export async function readValidatedHookEventsDetailed(
+  opts: ReadHookEventsOptions,
+): Promise<ReadValidatedHookEventsResult> {
+  if (!opts.isLocal) return { events: [], emptyReason: "remotePane" };
+  if (!opts.livePids || opts.livePids.size === 0) return { events: [], emptyReason: "foregroundUnknown" };
   const expectedSessionId = typeof opts.expectedSessionId === "string" ? opts.expectedSessionId.trim() : "";
-  if (!expectedSessionId) return [];
-  if (!opts.livePids || opts.livePids.size === 0) return [];
+  if (!expectedSessionId) return { events: [], emptyReason: "missingSessionId" };
 
-  const entries = opts.dirEntries ?? (await listHookEventFiles(opts.eventsDir));
-  if (entries.length === 0) return [];
+  let entries: readonly string[];
+  if (opts.dirEntries !== undefined) {
+    entries = opts.dirEntries;
+  } else {
+    const listed = await listHookEventFilesDetailed(opts.eventsDir);
+    if (!listed.ok) return { events: [], emptyReason: listed.reason };
+    entries = listed.entries;
+  }
+  if (entries.length === 0) return { events: [], emptyReason: "noEvents" };
 
   const prefixDash = `${opts.filePrefix}-`;
   const nowMs = (opts.now ?? Date.now)();
   const ttlMs = opts.ttlMs ?? HOOK_EVENT_TTL_MS;
   const prune = opts.pruneStaleFiles !== false;
   const readStartTime = opts.readProcessStartTimeMs ?? readLocalProcessStartTimeMs;
+
+  let primaryRejection: { fileTs: number; reason: HookEventsEmptyReason } | null = null;
+  const noteRejection = (fileTs: number, reason: HookEventsEmptyReason): void => {
+    if (
+      !primaryRejection ||
+      fileTs > primaryRejection.fileTs ||
+      (fileTs === primaryRejection.fileTs && REJECTION_STAGE[reason] > REJECTION_STAGE[primaryRejection.reason])
+    ) {
+      primaryRejection = { fileTs, reason };
+    }
+  };
 
   const candidates: Array<{ name: string; fullPath: string; fileTs: number; tag: "ev" | "perm" }> = [];
   for (const name of entries) {
@@ -279,12 +339,16 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
     if (!Number.isSafeInteger(fileTs) || fileTs <= 0) continue;
     const fullPath = join(opts.eventsDir, name);
     if (nowMs - fileTs > ttlMs) {
+      noteRejection(fileTs, "expired");
       if (prune) void safeUnlinkRegular(fullPath);
       continue;
     }
     candidates.push({ name, fullPath, fileTs, tag: match[3] as "ev" | "perm" });
   }
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) {
+    const best = primaryRejection as { fileTs: number; reason: HookEventsEmptyReason } | null;
+    return { events: [], emptyReason: best ? best.reason : "noEvents" };
+  }
 
   // Cache process start-time lookups within this call (typically 1 PID per pane).
   const startTimeCache = new Map<number, number | null>();
@@ -299,27 +363,61 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
   for (const cand of candidates) {
     try {
       const stat = await lstat(cand.fullPath);
-      if (!stat.isFile() || stat.size > MAX_HOOK_EVENT_FILE_BYTES) continue;
+      if (!stat.isFile() || stat.size > MAX_HOOK_EVENT_FILE_BYTES) {
+        noteRejection(cand.fileTs, "parseOrReadError");
+        continue;
+      }
       const raw = JSON.parse(await readFile(cand.fullPath, "utf8")) as unknown;
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        noteRejection(cand.fileTs, "parseOrReadError");
+        continue;
+      }
       const rec = raw as Record<string, unknown>;
 
-      if (rec.v !== 1) continue;
-      if (rec[opts.idField] !== opts.expectedId) continue;
-      if (rec.agent !== opts.expectedAgent) continue;
-      if (typeof rec.event !== "string" || !HOOK_LIFECYCLE_EVENTS.has(rec.event)) continue;
-      if (rec.sessionId !== expectedSessionId) continue;
-      if (typeof rec.ts !== "number" || !Number.isSafeInteger(rec.ts) || rec.ts <= 0) continue;
+      if (rec.v !== 1) {
+        noteRejection(cand.fileTs, "parseOrReadError");
+        continue;
+      }
+      if (rec[opts.idField] !== opts.expectedId) {
+        noteRejection(cand.fileTs, "idOrAgentMismatch");
+        continue;
+      }
+      if (rec.agent !== opts.expectedAgent) {
+        noteRejection(cand.fileTs, "idOrAgentMismatch");
+        continue;
+      }
+      if (typeof rec.event !== "string" || !HOOK_LIFECYCLE_EVENTS.has(rec.event)) {
+        noteRejection(cand.fileTs, "parseOrReadError");
+        continue;
+      }
+      if (rec.sessionId !== expectedSessionId) {
+        noteRejection(cand.fileTs, "sessionMismatch");
+        continue;
+      }
+      if (typeof rec.ts !== "number" || !Number.isSafeInteger(rec.ts) || rec.ts <= 0) {
+        noteRejection(cand.fileTs, "parseOrReadError");
+        continue;
+      }
       if (nowMs - rec.ts > ttlMs) {
+        noteRejection(cand.fileTs, "expired");
         if (prune) void safeUnlinkRegular(cand.fullPath);
         continue;
       }
-      if (rec.ts > nowMs + HOOK_EVENT_MAX_FUTURE_SKEW_MS) continue;
+      if (rec.ts > nowMs + HOOK_EVENT_MAX_FUTURE_SKEW_MS) {
+        noteRejection(cand.fileTs, "expired");
+        continue;
+      }
 
       const ancestors = parseRequiredAncestors(rec.ancestors);
-      if (!ancestors) continue;
+      if (!ancestors) {
+        noteRejection(cand.fileTs, "ancestorsMismatch");
+        continue;
+      }
       const matchedPids = ancestors.filter((pid) => opts.livePids!.has(pid));
-      if (matchedPids.length === 0) continue;
+      if (matchedPids.length === 0) {
+        noteRejection(cand.fileTs, "ancestorsMismatch");
+        continue;
+      }
 
       // Verify event timestamp is strictly after the live foreground process start time.
       // When `agentRootPid` is known and live, prefer it so a restarted agent under a long-lived shell wrapper
@@ -327,7 +425,10 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
       const checkPid =
         opts.agentRootPid && opts.livePids.has(opts.agentRootPid) ? opts.agentRootPid : matchedPids[0]!;
       const startMs = await getStartTimeMs(checkPid);
-      if (startMs === null || rec.ts <= startMs) continue;
+      if (startMs === null || rec.ts <= startMs) {
+        noteRejection(cand.fileTs, "processStartMismatch");
+        continue;
+      }
 
       const eventName = rec.event as HookLifecycleEventName;
       const parsed: HookEventRecord = {
@@ -364,9 +465,17 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
         }
       }
       valid.push(parsed);
-    } catch {
-      // Ignore corrupt or concurrently unlinked event files.
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        noteRejection(cand.fileTs, "parseOrReadError");
+      }
     }
+  }
+
+  if (valid.length === 0) {
+    const best = primaryRejection as { fileTs: number; reason: HookEventsEmptyReason } | null;
+    return { events: [], emptyReason: best ? best.reason : "noEvents" };
   }
 
   // Sort ascending by hook start timestamp with deterministic event-order & filename tie-breakers.
@@ -407,7 +516,24 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
     }
   }
 
-  return deduped;
+  return { events: deduped, emptyReason: null };
+}
+
+/**
+ * Read and strictly validate hook lifecycle events for one local pane.
+ *
+ * A record is accepted ONLY if ALL hold:
+ * 1. Pane is local (`isLocal === true`) and `record[idField] === expectedId` and `record.agent === expectedAgent`
+ * 2. `record.sessionId === expectedSessionId` (non-empty bound session ID required)
+ * 3. `record.ancestors` is present, valid, and contains a live foreground PID in `livePids`
+ * 4. `record.ts` is strictly after the live foreground process's start time (`ts > processStartMs`) and within TTL
+ *
+ * Records missing `ancestors` are always rejected. Remote panes return `[]` without touching disk or local PIDs.
+ * Returned records are sorted ascending by hook start timestamp (`ts`) and tolerate out-of-order writes and duplicates.
+ */
+export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Promise<HookEventRecord[]> {
+  const result = await readValidatedHookEventsDetailed(opts);
+  return result.events;
 }
 
 /**

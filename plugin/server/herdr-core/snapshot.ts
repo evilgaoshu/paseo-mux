@@ -1,6 +1,13 @@
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
+import type { HookStatusResolution } from "../../shared/observability.js";
 import { remoteHostOf } from "../../shared/remote.js";
-import { listHookEventFilesBounded, readLocalPaneHookStatus, resolveHookFirstStatus } from "../backend/hook-status.js";
+import {
+  HookStatusResolutionTracker,
+  listHookEventFilesBoundedDetailed,
+  readLocalPaneHookStatusDetailed,
+  resolveHookFirstStatusWithOutcome,
+  type HookEventDirListing,
+} from "../backend/hook-status.js";
 import { rollupStatus } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
@@ -59,6 +66,7 @@ export class HerdrCoreSnapshots {
   private readonly addresses: HcAddressState;
   private readonly scope?: DisposeScope;
   private readonly snapshotCache: SnapshotCache<HerdrCoreSnapshot>;
+  private readonly hookResolution = new HookStatusResolutionTracker();
   private spacesCache: { spaces: HcSpaceDoc[]; version: number | null; fetchedAt: number } | null = null;
   private spacesGeneration = 0;
   private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
@@ -151,6 +159,11 @@ export class HerdrCoreSnapshots {
   /** Return the cached snapshot, fresh or stale, without issuing any RPC. */
   peek(): HerdrCoreSnapshot | null {
     return this.snapshotCache.peek();
+  }
+
+  /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
+  getHookStatusResolution(): HookStatusResolution | null {
+    return this.hookResolution.snapshot();
   }
 
   /**
@@ -460,12 +473,15 @@ export class HerdrCoreSnapshots {
     const spaces = new Map<string, string>();
     const tabs = new Map<string, string>();
     const terminalsByPaneId = new Map<string, HcTerminal>();
-    const hookDirEntries =
+    const hookDirListing =
       this.config.preferHookStatus() && terminals.some((t) => !isRemoteHcAddress(t.address))
-        ? await listHookEventFilesBounded(hcEventsStateDir(this.config.sessionResolveOpts), this.config.hookStatusTimeoutMs)
+        ? await listHookEventFilesBoundedDetailed(
+            hcEventsStateDir(this.config.sessionResolveOpts),
+            this.config.hookStatusTimeoutMs,
+          )
         : undefined;
     const mappedList = await mapConcurrent(terminals, SNAPSHOT_TERMINAL_CONCURRENCY, (term) =>
-      this.mapTerminal(term, hookDirEntries),
+      this.mapTerminal(term, hookDirListing),
     );
     for (let i = 0; i < terminals.length; i++) {
       const term = terminals[i]!;
@@ -493,7 +509,7 @@ export class HerdrCoreSnapshots {
 
   async mapTerminal(
     term: HcTerminal,
-    hookDirEntries?: readonly string[],
+    hookDirListing?: HookEventDirListing,
   ): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
     const paneId = toHcPaneId(term.address);
     const machine = hcMachineOfAddress(term.address);
@@ -526,34 +542,42 @@ export class HerdrCoreSnapshots {
     let completionSeq: number | null = (status === "idle" || status === "done") && turn > 0 ? turn : null;
     let revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
 
-    if (
-      !isRemote &&
-      remoteHostOf(paneId) === null &&
-      this.config.preferHookStatus() &&
-      agentKind !== null &&
-      !proc.foreground_unknown
-    ) {
-      const expectedSessionId = agentSession?.kind === "id" ? agentSession.value : null;
-      const hookStatus = await readLocalPaneHookStatus({
-        paneId,
-        expectedAgent: agentKind,
-        expectedSessionId,
-        proc,
-        eventsDir: hcEventsStateDir(this.config.sessionResolveOpts),
-        home: this.config.sessionResolveOpts.home,
-        env: this.config.sessionResolveOpts.env,
-        dirEntries: hookDirEntries,
-        readProcessStartTimeMs: this.config.readProcessStartTimeMs,
-        now: this.config.now,
-        timeoutMs: this.config.hookStatusTimeoutMs,
-      });
-      status = resolveHookFirstStatus(fallbackStatus, hookStatus);
-      const tracked = this.addresses.observeStatus(term.address, status, turn, { fallbackStatus });
-      stateChangeSeq = tracked.stateChangeSeq;
-      completionSeq = tracked.completionSeq;
-      if (tracked.statusChanged) {
-        revision = Math.max(revision + 1, stateChangeSeq + 1);
-        this.addresses.revisionByAddr.set(term.address, revision);
+    const preferHook = this.config.preferHookStatus();
+    if (preferHook && agentKind !== null) {
+      if (isRemote || remoteHostOf(paneId) !== null) {
+        this.hookResolution.recordFallback("remotePane");
+      } else if (proc.foreground_unknown) {
+        this.hookResolution.recordFallback("foregroundUnknown");
+        const floored = this.addresses.syncFallbackStatus(term.address, fallbackStatus, turn);
+        if (floored) {
+          stateChangeSeq = floored.stateChangeSeq;
+          completionSeq = floored.completionSeq;
+        }
+      } else {
+        const expectedSessionId = agentSession?.kind === "id" ? agentSession.value : null;
+        const hookResult = await readLocalPaneHookStatusDetailed({
+          paneId,
+          expectedAgent: agentKind,
+          expectedSessionId,
+          proc,
+          eventsDir: hcEventsStateDir(this.config.sessionResolveOpts),
+          home: this.config.sessionResolveOpts.home,
+          env: this.config.sessionResolveOpts.env,
+          dirListing: hookDirListing,
+          readProcessStartTimeMs: this.config.readProcessStartTimeMs,
+          now: this.config.now,
+          timeoutMs: this.config.hookStatusTimeoutMs,
+        });
+        const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult);
+        this.hookResolution.recordOutcome(outcome);
+        status = outcome.status;
+        const tracked = this.addresses.observeStatus(term.address, status, turn, { fallbackStatus });
+        stateChangeSeq = tracked.stateChangeSeq;
+        completionSeq = tracked.completionSeq;
+        if (tracked.statusChanged) {
+          revision = Math.max(revision + 1, stateChangeSeq + 1);
+          this.addresses.revisionByAddr.set(term.address, revision);
+        }
       }
     } else if (agentKind !== null) {
       // If hook-first status was previously active on this terminal and toggled back OFF, floor seqs so they never

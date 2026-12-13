@@ -1,6 +1,11 @@
 import { sessionRefOf } from "./binding.js";
 import type { StateStamper } from "./activity.js";
-import { formatHookStatusComparisonSummary, sanitizeHookStatusComparison } from "./diagnostics.js";
+import {
+  formatHookStatusComparisonSummary,
+  formatHookStatusResolutionSummary,
+  sanitizeHookStatusComparison,
+  sanitizeHookStatusResolution,
+} from "./diagnostics.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import { livePaneIdentities } from "./finished-unseen-identity.js";
 import type { AdapterResolver } from "./harness/resolve.js";
@@ -84,6 +89,8 @@ export function createStatePoller({
   let lastSampleSignature: string | null = null;
   let lastComparisonLogAt: number | null = null;
   let lastComparisonLogSummary: string | null = null;
+  let lastResolutionLogAt: number | null = null;
+  let lastResolutionLogSummary: string | null = null;
   let inFlightSample: Promise<void> | null = null;
   let inFlightMode: "foreground" | "background" | null = null;
   let backgroundSyncSeq = 0;
@@ -110,6 +117,34 @@ export function createStatePoller({
     }
     lastComparisonLogAt = observedAt;
     lastComparisonLogSummary = summary;
+    try {
+      deps.log(summary);
+    } catch {
+      // Never allow a logger failure to disrupt state sampling.
+    }
+  };
+
+  const maybeLogHookStatusResolution = (observedAt: number): void => {
+    if (!deps.log || !deps.readHookStatusResolution || stopped()) return;
+    let rawResolution;
+    try {
+      rawResolution = deps.readHookStatusResolution();
+    } catch {
+      return;
+    }
+    const sanitized = sanitizeHookStatusResolution(rawResolution);
+    if (!sanitized) return;
+    const summary = formatHookStatusResolutionSummary(sanitized);
+    if (summary === lastResolutionLogSummary) return;
+    if (
+      lastResolutionLogAt !== null &&
+      observedAt >= lastResolutionLogAt &&
+      observedAt - lastResolutionLogAt < comparisonLogIntervalMs
+    ) {
+      return;
+    }
+    lastResolutionLogAt = observedAt;
+    lastResolutionLogSummary = summary;
     try {
       deps.log(summary);
     } catch {
@@ -250,6 +285,7 @@ export function createStatePoller({
         }
       }
       maybeLogHookStatusComparison(at);
+      maybeLogHookStatusResolution(at);
     } catch {
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.
     }

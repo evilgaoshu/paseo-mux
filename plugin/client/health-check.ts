@@ -1,11 +1,13 @@
 import { isExperimentalBackend, isExperimentalHarness } from "../shared/experimental.js";
-import type {
-  BackendHealthReason,
-  BackendKind,
-  CompanionStatus,
-  Diagnostics,
-  HookStatusComparison,
-  SessionHookStatus,
+import {
+  HOOK_STATUS_FALLBACK_REASONS,
+  type BackendHealthReason,
+  type BackendKind,
+  type CompanionStatus,
+  type Diagnostics,
+  type HookStatusComparison,
+  type HookStatusResolution,
+  type SessionHookStatus,
 } from "../shared/rpc.js";
 import {
   backendModeLabel,
@@ -98,7 +100,7 @@ export interface HealthCheckAgentRow {
 }
 
 export interface HealthCheckConfigurationItem {
-  readonly id: "paseo-usage-polling" | "hook-status-comparison";
+  readonly id: "paseo-usage-polling" | "hook-status-comparison" | "hook-status-resolution";
   readonly label: string;
   readonly statusLabel: string;
   readonly tone: Extract<StatusTone, "success" | "warning" | "muted">;
@@ -530,6 +532,69 @@ function buildHookStatusComparisonItem(raw: HookStatusComparison): HealthCheckCo
   };
 }
 
+const HOOK_STATUS_RESOLUTION_BACKENDS = ["tmux", "herdrCore", "rex"] as const;
+
+function buildHookStatusResolutionItem(raw: HookStatusResolution): HealthCheckConfigurationItem {
+  const hookHit = safeNonNegInt(raw.hookHit);
+  const reasons = HOOK_STATUS_FALLBACK_REASONS.map(
+    (reason) => [reason, safeNonNegInt(raw.fallbackReasons?.[reason])] as const,
+  );
+  const fallback = reasons.reduce((sum, [, count]) => sum + count, 0);
+  const total = hookHit + fallback;
+  const hitRateBps = total > 0 ? Number((BigInt(hookHit) * 10_000n) / BigInt(total)) : undefined;
+
+  let statusLabel: string;
+  let tone: HealthCheckConfigurationItem["tone"];
+  if (total === 0 || hitRateBps === undefined) {
+    statusLabel = "No samples";
+    tone = "muted";
+  } else {
+    const tenths = Math.floor(hitRateBps / 10);
+    const whole = Math.floor(tenths / 10);
+    const tenth = tenths % 10;
+    const pctText = tenth === 0 ? `${whole}%` : `${whole}.${tenth}%`;
+    statusLabel = `${pctText} hit (${hookHit}/${total})`;
+    tone = hitRateBps >= 9500 ? "success" : "warning";
+  }
+
+  const hitWord = hookHit === 1 ? "hit" : "hits";
+  const fallbackWord = fallback === 1 ? "fallback" : "fallbacks";
+  const detailParts = [`${hookHit} ${hitWord}, ${fallback} ${fallbackWord}`];
+
+  const nonZeroReasons = reasons
+    .filter(([, count]) => count > 0)
+    .map(([reason, count]) => `${reason}=${count}`);
+  if (nonZeroReasons.length > 0) {
+    detailParts.push(`fallbacks: ${nonZeroReasons.join(", ")}`);
+  }
+
+  if (raw.byBackend && typeof raw.byBackend === "object") {
+    const backendParts: string[] = [];
+    for (const backend of HOOK_STATUS_RESOLUTION_BACKENDS) {
+      const counts = raw.byBackend[backend];
+      if (!counts || typeof counts !== "object") continue;
+      const bh = safeNonNegInt(counts.hookHit);
+      const bf = safeNonNegInt(counts.fallback);
+      const bt = bh + bf;
+      if (bt > 0) {
+        backendParts.push(`${backend}=${bh}/${bt}`);
+      }
+    }
+    if (backendParts.length > 0) {
+      detailParts.push(`backends: ${backendParts.join(", ")}`);
+    }
+  }
+
+  return {
+    id: "hook-status-resolution",
+    label: "Hook-first status",
+    statusLabel,
+    tone,
+    detail: detailParts.join(" · "),
+    action: null,
+  };
+}
+
 /**
  * Pure structured data model for the on-demand Settings Health Check UI.
  * Never computes overall scores or unsupported capability tiers, and never turns a null CLI version into "not installed".
@@ -613,6 +678,9 @@ export function buildHealthCheckReport(diagnostics: Diagnostics): HealthCheckRep
   ];
   if (diagnostics.hookStatusComparison) {
     configuration.push(buildHookStatusComparisonItem(diagnostics.hookStatusComparison));
+  }
+  if (diagnostics.hookStatusResolution) {
+    configuration.push(buildHookStatusResolutionItem(diagnostics.hookStatusResolution));
   }
 
   return { environment, backends, agents, configuration };

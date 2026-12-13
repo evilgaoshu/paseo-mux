@@ -11,6 +11,7 @@ import {
   type SendTextOptions,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
+import type { HookStatusResolution } from "../../shared/observability.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
 import { mergeSubscriptions } from "../backend/observer.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
@@ -265,6 +266,11 @@ export class RexClient implements PaneBackend {
   /** Drop cached local snapshots so the next read observes updated runtime settings immediately. */
   invalidateSnapshots(): void {
     this.snapshots.invalidateHostCache(null);
+  }
+
+  /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
+  getHookStatusResolution(): HookStatusResolution | null {
+    return this.config.hookResolution.snapshot();
   }
 
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */
