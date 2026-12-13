@@ -15,6 +15,9 @@ import type { BackendKind } from "../shared/rpc.js";
 import type { AgentSessionRef, AgentStatus } from "./backend/protocol.js";
 import { sameRef } from "./binding.js";
 import { backendKindOfTerminalId, type LivePaneIdentity } from "./finished-unseen-identity.js";
+import { createLogger, extractErrorCode } from "./log.js";
+
+const log = createLogger("notify");
 
 export const MAX_NOTIFICATION_KEY_LENGTH = 128;
 export const MAX_NOTIFICATION_TITLE_LENGTH = 160;
@@ -249,6 +252,9 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
         !isViewing?.(terminalId, effectiveAgentId) &&
         !isHandledByHost?.(terminalId, "blocked", effectiveAgentId);
       baselines.set(terminalId, fresh(shouldConfirmBlocked));
+      if (shouldConfirmBlocked) {
+        log.debug("notification_blocked_armed", { terminalId, agentKind });
+      }
       return false;
     }
 
@@ -295,17 +301,61 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
     baselines.set(terminalId, next);
 
     if (!kind) return false;
-    if (!input.notificationsEnabled) return false;
-    if (isViewing?.(terminalId, effectiveAgentId)) return false;
-    if (isHandledByHost?.(terminalId, kind, effectiveAgentId)) return false;
-    if (!send) return false;
-
-    const payload = buildNotificationPayload(input, kind, effectiveAgentId);
-    try {
-      void Promise.resolve(send(payload)).catch(() => undefined);
-    } catch {
+    if (!input.notificationsEnabled) {
+      log.debug(
+        "notification_suppressed",
+        { kind, terminalId, reason: "disabled" },
+        { key: `suppressed:disabled:${kind}:${terminalId}` },
+      );
       return false;
     }
+    if (isViewing?.(terminalId, effectiveAgentId)) {
+      log.debug(
+        "notification_suppressed",
+        { kind, terminalId, reason: "viewing" },
+        { key: `suppressed:viewing:${kind}:${terminalId}` },
+      );
+      return false;
+    }
+    if (isHandledByHost?.(terminalId, kind, effectiveAgentId)) {
+      log.debug(
+        "notification_suppressed",
+        { kind, terminalId, reason: "handled_by_host" },
+        { key: `suppressed:handled_by_host:${kind}:${terminalId}` },
+      );
+      return false;
+    }
+    if (!send) {
+      log.debug(
+        "notification_suppressed",
+        { kind, terminalId, reason: "no_sender" },
+        { key: `suppressed:no_sender:${kind}:${terminalId}` },
+      );
+      return false;
+    }
+
+    const payload = buildNotificationPayload(input, kind, effectiveAgentId);
+    const resolvedAgentKind = next.agentKind;
+    try {
+      void Promise.resolve(send(payload)).catch((err) => {
+        const errorCode = extractErrorCode(err);
+        log.warn(
+          "notification_send_failed",
+          { kind, terminalId, errorCode },
+          { key: `send_failed:${kind}:${errorCode}` },
+        );
+        return undefined;
+      });
+    } catch (err) {
+      const errorCode = extractErrorCode(err);
+      log.warn(
+        "notification_send_failed",
+        { kind, terminalId, errorCode },
+        { key: `send_failed:${kind}:${errorCode}` },
+      );
+      return false;
+    }
+    log.info("notification_dispatched", { kind, terminalId, agentKind: resolvedAgentKind });
     return true;
   };
 

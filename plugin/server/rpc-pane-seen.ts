@@ -1,7 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { muxPaneSeenRpc, muxPaneViewingSub } from "../shared/rpc.js";
+import { createLogger, extractErrorCode, hashShort } from "./log.js";
+import { observability } from "./observability.js";
 import { muxChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
+
+const log = createLogger("unseen");
 
 /** Maximum concurrent `mux.pane.viewing` subscriptions across all clients. */
 export const MAX_VIEWER_SUBSCRIPTIONS = 128;
@@ -38,6 +42,8 @@ export interface PaneSeenNegativeCache {
   isCached(agentId: string): boolean;
   recordMiss(agentId: string): void;
   delete(agentId: string): void;
+  readonly size: number;
+  activeSize(): number;
 }
 
 export function createPaneSeenNegativeCache(now: () => number): PaneSeenNegativeCache {
@@ -63,7 +69,13 @@ export function createPaneSeenNegativeCache(now: () => number): PaneSeenNegative
     const currentNow = now();
     purgeStalePaneSeenNegativeCache(currentNow);
     const entry = paneSeenNegativeCache.get(agentId);
-    return entry !== undefined && entry.expiresAt > currentNow;
+    const hit = entry !== undefined && entry.expiresAt > currentNow;
+    if (hit) {
+      observability.recordNegativeCacheHit();
+      const keyHash = hashShort(agentId);
+      log.debug("pane_seen_negative_cache_hit", { keyHash }, { key: `neg_hit:${keyHash}` });
+    }
+    return hit;
   };
 
   /** At capacity, evict an already-expired entry first (it blocks nothing); only then the oldest-inserted one. */
@@ -90,6 +102,18 @@ export function createPaneSeenNegativeCache(now: () => number): PaneSeenNegative
       if (paneSeenNegativeCache.size === before) break;
     }
     paneSeenNegativeCache.set(agentId, { recordedAt: currentNow, expiresAt: currentNow + ttlMs, misses });
+    const keyHash = hashShort(agentId);
+    log.debug("pane_seen_negative_cache_miss", { keyHash, misses, ttlMs }, { key: `neg_miss:${keyHash}` });
+  };
+
+  const activeSize = (): number => {
+    const currentNow = now();
+    purgeStalePaneSeenNegativeCache(currentNow);
+    let active = 0;
+    for (const entry of paneSeenNegativeCache.values()) {
+      if (entry.expiresAt > currentNow) active += 1;
+    }
+    return active;
   };
 
   return {
@@ -98,6 +122,10 @@ export function createPaneSeenNegativeCache(now: () => number): PaneSeenNegative
     delete: (agentId) => {
       paneSeenNegativeCache.delete(agentId);
     },
+    get size() {
+      return paneSeenNegativeCache.size;
+    },
+    activeSize,
   };
 }
 
@@ -150,14 +178,23 @@ export function registerPaneSeenRpc(
           if (!resolvedTerminalId && !joined) {
             paneSeenCache.recordMiss(agentId);
           }
-        } catch {
+        } catch (err) {
           // Best-effort lookup; viewer leases still attach to `agent:${agentId}` when `viewing` is set.
+          const errorCode = extractErrorCode(err);
+          log.warn("pane_seen_chats_failed", { errorCode }, { key: `chats_failed:${errorCode}` });
         }
       }
       // A chat keeps its old binding after its agent exits, so the lookup can name a pane that the last overview
       // reconciled to a different chat. Viewing this chat must not lease (or clear) that other chat's pane.
       const owner = resolvedTerminalId ? terminalIdToAgentId.get(resolvedTerminalId) : undefined;
-      if (owner !== undefined && owner !== agentId) resolvedTerminalId = undefined;
+      if (owner !== undefined && owner !== agentId) {
+        log.debug(
+          "pane_seen_owner_mismatch",
+          { terminalId: resolvedTerminalId },
+          { key: `owner_mismatch:${resolvedTerminalId}` },
+        );
+        resolvedTerminalId = undefined;
+      }
     } else if (resolvedTerminalId && agentId) {
       paneSeenCache.delete(agentId);
     }
@@ -189,9 +226,19 @@ export function registerPaneSeenRpc(
     const maxPerClient = Math.max(1, deps.maxViewerSubscriptionsPerClient ?? MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT);
     const clientKey = clientId ?? "__anonymous__";
     if (activeViewerSubscriptions.size >= maxGlobal) {
+      log.warn(
+        "pane_viewing_limit_reached",
+        { scope: "global", active: activeViewerSubscriptions.size, limit: maxGlobal },
+        { key: "viewing_limit:global" },
+      );
       throw new Error(`Too many viewer subscriptions (limit ${maxGlobal})`);
     }
     if ((viewerCountsByClient.get(clientKey) ?? 0) >= maxPerClient) {
+      log.warn(
+        "pane_viewing_limit_reached",
+        { scope: "client", active: viewerCountsByClient.get(clientKey) ?? 0, limit: maxPerClient },
+        { key: `viewing_limit:client:${hashShort(clientKey)}` },
+      );
       throw new Error(`Too many viewer subscriptions for this client (limit ${maxPerClient})`);
     }
 
@@ -209,7 +256,14 @@ export function registerPaneSeenRpc(
         paneSeenCache.delete(agentId);
         // A chat keeps its old binding after its agent exits; do not lease/clear a pane owned by another chat.
         const owner = terminalIdToAgentId.get(resolvedTerminalId);
-        if (owner !== undefined && owner !== agentId) resolvedTerminalId = undefined;
+        if (owner !== undefined && owner !== agentId) {
+          log.debug(
+            "pane_seen_owner_mismatch",
+            { terminalId: resolvedTerminalId },
+            { key: `owner_mismatch:${resolvedTerminalId}` },
+          );
+          resolvedTerminalId = undefined;
+        }
       } else if (!paneSeenCache.isCached(agentId)) {
         needsAsyncLookup = true;
       }
@@ -246,7 +300,10 @@ export function registerPaneSeenRpc(
           if (closed || isStopped() || context.signal.aborted) return;
           return context.push({ cleared });
         })
-        .catch(() => {});
+        .catch((err) => {
+          const errorCode = extractErrorCode(err);
+          log.warn("pane_viewing_push_failed", { errorCode }, { key: `push_failed:${errorCode}` });
+        });
     };
 
     if (!needsAsyncLookup) {
@@ -274,6 +331,11 @@ export function registerPaneSeenRpc(
         if (lookedUp) {
           const owner = terminalIdToAgentId.get(lookedUp);
           if (owner !== undefined && owner !== agentId) {
+            log.debug(
+              "pane_seen_owner_mismatch",
+              { terminalId: lookedUp },
+              { key: `owner_mismatch:${lookedUp}` },
+            );
             lookedUp = undefined;
           }
         }
@@ -282,8 +344,10 @@ export function registerPaneSeenRpc(
             cleared = true;
           }
         }
-      } catch {
+      } catch (err) {
         // Best-effort lookup; `agent:${agentId}` lease is already held.
+        const errorCode = extractErrorCode(err);
+        log.warn("pane_viewing_chats_failed", { errorCode }, { key: `viewing_chats_failed:${errorCode}` });
       }
       pushCleared(cleared);
     })();

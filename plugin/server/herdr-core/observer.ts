@@ -8,10 +8,12 @@ import {
   type SubscriptionDescriptor,
   type SubscriptionEventEnvelope,
 } from "../backend/types.js";
+import { createLogger } from "../log.js";
 import { hcMachineOfAddress, toHcPaneId, toHcWorkspaceId } from "./ids.js";
 import { type JsonRpcResponse, mapHcRpcError } from "./transport.js";
 import {
   buildProcessInfo,
+  classifyHcStatusState,
   DEFAULT_SPACE_ID,
   detectHcAgentKind,
   type HcStatus,
@@ -20,6 +22,8 @@ import {
 } from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreSnapshots } from "./snapshot.js";
+
+const statusLog = createLogger("status");
 
 const MUX_APP_DOC_NAME = "mux-app";
 /** Bounded wait for the initial local UDS `events.subscribe({ docs: ["mux-app"] })` handshake before falling through to `doc.get`. */
@@ -748,6 +752,20 @@ export class HerdrCoreObserver {
           },
         });
       }
+    }
+
+    if (prevStatus !== nextStatus) {
+      const classified = nextKind !== null ? classifyHcStatusState(nextTerm.status) : null;
+      const rule = !classified
+        ? "no_agent"
+        : nextStatus !== classified.status
+          ? "hook_first"
+          : classified.rule;
+      statusLog.debug(
+        "hc_status_classified",
+        { paneId: mapped.pane.pane_id, prevStatus, status: nextStatus, rule },
+        { key: `hc:${mapped.pane.pane_id}` },
+      );
     }
 
     if (kind === "status" || kind === "turn" || prevStatus !== nextStatus) {

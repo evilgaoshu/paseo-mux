@@ -11,6 +11,7 @@ import type { CompositeBackendClient, PaneBackendClient } from "./backend/compos
 import type { StateStamper, TranscriptSummaryCache } from "./activity.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { MuxNotifier } from "./notifications.js";
+import type { ObservabilityLiveInput } from "./observability.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import type { ActiveBackendResolver } from "./rpc-backend.js";
 import type { AttachCommands } from "./rpc-attach.js";
@@ -109,7 +110,7 @@ export interface ManagementDeps {
   /** Optional reader for synchronous hook approval decision counters surfaced in `mux.diagnostics`. */
   readHookDecisionStats?(): HookDecisionStats | null;
   /** Optional reader for privacy-safe observability counters surfaced in `mux.diagnostics`. */
-  readObservabilityDiagnostics?(): ObservabilityDiagnostics | null | undefined;
+  readObservabilityDiagnostics?(live?: ObservabilityLiveInput): ObservabilityDiagnostics | null | undefined;
   /**
    * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
    * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,

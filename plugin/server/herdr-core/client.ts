@@ -78,6 +78,7 @@ export {
 export {
   parseHcWhereLabel,
   mapHcAppToAgentKind,
+  classifyHcStatusState,
   mapHcStatusState,
 } from "./parse.js";
 export type { HerdrCoreClientOptions } from "./core.js";

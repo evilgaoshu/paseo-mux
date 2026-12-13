@@ -9,7 +9,10 @@ import {
 } from "../backend/hook-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
+import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
+
+const statusLog = createLogger("status");
 
 export { stripAnsi };
 
@@ -78,18 +81,31 @@ export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean 
 }
 const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cancel|interrupt))/i;
 
+export interface TmuxStatusClassification {
+  status: AgentStatus;
+  rule:
+    | "blocked_prompt"
+    | "selection_menu"
+    | "esc_cancel_footer"
+    | "braille_spinner"
+    | "screen_changed"
+    | "idle_prompt"
+    | "idle_default";
+}
+
 /**
- * Lightweight screen-state classifier over `tmux capture-pane -p` output.
+ * Lightweight screen-state classifier over `tmux capture-pane -p` output, returning both the
+ * classified `AgentStatus` and the static rule ID that matched (never raw screen lines).
  * Mirrors the backend's conservative blocked-first priority:
  * 1. Explicit visible permission/question/trust prompts, or any cursor-driven numbered menu -> `"blocked"`
  * 2. Active spinner / cancel footer / live output change -> `"working"`
  * 3. Idle prompt chrome or quiet settled screen -> `"idle"`
  */
-export function detectTmuxScreenStatus(
+export function classifyTmuxScreenStatus(
   kind: TmuxDetectedAgentKind | string,
   screenText: string,
   options: { changedSinceLastSample?: boolean } = {},
-): AgentStatus {
+): TmuxStatusClassification {
   const clean = stripAnsi(screenText);
   const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
   const bottom8 = bottomNonEmptyLines(clean, 8).join("\n").toLowerCase();
@@ -103,7 +119,7 @@ export function detectTmuxScreenStatus(
       (bottom8.includes("do you trust the contents of this project?") && bottom8.includes("enter confirm")) ||
       bottom8.includes("requesting permission for:")
     ) {
-      return "blocked";
+      return { status: "blocked", rule: "blocked_prompt" };
     }
   } else if (kind === "claude") {
     if (
@@ -116,7 +132,7 @@ export function detectTmuxScreenStatus(
       (bottom8.includes("allow once") && bottom8.includes("allow always")) ||
       (bottom8.includes("1. yes") && (bottom8.includes("2. yes") || bottom8.includes("2. no")) && bottom8.includes("esc to cancel"))
     ) {
-      return "blocked";
+      return { status: "blocked", rule: "blocked_prompt" };
     }
   } else if (kind === "codex") {
     if (
@@ -127,7 +143,7 @@ export function detectTmuxScreenStatus(
       (bottom8.includes("yes, proceed") && bottom8.includes("no, and tell codex")) ||
       (bottom8.includes("press enter to confirm") && bottom8.includes("esc to cancel"))
     ) {
-      return "blocked";
+      return { status: "blocked", rule: "blocked_prompt" };
     }
   } else if (kind === "pi") {
     if (
@@ -137,12 +153,12 @@ export function detectTmuxScreenStatus(
       // also shown by /model, /resume, /settings and /tree.
       bottom12.includes("trust project folder?")
     ) {
-      return "blocked";
+      return { status: "blocked", rule: "blocked_prompt" };
     }
   }
 
   if (looksLikeSelectionMenu(bottom12Lines)) {
-    return "blocked";
+    return { status: "blocked", rule: "selection_menu" };
   }
 
   // 2. Working (active spinner or cancel/interrupt footer)
@@ -151,18 +167,27 @@ export function detectTmuxScreenStatus(
     kind === "agy" &&
     (bottom2.includes("activated bash mode") || (bottom2.includes("navigate") && bottom2.includes("tab complete")));
   if (ESC_CANCEL_FOOTER_RE.test(bottom2) && !isAgyComposerEscHint) {
-    return "working";
+    return { status: "working", rule: "esc_cancel_footer" };
   }
   if (bottom12Lines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
-    return "working";
+    return { status: "working", rule: "braille_spinner" };
   }
+  const looksIdle = bottom2.includes("? for shortcuts") || /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "");
   if (options.changedSinceLastSample) {
     // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
-    const looksIdle = bottom2.includes("? for shortcuts") || /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "");
-    if (!looksIdle) return "working";
+    if (!looksIdle) return { status: "working", rule: "screen_changed" };
+    return { status: "idle", rule: "idle_prompt" };
   }
 
-  return "idle";
+  return { status: "idle", rule: looksIdle ? "idle_prompt" : "idle_default" };
+}
+
+export function detectTmuxScreenStatus(
+  kind: TmuxDetectedAgentKind | string,
+  screenText: string,
+  options: { changedSinceLastSample?: boolean } = {},
+): AgentStatus {
+  return classifyTmuxScreenStatus(kind, screenText, options).status;
 }
 
 export interface TrackedPaneState {
@@ -264,14 +289,22 @@ export class TmuxStateTracker {
     const changedSinceLastSample =
       prev !== undefined && prev.screenHash !== null && screenHash !== null && prev.screenHash !== screenHash;
 
-    const screenStatus: AgentStatus =
-      agent === null
-        ? "unknown"
-        : screenText !== null
-          ? detectTmuxScreenStatus(agent, screenText, { changedSinceLastSample })
-          : prev?.agent === agent
-            ? prev.screenStatus
-            : "unknown";
+    let screenStatus: AgentStatus;
+    let screenRule: string;
+    if (agent === null) {
+      screenStatus = "unknown";
+      screenRule = "no_agent";
+    } else if (screenText !== null) {
+      const classified = classifyTmuxScreenStatus(agent, screenText, { changedSinceLastSample });
+      screenStatus = classified.status;
+      screenRule = classified.rule;
+    } else if (prev?.agent === agent) {
+      screenStatus = prev.screenStatus;
+      screenRule = "screen_unreadable_preserved";
+    } else {
+      screenStatus = "unknown";
+      screenRule = "screen_unreadable_unknown";
+    }
 
     // When `capture-pane` fails (`screenText === null`), preserve `prev.status` whenever no validated hook status
     // is available so a double read failure (capture-pane + hook error/timeout) or a transient capture-pane failure
@@ -283,17 +316,23 @@ export class TmuxStateTracker {
 
     let hookOutcome: HookStatusResolutionOutcome | undefined;
     let status: AgentStatus;
+    let rule: string = screenRule;
     if (agent !== null && options?.hookStatusResult) {
       const hookHasStatus =
         options.hookStatusResult.hook.hasData && options.hookStatusResult.hook.status !== "unknown";
-      hookOutcome = resolveHookFirstStatusWithOutcome(
-        hookHasStatus ? screenStatus : fallbackStatus,
-        options.hookStatusResult,
-      );
+      const baseStatus = hookHasStatus ? screenStatus : fallbackStatus;
+      hookOutcome = resolveHookFirstStatusWithOutcome(baseStatus, options.hookStatusResult);
       status = hookOutcome.status;
+      if (hookOutcome.source === "hook" && status !== baseStatus) {
+        rule = "hook_first";
+      }
     } else if (agent !== null && options?.hookStatus) {
       const hookHasStatus = options.hookStatus.hasData && options.hookStatus.status !== "unknown";
-      status = resolveHookFirstStatus(hookHasStatus ? screenStatus : fallbackStatus, options.hookStatus);
+      const baseStatus = hookHasStatus ? screenStatus : fallbackStatus;
+      status = resolveHookFirstStatus(baseStatus, options.hookStatus);
+      if (hookHasStatus && status !== baseStatus) {
+        rule = "hook_first";
+      }
     } else {
       status = fallbackStatus;
     }
@@ -310,6 +349,11 @@ export class TmuxStateTracker {
       if ((previousStatus === "working" || previousStatus === "blocked") && status === "idle") {
         completionSeq = stateChangeSeq;
       }
+      statusLog.debug(
+        "tmux_status_classified",
+        { paneId, prevStatus: previousStatus, status, rule },
+        { key: `tmux:${paneId}` },
+      );
     }
     if (agentChanged || statusChanged || changedSinceLastSample || !prev) {
       revision++;

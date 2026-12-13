@@ -19,6 +19,7 @@ import { bothSucceeded } from "./rpc-backend.js";
 import { livePaneIdentities } from "./finished-unseen-identity.js";
 import { cacheInfo } from "./activity.js";
 import { summarizePendingDecision } from "./approvals-summary.js";
+import type { ObservabilityLiveInput } from "./observability.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
@@ -579,8 +580,9 @@ async function queryOfflineIntegrations(
 }
 
 export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
-  const { deps, resolver, home, enabledMap, probes } = ctx;
+  const { deps, resolver, home, enabledMap, finishedUnseen, statePoll, paneSeenCache, probes } = ctx;
   server.handle(muxDiagnosticsRpc, async (_input, { paseo }) => {
+    await finishedUnseen.load();
     const { piEnabled, backendMode, defaultLaunchBackend, herdrCoreSocketPath, rexBin, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
     const hookAdapters = deps.harnesses.filter((adapter) => enabled(adapter.id) && adapter.muxIntegration !== null);
@@ -639,14 +641,21 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
         const sessionRefLayer = agent.agent
           ? resolveDiagnosticsSessionRefLayer(agent.pane_id, agent.agent_session)
           : undefined;
+        const plain = !agent.agent;
+        const status = plain ? "unknown" : agent.agent_status;
+        const isFinishedUnseen =
+          plain || (agent.agent_status !== "idle" && agent.agent_status !== "done")
+            ? false
+            : finishedUnseen.isUnseen(agent.terminal_id, sessionRefOf(agent), agent.agent ?? null);
         return {
           paneId: agent.pane_id,
           inputReady: mode === null ? null : mode === "companion",
           inputMode: mode,
           ...(blockingSubprocess ? { blockingSubprocess } : {}),
           agent: agent.agent ?? null,
-          status: agent.agent_status,
-          plain: !agent.agent,
+          status,
+          plain,
+          finishedUnseen: isFinishedUnseen,
           ...(sampledPid !== null ? { pid: sampledPid } : {}),
           ...(sampledTty !== null ? { tty: sampledTty } : proc && proc.tty === null ? { tty: null } : {}),
           ...(sessionRefLayer !== undefined ? { sessionRefLayer } : {}),
@@ -680,7 +689,17 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
     const hookStatusComparison = deps.readHookStatusComparison?.() ?? undefined;
     const hookStatusResolution = deps.readHookStatusResolution?.() ?? undefined;
     const hookDecisions = deps.readHookDecisionStats?.() ?? undefined;
-    const observability = deps.readObservabilityDiagnostics?.() ?? undefined;
+    const unseenSummary = finishedUnseen.diagnosticsSummary();
+    const liveObservability: ObservabilityLiveInput = {
+      unseen: {
+        pollerMode: statePoll.mode(),
+        activeViewerLeases: unseenSummary.activeViewerLeases,
+        activeSubscriptionLeases: unseenSummary.activeSubscriptionLeases,
+        unseenCount: unseenSummary.unseenCount,
+        negativeCacheSize: paneSeenCache.activeSize(),
+      },
+    };
+    const observability = deps.readObservabilityDiagnostics?.(liveObservability) ?? undefined;
     const diagnostics = buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
       nodeVersion: process.version,

@@ -22,8 +22,8 @@ import {
   type RexBlockInspectState,
 } from "./parse.js";
 import {
+  classifyRexProgramStatus,
   extractProgramStatusRecordsMap,
-  mapRexProgramStatus,
   parseProcessPayload,
   parseProgramStatusPayload,
 } from "./parse-inspect.js";
@@ -98,8 +98,11 @@ export function buildInspectedBlock(
   const paneId = toRexPaneId(block.id, block.host);
   const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
   const tabId = toRexTabId(block.windowId, block.host);
-  const fallbackStatus: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+  const classified =
+    agentKind !== null ? classifyRexProgramStatus(progStatus) : { status: "unknown" as const, rule: "no_agent" };
+  const fallbackStatus: AgentStatus = classified.status;
   let status: AgentStatus = fallbackStatus;
+  let hookOverrode = false;
   if (agentKind !== null && config.preferHookStatus()) {
     if (block.host !== null) {
       config.hookResolution.recordFallback("remotePane");
@@ -109,8 +112,10 @@ export function buildInspectedBlock(
       const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult);
       config.hookResolution.recordOutcome(outcome);
       status = outcome.status;
+      hookOverrode = outcome.source === "hook" && status !== fallbackStatus;
     }
   }
+  const statusRule = hookOverrode ? "hook_first" : classified.rule;
 
   const persistedName = rexBlockLabelName(block.label, block.id);
   let customName: string | null;
@@ -168,7 +173,10 @@ export function buildInspectedBlock(
     blocks.pendingLaunches.delete(paneId);
   }
 
-  const seqState = blocks.blockStates.observe(paneId, status, startWriteEpoch, { stale: Boolean(state.stale) });
+  const seqState = blocks.blockStates.observe(paneId, status, startWriteEpoch, {
+    stale: Boolean(state.stale),
+    rule: statusRule,
+  });
 
   const agent: AgentInfo | null = agentKind
     ? {

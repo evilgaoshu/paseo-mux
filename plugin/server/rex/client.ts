@@ -135,7 +135,7 @@ export {
   type RexTerminalModes,
   type RexInputMode,
 } from "./parse.js";
-export { mapRexProgramStatus } from "./parse-inspect.js";
+export { classifyRexProgramStatus, mapRexProgramStatus } from "./parse-inspect.js";
 export type { RexClientOptions } from "./core.js";
 
 export {
