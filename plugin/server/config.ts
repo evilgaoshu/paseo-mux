@@ -22,50 +22,160 @@ export interface ModelCacheOptions {
 
 const DEFAULT_FALLBACK_MODEL_LABEL = "Configured default";
 const ATTACH_ONLY_FALLBACK_MODEL_LABEL = "Attach existing terminal pane only";
+const MAX_OBSERVED_RUNTIME_MODELS = 64;
+
+const THINKING_LABEL_MAP: Readonly<Record<string, string>> = {
+  off: "Off",
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra",
+  max: "Max",
+  ultra: "Ultra",
+};
+
+function formatThinkingOptionLabel(level: string): string {
+  return THINKING_LABEL_MAP[level.toLowerCase()] ?? level;
+}
+
+function formatObservedModelDisplay(modelId: string): { label: string; description?: string } {
+  const slash = modelId.lastIndexOf("/");
+  if (slash > 0 && slash < modelId.length - 1) {
+    return { label: modelId.slice(slash + 1), description: modelId.slice(0, slash) };
+  }
+  return { label: modelId };
+}
 
 /** Install-wide model list from the most recent successful config read of any session. */
 export class ModelCache {
   private config: HarnessConfig | null = null;
   private readAt = 0;
+  private liveRevision = 0;
   private readonly fallbackModelLabel: string;
+  private readonly observedRuntime = new Map<string, Set<string>>();
 
   constructor(options?: ModelCacheOptions) {
     this.fallbackModelLabel =
       options?.canLaunch === false ? ATTACH_ONLY_FALLBACK_MODEL_LABEL : DEFAULT_FALLBACK_MODEL_LABEL;
   }
-  update(config: HarnessConfig): void { this.config = config; this.readAt = Date.now(); }
+  update(config: HarnessConfig, options?: { live?: boolean }): void {
+    this.config = config;
+    this.readAt = Date.now();
+    if (options?.live) this.liveRevision += 1;
+  }
   get models(): readonly HarnessModel[] | null { return this.config?.models ?? null; }
   get empty(): boolean { return this.config === null; }
   get stale(): boolean { return this.config === null || Date.now() - this.readAt > CATALOG_STALE_MS; }
 
+  /**
+   * Record a runtime model (and optional thinking level) observed from a live session so Paseo's
+   * built-in composer model and thinking selectors can resolve it even when the static catalog
+   * lacks the entry (e.g. degraded sessions, custom proxy models, or full version IDs).
+   */
+  observeRuntime(modelId: string | null | undefined, thinkingLevel?: string | null): boolean {
+    const id = typeof modelId === "string" ? modelId.trim() : "";
+    if (!id || id === NATIVE_DEFAULT_MODEL) return false;
+    const rawLevel = typeof thinkingLevel === "string" ? thinkingLevel.trim() : "";
+    const level = rawLevel && rawLevel.toLowerCase() !== "off" ? rawLevel : "";
+
+    const existing = this.observedRuntime.get(id);
+    if (existing) {
+      // Touch insertion order for simple bounded LRU eviction.
+      this.observedRuntime.delete(id);
+      this.observedRuntime.set(id, existing);
+      if (!level || existing.has(level)) return false;
+      existing.add(level);
+      return true;
+    }
+
+    if (this.observedRuntime.size >= MAX_OBSERVED_RUNTIME_MODELS) {
+      const oldest = this.observedRuntime.keys().next().value;
+      if (oldest !== undefined) this.observedRuntime.delete(oldest);
+    }
+    const levels = new Set<string>();
+    if (level) levels.add(level);
+    this.observedRuntime.set(id, levels);
+    return true;
+  }
+
+  /** Deterministic fingerprint of live runtime updates/observations, or `null` on cold start. */
+  observedKey(): string | null {
+    if (this.observedRuntime.size === 0 && this.liveRevision === 0) return null;
+    const entries = [...this.observedRuntime.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([id, levels]) => [id, [...levels].sort()] as const);
+    return JSON.stringify([this.liveRevision, entries]);
+  }
+
   catalog(): ProviderCatalog {
     const config = this.config;
+    let models: ProviderModel[];
     if (!config || config.models.length === 0) {
-      return { models: [{ id: NATIVE_DEFAULT_MODEL, label: this.fallbackModelLabel, isDefault: true }], modes: [] };
+      models = [{ id: NATIVE_DEFAULT_MODEL, label: this.fallbackModelLabel, isDefault: true }];
+    } else {
+      const labelCount = new Map<string, number>();
+      for (const model of config.models) labelCount.set(model.label, (labelCount.get(model.label) ?? 0) + 1);
+      models = config.models.map((model): ProviderModel => {
+        const description = model.description ?? model.provider;
+        const thinkingOptions = model.thinkingLevels.length
+          ? [
+              ...(model.allowThinkingOff === false ? [] : [{ id: "off", label: "Off" }]),
+              ...model.thinkingLevels.map((level) => ({
+                id: level,
+                label: model.thinkingLevelLabels?.[level] ?? level,
+              })),
+            ]
+          : undefined;
+        return {
+          id: model.id,
+          label: (labelCount.get(model.label) ?? 0) > 1 && model.provider ? `${model.label} (${model.provider})` : model.label,
+          ...(description ? { description } : {}),
+          ...(model.contextWindow !== undefined ? { contextWindowMaxTokens: model.contextWindow } : {}),
+          ...(thinkingOptions ? { thinkingOptions } : {}),
+          ...(model.defaultThinkingLevel ? { defaultThinkingOptionId: model.defaultThinkingLevel } : {}),
+          ...(config.model === model.id ? { isDefault: true } : {}),
+        };
+      });
     }
-    const labelCount = new Map<string, number>();
-    for (const model of config.models) labelCount.set(model.label, (labelCount.get(model.label) ?? 0) + 1);
-    const models = config.models.map((model): ProviderModel => {
-      const description = model.description ?? model.provider;
-      const thinkingOptions = model.thinkingLevels.length
-        ? [
-            ...(model.allowThinkingOff === false ? [] : [{ id: "off", label: "Off" }]),
-            ...model.thinkingLevels.map((level) => ({
-              id: level,
-              label: model.thinkingLevelLabels?.[level] ?? level,
-            })),
-          ]
-        : undefined;
-      return {
-        id: model.id,
-        label: (labelCount.get(model.label) ?? 0) > 1 && model.provider ? `${model.label} (${model.provider})` : model.label,
+
+    if (this.observedRuntime.size === 0) return { models, modes: [] };
+
+    for (const [modelId, levels] of this.observedRuntime) {
+      const existingIndex = models.findIndex(
+        (candidate) => candidate.id === modelId || Boolean(candidate.aliases?.includes(modelId)),
+      );
+      if (existingIndex >= 0) {
+        if (levels.size === 0) continue;
+        const existing = models[existingIndex]!;
+        const currentOptions = existing.thinkingOptions ?? [];
+        const missing = [...levels].filter((level) => !currentOptions.some((opt) => opt.id === level));
+        if (missing.length > 0) {
+          models[existingIndex] = {
+            ...existing,
+            thinkingOptions: [
+              ...currentOptions,
+              ...missing.map((level) => ({ id: level, label: formatThinkingOptionLabel(level) })),
+            ],
+          };
+        }
+        continue;
+      }
+
+      const { label, description } = formatObservedModelDisplay(modelId);
+      const thinkingOptions =
+        levels.size > 0
+          ? [...levels].map((level) => ({ id: level, label: formatThinkingOptionLabel(level) }))
+          : undefined;
+      models.push({
+        id: modelId,
+        label,
         ...(description ? { description } : {}),
-        ...(model.contextWindow !== undefined ? { contextWindowMaxTokens: model.contextWindow } : {}),
         ...(thinkingOptions ? { thinkingOptions } : {}),
-        ...(model.defaultThinkingLevel ? { defaultThinkingOptionId: model.defaultThinkingLevel } : {}),
-        ...(config.model === model.id ? { isDefault: true } : {}),
-      };
-    });
+      });
+    }
+
     return { models, modes: [] };
   }
 }
@@ -147,7 +257,7 @@ export class ConfigController {
     if (selection && model) {
       if (model.thinkingLevels.length) {
         const level = selection.thinkingLevel;
-        if (level !== null && model.thinkingLevels.includes(level)) {
+        if (level !== null && level !== "") {
           thinkingOption = level;
         } else if (model.allowThinkingOff !== false) {
           thinkingOption = "off";
@@ -195,7 +305,7 @@ export class ConfigController {
     try {
       const config = await withTimeout((signal) => readConfig(target, signal), this.session.signal, timeoutMs);
       if (this.session.isAborted) return null;
-      this.cache.update(config);
+      this.cache.update(config, { live: true });
       return config;
     } catch { return null; }
   }
@@ -203,6 +313,7 @@ export class ConfigController {
   private adopt(config: HarnessConfig): void {
     this.config = config;
     this.selection = { model: config.model, thinkingLevel: config.thinkingLevel };
+    this.cache.observeRuntime(config.model, config.thinkingLevel);
   }
 
   private isBackendFallback(): boolean {
@@ -234,6 +345,7 @@ export class ConfigController {
     if (this.session.state.outcome === "active" && snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
       const level = snapshot.thinkingLevel === "off" ? null : (snapshot.thinkingLevel ?? null);
       this.selection = { model: snapshot.model ?? null, thinkingLevel: level };
+      this.cache.observeRuntime(this.selection.model, this.selection.thinkingLevel);
       if (this.selection.model || this.selection.thinkingLevel) return this.publish(false, mergedPatch);
     }
     return false;
@@ -262,6 +374,7 @@ export class ConfigController {
     };
     if ((!hasModels || !this.selection) && !next.model && !next.thinkingLevel) return;
     this.selection = next;
+    this.cache.observeRuntime(next.model, next.thinkingLevel);
     this.publish();
   }
 
@@ -328,7 +441,7 @@ export class ConfigController {
       }, session.signal);
       if (session.isAborted) return fail("The conversation was closed", "closed");
       if (result.type === "configured") {
-        this.cache.update(result.config);
+        this.cache.update(result.config, { live: true });
         this.adopt(result.config);
         this.publish(true);
         complete();

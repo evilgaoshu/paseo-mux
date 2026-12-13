@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import type { BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
@@ -23,6 +22,7 @@ import {
 } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { listPiCommands } from "./commands.js";
+import { piCatalogCacheKey, piLaunchArgs, readPiCatalog } from "./models.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
 import { abortPi, configurePi, defaultSocketBases, discoverPiSessionRef, inspectPiInput, piInputReachable, probePiCompanion, procEnvironSocketBases, readPiConfig, steerPiInput, submitPiInput, type PiCompanionProbe } from "./input.js";
 import {
@@ -906,15 +906,8 @@ export const piAdapter: PiAdapter = {
   sessionRoots: ({ home, env }) => [join(piAgentDir({ cwd: home, env, home }), "sessions")],
   resolveSessionFile: async (ref, ctx) =>
     ref.kind === "path" ? ref.value : (await resolvePiSession(ref, ctx))?.path ?? null,
-  launch: {
-    kind: "pi",
-    args: (config: ProviderSessionConfig): string[] => {
-      const args: string[] = [];
-      if (config.model) args.push("--model", config.model);
-      if (config.thinkingOption) args.push("--thinking", config.thinkingOption);
-      return args;
-    },
-  },
+  launch: { kind: "pi", args: piLaunchArgs },
+  readCatalog: (ctx) => readPiCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
   inProcessResetCommand: "/new",
   checkResetInput: async (target, { signal, request }) => {
     if (!isRemotePane(target) && target.ref && (await piInputReachable(target.pid))) {
@@ -975,7 +968,7 @@ export const piAdapter: PiAdapter = {
     }
   },
   cliVersion: { command: "pi", args: ["--version"], verifiedBaseline: "1.8.0" },
-  getCatalogCacheKey: () => undefined,
+  getCatalogCacheKey: (options) => piCatalogCacheKey(options),
   nativeSessionKey: (ref: AgentSessionRef) => ref.kind === "path" ? normalizePiSessionPath(ref.value) ?? ref.value : ref.value,
   async resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }) {
     const { pane, ...pathContext } = context;

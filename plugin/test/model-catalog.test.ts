@@ -11,6 +11,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { buildClaudeCatalog, claudeLaunchArgs, readClaudeCatalog } from "../server/harness/claude/models.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { codexLaunchArgs, parseCodexConfigToml, parseCodexModelsCache, readCodexCatalog } from "../server/harness/codex/models.js";
+import { parsePiLocalCatalog, piCatalogCacheKey, piLaunchArgs, readPiCatalog } from "../server/harness/pi/models.js";
 import { createMuxProvider } from "../server/provider.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { makeFakeAdapter } from "./fake-harness.js";
@@ -424,5 +425,142 @@ describe("Provider catalog discovery, ModelCache formatting, and argv stripping"
         ["--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=xhigh"],
       ),
     ).toEqual(["-c", "sandbox_mode=workspace-write", "--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=xhigh"]);
+  });
+
+  it("discovers local Pi models and thinking levels from models.json, models-store.json, and settings.json", async () => {
+    const parsed = parsePiLocalCatalog({
+      settingsJson: { defaultProvider: "newapi", defaultModel: "deepseek-v4.1-flash", defaultThinkingLevel: "medium" },
+      modelsJson: {
+        providers: {
+          newapi: {
+            models: [
+              {
+                id: "deepseek-v4.1-flash",
+                name: "DeepSeek V4.1 Flash",
+                reasoning: true,
+                contextWindow: 1_000_000,
+              },
+              {
+                id: "plain-chat",
+                name: "Plain Chat",
+                reasoning: false,
+              },
+            ],
+          },
+        },
+      },
+      modelsStoreJson: {
+        deepseek: {
+          models: [
+            {
+              id: "deepseek-flash",
+              name: "DeepSeek V4.1 Flash",
+              provider: "deepseek",
+              reasoning: true,
+              thinkingLevelMap: { minimal: "1", low: "2", medium: "3", high: "4", xhigh: null, max: "5" },
+              contextWindow: 1_000_000,
+            },
+          ],
+        },
+      },
+    });
+    expect(parsed).not.toBeNull();
+    expect(parsed!.model).toBe("newapi/deepseek-v4.1-flash");
+    expect(parsed!.thinkingLevel).toBe("medium");
+    expect(parsed!.models).toEqual([
+      {
+        id: "newapi/deepseek-v4.1-flash",
+        label: "DeepSeek V4.1 Flash",
+        provider: "newapi",
+        thinkingLevels: ["minimal", "low", "medium", "high", "xhigh", "max"],
+        thinkingLevelLabels: { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max" },
+        defaultThinkingLevel: "medium",
+        contextWindow: 1_000_000,
+      },
+      {
+        id: "newapi/plain-chat",
+        label: "Plain Chat",
+        provider: "newapi",
+        thinkingLevels: [],
+      },
+      {
+        id: "deepseek/deepseek-flash",
+        label: "DeepSeek V4.1 Flash",
+        provider: "deepseek",
+        thinkingLevels: ["minimal", "low", "medium", "high", "max"],
+        thinkingLevelLabels: { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max" },
+        defaultThinkingLevel: "medium",
+        contextWindow: 1_000_000,
+      },
+    ]);
+    expect(parsePiLocalCatalog({})).toBeNull();
+    expect(piLaunchArgs({ model: "native-default", thinkingOption: "medium" })).toEqual(["--thinking", "medium"]);
+    expect(piLaunchArgs({ model: "newapi/deepseek-v4.1-flash", thinkingOption: "high" })).toEqual([
+      "--model",
+      "newapi/deepseek-v4.1-flash",
+      "--thinking",
+      "high",
+    ]);
+
+    const tmp = await mkdtemp(join(tmpdir(), "paseo-mux-pi-catalog-"));
+    try {
+      const piDir = join(tmp, ".pi", "agent");
+      await mkdir(piDir, { recursive: true });
+      await writeFile(join(piDir, "settings.json"), JSON.stringify({ defaultThinkingLevel: "medium" }));
+      await writeFile(
+        join(piDir, "models.json"),
+        JSON.stringify({
+          providers: {
+            newapi: { models: [{ id: "deepseek-v4.1-flash", name: "deepseek-v4.1-flash", reasoning: true }] },
+          },
+        }),
+      );
+      const keyBefore = await piCatalogCacheKey({ host: { home: tmp, env: {} } });
+      const catalog = await readPiCatalog({ host: { home: tmp, env: {} } });
+      expect(catalog?.models.map((m) => m.id)).toEqual(["newapi/deepseek-v4.1-flash"]);
+      expect(catalog?.models[0]?.defaultThinkingLevel).toBe("medium");
+
+      await writeFile(join(piDir, "settings.json"), JSON.stringify({ defaultThinkingLevel: "high" }));
+      const keyAfter = await piCatalogCacheKey({ host: { home: tmp, env: {} } });
+      expect(keyAfter).not.toBe(keyBefore);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("merges observed runtime models and thinking levels into ModelCache.catalog() without displacing default", () => {
+    const cache = new ModelCache();
+    expect(cache.observedKey()).toBeNull();
+    expect(cache.observeRuntime("newapi/deepseek-v4.1-flash", "medium")).toBe(true);
+    expect(cache.observeRuntime("newapi/deepseek-v4.1-flash", "medium")).toBe(false);
+    expect(cache.observeRuntime("native-default", "high")).toBe(false);
+    expect(cache.observedKey()).not.toBeNull();
+    expect(cache.catalog()).toEqual({
+      modes: [],
+      models: [
+        { id: "native-default", label: "Configured default", isDefault: true },
+        {
+          id: "newapi/deepseek-v4.1-flash",
+          label: "deepseek-v4.1-flash",
+          description: "newapi",
+          thinkingOptions: [{ id: "medium", label: "Medium" }],
+        },
+      ],
+    });
+
+    // When a model exists in the static catalog without the observed thinking level, the level is appended without duplicating the model.
+    cache.update({
+      model: "newapi/deepseek-v4.1-flash",
+      thinkingLevel: null,
+      models: [{ id: "newapi/deepseek-v4.1-flash", label: "DeepSeek Flash", provider: "newapi", thinkingLevels: [] }],
+    });
+    const merged = cache.catalog();
+    expect(merged.models).toHaveLength(1);
+    expect(merged.models[0]).toMatchObject({
+      id: "newapi/deepseek-v4.1-flash",
+      label: "DeepSeek Flash",
+      isDefault: true,
+      thinkingOptions: [{ id: "medium", label: "Medium" }],
+    });
   });
 });

@@ -75,7 +75,7 @@ Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in an
 
 ### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
 
-Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls once its session is identified (see [below](#mux-or-paseos-built-in-agents) for Codex/Pi/Generic caveats), file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, alongside the active `Live:` model pill.
+Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls once its session is identified (see [below](#mux-or-paseos-built-in-agents) for Codex/Pi/Generic caveats), file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry. The composer also shows a live **Terminal** pill (`tmux` / `herdr-core`) to jump straight to the underlying pane, and surfaces the active session's model and thinking level directly in Paseo's native composer selectors.
 
 ![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](docs/images/showcase-desktop-chat.png)
 

@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
 import {
   useAgent,
   usePaseo,
   useRpc,
   type PluginComposerPillItemProps,
-  type PluginComposerPillPopoverProps,
   type PluginPaseoApi,
 } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
-import { ComposerPill, Icon } from "@getpaseo/plugin/client/ui";
+import { ComposerPill } from "@getpaseo/plugin/client/ui";
 import {
   backendKindSchema,
   backendSupportsTerminalAttach,
@@ -19,21 +17,13 @@ import {
   type BackendKind,
   type ReconnectSkipReason,
 } from "../shared/rpc.js";
-import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { openMuxTerminal, type AttachSpec, type ResolveHome } from "./actions.js";
 import { backendLabel, errorMessage, localTerminalIdOnRemote, OVERVIEW_SCREEN_ID, remoteHostOf } from "./helpers.js";
 import { createCatalogFollower } from "./catalog.js";
 import { focusWorkspaceTerminal } from "./terminal-focus.js";
 import { isForegroundState, useAppForeground } from "./ui/base-hooks.js";
-import { monoFontFamily, SPACE } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
 
-/**
- * Maximum character length for the compact composer model badge label (preserves thinking suffix).
- * Paseo's `ComposerPill` caps pill width at `160px` (`~110px` text box after icon/padding/gap), which fits
- * ~17 characters at `fontSize.sm`; capping here prevents host tail-ellipsis from clipping ` · <thinking>`.
- */
-export const MAX_RUNTIME_MODEL_BADGE_LENGTH = 17;
 /** Minimum interval between background -> foreground catch-up detail refreshes for the same agent. */
 export const AGENT_DETAIL_FOREGROUND_COOLDOWN_MS = 5_000;
 /** Minimum interval between background -> foreground catch-up auto-reconnects for the same agent. */
@@ -42,60 +32,6 @@ export const AUTO_RECONNECT_FOREGROUND_COOLDOWN_MS = 20_000;
 export interface RuntimeModelInfo {
   readonly model?: string | null;
   readonly thinkingOptionId?: string | null;
-}
-
-function splitRuntimeModelParts(runtimeInfo: RuntimeModelInfo | null | undefined): {
-  readonly baseModel: string;
-  readonly suffix: string;
-} | null {
-  const rawModel = runtimeInfo?.model?.trim();
-  if (!rawModel || rawModel === NATIVE_DEFAULT_MODEL) return null;
-  const slash = rawModel.lastIndexOf("/");
-  const shortModel = slash >= 0 ? rawModel.slice(slash + 1) : rawModel;
-  if (!shortModel) return null;
-  const thinking = runtimeInfo?.thinkingOptionId?.trim();
-  if (!thinking || thinking === "off") {
-    return { baseModel: shortModel, suffix: "" };
-  }
-  // Avoid duplicating a thinking suffix already embedded in the model id (e.g. `gemini-4-neon-high`).
-  if (shortModel.toLowerCase().endsWith(`-${thinking.toLowerCase()}`)) {
-    const splitAt = shortModel.length - thinking.length - 1;
-    return { baseModel: shortModel.slice(0, splitAt), suffix: shortModel.slice(splitAt) };
-  }
-  return { baseModel: shortModel, suffix: ` · ${thinking}` };
-}
-
-/** Untruncated model + thinking label used for `ComposerPill.title` (`accessibilityLabel` and tooltip). */
-export function formatRuntimeModelFullLabel(runtimeInfo: RuntimeModelInfo | null | undefined): string | null {
-  const parts = splitRuntimeModelParts(runtimeInfo);
-  return parts ? `${parts.baseModel}${parts.suffix}` : null;
-}
-
-/**
- * Compact model + thinking label for `ComposerPill`. Because `ComposerPill` takes a plain string `label`
- * rendered with single-line tail truncation, string truncation is used for long model names so the thinking
- * effort suffix (` · <effort>` or embedded `-<effort>`) is always preserved.
- */
-export function formatRuntimeModelBadge(
-  runtimeInfo: RuntimeModelInfo | null | undefined,
-  maxLength: number = MAX_RUNTIME_MODEL_BADGE_LENGTH,
-): string | null {
-  const parts = splitRuntimeModelParts(runtimeInfo);
-  if (!parts) return null;
-  const full = `${parts.baseModel}${parts.suffix}`;
-  if (!Number.isFinite(maxLength) || maxLength <= 0 || full.length <= maxLength) {
-    return full;
-  }
-  const budget = maxLength - parts.suffix.length - 1; // Reserve 1 char for "…".
-  if (budget <= 0) {
-    return parts.suffix
-      ? parts.baseModel
-        ? `…${parts.suffix}`
-        : parts.suffix
-      : `${full.slice(0, Math.max(1, maxLength - 1))}…`;
-  }
-  const head = parts.baseModel.slice(0, budget).replace(/[-_.\s]+$/, "") || parts.baseModel.slice(0, budget);
-  return `${head}…${parts.suffix}`;
 }
 
 type UseToastFn = typeof PaseoUi.useToast;
@@ -192,8 +128,8 @@ interface AgentDetailEntry {
   unsubscribe: (() => void) | null;
 }
 
-// Per-agent live detail store shared across `MuxModelPill`, `MuxModelPopover`, and
-// `MuxReconnectPill`. `PluginAgentSnapshot` from `useAgent` omits `runtimeInfo` and `lastError`
+// Per-agent live detail store shared across `MuxTerminalPill` and `MuxReconnectPill`.
+// `PluginAgentSnapshot` from `useAgent` omits `runtimeInfo` and `lastError`
 // in Paseo 0.20/0.21, so live Mux pills fetch only the currently visible agent via
 // `paseo.agents.ref(agentId).refresh()` (deduped across pills, zero `agents.list` scan) whenever
 // `useAgent` delivers a new snapshot for that agent.
@@ -231,30 +167,7 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
   };
 }
 
-/**
- * Resolve whether this live Mux chat can switch models from Paseo (`true`), must switch in the terminal
- * (`false`), or is unknown (`null`, e.g. older server or missing `metadata.mux`).
- */
-export function resolveCanConfigureModel(
-  meta: Pick<MuxBindingMeta, "terminalId" | "canConfigureModel"> | null | undefined,
-): boolean | null {
-  if (!meta) return null;
-  if (remoteHostOf(meta.terminalId) !== null) return false;
-  return meta.canConfigureModel;
-}
-
-/** Footer hint for `MuxModelPopover`, accurate to the session's live model-switching capability. */
-export function formatModelPopoverHint(canConfigureModel: boolean | null | undefined): string {
-  if (canConfigureModel === true) {
-    return "Reported by the live TUI. Use Paseo’s model picker below to change models.";
-  }
-  if (canConfigureModel === false) {
-    return "Reported by the live TUI. Change models in the terminal.";
-  }
-  return "Reported by the live TUI.";
-}
-
-/** Concise terminal pane + host context formatted for `MuxModelPopover` (e.g. `tmux:%0 · local`). */
+/** Concise terminal pane + host context formatted for `MuxTerminalPill` tooltip (e.g. `tmux:%0 · local`). */
 export function formatMuxPaneContext(meta: Pick<MuxBindingMeta, "terminalId">): string {
   const remoteHost = remoteHostOf(meta.terminalId);
   const localId = localTerminalIdOnRemote(meta.terminalId);
@@ -608,166 +521,6 @@ export function MuxTerminalPill({ agentId, workspaceId }: PluginComposerPillItem
   return <MuxTerminalPillActive agentId={agentId} />;
 }
 
-/**
- * Read-only model, thinking, and terminal pane context popover opened from `MuxModelPill`.
- * Displays full details without looking like a picker or disabled menu.
- */
-export function MuxModelPopover({ agentId, theme }: PluginComposerPillPopoverProps) {
-  const detail = useMuxAgentDetail(agentId);
-  const c = theme.colors;
-  const monoFont = monoFontFamily();
-  const model = detail?.runtimeInfo?.model?.trim() || null;
-  const thinking = detail?.runtimeInfo?.thinkingOptionId?.trim() || null;
-  const paneContext = detail?.muxMeta ? formatMuxPaneContext(detail.muxMeta) : null;
-  const modelHint = formatModelPopoverHint(resolveCanConfigureModel(detail?.muxMeta));
-
-  return (
-    <View
-      style={{
-        padding: SPACE.md,
-        gap: SPACE.sm,
-        maxWidth: "100%",
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon name="Cpu" size={14} color={c.foregroundMuted} />
-        <Text
-          accessibilityRole="header"
-          numberOfLines={1}
-          style={{ color: c.foreground, fontSize: 14, fontWeight: "600", flex: 1, minWidth: 0 }}
-        >
-          Live terminal session
-        </Text>
-      </View>
-
-      {model || paneContext ? (
-        <View
-          style={{
-            backgroundColor: c.surface1,
-            borderColor: c.border,
-            borderWidth: 1,
-            borderRadius: 8,
-            paddingHorizontal: SPACE.sm,
-            paddingVertical: SPACE.sm,
-            gap: SPACE.sm,
-          }}
-        >
-          {model ? (
-            <View style={{ gap: 2 }}>
-              <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                Model
-              </Text>
-              <Text
-                selectable
-                style={{ color: c.foreground, fontSize: 12, lineHeight: 17, fontFamily: monoFont }}
-              >
-                {model}
-              </Text>
-            </View>
-          ) : null}
-          {thinking || paneContext ? (
-            <View
-              style={{
-                flexDirection: thinking && paneContext ? "row" : "column",
-                justifyContent: "space-between",
-                gap: SPACE.md,
-                ...(model ? { borderTopWidth: 1, borderTopColor: c.border, paddingTop: SPACE.sm } : {}),
-              }}
-            >
-              {thinking ? (
-                <View style={{ gap: 2, flexShrink: 1 }}>
-                  <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                    Thinking
-                  </Text>
-                  <Text
-                    selectable
-                    style={{ color: c.foreground, fontSize: 12, lineHeight: 17, fontFamily: monoFont }}
-                  >
-                    {thinking}
-                  </Text>
-                </View>
-              ) : null}
-              {paneContext ? (
-                <View style={{ gap: 2, flexShrink: 1, ...(thinking ? { alignItems: "flex-end" } : {}) }}>
-                  <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-                    Pane
-                  </Text>
-                  <Text
-                    selectable
-                    style={{ color: c.foreground, fontSize: 12, lineHeight: 17, fontFamily: monoFont }}
-                  >
-                    {paneContext}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
-      ) : (
-        <Text style={{ color: c.foregroundMuted, fontSize: 13, lineHeight: 18 }}>
-          No active model reported.
-        </Text>
-      )}
-
-      <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-        {modelHint}
-      </Text>
-    </View>
-  );
-}
-
-function MuxModelPillActive({
-  agentId,
-  openPopover,
-}: {
-  agentId: string;
-  openPopover: PluginComposerPillItemProps["openPopover"];
-}) {
-  const detail = useMuxAgentDetail(agentId);
-  const paseo = usePaseo();
-  const foreground = useAppForeground();
-  const provider = detail?.provider ?? null;
-  const rawModel = detail?.runtimeInfo?.model?.trim() || null;
-
-  useEffect(() => {
-    if (!foreground || provider !== "mux-pi" || !rawModel || !paseo?.providers) return;
-    void getCatalogFollower(paseo)({ provider, runtimeInfo: { model: rawModel } });
-  }, [foreground, paseo, provider, rawModel]);
-
-  const handlePress = useCallback(() => {
-    openPopover(MuxModelPopover);
-  }, [openPopover]);
-
-  const LIVE_MODEL_PREFIX = "Live: ";
-  const fullModelLabel = formatRuntimeModelFullLabel(detail?.runtimeInfo);
-  const modelLabel = formatRuntimeModelBadge(
-    detail?.runtimeInfo,
-    Math.max(1, MAX_RUNTIME_MODEL_BADGE_LENGTH - LIVE_MODEL_PREFIX.length),
-  );
-  if (!modelLabel || !fullModelLabel) return null;
-
-  const pillLabel = `${LIVE_MODEL_PREFIX}${modelLabel}`;
-  return (
-    <ComposerPill
-      icon="Cpu"
-      label={pillLabel}
-      title={`Live: ${fullModelLabel}`}
-      onPress={handlePress}
-    />
-  );
-}
-
-/**
- * Read-only composer pill showing the active runtime model and thinking level for live Mux chats.
- * Renders without a dropdown arrow and opens `MuxModelPopover` instead of a disabled menu.
- * Exported as a plain function component (never `React.memo`).
- */
-export function MuxModelPill({ agentId, workspaceId, openPopover }: PluginComposerPillItemProps) {
-  const isLiveMuxAgent = useAgent(agentId, selectIsLiveMuxAgent);
-  if (!agentId || !workspaceId || !isLiveMuxAgent) return null;
-  return <MuxModelPillActive agentId={agentId} openPopover={openPopover} />;
-}
-
 interface ReconnectUiState {
   readonly agentId: string;
   readonly status: "idle" | "reconnecting" | "failed";
@@ -780,6 +533,18 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const reconnectRpc = useRpc(muxChatReconnectRpc);
   const toast = useOptionalToast();
   const foreground = useAppForeground();
+  const provider = detail?.provider ?? null;
+  const rawModel = detail?.runtimeInfo?.model?.trim() || null;
+  const rawThinking = detail?.runtimeInfo?.thinkingOptionId?.trim() || null;
+
+  useEffect(() => {
+    if (!foreground || !provider || !rawModel || !paseo?.providers) return;
+    void getCatalogFollower(paseo)({
+      provider,
+      runtimeInfo: { model: rawModel, thinkingOptionId: rawThinking },
+    });
+  }, [foreground, paseo, provider, rawModel, rawThinking]);
+
   const shouldShow = needsReconnect(detail);
   const [uiState, setUiState] = useState<ReconnectUiState>({
     agentId,

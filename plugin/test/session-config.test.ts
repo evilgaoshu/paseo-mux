@@ -264,3 +264,38 @@ it("answers the request exactly once when the adapter throws or the session clos
   await closed.session.configure("after", { model: "fake/plain" });
   expect(answers(closed.events, "after")).toHaveLength(1);
 });
+
+it("records read-only transcript model and thinking level into shared ModelCache for native composer selectors", async () => {
+  const { session, store, events } = await setup({ withConfig: false, open: false });
+  store.model = "newapi/deepseek-v4.1-flash";
+  store.thinkingLevel = "medium";
+  await session.open(config, "skip");
+  await session.live.reconcile();
+
+  expect(configs(events).at(-1)).toMatchObject({
+    model: "newapi/deepseek-v4.1-flash",
+    thinkingOption: "medium",
+  });
+  expect(session.config.cache.catalog().models).toEqual([
+    { id: "native-default", label: "Configured default", isDefault: true },
+    {
+      id: "newapi/deepseek-v4.1-flash",
+      label: "deepseek-v4.1-flash",
+      description: "newapi",
+      thinkingOptions: [{ id: "medium", label: "Medium" }],
+    },
+  ]);
+
+  // Subsequent terminal switch to a new model and thinking effort also surfaces in the catalog.
+  store.model = "anthropic/claude-opus-4-6";
+  store.thinkingLevel = "high";
+  store.append({ id: "u2", kind: "user", text: "switch" });
+  store.append({ id: "a2", kind: "assistant", text: "switched" });
+  await session.live.reconcile();
+  expect(session.config.cache.catalog().models.find((m) => m.id === "anthropic/claude-opus-4-6")).toEqual({
+    id: "anthropic/claude-opus-4-6",
+    label: "claude-opus-4-6",
+    description: "anthropic",
+    thinkingOptions: [{ id: "high", label: "High" }],
+  });
+});
