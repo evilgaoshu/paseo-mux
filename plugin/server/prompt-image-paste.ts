@@ -7,7 +7,10 @@ import {
 } from "./backend/protocol.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError } from "./backend/types.js";
 import type { InputTarget, PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
+import { createLogger, extractErrorCode } from "./log.js";
 import type { MuxHarnessSession } from "./session.js";
+
+const log = createLogger("prompt");
 
 /**
  * Strict subset of {@link DEFINITE_PRE_WRITE_ERRORS} indicating that `pane.send_text` bracketed paste
@@ -44,7 +47,7 @@ export interface BracketedImageDeliveryParams {
   readonly fallbackText: string;
   readonly followUpText: string;
   readonly withWrittenNotSubmitted: <T>(format: (reason: string) => string, fn: () => Promise<T>) => Promise<T>;
-  readonly fail: (message: string, code?: PromptErrorCode) => void;
+  readonly fail: (message: string, code?: PromptErrorCode, reason?: string, backendErrorCode?: string) => void;
 }
 
 export type BracketedImageDeliveryResult =
@@ -55,6 +58,7 @@ export type BracketedImageDeliveryResult =
       readonly pastedCount: number;
       readonly deliveredLabel: string;
       readonly pastedImages: number;
+      readonly reason?: string;
     };
 
 export async function deliverBracketedImagePrompt(
@@ -77,10 +81,17 @@ export async function deliverBracketedImagePrompt(
     fail,
   } = params;
   const state = session.state;
+  const logCtx = {
+    paneId: activeAgent.pane_id,
+    terminalId: activeAgent.terminal_id,
+    adapter: session.adapter.id,
+    delivery: isSteer ? "steer" : "auto",
+  };
   let pastedCount = 0;
   let deliveredLabel = fallbackText;
   let pastedImages = 0;
   let outcome: PromptDelivery;
+  let reason: string | undefined;
 
   const useSingleLine = pasteMode === "bracketed-line" && savedImagePaths.every((p) => !/\s/.test(p));
   const payloads = useSingleLine ? [savedImagePaths.join(" ")] : savedImagePaths;
@@ -111,6 +122,8 @@ export async function deliverBracketedImagePrompt(
     if (pastedCount === 0) {
       if (pasteAbortedPreWrite) {
         // Abort fired before `pane.send_text` was invoked: nothing was written.
+        reason = "image_paste_aborted_pre_write";
+        log.warn("image_paste_aborted", { ...logCtx, reason, pastedCount: 0, outcome: "rejected" });
         outcome = { type: "rejected", message: "Prompt delivery was aborted before images were pasted" };
       } else if (pasteError instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(pasteError.code)) {
         if (
@@ -120,16 +133,21 @@ export async function deliverBracketedImagePrompt(
         ) {
           // Backend proved zero bytes were written because bracketed/text paste is unsupported:
           // fall back safely to text attachment format.
+          log.info("image_paste_fallback", { ...logCtx, backendErrorCode: pasteError.code, pastedCount: 0 });
           outcome = await session.adapter.submitPrompt(target, fallbackText, ctx);
         } else {
           // Definitely rejected before writing (e.g. `process_changed`, copy-mode/password
           // `agent_not_ready`, `agent_blocked`, `pane_not_found`, `invalid_params`, or
           // aborted/frozen session): do not fall back; report `not_written`.
+          reason = "image_paste_rejected";
+          log.warn("image_paste_rejected", { ...logCtx, backendErrorCode: pasteError.code, pastedCount: 0, outcome: "rejected" });
           outcome = { type: "rejected", message: pasteError.message };
         }
       } else {
         // Transport, timeout, mid-write abort, or unknown error: bytes may already have reached
         // the terminal. Never fall back or resend; report uncertain (`delivery_uncertain`).
+        reason = "image_paste_uncertain";
+        log.warn("image_paste_error", { ...logCtx, backendErrorCode: extractErrorCode(pasteError), pastedCount: 0, outcome: "uncertain" });
         outcome = {
           type: "uncertain",
           message: `Image paste could not be confirmed: ${pasteError instanceof Error ? pasteError.message : String(pasteError)}`,
@@ -137,6 +155,8 @@ export async function deliverBracketedImagePrompt(
       }
     } else {
       // Partial paste already landed in the terminal: never double-submit or report `not_written`.
+      reason = "image_paste_partial";
+      log.warn("image_paste_partial_failed", { ...logCtx, backendErrorCode: extractErrorCode(pasteError), pastedCount, outcome: "uncertain" });
       outcome = {
         type: "uncertain",
         message: `Image paste partially failed after ${pastedCount} attachment(s): ${pasteError instanceof Error ? pasteError.message : String(pasteError)}`,
@@ -175,11 +195,13 @@ export async function deliverBracketedImagePrompt(
           );
           const parsedRead = PaneReadResultSchema.safeParse(rawRead);
           if (!parsedRead.success) {
+            log.warn("image_paste_pre_enter_read_failed", { ...logCtx, reason: "schema_invalid", pastedCount });
             screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
           } else {
             expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
           }
         } catch (error) {
+          log.warn("image_paste_pre_enter_read_failed", { ...logCtx, backendErrorCode: extractErrorCode(error), pastedCount });
           screenReadError = `Could not verify the terminal screen before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
         }
         let preEnterError: string | null = null;
@@ -188,8 +210,10 @@ export async function deliverBracketedImagePrompt(
           preEnterAgent = await session.validateAgent();
         } catch (error) {
           if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
+            log.warn("image_paste_pre_enter_validate_failed", { ...logCtx, reason: error.reason, pastedCount });
             session.freeze(error.title, error.message);
           } else {
+            log.warn("image_paste_pre_enter_validate_failed", { ...logCtx, backendErrorCode: extractErrorCode(error), pastedCount });
             preEnterError = `Could not re-verify the bound agent before submitting images; Enter was not sent: ${error instanceof Error ? error.message : String(error)}`;
           }
         }
@@ -201,13 +225,17 @@ export async function deliverBracketedImagePrompt(
           fail(
             formatImagesPastedFreezeMessage("the bound native agent became unavailable"),
             "written_not_submitted",
+            "image_paste_generation_changed",
           );
         }
         return { kind: "aborted_generation" };
       }
       if (preEnterError !== null) {
+        reason = "image_paste_pre_enter_failed";
         outcome = { type: "written_not_submitted", message: preEnterError };
       } else if (!preEnterAgent || !state.connected || state.outcome !== "active") {
+        reason = "image_paste_pre_enter_failed";
+        log.warn("image_paste_pre_enter_refused", { ...logCtx, reason: "agent_unavailable", pastedCount, outcome: "written_not_submitted" });
         outcome = {
           type: "written_not_submitted",
           message: "The bound native agent became unavailable after images were pasted; Enter was not sent",
@@ -221,11 +249,15 @@ export async function deliverBracketedImagePrompt(
           preEnterAgent.pane_id !== activeAgent.pane_id ||
           preEnterAgent.terminal_id !== activeAgent.terminal_id
         ) {
+          reason = "image_paste_pre_enter_failed";
+          log.warn("image_paste_pre_enter_refused", { ...logCtx, reason: "occupant_changed", pastedCount, outcome: "written_not_submitted" });
           outcome = {
             type: "written_not_submitted",
             message: "The bound agent changed after images were pasted; Enter was not sent",
           };
         } else if (preEnterAgent.agent_status === "blocked") {
+          reason = "image_paste_pre_enter_failed";
+          log.warn("image_paste_pre_enter_refused", { ...logCtx, reason: "agent_blocked", pastedCount, outcome: "written_not_submitted" });
           outcome = {
             type: "written_not_submitted",
             message: "The agent is waiting for approval after images were pasted; Enter was not sent",
@@ -235,6 +267,8 @@ export async function deliverBracketedImagePrompt(
             ? !steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending || preEnterAgent.agent_status !== "working"
             : preEnterAgent.agent_status !== "idle" && preEnterAgent.agent_status !== "done"
         ) {
+          reason = "image_paste_pre_enter_failed";
+          log.warn("image_paste_pre_enter_refused", { ...logCtx, reason: isSteer ? "steer_turn_ended" : "agent_busy", pastedCount, outcome: "written_not_submitted" });
           outcome = {
             type: "written_not_submitted",
             message: isSteer
@@ -245,6 +279,7 @@ export async function deliverBracketedImagePrompt(
           // Submit Enter via `pane.guarded_send_keys` against the screen captured before the checks above,
           // so a screen/process change while they ran (or before the write) fails safely without sending Enter.
           if (screenReadError !== null || expectedScreenHash === null) {
+            reason = "image_paste_pre_enter_failed";
             outcome = {
               type: "written_not_submitted",
               message: screenReadError ?? "Could not verify the terminal screen before submitting images; Enter was not sent",
@@ -265,17 +300,27 @@ export async function deliverBracketedImagePrompt(
               );
               const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
               if (!parsedWrite.success) {
+                reason = "image_paste_enter_uncertain";
+                log.warn("image_paste_guarded_enter_failed", { ...logCtx, reason: "schema_invalid", pastedCount, outcome: "uncertain" });
                 outcome = {
                   type: "uncertain",
                   message: "Images were pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply",
                 };
               } else if (parsedWrite.data.type === "rejected") {
+                const guardedCode = parsedWrite.data.code;
+                reason =
+                  guardedCode === "screen_changed"
+                    ? "image_paste_screen_changed"
+                    : guardedCode === "process_changed"
+                      ? "image_paste_process_changed"
+                      : "image_paste_enter_unavailable";
+                log.warn("image_paste_guarded_enter_rejected", { ...logCtx, guardedCode, pastedCount, outcome: "written_not_submitted" });
                 outcome = {
                   type: "written_not_submitted",
                   message:
-                    parsedWrite.data.code === "screen_changed"
+                    guardedCode === "screen_changed"
                       ? "The terminal screen changed after images were pasted; Enter was not sent"
-                      : parsedWrite.data.code === "process_changed"
+                      : guardedCode === "process_changed"
                         ? "The bound agent changed after images were pasted; Enter was not sent"
                         : `Could not verify the terminal before submitting images; Enter was not sent: ${parsedWrite.data.message}`,
                 };
@@ -283,6 +328,8 @@ export async function deliverBracketedImagePrompt(
                 outcome = { type: "accepted" };
               }
             } catch (error) {
+              reason = "image_paste_enter_uncertain";
+              log.warn("image_paste_guarded_enter_failed", { ...logCtx, backendErrorCode: extractErrorCode(error), pastedCount, outcome: "uncertain" });
               outcome = {
                 type: "uncertain",
                 message: `Images were pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
@@ -294,5 +341,5 @@ export async function deliverBracketedImagePrompt(
     }
   }
 
-  return { kind: "outcome", outcome, pastedCount, deliveredLabel, pastedImages };
+  return { kind: "outcome", outcome, pastedCount, deliveredLabel, pastedImages, ...(reason ? { reason } : {}) };
 }

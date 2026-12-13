@@ -1,5 +1,15 @@
 import type { NativeTurnEnd, PromptErrorCode, TurnEvidence } from "./harness/types.js";
 import type { AgentStatus } from "./backend/protocol.js";
+import { createLogger, type LogFields } from "./log.js";
+import { observability } from "./observability.js";
+
+const log = createLogger("prompt");
+
+export interface TurnTrackerLogMeta {
+  readonly terminalId?: string;
+  readonly adapter?: string;
+  readonly paneId?: () => string | null;
+}
 
 /**
  * TurnTracker: pure turn-lifecycle state machine for one backend session.
@@ -142,6 +152,7 @@ export class TurnTracker {
   private readonly now: () => number;
   private readonly thresholds: TurnTrackerThresholds;
   private readonly onEffect: (effect: TurnEffect) => void;
+  private readonly meta: TurnTrackerLogMeta | undefined;
   private mode: TurnEvidence;
   private readonly modePinned: boolean;
 
@@ -150,13 +161,26 @@ export class TurnTracker {
     mode?: TurnEvidence;
     now?: () => number;
     thresholds?: Partial<TurnTrackerThresholds>;
+    meta?: TurnTrackerLogMeta;
     onEffect: (effect: TurnEffect) => void;
   }) {
     this.now = options.now ?? Date.now;
     this.thresholds = { ...DEFAULT_TURN_THRESHOLDS, ...options.thresholds };
+    this.meta = options.meta;
     this.onEffect = options.onEffect;
     this.mode = options.mode ?? "transcript";
     this.modePinned = options.mode !== undefined;
+  }
+
+  private logFields(extra: LogFields): LogFields {
+    const paneId = this.meta?.paneId?.() ?? undefined;
+    return {
+      ...(paneId ? { paneId } : {}),
+      ...(this.meta?.terminalId ? { terminalId: this.meta.terminalId } : {}),
+      ...(this.meta?.adapter ? { adapter: this.meta.adapter } : {}),
+      mode: this.mode,
+      ...extra,
+    };
   }
 
   /** Wire the adapter's `turnEvidence` into a tracker constructed without a mode; never overrides a pinned mode. */
@@ -272,6 +296,7 @@ export class TurnTracker {
     if (this.phase.kind !== "pending" || this.phase.responseReported) return;
     this.phase.responseReported = true;
     this.phase.uncertainSince = this.now();
+    log.warn("pending_uncertain", this.logFields({ turnId: this.phase.turnId }));
     this.emit({ type: "prompt_uncertain", clientMessageId: this.phase.clientMessageId, turnId: this.phase.turnId, ...(message !== undefined ? { message } : {}) });
   }
 
@@ -293,7 +318,8 @@ export class TurnTracker {
     const idleLongEnough = evidence.nativeIdle && idleStart !== null && now - idleStart >= this.thresholds.uncertainSettleMs;
     if (!evidence.foreignUserEntry && !idleLongEnough) return false;
     const { turnId } = this.phase;
-    this.failUncertainReservation(turnId);
+    const reason = evidence.foreignUserEntry ? "foreign_user_entry" : "idle_settled";
+    this.failUncertainReservation(turnId, reason);
     return true;
   }
 
@@ -306,14 +332,17 @@ export class TurnTracker {
     const { turnId } = this.phase;
     this.phase = { kind: "idle" };
     this.clearInterrupt();
+    log.info("uncertain_reservation_canceled", this.logFields({ turnId }));
     this.emit({ type: "turn", turnId, state: "started" });
     this.emit({ type: "turn", turnId, state: "canceled", error: message });
     return true;
   }
 
-  private failUncertainReservation(turnId: string): void {
+  private failUncertainReservation(turnId: string, reason: "foreign_user_entry" | "idle_settled"): void {
     this.phase = { kind: "idle" };
     this.clearInterrupt();
+    log.warn("uncertain_reservation_failed", this.logFields({ turnId, reason, code: "delivery_uncertain" }));
+    observability.recordDelivery("delivery_uncertain", "uncertain_reservation_expired");
     this.emit({ type: "turn", turnId, state: "started" });
     this.emit({ type: "turn", turnId, state: "failed", error: UNCERTAIN_FAILURE, code: "delivery_uncertain" });
   }
@@ -327,6 +356,7 @@ export class TurnTracker {
       if (this.unknownSince === null) this.unknownSince = now;
       if (now - this.unknownSince > this.thresholds.unknownBindingLossMs) {
         this.unknownSince = null;
+        log.warn("unknown_status_expired", this.logFields({ phase: this.phase.kind, turnId: this.activeTurn ?? undefined }));
         this.bindingLost("The agent status has been unknown for too long; input is disabled");
       }
       return;
@@ -396,6 +426,7 @@ export class TurnTracker {
       if (this.unknownSince === null) this.unknownSince = now;
       if (this.unknownStatusExpired(now)) {
         this.unknownSince = null;
+        log.warn("unknown_status_expired", this.logFields({ phase: this.phase.kind, turnId: this.activeTurn ?? undefined }));
         this.bindingLost(UNKNOWN_TURN_FAILURE);
       }
       return;
@@ -420,7 +451,7 @@ export class TurnTracker {
         // Idle with no state change: keep waiting; only continuous idle for the full window settles it as failed.
         if (this.phase.uncertainIdleSince === null) this.phase.uncertainIdleSince = now;
         if (now - this.phase.uncertainIdleSince >= this.thresholds.uncertainSettleMs) {
-          this.failUncertainReservation(this.phase.turnId);
+          this.failUncertainReservation(this.phase.turnId, "idle_settled");
         }
       }
     } else if (this.phase.kind === "idle" && busy) {
@@ -519,16 +550,19 @@ export class TurnTracker {
     this.disconnectedSince = null;
     this.disconnectReason = null;
     if (this.phase.kind === "active" || this.phase.kind === "ending") {
-      const { turnId } = this.phase;
+      const { turnId, kind } = this.phase;
       this.phase = { kind: "idle" };
+      log.warn("binding_lost_turn_failed", this.logFields({ turnId, phase: kind }));
       this.emit({ type: "turn", turnId, state: "failed", error: message });
     } else if (this.phase.kind === "pending") {
       const { turnId, clientMessageId, responseReported } = this.phase;
       this.phase = { kind: "idle" };
       if (responseReported) {
+        log.warn("binding_lost_turn_failed", this.logFields({ turnId, phase: "pending_uncertain", code: "delivery_uncertain" }));
         this.emit({ type: "turn", turnId, state: "started" });
         this.emit({ type: "turn", turnId, state: "failed", error: message, code: "delivery_uncertain" });
       } else {
+        log.warn("binding_lost_turn_failed", this.logFields({ turnId, phase: "pending", code: pendingFailure?.code ?? "delivery_uncertain" }));
         this.emit({
           type: "prompt_failed",
           clientMessageId,
@@ -616,10 +650,12 @@ export class TurnTracker {
 
   private failDisconnectedTurnIfExpired(now: number, disconnectedSince: number): void {
     if (this.phase.kind !== "active" && this.phase.kind !== "ending") return;
-    if (now - this.giveUpClockStart(disconnectedSince) < this.thresholds.reconnectGiveUpMs) return;
+    const elapsedMs = now - this.giveUpClockStart(disconnectedSince);
+    if (elapsedMs < this.thresholds.reconnectGiveUpMs) return;
     const { turnId } = this.phase;
     this.phase = { kind: "idle" };
     this.clearInterrupt();
+    log.warn("disconnected_turn_expired", this.logFields({ turnId, elapsedMs }));
     this.emit({
       type: "turn", turnId, state: "failed",
       error: "The observer lost the terminal backend and could not reconcile the in-flight turn; the agent may still be running in the terminal",

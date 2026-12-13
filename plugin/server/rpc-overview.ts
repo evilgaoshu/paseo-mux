@@ -652,6 +652,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       }
     }
     const hookStatusComparison = deps.readHookStatusComparison?.() ?? undefined;
+    const hookDecisions = deps.readHookDecisionStats?.() ?? undefined;
     const observability = deps.readObservabilityDiagnostics?.() ?? undefined;
     const diagnostics = buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
@@ -667,6 +668,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       ...(cliVersions ? { cliVersions } : {}),
       ...(Object.keys(agentBaselines).length > 0 ? { agentBaselines } : {}),
       ...(hookStatusComparison ? { hookStatusComparison } : {}),
+      ...(hookDecisions ? { hookDecisions } : {}),
       ...(observability ? { observability } : {}),
       agents,
       home: home(),

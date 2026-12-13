@@ -26,7 +26,19 @@ import {
 } from "./prompt-idempotency.js";
 import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
+import { createLogger, extractErrorCode } from "./log.js";
+import { observability, type DeliveryOutcome } from "./observability.js";
 import type { MuxHarnessSession } from "./session.js";
+
+const log = createLogger("prompt");
+
+export interface EmitPromptResultMeta {
+  readonly reason?: string;
+  readonly delivery?: string;
+  readonly pastedCount?: number;
+  readonly backendErrorCode?: string;
+  readonly outcomeOverride?: DeliveryOutcome;
+}
 
 /** Where a delivery attempt got to, so a failure that escapes it can be classified honestly. */
 interface DeliveryProgress {
@@ -49,13 +61,34 @@ export interface PromptExpectation {
 /** Only server errors proven to occur before input submission are definite rejection. */
 export function classifyPromptDelivery(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
   if (error !== undefined) {
-    return error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code)
+    const backendErrorCode = extractErrorCode(error);
+    const definite = error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code);
+    log.warn("classify_delivery_error", {
+      terminalId: expect.terminalId,
+      backendErrorCode,
+      outcome: definite ? "rejected" : "uncertain",
+    });
+    return definite
       ? { type: "rejected", message: error.message }
       : { type: "uncertain", message: error instanceof Error ? error.message : String(error) };
   }
   const parsed = AgentPromptedResultSchema.safeParse(result);
-  if (!parsed.success || parsed.data.agent.terminal_id !== expect.terminalId || !expect.accepts(parsed.data.agent.agent) ||
-      (expect.sessionRef !== null && !sameRef(sessionRefOf(parsed.data.agent), expect.sessionRef))) {
+  let mismatchReason: "schema_invalid" | "terminal_mismatch" | "agent_kind_mismatch" | "session_ref_mismatch" | null = null;
+  if (!parsed.success) {
+    mismatchReason = "schema_invalid";
+  } else if (parsed.data.agent.terminal_id !== expect.terminalId) {
+    mismatchReason = "terminal_mismatch";
+  } else if (!expect.accepts(parsed.data.agent.agent)) {
+    mismatchReason = "agent_kind_mismatch";
+  } else if (expect.sessionRef !== null && !sameRef(sessionRefOf(parsed.data.agent), expect.sessionRef)) {
+    mismatchReason = "session_ref_mismatch";
+  }
+  if (mismatchReason !== null) {
+    log.warn("classify_delivery_mismatch", {
+      terminalId: expect.terminalId,
+      reason: mismatchReason,
+      outcome: "uncertain",
+    });
     return { type: "uncertain", message: "The prompt response did not confirm the bound native agent" };
   }
   return { type: "accepted" };
@@ -71,10 +104,22 @@ export class PromptController {
    * (managed via `withWrittenNotSubmitted`'s `try / finally`).
    */
   private writtenNotSubmittedFormat: ((reason: string) => string) | null = null;
+  /** Scoped observability metadata passed synchronously through `TurnTracker` effects into `emitResult`. */
+  private pendingResultMeta: EmitPromptResultMeta | null = null;
 
   constructor(private readonly session: MuxHarnessSession, options?: { maxResultCache?: number }) {
     this.idempotency = new PromptIdempotencyStore(session, options?.maxResultCache);
     this.interrupts = new PromptInterruptController(session);
+  }
+
+  private withResultMeta<T>(meta: EmitPromptResultMeta, fn: () => T): T {
+    const previous = this.pendingResultMeta;
+    this.pendingResultMeta = meta;
+    try {
+      return fn();
+    } finally {
+      this.pendingResultMeta = previous;
+    }
   }
 
   /**
@@ -117,12 +162,69 @@ export class PromptController {
     const key = dedupKey(prompt.clientMessageId);
     const duplicate = key !== null ? this.idempotency.replayDuplicate(key, prompt.clientMessageId) : null;
     if (duplicate) return duplicate;
-    this.emitResult(prompt.clientMessageId, { type: "failed", error: { message, code: "delivery_uncertain" } });
+    this.emitResult(
+      prompt.clientMessageId,
+      { type: "failed", error: { message, code: "delivery_uncertain" } },
+      { reason: "dispatch_failed", delivery: prompt.delivery },
+    );
     return Promise.resolve();
   }
 
   /** Single choke point for all session-level `session.prompt_result` emissions (recording, waiter wakeup, emit). */
-  emitResult(clientMessageId: string, result: PromptResult): void {
+  emitResult(clientMessageId: string, result: PromptResult, meta?: EmitPromptResultMeta): void {
+    const effectiveMeta = meta ?? this.pendingResultMeta ?? undefined;
+    if (!this.session.isAborted) {
+      const paneId = this.session.state.paneId ?? undefined;
+      const terminalId = this.session.state.binding.terminalId || undefined;
+      const adapter = this.session.adapter.id;
+      const delivery = effectiveMeta?.delivery ?? (result.type === "steer" ? "steer" : "auto");
+      const pastedCount = effectiveMeta?.pastedCount;
+      const backendErrorCode = effectiveMeta?.backendErrorCode;
+
+      if (result.type === "failed") {
+        const code: DeliveryOutcome =
+          result.error.code === "not_written" ||
+          result.error.code === "written_not_submitted" ||
+          result.error.code === "delivery_uncertain"
+            ? result.error.code
+            : "delivery_uncertain";
+        const reason = effectiveMeta?.reason ?? (this.writtenNotSubmittedFormat ? "binding_lost_post_paste" : code);
+        observability.recordDelivery(code, reason);
+        log.warn("delivery_failed", {
+          paneId,
+          terminalId,
+          adapter,
+          delivery,
+          code,
+          reason,
+          ...(backendErrorCode ? { backendErrorCode } : {}),
+          ...(pastedCount !== undefined && pastedCount > 0 ? { pastedCount } : {}),
+        });
+      } else if (effectiveMeta?.outcomeOverride === "delivery_uncertain") {
+        const reason = effectiveMeta.reason ?? "adapter_uncertain";
+        observability.recordDelivery("delivery_uncertain", reason);
+        log.warn("delivery_uncertain", {
+          paneId,
+          terminalId,
+          adapter,
+          delivery,
+          code: "delivery_uncertain",
+          reason,
+          ...(backendErrorCode ? { backendErrorCode } : {}),
+          ...(pastedCount !== undefined && pastedCount > 0 ? { pastedCount } : {}),
+        });
+      } else if (result.type === "turn" || result.type === "steer") {
+        observability.recordDelivery("accepted");
+        log.info("delivery_accepted", {
+          paneId,
+          terminalId,
+          adapter,
+          delivery,
+          outcome: result.type,
+          ...(pastedCount !== undefined && pastedCount > 0 ? { pastedCount } : {}),
+        });
+      }
+    }
     this.idempotency.emitResult(clientMessageId, result);
   }
 
@@ -131,6 +233,7 @@ export class PromptController {
     this.idempotency.clear();
     this.inFlight = null;
     this.writtenNotSubmittedFormat = null;
+    this.pendingResultMeta = null;
     this.interrupts.cancelWatch();
   }
 
@@ -156,8 +259,15 @@ export class PromptController {
       // no in-flight entry, so whether it already got a result cannot be told; it gets this one too.)
       if (!session.isAborted && (entry === null || !entry.settled)) {
         const message = error instanceof Error ? error.message : String(error);
-        this.emitResult(prompt.clientMessageId, { type: "failed",
-          error: { message, code: progress.deliveryStarted ? "delivery_uncertain" : "not_written" } });
+        this.emitResult(
+          prompt.clientMessageId,
+          { type: "failed", error: { message, code: progress.deliveryStarted ? "delivery_uncertain" : "not_written" } },
+          {
+            reason: progress.deliveryStarted ? "prompt_catch_post_write" : "prompt_catch_pre_write",
+            delivery: prompt.delivery,
+            backendErrorCode: extractErrorCode(error),
+          },
+        );
       }
     } finally {
       if (key !== null && entry !== null) {
@@ -176,28 +286,37 @@ export class PromptController {
     const session = this.session;
     const state = session.state;
     if (session.isAborted) return;
-    const fail = (message: string, code: PromptErrorCode = "not_written") =>
-      this.emitResult(prompt.clientMessageId, { type: "failed", error: { message, code } });
+    const fail = (message: string, code: PromptErrorCode = "not_written", reason?: string, backendErrorCode?: string) =>
+      this.emitResult(
+        prompt.clientMessageId,
+        { type: "failed", error: { message, code } },
+        {
+          delivery: prompt.delivery,
+          ...(reason ? { reason } : {}),
+          ...(backendErrorCode ? { backendErrorCode } : {}),
+        },
+      );
     if (state.outcome !== "active") {
       return fail(session.adapter.binding === "pane"
           ? "This pane conversation is read-only. Open the current agent from the Mux screen to continue in a new chat."
           : state.binding.sessionRef === null
             ? "This conversation is read-only because no native session reference was reported for this agent. Install or reload the agent's session hook, then open a new chat from the Mux screen."
-            : "This conversation is read-only; import the current native session separately to continue");
+            : "This conversation is read-only; import the current native session separately to continue",
+        "not_written", "session_readonly");
     }
-    if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled");
+    if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled", "not_written", "session_disconnected");
     if (prompt.delivery !== "auto" && prompt.delivery !== "steer") {
-      return fail("Only auto and steer delivery prompts are supported");
+      return fail("Only auto and steer delivery prompts are supported", "not_written", "unsupported_delivery");
     }
     const isSteer = prompt.delivery === "steer";
     if (isSteer) {
-      if (!session.adapter.supportsSteer) return fail("Mid-turn steering is not supported for this agent");
-      if (state.admitting) return fail("Another message is already being delivered");
+      if (!session.adapter.supportsSteer) return fail("Mid-turn steering is not supported for this agent", "not_written", "steer_unsupported");
+      if (state.admitting) return fail("Another message is already being delivered", "not_written", "already_admitting");
       if (!state.tracker.activeTurn || state.tracker.isPending) {
-        return fail("No active turn is running to steer");
+        return fail("No active turn is running to steer", "not_written", "steer_no_active_turn");
       }
     } else if (state.admitting || state.tracker.activeTurn) {
-      return fail("Agent is already working");
+      return fail("Agent is already working", "not_written", "agent_busy");
     }
     const imageParts: ImageAttachmentInput[] = [];
     const uploadedPaths: string[] = [];
@@ -205,7 +324,7 @@ export class PromptController {
     if (prompt.input.type === "command") {
       const cmdName = prompt.input.name.trim().replace(/^\/+/, "");
       if (!cmdName || /[\s\r\n\0]/.test(cmdName)) {
-        return fail("Invalid slash command name");
+        return fail("Invalid slash command name", "not_written", "invalid_command");
       }
       const cmdArgs = prompt.input.arguments.trim();
       rawText = cmdArgs ? `/${cmdName} ${cmdArgs}` : `/${cmdName}`;
@@ -221,7 +340,7 @@ export class PromptController {
             try {
               assertSafeAttachmentPath(part.path);
             } catch (error) {
-              return fail(error instanceof Error ? error.message : String(error), "not_written");
+              return fail(error instanceof Error ? error.message : String(error), "not_written", "unsafe_attachment_path");
             }
             const trimmed = part.path.trim();
             if (trimmed) uploadedPaths.push(trimmed);
@@ -231,25 +350,25 @@ export class PromptController {
           if (rendered !== null) {
             textParts.push(rendered);
           } else {
-            return fail(`Unsupported prompt content part type: ${String((part as { type?: unknown } | null | undefined)?.type ?? "unknown")}`);
+            return fail(`Unsupported prompt content part type: ${String((part as { type?: unknown } | null | undefined)?.type ?? "unknown")}`, "not_written", "unsupported_content_part");
           }
         }
       }
       rawText = textParts.join("\n");
     } else {
-      return fail("Only message and command prompts are supported");
+      return fail("Only message and command prompts are supported", "not_written", "unsupported_input_type");
     }
     const hasAttachments = imageParts.length > 0 || uploadedPaths.length > 0;
-    if (!rawText.trim() && !hasAttachments) return fail("Prompt cannot be empty");
+    if (!rawText.trim() && !hasAttachments) return fail("Prompt cannot be empty", "not_written", "empty_prompt");
     // One gate for every adapter and backend: a non-whitespace C0/DEL byte (Ctrl+C, Ctrl+D, Esc, ...) must never reach a
     // terminal, whichever path delivers the text (adapter guard, backend `agent.prompt`, or a paste). Uploaded paths are
     // inlined into the text, so they are checked too.
     const controlChar = findDisallowedControlChar([rawText, ...uploadedPaths].join("\n"));
     if (controlChar !== null) {
-      return fail(formatLexicalRejection(session.adapter.label, { kind: "control_char", codePoint: controlChar }));
+      return fail(formatLexicalRejection(session.adapter.label, { kind: "control_char", codePoint: controlChar }), "not_written", "control_char");
     }
     if (hasAttachments && isRemoteTarget([state.binding.terminalId, state.paneId])) {
-      return fail("Local image and file attachments cannot be sent to a remote terminal pane");
+      return fail("Local image and file attachments cannot be sent to a remote terminal pane", "not_written", "remote_attachments_unsupported");
     }
     const steerTurnId = isSteer ? state.tracker.activeTurn : null;
     // Only track `this.inFlight` once entering the `state.admitting = true` critical section so
@@ -273,7 +392,7 @@ export class PromptController {
       rawText: string;
       hasAttachments: boolean;
     },
-    fail: (message: string, code?: PromptErrorCode) => void,
+    fail: (message: string, code?: PromptErrorCode, reason?: string, backendErrorCode?: string) => void,
     progress: DeliveryProgress,
   ): Promise<void> {
     const session = this.session;
@@ -287,67 +406,73 @@ export class PromptController {
     try {
       const agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected) {
-        if (!session.isAborted) fail("The bound native agent is unavailable; input was not sent");
+        if (!session.isAborted) fail("The bound native agent is unavailable; input was not sent", "not_written", "agent_unavailable");
         return;
       }
       if (hasAttachments && isRemoteTarget([agent.terminal_id, agent.pane_id])) {
-        return fail("Local image and file attachments cannot be sent to a remote terminal pane");
+        return fail("Local image and file attachments cannot be sent to a remote terminal pane", "not_written", "remote_attachments_unsupported");
       }
       await session.live.readTranscript();
       if (!session.current(generation) || !state.connected) {
-        if (!session.isAborted) fail("The conversation changed before delivery; input was not sent");
+        if (!session.isAborted) fail("The conversation changed before delivery; input was not sent", "not_written", "conversation_changed");
         return;
       }
       const snapshot = state.snapshot;
       // An unreadable transcript cannot confirm delivery or turn state; say why instead of "unknown turn".
       if (session.adapter.turnEvidence === "transcript" && snapshot?.unreadable) {
-        return fail(unreadableTranscriptPromptError(snapshot.unreadable, session.adapter.label));
+        return fail(
+          unreadableTranscriptPromptError(snapshot.unreadable, session.adapter.label),
+          "not_written",
+          snapshot.unreadable === "oversized" ? "transcript_oversized" : "transcript_unsafe",
+        );
       }
       const baselineUserIds = new Set(snapshot?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
-          return fail("The active turn ended before steering could be delivered");
+          return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
         }
         if (agent.agent_status === "blocked") {
-          return fail("The agent is waiting for approval; respond to the permission prompt instead of steering");
+          return fail("The agent is waiting for approval; respond to the permission prompt instead of steering", "not_written", "steer_agent_blocked");
         }
         if (agent.agent_status !== "working") {
-          return fail("The agent is not currently working; send a normal message instead");
+          return fail("The agent is not currently working; send a normal message instead", "not_written", "steer_agent_not_working");
         }
       } else {
         if (agent.agent_status === "blocked") {
-          return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.");
+          return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
         }
         // Status evidence: the pane's screen is not a native turn state, so only the backend's own idle/done gates input.
         const nativeBusy = session.adapter.turnEvidence === "transcript" && snapshot !== null && snapshot.turnState !== "idle";
         if (state.tracker.activeTurn || (agent.agent_status !== "idle" && agent.agent_status !== "done") || nativeBusy) {
-          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal");
+          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
         }
       }
       const occupant = state.binding.occupant;
       const ref = state.binding.sessionRef;
       let activeAgent = agent;
       let processInfo = state.process;
-      if (!occupant || !processInfo || (session.adapter.binding === "native-ref" && !session.lazySessionRef && !ref)) return fail("The native process identity could not be validated");
+      if (!occupant || !processInfo || (session.adapter.binding === "native-ref" && !session.lazySessionRef && !ref)) {
+        return fail("The native process identity could not be validated", "not_written", "identity_unvalidated");
+      }
       let savedImagePaths: string[] = [];
       if (imageParts.length > 0) {
         try {
           savedImagePaths = await savePromptImages(imageParts);
         } catch (error) {
-          return fail(error instanceof Error ? error.message : String(error));
+          return fail(error instanceof Error ? error.message : String(error), "not_written", "image_save_failed", extractErrorCode(error));
         }
         if (!session.current(generation) || !state.connected) {
-          if (!session.isAborted) fail("The conversation changed before delivery; input was not sent");
+          if (!session.isAborted) fail("The conversation changed before delivery; input was not sent", "not_written", "conversation_changed");
           return;
         }
         // Writing up to 80 MiB of attachments to disk takes noticeable time; re-verify occupant and status before sending.
         const postSaveAgent = await session.validateAgent();
         if (!session.current(generation) || !postSaveAgent || !state.connected || state.outcome !== "active") {
-          if (!session.isAborted) fail("The bound native agent became unavailable while preparing attachments; input was not sent");
+          if (!session.isAborted) fail("The bound native agent became unavailable while preparing attachments; input was not sent", "not_written", "agent_unavailable");
           return;
         }
         if (isRemoteTarget([postSaveAgent.terminal_id, postSaveAgent.pane_id])) {
-          return fail("Local image and file attachments cannot be sent to a remote terminal pane");
+          return fail("Local image and file attachments cannot be sent to a remote terminal pane", "not_written", "remote_attachments_unsupported");
         }
         const postSaveOccupant = state.binding.occupant;
         const postSaveProcess = state.process;
@@ -357,24 +482,24 @@ export class PromptController {
           postSaveOccupant.pid !== occupant.pid ||
           postSaveOccupant.instanceId !== occupant.instanceId
         ) {
-          return fail("The bound agent changed while preparing attachments; input was not sent");
+          return fail("The bound agent changed while preparing attachments; input was not sent", "not_written", "occupant_changed");
         }
         if (isSteer) {
           if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
-            return fail("The active turn ended before steering could be delivered");
+            return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
           }
           if (postSaveAgent.agent_status === "blocked") {
-            return fail("The agent is waiting for approval; respond to the permission prompt instead of steering");
+            return fail("The agent is waiting for approval; respond to the permission prompt instead of steering", "not_written", "steer_agent_blocked");
           }
           if (postSaveAgent.agent_status !== "working") {
-            return fail("The agent is not currently working; send a normal message instead");
+            return fail("The agent is not currently working; send a normal message instead", "not_written", "steer_agent_not_working");
           }
         } else {
           if (postSaveAgent.agent_status === "blocked") {
-            return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.");
+            return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
           }
           if (state.tracker.activeTurn || (postSaveAgent.agent_status !== "idle" && postSaveAgent.agent_status !== "done")) {
-            return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal");
+            return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
           }
         }
         activeAgent = postSaveAgent;
@@ -407,19 +532,19 @@ export class PromptController {
         ? await session.adapter.checkPromptInput(target, followUpText, ctx)
         : null;
       if (!session.current(generation) || !state.connected || state.outcome !== "active") {
-        if (!session.isAborted) fail("The conversation changed before delivery; input was not sent", "not_written");
+        if (!session.isAborted) fail("The conversation changed before delivery; input was not sent", "not_written", "conversation_changed");
         return;
       }
       if (preCheck) {
-        return fail(preCheck.message, "not_written");
+        return fail(preCheck.message, "not_written", "pre_send_check_rejected");
       }
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
-          return fail("The active turn ended before steering could be delivered", "not_written");
+          return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
         }
       } else {
         if (state.tracker.activeTurn) {
-          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written");
+          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
         }
         state.pending = { clientMessageId: prompt.clientMessageId, text: fallbackText,
           previousUserIds: baselineUserIds };
@@ -432,6 +557,7 @@ export class PromptController {
       }
 
       let outcome: PromptDelivery;
+      let deliveryReason: string | undefined;
       progress.deliveryStarted = true;
       if (bracketedPasteMode !== null) {
         const delivery = await deliverBracketedImagePrompt({
@@ -451,7 +577,7 @@ export class PromptController {
           fail,
         });
         if (delivery.kind === "aborted_generation") return;
-        ({ outcome, pastedCount, deliveredLabel, pastedImages } = delivery);
+        ({ outcome, pastedCount, deliveredLabel, pastedImages, reason: deliveryReason } = delivery);
       } else {
         outcome = await session.adapter.submitPrompt(target, fallbackText, ctx);
       }
@@ -459,18 +585,23 @@ export class PromptController {
         if (!session.current(generation)) {
           if (!session.isAborted) {
             if (outcome.type === "rejected" && pastedCount === 0) {
-              fail(outcome.message, "not_written");
+              fail(outcome.message, "not_written", deliveryReason ?? "adapter_rejected");
             } else if (outcome.type === "written_not_submitted" || (outcome.type === "rejected" && pastedCount > 0)) {
               const message = outcome.type === "rejected"
                 ? `Images were pasted into the terminal, but the follow-up message was not submitted: ${outcome.message}. Submit or clear it in the terminal.`
                 : outcome.message;
-              fail(message, "written_not_submitted");
+              fail(
+                message,
+                "written_not_submitted",
+                deliveryReason ?? (outcome.type === "rejected" ? "image_paste_followup_rejected" : "adapter_written_not_submitted"),
+              );
             } else {
               fail(
                 outcome.type === "uncertain"
                   ? `Steer delivery could not be confirmed: ${outcome.message}`
                   : "The conversation changed while steering was being delivered",
                 "delivery_uncertain",
+                outcome.type === "uncertain" ? (deliveryReason ?? "adapter_uncertain") : "conversation_changed",
               );
             }
           }
@@ -488,16 +619,25 @@ export class PromptController {
           });
           if (state.pendingSteers.length > 16) state.pendingSteers.splice(0, state.pendingSteers.length - 16);
           session.publishPendingSteers();
-          this.emitResult(prompt.clientMessageId, { type: "steer", turnId: steerTurnId! });
+          this.emitResult(prompt.clientMessageId, { type: "steer", turnId: steerTurnId! }, { delivery: "steer", pastedCount });
           void session.live.reconcile();
         } else if (outcome.type === "uncertain") {
-          fail(`Steer delivery could not be confirmed: ${outcome.message}`, "delivery_uncertain");
+          fail(`Steer delivery could not be confirmed: ${outcome.message}`, "delivery_uncertain", deliveryReason ?? "adapter_uncertain");
         } else {
           const postPaste = outcome.type === "written_not_submitted" || pastedCount > 0;
           const message = outcome.type === "rejected" && pastedCount > 0
             ? `Images were pasted into the terminal, but the follow-up message was not submitted: ${outcome.message}. Submit or clear it in the terminal.`
             : outcome.message;
-          fail(message, postPaste ? "written_not_submitted" : "not_written");
+          fail(
+            message,
+            postPaste ? "written_not_submitted" : "not_written",
+            deliveryReason ??
+              (outcome.type === "rejected" && pastedCount > 0
+                ? "image_paste_followup_rejected"
+                : outcome.type === "written_not_submitted"
+                  ? "adapter_written_not_submitted"
+                  : "adapter_rejected"),
+          );
         }
         return;
       }
@@ -511,23 +651,50 @@ export class PromptController {
         const message = outcome.type === "rejected" && pastedCount > 0
           ? `Images were pasted into the terminal, but the follow-up message was not submitted: ${outcome.message}. Submit or clear it in the terminal.`
           : outcome.message;
-        state.tracker.rejectPending(message, { startTerminalTurn: false, code });
+        const reason =
+          deliveryReason ??
+          (outcome.type === "rejected" && pastedCount > 0
+            ? "image_paste_followup_rejected"
+            : outcome.type === "written_not_submitted"
+              ? "adapter_written_not_submitted"
+              : "adapter_rejected");
+        this.withResultMeta({ reason, delivery: "auto", pastedCount }, () =>
+          state.tracker.rejectPending(message, { startTerminalTurn: false, code }),
+        );
         state.workingSeen = false;
         state.pending = null;
         await session.live.reconcile();
       } else {
-        if (outcome.type === "uncertain") state.tracker.pendingUncertain(outcome.message);
-        else state.tracker.acceptPending();
+        if (outcome.type === "uncertain") {
+          this.withResultMeta(
+            { outcomeOverride: "delivery_uncertain", reason: deliveryReason ?? "adapter_uncertain", delivery: "auto", pastedCount },
+            () => state.tracker.pendingUncertain(outcome.message),
+          );
+        } else {
+          this.withResultMeta({ delivery: "auto", pastedCount }, () => state.tracker.acceptPending());
+        }
         void session.live.reconcile();
       }
     } catch (error) {
       if (session.isAborted) return;
+      const errCode = extractErrorCode(error);
       if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
         session.freeze(error.title, error.message);
       }
       const message = error instanceof Error ? error.message : String(error);
-      if (reserved) state.tracker.pendingUncertain(message);
-      else fail(message, progress.deliveryStarted ? "delivery_uncertain" : "not_written");
+      if (reserved) {
+        this.withResultMeta(
+          { outcomeOverride: "delivery_uncertain", reason: "admit_catch_uncertain", delivery: prompt.delivery, backendErrorCode: errCode, pastedCount },
+          () => state.tracker.pendingUncertain(message),
+        );
+      } else {
+        fail(
+          message,
+          progress.deliveryStarted ? "delivery_uncertain" : "not_written",
+          progress.deliveryStarted ? "admit_catch_post_write" : "admit_catch_pre_write",
+          errCode,
+        );
+      }
     } finally {
       state.admitting = false;
     }

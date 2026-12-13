@@ -543,6 +543,7 @@ export async function resolveTuiApproval(
     kind: "tool",
     outcome: decision.type === "allow" ? "approved" : "denied",
     source: "paseo",
+    transport: "screen",
     ...(optionLabel ? { optionLabel } : {}),
     ...(optionScope ? { optionScope } : {}),
     ...(note ? { note } : {}),

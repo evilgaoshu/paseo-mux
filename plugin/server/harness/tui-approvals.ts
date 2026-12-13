@@ -333,6 +333,7 @@ export function createTuiApprovalSupport(
           toolName: options.label,
           title: dialog.title,
           allowScope: effectiveScope,
+          transport: "screen",
           ...(effectiveReason ? { reason: effectiveReason } : {}),
           ...(effectiveDetail ? { detail: effectiveDetail } : {}),
           ...(overviewSummarySource ? { overviewSummarySource } : {}),

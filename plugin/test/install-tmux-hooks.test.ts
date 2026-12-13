@@ -5,6 +5,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  AGY_HOOK_TIMEOUT_SEC,
   buildShellHookScript,
   CLAUDE_PERMISSION_DECISION_MIN_VERSION,
   CLAUDE_PERMISSION_DECISION_TIMEOUT_SEC,
@@ -16,6 +17,7 @@ import {
   main as runInstallTmuxHooks,
   parseClaudeSemver,
   selectClaudeHookEvents,
+  upsertAgyHookConfig,
   upsertClaudeLikeHookConfig,
 } from "../scripts/install-tmux-hooks.mjs";
 import {
@@ -955,5 +957,219 @@ describe("socket path parity between Python hook script and resolveHookSocketPat
     });
     expect(tooLongRes).toEqual({ stdout: "", stderr: "", code: 0 });
     expect(await listPermFiles(evTooLong)).toHaveLength(1);
+  });
+});
+
+describe("agy hooks schema migration and agy/codex Phase 0 guards", () => {
+  it("writes valid agy SessionStart/PreInvocation schema, migrates legacy format idempotently, preserves foreign hooks/mode, refuses symlinks, and uninstalls both formats", async () => {
+    const fakeHome = join(dir, "agy-home");
+    const agyDir = join(fakeHome, ".gemini", "config");
+    await mkdir(agyDir, { recursive: true });
+    const hooksJsonPath = join(agyDir, "hooks.json");
+    const hookFile = join(agyDir, "hooks", HOOK_SCRIPT_NAME);
+
+    // Seed legacy broken agy format alongside a foreign user hook, with 0600 permissions
+    const legacyConfig = {
+      "user-custom-hook": {
+        SessionStart: [{ type: "command", command: "/usr/local/bin/user-agy.sh", timeout: 10 }],
+      },
+      "paseo-mux-tmux": {
+        event: "PreInvocation",
+        command: hookFile,
+      },
+    };
+    await writeFile(hooksJsonPath, `${JSON.stringify(legacyConfig, null, 2)}\n`, { mode: 0o600 });
+    await chmod(hooksJsonPath, 0o600);
+
+    // Re-install replaces legacy format with valid agy flat handler arrays
+    expect(runInstallTmuxHooks(["--optional"], {}, fakeHome, { claudeVersion: null })).toBe(0);
+    expect((await stat(hooksJsonPath)).mode & 0o777).toBe(0o600);
+    const migrated = JSON.parse(await readFile(hooksJsonPath, "utf8")) as Record<string, unknown>;
+    expect(migrated["user-custom-hook"]).toEqual(legacyConfig["user-custom-hook"]);
+    expect(migrated["paseo-mux-tmux"]).toEqual({
+      SessionStart: [{ type: "command", command: hookFile, timeout: AGY_HOOK_TIMEOUT_SEC }],
+      PreInvocation: [{ type: "command", command: hookFile, timeout: AGY_HOOK_TIMEOUT_SEC }],
+    });
+    expect(AGY_HOOK_TIMEOUT_SEC).toBe(5);
+
+    // Strictly idempotent on re-run
+    expect(upsertAgyHookConfig(hooksJsonPath, hookFile, false)).toBe("unchanged");
+    // Dry-run on legacy format reports updated without touching disk
+    const dryPath = join(dir, "agy-dry-hooks.json");
+    await writeFile(dryPath, `${JSON.stringify({ "paseo-mux-tmux": { event: "PreInvocation", command: hookFile } })}\n`);
+    expect(upsertAgyHookConfig(dryPath, hookFile, true)).toBe("updated");
+    expect(JSON.parse(await readFile(dryPath, "utf8"))).toEqual({
+      "paseo-mux-tmux": { event: "PreInvocation", command: hookFile },
+    });
+
+    // Symlinked hooks.json is refused
+    const symlinkReal = join(dir, "real-agy-hooks.json");
+    const symlinkPath = join(dir, "link-agy-hooks.json");
+    await writeFile(symlinkReal, "{}\n");
+    await symlink(symlinkReal, symlinkPath);
+    expect(upsertAgyHookConfig(symlinkPath, hookFile, false)).toBe("skipped-symlink");
+    expect(await readFile(symlinkReal, "utf8")).toBe("{}\n");
+
+    // Uninstall removes migrated format while preserving foreign hook and file mode
+    expect(runInstallTmuxHooks(["--uninstall"], {}, fakeHome)).toBe(0);
+    expect((await stat(hooksJsonPath)).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(await readFile(hooksJsonPath, "utf8"))).toEqual({
+      "user-custom-hook": legacyConfig["user-custom-hook"],
+    });
+    expect(existsSync(hookFile)).toBe(false);
+
+    // Uninstall also removes legacy broken format cleanly (deleting hooks.json when empty)
+    await writeFile(
+      hooksJsonPath,
+      `${JSON.stringify({ "paseo-mux-tmux": { event: "PreInvocation", command: hookFile } }, null, 2)}\n`,
+    );
+    expect(runInstallTmuxHooks(["--uninstall"], {}, fakeHome)).toBe(0);
+    expect(existsSync(hooksJsonPath)).toBe(false);
+  });
+
+  it("enforces agy subagent guard (rootConversationId !== conversationId) and PreInvocation invocationNum > 0 fast-exit before parent_chain", async () => {
+    const agyScript = buildShellHookScript({
+      agent: "agy",
+      idFields: ["conversationId", "conversation_id"],
+      pathFields: ["transcriptPath", "transcript_path"],
+      emitEmptyJson: true,
+    });
+    const scriptPath = join(dir, "agy-hook.sh");
+    await writeFile(scriptPath, agyScript, { mode: 0o755 });
+    await chmod(scriptPath, 0o755);
+
+    // Both agy guards MUST appear strictly before parent_chain invocation in the Python block
+    const rootGuardIdx = agyScript.indexOf("rootConversationId");
+    const invGuardIdx = agyScript.indexOf("invocationNum");
+    const parentChainCallIdx = agyScript.indexOf("ancestors, ancestor_cmds = parent_chain(");
+    expect(rootGuardIdx).toBeGreaterThan(-1);
+    expect(invGuardIdx).toBeGreaterThan(-1);
+    expect(parentChainCallIdx).toBeGreaterThan(-1);
+    expect(rootGuardIdx).toBeLessThan(parentChainCallIdx);
+    expect(invGuardIdx).toBeLessThan(parentChainCallIdx);
+
+    const stateDir = join(dir, "agy-tmux-sessions");
+    const baseEnv = {
+      HOME: dir,
+      TMUX_PANE: "%9",
+      PASEO_MUX_TMUX_STATE_DIR: stateDir,
+    };
+
+    // 1. PreInvocation with invocationNum > 0 exits 0 with {} and writes nothing (doesn't even create state dir)
+    for (const payload of [
+      { hookEventName: "PreInvocation", conversationId: "main-conv-1", invocationNum: 1 },
+      { hookEventName: "PreInvocation", conversationId: "main-conv-1", invocationNum: 4 },
+      { hookEventName: "PreInvocation", conversation_id: "main-conv-1", invocation_num: 2 },
+    ]) {
+      const res = await runHookScript(scriptPath, JSON.stringify(payload), baseEnv);
+      expect(res).toEqual({ stdout: "{}\n", stderr: "", code: 0 });
+    }
+    expect(existsSync(stateDir)).toBe(false);
+
+    // 2. Main agent SessionStart (no rootConversationId) records the pane session
+    const mainStart = await runHookScript(
+      scriptPath,
+      JSON.stringify({ hookEventName: "SessionStart", conversationId: "main-conv-1" }),
+      baseEnv,
+    );
+    expect(mainStart).toEqual({ stdout: "{}\n", stderr: "", code: 0 });
+    const paneFile = join(stateDir, "pane-9.json");
+    const recordedMain = JSON.parse(await readFile(paneFile, "utf8")) as {
+      paneId: string;
+      agent: string;
+      value: string;
+      updatedAt: string;
+    };
+    expect(recordedMain.paneId).toBe("%9");
+    expect(recordedMain.agent).toBe("agy");
+    expect(recordedMain.value).toBe("main-conv-1");
+
+    // 3. Subagent hooks (rootConversationId !== conversationId, or missing conversationId) MUST NOT overwrite main session
+    for (const subPayload of [
+      { hookEventName: "SessionStart", conversationId: "sub-conv-1", rootConversationId: "main-conv-1" },
+      { hookEventName: "PreInvocation", conversationId: "sub-conv-2", rootConversationId: "main-conv-1", invocationNum: 0 },
+      { hookEventName: "SessionStart", conversation_id: "sub-conv-3", root_conversation_id: "main-conv-1" },
+      { hookEventName: "SessionStart", transcriptPath: "/tmp/sub.jsonl", rootConversationId: "main-conv-1" },
+    ]) {
+      const res = await runHookScript(scriptPath, JSON.stringify(subPayload), baseEnv);
+      expect(res).toEqual({ stdout: "{}\n", stderr: "", code: 0 });
+    }
+    expect(JSON.parse(await readFile(paneFile, "utf8"))).toEqual(recordedMain);
+
+    // 4. Subsequent PreInvocation invocationNum > 0 also leaves existing pane file untouched
+    const step2 = await runHookScript(
+      scriptPath,
+      JSON.stringify({ hookEventName: "PreInvocation", conversationId: "main-conv-stale", invocationNum: 2 }),
+      baseEnv,
+    );
+    expect(step2).toEqual({ stdout: "{}\n", stderr: "", code: 0 });
+    expect(JSON.parse(await readFile(paneFile, "utf8"))).toEqual(recordedMain);
+
+    // 5. Main agent PreInvocation with invocationNum === 0 and rootConversationId === conversationId DOES update cleanly
+    const mainTurn2 = await runHookScript(
+      scriptPath,
+      JSON.stringify({
+        hookEventName: "PreInvocation",
+        conversationId: "main-conv-2",
+        rootConversationId: "main-conv-2",
+        invocationNum: 0,
+      }),
+      baseEnv,
+    );
+    expect(mainTurn2).toEqual({ stdout: "{}\n", stderr: "", code: 0 });
+    const updatedMain = JSON.parse(await readFile(paneFile, "utf8")) as { value: string };
+    expect(updatedMain.value).toBe("main-conv-2");
+  });
+
+  it("enforces Codex SessionStart agent_id subagent guard matching Claude", async () => {
+    const codexScript = buildShellHookScript({
+      agent: "codex",
+      idFields: ["session_id"],
+      pathFields: ["transcript_path"],
+    });
+    const scriptPath = join(dir, "codex-hook.sh");
+    await writeFile(scriptPath, codexScript, { mode: 0o755 });
+    await chmod(scriptPath, 0o755);
+    const stateDir = join(dir, "codex-tmux-sessions");
+    const baseEnv = {
+      HOME: dir,
+      TMUX_PANE: "%11",
+      PASEO_MUX_TMUX_STATE_DIR: stateDir,
+    };
+
+    // Subagent SessionStart on empty state dir exits 0 silently and creates nothing
+    const subFirst = await runHookScript(
+      scriptPath,
+      JSON.stringify({ hook_event_name: "SessionStart", session_id: "codex-sub-1", agent_id: "worker-1" }),
+      baseEnv,
+    );
+    expect(subFirst).toEqual({ stdout: "", stderr: "", code: 0 });
+    expect(existsSync(stateDir)).toBe(false);
+
+    // Main Codex SessionStart (no agent_id) writes session mapping
+    const mainStart = await runHookScript(
+      scriptPath,
+      JSON.stringify({ hook_event_name: "SessionStart", session_id: "codex-main-1" }),
+      baseEnv,
+    );
+    expect(mainStart).toEqual({ stdout: "", stderr: "", code: 0 });
+    const paneFile = join(stateDir, "pane-11.json");
+    const recordedMain = JSON.parse(await readFile(paneFile, "utf8")) as {
+      paneId: string;
+      agent: string;
+      value: string;
+    };
+    expect(recordedMain.paneId).toBe("%11");
+    expect(recordedMain.agent).toBe("codex");
+    expect(recordedMain.value).toBe("codex-main-1");
+
+    // Subsequent subagent SessionStart with agent_id does NOT overwrite main pane session
+    const subSecond = await runHookScript(
+      scriptPath,
+      JSON.stringify({ hook_event_name: "SessionStart", session_id: "codex-sub-2", agent_id: "worker-2" }),
+      baseEnv,
+    );
+    expect(subSecond).toEqual({ stdout: "", stderr: "", code: 0 });
+    expect(JSON.parse(await readFile(paneFile, "utf8"))).toEqual(recordedMain);
   });
 });
