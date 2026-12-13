@@ -4,9 +4,16 @@ import { useRpc, useSettings, type PluginSurfaceProps, type SettingsState } from
 import { Loading, SettingsAction, SettingsCard, SettingsInput, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { muxRexStatusRpc, type RexStatus } from "../shared/rpc.js";
-import { muxSettings, type BackendMode, type HarnessSettingKey, type LaunchBackend } from "../shared/settings.js";
+import {
+  DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
+  muxSettings,
+  type BackendMode,
+  type HarnessSettingKey,
+  type LaunchBackend,
+} from "../shared/settings.js";
 import { OVERVIEW_QUERY_KEY } from "./helpers.js";
 import { CopyDiagnostics } from "./settings-diagnostics.js";
+import { HookApprovalSection } from "./settings-hook-approval.js";
 import { reconcilePathsDraft, type PathsDraft } from "./settings-paths-draft.js";
 import { PiCompanion } from "./settings-pi-companion.js";
 import { RemoteHostAliasesSection } from "./settings-remote-host-aliases.js";
@@ -109,6 +116,10 @@ function MuxSettingsForm({
 
   const saveRemoteHostAliases = useCallback(
     async (remoteHostAliases: Record<string, string>) => saveImmediate({ remoteHostAliases }),
+    [saveImmediate],
+  );
+  const saveHookApprovalWait = useCallback(
+    async (hookApprovalWaitSeconds: number) => saveImmediate({ hookApprovalWaitSeconds }),
     [saveImmediate],
   );
 
@@ -327,6 +338,12 @@ function MuxSettingsForm({
           />
         </SettingsCard>
       </SettingsSection>
+      <HookApprovalSection
+        hookApprovalWaitSeconds={settings.values.hookApprovalWaitSeconds ?? DEFAULT_HOOK_APPROVAL_WAIT_SECONDS}
+        saving={settings.saving}
+        dangerStyle={danger}
+        onSave={saveHookApprovalWait}
+      />
       {settings.values.enablePi ? <PiCompanion theme={theme} compact={compact} /> : null}
       <CopyDiagnostics theme={theme} compact={compact} />
     </>
