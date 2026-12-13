@@ -122,6 +122,12 @@ describe("observability privacy guarantees (#304)", () => {
     store.recordSessionRefMiss(SENTINELS.transcript);
     store.recordSessionRefMiss(SENTINELS.secretToken);
     store.recordSessionRefMiss("no_match");
+    store.recordApprovalDegraded(SENTINELS.screen, true);
+    store.recordApprovalDegraded("screen_cutoff", false);
+    store.recordApprovalScreenRefusal(SENTINELS.command);
+    store.recordApprovalScreenRefusal("unsafe_selection");
+    store.recordApprovalHookFallback(SENTINELS.toolInput);
+    store.recordApprovalHookFallback("no_active_viewer");
 
     const snap = store.snapshot();
     expect(snap).toBeDefined();
@@ -129,6 +135,10 @@ describe("observability privacy guarantees (#304)", () => {
     assertContainsNoSentinels(serialized);
     expect(snap?.delivery?.byReason).toEqual({ screen_changed: 1 });
     expect(snap?.sessionRef?.misses).toEqual({ no_match: 1 });
+    expect(snap?.approvals?.blindCards).toBe(1);
+    expect(snap?.approvals?.degradedByReason).toEqual({ screen_cutoff: 1 });
+    expect(snap?.approvals?.screenRefusals).toEqual({ total: 2, byCode: { unsafe_selection: 1 } });
+    expect(snap?.approvals?.hookFallbacks).toEqual({ total: 2, byReason: { no_active_viewer: 1 } });
     expect(snap?.sessions?.freezes).toBe(2);
     expect(snap?.sessions?.recentFreezes?.[0]).toMatchObject({
       paneId: "unknown",
@@ -204,6 +214,33 @@ describe("observability privacy guarantees (#304)", () => {
           },
           leakedTool: SENTINELS.toolInput,
         },
+        approvals: {
+          blindCards: 2,
+          degradedByReason: {
+            screen_cutoff: 1,
+            [SENTINELS.screen]: 4,
+          },
+          screenRefusals: {
+            total: 2,
+            byCode: {
+              unsafe_selection: 1,
+              [SENTINELS.command]: 3,
+            },
+            leakedScreen: SENTINELS.screen,
+          },
+          hookRequests: 3,
+          hookDecisions: { allow: 1, deny: 1, uncertain: 0, leakedPrompt: SENTINELS.prompt },
+          hookFallbacks: {
+            total: 2,
+            byReason: {
+              no_active_viewer: 1,
+              [SENTINELS.toolInput]: 5,
+            },
+            leakedToken: SENTINELS.secretToken,
+          },
+          hookConfirmations: { confirmed: 1, unconfirmed: 0, contradicted: 0, leakedCmd: SENTINELS.command },
+          leakedToolInput: SENTINELS.toolInput,
+        },
       },
       hookStatusResolution: {
         total: 999,
@@ -273,6 +310,15 @@ describe("observability privacy guarantees (#304)", () => {
       byBackend: {
         tmux: { hookHit: 3, fallback: 1 },
       },
+    });
+    expect(out.observability?.approvals).toEqual({
+      blindCards: 2,
+      degradedByReason: { screen_cutoff: 1 },
+      screenRefusals: { total: 2, byCode: { unsafe_selection: 1 } },
+      hookRequests: 3,
+      hookDecisions: { allow: 1, deny: 1, uncertain: 0 },
+      hookFallbacks: { total: 2, byReason: { no_active_viewer: 1 } },
+      hookConfirmations: { confirmed: 1, unconfirmed: 0, contradicted: 0 },
     });
   });
 

@@ -94,6 +94,43 @@ export const unseenStatsSchema = z.object({
 });
 export type UnseenStats = z.infer<typeof unseenStatsSchema>;
 
+export const approvalScreenRefusalsSchema = z.object({
+  total: nonNegInt(),
+  byCode: z.record(z.string(), nonNegInt()).optional(),
+});
+export type ApprovalScreenRefusals = z.infer<typeof approvalScreenRefusalsSchema>;
+
+export const approvalHookDecisionsSchema = z.object({
+  allow: nonNegInt(),
+  deny: nonNegInt(),
+  uncertain: nonNegInt(),
+});
+export type ApprovalHookDecisions = z.infer<typeof approvalHookDecisionsSchema>;
+
+export const approvalHookFallbacksSchema = z.object({
+  total: nonNegInt(),
+  byReason: z.record(z.string(), nonNegInt()).optional(),
+});
+export type ApprovalHookFallbacks = z.infer<typeof approvalHookFallbacksSchema>;
+
+export const approvalHookConfirmationsSchema = z.object({
+  confirmed: nonNegInt(),
+  unconfirmed: nonNegInt(),
+  contradicted: nonNegInt(),
+});
+export type ApprovalHookConfirmations = z.infer<typeof approvalHookConfirmationsSchema>;
+
+export const approvalStatsSchema = z.object({
+  blindCards: nonNegInt(),
+  degradedByReason: z.record(z.string(), nonNegInt()).optional(),
+  screenRefusals: approvalScreenRefusalsSchema,
+  hookRequests: nonNegInt(),
+  hookDecisions: approvalHookDecisionsSchema,
+  hookFallbacks: approvalHookFallbacksSchema,
+  hookConfirmations: approvalHookConfirmationsSchema,
+});
+export type ApprovalStats = z.infer<typeof approvalStatsSchema>;
+
 export const observabilityDiagnosticsSchema = z.object({
   delivery: deliveryStatsSchema.optional(),
   sessions: sessionStatsSchema.optional(),
@@ -101,6 +138,7 @@ export const observabilityDiagnosticsSchema = z.object({
   sessionRef: sessionRefStatsSchema.optional(),
   transcript: transcriptStatsSchema.optional(),
   unseen: unseenStatsSchema.optional(),
+  approvals: approvalStatsSchema.optional(),
 });
 export type ObservabilityDiagnostics = z.infer<typeof observabilityDiagnosticsSchema>;
 

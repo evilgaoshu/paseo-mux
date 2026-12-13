@@ -663,6 +663,76 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
           : {}),
       };
     }
+    if (raw.approvals && typeof raw.approvals === "object") {
+      const rawRefusals =
+        raw.approvals.screenRefusals && typeof raw.approvals.screenRefusals === "object"
+          ? raw.approvals.screenRefusals
+          : undefined;
+      const rawDecisions =
+        raw.approvals.hookDecisions && typeof raw.approvals.hookDecisions === "object"
+          ? raw.approvals.hookDecisions
+          : undefined;
+      const rawFallbacks =
+        raw.approvals.hookFallbacks && typeof raw.approvals.hookFallbacks === "object"
+          ? raw.approvals.hookFallbacks
+          : undefined;
+      const rawConfirmations =
+        raw.approvals.hookConfirmations && typeof raw.approvals.hookConfirmations === "object"
+          ? raw.approvals.hookConfirmations
+          : undefined;
+      const blindCards = safeNonNegInt(raw.approvals.blindCards);
+      const degradedByReason = sanitizeCodeCounts(raw.approvals.degradedByReason);
+      const refusalTotal = safeNonNegInt(rawRefusals?.total);
+      const refusalByCode = sanitizeCodeCounts(rawRefusals?.byCode);
+      const hookRequests = safeNonNegInt(raw.approvals.hookRequests);
+      const hookDecisionsAllow = safeNonNegInt(rawDecisions?.allow);
+      const hookDecisionsDeny = safeNonNegInt(rawDecisions?.deny);
+      const hookDecisionsUncertain = safeNonNegInt(rawDecisions?.uncertain);
+      const fallbackTotal = safeNonNegInt(rawFallbacks?.total);
+      const fallbackByReason = sanitizeCodeCounts(rawFallbacks?.byReason);
+      const confirmed = safeNonNegInt(rawConfirmations?.confirmed);
+      const unconfirmed = safeNonNegInt(rawConfirmations?.unconfirmed);
+      const contradicted = safeNonNegInt(rawConfirmations?.contradicted);
+      const hasAny =
+        blindCards > 0 ||
+        degradedByReason !== undefined ||
+        refusalTotal > 0 ||
+        refusalByCode !== undefined ||
+        hookRequests > 0 ||
+        hookDecisionsAllow > 0 ||
+        hookDecisionsDeny > 0 ||
+        hookDecisionsUncertain > 0 ||
+        fallbackTotal > 0 ||
+        fallbackByReason !== undefined ||
+        confirmed > 0 ||
+        unconfirmed > 0 ||
+        contradicted > 0;
+      if (hasAny) {
+        out.approvals = {
+          blindCards,
+          ...(degradedByReason ? { degradedByReason } : {}),
+          screenRefusals: {
+            total: refusalTotal,
+            ...(refusalByCode ? { byCode: refusalByCode } : {}),
+          },
+          hookRequests,
+          hookDecisions: {
+            allow: hookDecisionsAllow,
+            deny: hookDecisionsDeny,
+            uncertain: hookDecisionsUncertain,
+          },
+          hookFallbacks: {
+            total: fallbackTotal,
+            ...(fallbackByReason ? { byReason: fallbackByReason } : {}),
+          },
+          hookConfirmations: {
+            confirmed,
+            unconfirmed,
+            contradicted,
+          },
+        };
+      }
+    }
     return Object.keys(out).length > 0 ? out : undefined;
   })();
   return diagnosticsSchema.parse({
