@@ -2,7 +2,6 @@
   "limit": 900,
   "files": {
     "client/ui/remote-hosts.ts": 1065,
-    "client/view.ts": 1152,
-    "server/backend/composite.ts": 952
+    "client/view.ts": 1152
   }
 }
