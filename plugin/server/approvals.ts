@@ -4,8 +4,8 @@ import type {
   ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import type {
-  ApprovalContext, ConfigTarget, DecisionOutcome, DecisionRecord,
-  HarnessAdapter, PendingDecision, ResolveResult,
+  ApprovalContext, ApprovalTransport, ConfigTarget, DecisionOutcome, DecisionRecord,
+  HarnessAdapter, HookInterruptResult, PendingDecision, ResolveResult,
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { sleep as defaultSleep } from "./backend/async.js";
@@ -75,6 +75,7 @@ export class ApprovalController {
   private closed = false;
   private queue: Promise<void> = Promise.resolve();
   private readonly notices = new Set<string>();
+  private readonly pendingConfirmations = new Set<string>();
   private confirmingNoticeActive = false;
 
   private static readonly CONFIRMING_NOTICE_ID = "approval-confirming";
@@ -163,9 +164,73 @@ export class ApprovalController {
     if (this.enabled !== "off" && !this.closed) void this.pollSerial();
   }
 
+  /** Trigger an immediate approval poll (e.g. when a synchronous hook request arrives or changes state). */
+  wake(): void {
+    if (this.enabled !== "off" && this.active() && this.session.state.connected) {
+      void this.pollSerial();
+    }
+  }
+
+  /** Attempt to stop pending hook-backed approval(s) via `deny` + `interrupt: true` before Stop falls back to keys. */
+  async interruptPendingHook(): Promise<HookInterruptResult> {
+    if (this.closed || !this.active()) return { type: "none" };
+    const interrupt = this.adapter.interruptPendingHookApprovals;
+    const target = this.target();
+    if (!interrupt || !target) return { type: "none" };
+    const generation = this.session.state.generation;
+    let result: HookInterruptResult;
+    try {
+      result = await interrupt.call(this.adapter, target, this.session.signal, this.approvalContext());
+    } catch (error) {
+      return { type: "uncertain", message: messageOf(error) };
+    }
+    if (this.closed || !this.session.current(generation)) return result;
+    if (result.type === "interrupted") {
+      for (const outcome of result.outcomes) {
+        const card = this.cards.get(outcome.id);
+        if (!card || card.state === "resolved" || card.state === "withdrawn") continue;
+        if (card.state === "resolving") {
+          card.outcomeSeen = outcome;
+          continue;
+        }
+        const wasVisible = card.visible;
+        if (wasVisible) card.answering = true;
+        this.settleCard(card, "resolved");
+        this.syncConfirmingNotice();
+        this.record(card, buildDecisionRow(card, this.adapter.label, outcome.outcome, outcome.source, {
+          answer: outcome.answer,
+          optionLabel: outcome.optionLabel,
+          optionScope: outcome.optionScope,
+          transport: outcome.transport,
+          confirmation: outcome.confirmation,
+          note: outcome.note,
+          at: outcome.at,
+        }));
+        if (wasVisible) {
+          await this.answerPaseo(
+            card,
+            {
+              behavior: "deny",
+              selectedActionId: "deny",
+              message: outcome.note ?? "Stopped by user in Paseo.",
+              interrupt: true,
+            },
+            { warnOnFallback: false },
+          );
+        } else {
+          this.emitResolved(card.id, card);
+        }
+      }
+      if (this.pendingConfirmations.size > 0) this.startLoop({ skipImmediate: true });
+    }
+    return result;
+  }
+
   /** The harness can no longer be trusted (frozen, closed, replaced): take every card down. */
   withdrawAll(reason: string): void {
     if (this.closed) return;
+    this.pendingConfirmations.clear();
+    this.adapter.cancelPendingHookApprovals?.(this.session.state.binding.terminalId, reason, "fallback");
     for (const card of [...this.cards.values()]) {
       if (card.state === "open") void this.withdraw(card, `Card withdrawn: ${reason}; decide in the terminal`, `Card withdrawn: ${reason}; decide in the terminal`);
     }
@@ -175,8 +240,12 @@ export class ApprovalController {
     const wasClosed = this.closed;
     this.closed = true;
     this.cards.clear();
+    this.pendingConfirmations.clear();
     this.confirmingNoticeActive = false;
-    if (!wasClosed) this.notifyChange();
+    if (!wasClosed) {
+      this.adapter.cancelPendingHookApprovals?.(this.session.state.binding.terminalId, "session_closed", "fallback");
+      this.notifyChange();
+    }
   }
 
   // ---- polling -------------------------------------------------------------------------------------------------
@@ -214,7 +283,7 @@ export class ApprovalController {
           if (!(await this.sleep(delay))) return;
           await this.pollSerial();
         }
-        while (this.enabled !== "off" && (this.wasBlocked || this.hasOpenCards())) {
+        while (this.enabled !== "off" && (this.wasBlocked || this.hasOpenCards() || this.pendingConfirmations.size > 0)) {
           if (!(await this.sleep(STEADY_DELAY_MS))) return;
           await this.pollSerial();
         }
@@ -255,7 +324,7 @@ export class ApprovalController {
     }
     await this.apply(result.pending, result.outcomes, result.cursor);
     if (this.session.state.status === "blocked") this.wasBlocked = true;
-    if (this.wasBlocked || this.hasOpenCards()) this.startLoop({ skipImmediate: true });
+    if (this.wasBlocked || this.hasOpenCards() || this.pendingConfirmations.size > 0) this.startLoop({ skipImmediate: true });
   }
 
   private async apply(pending: PendingDecision[], outcomes: DecisionRecord[], cursor: number): Promise<void> {
@@ -288,10 +357,54 @@ export class ApprovalController {
     }
   }
 
+  private updatePendingConfirmation(record: DecisionRecord): void {
+    const stored = this.decisions.find((entry) => entry.id === record.id);
+    if (!stored) {
+      if (record.confirmation !== "pending") this.pendingConfirmations.delete(record.id);
+      return;
+    }
+    const nextConfirmation = record.confirmation ?? stored.data.confirmation;
+    const nextTransport = record.transport ?? stored.data.transport;
+    const nextNote = record.note ? record.note : stored.data.note;
+    if (record.confirmation !== "pending") {
+      this.pendingConfirmations.delete(record.id);
+    }
+    if (
+      stored.data.confirmation === nextConfirmation &&
+      stored.data.transport === nextTransport &&
+      stored.data.note === nextNote
+    ) {
+      return;
+    }
+    const updated: DecisionRowData = {
+      ...stored.data,
+      ...(nextConfirmation !== undefined ? { confirmation: nextConfirmation } : {}),
+      ...(nextTransport !== undefined ? { transport: nextTransport } : {}),
+      ...(nextNote !== undefined ? { note: nextNote } : {}),
+    };
+    stored.data = updated;
+    this.emitRow(record.id, updated);
+    this.session.persist();
+  }
+
   private async observeOutcome(record: DecisionRecord): Promise<void> {
     const card = this.cards.get(record.id);
+    if (
+      (!card || card.state === "resolved") &&
+      record.source === "paseo" &&
+      record.confirmation &&
+      this.pendingConfirmations.has(record.id)
+    ) {
+      this.updatePendingConfirmation(record);
+      return;
+    }
     if (!card || card.state === "resolved" || card.state === "withdrawn") return;
     if (card.state === "resolving") { card.outcomeSeen = record; return; }
+    if (record.outcome === "withdrawn") {
+      const note = record.note ?? "Card withdrawn; decide in the terminal";
+      await this.withdraw(card, note, note, { transport: record.transport });
+      return;
+    }
     if (record.source === "paseo") await this.settleOwn(card, record);
     else await this.external(card, record);
   }
@@ -370,7 +483,12 @@ export class ApprovalController {
     const existing = list.findIndex((stored) => stored.id === card.id);
     if (existing >= 0) list.splice(existing, 1);
     list.push({ id: card.id, data });
-    if (list.length > MAX_DECISIONS) list.splice(0, list.length - MAX_DECISIONS);
+    if (list.length > MAX_DECISIONS) {
+      const evicted = list.splice(0, list.length - MAX_DECISIONS);
+      for (const item of evicted) this.pendingConfirmations.delete(item.id);
+    }
+    if (data.confirmation === "pending") this.pendingConfirmations.add(card.id);
+    else this.pendingConfirmations.delete(card.id);
     this.emitRow(card.id, data);
     this.session.persist();
   }
@@ -414,6 +532,8 @@ export class ApprovalController {
       answer: record.answer,
       optionLabel: record.optionLabel,
       optionScope: record.optionScope,
+      transport: record.transport,
+      confirmation: record.confirmation,
       note: record.note,
       at: record.at,
     }));
@@ -430,20 +550,31 @@ export class ApprovalController {
       answer: record.answer,
       optionLabel: record.optionLabel,
       optionScope: record.optionScope,
+      transport: record.transport,
+      confirmation: record.confirmation,
       note: record.note,
       at: record.at,
     }));
     this.emitResolved(card.id, card);
+    if (this.pendingConfirmations.size > 0) this.startLoop({ skipImmediate: true });
   }
 
-  private async withdraw(card: Card, note: string, message: string, options: { inHandler?: boolean } = {}): Promise<void> {
+  private async withdraw(
+    card: Card,
+    note: string,
+    message: string,
+    options: { inHandler?: boolean; transport?: ApprovalTransport } = {},
+  ): Promise<void> {
     if (card.state === "resolved" || card.state === "withdrawn") return;
     const wasVisible = card.visible;
     const willAnswer = !(options.inHandler || !wasVisible);
     if (willAnswer) card.answering = true;
     this.settleCard(card, "withdrawn");
     this.syncConfirmingNotice();
-    this.record(card, buildDecisionRow(card, this.adapter.label, "withdrawn", "system", { note }));
+    this.record(card, buildDecisionRow(card, this.adapter.label, "withdrawn", "system", {
+      note,
+      ...(options.transport !== undefined ? { transport: options.transport } : {}),
+    }));
     if (!willAnswer) { this.emitResolved(card.id, card); return; }
     await this.answerPaseo(card, { behavior: "deny", message });
   }
@@ -452,7 +583,11 @@ export class ApprovalController {
    * Answer Paseo's own pending request with the true response; Paseo forwards it to `respond` below, which acknowledges
    * the already-decided id. Without a handle (or on failure) the bare resolution still clears the card.
    */
-  private async answerPaseo(card: Card, response: ProviderPermissionResponse): Promise<void> {
+  private async answerPaseo(
+    card: Card,
+    response: ProviderPermissionResponse,
+    options: { warnOnFallback?: boolean } = {},
+  ): Promise<void> {
     card.answering = true;
     try {
       const paseo = this.session.deps.getPaseo?.() ?? null;
@@ -465,8 +600,10 @@ export class ApprovalController {
         } catch { /* fall through to the direct resolution */ }
       }
       this.emitResolved(card.id, card);
-      this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
-        "The conversation lists what was decided, but Paseo's own record of this permission may say it was denied.");
+      if (options.warnOnFallback !== false) {
+        this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
+          "The conversation lists what was decided, but Paseo's own record of this permission may say it was denied.");
+      }
     } finally {
       card.answering = false;
       this.pruneSettledCards();
@@ -517,10 +654,13 @@ export class ApprovalController {
         answer: result.outcome.answer,
         optionLabel: result.outcome.optionLabel,
         optionScope: result.outcome.optionScope,
+        transport: result.outcome.transport,
+        confirmation: result.outcome.confirmation,
         note: result.outcome.note,
         at: result.outcome.at,
       }));
       this.emitResolved(permissionId, card);
+      if (this.pendingConfirmations.size > 0) this.startLoop({ skipImmediate: true });
     } else if (result.type === "rejected" && result.code === "already_resolved" && result.outcome) {
       await this.external(card, result.outcome, { inHandler: true });
       if (result.outcome.source !== "paseo") {
@@ -550,13 +690,23 @@ export class ApprovalController {
       this.notice("approval-agent-changed", "warning", "The agent changed", "The agent changed; decide in the terminal.");
       void this.session.live.reconcile();
     } else if (result.type === "rejected") {
-      // Refused before anything was written: nothing happened, so the same card comes back.
-      this.reemit(card);
+      if (card.native.kind === "tool" && card.native.transport === "hook" && result.code !== "invalid_decision") {
+        // The hook broker finalized and closed the waiting connection on this pre-write refusal,
+        // so the hook card can no longer be answered; withdraw it cleanly instead of re-emitting.
+        const note = result.message || "Card withdrawn: decision was not sent; decide in the terminal";
+        await this.withdraw(card, note, note, { inHandler: true, transport: "hook" });
+      } else {
+        // Refused before anything was written: nothing happened, so the same card comes back.
+        this.reemit(card);
+      }
       this.notice("approval-not-sent", "warning", "Your decision was not sent",
         `${result.message || "The agent refused it."}${PRE_WRITE_REFUSALS.has(result.code) ? "" : ` (${result.code})`}`);
     } else if (seen) {
       // The write was uncertain but a poll already saw how it ended.
-      if (seen.source === "paseo") await this.settleOwn(card, seen);
+      if (seen.outcome === "withdrawn") {
+        const note = seen.note ?? "Card withdrawn; decide in the terminal";
+        await this.withdraw(card, note, note, { inHandler: true, transport: seen.transport });
+      } else if (seen.source === "paseo") await this.settleOwn(card, seen);
       else await this.external(card, seen, { inHandler: true });
     } else {
       card.state = "open";

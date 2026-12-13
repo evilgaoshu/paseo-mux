@@ -150,6 +150,26 @@ export class PromptInterruptController {
         }
         return;
       }
+      const hookInterrupt = await session.approvals.interruptPendingHook();
+      if (!session.current(generation)) return;
+      if (hookInterrupt.type === "interrupted") {
+        state.tracker.interruptRequested();
+        return;
+      }
+      if (hookInterrupt.type === "uncertain") {
+        session.emit({
+          type: "session.notice",
+          sessionId: session.sessionId,
+          notice: {
+            id: "interrupt-failed",
+            severity: "error",
+            title: "Interrupt could not be confirmed",
+            description: hookInterrupt.message,
+          },
+        });
+        state.tracker.interruptRequested();
+        return;
+      }
       let fallbackKeys: readonly string[] | undefined;
       if (session.adapter.interrupt) {
         const occupant = state.binding.occupant;

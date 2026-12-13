@@ -1,7 +1,7 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
-import type { BlockingSubprocess, CliVersions, CompanionStatus, HookStatusComparison, ObservabilityDiagnostics, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
+import type { BlockingSubprocess, CliVersions, CompanionStatus, HookDecisionStats, HookStatusComparison, ObservabilityDiagnostics, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
@@ -100,6 +100,8 @@ export interface ManagementDeps {
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
   /** Optional reader for tmux hook-vs-screen shadow comparison counters surfaced in `mux.diagnostics`. */
   readHookStatusComparison?(): HookStatusComparison | null;
+  /** Optional reader for synchronous hook approval decision counters surfaced in `mux.diagnostics`. */
+  readHookDecisionStats?(): HookDecisionStats | null;
   /** Optional reader for privacy-safe observability counters surfaced in `mux.diagnostics`. */
   readObservabilityDiagnostics?(): ObservabilityDiagnostics | null | undefined;
   /**

@@ -10,6 +10,7 @@ import {
   type CliVersions,
   type CompanionStatus,
   type Diagnostics,
+  type HookDecisionStats,
   type HookStatusComparison,
   type InputMode,
   type ObservabilityDiagnostics,
@@ -47,6 +48,8 @@ export interface DiagnosticsInput {
   agentBaselines?: Readonly<Record<string, string>>;
   /** Optional tmux-only hook-vs-screen shadow comparison counters (strictly allowlisted integers). */
   hookStatusComparison?: HookStatusComparison | null;
+  /** Optional synchronous hook approval decision counters (strictly allowlisted integers). */
+  hookDecisions?: HookDecisionStats | null;
   /** Optional privacy-safe observability counters and bounded summaries (strictly allowlisted). */
   observability?: ObservabilityDiagnostics | null;
   agents: readonly {
@@ -331,6 +334,34 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       },
     };
   })();
+  const hookDecisions: HookDecisionStats | undefined = (() => {
+    const raw = input.hookDecisions;
+    if (!raw || typeof raw !== "object") return undefined;
+    const stats: HookDecisionStats = {
+      active: safeNonNegInt(raw.active),
+      admitted: safeNonNegInt(raw.admitted),
+      allowed: safeNonNegInt(raw.allowed),
+      denied: safeNonNegInt(raw.denied),
+      fallbacks: safeNonNegInt(raw.fallbacks),
+      cancelled: safeNonNegInt(raw.cancelled),
+      expired: safeNonNegInt(raw.expired),
+      disconnected: safeNonNegInt(raw.disconnected),
+      uncertain: safeNonNegInt(raw.uncertain),
+      capacityRejected: safeNonNegInt(raw.capacityRejected),
+    };
+    const total =
+      stats.active +
+      stats.admitted +
+      stats.allowed +
+      stats.denied +
+      stats.fallbacks +
+      stats.cancelled +
+      stats.expired +
+      stats.disconnected +
+      stats.uncertain +
+      stats.capacityRejected;
+    return total > 0 ? stats : undefined;
+  })();
   const sanitizeCodeCounts = (raw: unknown): Record<string, number> | undefined => {
     if (!raw || typeof raw !== "object") return undefined;
     const out: Record<string, number> = {};
@@ -471,6 +502,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(cliVersions ? { cliVersions } : {}),
     ...(compatWarnings.length > 0 ? { compatWarnings } : {}),
     ...(hookStatusComparison ? { hookStatusComparison } : {}),
+    ...(hookDecisions ? { hookDecisions } : {}),
     ...(observability ? { observability } : {}),
     agents,
     counts: {

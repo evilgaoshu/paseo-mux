@@ -99,6 +99,9 @@ export type TranscriptLineFolder = (previous: TranscriptSummary, lines: Iterable
 /** One backend request on a pinned connection/daemon (the session deps' `request`). */
 export type { BackendCapabilities, BackendRequestFn } from "../backend/pane-backend.js";
 import type { BackendCapabilities, BackendRequestFn } from "../backend/pane-backend.js";
+import type { OpenSessions } from "../bound-sessions.js";
+import type { HookDecisionBroker } from "../hook-decision-broker.js";
+import type { HookDecisionConnection, HookWireRequest } from "../hook-decision-protocol.js";
 
 /**
  * Per-session pinned view of one backend pane. Never another daemon's: `request` is the connection the session
@@ -297,7 +300,7 @@ export interface PendingQuestion {
   createdAt: string;
 }
 export type PendingDecision = PendingApproval | PendingQuestion;
-export type DecisionOutcome = "approved" | "denied" | "answered" | "cancelled" | "timed_out" | "chat";
+export type DecisionOutcome = "approved" | "denied" | "answered" | "cancelled" | "timed_out" | "chat" | "withdrawn";
 export type DecisionSource = "paseo" | "terminal" | "system";
 export interface QuestionAnswer { id: string; selectedOptions: string[]; customInput?: string; }
 export interface DecisionRecord {
@@ -331,6 +334,35 @@ export type ResolveResult =
   | { type: "resolved"; outcome: DecisionRecord; mode?: GuardedWriteMode }
   | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord; mode?: GuardedWriteMode; superseded?: boolean }
   | { type: "uncertain"; message: string };
+/** Result of attempting to interrupt pending hook-backed approval request(s) on user Stop. */
+export type HookInterruptResult =
+  | { readonly type: "none" }
+  | { readonly type: "interrupted"; readonly outcomes: readonly DecisionRecord[] }
+  | { readonly type: "rejected"; readonly message?: string }
+  | { readonly type: "uncertain"; readonly message: string };
+/** Agent-neutral dependencies injected when creating a per-plugin-instance hook approval runtime. */
+export interface HookApprovalRuntimeDeps {
+  readonly broker: HookDecisionBroker<unknown>;
+  readonly openSessions: OpenSessions;
+  /** Read-only active-viewer lease check (must never create or extend a lease). */
+  readonly hasActiveViewer: (terminalId: string, paseoAgentId?: string | null) => boolean;
+  /** Configured main-thread hook wait duration in seconds (`0` disables waiting; default `30`). */
+  readonly getWaitSeconds: () => number | Promise<number>;
+  readonly host?: HarnessHostContext;
+  readonly now?: () => number;
+}
+/** Per-plugin-instance hook approval runtime owned by one harness adapter. */
+export interface HookApprovalRuntime {
+  /** Validate and admit (or immediately fallback) one incoming wire request routed to this adapter. */
+  handleRequest(request: HookWireRequest, connection: HookDecisionConnection): Promise<void>;
+  /** Approval adapter hooks bound to this runtime's broker and TUI fallback. */
+  readonly approvalSupport: Pick<
+    HarnessAdapter,
+    "snapshotApprovals" | "resolveApproval" | "interruptPendingHookApprovals" | "cancelPendingHookApprovals"
+  >;
+  /** Release runtime-owned subscriptions/timers on plugin reload or shutdown. */
+  stop?(): void;
+}
 /** Session observation context passed to approval adapters that interact via the terminal backend. */
 export interface ApprovalContext {
   pane: PaneObservation;
@@ -635,5 +667,11 @@ export interface HarnessAdapter {
   snapshotApprovals?(target: ConfigTarget, cursor: number | null, signal?: AbortSignal, ctx?: ApprovalContext): Promise<ApprovalSnapshot | "unsupported">;
   /** P3.6: decide one pending entry. Never retried: refusals are definite only before the write; after it, "uncertain". */
   resolveApproval?(target: ConfigTarget, id: string, decision: Decision, signal?: AbortSignal, ctx?: ApprovalContext): Promise<ResolveResult>;
+  /** Optional: interrupt any pending hook-backed approval(s) for this session via `deny` + `interrupt: true` before Stop falls back to terminal keys. */
+  interruptPendingHookApprovals?(target: ConfigTarget, signal?: AbortSignal, ctx?: ApprovalContext): Promise<HookInterruptResult>;
+  /** Optional: release pending hook-backed approval(s) for a terminal (e.g. on chat freeze or close). */
+  cancelPendingHookApprovals?(terminalId: string, reason: string, action?: "cancelled" | "fallback"): void;
+  /** Optional: create a per-runtime synchronous hook approval handler attached to the shared neutral broker. */
+  createHookApprovalRuntime?(deps: HookApprovalRuntimeDeps): HookApprovalRuntime;
 }
 

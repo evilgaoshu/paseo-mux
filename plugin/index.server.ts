@@ -4,6 +4,9 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { FINISHED_UNSEEN_STATE_FILE } from "./shared/persisted-names.js";
 import { defaultAgentProbes, harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
+import type { HarnessAdapter, HookApprovalRuntime } from "./server/harness/types.js";
+import { HookDecisionBroker } from "./server/hook-decision-broker.js";
+import { HookDecisionServer, STOP_CLOSE_GRACE_MS } from "./server/hook-decision-server.js";
 import { createMuxProvider } from "./server/provider.js";
 import { registerManagementRpcs, DEFAULT_FIND_ON_PATH_TTL_MS } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
@@ -27,16 +30,43 @@ const MULTI_BACKEND_SCOPE = "multi-backend";
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(muxSettings);
   const env = process.env;
-  // Adapter routing (F3): one resolver over every registered adapter, shared by providers and RPCs.
-  const resolver = createResolver(harnesses);
-  const harnessEnabled = (values: Partial<Record<HarnessSettingKey, boolean>>, adapterId: string): boolean =>
-    isHarnessEnabled(values, resolver.byId(adapterId)?.settingKey);
+  const home = homedir();
   const registry = createBackendRegistry({
     settings,
     env,
     probes: defaultAgentProbes,
   });
   const readSettings = () => registry.readSettings();
+  const socketPath = async () => MULTI_BACKEND_SCOPE;
+  const createClient = () => registry.getCompositeClient();
+  const boundSessions = new BoundSessions();
+  const openSessions = new OpenSessions();
+  const finishedUnseenFilePath = env.VITEST
+    ? undefined
+    : join(pluginStateBase({ home, env }), FINISHED_UNSEEN_STATE_FILE);
+  const finishedUnseen = new FinishedUnseenStore(
+    finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
+  );
+  if (finishedUnseenFilePath) void finishedUnseen.load();
+  const hookBroker = new HookDecisionBroker();
+  const hookRuntimes = new Map<string, HookApprovalRuntime>();
+  const runtimeHost = { home, env };
+  const runtimeHarnesses: HarnessAdapter[] = harnesses.map((adapter) => {
+    const runtime = adapter.createHookApprovalRuntime?.({
+      broker: hookBroker,
+      openSessions,
+      hasActiveViewer: (terminalId, paseoAgentId) => finishedUnseen.hasActiveViewerLease(terminalId, paseoAgentId),
+      getWaitSeconds: async () => (await readSettings()).hookApprovalWaitSeconds,
+      host: runtimeHost,
+    });
+    if (!runtime) return adapter;
+    hookRuntimes.set(adapter.id, runtime);
+    return { ...adapter, ...runtime.approvalSupport };
+  });
+  // Adapter routing (F3): one resolver over every registered adapter, shared by providers, hooks and RPCs.
+  const resolver = createResolver(runtimeHarnesses);
+  const harnessEnabled = (values: Partial<Record<HarnessSettingKey, boolean>>, adapterId: string): boolean =>
+    isHarnessEnabled(values, resolver.byId(adapterId)?.settingKey);
   const readBackendSettings = async () => {
     const values = await readSettings();
     return {
@@ -49,17 +79,30 @@ export default function contribute(server: PluginServerContext) {
       enabled: (adapterId: string) => harnessEnabled(values, adapterId),
     };
   };
-  const socketPath = async () => MULTI_BACKEND_SCOPE;
-  const createClient = () => registry.getCompositeClient();
-  const boundSessions = new BoundSessions();
-  const openSessions = new OpenSessions();
-  const finishedUnseenFilePath = env.VITEST
-    ? undefined
-    : join(pluginStateBase({ home: homedir(), env }), FINISHED_UNSEEN_STATE_FILE);
-  const finishedUnseen = new FinishedUnseenStore(
-    finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
-  );
-  if (finishedUnseenFilePath) void finishedUnseen.load();
+  let disposed = false;
+  const hookServer = new HookDecisionServer({
+    env,
+    home,
+    onRequest: async (request, connection) => {
+      const matched = resolver.select(request.agent);
+      const runtime = matched ? hookRuntimes.get(matched.id) : undefined;
+      if (!runtime) {
+        if (connection.isOpen && !connection.hasReplied) {
+          await connection.send({ action: "fallback", reason: "unsupported_agent" }).catch(() => {});
+        }
+        return;
+      }
+      await runtime.handleRequest(request, connection);
+    },
+  });
+  if (!env.VITEST || Boolean(env.PASEO_MUX_HOOK_SOCKET)) {
+    void hookServer
+      .start()
+      .then(() => {
+        if (disposed) return hookServer.stop();
+      })
+      .catch(() => undefined);
+  }
   const pendingSteers = new PendingSteerStore({
     isActive: (agentId, owner) => openSessions.hasActive(agentId, owner),
   });
@@ -96,7 +139,7 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.turn.before", capture);
   server.addHook("agent.create.after", captureAndDirty);
   server.addHook("agent.archive.after", captureArchive);
-  for (const adapter of harnesses) {
+  for (const adapter of runtimeHarnesses) {
     server.registerProvider(createMuxProvider(adapter, socketPath, {
       createClient,
       pinBackend: (backend) => registry.pin(backend),
@@ -154,6 +197,7 @@ export default function contribute(server: PluginServerContext) {
     tmuxClient: () => registry.getTmuxClient(),
     tmuxAttachArgs,
     readHookStatusComparison: () => registry.getHookStatusComparison(),
+    readHookDecisionStats: () => hookBroker.stats(),
     readObservabilityDiagnostics: () => observability.snapshot(),
     subscribeBackendInvalidation: (listener) => registry.onInvalidate(listener),
     subscribeSettingsChange: (listener) => registry.onSettingsChange(listener),
@@ -163,7 +207,7 @@ export default function contribute(server: PluginServerContext) {
         overviewDirtyListeners.delete(listener);
       };
     },
-    harnesses,
+    harnesses: runtimeHarnesses,
     boundSessions,
     openSessions,
     finishedUnseen,
@@ -172,8 +216,25 @@ export default function contribute(server: PluginServerContext) {
     resolver,
   });
   return () => {
+    disposed = true;
     clearCachedRexBin();
     stopRpcs();
+    for (const runtime of hookRuntimes.values()) {
+      try {
+        runtime.stop?.();
+      } catch {
+        // Isolate runtime teardown failures during plugin unload.
+      }
+    }
+    void Promise.race([
+      hookBroker.stop("server_stopping").catch(() => undefined),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, STOP_CLOSE_GRACE_MS);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      void hookServer.stop().catch(() => undefined);
+    });
     registry.stop();
     if (!env.VITEST) cleanupHooksIfPluginRemoved({ env });
   };
