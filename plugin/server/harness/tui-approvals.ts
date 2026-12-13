@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { remoteHostOf } from "../../shared/remote.js";
 import { sleep as defaultSleep } from "../backend/async.js";
 import {
   APPROVAL_PROMPT_TITLE_RE,
@@ -14,6 +15,7 @@ import {
   type UpperDialogContext,
 } from "../backend/approval-anchor.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
+import { liveForegroundPids } from "../backend/hook-store.js";
 import {
   AgentInfoSchema,
   GuardedSendKeysResultSchema,
@@ -21,6 +23,7 @@ import {
   PaneReadResultSchema,
   type GuardedSendKeysResult,
 } from "../backend/protocol.js";
+import { stripAnsi } from "../backend/shell-quote.js";
 import {
   BOX_BOTTOM_BORDER_RE,
   BOX_TOP_BORDER_RE,
@@ -43,6 +46,7 @@ import type {
   Decision,
   DecisionRecord,
   HarnessAdapter,
+  HarnessHostContext,
   PendingApproval,
   ResolveResult,
 } from "./types.js";
@@ -53,7 +57,13 @@ const MAX_TRACKED_SESSIONS = 64;
 const MAX_RETAINED_OUTCOMES = 32;
 /** Poll intervals while verifying that arrow navigation moved the cursor to the workspace-trust option. */
 const WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS = [80, 120, 200, 300] as const;
+/** Strictly bounded wait delays (max 120 ms total) before first card emission ONLY when local hooks are installed and none arrived yet. */
+export const DEFAULT_HOOK_ARRIVAL_WAIT_DELAYS_MS = [40, 40, 40] as const;
+/** Minimum non-whitespace visible characters required to accept a contiguous suffix match on a cut-off dialog. */
+const MIN_CUTOFF_SUFFIX_NON_WS_CHARS = 6;
 const COMMAND_HEADER_RE = /^(?:command|bash command|shell command|run command)$/i;
+const NON_COMMAND_QUESTION_RE =
+  /\b(?:create|edit|write|make (?:this|these) edits?|modify|overwrite|delete file|read file|fetch|trust)\b/i;
 const COMMAND_QUESTION_RE =
   /\b(?:run (?:this|the following) command|allow (?:this )?(?:\S+ )?command|execute (?:this|the following) command)\b[^?\n]*\?/i;
 const FOLLOWUP_QUESTION_RE = /^(?:run|execute|allow|proceed|do you|would you)\b.*\?$/i;
@@ -69,9 +79,17 @@ const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|ok)(?=$|[\s
 
 export type DialogTruncationReason = "screen_cutoff" | "card_truncated";
 
+/** Visible command excerpt extracted from a recognised shell/command approval dialog for strict hook matching. */
+export interface ParsedCommandCandidate {
+  readonly header: string | null;
+  readonly visibleLines: readonly string[];
+}
+
 export interface ParsedDialog {
   /** Card title: `<label>: <question>` or the generic fallback. */
   title: string;
+  /** Raw question line anchored on screen (empty when unrecognised). */
+  titleLine?: string;
   /** Dialog excerpt anchored on the prompt question (context above + options below, without TUI footer/status noise). */
   preview: string;
   /** Dialog excerpt without raw option lines, used as card `reason` when structured `options` are rendered separately. */
@@ -96,6 +114,45 @@ export interface ParsedDialog {
   truncated: boolean;
   /** Why the dialog content is incomplete when `truncated` is true. */
   truncationReason?: DialogTruncationReason;
+  /** True when the dialog itself was cut off on the terminal screen (`truncationReason === "screen_cutoff"`). */
+  screenCutOff?: boolean;
+  /** Extracted visible command lines when this dialog is a shell/command approval candidate; `null` otherwise. */
+  commandCandidate?: ParsedCommandCandidate | null;
+}
+
+/** Query passed to an optional agent-neutral hook detail source during approval snapshot and Allow re-verification. */
+export interface HookApprovalDetailQuery {
+  readonly paneId: string;
+  readonly terminalId: string;
+  readonly target: ConfigTarget;
+  readonly livePids: ReadonlySet<number>;
+  readonly host?: HarnessHostContext;
+  readonly signal?: AbortSignal;
+}
+
+/** Validated single pending hook command record returned by a {@link TuiApprovalHookDetailSource}. */
+export interface HookApprovalDetailMatch {
+  /** Opaque stable identifier of the matched hook record (for exact Allow re-verification). */
+  readonly recordId: string;
+  /** Tool name reported by the hook record (e.g. `"Bash"`). */
+  readonly toolName: string;
+  /** Raw unsanitized command string from the hook record. */
+  readonly command: string;
+  /** Optional hook event timestamp in Unix epoch milliseconds. */
+  readonly ts?: number;
+}
+
+export type HookApprovalDetailLookupResult =
+  | { readonly status: "matched"; readonly detail: HookApprovalDetailMatch }
+  | { readonly status: "none"; readonly hooksInstalled: boolean }
+  | { readonly status: "ambiguous" | "unavailable" };
+
+/**
+ * Optional agent-neutral hook detail provider injected into {@link createTuiApprovalSupport}.
+ * Strictly improves card display only — never grants or relaxes approval authority.
+ */
+export interface TuiApprovalHookDetailSource {
+  readPendingCommand(query: HookApprovalDetailQuery): Promise<HookApprovalDetailLookupResult>;
 }
 
 function normalizeKeyLine(line: string): string {
@@ -118,6 +175,268 @@ function truncateHead(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   if (maxChars <= 0) return "";
   return maxChars > 1 ? `${text.slice(0, maxChars - 1)}…` : text.slice(0, maxChars);
+}
+
+function isDangerousFormatCode(code: number): boolean {
+  return (
+    code === 0x061c || // ARABIC LETTER MARK
+    (code >= 0x200b && code <= 0x200f) || // ZWSP, ZWNJ, ZWJ, LRM, RLM
+    (code >= 0x2028 && code <= 0x202e) || // LS, PS, LRE, RLE, PDF, LRO, RLO
+    code === 0x2060 || // WORD JOINER
+    (code >= 0x2066 && code <= 0x2069) || // LRI, RLI, FSI, PDI
+    code === 0xfeff // BOM / ZWNBSP
+  );
+}
+
+/**
+ * Render a raw hook-sourced command safely for card display.
+ *
+ * Commands from hook records bypass terminal rendering, so every C0 control (except `\n` and `\t`,
+ * normalizing `\r\n` -> `\n` while visibly escaping bare `\r`), DEL (`0x7f`), 8-bit C1 control
+ * (`U+0080..U+009F`, neutralizing CSI/OSC/ESC sequences), Unicode bidirectional control / zero-width
+ * spoofing codepoints (`U+061C`, `U+200B..U+200F`, `U+2028..U+202E`, `U+2060`, `U+2066..U+2069`,
+ * `U+FEFF`), and lone UTF-16 surrogates are converted to explicit visible escapes.
+ */
+export function sanitizeHookCommand(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  let out = "";
+  for (let i = 0; i < normalized.length; i++) {
+    const code = normalized.charCodeAt(i);
+    if (code === 0x0a || code === 0x09) {
+      out += normalized[i]!;
+      continue;
+    }
+    if (code === 0x0d) {
+      out += "\\r";
+      continue;
+    }
+    if (code < 0x20 || code === 0x7f) {
+      out += `\\x${code.toString(16).padStart(2, "0")}`;
+      continue;
+    }
+    if ((code >= 0x80 && code <= 0x9f) || isDangerousFormatCode(code)) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < normalized.length ? normalized.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += normalized[i]! + normalized[i + 1]!;
+        i += 1;
+      } else {
+        out += `\\u${code.toString(16).padStart(4, "0")}`;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      out += `\\u${code.toString(16).padStart(4, "0")}`;
+      continue;
+    }
+    out += normalized[i]!;
+  }
+  return out;
+}
+
+function safeHeadEnd(text: string, limit: number): number {
+  let end = Math.min(text.length, Math.max(0, limit));
+  if (end > 0 && end < text.length) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return end;
+}
+
+function safeTailStart(text: string, limit: number): number {
+  let start = Math.max(0, text.length - Math.max(0, limit));
+  if (start > 0 && start < text.length) {
+    const code = text.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  }
+  return start;
+}
+
+function formatOmissionMarker(omitted: string): string {
+  let omittedLines = 0;
+  for (let i = 0; i < omitted.length; i++) {
+    if (omitted.charCodeAt(i) === 0x0a) omittedLines += 1;
+  }
+  return omittedLines > 0
+    ? `\n… [${omitted.length} chars, ${omittedLines} lines omitted] …\n`
+    : `\n… [${omitted.length} chars omitted] …\n`;
+}
+
+/**
+ * Format a sanitized command to fit within `maxChars` by showing BOTH head (beginning) and tail
+ * (ending) alongside an explicit count of omitted characters (and lines when multiline).
+ */
+export function formatHeadTailCommand(
+  sanitized: string,
+  maxChars: number = MAX_DIALOG_CHARS,
+): { text: string; truncated: boolean } {
+  if (sanitized.length <= maxChars) return { text: sanitized, truncated: false };
+  if (maxChars <= 3) return { text: sanitized.slice(0, safeHeadEnd(sanitized, maxChars)), truncated: true };
+
+  const multiline = sanitized.includes("\n");
+  let markerReserve = formatOmissionMarker(sanitized).length;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const avail = maxChars - markerReserve;
+    if (avail < 4) break;
+    const headBudget = Math.ceil(avail / 2);
+    const tailBudget = avail - headBudget;
+
+    let headEnd = safeHeadEnd(sanitized, headBudget);
+    let tailStart = safeTailStart(sanitized, tailBudget);
+    if (multiline) {
+      const minHead = Math.floor(headBudget * 0.6);
+      const nlHead = sanitized.lastIndexOf("\n", headEnd);
+      if (nlHead >= minHead) headEnd = nlHead;
+
+      const maxTailStart = sanitized.length - Math.floor(tailBudget * 0.6);
+      const nlTail = sanitized.indexOf("\n", tailStart);
+      if (nlTail >= 0 && nlTail + 1 <= maxTailStart) tailStart = nlTail + 1;
+    }
+
+    if (tailStart <= headEnd) {
+      headEnd = safeHeadEnd(sanitized, headBudget);
+      tailStart = safeTailStart(sanitized, tailBudget);
+      if (tailStart <= headEnd) return { text: sanitized, truncated: false };
+    }
+
+    const omitted = sanitized.slice(headEnd, tailStart);
+    const marker = formatOmissionMarker(omitted);
+    const candidate = `${sanitized.slice(0, headEnd)}${marker}${sanitized.slice(tailStart)}`;
+    if (candidate.length <= maxChars) {
+      return { text: candidate, truncated: true };
+    }
+    markerReserve = Math.max(markerReserve + (candidate.length - maxChars), marker.length);
+  }
+
+  const compactMarker = "\n…\n";
+  const keep = Math.max(0, maxChars - compactMarker.length);
+  const headEnd = safeHeadEnd(sanitized, Math.ceil(keep / 2));
+  const tailStart = safeTailStart(sanitized, keep - headEnd);
+  return {
+    text: `${sanitized.slice(0, headEnd)}${compactMarker}${sanitized.slice(tailStart)}`,
+    truncated: true,
+  };
+}
+
+function stripCommandBoxBorders(rawLines: readonly string[]): string[] {
+  const nonEmpty = rawLines.filter((line) => line.trim().length > 0);
+  if (nonEmpty.length === 0) return [];
+  let lines = [...nonEmpty];
+  if (lines.every((line) => /^\s*[│┃║](?: |$|$)/.test(line) || /^\s*[│┃║]\s*$/.test(line))) {
+    lines = lines.map((line) => line.replace(/^\s*[│┃║] ?/, ""));
+  }
+  const stillNonEmpty = lines.filter((line) => line.trim().length > 0);
+  if (stillNonEmpty.length > 0 && stillNonEmpty.every((line) => /(?:^| )[│┃║]\s*$/.test(line))) {
+    lines = lines.map((line) => line.replace(/ ?[│┃║]\s*$/, ""));
+  }
+  return lines.map((line) => line.trim()).filter(Boolean);
+}
+
+function extractCommandCandidate(
+  upper: UpperDialogContext,
+  titleLine: string,
+  below: readonly string[],
+  screenCutOff: boolean,
+): ParsedCommandCandidate | null {
+  if (trustDialogKind(titleLine) !== null) return null;
+  const upperHeader = upper.upperLines[0]?.trim() ?? "";
+  const dialogHeader =
+    (upper.headerAboveDivider && KNOWN_DIALOG_HEADER_RE.test(upper.headerAboveDivider) ? upper.headerAboveDivider : null) ??
+    (KNOWN_DIALOG_HEADER_RE.test(upperHeader) ? upperHeader : null);
+  const isCommandHeader = dialogHeader !== null && COMMAND_HEADER_RE.test(dialogHeader);
+  const isNonCommandHeader = dialogHeader !== null && !isCommandHeader;
+  if (isNonCommandHeader) return null;
+  if (!isCommandHeader && NON_COMMAND_QUESTION_RE.test(titleLine)) return null;
+
+  const recentUpper = upper.upperLines.slice(-3);
+  const isCommandQuestion =
+    COMMAND_QUESTION_RE.test(titleLine) ||
+    below.some((line) => COMMAND_QUESTION_RE.test(line)) ||
+    recentUpper.some((line) => COMMAND_QUESTION_RE.test(line));
+  if (!isCommandHeader && !isCommandQuestion && !screenCutOff) return null;
+
+  const dividerIndices: number[] = [];
+  for (let i = 0; i < upper.upperRawLines.length; i++) {
+    if (DASHED_DIVIDER_RE.test(upper.upperRawLines[i]!)) dividerIndices.push(i);
+  }
+
+  let rawLines: string[] = [];
+  if (dividerIndices.length >= 2) {
+    const start = dividerIndices[dividerIndices.length - 2]!;
+    const end = dividerIndices[dividerIndices.length - 1]!;
+    rawLines = upper.upperRawLines.slice(start + 1, end);
+  } else if (dividerIndices.length === 1 && screenCutOff) {
+    rawLines = upper.upperRawLines.slice(0, dividerIndices[0]!);
+  } else if (below.length > 0) {
+    const fromBelow = extractCommandFromBelow(below);
+    if (fromBelow) rawLines = fromBelow.split("\n");
+  } else if (isCommandHeader) {
+    rawLines = (COMMAND_HEADER_RE.test(upperHeader) ? upper.upperLines.slice(1) : upper.upperLines).filter(
+      (line) => !/^reason:/i.test(line.trim()),
+    );
+  } else if (screenCutOff) {
+    rawLines = [...upper.upperLines];
+  }
+
+  const visibleLines = stripCommandBoxBorders(rawLines);
+  if (visibleLines.length === 0) return null;
+  return { header: isCommandHeader ? dialogHeader : null, visibleLines };
+}
+
+/**
+ * Strictly verify that a hook record's raw command matches the command currently visible on screen.
+ *
+ * - Strips ANSI SGR/CSI/OSC escapes from `rawCommand` only for comparison against `strip_ansi: true`
+ *   screen captures (bare `\r` is preserved so CR spoofing fails closed).
+ * - Matches backwards in O(N) time (zero regex backtracking) across box-border-stripped visible lines,
+ *   tolerating horizontal tab expansion within a line and terminal soft-wrap / hard-newline joins
+ *   (`[ \t\n]*`) between consecutive visible lines.
+ * - When the dialog is NOT cut off (`!dialog.screenCutOff`), the visible lines must match the ENTIRE
+ *   command from start to end.
+ * - When the dialog IS cut off (`dialog.screenCutOff`), the visible lines must match a CONTIGUOUS SUFFIX
+ *   ending at the end of the command, with at least {@link MIN_CUTOFF_SUFFIX_NON_WS_CHARS} visible
+ *   non-whitespace characters (unless the full command itself matched).
+ */
+export function matchesHookCommandOnScreen(dialog: ParsedDialog, rawCommand: string): boolean {
+  if (dialog.key === null || !dialog.commandCandidate) return false;
+  if (typeof rawCommand !== "string") return false;
+  const cmdNorm = stripAnsi(rawCommand).replace(/\r\n/g, "\n").trim();
+  if (!cmdNorm) return false;
+  const lines = dialog.commandCandidate.visibleLines;
+  if (lines.length === 0) return false;
+
+  let cIdx = cmdNorm.length - 1;
+  let matchedNonWs = 0;
+
+  for (let li = lines.length - 1; li >= 0; li--) {
+    const line = lines[li]!;
+    let si = line.length - 1;
+    while (si >= 0) {
+      const ch = line[si]!;
+      if (ch === " " || ch === "\t") {
+        while (si >= 0 && (line[si] === " " || line[si] === "\t")) si -= 1;
+        if (cIdx < 0 || (cmdNorm[cIdx] !== " " && cmdNorm[cIdx] !== "\t")) return false;
+        while (cIdx >= 0 && (cmdNorm[cIdx] === " " || cmdNorm[cIdx] === "\t")) cIdx -= 1;
+      } else {
+        if (cIdx < 0 || cmdNorm[cIdx] !== ch) return false;
+        si -= 1;
+        cIdx -= 1;
+        matchedNonWs += 1;
+      }
+    }
+    if (li > 0) {
+      while (cIdx >= 0 && (cmdNorm[cIdx] === " " || cmdNorm[cIdx] === "\t" || cmdNorm[cIdx] === "\n")) {
+        cIdx -= 1;
+      }
+    }
+  }
+
+  if (cIdx === -1) return true;
+  if (!dialog.screenCutOff) return false;
+  return matchedNonWs >= MIN_CUTOFF_SUFFIX_NON_WS_CHARS;
 }
 
 function buildLowerPreview(
@@ -430,6 +749,8 @@ function unrecognizedDialog(lines: readonly string[], label: string): ParsedDial
     options: [],
     highlightedOption: null,
     truncated: false,
+    screenCutOff: false,
+    commandCandidate: null,
   };
 }
 
@@ -544,6 +865,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       ? buildAnchoredPreview(effectiveUpper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
       : previewResult;
   const detailResult = extractDialogDetail(effectiveUpper, titleLine, effectiveBelow, contextPreviewResult.text);
+  const commandCandidate = extractCommandCandidate(effectiveUpper, titleLine, effectiveBelow, screenCutOff);
   const cardTruncated = contextPreviewResult.truncated || detailResult.truncated;
   const truncated = screenCutOff || cardTruncated;
   const truncationReason: DialogTruncationReason | undefined = screenCutOff
@@ -555,6 +877,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   const key = [...effectiveUpper.upperLines, titleLine, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
   return {
     title: formatDialogTitle(label, titleLine, effectiveBelow),
+    titleLine: titleLine.trim(),
     preview: previewResult.text,
     contextPreview: contextPreviewResult.text,
     ...(detailResult.detail ? { detail: detailResult.detail } : {}),
@@ -565,6 +888,8 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     highlightedOption: parsedOptions.highlightedOption,
     truncated,
     ...(truncationReason ? { truncationReason } : {}),
+    screenCutOff,
+    commandCandidate,
   };
 }
 
@@ -630,6 +955,10 @@ export interface TuiApprovalOptions {
   readonly denyKeys?: readonly string[];
   /** Optional sleep override for tests; defaults to `backend/async.js` sleep. */
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Optional agent-neutral hook detail source to enrich verified command approval cards (display only). */
+  readonly hookDetailSource?: TuiApprovalHookDetailSource;
+  /** Optional override for bounded wait delays before first card emission when local hooks are installed. */
+  readonly hookWaitDelaysMs?: readonly number[];
 }
 
 /**
@@ -640,12 +969,19 @@ export interface TuiApprovalOptions {
  */
 export const UNRECOGNIZED_BLIND_CARD_POLLS = 3;
 
+interface ActiveHookDetail {
+  readonly recordId: string;
+  readonly command: string;
+}
+
 interface ActiveTuiApproval {
   /** Identity of the dialog the card describes (`null` while only an unrecognised frame was seen). */
   key: string | null;
   /** True when the dialog shown on this card was cut off on screen or truncated to fit the card. */
   truncated: boolean;
   truncationReason?: DialogTruncationReason;
+  /** Non-null when this card's displayed command was sourced from a verified hook record. */
+  hookDetail: ActiveHookDetail | null;
   pending: PendingApproval;
 }
 
@@ -658,6 +994,46 @@ function formatCardDetail(dialog: ParsedDialog): ProviderToolCallDetail | undefi
   if (!dialog.truncated || dialog.detail.type !== "plain_text") return dialog.detail;
   const tag = dialog.truncationReason === "card_truncated" ? "truncated" : "incomplete";
   return { ...dialog.detail, label: `${dialog.detail.label} (${tag})` };
+}
+
+function buildHookEnrichedPresentation(
+  dialog: ParsedDialog,
+  match: HookApprovalDetailMatch,
+): {
+  reason: string;
+  detail: ProviderToolCallDetail;
+  truncated: boolean;
+  truncationReason?: DialogTruncationReason;
+  allowScope: ApprovalAllowScope;
+  overviewSummarySource: NonNullable<PendingApproval["overviewSummarySource"]>;
+} {
+  const sanitized = sanitizeHookCommand(match.command);
+  const header = dialog.commandCandidate?.header ?? `${match.toolName} command`;
+  const titleLine = dialog.titleLine?.trim() || "";
+  const prefix = header ? `${header}\n` : "";
+  const suffix = titleLine ? `\n${titleLine}` : "";
+  const commandBudget = Math.max(200, MAX_DIALOG_CHARS - prefix.length - suffix.length);
+  const formatted = formatHeadTailCommand(sanitized, commandBudget);
+
+  // Principle: hook ONLY improves displayed content — it NEVER relaxes screen_cutoff or card_truncated refusal.
+  const truncated = dialog.truncated || formatted.truncated;
+  const truncationReason: DialogTruncationReason | undefined = dialog.truncationReason
+    ?? (formatted.truncated ? "card_truncated" : undefined);
+  const allowScope = computeAllowScope({ ...dialog, truncated, ...(truncationReason ? { truncationReason } : {}) });
+
+  const screenReason = formatCardReason(dialog);
+  const screenDetail = formatCardDetail(dialog);
+  return {
+    reason: `${prefix}${formatted.text}${suffix}`.trim(),
+    detail: { type: "shell", command: formatted.text },
+    truncated,
+    ...(truncationReason ? { truncationReason } : {}),
+    allowScope,
+    overviewSummarySource: {
+      detail: screenDetail ?? null,
+      reason: screenReason || null,
+    },
+  };
 }
 
 interface SessionApprovalState {
@@ -698,7 +1074,45 @@ export function createTuiApprovalSupport(
   const approveKeys = [...(options.approveKeys ?? ["enter"])];
   const denyKeys = [...(options.denyKeys ?? ["esc"])];
   const sleep = options.sleep ?? defaultSleep;
+  const hookWaitDelaysMs = options.hookWaitDelaysMs ?? DEFAULT_HOOK_ARRIVAL_WAIT_DELAYS_MS;
   const sessions = new Map<string, SessionApprovalState>();
+
+  const queryLocalHookDetail = async (
+    target: ConfigTarget,
+    ctx: ApprovalContext,
+    paneId: string,
+    signal?: AbortSignal,
+  ): Promise<HookApprovalDetailLookupResult> => {
+    if (!options.hookDetailSource) return { status: "unavailable" };
+    if (remoteHostOf(paneId) !== null || remoteHostOf(ctx.pane.terminalId) !== null) {
+      return { status: "unavailable" };
+    }
+    let procInfo;
+    try {
+      procInfo = PaneProcessInfoResultSchema.parse(
+        await ctx.pane.request("pane.process_info", { pane_id: paneId }, { signal }),
+      ).process_info;
+    } catch {
+      return { status: "unavailable" };
+    }
+    if (procInfo.foreground_unknown || procInfo.foreground_process_group_id !== target.pid) {
+      return { status: "unavailable" };
+    }
+    const livePids = liveForegroundPids(procInfo);
+    if (!livePids) return { status: "unavailable" };
+    try {
+      return await options.hookDetailSource.readPendingCommand({
+        paneId,
+        terminalId: ctx.pane.terminalId,
+        target,
+        livePids,
+        ...(ctx.host ? { host: ctx.host } : {}),
+        signal,
+      });
+    } catch {
+      return { status: "unavailable" };
+    }
+  };
 
   const stateFor = (target: ConfigTarget, ctx: ApprovalContext): SessionApprovalState => {
     const key = `${ctx.pane.terminalId}\0${target.instanceId}`;
@@ -755,7 +1169,7 @@ export function createTuiApprovalSupport(
       } catch {
         // Screen preview is best-effort; still show a card while the pane is genuinely blocked.
       }
-      const dialog = parseDialog(screenText, options.label, options.harness);
+      let dialog = parseDialog(screenText, options.label, options.harness);
       const resolvedInEpisode = state.lastResolvedKey !== null || state.lastResolvedFingerprint !== null;
       // The dialog we just answered may still be on screen or mid-redraw until status leaves `blocked`.
       if (
@@ -764,23 +1178,25 @@ export function createTuiApprovalSupport(
       ) {
         return { ...snapshot(), pending: [] };
       }
-      const nextReason = formatCardReason(dialog);
-      const nextDetail = formatCardDetail(dialog);
       const active = state.active;
       const prevScope: ApprovalAllowScope = active?.pending.allowScope ?? "none";
-      const nextScope = computeAllowScope(dialog);
+      const screenScope = computeAllowScope(dialog);
       const scopeReissue =
         active !== null &&
         active.key !== null &&
         dialog.key === active.key &&
-        nextScope !== "none" &&
-        nextScope !== prevScope;
-      const truncationChanged =
+        screenScope !== "none" &&
+        screenScope !== prevScope;
+      // For hook-backed cards whose command exceeded card budget (card_truncated) while the screen itself was not
+      // truncated, keep `active.truncated` stable so subsequent polls do not falsely flag truncationChanged.
+      const screenTruncationDiffers =
         active !== null &&
         active.key !== null &&
         dialog.key !== null &&
         active.key === dialog.key &&
-        (active.truncated !== dialog.truncated || active.truncationReason !== dialog.truncationReason);
+        (active.hookDetail === null
+          ? active.truncated !== dialog.truncated || active.truncationReason !== dialog.truncationReason
+          : dialog.truncated && (!active.truncated || (dialog.screenCutOff && active.truncationReason !== "screen_cutoff")));
       // Paseo never re-renders a card it already shows, so a different decision — including a blind card
       // (`active.key === null`) upgrading to a recognised dialog (`dialog.key !== null`), an actionable
       // scope change (`none -> once`, `none -> trust`, `once <-> trust`), or a dialog's cut-off/truncated
@@ -791,11 +1207,37 @@ export function createTuiApprovalSupport(
       const sameDecision =
         active !== null &&
         !scopeReissue &&
-        !truncationChanged &&
+        !screenTruncationDiffers &&
         (dialog.key === null || (active.key !== null && active.key === dialog.key));
-      if (active && sameDecision) {
+
+      let lateHookUpgradeMatch: HookApprovalDetailMatch | null = null;
+      if (
+        active &&
+        sameDecision &&
+        active.hookDetail === null &&
+        active.truncated &&
+        active.truncationReason === "screen_cutoff" &&
+        dialog.key !== null &&
+        dialog.commandCandidate !== null &&
+        options.hookDetailSource
+      ) {
+        // Late hook arrival for a cut-off screen-only card: NEVER mutate under the same `pending.id`;
+        // instead check once (no wait) and supersede with a fresh `pending.id` if a verified match arrived.
+        const lateLookup = await queryLocalHookDetail(target, ctx, paneId, signal);
+        if (lateLookup.status === "matched" && matchesHookCommandOnScreen(dialog, lateLookup.detail.command)) {
+          lateHookUpgradeMatch = lateLookup.detail;
+        }
+      }
+
+      if (active && sameDecision && !lateHookUpgradeMatch) {
         if (dialog.key !== null) state.unrecognizedPolls = 0;
-        // Same blocked dialog episode (spinner, status bar redraw, or transient unrecognised flicker): keep `pending.id` and `allowScope` stable.
+        // Same blocked dialog episode (spinner, status bar redraw, or transient unrecognised flicker): keep `pending.id`
+        // and `allowScope` stable. For hook-backed cards, NEVER silently swap card content under the same `pending.id`.
+        if (active.hookDetail !== null) {
+          return snapshot();
+        }
+        const nextReason = formatCardReason(dialog);
+        const nextDetail = formatCardDetail(dialog);
         const keepTitle = active.key !== null && dialog.key === null;
         const nextPending: PendingApproval = {
           ...active.pending,
@@ -825,6 +1267,7 @@ export function createTuiApprovalSupport(
           key: active.key,
           truncated: active.truncated,
           ...(active.truncationReason ? { truncationReason: active.truncationReason } : {}),
+          hookDetail: null,
           pending: nextPending,
         };
         return snapshot();
@@ -837,34 +1280,80 @@ export function createTuiApprovalSupport(
       } else {
         state.unrecognizedPolls = 0;
       }
+
+      let matchedHook: HookApprovalDetailMatch | null = lateHookUpgradeMatch;
+      if (!matchedHook && dialog.key !== null && dialog.commandCandidate !== null && options.hookDetailSource) {
+        let lookup = await queryLocalHookDetail(target, ctx, paneId, signal);
+        let waited = false;
+        if (lookup.status === "none" && lookup.hooksInstalled && hookWaitDelaysMs.length > 0) {
+          for (const delayMs of hookWaitDelaysMs) {
+            if (signal?.aborted) break;
+            try {
+              await sleep(delayMs, signal);
+            } catch {
+              break;
+            }
+            if (signal?.aborted) break;
+            waited = true;
+            lookup = await queryLocalHookDetail(target, ctx, paneId, signal);
+            if (lookup.status !== "none") break;
+          }
+        }
+        if (waited && lookup.status === "matched" && !signal?.aborted) {
+          // Re-read the live screen after a bounded wait so we only match against what is currently visible.
+          try {
+            const refreshedScreen = await readVisibleScreen(ctx, paneId, signal);
+            dialog = parseDialog(refreshedScreen, options.label, options.harness);
+          } catch {
+            // If re-read fails after waiting, fail closed and fall back to screen without hook detail.
+            lookup = { status: "unavailable" };
+          }
+        }
+        if (lookup.status === "matched" && matchesHookCommandOnScreen(dialog, lookup.detail.command)) {
+          matchedHook = lookup.detail;
+        }
+      }
+
+      const hookPresentation = matchedHook ? buildHookEnrichedPresentation(dialog, matchedHook) : null;
+      const effectiveReason = hookPresentation ? hookPresentation.reason : formatCardReason(dialog);
+      const effectiveDetail = hookPresentation ? hookPresentation.detail : formatCardDetail(dialog);
+      const effectiveTruncated = hookPresentation ? hookPresentation.truncated : dialog.truncated;
+      const effectiveTruncationReason = hookPresentation ? hookPresentation.truncationReason : dialog.truncationReason;
+      const effectiveScope = hookPresentation ? hookPresentation.allowScope : computeAllowScope(dialog);
+      const overviewSummarySource = hookPresentation?.overviewSummarySource;
+
       const upgradedFromTruncated = Boolean(
         active?.key &&
           active.truncated &&
-          !dialog.truncated &&
+          !effectiveTruncated &&
           dialog.key?.endsWith(active.key),
       );
       const supersededId =
         active &&
         dialog.key !== null &&
-        (active.key === null || scopeReissue || truncationChanged || upgradedFromTruncated)
+        (active.key === null || scopeReissue || screenTruncationDiffers || upgradedFromTruncated || Boolean(lateHookUpgradeMatch))
           ? active.pending.id
           : undefined;
       state.lastResolvedKey = null;
       state.lastResolvedFingerprint = null;
       state.active = {
         key: dialog.key,
-        truncated: dialog.truncated,
-        ...(dialog.truncationReason ? { truncationReason: dialog.truncationReason } : {}),
+        truncated: effectiveTruncated,
+        ...(effectiveTruncationReason ? { truncationReason: effectiveTruncationReason } : {}),
+        hookDetail: matchedHook ? { recordId: matchedHook.recordId, command: matchedHook.command } : null,
         pending: {
           id: `tui-approval:${++state.nextId}:${dialog.fingerprint.slice(0, 8)}`,
           kind: "tool",
           toolName: options.label,
           title: dialog.title,
-          allowScope: nextScope,
-          ...(nextReason ? { reason: nextReason } : {}),
-          ...(nextDetail ? { detail: nextDetail } : {}),
+          allowScope: effectiveScope,
+          ...(effectiveReason ? { reason: effectiveReason } : {}),
+          ...(effectiveDetail ? { detail: effectiveDetail } : {}),
+          ...(overviewSummarySource ? { overviewSummarySource } : {}),
           ...(dialog.options.length > 0 ? { options: dialog.options } : {}),
-          ...(dialog.truncated ? { truncated: true, ...(dialog.truncationReason ? { truncationReason: dialog.truncationReason } : {}) } : {}),
+          ...(effectiveTruncated
+            ? { truncated: true, ...(effectiveTruncationReason ? { truncationReason: effectiveTruncationReason } : {}) }
+            : {}),
           ...(supersededId ? { supersedes: supersededId } : {}),
           createdAt: new Date().toISOString(),
         },
@@ -998,6 +1487,52 @@ export function createTuiApprovalSupport(
               ? "This approval request was truncated on the card; inspect the full request and decide in the terminal."
               : "Part of this approval dialog is cut off in the terminal; inspect the full request and decide in the terminal.",
         };
+      }
+
+      // Live pre-write safety check #3c: for any card backed by hook detail, re-verify right before sending
+      // keys that the exact same single unhandled valid hook record still exists and still matches the live screen.
+      if (decision.type === "allow" && active.hookDetail !== null) {
+        const livePids = liveForegroundPids(procInfo);
+        if (!options.hookDetailSource || !livePids) {
+          clearIfActive();
+          return {
+            type: "rejected",
+            code: "dialog_changed",
+            message: "Could not re-verify the pending hook record against the live terminal prompt; decide in the terminal.",
+          };
+        }
+        let liveHook: HookApprovalDetailLookupResult;
+        try {
+          liveHook = await options.hookDetailSource.readPendingCommand({
+            paneId,
+            terminalId: ctx.pane.terminalId,
+            target,
+            livePids,
+            ...(ctx.host ? { host: ctx.host } : {}),
+            signal,
+          });
+        } catch {
+          clearIfActive();
+          return {
+            type: "rejected",
+            code: "dialog_changed",
+            message: "Could not re-verify the pending hook record against the live terminal prompt; decide in the terminal.",
+          };
+        }
+        if (!isStillActive()) return notPending();
+        const hookStillValid =
+          liveHook.status === "matched" &&
+          liveHook.detail.recordId === active.hookDetail.recordId &&
+          liveHook.detail.command === active.hookDetail.command &&
+          matchesHookCommandOnScreen(live, liveHook.detail.command);
+        if (!hookStillValid) {
+          clearIfActive();
+          return {
+            type: "rejected",
+            code: "dialog_changed",
+            message: "The pending hook record no longer matches the live terminal prompt; review the updated card or decide in the terminal.",
+          };
+        }
       }
 
       const sendGuardedKeys = async (

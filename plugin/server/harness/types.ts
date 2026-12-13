@@ -246,6 +246,15 @@ export interface PendingApproval {
   args?: unknown;
   /** Structured Paseo tool call detail, when extracted by the harness. */
   detail?: ProviderToolCallDetail;
+  /**
+   * Optional screen-only summary override for overview rows (`summarizePendingDecision`).
+   * Set whenever `detail`/`reason` includes auxiliary local detail (such as a hook payload)
+   * so auxiliary command text never surfaces on the overview page.
+   */
+  overviewSummarySource?: {
+    readonly detail?: ProviderToolCallDetail | null;
+    readonly reason?: string | null;
+  };
   approvalMode?: string;
   /** Structured TUI options observed for this approval, when available. */
   options?: readonly ApprovalOptionDescriptor[];
@@ -311,6 +320,8 @@ export type ResolveResult =
 export interface ApprovalContext {
   pane: PaneObservation;
   status: AgentStatus;
+  /** Optional daemon host paths/env for local auxiliary readers (defaults to process host when omitted). */
+  host?: HarnessHostContext;
 }
 /** P3.5B: a sibling native session forked off ours by another process. */
 export interface NativeFork { path: string; sessionId: string; }

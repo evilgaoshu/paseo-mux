@@ -6,6 +6,7 @@ import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
 import type {
@@ -325,7 +326,11 @@ export const claudeAdapter: ClaudeAdapter = {
     read: readClaudeQuotaCache,
   },
   readQuota: ({ host }) => readClaudeQuotaCache(host),
-  ...createTuiApprovalSupport({ label: "Claude Code", harness: "claude" }),
+  ...createTuiApprovalSupport({
+    label: "Claude Code",
+    harness: "claude",
+    hookDetailSource: claudeHookApprovalDetailSource,
+  }),
   isOccupant: isClaudeProcess,
   blockedHint: "Claude Code needs approval in the terminal — run: <attach command>",
 };

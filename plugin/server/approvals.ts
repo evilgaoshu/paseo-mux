@@ -298,17 +298,25 @@ export function summarizePendingDecision(decision: PendingDecision): OverviewPen
   let label: string | null = null;
   let body: string | null = null;
 
-  if (decision.detail) {
-    if (decision.detail.type === "shell") {
-      body = firstMeaningfulLine(decision.detail.command);
-    } else if (decision.detail.type === "plain_text") {
-      body = firstMeaningfulLine(decision.detail.text);
-      const detailLabel = cleanSummaryText(decision.detail.label, 40);
+  // When an approval card carries an explicit screen-only overview source (e.g. when the card
+  // detail/reason was enriched from a local hook payload), NEVER read the enriched `detail`,
+  // `reason`, or `args` into overview summaries.
+  const hasOverviewSource = decision.overviewSummarySource !== undefined;
+  const summaryDetail = hasOverviewSource ? (decision.overviewSummarySource?.detail ?? undefined) : decision.detail;
+  const summaryReason = hasOverviewSource ? (decision.overviewSummarySource?.reason ?? undefined) : decision.reason;
+  const summaryArgs = hasOverviewSource ? undefined : decision.args;
+
+  if (summaryDetail) {
+    if (summaryDetail.type === "shell") {
+      body = firstMeaningfulLine(summaryDetail.command);
+    } else if (summaryDetail.type === "plain_text") {
+      body = firstMeaningfulLine(summaryDetail.text);
+      const detailLabel = cleanSummaryText(summaryDetail.label, 40);
       if (detailLabel && !/^approval details(?:\s*\((?:incomplete|truncated)\))?$/i.test(detailLabel)) {
         label = detailLabel;
       }
     } else {
-      const detailObj = decision.detail as Record<string, unknown>;
+      const detailObj = summaryDetail as Record<string, unknown>;
       for (const key of DETAIL_BODY_KEYS) {
         const candidate = firstMeaningfulLine(detailObj[key]);
         if (candidate) {
@@ -319,10 +327,10 @@ export function summarizePendingDecision(decision: PendingDecision): OverviewPen
     }
   }
 
-  if (!body) {
-    if (isPlainObject(decision.args) && decision.args.truncated !== true) {
+  if (!body && summaryArgs !== undefined) {
+    if (isPlainObject(summaryArgs) && summaryArgs.truncated !== true) {
       for (const key of ARGS_BODY_KEYS) {
-        const value = decision.args[key];
+        const value = summaryArgs[key];
         if (typeof value === "string") {
           const candidate = firstMeaningfulLine(value);
           if (candidate) {
@@ -331,13 +339,13 @@ export function summarizePendingDecision(decision: PendingDecision): OverviewPen
           }
         }
       }
-    } else if (typeof decision.args === "string") {
-      body = firstMeaningfulLine(decision.args);
+    } else if (typeof summaryArgs === "string") {
+      body = firstMeaningfulLine(summaryArgs);
     }
   }
 
   if (!body) {
-    body = firstMeaningfulLine(decision.reason) ?? firstMeaningfulLine(decision.title);
+    body = firstMeaningfulLine(summaryReason) ?? firstMeaningfulLine(decision.title);
   }
 
   const basePrefix = label ?? tool;
@@ -423,7 +431,11 @@ export class ApprovalController {
     return null;
   }
   private approvalContext(): ApprovalContext {
-    return { pane: this.session.observation, status: this.session.state.status };
+    return {
+      pane: this.session.observation,
+      status: this.session.state.status,
+      ...(this.session.deps.host ? { host: this.session.deps.host } : {}),
+    };
   }
   private canAttachTerminal(): boolean {
     const paneId = this.session.observation.paneId() ?? (this.session.state.binding.terminalId || undefined);
