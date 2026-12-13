@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { buildMuxAgentMetadata, MuxHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { buildMuxAgentMetadata } from "../server/session-types.js";
 import { createMuxProvider } from "../server/provider.js";
 import { bindingOf, persistenceOf, type Binding } from "../server/binding.js";
 import type { AgentInfo, PaneProcessIdentityResult } from "../server/backend/protocol.js";

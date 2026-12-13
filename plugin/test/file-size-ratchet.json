@@ -20,7 +20,6 @@
     "server/provider.ts": 933,
     "server/rex/parse.ts": 980,
     "server/rex/session-resolve.ts": 1311,
-    "server/rex/snapshot.ts": 1047,
-    "server/session.ts": 1395
+    "server/rex/snapshot.ts": 1047
   }
 }

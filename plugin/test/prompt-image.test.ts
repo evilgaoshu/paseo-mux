@@ -21,7 +21,8 @@ import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 

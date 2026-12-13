@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { BackendError } from "./backend/types.js";
+import { BackendError, type SubscriptionDescriptor } from "./backend/types.js";
 import { z } from "zod";
 import {
   negotiateProviderCapabilities,
@@ -17,7 +17,6 @@ import type { HarnessAdapter, HarnessConfig, PaneObservation } from "./harness/t
 import { probeCliVersions } from "./cli-versions.js";
 import { createResolver, type AdapterResolver } from "./harness/resolve.js";
 import { checkBackendStatus } from "./backend/status.js";
-import type { SubscriptionDescriptor } from "./backend/types.js";
 import { backendKindOfBackendId, isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { listPaneTargets } from "./backend/targets.js";
 import type { AgentInfo } from "./backend/protocol.js";
@@ -26,7 +25,8 @@ import { discoverSessions } from "./discovery.js";
 import { launchAgent, type LaunchResult } from "./launch.js";
 import { resetAgentInPane, type ResetOrigin } from "./reset.js";
 import { liveChat, muxChats, paneProcesses } from "./rpc-chats.js";
-import { MuxHarnessSession, capabilitiesFor, pendingBinding, type SessionDeps } from "./session.js";
+import { MuxHarnessSession } from "./session.js";
+import { capabilitiesFor, pendingBinding, type SessionDeps } from "./session-types.js";
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";

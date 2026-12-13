@@ -8,7 +8,8 @@ import {
   UNRECOGNIZED_BLIND_CARD_POLLS,
 } from "../server/harness/tui-approvals.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
-import { capabilitiesFor, MuxHarnessSession } from "../server/session.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import { bindingOf } from "../server/binding.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
