@@ -10,6 +10,7 @@ import {
   createCodexIncrementalParser,
   parseCodexSnapshot,
 } from "../server/harness/codex/transcript.js";
+import { mapCodexToolDetail } from "../server/harness/codex/tool-detail.js";
 
 const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
 
@@ -804,5 +805,120 @@ describe("codex transcript parsing", () => {
         parseCodexSnapshot(lines.slice(0, i + 1), { namespace: "codex:sess-ctx" }),
       );
     }
+  });
+
+  it("formats failed shell tool errorText without interpolating null or zero exit codes (#325)", () => {
+    // Primary repro: JSON output with success: false and no exit_code must not say "Command exited with code null."
+    const noExitCode = mapCodexToolDetail(
+      "shell",
+      { command: "ls" },
+      JSON.stringify({ output: "err", success: false }),
+    );
+    expect(noExitCode).toEqual({
+      detail: { type: "shell", command: "ls", output: "err", exitCode: null },
+      failed: true,
+      errorText: "Command failed.",
+    });
+
+    // Bare { success: false } without output/metadata/exit_code must still be detected as failed without "code null".
+    const bareSuccessFalse = mapCodexToolDetail(
+      "shell",
+      { command: "ls" },
+      JSON.stringify({ success: false }),
+    );
+    expect(bareSuccessFalse).toEqual({
+      detail: { type: "shell", command: "ls", output: '{"success":false}', exitCode: null },
+      failed: true,
+      errorText: "Command failed.",
+    });
+
+    // JSON output with success: false and exit_code: 0 must not say "Command exited with code 0."
+    const zeroExitFailed = mapCodexToolDetail(
+      "shell_command",
+      { command: "ls" },
+      JSON.stringify({ output: "err", exit_code: 0, success: false }),
+    );
+    expect(zeroExitFailed).toEqual({
+      detail: { type: "shell", command: "ls", output: "err", exitCode: 0 },
+      failed: true,
+      errorText: "Command failed.",
+    });
+
+    // JSON output with non-zero metadata.exit_code and success: false preserves the numeric exit code message.
+    const metaExitFailed = mapCodexToolDetail(
+      "shell",
+      { command: "ls" },
+      JSON.stringify({ output: "err", metadata: { exit_code: 2 }, success: false }),
+    );
+    expect(metaExitFailed).toEqual({
+      detail: { type: "shell", command: "ls", output: "err", exitCode: 2 },
+      failed: true,
+      errorText: "Command exited with code 2.",
+    });
+
+    // Non-string object outputs handle success: false and metadata.exit_code consistently.
+    expect(
+      mapCodexToolDetail("shell", { command: "ls" }, { output: "err", success: false }),
+    ).toEqual({
+      detail: { type: "shell", command: "ls", output: "err", exitCode: null },
+      failed: true,
+      errorText: "Command failed.",
+    });
+    expect(
+      mapCodexToolDetail("shell", { command: "ls" }, { output: "err", metadata: { exit_code: 2 }, success: false }),
+    ).toEqual({
+      detail: { type: "shell", command: "ls", output: "err", exitCode: 2 },
+      failed: true,
+      errorText: "Command exited with code 2.",
+    });
+
+    // Non-shell tools never interpolate null on failed outputs.
+    const failedJson = JSON.stringify({ output: "err", success: false });
+    const emptyFailedJson = JSON.stringify({ output: "", success: false });
+    expect(
+      mapCodexToolDetail("apply_patch", "*** Update File: a.ts\n@@\n-1\n+2", failedJson),
+    ).toMatchObject({ failed: true, errorText: "err" });
+    expect(
+      mapCodexToolDetail("apply_patch", "*** Update File: a.ts\n@@\n-1\n+2", emptyFailedJson),
+    ).toMatchObject({ failed: true, errorText: "Patch failed." });
+    expect(
+      mapCodexToolDetail("read_file", { path: "a.ts" }, emptyFailedJson),
+    ).toMatchObject({ failed: true, errorText: "Read failed." });
+    expect(
+      mapCodexToolDetail("write_file", { path: "a.ts", content: "x" }, emptyFailedJson),
+    ).toMatchObject({ failed: true, errorText: "Write failed." });
+    expect(
+      mapCodexToolDetail("edit_file", { path: "a.ts", old_string: "a", new_string: "b" }, emptyFailedJson),
+    ).toMatchObject({ failed: true, errorText: "Edit failed." });
+    expect(
+      mapCodexToolDetail("custom_tool", { k: "v" }, emptyFailedJson),
+    ).toMatchObject({ failed: true, errorText: "Tool failed." });
+  });
+
+  it("emits 'Command failed.' in batch and incremental Codex timelines for failed shell output without exit_code (#325)", () => {
+    const lines = [
+      line({ timestamp: "2026-12-13T08:00:00.000Z", ordinal: 0, type: "session_meta", payload: { id: "s-325" } }),
+      line({ timestamp: "2026-12-13T08:00:01.000Z", ordinal: 1, type: "event_msg", payload: { type: "task_started", turn_id: "t1" } }),
+      line({ timestamp: "2026-12-13T08:00:02.000Z", ordinal: 2, type: "response_item", payload: { type: "function_call", call_id: "c1", name: "shell", arguments: JSON.stringify({ command: "ls" }) } }),
+      line({ timestamp: "2026-12-13T08:00:03.000Z", ordinal: 3, type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: JSON.stringify({ output: "err", success: false }) } }),
+      line({ timestamp: "2026-12-13T08:00:04.000Z", ordinal: 4, type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } }),
+    ];
+
+    const snap = parseCodexSnapshot(lines, { namespace: "codex:s-325" });
+    expect(snap.items).toHaveLength(1);
+    expect(snap.items[0]).toMatchObject({
+      type: "tool_call",
+      name: "shell",
+      status: "failed",
+      error: "Command failed.",
+      detail: { type: "shell", command: "ls", output: "err", exitCode: null },
+    });
+
+    const parser = createCodexIncrementalParser({ namespace: "codex:s-325" });
+    const state = parser.createState({ path: "/tmp/s-325.jsonl" });
+    for (let i = 0; i < lines.length; i++) {
+      parser.fold(state, [lines[i]!], i, { path: "/tmp/s-325.jsonl" });
+    }
+    expect(parser.toSnapshot(state, { path: "/tmp/s-325.jsonl" })).toEqual(snap);
   });
 });
