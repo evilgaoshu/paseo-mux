@@ -1,10 +1,17 @@
 import { mapConcurrent } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
-import { deriveHookStatus } from "../backend/hook-events.js";
+import { deriveHookStatus, type HookDerivedStatus } from "../backend/hook-events.js";
+import {
+  isPreferHookStatusEnabled,
+  listHookEventFilesBounded,
+  readLocalPaneHookStatus,
+  UNKNOWN_HOOK_STATUS,
+  type PreferHookStatusSetting,
+} from "../backend/hook-status.js";
 import { liveForegroundPids } from "../backend/hook-store.js";
 import { extractAgentRootPid } from "../backend/blocking-subprocess-tree.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
-import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { resolveLayeredSessionRef } from "../backend/session-ref.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
@@ -85,6 +92,10 @@ export interface TmuxSnapshotStoreDeps {
   readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
   /** Optional shadow-mode hook comparator (tmux-only, pure observation with zero behavioral effect). */
   hookShadow?: TmuxHookShadowTracker;
+  /** Experimental opt-in (default `false`): prefer validated local lifecycle hook events over screen detection. */
+  preferHookStatus?: PreferHookStatusSetting;
+  /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
+  hookStatusTimeoutMs?: number;
 }
 
 /**
@@ -102,6 +113,8 @@ export class TmuxSnapshotStore {
   private readonly now: () => number;
   private readonly readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
   private readonly hookShadow: TmuxHookShadowTracker;
+  private readonly preferHookStatus?: PreferHookStatusSetting;
+  private readonly hookStatusTimeoutMs?: number;
   private readonly cache: SnapshotCache<TmuxCachedSnapshot>;
   private readonly activityListeners = new Set<() => void>();
 
@@ -116,6 +129,8 @@ export class TmuxSnapshotStore {
     this.now = deps.now;
     this.readProcessStartTimeMs = deps.readProcessStartTimeMs;
     this.hookShadow = deps.hookShadow ?? new TmuxHookShadowTracker();
+    this.preferHookStatus = deps.preferHookStatus;
+    this.hookStatusTimeoutMs = deps.hookStatusTimeoutMs;
     this.cache = new SnapshotCache({
       ttlMs: deps.ttlMs,
       now: deps.now,
@@ -171,6 +186,32 @@ export class TmuxSnapshotStore {
     return this.cache.bypass(() => this.captureSnapshot(options), effective);
   }
 
+  /** Whether opt-in hook-first status detection is currently enabled. */
+  isPreferHookStatus(): boolean {
+    return isPreferHookStatusEnabled(this.preferHookStatus);
+  }
+
+  private async readHookStatusForPane(
+    entry: EnrichedPane,
+    dirEntries?: readonly string[],
+  ): Promise<HookDerivedStatus> {
+    if (entry.detectedKind === null || entry.preservedUnknown) return UNKNOWN_HOOK_STATUS;
+    const sessionId = entry.agentSession?.kind === "id" ? entry.agentSession.value : null;
+    return readLocalPaneHookStatus({
+      paneId: entry.nsPaneId,
+      expectedAgent: entry.detectedKind,
+      expectedSessionId: sessionId,
+      proc: entry.proc,
+      eventsDir: tmuxEventsStateDir(this.hookStore),
+      home: this.hookStore.home,
+      env: this.hookStore.env,
+      dirEntries,
+      readProcessStartTimeMs: this.readProcessStartTimeMs,
+      now: this.now,
+      timeoutMs: this.hookStatusTimeoutMs,
+    });
+  }
+
   /**
    * The agent `target` names (see {@link resolveTmuxAgent}), captured live for that pane only: one `list-panes` plus the
    * matching pane's process inspection and `capture-pane`, instead of a full-server snapshot that inspects and captures
@@ -190,9 +231,14 @@ export class TmuxSnapshotStore {
       return this.tracker.get(nsPaneId)?.name === target || paneTitleName(raw.title) === target;
     });
     const probes = this.getProbes();
+    const preferHook = this.isPreferHookStatus();
     for (const raw of candidates) {
       const entry = await this.enrichPane(await this.inspectPane(raw, probes, options, false), probes, options);
-      const { agent } = this.buildPane(entry);
+      const hookStatus =
+        preferHook && entry.detectedKind !== null && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null
+          ? await this.readHookStatusForPane(entry)
+          : undefined;
+      const { agent } = this.buildPane(entry, hookStatus);
       if (agent && resolveTmuxAgent([agent], target)) return agent;
     }
     return undefined;
@@ -216,7 +262,14 @@ export class TmuxSnapshotStore {
       throw new BackendError("unavailable", `Could not inspect foreground process for tmux pane ${toTmuxPaneId(raw.id)}`);
     }
     const enriched = await this.enrichPane(inspected, probes, options);
-    return this.buildPane(enriched).agent;
+    const hookStatus =
+      this.isPreferHookStatus() &&
+      enriched.detectedKind !== null &&
+      !enriched.preservedUnknown &&
+      remoteHostOf(enriched.nsPaneId) === null
+        ? await this.readHookStatusForPane(enriched)
+        : undefined;
+    return this.buildPane(enriched, hookStatus).agent;
   }
 
   private async inspectPane(
@@ -285,13 +338,22 @@ export class TmuxSnapshotStore {
   }
 
   /** Feeds the pane's screen to the state tracker and builds its `PaneInfo` (and `AgentInfo` when it hosts an agent). */
-  private buildPane({ raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession }: EnrichedPane): {
+  private buildPane(
+    { raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession }: EnrichedPane,
+    hookStatus?: HookDerivedStatus,
+  ): {
     pane: PaneInfo;
     agent: AgentInfo | null;
+    screenStatus: AgentStatus;
   } {
     const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
     const nsTabId = toTmuxTabId(raw.windowId);
-    const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText);
+    const { state, screenStatus } = this.tracker.observe(
+      nsPaneId,
+      detectedKind,
+      screenText,
+      hookStatus ? { hookStatus } : undefined,
+    );
     const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
     const title = raw.title || raw.windowName || null;
 
@@ -320,7 +382,7 @@ export class TmuxSnapshotStore {
       ...(preservedUnknown ? { stale: true } : {}),
     };
 
-    if (detectedKind === null && !state.launchPending) return { pane, agent: null };
+    if (detectedKind === null && !state.launchPending) return { pane, agent: null, screenStatus };
     const agent: AgentInfo = {
       terminal_id: nsPaneId,
       name: state.name ?? paneTitleName(raw.title),
@@ -348,7 +410,7 @@ export class TmuxSnapshotStore {
       revision: state.revision,
       ...(preservedUnknown ? { stale: true } : {}),
     };
-    return { pane, agent };
+    return { pane, agent, screenStatus };
   }
 
   private async captureSnapshot(options: RequestOptions): Promise<TmuxCachedSnapshot> {
@@ -365,11 +427,31 @@ export class TmuxSnapshotStore {
       this.enrichPane(entry, probes, options),
     );
 
+    const preferHook = this.isPreferHookStatus();
+    const hookStatusByPaneId = new Map<string, HookDerivedStatus>();
+    if (preferHook) {
+      const eligible = enriched.filter(
+        (entry) => entry.detectedKind !== null && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null,
+      );
+      if (eligible.length > 0) {
+        const dirEntries = await listHookEventFilesBounded(
+          tmuxEventsStateDir(this.hookStore),
+          this.hookStatusTimeoutMs,
+        );
+        const derivedList = await mapConcurrent(eligible, SNAPSHOT_PANE_CONCURRENCY, (entry) =>
+          this.readHookStatusForPane(entry, dirEntries),
+        );
+        for (let i = 0; i < eligible.length; i++) {
+          hookStatusByPaneId.set(eligible[i]!.nsPaneId, derivedList[i]!);
+        }
+      }
+    }
+
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const processByPaneId = new Map<string, PaneProcessInfo>();
     const paneStateByPaneId = new Map<string, TmuxPaneState>();
-    const shadowTargets: Array<{ entry: EnrichedPane; agent: AgentInfo }> = [];
+    const shadowTargets: Array<{ entry: EnrichedPane; screenStatus: AgentStatus; hookStatus?: HookDerivedStatus }> = [];
     for (const entry of enriched) {
       processByPaneId.set(entry.nsPaneId, entry.proc);
       paneStateByPaneId.set(entry.nsPaneId, {
@@ -379,12 +461,13 @@ export class TmuxSnapshotStore {
         width: entry.raw.width,
         height: entry.raw.height,
       });
-      const { pane, agent } = this.buildPane(entry);
+      const hookStatus = preferHook ? hookStatusByPaneId.get(entry.nsPaneId) : undefined;
+      const { pane, agent, screenStatus } = this.buildPane(entry, hookStatus);
       panes.push(pane);
       if (agent) {
         agents.push(agent);
         if (entry.detectedKind === "claude" && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null) {
-          shadowTargets.push({ entry, agent });
+          shadowTargets.push({ entry, screenStatus, hookStatus });
         }
       }
     }
@@ -403,31 +486,35 @@ export class TmuxSnapshotStore {
    * Never mutates `panes`, `agents`, or `tracker`, and never throws.
    */
   private async observeHookShadow(
-    targets: ReadonlyArray<{ entry: EnrichedPane; agent: AgentInfo }>,
+    targets: ReadonlyArray<{ entry: EnrichedPane; screenStatus: AgentStatus; hookStatus?: HookDerivedStatus }>,
     observedAt: number,
   ): Promise<void> {
     try {
-      const dirEntries = await listHookEventFiles(tmuxEventsStateDir(this.hookStore));
-      await mapConcurrent(targets, SNAPSHOT_PANE_CONCURRENCY, async ({ entry, agent }) => {
+      const needRead = targets.some((t) => t.hookStatus === undefined);
+      const dirEntries = needRead ? await listHookEventFiles(tmuxEventsStateDir(this.hookStore)) : undefined;
+      await mapConcurrent(targets, SNAPSHOT_PANE_CONCURRENCY, async ({ entry, screenStatus, hookStatus }) => {
         try {
-          const sessionId = entry.agentSession?.kind === "id" ? entry.agentSession.value : null;
-          const livePids = entry.proc.foreground_unknown ? null : liveForegroundPids(entry.proc);
-          const agentRootPid = entry.proc.foreground_unknown ? null : extractAgentRootPid(entry.proc);
-          const events = await readTmuxHookEvents(
-            {
-              rawPaneId: entry.raw.id,
-              expectedAgent: "claude",
-              expectedSessionId: sessionId,
-              livePids,
-              agentRootPid,
-              dirEntries,
-              readProcessStartTimeMs: this.readProcessStartTimeMs,
-              now: this.now,
-            },
-            this.hookStore,
-          );
-          const derived = deriveHookStatus(events);
-          this.hookShadow.observe(entry.nsPaneId, agent.agent_status, derived, observedAt);
+          let derived = hookStatus;
+          if (derived === undefined) {
+            const sessionId = entry.agentSession?.kind === "id" ? entry.agentSession.value : null;
+            const livePids = entry.proc.foreground_unknown ? null : liveForegroundPids(entry.proc);
+            const agentRootPid = entry.proc.foreground_unknown ? null : extractAgentRootPid(entry.proc);
+            const events = await readTmuxHookEvents(
+              {
+                rawPaneId: entry.raw.id,
+                expectedAgent: "claude",
+                expectedSessionId: sessionId,
+                livePids,
+                agentRootPid,
+                dirEntries,
+                readProcessStartTimeMs: this.readProcessStartTimeMs,
+                now: this.now,
+              },
+              this.hookStore,
+            );
+            derived = deriveHookStatus(events);
+          }
+          this.hookShadow.observe(entry.nsPaneId, screenStatus, derived, observedAt);
         } catch {
           // Shadow-only observation must never interfere with snapshot delivery.
         }

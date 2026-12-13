@@ -1,4 +1,6 @@
 import type { AgentProbeTable } from "../backend/agent-probes.js";
+import type { HookDerivedStatus } from "../backend/hook-events.js";
+import { readLocalPaneHookStatus, resolveHookFirstStatus } from "../backend/hook-status.js";
 import type { AgentInfo, AgentSessionInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import type { RequestOptions } from "../backend/types.js";
@@ -6,6 +8,7 @@ import { isPlainShellForeground } from "../shell.js";
 import { blockCallJsonResult, blockCallPwdResult, blockCallTitleResult, enrichLocalProcess } from "./block-call.js";
 import { resolveBlockSessionRef } from "./block-session-ref.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
+import { rexEventsStateDir } from "./hooks.js";
 import { toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
   asRecord,
@@ -49,17 +52,49 @@ export function detectRexAgentKind(
   return probes.detectFromProcess(proc) ?? probes.mapAppHint(statusApp);
 }
 
+/** Read validated local lifecycle hook status for a non-stale local Rex block when `preferHookStatus` is enabled. */
+export async function resolveRexLocalHookStatus(
+  config: RexCoreConfig,
+  state: Pick<RexBlockInspectState, "block" | "agentKind" | "agentSession" | "proc" | "stale">,
+  dirEntries?: readonly string[],
+): Promise<HookDerivedStatus | undefined> {
+  if (!config.preferHookStatus()) return undefined;
+  if (state.block.host !== null || state.agentKind === null || state.stale || state.proc.foreground_unknown) {
+    return undefined;
+  }
+  const paneId = toRexPaneId(state.block.id, state.block.host);
+  const expectedSessionId = state.agentSession?.kind === "id" ? state.agentSession.value : null;
+  return readLocalPaneHookStatus({
+    paneId,
+    expectedAgent: state.agentKind,
+    expectedSessionId,
+    proc: state.proc,
+    eventsDir: rexEventsStateDir(config.hookOpts),
+    home: config.hookOpts.home,
+    env: config.hookOpts.env,
+    dirEntries,
+    readProcessStartTimeMs: config.readProcessStartTimeMs,
+    now: config.now,
+    timeoutMs: config.hookStatusTimeoutMs,
+  });
+}
+
 export function buildInspectedBlock(
   deps: Pick<RexBlockInspectDeps, "config" | "blocks">,
   state: RexBlockInspectState,
   startWriteEpoch?: number,
+  hookStatus?: HookDerivedStatus,
 ): InspectedRexBlock {
   const { config, blocks } = deps;
   const { block, pwd, titleRaw, progStatus, proc, agentKind, agentSession } = state;
   const paneId = toRexPaneId(block.id, block.host);
   const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
   const tabId = toRexTabId(block.windowId, block.host);
-  const status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+  const fallbackStatus: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+  const status: AgentStatus =
+    agentKind !== null && !state.stale && hookStatus
+      ? resolveHookFirstStatus(fallbackStatus, hookStatus)
+      : fallbackStatus;
 
   const persistedName = rexBlockLabelName(block.label, block.id);
   let customName: string | null;
@@ -244,24 +279,24 @@ export async function inspectRexBlock(
       agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options);
     }
 
-    return buildInspectedBlock(
-      deps,
-      {
-        block,
-        pwd,
-        titleRaw,
-        progStatusRecords,
-        progStatus,
-        proc,
-        agentKind,
-        agentSession,
-        processGeneration: null,
-        stale: false,
-        lastFreshAt: nowMs,
-        consecutiveFailures: 0,
-      },
-      startWriteEpoch,
-    );
+    const nextState: RexBlockInspectState = {
+      block,
+      pwd,
+      titleRaw,
+      progStatusRecords,
+      progStatus,
+      proc,
+      agentKind,
+      agentSession,
+      processGeneration: null,
+      stale: false,
+      lastFreshAt: nowMs,
+      consecutiveFailures: 0,
+    };
+    const hookStatus = config.preferHookStatus()
+      ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirEntries)
+      : undefined;
+    return buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus);
   }
 
   const prevState = inspectOptions.prevState;
@@ -387,24 +422,24 @@ export async function inspectRexBlock(
     if (agentKind) {
       agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, withinAge ? prevState : undefined);
     }
-    return buildInspectedBlock(
-      deps,
-      {
-        block,
-        pwd,
-        titleRaw,
-        progStatusRecords: new Map(),
-        progStatus: null,
-        proc,
-        agentKind,
-        agentSession,
-        processGeneration: null,
-        stale: false,
-        lastFreshAt: kindConflict ? nowMs : 0,
-        consecutiveFailures: kindConflict ? 0 : nextFailures,
-      },
-      startWriteEpoch,
-    );
+    const nextState: RexBlockInspectState = {
+      block,
+      pwd,
+      titleRaw,
+      progStatusRecords: new Map(),
+      progStatus: null,
+      proc,
+      agentKind,
+      agentSession,
+      processGeneration: null,
+      stale: false,
+      lastFreshAt: kindConflict ? nowMs : 0,
+      consecutiveFailures: kindConflict ? 0 : nextFailures,
+    };
+    const hookStatus = config.preferHookStatus()
+      ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirEntries)
+      : undefined;
+    return buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus);
   }
 
   const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
@@ -417,24 +452,24 @@ export async function inspectRexBlock(
     agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, withinAge ? prevState : undefined);
   }
 
-  return buildInspectedBlock(
-    deps,
-    {
-      block,
-      pwd,
-      titleRaw,
-      progStatusRecords,
-      progStatus,
-      proc,
-      agentKind,
-      agentSession,
-      processGeneration: null,
-      stale: false,
-      lastFreshAt: nowMs,
-      consecutiveFailures: 0,
-    },
-    startWriteEpoch,
-  );
+  const nextState: RexBlockInspectState = {
+    block,
+    pwd,
+    titleRaw,
+    progStatusRecords,
+    progStatus,
+    proc,
+    agentKind,
+    agentSession,
+    processGeneration: null,
+    stale: false,
+    lastFreshAt: nowMs,
+    consecutiveFailures: 0,
+  };
+  const hookStatus = config.preferHookStatus()
+    ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirEntries)
+    : undefined;
+  return buildInspectedBlock(deps, nextState, startWriteEpoch, hookStatus);
 }
 
 /** Targeted single-block full inspect that returns `null` when the block no longer exists. */

@@ -1,5 +1,6 @@
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
 import { remoteHostOf } from "../../shared/remote.js";
+import { listHookEventFilesBounded, readLocalPaneHookStatus, resolveHookFirstStatus } from "../backend/hook-status.js";
 import { rollupStatus } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
@@ -26,7 +27,7 @@ import {
   toHcTabId,
   toHcWorkspaceId,
 } from "./ids.js";
-import { resolveHcSessionRef } from "./session-resolve.js";
+import { hcEventsStateDir, resolveHcSessionRef } from "./session-resolve.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS, HC_ABORT_MESSAGE } from "./transport.js";
 import {
   buildProcessInfo,
@@ -435,6 +436,9 @@ export class HerdrCoreSnapshots {
       for (const key of this.addresses.revisionByAddr.keys()) {
         if (!liveAddrs.has(key)) this.addresses.revisionByAddr.delete(key);
       }
+      for (const key of this.addresses.statusByAddr.keys()) {
+        if (!liveAddrs.has(key)) this.addresses.statusByAddr.delete(key);
+      }
       for (const [key, entry] of this.addresses.pendingLaunches) {
         if (!liveAddrs.has(key) || nowMs - entry.startedAt >= 60_000) {
           this.addresses.pendingLaunches.delete(key);
@@ -446,7 +450,13 @@ export class HerdrCoreSnapshots {
     const spaces = new Map<string, string>();
     const tabs = new Map<string, string>();
     const terminalsByPaneId = new Map<string, HcTerminal>();
-    const mappedList = await mapConcurrent(terminals, SNAPSHOT_TERMINAL_CONCURRENCY, (term) => this.mapTerminal(term));
+    const hookDirEntries =
+      this.config.preferHookStatus() && terminals.some((t) => !isRemoteHcAddress(t.address))
+        ? await listHookEventFilesBounded(hcEventsStateDir(this.config.sessionResolveOpts), this.config.hookStatusTimeoutMs)
+        : undefined;
+    const mappedList = await mapConcurrent(terminals, SNAPSHOT_TERMINAL_CONCURRENCY, (term) =>
+      this.mapTerminal(term, hookDirEntries),
+    );
     for (let i = 0; i < terminals.length; i++) {
       const term = terminals[i]!;
       const mapped = mappedList[i]!;
@@ -471,7 +481,10 @@ export class HerdrCoreSnapshots {
     };
   }
 
-  async mapTerminal(term: HcTerminal): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
+  async mapTerminal(
+    term: HcTerminal,
+    hookDirEntries?: readonly string[],
+  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
     const paneId = toHcPaneId(term.address);
     const machine = hcMachineOfAddress(term.address);
     const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -482,9 +495,8 @@ export class HerdrCoreSnapshots {
     const proc = buildProcessInfo(term, null);
     const probes = this.config.getProbes();
     const agentKind = detectHcAgentKind(term, proc, probes);
-    const status: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
+    const fallbackStatus: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
-    const completionSeq = (status === "idle" || status === "done") && turn > 0 ? turn : null;
 
     const isRemote = isRemoteHcAddress(term.address);
     const agentSession = agentKind
@@ -499,11 +511,54 @@ export class HerdrCoreSnapshots {
         )
       : null;
 
+    let status: AgentStatus = fallbackStatus;
+    let stateChangeSeq = turn;
+    let completionSeq: number | null = (status === "idle" || status === "done") && turn > 0 ? turn : null;
+    let revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
+
+    if (
+      !isRemote &&
+      remoteHostOf(paneId) === null &&
+      this.config.preferHookStatus() &&
+      agentKind !== null &&
+      !proc.foreground_unknown
+    ) {
+      const expectedSessionId = agentSession?.kind === "id" ? agentSession.value : null;
+      const hookStatus = await readLocalPaneHookStatus({
+        paneId,
+        expectedAgent: agentKind,
+        expectedSessionId,
+        proc,
+        eventsDir: hcEventsStateDir(this.config.sessionResolveOpts),
+        home: this.config.sessionResolveOpts.home,
+        env: this.config.sessionResolveOpts.env,
+        dirEntries: hookDirEntries,
+        readProcessStartTimeMs: this.config.readProcessStartTimeMs,
+        now: this.config.now,
+        timeoutMs: this.config.hookStatusTimeoutMs,
+      });
+      status = resolveHookFirstStatus(fallbackStatus, hookStatus);
+      const tracked = this.addresses.observeStatus(term.address, status, turn, { fallbackStatus });
+      stateChangeSeq = tracked.stateChangeSeq;
+      completionSeq = tracked.completionSeq;
+      if (tracked.statusChanged) {
+        revision = Math.max(revision + 1, stateChangeSeq + 1);
+        this.addresses.revisionByAddr.set(term.address, revision);
+      }
+    } else if (agentKind !== null) {
+      // If hook-first status was previously active on this terminal and toggled back OFF, floor seqs so they never
+      // regress and sync tracked status to `fallbackStatus` so re-enabling cannot spuriously bump `completion_seq`.
+      const floored = this.addresses.syncFallbackStatus(term.address, fallbackStatus, turn);
+      if (floored) {
+        stateChangeSeq = floored.stateChangeSeq;
+        completionSeq = floored.completionSeq;
+      }
+    }
+
     const name = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;
     const title = pickHcTitle(term, name);
     const cwd = term.cwd ?? null;
     const fgCwd = term.foreground?.cwd ?? cwd;
-    const revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
 
     const pane: PaneInfo = {
       pane_id: paneId,
@@ -560,7 +615,7 @@ export class HerdrCoreSnapshots {
           focused: false,
           launch_pending: false,
           interactive_ready: status === "idle" || status === "done",
-          state_change_seq: turn,
+          state_change_seq: stateChangeSeq,
           completion_seq: completionSeq,
           cwd,
           foreground_cwd: fgCwd,

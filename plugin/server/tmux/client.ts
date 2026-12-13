@@ -106,6 +106,10 @@ export interface TmuxClientOptions {
   readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
   /** Injectable shadow-mode hook status comparator (for tests). */
   hookShadow?: TmuxHookShadowTracker;
+  /** Experimental opt-in (default `false`): prefer validated local lifecycle hook events over screen detection for status. */
+  preferHookStatus?: boolean | (() => boolean);
+  /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
+  hookStatusTimeoutMs?: number;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
   processDeps?: Partial<ProcessInspectDeps>;
   /** Options for locating the tmux session hook state dir and agent config dirs. */
@@ -179,6 +183,8 @@ export class TmuxClient implements PaneBackend {
       now: options.now ?? Date.now,
       readProcessStartTimeMs: options.readProcessStartTimeMs,
       hookShadow: options.hookShadow,
+      preferHookStatus: options.preferHookStatus,
+      hookStatusTimeoutMs: options.hookStatusTimeoutMs,
     });
     this.processes = new TmuxPaneProcesses({
       execTmux: this.execTmux,
@@ -223,6 +229,11 @@ export class TmuxClient implements PaneBackend {
       nativeInterrupt: false,
       liveSessionRef: false,
     };
+  }
+
+  /** Drop cached snapshots so the next read observes updated runtime settings immediately. */
+  invalidateSnapshots(): void {
+    this.snapshots.invalidate();
   }
 
   /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
