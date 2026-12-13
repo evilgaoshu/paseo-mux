@@ -14,7 +14,7 @@ import { remoteHostOf } from "../shared/remote.js";
 import type { BackendKind } from "../shared/rpc.js";
 import type { AgentSessionRef, AgentStatus } from "./backend/protocol.js";
 import { sameRef } from "./binding.js";
-import { backendKindOfTerminalId, type LivePaneIdentity } from "./finished-unseen.js";
+import { backendKindOfTerminalId, type LivePaneIdentity } from "./finished-unseen-identity.js";
 
 export const MAX_NOTIFICATION_KEY_LENGTH = 128;
 export const MAX_NOTIFICATION_TITLE_LENGTH = 160;

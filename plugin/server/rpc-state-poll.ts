@@ -1,6 +1,7 @@
 import { sessionRefOf } from "./binding.js";
 import type { StateStamper } from "./activity.js";
-import { type FinishedUnseenStore, livePaneIdentities } from "./finished-unseen.js";
+import type { FinishedUnseenStore } from "./finished-unseen.js";
+import { livePaneIdentities } from "./finished-unseen-identity.js";
 import type { AdapterResolver } from "./harness/resolve.js";
 import type { MuxNotifier } from "./notifications.js";
 import { type ActiveBackendResolver, bothSucceeded } from "./rpc-backend.js";
