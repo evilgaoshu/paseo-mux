@@ -223,6 +223,7 @@ async function renderPaneRow(opts: {
   showRowBackend?: boolean;
   hideRowHarness?: boolean;
   canEnablePiInput?: boolean;
+  summaryRow?: unknown;
   remoteHosts?: TestRemoteHostsState | null;
   compact?: boolean;
   navigation?: TestNavigation;
@@ -252,6 +253,7 @@ async function renderPaneRow(opts: {
     showRowBackend: opts.showRowBackend ?? false,
     hideRowHarness: opts.hideRowHarness ?? false,
     canEnablePiInput: opts.canEnablePiInput ?? false,
+    ...("summaryRow" in opts ? { summaryRow: opts.summaryRow } : {}),
     ...("remoteHosts" in opts ? { remoteHosts: opts.remoteHosts } : {}),
     compact,
     theme: THEME,
@@ -1066,6 +1068,17 @@ describe("PaneRow inline close button (Scheme B)", () => {
     const busyStyle = busyPressable.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
     expect(busyStyle({ pressed: true, hovered: true, focused: true })).not.toContain(busyRender.styles.surfaceHovered);
     expect(busyStyle({ pressed: true, hovered: true, focused: true })).not.toContain(busyRender.styles.focusedInset);
+  });
+
+  it("renders an optional summaryRow slot directly under titleRow when provided", async () => {
+    const summaryEl = { type: "Text", props: { children: "Approve: npm test" } };
+    const { metaTree } = await renderPaneRow({
+      item: makeItem({ title: "Decision agent", status: "blocked" }),
+      compact: true,
+      summaryRow: summaryEl,
+    });
+    const summaryMatches = collectElements(metaTree, (el) => el.type === "Text" && el.props?.children === "Approve: npm test");
+    expect(summaryMatches).toHaveLength(1);
   });
 });
 

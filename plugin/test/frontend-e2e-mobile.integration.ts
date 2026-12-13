@@ -702,6 +702,26 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await page.locator("button, [role='button']").filter({ hasText: /^Done$/ }).last().tap();
       await page.getByRole("tablist", { name: "Backend" }).waitFor({ state: "detached", timeout: 10_000 });
 
+      // 1c. Mobile defaults to Status grouping with Idle collapsed by default; tapping Idle expands its rows.
+      const mobileSortTrigger = page.locator("[aria-label='Sort and group: Status, Needs you first']").first();
+      await mobileSortTrigger.waitFor({ state: "visible", timeout: 10_000 });
+      const idleToggle = page
+        .locator("button[aria-label^='Idle,'], [role='button'][aria-label^='Idle,']")
+        .first();
+      await idleToggle.waitFor({ state: "visible", timeout: 10_000 });
+      expect(await idleToggle.getAttribute("aria-expanded"), `${profile.name} Idle collapsed by default`).toBe("false");
+      const piRowBeforeExpand = page.locator(
+        "button[aria-label*=', Pi,'], [role='button'][aria-label*=', Pi,'], button[aria-label^='Pi,'], [role='button'][aria-label^='Pi,']",
+      );
+      expect(await piRowBeforeExpand.count(), `${profile.name} Idle rows hidden while collapsed`).toBe(0);
+      await idleToggle.scrollIntoViewIfNeeded();
+      await idleToggle.tap();
+      await waitFor(
+        `${profile.name} Idle section expanded on tap`,
+        async () => ((await idleToggle.getAttribute("aria-expanded")) === "true" ? true : undefined),
+        10_000,
+      );
+
       // 2. Touch interaction + explicit Refresh RPC check (on iPhone 15 Pro).
       // Note on React Native Web RefreshControl: Paseo's Expo Web bundle uses `react-native-web`'s `RefreshControl`,
       // which strips `onRefresh`/`refreshing` and renders a plain `<View>` (native iOS UIRefreshControl / Android
@@ -852,9 +872,14 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await dismissMobileSheet(page, "Open in terminal");
 
       // 6. Chat page approval card (`[Allow]` / `[Deny]`) + Composer `Mux` pill on narrow viewport.
-      const nextBlockedBtn = page.locator("button, [role='button']").filter({ hasText: /^Next$/ }).first();
-      await nextBlockedBtn.waitFor({ state: "visible", timeout: 10_000 });
-      await nextBlockedBtn.tap();
+      // 1-blocked banner renders a single "Open" button (no Show/Next) for one-tap navigation to the blocked agent.
+      expect(
+        await page.locator("button, [role='button']").filter({ hasText: /^(Show|Next)$/ }).count(),
+        `${profile.name} 1-blocked banner omits Show/Next`,
+      ).toBe(0);
+      const openBlockedBtn = page.locator("button, [role='button']").filter({ hasText: /^Open$/ }).first();
+      await openBlockedBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await openBlockedBtn.tap();
       await waitFor(
         `${profile.name} approval card rendered in chat`,
         async () => {
@@ -1420,6 +1445,15 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await approvePluginIfPrompted(page);
       await openMuxOverview(page, "mob-ws");
 
+      // Compact defaults to Status grouping; explicitly switch to Project in SortSheet to verify 3-backend Project header wrapping.
+      const sortBtn = page.locator("[aria-label^='Sort and group:']").first();
+      await sortBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await sortBtn.tap();
+      const projectRadio = page.locator("[role='radiogroup'][aria-label='Group by'] [role='radio']").filter({ hasText: "Project" }).first();
+      await projectRadio.waitFor({ state: "visible", timeout: 10_000 });
+      await projectRadio.tap();
+      await page.locator("button, [role='button']").filter({ hasText: /^Done$/ }).last().tap();
+
       const threeBackendHeader = page
         .locator("[role='heading'][aria-label='my-awesome-project, herdr-core, Rex, tmux']:visible")
         .first();
@@ -1569,10 +1603,10 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       );
       await desktopPage.getByTestId("mux-sidebar-badge-blocked").waitFor({ state: "visible", timeout: 15_000 });
 
-      // Mobile opens Overview -> sees `1 agent needs you` -> taps `Next` to jump to the approval chat -> taps `[Allow]`.
+      // Mobile opens Overview -> sees `1 agent needs you` -> taps `Open` (one tap) to jump to the approval chat -> taps `[Allow]`.
       await openMuxOverview(mobilePage, "mob-ws");
       await mobilePage.getByText("1 agent needs you", { exact: false }).first().waitFor({ state: "visible", timeout: 20_000 });
-      await mobilePage.locator("button, [role='button']").filter({ hasText: /^Next$/ }).first().tap();
+      await mobilePage.locator("button, [role='button']").filter({ hasText: /^Open$/ }).first().tap();
       await waitFor(
         "Mobile approval card visible",
         async () => {
@@ -1658,7 +1692,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await call(muxPaneSeenRpc, { terminalId: fakeClaudePaneId });
       await openMuxOverview(desktopPage, "mob-ws");
       await mobilePage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().tap();
-      await mobilePage.getByText("mob-ws", { exact: false }).first().waitFor({ state: "visible", timeout: 15_000 });
+      await mobilePage.locator("[aria-label='Filter panes']").first().waitFor({ state: "visible", timeout: 15_000 });
 
       // Confirm Desktop Overview shows neither `Needs you` nor any `mux-unseen-dot` before triggering background turn 1.
       await waitFor(
@@ -1768,7 +1802,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
 
       // Direction 2 (Reverse): Mobile returns to Overview -> background turn 2 -> BOTH show green dot -> Desktop views -> Mobile green dot clears!
       await mobilePage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().tap();
-      await mobilePage.getByText("mob-ws", { exact: false }).first().waitFor({ state: "visible", timeout: 15_000 });
+      await mobilePage.locator("[aria-label='Filter panes']").first().waitFor({ state: "visible", timeout: 15_000 });
       // Allow Mobile's `MuxChatViewer` cleanup (`viewing: false`) to settle on the daemon before triggering turn 2.
       await mobilePage.waitForTimeout(500);
 

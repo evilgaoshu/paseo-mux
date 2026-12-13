@@ -28,6 +28,26 @@ export type BindingMode = "native-ref" | "pane";
  */
 export type SessionRefTiming = "immediate" | "lazy";
 
+/** Context passed to an adapter's open-time unresolvable-session-ref predictor. */
+export interface UnresolvableSessionRefContext {
+  readonly isRemote: boolean;
+  readonly host?: HarnessHostContext;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Result of predicting at chat open time whether a lazy-ref session can ever resolve its native session reference:
+ * - `true` or `{ unresolvable: true, notice? }`: deterministically unresolvable (emit warning immediately on open).
+ * - `false` or `"unknown"`: resolvable or uncertain (stay quiet on open; fall back to post-turn warning if still null).
+ */
+export type UnresolvableSessionRefPrediction =
+  | boolean
+  | "unknown"
+  | {
+      readonly unresolvable: true;
+      readonly notice?: { readonly title: string; readonly description: string };
+    };
+
 /** Daemon host paths/env passed to adapter discovery and overview helpers. */
 export interface HarnessHostContext {
   home: string;
@@ -427,6 +447,17 @@ export interface HarnessAdapter {
    * Dismissed automatically if a native session reference is later adopted.
    */
   readonly unresolvedSessionNotice?: { readonly title: string; readonly description: string };
+  /**
+   * Optional open-time predictor for `sessionRefTiming: "lazy"` adapters: returns `true` (or
+   * `{ unresolvable: true, notice? }`) only when the running process's `argv` and backend capabilities
+   * deterministically guarantee that no native session reference will arrive on turn 1.
+   * Returning `false` or `"unknown"` defers to the post-turn fallback notice.
+   */
+  predictUnresolvableSessionRef?(
+    argv: readonly string[],
+    capabilities: BackendCapabilities | undefined,
+    ctx: UnresolvableSessionRefContext,
+  ): Promise<UnresolvableSessionRefPrediction> | UnresolvableSessionRefPrediction;
   /** How a session learns that a native turn ended. */
   readonly turnEvidence: TurnEvidence;
   /** Directories this adapter's session files may live under (used to confine overview transcript reads). */

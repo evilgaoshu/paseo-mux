@@ -5,7 +5,7 @@ import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { BackendKind, PaneAgentStatus } from "../../shared/rpc.js";
 import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusTone, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
-import type { OverviewGroupBy, SortDirection } from "../view.js";
+import type { OverviewGroupBy, SortDirection, StatusSectionBucket } from "../view.js";
 import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 export function Button({ label, onPress, styles, kind = "secondary", disabled, accessibilityLabel }: {
@@ -288,12 +288,27 @@ export function BackendIcon({ backend, color, size = 12 }: { backend: BackendKin
 }
 
 const GROUP_BY_ICONS: Record<OverviewGroupBy, string> = {
+  status: "CircleAlert",
   project: "Folder",
   host: "Server",
   agent: "Bot",
   backend: "Layers",
   activity: "Clock",
 };
+
+const STATUS_SECTION_ICONS: Record<StatusSectionBucket, string> = {
+  blocked: "CircleAlert",
+  finished: "CircleCheck",
+  working: "Play",
+  idle: "Circle",
+  unknown: "CircleHelp",
+  terminals: "Terminal",
+};
+
+/** Lucide icon for a status-grouped section header (never colour alone). */
+export function StatusSectionIcon({ bucket, color, size = 14 }: { bucket: StatusSectionBucket; color: string; size?: number }) {
+  return <Icon name={STATUS_SECTION_ICONS[bucket]} size={size} color={color} />;
+}
 
 /** Lucide icon for a dynamic overview grouping dimension. */
 export function GroupByIcon({ groupBy, color, size = 14 }: { groupBy: OverviewGroupBy; color: string; size?: number }) {

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../client/helpers.js";
 import { resetOverviewState } from "../client/overview-state.js";
+import { ACTION_JUMP_NEXT_BLOCKED } from "../client/shortcuts.js";
 import { paneSections } from "../client/view.js";
 import { overviewAgentSchema, type CompanionStatus, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import { boundChats } from "./remote-fixtures.js";
@@ -114,14 +115,17 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   FlatList: "FlatList",
   Icon: "Icon",
   Loading: "Loading",
+  Shortcut: "Shortcut",
   TextInput: "TextInput",
 }));
 
 const useTickSpy = vi.fn(() => 0);
+const openAgentSpy = vi.fn();
 
 vi.mock("../client/ui/hooks.js", () => ({
   useCopyText: () => mockCopyText,
   useInstallCompanion: () => mockInstallCompanion,
+  useOpenAgent: () => ({ open: openAgentSpy, link: { isPending: false, error: null } }),
   useOverview: () => mockOverviewState,
   useRemoteHosts: (workspaces: unknown, currentServerId?: string | null, hostFilter?: string, backendFilter?: string) =>
     useRemoteHostsSpy(workspaces, currentServerId, hostFilter, backendFilter),
@@ -154,6 +158,7 @@ const SearchIcon = () => null;
 const SortDirectionIcon = () => null;
 const SortIcon = () => null;
 const StatusIcon = () => null;
+const StatusSectionIcon = () => null;
 const PaneRow = () => null;
 const WorkspaceSection = () => null;
 const PaneSheet = () => null;
@@ -164,7 +169,7 @@ const FilterSheet = () => null;
 const SortSheet = () => null;
 const RemoteHostAliasSheet = () => null;
 
-vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon }));
+vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon, StatusSectionIcon }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
 vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
@@ -374,7 +379,12 @@ describe("MuxOverviewScreen banners", () => {
     expect(banners).toHaveLength(5);
   });
 
-  it("displays pendingDecision.summary in the blocked banner and falls back cleanly to labels when null (#280)", async () => {
+  it("displays pendingDecision.summary in the blocked banner slots and omits it cleanly when null (#280)", async () => {
+    const blockedBannerModPath = "../client/ui/blocked-banner.js";
+    const { BlockedBannerRow, BlockedBannerSingleBody } = (await import(blockedBannerModPath)) as {
+      BlockedBannerRow: { type: (props: Record<string, unknown>) => unknown };
+      BlockedBannerSingleBody: { type: (props: Record<string, unknown>) => unknown };
+    };
     const singleWithSummary = await renderOverview({
       connection: { status: "connected", version: "0.1.0" },
       piEnabled: true,
@@ -387,8 +397,12 @@ describe("MuxOverviewScreen banners", () => {
         }),
       ]),
     });
-    const singleBanner = collectElements(singleWithSummary, (el) => el.type === Banner && el.props?.title === "1 agent needs you")[0];
-    expect(singleBanner?.props?.children).toBe("Deploy worker: Run kubectl apply");
+    const singleBodyEl = collectElements(singleWithSummary, (el) => el.type === BlockedBannerSingleBody)[0]!;
+    const renderedSingle = BlockedBannerSingleBody.type(singleBodyEl.props as Record<string, unknown>);
+    const singleSummary = collectElements(renderedSingle, (el) => el.props?.testID === "mux-banner-summary");
+    expect(singleSummary).toHaveLength(1);
+    expect(singleSummary[0]?.props?.children).toBe("Run kubectl apply");
+    expect(singleSummary[0]?.props?.numberOfLines).toBe(1);
 
     const singleFallback = await renderOverview({
       connection: { status: "connected", version: "0.1.0" },
@@ -398,8 +412,9 @@ describe("MuxOverviewScreen banners", () => {
         piAgent("hc:t1", { status: "blocked", title: "Deploy worker", pendingDecision: null }),
       ]),
     });
-    const fallbackBanner = collectElements(singleFallback, (el) => el.type === Banner && el.props?.title === "1 agent needs you")[0];
-    expect(fallbackBanner?.props?.children).toBe("Deploy worker");
+    const fallbackBodyEl = collectElements(singleFallback, (el) => el.type === BlockedBannerSingleBody)[0]!;
+    const renderedFallback = BlockedBannerSingleBody.type(fallbackBodyEl.props as Record<string, unknown>);
+    expect(collectElements(renderedFallback, (el) => el.props?.testID === "mux-banner-summary")).toEqual([]);
 
     const multipleBlocked = await renderOverview({
       connection: { status: "connected", version: "0.1.0" },
@@ -420,8 +435,13 @@ describe("MuxOverviewScreen banners", () => {
         piAgent("hc:t4", { status: "blocked", title: "Delta", pendingDecision: null }),
       ]),
     });
-    const multiBanner = collectElements(multipleBlocked, (el) => el.type === Banner && el.props?.title === "4 agents need you")[0];
-    expect(multiBanner?.props?.children).toBe("Alpha (Run npm publish), Beta, Gamma (Target prod?), …");
+    const bannerRows = collectElements(multipleBlocked, (el) => el.type === BlockedBannerRow);
+    expect(bannerRows).toHaveLength(3);
+    const renderedRows = bannerRows.map((row) => BlockedBannerRow.type(row.props as Record<string, unknown>));
+    const rowSummaries = renderedRows.map((tree) => collectElements(tree, (el) => el.props?.testID === "mux-banner-summary")[0]?.props?.children ?? null);
+    expect(rowSummaries).toEqual(["Run npm publish", null, "Target prod?"]);
+    const firstPressable = collectElements(renderedRows[0], (el) => el.props?.accessibilityRole === "button")[0];
+    expect(firstPressable?.props?.accessibilityLabel).toContain("Run npm publish");
   });
 
   it("does not show a top degraded-input warning banner on the overview (rows and PaneSheet already surface degraded state)", async () => {
@@ -1579,14 +1599,14 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(sortSheets[0]!.props?.open).toBe(false);
     expect(collectElements(flatListContent(overviewList(initial).props!), (el) => el.type === SortSheet)).toEqual([]);
 
-    // Compact (mobile 390px) trigger shrinks to an icon-only button so the search box gets full width,
-    // while keeping the full spoken accessibilityLabel and hover/focus states intact.
+    // Compact (mobile 390px) defaults to status-first grouping and shrinks the trigger to an icon-only button
+    // so the search box gets full width, while keeping the full spoken accessibilityLabel and muted default icon color.
     const compactDefaultTree = await renderOverview(data, undefined, { compact: true });
     const compactDefaultTrigger = collectElements(
       compactDefaultTree,
       (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Sort and group:"),
     )[0]!;
-    expect(compactDefaultTrigger.props?.accessibilityLabel).toBe("Sort and group: Project, A → Z");
+    expect(compactDefaultTrigger.props?.accessibilityLabel).toBe("Sort and group: Status, Needs you first");
     expect(collectElements(compactDefaultTrigger, (el) => el.type === "Text")).toEqual([]);
     expect(collectElements(compactDefaultTrigger, (el) => el.type === SortIcon)[0]!.props?.color).toBe(theme.colors.foregroundMuted);
     expect(collectElements(compactDefaultTrigger, (el) => el.type === SortDirectionIcon)[0]!.props).toMatchObject({ dir: "asc", color: theme.colors.foregroundMuted });
@@ -2163,5 +2183,332 @@ describe("MuxOverviewScreen virtualized list", () => {
     for (const badge of badges) {
       expect(badge.props?.style).not.toEqual(expect.objectContaining({ flexShrink: 0 }));
     }
+  });
+
+  it("renders blocked banner variants for 1, 2–3, and >3 blocked agents and opens the exact target without sending keys", async () => {
+    const blockedBannerModPath = "../client/ui/blocked-banner.js";
+    const { BlockedBannerRow, BlockedBannerSingleBody, blockedBannerItemParts } = (await import(blockedBannerModPath)) as {
+      BlockedBannerRow: { type: (props: Record<string, unknown>) => unknown };
+      BlockedBannerSingleBody: { type: (props: Record<string, unknown>) => unknown };
+      blockedBannerItemParts: (item: unknown, nowMs: number) => { label: string; project: string; since: string | null; meta: string };
+    };
+    const nowIso = "2026-12-12T12:00:00Z";
+    const baseData = (agents: OverviewAgent[]) => ({
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      serverNow: nowIso,
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith(agents),
+    });
+
+    // 1 blocked agent: single "Open" button only (no Show/Next), tapping opens that agent directly.
+    const oneAgent = piAgent("hc:b1", { status: "blocked", title: "Alpha", stateChangedAt: "2026-12-12T11:57:00Z", cwd: "/repo/alpha" });
+    const oneTree = await renderOverview(baseData([oneAgent]), undefined, { compact: true });
+    const oneBanner = collectElements(oneTree, (el) => el.type === Banner && el.props?.title === "1 agent needs you")[0]!;
+    expect(oneBanner).toBeDefined();
+    const oneButtons = collectElements(oneBanner.props?.action, (el) => el.type === Button);
+    expect(oneButtons.map((b) => b.props?.label)).toEqual(["Open"]);
+    expect(oneBanner.props?.children).toBeDefined();
+    (oneButtons[0]!.props!.onPress as () => void)();
+    expect(openAgentSpy).toHaveBeenCalledTimes(1);
+    expect(openAgentSpy).toHaveBeenCalledWith(expect.objectContaining({ terminalId: "hc:b1" }), "Alpha");
+
+    // Single-body leaf renders label, project, relative time, and optional summaryRow slot.
+    const singleBodyEl = oneBanner.props?.children as ElementNode;
+    expect(singleBodyEl.type).toBe(BlockedBannerSingleBody);
+    const singleRendered = BlockedBannerSingleBody.type({
+      item: singleBodyEl.props!.item,
+      skewMs: 0,
+      summaryRow: { type: "Text", props: { children: "Approve bash rm?" } },
+      styles: mockStyles,
+    });
+    expect(textContent(singleRendered)).toContain("Approve bash rm?");
+
+    // 2–3 blocked agents: renders tappable rows (no Show/Next buttons) that open each specific agent directly.
+    openAgentSpy.mockClear();
+    resetHooks();
+    const threeAgents = [
+      piAgent("hc:b1", { status: "blocked", title: "Alpha", paneNumber: 1, stateChangedAt: "2026-12-12T11:58:00Z", stateChangedExact: true }),
+      piAgent("hc:b2", { status: "blocked", title: "Beta", paneNumber: 2, stateChangedAt: "2026-12-12T11:55:00Z", stateChangedExact: true }),
+      piAgent("hc:b3", { status: "blocked", title: "Gamma", paneNumber: 3, stateChangedAt: "2026-12-12T11:50:00Z", stateChangedExact: true }),
+    ];
+    const threeTree = await renderOverview(baseData(threeAgents), undefined, { compact: true });
+    const threeBanner = collectElements(threeTree, (el) => el.type === Banner && el.props?.title === "3 agents need you")[0]!;
+    expect(threeBanner).toBeDefined();
+    expect(collectElements(threeBanner.props?.action, (el) => el.type === Button)).toEqual([]);
+    const threeRows = collectElements(threeBanner.props?.children, (el) => el.type === BlockedBannerRow);
+    expect(threeRows).toHaveLength(3);
+    // Tapping row 2 opens specifically hc:b2 (not always the first agent).
+    const row2Item = threeRows[1]!.props!.item;
+    (threeRows[1]!.props!.onPress as (item: unknown) => void)(row2Item);
+    expect(openAgentSpy).toHaveBeenCalledTimes(1);
+    expect(openAgentSpy).toHaveBeenCalledWith(expect.objectContaining({ terminalId: "hc:b2" }), "Beta");
+
+    // Verify BlockedBannerRow parts include agent label, project/cwd basename, relative stateChangedAt time, and summaryRow slot.
+    const parts = blockedBannerItemParts(row2Item, Date.parse(nowIso));
+    expect(parts).toEqual({ label: "Beta", project: "main", since: "5m ago", meta: "main · 5m ago" });
+    const rowRendered = BlockedBannerRow.type({
+      item: row2Item,
+      skewMs: 0,
+      onPress: vi.fn(),
+      summaryRow: { type: "Text", props: { children: "Run npm test?" } },
+      theme,
+      styles: mockStyles,
+    });
+    expect(textContent(rowRendered)).toContain("Run npm test?");
+
+    // Unmatched remote blocked agent falls back to filtering/focusing without calling openAgent.
+    openAgentSpy.mockClear();
+    resetHooks();
+    mockRemoteHostsState = {
+      ...mockRemoteHostsState,
+      supported: true,
+      byMachine: new Map([["homelab", { kind: "unmatched" }]]),
+    };
+    const remoteBlocked = piAgent("hc:homelab/b9", { status: "blocked", title: "Remote Blocked" });
+    const remoteTree = await renderOverview(baseData([remoteBlocked]), undefined, { compact: true });
+    const remoteBanner = collectElements(remoteTree, (el) => el.type === Banner && el.props?.title === "1 agent needs you")[0]!;
+    const remoteOpenBtn = collectElements(remoteBanner.props?.action, (el) => el.type === Button)[0]!;
+    (remoteOpenBtn.props!.onPress as () => void)();
+    expect(openAgentSpy).not.toHaveBeenCalled();
+    const afterFallback = await renderOverview(baseData([remoteBlocked]), undefined, { compact: true });
+    expect(collectElements(afterFallback, (el) => el.type === Banner && el.props?.title === "Focused: Remote Blocked")).toHaveLength(1);
+
+    // >3 blocked agents (5): renders first 3 tappable rows + "Show all 5" button, and clears any active search.
+    resetOverviewState();
+    resetHooks();
+    const fiveAgents = [1, 2, 3, 4, 5].map((n) =>
+      piAgent(`hc:m${n}`, { status: "blocked", title: `Agent ${n}`, paneNumber: n }),
+    );
+    const fiveTreeBeforeSearch = await renderOverview(baseData(fiveAgents), undefined, { compact: true });
+    const searchInput = collectElements(fiveTreeBeforeSearch, (el) => el.type === "TextInput")[0]!;
+    (searchInput.props!.onChangeText as (next: string) => void)("non-matching-query");
+    const fiveTree = await renderOverview(baseData(fiveAgents), undefined, { compact: true });
+    const fiveBanner = collectElements(fiveTree, (el) => el.type === Banner && el.props?.title === "5 agents need you")[0]!;
+    expect(collectElements(fiveBanner.props?.children, (el) => el.type === BlockedBannerRow)).toHaveLength(3);
+    const showAllButtons = collectElements(fiveBanner.props?.action, (el) => el.type === Button);
+    expect(showAllButtons.map((b) => b.props?.label)).toEqual(["Show all 5"]);
+    (showAllButtons[0]!.props!.onPress as () => void)();
+    const afterShowAll = await renderOverview(baseData(fiveAgents), undefined, { compact: true });
+    // Banner hides once filter is set to "blocked", and active search is cleared so all 5 blocked agents render.
+    expect(collectElements(afterShowAll, (el) => el.type === Banner && el.props?.title === "5 agents need you")).toEqual([]);
+    expect(collectElements(afterShowAll, (el) => el.type === "TextInput")[0]!.props?.value).toBe("");
+    const afterShowAllSections = collectElements(afterShowAll, (el) => el.type === WorkspaceSection);
+    expect(afterShowAllSections).toHaveLength(1);
+    expect((afterShowAllSections[0]!.props!.section as { items: unknown[] }).items).toHaveLength(5);
+
+    // Desktop (wide) keeps ACTION_JUMP_NEXT_BLOCKED Shortcut badge across 1, 2–3, and >3 blocked banner variants (compact omits it).
+    for (const group of [[oneAgent], threeAgents, fiveAgents]) {
+      resetOverviewState();
+      resetHooks();
+      const wideBanner = collectElements(
+        await renderOverview(baseData(group), undefined, { compact: false }),
+        (el) => el.type === Banner && typeof el.props?.title === "string" && /agent(s)? needs? you/.test(el.props.title),
+      )[0]!;
+      expect(
+        collectElements(wideBanner.props?.action, (el) => el.type === "Shortcut" && el.props?.action === ACTION_JUMP_NEXT_BLOCKED),
+      ).toHaveLength(1);
+      resetOverviewState();
+      resetHooks();
+      const compactBanner = collectElements(
+        await renderOverview(baseData(group), undefined, { compact: true }),
+        (el) => el.type === Banner && typeof el.props?.title === "string" && /agent(s)? needs? you/.test(el.props.title),
+      )[0]!;
+      expect(collectElements(compactBanner.props?.action, (el) => el.type === "Shortcut")).toEqual([]);
+    }
+
+    // Lower-bound stateChangedExact=false renders "≥ 5m" instead of an exact "5m ago".
+    const approxAgent = piAgent("hc:approx", {
+      status: "blocked",
+      title: "Approx",
+      stateChangedAt: "2026-12-12T11:55:00Z",
+      stateChangedExact: false,
+    });
+    expect(
+      blockedBannerItemParts(
+        { agent: approxAgent, workspace: { id: "hc:ws:1", number: 1, label: "main", cwd: "/repo" }, tab: { id: "t1", number: 1, label: "t1" }, tabPanes: 1 },
+        Date.parse(nowIso),
+      ),
+    ).toEqual({ label: "Approx", project: "main", since: "≥ 5m", meta: "main · ≥ 5m" });
+  });
+
+  it("collapses Idle by default under status grouping, never collapses unknown status, and preserves explicit sort across compact <-> wide switches", async () => {
+    const wsModPath = "../client/ui/workspace-section.js";
+    const actualMod = (await vi.importActual(wsModPath)) as {
+      WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
+    };
+    const RealWorkspaceSection = actualMod.WorkspaceSection;
+
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      serverNow: "2026-12-12T12:00:00Z",
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:b1", { status: "blocked", title: "Blocked", paneNumber: 1 }),
+        piAgent("hc:i1", { status: "idle", title: "Idle One", paneNumber: 2 }),
+        piAgent("hc:i2", { status: "idle", title: "Idle Two", paneNumber: 3 }),
+        piAgent("hc:u1", { status: "unknown", title: "Unknown One", paneNumber: 4 }),
+      ]),
+    };
+
+    // Compact starts in status grouping: Needs you -> Idle (collapsed) -> Status unknown (NEVER collapsed).
+    const compactTree = await renderOverview(data, undefined, { compact: true });
+    const compactSections = collectElements(compactTree, (el) => el.type === WorkspaceSection);
+    expect(compactSections.map((el) => (el.props!.section as { title?: string }).title)).toEqual([
+      "Needs you",
+      "Idle",
+      "Status unknown",
+    ]);
+    const idleEl = compactSections[1]!;
+    const unknownEl = compactSections[2]!;
+    expect(idleEl.props).toMatchObject({ collapsible: true, collapsed: true });
+    expect(unknownEl.props).toMatchObject({ collapsible: false, collapsed: false });
+
+    // Real WorkspaceSection hides PaneRows when collapsed and shows count + aria-expanded=false, while unknown always renders its row.
+    const collapsedIdleRendered = RealWorkspaceSection.type({
+      section: idleEl.props!.section,
+      skewMs: 0,
+      multiHost: false,
+      multiBackend: false,
+      canEnablePiInput: false,
+      collapsible: true,
+      collapsed: true,
+      onToggleCollapse: idleEl.props!.onToggleCollapse,
+      compact: true,
+      theme,
+      styles: mockStyles,
+      navigation: {},
+      onChanged: vi.fn(),
+      onMore: vi.fn(),
+      onNew: vi.fn(),
+    });
+    expect(collectElements(collapsedIdleRendered, (el) => el.type === PaneRow)).toEqual([]);
+    const toggleBtn = collectElements(collapsedIdleRendered, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button")[0]!;
+    expect(toggleBtn.props?.accessibilityLabel).toBe("Idle, 2 agents");
+    expect(toggleBtn.props?.["aria-expanded"]).toBe(false);
+
+    const unknownRendered = RealWorkspaceSection.type({
+      section: unknownEl.props!.section,
+      skewMs: 0,
+      multiHost: false,
+      multiBackend: false,
+      canEnablePiInput: false,
+      collapsible: false,
+      collapsed: false,
+      compact: true,
+      theme,
+      styles: mockStyles,
+      navigation: {},
+      onChanged: vi.fn(),
+      onMore: vi.fn(),
+      onNew: vi.fn(),
+    });
+    expect(collectElements(unknownRendered, (el) => el.type === PaneRow)).toHaveLength(1);
+
+    // Tapping Idle expands it and persists in session state.
+    (idleEl.props!.onToggleCollapse as () => void)();
+    const expandedTree = await renderOverview(data, undefined, { compact: true });
+    const expandedIdle = collectElements(expandedTree, (el) => el.type === WorkspaceSection)[1]!;
+    expect(expandedIdle.props).toMatchObject({ collapsible: true, collapsed: false });
+
+    // Under filter === "idle" or active search, Idle is forced expanded and non-collapsible (no dead collapse toggle).
+    resetOverviewState();
+    resetHooks();
+    const freshCompact = await renderOverview(data, undefined, { compact: true });
+    const idleChip = collectElements(freshCompact, (el) => el.type === Chip && el.props?.label === "Idle")[0]!;
+    (idleChip.props!.onPress as () => void)();
+    const idleFiltered = await renderOverview(data, undefined, { compact: true });
+    const idleFilteredSection = collectElements(idleFiltered, (el) => el.type === WorkspaceSection)[0]!;
+    expect(idleFilteredSection.props).toMatchObject({ collapsible: false, collapsed: false, onToggleCollapse: undefined });
+
+    resetOverviewState();
+    resetHooks();
+    const searchTreeStart = await renderOverview(data, undefined, { compact: true });
+    (collectElements(searchTreeStart, (el) => el.type === "TextInput")[0]!.props!.onChangeText as (v: string) => void)("Idle One");
+    const searchedTree = await renderOverview(data, undefined, { compact: true });
+    const searchedIdleSection = collectElements(searchedTree, (el) => el.type === WorkspaceSection)[0]!;
+    expect(searchedIdleSection.props).toMatchObject({ collapsible: false, collapsed: false, onToggleCollapse: undefined });
+
+    // Terminals status section uses "terminal"/"terminals" in its header accessibilityLabel.
+    const terminalSection = paneSections(
+      workspaceWith([
+        piAgent("hc:sh1", { plain: true, title: "zsh", kind: null, harness: null, provider: null, paneNumber: 1 }),
+        piAgent("hc:sh2", { plain: true, title: "bash", kind: null, harness: null, provider: null, paneNumber: 2 }),
+      ]),
+      "all",
+      "",
+      "all",
+      "all",
+      { by: "status" },
+    )[0]!;
+    const terminalsRendered = RealWorkspaceSection.type({
+      section: terminalSection,
+      skewMs: 0,
+      multiHost: false,
+      multiBackend: false,
+      canEnablePiInput: false,
+      compact: true,
+      theme,
+      styles: mockStyles,
+      navigation: {},
+      onChanged: vi.fn(),
+      onMore: vi.fn(),
+      onNew: vi.fn(),
+    });
+    const terminalsHeader = collectElements(terminalsRendered, (el) => el.props?.accessibilityRole === "header")[0]!;
+    expect(terminalsHeader.props?.accessibilityLabel).toBe("Terminals, 2 terminals");
+
+    // Reset back to default compact tree before verifying layout switch behavior.
+    resetOverviewState();
+    resetHooks();
+    const compactBeforeWide = await renderOverview(data, undefined, { compact: true });
+
+    // Switching compact -> wide without an explicit sort choice switches to project grouping.
+    const wideTree = await renderOverview(data, undefined, { compact: false });
+    expect(collectElements(wideTree, (el) => el.type === WorkspaceSection).map((el) => (el.props!.section as { title?: string }).title)).toEqual(["main"]);
+
+    // Explicitly choosing Project on compact is preserved when switching compact -> wide -> compact.
+    const sortSheet = collectElements(compactBeforeWide, (el) => el.type === SortSheet)[0]!;
+    expect(sortSheet.props?.sort).toEqual({ by: "status", dir: "asc" });
+    (sortSheet.props!.onChange as (next: { by: string; dir: string }) => void)({ by: "project", dir: "asc" });
+    const compactAfterExplicit = await renderOverview(data, undefined, { compact: true });
+    expect(collectElements(compactAfterExplicit, (el) => el.type === WorkspaceSection).map((el) => (el.props!.section as { title?: string }).title)).toEqual(["main"]);
+    await renderOverview(data, undefined, { compact: false });
+    const compactAfterRoundTrip = await renderOverview(data, undefined, { compact: true });
+    expect(collectElements(compactAfterRoundTrip, (el) => el.type === WorkspaceSection).map((el) => (el.props!.section as { title?: string }).title)).toEqual(["main"]);
+  });
+
+  it("renders active Host/Backend dismissible pills outside the horizontal Status ScrollView on compact so they never scroll off-screen", async () => {
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      backends: {
+        herdrCore: { enabled: true, available: true, terminals: 2 },
+        tmux: { enabled: true, available: true, sessions: 1 },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", { backend: "herdr-core", status: "working" }),
+        piAgent("tmux:%1", { backend: "tmux", status: "idle" }),
+      ]),
+    };
+
+    const initialCompact = await renderOverview(data, undefined, { compact: true });
+    const filterSheet = collectElements(initialCompact, (el) => el.type === FilterSheet)[0]!;
+    (filterSheet.props!.onChangeBackend as (next: string) => void)("tmux");
+
+    const filteredCompact = await renderOverview(data, undefined, { compact: true });
+    const scrollViews = collectElements(filteredCompact, (el) => el.type === "ScrollView");
+    expect(scrollViews).toHaveLength(1);
+    // On compact, active backend dismissible pill renders outside the horizontal Status ScrollView.
+    expect(
+      collectElements(scrollViews[0], (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear backend filter: tmux"),
+    ).toEqual([]);
+    const clearPill = collectElements(
+      filteredCompact,
+      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear backend filter: tmux",
+    );
+    expect(clearPill).toHaveLength(1);
   });
 });
