@@ -17,6 +17,7 @@ import {
 import {
   deriveHookStatus,
   HOOK_EVENT_TTL_MS,
+  listPendingHookPermissions,
   readValidatedHookEvents,
   type HookEventRecord,
 } from "../server/backend/hook-events.js";
@@ -405,6 +406,584 @@ describe("Claude hook script execution: data minimization, multi-backend writes,
     expect(subSessionRes.code).toBe(0);
     expect(existsSync(join(stateDir, "pane-7.json"))).toBe(false);
   });
+
+  it("preserves pending Bash PermissionRequest across unrelated PostToolUse(Read) and PostToolUseFailure(Read), then prunes it on PostToolUse(Bash)", async () => {
+    const scriptPath = join(dir, HOOK_SCRIPT_NAME);
+    await writeFile(
+      scriptPath,
+      buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      { mode: 0o755 },
+    );
+
+    const tmuxEvents = join(dir, "tmux-events");
+    const hcEvents = join(dir, "hc-events");
+    const rexEvents = join(dir, "rex-events");
+    const env = {
+      HOME: dir,
+      TMUX_PANE: "%7",
+      HC_TERMINAL_ID: "t6",
+      REX_BLOCK: "block:blk-1",
+      PASEO_MUX_TMUX_EVENTS_DIR: tmuxEvents,
+      PASEO_MUX_HC_EVENTS_DIR: hcEvents,
+      PASEO_MUX_REX_EVENTS_DIR: rexEvents,
+    };
+
+    const permRes = await runHookScript(
+      scriptPath,
+      JSON.stringify({
+        hook_event_name: "PermissionRequest",
+        session_id: SESSION_A,
+        tool_name: "Bash",
+        tool_input: { command: "rm -rf build" },
+      }),
+      env,
+    );
+    expect(permRes.code).toBe(0);
+
+    const tmuxPerm = (await readdir(tmuxEvents)).find((n) => n.includes("-perm-"))!;
+    const hcPerm = (await readdir(hcEvents)).find((n) => n.includes("-perm-"))!;
+    const rexPerm = (await readdir(rexEvents)).find((n) => n.includes("-perm-"))!;
+    expect(tmuxPerm).toBeDefined();
+    expect(hcPerm).toBeDefined();
+    expect(rexPerm).toBeDefined();
+
+    // Unrelated auto-approved PostToolUse(Read) must NOT delete the pending Bash perm in any backend.
+    const postReadRes = await runHookScript(
+      scriptPath,
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        session_id: SESSION_A,
+        tool_name: "Read",
+        tool_use_id: "toolu_read_1",
+      }),
+      env,
+    );
+    expect(postReadRes.code).toBe(0);
+    expect(existsSync(join(tmuxEvents, tmuxPerm))).toBe(true);
+    expect(existsSync(join(hcEvents, hcPerm))).toBe(true);
+    expect(existsSync(join(rexEvents, rexPerm))).toBe(true);
+
+    // Unrelated PostToolUseFailure(Read) must also NOT delete the pending Bash perm.
+    const failReadRes = await runHookScript(
+      scriptPath,
+      JSON.stringify({
+        hook_event_name: "PostToolUseFailure",
+        session_id: SESSION_A,
+        tool_name: "Read",
+        tool_use_id: "toolu_read_2",
+      }),
+      env,
+    );
+    expect(failReadRes.code).toBe(0);
+    expect(existsSync(join(tmuxEvents, tmuxPerm))).toBe(true);
+    expect(existsSync(join(hcEvents, hcPerm))).toBe(true);
+    expect(existsSync(join(rexEvents, rexPerm))).toBe(true);
+
+    // Matching PostToolUse(Bash) DOES delete the pending Bash perm across all 3 backends.
+    const postBashRes = await runHookScript(
+      scriptPath,
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        session_id: SESSION_A,
+        tool_name: "Bash",
+        tool_use_id: "toolu_bash_1",
+      }),
+      env,
+    );
+    expect(postBashRes.code).toBe(0);
+    expect(existsSync(join(tmuxEvents, tmuxPerm))).toBe(false);
+    expect(existsSync(join(hcEvents, hcPerm))).toBe(false);
+    expect(existsSync(join(rexEvents, rexPerm))).toBe(false);
+  });
+
+  it("prunes only the earliest matching same-scope PermissionRequest on PostToolUse / PostToolUseFailure and handles missing toolName", async () => {
+    const scriptPath = join(dir, HOOK_SCRIPT_NAME);
+    await writeFile(
+      scriptPath,
+      buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      { mode: 0o755 },
+    );
+
+    const tmuxEvents = join(dir, "tmux-events");
+    const env = {
+      HOME: dir,
+      TMUX_PANE: "%7",
+      PASEO_MUX_TMUX_EVENTS_DIR: tmuxEvents,
+    };
+
+    // Two concurrent same-scope PermissionRequest(Bash) records
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_input: { command: "echo first" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    const firstPerm = (await readdir(tmuxEvents)).find((n) => n.includes("-perm-"))!;
+    expect(firstPerm).toBeDefined();
+
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_input: { command: "echo second" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    const twoPerms = (await readdir(tmuxEvents)).filter((n) => n.includes("-perm-"));
+    expect(twoPerms).toHaveLength(2);
+    const secondPerm = twoPerms.find((n) => n !== firstPerm)!;
+
+    // One PostToolUse(Bash) must prune ONLY the earliest perm (firstPerm), keeping secondPerm on disk.
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_use_id: "toolu_bash_first",
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, firstPerm))).toBe(false);
+    expect(existsSync(join(tmuxEvents, secondPerm))).toBe(true);
+
+    // Next PostToolUseFailure(Bash) prunes secondPerm.
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUseFailure",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_use_id: "toolu_bash_second",
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, secondPerm))).toBe(false);
+
+    // Missing toolName on PermissionRequest matches any PostToolUse in the same scope;
+    // missing toolName on PostToolUse prunes the earliest perm in the same scope.
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_input: { command: "echo untyped" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    const untypedPerm = (await readdir(tmuxEvents)).find((n) => n.includes("-perm-"))!;
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, untypedPerm))).toBe(false);
+
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_input: { command: "echo third" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    const thirdPerm = (await readdir(tmuxEvents)).find((n) => n.includes("-perm-"))!;
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, thirdPerm))).toBe(false);
+  });
+
+  it("isolates PermissionRequest pruning across agentId scopes, clears all perms in a subagent scope on subagent Stop/StopFailure/Interrupt, and clears all scopes on main Stop", async () => {
+    const scriptPath = join(dir, HOOK_SCRIPT_NAME);
+    await writeFile(
+      scriptPath,
+      buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      { mode: 0o755 },
+    );
+
+    const tmuxEvents = join(dir, "tmux-events");
+    const env = {
+      HOME: dir,
+      TMUX_PANE: "%7",
+      PASEO_MUX_TMUX_EVENTS_DIR: tmuxEvents,
+    };
+
+    const addPerm = async (payload: Record<string, unknown>): Promise<string> => {
+      const before = new Set((existsSync(tmuxEvents) ? await readdir(tmuxEvents) : []).filter((n) => n.includes("-perm-")));
+      const res = await runHookScript(
+        scriptPath,
+        JSON.stringify({ hook_event_name: "PermissionRequest", session_id: SESSION_A, ...payload }),
+        env,
+      );
+      expect(res.code).toBe(0);
+      const after = (await readdir(tmuxEvents)).filter((n) => n.includes("-perm-"));
+      const created = after.find((n) => !before.has(n));
+      expect(created).toBeDefined();
+      return created!;
+    };
+
+    const mainBash = await addPerm({ tool_name: "Bash", tool_input: { command: "main-cmd" } });
+    const sub1Bash = await addPerm({ agent_id: "sub-1", tool_name: "Bash", tool_input: { command: "sub1-cmd-1" } });
+    const sub1Edit = await addPerm({ agent_id: "sub-1", tool_name: "Edit", tool_input: { file_path: "a.ts" } });
+    const sub2Bash1 = await addPerm({ agent_id: "sub-2", tool_name: "Bash", tool_input: { command: "sub2-cmd-1" } });
+    const sub2Bash2 = await addPerm({ agent_id: "sub-2", tool_name: "Write", tool_input: { file_path: "b.ts" } });
+    const sub3Bash1 = await addPerm({ agent_id: "sub-3", tool_name: "Bash", tool_input: { command: "sub3-cmd-1" } });
+    const sub3Bash2 = await addPerm({ agent_id: "sub-3", tool_name: "Edit", tool_input: { file_path: "c.ts" } });
+
+    // Cross-scope PostToolUse(Bash) in sub-1 must only prune sub1Bash (not mainBash, sub1Edit, sub2, or sub3).
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({ hook_event_name: "PostToolUse", session_id: SESSION_A, agent_id: "sub-1", tool_name: "Bash" }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, sub1Bash))).toBe(false);
+    expect(existsSync(join(tmuxEvents, sub1Edit))).toBe(true);
+    expect(existsSync(join(tmuxEvents, mainBash))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub2Bash1))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub3Bash1))).toBe(true);
+
+    // Add a second perm to sub-1, then subagent Stop must clear ALL perms in sub-1 only.
+    const sub1Extra = await addPerm({ agent_id: "sub-1", tool_name: "Bash", tool_input: { command: "sub1-cmd-2" } });
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({ hook_event_name: "Stop", session_id: SESSION_A, agent_id: "sub-1" }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, sub1Edit))).toBe(false);
+    expect(existsSync(join(tmuxEvents, sub1Extra))).toBe(false);
+    expect(existsSync(join(tmuxEvents, mainBash))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub2Bash1))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub2Bash2))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub3Bash1))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub3Bash2))).toBe(true);
+
+    // Subagent StopFailure clears ALL perms in sub-2 only.
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({ hook_event_name: "StopFailure", session_id: SESSION_A, agent_id: "sub-2" }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, sub2Bash1))).toBe(false);
+    expect(existsSync(join(tmuxEvents, sub2Bash2))).toBe(false);
+    expect(existsSync(join(tmuxEvents, mainBash))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub3Bash1))).toBe(true);
+    expect(existsSync(join(tmuxEvents, sub3Bash2))).toBe(true);
+
+    // Subagent Interrupt clears ALL perms in sub-3 only.
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({ hook_event_name: "Interrupt", session_id: SESSION_A, agent_id: "sub-3" }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, sub3Bash1))).toBe(false);
+    expect(existsSync(join(tmuxEvents, sub3Bash2))).toBe(false);
+    expect(existsSync(join(tmuxEvents, mainBash))).toBe(true);
+
+    // Main-turn Stop clears BOTH main and any remaining subagent perms.
+    const sub4Perm = await addPerm({ agent_id: "sub-4", tool_name: "Bash", tool_input: { command: "sub4-cmd" } });
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({ hook_event_name: "Stop", session_id: SESSION_A }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, mainBash))).toBe(false);
+    expect(existsSync(join(tmuxEvents, sub4Perm))).toBe(false);
+  });
+
+  it("does not delete corrupt or unparsable perm JSON files on PostToolUse while still pruning valid matching perms", async () => {
+    const scriptPath = join(dir, HOOK_SCRIPT_NAME);
+    await writeFile(
+      scriptPath,
+      buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      { mode: 0o755 },
+    );
+
+    const tmuxEvents = join(dir, "tmux-events");
+    await mkdir(tmuxEvents, { recursive: true, mode: 0o700 });
+    const env = {
+      HOME: dir,
+      TMUX_PANE: "%7",
+      PASEO_MUX_TMUX_EVENTS_DIR: tmuxEvents,
+    };
+
+    const earlierTs = Date.now() - 5_000;
+    const corruptPermPath = join(tmuxEvents, `pane-7-${earlierTs}-perm-101-deadbeef.json`);
+    const nonDictPermPath = join(tmuxEvents, `pane-7-${earlierTs + 1}-perm-102-cafebabe.json`);
+    await writeFile(corruptPermPath, "{corrupt json\n", { mode: 0o600 });
+    await writeFile(nonDictPermPath, '["not-an-object"]\n', { mode: 0o600 });
+
+    // Valid Bash perm created after the corrupt ones
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_input: { command: "echo ok" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    const validPermName = (await readdir(tmuxEvents)).find(
+      (n) => n.includes("-perm-") && !n.includes("deadbeef") && !n.includes("cafebabe"),
+    )!;
+    expect(validPermName).toBeDefined();
+
+    // PostToolUse(Read): keeps corrupt files AND valid Bash perm
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({ hook_event_name: "PostToolUse", session_id: SESSION_A, tool_name: "Read" }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(corruptPermPath)).toBe(true);
+    expect(existsSync(nonDictPermPath)).toBe(true);
+    expect(existsSync(join(tmuxEvents, validPermName))).toBe(true);
+
+    // PostToolUse(Bash): deletes ONLY valid Bash perm; corrupt & non-dict perm files remain untouched (unknown)
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({ hook_event_name: "PostToolUse", session_id: SESSION_A, tool_name: "Bash" }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(corruptPermPath)).toBe(true);
+    expect(existsSync(nonDictPermPath)).toBe(true);
+    expect(existsSync(join(tmuxEvents, validPermName))).toBe(false);
+  });
+
+  it("integrates generated hook script files with readValidatedHookEvents and listPendingHookPermissions", async () => {
+    const scriptPath = join(dir, HOOK_SCRIPT_NAME);
+    await writeFile(
+      scriptPath,
+      buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      { mode: 0o755 },
+    );
+
+    const tmuxEvents = join(dir, "tmux-events");
+    const env = {
+      HOME: dir,
+      TMUX_PANE: "%7",
+      PASEO_MUX_TMUX_EVENTS_DIR: tmuxEvents,
+    };
+    const procStartMs = Date.now() - 10_000;
+    const readPending = async () => {
+      const events = await readValidatedHookEvents({
+        eventsDir: tmuxEvents,
+        filePrefix: "pane-7",
+        idField: "paneId",
+        expectedId: "%7",
+        expectedAgent: "claude",
+        expectedSessionId: SESSION_A,
+        livePids: new Set([process.pid]),
+        isLocal: true,
+        readProcessStartTimeMs: async () => procStartMs,
+      });
+      return listPendingHookPermissions(events);
+    };
+
+    // 1. Two same-scope PermissionRequest(Bash) written by the real hook script -> server sees pending.length === 2
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_input: { command: "cmd-first" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_input: { command: "cmd-second" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+
+    const pendingBefore = await readPending();
+    expect(pendingBefore).toHaveLength(2);
+    expect(pendingBefore.map((p) => (p.toolInput as { command?: string })?.command)).toEqual([
+      "cmd-first",
+      "cmd-second",
+    ]);
+
+    // 2. Unrelated PostToolUse(Read) -> both Bash perms preserved on disk and seen by server
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Read",
+            tool_use_id: "toolu_read_1",
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+
+    const pendingAfterRead = await readPending();
+    expect(pendingAfterRead).toHaveLength(2);
+    expect(pendingAfterRead.map((p) => (p.toolInput as { command?: string })?.command)).toEqual([
+      "cmd-first",
+      "cmd-second",
+    ]);
+
+    // 3. One PostToolUse(Bash) -> only earliest Bash perm pruned; server sees pending.length === 1 ("cmd-second")
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_use_id: "toolu_bash_1",
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+
+    const pendingAfterOneBash = await readPending();
+    expect(pendingAfterOneBash).toHaveLength(1);
+    expect(pendingAfterOneBash[0]?.toolInput).toEqual({ command: "cmd-second" });
+
+    // Re-reading a second time (modeling #3c live re-verification on Allow) must remain idempotent
+    const pendingAfterOneBashAgain = await readPending();
+    expect(pendingAfterOneBashAgain).toHaveLength(1);
+    expect(pendingAfterOneBashAgain[0]?.toolInput).toEqual({ command: "cmd-second" });
+
+    // 4. Another PostToolUse(Read) still preserves the remaining Bash perm ("cmd-second")
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Read",
+            tool_use_id: "toolu_read_2",
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+
+    const pendingAfterSecondRead = await readPending();
+    expect(pendingAfterSecondRead).toHaveLength(1);
+    expect(pendingAfterSecondRead[0]?.toolInput).toEqual({ command: "cmd-second" });
+
+    // 5. Final PostToolUse(Bash) clears the remaining perm -> pending.length === 0
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_use_id: "toolu_bash_2",
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+
+    expect(await readPending()).toEqual([]);
+  });
 });
 
 describe("process start time parsing and strict event validation", () => {
@@ -623,6 +1202,63 @@ describe("process start time parsing and strict event validation", () => {
     expect(deriveHookStatus([mk("UserPromptSubmit", 1000), mk("Stop", 1400)]).status).toBe("idle");
     expect(deriveHookStatus([mk("UserPromptSubmit", 1000), mk("StopFailure", 1400)]).status).toBe("idle");
     expect(deriveHookStatus([mk("UserPromptSubmit", 1000), mk("Interrupt", 1400)]).status).toBe("idle");
+  });
+
+  it("does not double-consume a sibling PermissionRequest across repeated readValidatedHookEvents polls", async () => {
+    const eventsDir = join(dir, "tmux-events");
+    const procStartMs = 1_700_000_000_000;
+    const nowMs = procStartMs + 60_000;
+
+    // Out-of-order case: two same-scope Bash perms and one unmarked PostToolUse(Bash) all present on disk
+    const perm1Path = await writeEventFile(eventsDir, `pane-7-${procStartMs + 1000}-perm-500-11111111.json`, {
+      v: 1, paneId: "%7", agent: "claude", event: "PermissionRequest", sessionId: SESSION_A,
+      ts: procStartMs + 1000, pid: 500, ancestors: [500, 3000], toolName: "Bash", toolInput: { command: "cmd-1" },
+    });
+    const perm2Path = await writeEventFile(eventsDir, `pane-7-${procStartMs + 1100}-perm-501-22222222.json`, {
+      v: 1, paneId: "%7", agent: "claude", event: "PermissionRequest", sessionId: SESSION_A,
+      ts: procStartMs + 1100, pid: 501, ancestors: [501, 3000], toolName: "Bash", toolInput: { command: "cmd-2" },
+    });
+    await writeEventFile(eventsDir, `pane-7-${procStartMs + 1200}-ev-502-33333333.json`, {
+      v: 1, paneId: "%7", agent: "claude", event: "PostToolUse", sessionId: SESSION_A,
+      ts: procStartMs + 1200, pid: 502, ancestors: [502, 3000], toolName: "Bash", toolUseId: "toolu_1",
+    });
+
+    const readOnce = () =>
+      readValidatedHookEvents({
+        eventsDir,
+        filePrefix: "pane-7",
+        idField: "paneId",
+        expectedId: "%7",
+        expectedAgent: "claude",
+        expectedSessionId: SESSION_A,
+        livePids: new Set([3000]),
+        isLocal: true,
+        readProcessStartTimeMs: async () => procStartMs,
+        now: () => nowMs,
+      });
+
+    // Poll 1: sees perm2 pending; must NOT unlink perm1 while perm2 is still active in the same scope
+    const pending1 = listPendingHookPermissions(await readOnce());
+    expect(pending1).toHaveLength(1);
+    expect(pending1[0]?.toolInput).toEqual({ command: "cmd-2" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(perm1Path)).toBe(true);
+    expect(existsSync(perm2Path)).toBe(true);
+
+    // Poll 2: must STILL see perm2 pending (no double-consumption!)
+    const pending2 = listPendingHookPermissions(await readOnce());
+    expect(pending2).toHaveLength(1);
+    expect(pending2[0]?.toolInput).toEqual({ command: "cmd-2" });
+
+    // Once the second PostToolUse(Bash) arrives, both perms are resolved and scrubbed on disk
+    await writeEventFile(eventsDir, `pane-7-${procStartMs + 1300}-ev-503-44444444.json`, {
+      v: 1, paneId: "%7", agent: "claude", event: "PostToolUse", sessionId: SESSION_A,
+      ts: procStartMs + 1300, pid: 503, ancestors: [503, 3000], toolName: "Bash", toolUseId: "toolu_2",
+    });
+    expect(listPendingHookPermissions(await readOnce())).toEqual([]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(perm1Path)).toBe(false);
+    expect(existsSync(perm2Path)).toBe(false);
   });
 });
 
