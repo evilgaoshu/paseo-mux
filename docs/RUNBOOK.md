@@ -18,14 +18,20 @@ Collect these three artefacts first:
    - `paseoUsageGuard`: `{ configPath, usageEnabled, safe, warning }`
    - `cliVersions`, `compatWarnings`
    - `hookStatusComparison` (local tmux + Claude shadow counters only)
-   - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }`
+   - `observability` (privacy-safe aggregate counters and bounded summaries, omitted when empty; schema in `plugin/shared/observability.ts`, store in `plugin/server/observability.ts`): `delivery`, `sessions` (including up to 10 `recentFreezes` with allowlisted `{ at, paneId, adapter, reason }`), `dedup`, `sessionRef`, `transcript`, and `unseen`
+   - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }` plus optional allowlisted metadata fields (`agent`, `status`, `plain`, `pid`, `tty`, `finishedUnseen`, `sessionRefLayer`)
    - `counts`: `{ agents, inputReady, degraded, readOnly, unknown }`
 2. **Plugin logs** (`paseo plugin logs paseo-mux` and `$PASEO_HOME/daemon.log`).
-   - **Important current limitation (tracked in [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):** `PluginServerContext` exposes no `logger`, and `plugin/server/` contains only **three** `console.*` calls in total:
+   - **Structured logger (`plugin/server/log.ts`):** emits single-line `key=value` entries prefixed with `[paseo-mux:<subsystem>] level=<level> event=<event> ...`.
+     - `debug`, `info`, and `warn` are routed to `console.log` (`stdout`) so routine warnings stay visible without tripping stderr log gates; `error` is routed to `console.error` (`stderr`) and reserved for unexpected errors.
+     - `debug` output is opt-in via `PASEO_MUX_DEBUG` (`1`, `true`, `*`, or a comma-separated list of subsystem names).
+     - Built-in per-key rate limiting suppresses repetitive bursts and appends `suppressed=<N>` on the next allowed emission.
+     - Hard privacy guard: strips ANSI/control characters, caps string values to 80 chars, redacts forbidden field keys (prompts, screen text, commands, transcripts, tokens, secrets, etc.) to `[redacted]`, and extracts error codes via `extractErrorCode` (never raw `err.message`).
+   - **Rollout status (tracked in [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):** the structured logger, privacy-safe counter store (`plugin/server/observability.ts`), and allowlisted `mux.diagnostics` `observability` fields are in place, while area-specific instrumentation for prompt delivery failures, chat freezes, approval refusals, dedup drops, session-ref/transcript issues, and unseen/poller transitions lands in the follow-up PRs for `#304`. Until those follow-up PRs land, `plugin/server/` still emits only the existing three legacy `console.*` lines:
      - `plugin/server/metadata-mirror.ts`: `[paseo-mux] failed to mirror agent metadata for <agentId>: <detail>` (`console.warn`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> invoked (<adapter.id>)` (`console.log`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> (<adapter.id>) failed: <detail>` (`console.error`)
-   - Prompt delivery failures, chat freezes, approval refusals, dedup drops, session-ref misses, and badge transitions emit **no** server log lines today. Check `paseo plugin logs paseo-mux` for uncaught exceptions, bundle/startup failures, or those three lines, then rely on the exact UI error/notice text, `mux.diagnostics`, and backend CLI / state-file probes below.
+   - Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:<subsystem>]` lines, uncaught exceptions, bundle/startup failures, or the legacy lines above, then use `mux.diagnostics` and the backend CLI / state-file probes below.
 3. **Exact chat error / notice text and client console** (client `console.warn` only logs `[mux] Reconnect failed for <agentId>: <reason>` in `plugin/client/home.tsx` and `[mux] Couldn't refresh <label> quota: <message>` in `plugin/client/shortcuts.ts`).
 
 ---

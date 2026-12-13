@@ -20,6 +20,7 @@ import { tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost, type PaseoSessionApi } from "./server/host.js";
 import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
+import { observability } from "./server/observability.js";
 
 /** How often the plugin samples backends to stamp agent state changes. */
 const STATE_POLL_MS = 5000;
@@ -197,6 +198,7 @@ export default function contribute(server: PluginServerContext) {
     tmuxAttachArgs,
     readHookStatusComparison: () => registry.getHookStatusComparison(),
     readHookDecisionStats: () => hookBroker.stats(),
+    readObservabilityDiagnostics: () => observability.snapshot(),
     subscribeBackendInvalidation: (listener) => registry.onInvalidate(listener),
     subscribeSettingsChange: (listener) => registry.onSettingsChange(listener),
     subscribeOverviewDirty: (listener) => {
