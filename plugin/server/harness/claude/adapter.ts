@@ -7,6 +7,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
+import { createClaudeHookApprovalRuntime } from "./hook-approval-decision.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
 import type {
@@ -333,6 +334,7 @@ export const claudeAdapter: ClaudeAdapter = {
     harness: "claude",
     hookDetailSource: claudeHookApprovalDetailSource,
   }),
+  createHookApprovalRuntime: (deps) => createClaudeHookApprovalRuntime(deps),
   isOccupant: isClaudeProcess,
   blockedHint: "Claude Code needs approval in the terminal — run: <attach command>",
 };

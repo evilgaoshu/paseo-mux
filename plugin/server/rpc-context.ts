@@ -1,7 +1,7 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
-import type { BlockingSubprocess, CliVersions, CompanionStatus, HookStatusComparison, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
+import type { BlockingSubprocess, CliVersions, CompanionStatus, HookDecisionStats, HookStatusComparison, ObservabilityDiagnostics, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
@@ -104,6 +104,10 @@ export interface ManagementDeps {
   log?: (message: string) => void;
   /** Minimum interval (ms) between periodic `hookStatusComparison` summary logs emitted by `StatePoller`. Defaults to 5 minutes. */
   hookStatusComparisonLogIntervalMs?: number;
+  /** Optional reader for synchronous hook approval decision counters surfaced in `mux.diagnostics`. */
+  readHookDecisionStats?(): HookDecisionStats | null;
+  /** Optional reader for privacy-safe observability counters surfaced in `mux.diagnostics`. */
+  readObservabilityDiagnostics?(): ObservabilityDiagnostics | null | undefined;
   /**
    * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
    * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,

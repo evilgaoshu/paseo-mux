@@ -3,8 +3,11 @@ import {
   PaneProcessInfoResultSchema,
 } from "./backend/protocol.js";
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
+import { createLogger, extractErrorCode } from "./log.js";
 import { isPlainShellForeground } from "./shell.js";
 import type { MuxHarnessSession } from "./session.js";
+
+const log = createLogger("prompt");
 
 /**
  * Bounded observation window (ms) after sending interrupt keys on backends without `nativeInterrupt`
@@ -70,13 +73,28 @@ export class PromptInterruptController {
       polls++;
       try {
         await session.live.reconcile();
-      } catch {
+      } catch (err) {
+        log.debug("interrupt_watch_reconcile_failed", {
+          paneId: state.paneId ?? undefined,
+          terminalId: state.binding.terminalId || undefined,
+          adapter: session.adapter.id,
+          turnId,
+          backendErrorCode: extractErrorCode(err),
+        });
         return;
       }
       if (!active()) return;
       const elapsed = session.now() - startedAt;
       if (elapsed >= confirmMs) {
         if (state.status === "working" || state.status === "blocked") {
+          log.warn("interrupt_still_working", {
+            paneId: state.paneId ?? undefined,
+            terminalId: state.binding.terminalId || undefined,
+            adapter: session.adapter.id,
+            turnId,
+            status: state.status,
+            mode: "fallback",
+          });
           session.emit({
             type: "session.notice",
             sessionId: session.sessionId,
@@ -115,9 +133,12 @@ export class PromptInterruptController {
     const stoppable = () => state.tracker.isActive || state.tracker.isUncertain;
     if (state.outcome !== "active" || !state.connected || !stoppable()) { done(); return; }
     const generation = state.generation;
+    let phase: "validate_agent" | "adapter_interrupt" | "native_interrupt" | "process_info" | "send_keys" = "validate_agent";
+    let paneId = state.paneId ?? undefined;
     try {
       const agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected || !stoppable()) return;
+      paneId = agent.pane_id;
       if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
         // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
         // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
@@ -127,6 +148,26 @@ export class PromptInterruptController {
             state.workingSeen = false;
           }
         }
+        return;
+      }
+      const hookInterrupt = await session.approvals.interruptPendingHook();
+      if (!session.current(generation)) return;
+      if (hookInterrupt.type === "interrupted") {
+        state.tracker.interruptRequested();
+        return;
+      }
+      if (hookInterrupt.type === "uncertain") {
+        session.emit({
+          type: "session.notice",
+          sessionId: session.sessionId,
+          notice: {
+            id: "interrupt-failed",
+            severity: "error",
+            title: "Interrupt could not be confirmed",
+            description: hookInterrupt.message,
+          },
+        });
+        state.tracker.interruptRequested();
         return;
       }
       let fallbackKeys: readonly string[] | undefined;
@@ -139,6 +180,7 @@ export class PromptInterruptController {
           } });
           return;
         }
+        phase = "adapter_interrupt";
         const result = await session.adapter.interrupt({ pid: occupant.pid, ref: state.binding.sessionRef,
           instanceId: occupant.instanceId, agentKind: agent.agent ?? null }, session.signal);
         if (!session.current(generation)) return;
@@ -146,6 +188,12 @@ export class PromptInterruptController {
           fallbackKeys = result.keys;
         } else {
           if (result.type === "rejected" || result.type === "uncertain") {
+            log.warn("interrupt_adapter_outcome", {
+              paneId,
+              terminalId: state.binding.terminalId || undefined,
+              adapter: session.adapter.id,
+              outcome: result.type,
+            });
             session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
               id: "interrupt-failed", severity: "error",
               title: result.type === "rejected" ? "Interrupt could not be delivered" : "Interrupt could not be confirmed",
@@ -169,6 +217,7 @@ export class PromptInterruptController {
       if (session.deps.capabilities?.(agent.pane_id)?.nativeInterrupt) {
         let nativeSupported = true;
         let rawResult: unknown;
+        phase = "native_interrupt";
         try {
           rawResult = await session.deps.request(
             "pane.interrupt",
@@ -182,6 +231,12 @@ export class PromptInterruptController {
           );
         } catch (error) {
           if (error instanceof BackendError && error.code === "unknown_method") {
+            log.info("native_interrupt_downgraded", {
+              paneId: agent.pane_id,
+              terminalId: state.binding.terminalId || undefined,
+              adapter: session.adapter.id,
+              backendErrorCode: error.code,
+            });
             nativeSupported = false;
           } else {
             throw error;
@@ -191,12 +246,24 @@ export class PromptInterruptController {
         if (nativeSupported) {
           const parsed = PaneInterruptResultSchema.safeParse(rawResult);
           if (!parsed.success) {
+            log.warn("native_interrupt_reply_invalid", {
+              paneId: agent.pane_id,
+              terminalId: state.binding.terminalId || undefined,
+              adapter: session.adapter.id,
+              reason: "schema_invalid",
+            });
             session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
               id: "interrupt-failed", severity: "error", title: "Interrupt could not be confirmed",
               description: "The backend interrupt response could not be confirmed; check the attached terminal.",
             } });
             state.tracker.interruptRequested();
           } else if (parsed.data.outcome === "still_working") {
+            log.warn("interrupt_still_working", {
+              paneId: agent.pane_id,
+              terminalId: state.binding.terminalId || undefined,
+              adapter: session.adapter.id,
+              mode: "native",
+            });
             session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
               id: "interrupt-pending", severity: "warning", title: "Interrupt has not ended the turn",
               description: `Sent ${parsed.data.key || "interrupt"}, but the agent is still working; check the attached terminal.`,
@@ -214,6 +281,7 @@ export class PromptInterruptController {
       // Backends without `nativeInterrupt` (or an older backend returning `unknown_method`):
       // re-verify the live foreground process and occupant immediately before sending keys
       // (never cached), send interrupt keys ONCE (never auto-resend), and observe for a bounded window.
+      phase = "process_info";
       const rawProc = await session.deps.request(
         "pane.process_info",
         { pane_id: agent.pane_id },
@@ -238,6 +306,7 @@ export class PromptInterruptController {
       ) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");
       }
+      phase = "send_keys";
       await session.deps.request(
         "pane.send_keys",
         {
@@ -256,6 +325,14 @@ export class PromptInterruptController {
       }
     } catch (error) {
       if (session.isAborted) return;
+      log.warn("interrupt_failed", {
+        paneId,
+        terminalId: state.binding.terminalId || undefined,
+        adapter: session.adapter.id,
+        phase,
+        backendErrorCode: extractErrorCode(error),
+        ...(error instanceof InputValidationFreezeError ? { reason: error.reason } : {}),
+      });
       if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
         session.freeze(error.title, error.message);
       }

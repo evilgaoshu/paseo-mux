@@ -114,7 +114,20 @@ describe("Claude hook version gating, install, and uninstall", () => {
     expect(at2175.registered.slice(1).every((s) => s.async === true)).toBe(true);
     expect(at2175.skipped.map((s) => s.eventKey)).toEqual(["StopFailure", "Interrupt"]);
 
-    // At 2.1.332 (local Claude) and 2.1.335-rc.1 (prerelease): includes StopFailure, skips Interrupt (>= 2.1.335)
+    // At 2.1.331 and 2.1.332-rc.1: PermissionRequest remains async (display-only) until >= 2.1.332
+    const at21331 = selectClaudeHookEvents(parseClaudeSemver("2.1.331 (Claude Code)"));
+    expect(at21331.registered.find((s) => s.eventKey === "PermissionRequest")).toEqual({
+      eventKey: "PermissionRequest",
+      async: true,
+    });
+    const at21332Rc = selectClaudeHookEvents(parseClaudeSemver("2.1.332-rc.1 (Claude Code)"));
+    expect(at21332Rc.registered.find((s) => s.eventKey === "PermissionRequest")).toEqual({
+      eventKey: "PermissionRequest",
+      async: true,
+    });
+
+    // At 2.1.332 (local Claude) and 2.1.335-rc.1 (prerelease): includes StopFailure, skips Interrupt (>= 2.1.335);
+    // PermissionRequest becomes synchronous with timeout: 150.
     const at21332 = selectClaudeHookEvents(parseClaudeSemver("2.1.332 (Claude Code)"));
     expect(at21332.registered.map((s) => s.eventKey)).toEqual([
       "SessionStart",
@@ -125,16 +138,31 @@ describe("Claude hook version gating, install, and uninstall", () => {
       "Stop",
       "StopFailure",
     ]);
+    expect(at21332.registered.find((s) => s.eventKey === "PermissionRequest")).toEqual({
+      eventKey: "PermissionRequest",
+      async: false,
+      timeout: 150,
+    });
     expect(at21332.skipped.map((s) => s.eventKey)).toEqual(["Interrupt"]);
     expect(selectClaudeHookEvents(parseClaudeSemver("2.1.335-rc.1")).skipped.map((s) => s.eventKey)).toEqual([
       "Interrupt",
     ]);
 
-    // At 2.1.335+: all 8 events registered, all 7 new events have async: true
+    // At 2.1.335+: all 8 events registered; SessionStart and PermissionRequest (timeout: 150) are synchronous,
+    // and the other 6 lifecycle events remain async: true
     const at21335 = selectClaudeHookEvents(parseClaudeSemver("2.1.335 (Claude Code)"));
     expect(at21335.registered.map((s) => s.eventKey)).toEqual([...CLAUDE_HOOK_EVENT_KEYS]);
     expect(at21335.registered[0]?.async).toBe(false);
-    expect(at21335.registered.slice(1).every((s) => s.async === true)).toBe(true);
+    expect(at21335.registered.find((s) => s.eventKey === "PermissionRequest")).toEqual({
+      eventKey: "PermissionRequest",
+      async: false,
+      timeout: 150,
+    });
+    expect(
+      at21335.registered
+        .filter((s) => s.eventKey !== "SessionStart" && s.eventKey !== "PermissionRequest")
+        .every((s) => s.async === true),
+    ).toBe(true);
     expect(at21335.skipped).toEqual([]);
   });
 
@@ -161,7 +189,10 @@ describe("Claude hook version gating, install, and uninstall", () => {
     // 1. Install with Claude 2.1.335 (all 8 events)
     expect(runInstallTmuxHooks(["--optional"], {}, fakeHome, { claudeVersion: "2.1.335" })).toBe(0);
     const afterInstall = JSON.parse(await readFile(settingsPath, "utf8")) as {
-      hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; command: string; async?: boolean }> }>>;
+      hooks: Record<
+        string,
+        Array<{ matcher?: string; hooks: Array<{ type: string; command: string; async?: boolean; timeout?: number }> }>
+      >;
     };
     for (const key of CLAUDE_HOOK_EVENT_KEYS) {
       const entries = afterInstall.hooks[key] ?? [];
@@ -169,8 +200,13 @@ describe("Claude hook version gating, install, and uninstall", () => {
       expect(ours, `expected managed hook on ${key}`).toHaveLength(1);
       if (key === "SessionStart") {
         expect(ours[0]?.async).toBeUndefined();
+        expect(ours[0]?.timeout).toBeUndefined();
+      } else if (key === "PermissionRequest") {
+        expect(ours[0]?.async).toBeUndefined();
+        expect(ours[0]?.timeout).toBe(150);
       } else {
         expect(ours[0]?.async).toBe(true);
+        expect(ours[0]?.timeout).toBeUndefined();
       }
     }
     // Pre-existing user hooks preserved

@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { settingsRpc } from "@getpaseo/plugin";
-import { muxSettings } from "../shared/settings.js";
+import {
+  DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
+  isValidHookApprovalWaitSeconds,
+  MAX_HOOK_APPROVAL_WAIT_SECONDS,
+  MIN_HOOK_APPROVAL_WAIT_SECONDS,
+  muxSettings,
+} from "../shared/settings.js";
 import { reconcilePathsDraft } from "../client/settings-paths-draft.js";
 import { contrastRatio, derivePalette, type ThemeColors } from "../client/ui/theme-colors.js";
 
@@ -211,6 +217,7 @@ beforeEach(() => {
       enablePi: true,
       compactTimeline: true,
       notificationsEnabled: true,
+      hookApprovalWaitSeconds: DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
       preferHookStatus: false,
       remoteHostAliases: {},
     },
@@ -541,7 +548,7 @@ describe("MuxSettings Experimental preferHookStatus toggle", () => {
     const piIdx = sectionTitles.indexOf("Pi input companion");
     const diagIdx = sectionTitles.indexOf("Diagnostics");
     expect(notifIdx).toBeGreaterThanOrEqual(0);
-    expect(expIdx).toBe(notifIdx + 1);
+    expect(expIdx).toBeGreaterThan(notifIdx);
     expect(piIdx).toBeGreaterThan(expIdx);
     expect(diagIdx).toBeGreaterThan(expIdx);
 
@@ -1374,5 +1381,186 @@ describe("MuxSettings on-demand Health Check", () => {
     expect(txt).toContain("98.5% match");
     expect(txt).toContain("200 compared (197 agreed, 3 disagreed)");
     expect(txt).toContain("hookBlockedScreenIdle=1, hookWorkingScreenIdle=2");
+  });
+});
+
+describe("MuxSettings Approvals hookApprovalWaitSeconds", () => {
+  it("validates hookApprovalWaitSeconds in muxSettings.schema with default 30, accepting 0 and 5..120 and rejecting invalid values", () => {
+    expect(DEFAULT_HOOK_APPROVAL_WAIT_SECONDS).toBe(30);
+    expect(MIN_HOOK_APPROVAL_WAIT_SECONDS).toBe(5);
+    expect(MAX_HOOK_APPROVAL_WAIT_SECONDS).toBe(120);
+
+    expect(muxSettings.schema.parse({}).hookApprovalWaitSeconds).toBe(30);
+    for (const valid of [0, 5, 30, 120]) {
+      expect(isValidHookApprovalWaitSeconds(valid)).toBe(true);
+      expect(muxSettings.schema.parse({ hookApprovalWaitSeconds: valid }).hookApprovalWaitSeconds).toBe(valid);
+    }
+
+    for (const invalid of [-1, 1, 4, 121, 30.5, Number.NaN, Number.POSITIVE_INFINITY, "30", null, true]) {
+      if (typeof invalid === "number") {
+        expect(isValidHookApprovalWaitSeconds(invalid)).toBe(false);
+      }
+      const res = muxSettings.schema.safeParse({ hookApprovalWaitSeconds: invalid });
+      expect(res.success, `expected ${String(invalid)} to fail`).toBe(false);
+      if (!res.success && typeof invalid === "number" && Number.isFinite(invalid)) {
+        expect(res.error.issues[0]?.message).toBe("Must be 0 (disabled) or between 5 and 120 seconds");
+      }
+    }
+  });
+
+  it("parseHookApprovalWaitInput strictly accepts 0 and integers 5..120 and rejects malformed or out-of-range strings", async () => {
+    // Computed specifier: keep react-native ambient types out of server tsconfig.json.
+    const modPath = "../client/settings-hook-approval.js";
+    const { parseHookApprovalWaitInput } = (await import(modPath)) as {
+      parseHookApprovalWaitInput: (raw: string) => { ok: true; value: number } | { ok: false; error: string };
+    };
+
+    expect(parseHookApprovalWaitInput("0")).toEqual({ ok: true, value: 0 });
+    expect(parseHookApprovalWaitInput("5")).toEqual({ ok: true, value: 5 });
+    expect(parseHookApprovalWaitInput(" 30 ")).toEqual({ ok: true, value: 30 });
+    expect(parseHookApprovalWaitInput("120")).toEqual({ ok: true, value: 120 });
+
+    for (const bad of ["", "   ", "4", "121", "-1", "30.5", "30s", "abc"]) {
+      const result = parseHookApprovalWaitInput(bad);
+      expect(result.ok, `expected ${JSON.stringify(bad)} to be rejected`).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toBe("Enter 0 to disable, or a whole number between 5 and 120 seconds.");
+      }
+    }
+  });
+
+  it("renders Approvals section, saves valid updates (60, 0), rejects invalid inputs with alert, and syncs external reloads cleanly", async () => {
+    const save = mockSettingsState.save as ReturnType<typeof vi.fn>;
+    mockSettingsState.revision = "rev-1";
+    const expectedPalette = derivePalette(LOW_CONTRAST_DARK);
+
+    // 1) Initial render: default 30, Save hidden, no validation alert.
+    const initialTree = await renderSettings();
+    const section1 = collectElements(initialTree, (el) => el.type === "SettingsSection" && el.props?.title === "Approvals")[0]!;
+    expect(section1).toBeDefined();
+    const input1 = collectElements(
+      section1,
+      (el) => el.type === "SettingsInput" && el.props?.label === "Hook approval wait (seconds)",
+    )[0]!;
+    expect(input1).toBeDefined();
+    expect(input1.props?.initialValue).toBe("30");
+    expect(input1.props?.placeholder).toBe("30");
+    expect(input1.props?.hint).toBe(
+      "How long Claude Code's synchronous PermissionRequest hook waits for a Paseo decision before falling back to the terminal dialog (0 disables hook decisions; otherwise 5–120 seconds, default 30; subagent prompts cap at 10 s).",
+    );
+    expect(collectElements(section1, (el) => el.type === "SettingsAction" && el.props?.label === "Save hook wait")).toEqual([]);
+    expect(collectElements(section1, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")).toEqual([]);
+
+    // 2) Invalid inputs ("3", "200") disable Save and render a danger alert; clicking onPress does not save.
+    for (const invalidText of ["3", "200"]) {
+      (input1.props!.onChangeText as (v: string) => void)(invalidText);
+      const invalidTree = await renderSettings();
+      const invalidSection = collectElements(invalidTree, (el) => el.type === "SettingsSection" && el.props?.title === "Approvals")[0]!;
+      const saveAction = collectElements(invalidSection, (el) => el.type === "SettingsAction" && el.props?.label === "Save hook wait")[0]!;
+      expect(saveAction).toBeDefined();
+      expect(saveAction.props?.disabled).toBe(true);
+      expect(saveAction.props?.hint).toBe("Enter 0 to disable, or a whole number between 5 and 120 seconds.");
+      const alert = collectElements(invalidSection, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")[0]!;
+      expect(alert).toBeDefined();
+      expect(textContent(alert)).toBe("Enter 0 to disable, or a whole number between 5 and 120 seconds.");
+      expect(alert.props?.style).toEqual({ color: expectedPalette.statusDanger });
+      await (saveAction.props!.onPress as () => Promise<void>)();
+      expect(save).not.toHaveBeenCalled();
+    }
+
+    // Empty input disables Save without showing an alert.
+    (input1.props!.onChangeText as (v: string) => void)("");
+    const emptyTree = await renderSettings();
+    const emptySection = collectElements(emptyTree, (el) => el.type === "SettingsSection" && el.props?.title === "Approvals")[0]!;
+    expect(collectElements(emptySection, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    const emptySaveAction = collectElements(emptySection, (el) => el.type === "SettingsAction" && el.props?.label === "Save hook wait")[0]!;
+    expect(emptySaveAction.props?.disabled).toBe(true);
+
+    // 3) Valid update to 60 enables Save, saves with revision, invalidates overview, and hides Save.
+    const emptyInput = collectElements(
+      emptySection,
+      (el) => el.type === "SettingsInput" && el.props?.label === "Hook approval wait (seconds)",
+    )[0]!;
+    (emptyInput.props!.onChangeText as (v: string) => void)(" 60 ");
+
+    const valid60Tree = await renderSettings();
+    const section60 = collectElements(valid60Tree, (el) => el.type === "SettingsSection" && el.props?.title === "Approvals")[0]!;
+    const save60Action = collectElements(section60, (el) => el.type === "SettingsAction" && el.props?.label === "Save hook wait")[0]!;
+    expect(save60Action.props?.disabled).toBe(false);
+    expect(save60Action.props?.hint).toBe("Wait up to 60s before falling back to the terminal dialog.");
+    expect(collectElements(section60, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")).toEqual([]);
+
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-2";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (save60Action.props!.onPress as () => Promise<void>)();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ hookApprovalWaitSeconds: 60 }), "rev-1");
+    expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+
+    const afterSave60Tree = await renderSettings();
+    const afterSave60Section = collectElements(afterSave60Tree, (el) => el.type === "SettingsSection" && el.props?.title === "Approvals")[0]!;
+    expect(collectElements(afterSave60Section, (el) => el.type === "SettingsAction" && el.props?.label === "Save hook wait")).toEqual([]);
+    const normalizedInput = collectElements(
+      afterSave60Section,
+      (el) => el.type === "SettingsInput" && el.props?.label === "Hook approval wait (seconds)",
+    )[0]!;
+    expect(normalizedInput.props?.initialValue).toBe("60");
+    expect(normalizedInput.key).toBe("hook-approval-wait:1");
+
+    // 4) Valid update to 0 shows disable hint and saves 0.
+    (normalizedInput.props!.onChangeText as (v: string) => void)("0");
+    const valid0Tree = await renderSettings();
+    const section0 = collectElements(valid0Tree, (el) => el.type === "SettingsSection" && el.props?.title === "Approvals")[0]!;
+    const save0Action = collectElements(section0, (el) => el.type === "SettingsAction" && el.props?.label === "Save hook wait")[0]!;
+    expect(save0Action.props?.disabled).toBe(false);
+    expect(save0Action.props?.hint).toBe("Disable synchronous hook approvals (use terminal screen fallback only).");
+
+    save.mockImplementationOnce(async (nextValues: Record<string, unknown>) => {
+      mockSettingsState.revision = "rev-3";
+      mockSettingsState.values = nextValues;
+      return true;
+    });
+    await (save0Action.props!.onPress as () => Promise<void>)();
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ hookApprovalWaitSeconds: 0 }), "rev-2");
+
+    // 5) External reload updates an unedited draft cleanly (bumping syncKey), without clobbering active typing.
+    const synced0Tree = await renderSettings();
+    const synced0Input = collectElements(
+      synced0Tree,
+      (el) => el.type === "SettingsInput" && el.props?.label === "Hook approval wait (seconds)",
+    )[0]!;
+    expect(synced0Input.props?.initialValue).toBe("0");
+
+    mockSettingsState.revision = "rev-4";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      hookApprovalWaitSeconds: 45,
+    };
+    const externalSyncedTree = await renderSettings();
+    const externalSyncedInput = collectElements(
+      externalSyncedTree,
+      (el) => el.type === "SettingsInput" && el.props?.label === "Hook approval wait (seconds)",
+    )[0]!;
+    expect(externalSyncedInput.props?.initialValue).toBe("45");
+    expect(externalSyncedInput.key).toBe("hook-approval-wait:2");
+
+    // Active typing is preserved across an external prop change.
+    (externalSyncedInput.props!.onChangeText as (v: string) => void)("90");
+    await renderSettings();
+    mockSettingsState.revision = "rev-5";
+    mockSettingsState.values = {
+      ...(mockSettingsState.values as Record<string, unknown>),
+      hookApprovalWaitSeconds: 15,
+    };
+    const typingPreservedTree = await renderSettings();
+    const typingPreservedInput = collectElements(
+      typingPreservedTree,
+      (el) => el.type === "SettingsInput" && el.props?.label === "Hook approval wait (seconds)",
+    )[0]!;
+    expect(typingPreservedInput.props?.initialValue).toBe("90");
+    expect(typingPreservedInput.key).toBe("hook-approval-wait:2");
   });
 });

@@ -51,9 +51,21 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 - `clientMessageId` dedup must keep `not_written` retryable and everything else not (`test/prompt-idempotency.test.ts`).
 
 **Approvals**
-- Allow sends keys only when the live dialog is the one on the card and the cursor is on a one-time yes; the workspace-trust answer is the one exception. Anything unrecognised, cut off or ambiguous refuses with zero keys sent.
-- Send keys through `pane.guarded_send_keys` with the screen hash and PID. The `approval_dialog` hash may ignore spinners and text outside the dialog, never the question, command, options or cursor.
-- The box-border patterns and predicates (`BOX_TOP_BORDER_RE`, `BOX_BOTTOM_BORDER_RE`, `BOX_INNER_SEPARATOR_RE`, `HORIZONTAL_RULE_RE`, `isDialogFrameBoundary`, `hasMatchingBoxBottom`) live in `server/backend/approval-anchor.ts` as the single source of truth; `server/harness/approval-options.ts` imports and re-exports them (`isDialogFrameBoundary` as `isDialogBoundary`), because backend files cannot import harness ones.
+- Both approval paths (synchronous hook decision and TUI screen keystroke) enforce one-time Allow only (workspace-trust on the screen path is the sole persistent exception), 1:1 card-to-request binding, refusal with zero side effects when unrecognised, cut off, truncated, expired or ambiguous, and strict isolation of hook `tool_input` payloads from overview summaries, diagnostics, timeline rows and logs.
+- **Synchronous hook decision path (local panes only, fail-closed fallback):**
+  - Communicates strictly over a plugin-owned local Unix domain socket (`0600` inside a `0700` private directory, <= 100 UTF-8 bytes for macOS `sun_path`); never TCP or network I/O.
+  - Any error, missing/unverified socket, timeout, disconnect, unsupported Claude version, or excluded tool MUST exit `0` with empty stdout so the CLI falls back to the terminal dialog (never default-allow).
+  - Hold a hook connection open only while an active, connected bound Paseo chat is reachable for that local pane and within the bounded wait timeout; immediately cancel waiting hooks when the request resolves externally in the terminal or via `PostToolUse`/`Stop`.
+  - Allow emits ONLY `behavior: "allow"` — never `updatedPermissions` and never `updatedInput`. Only the listed tools (`Bash`, `Edit`, `Write`, `NotebookEdit`) use this path; everything else, including tools requiring `updatedInput` or interactive choices (`AskUserQuestion`, `ExitPlanMode`, etc.), falls back to the terminal. Deny attaches `interrupt: true` only on an explicit user Stop.
+  - Wait only while someone is viewing the bound chat (an unexpired active-viewing lease), never merely because a chat is bound; subagent waits are capped at 10 s because Claude holds their terminal dialog until the hook returns.
+  - Once a hook interrupt (`deny` + `interrupt: true`) has been written, Stop sends no `Esc` or other key to the terminal; if that write is `uncertain`, report uncertain and send nothing.
+  - A written decision is delivered, not applied: record it as sent and mark it confirmed only on lifecycle evidence (`PostToolUse` for an allow; leaving `blocked` without one for a deny); missing evidence is `unconfirmed`, never success.
+  - The synchronous decision hook is registered only for Claude Code versions whose race and cancellation behaviour was verified with the real CLI (currently `>= 2.1.332`); older versions keep the async, display-only hook.
+  - Validate live foreground PID ancestry, `processInstanceId` (PID + start time), bound `session_id`, and local pane match before accepting and again before delivering a decision; deliver at most once per unique `requestId`, and never resend after writing begins (`uncertain` on post-write error).
+- **TUI screen keystroke path (fallback and non-hook harnesses):**
+  - Allow sends keys only when the live dialog is the one on the card and the cursor is on a one-time yes; the workspace-trust answer is the one exception. Anything unrecognised, cut off or ambiguous refuses with zero keys sent.
+  - Send keys through `pane.guarded_send_keys` with the screen hash and PID. The `approval_dialog` hash may ignore spinners and text outside the dialog, never the question, command, options or cursor.
+  - The box-border patterns and predicates (`BOX_TOP_BORDER_RE`, `BOX_BOTTOM_BORDER_RE`, `BOX_INNER_SEPARATOR_RE`, `HORIZONTAL_RULE_RE`, `isDialogFrameBoundary`, `hasMatchingBoxBottom`) live in `server/backend/approval-anchor.ts` as the single source of truth; `server/harness/approval-options.ts` imports and re-exports them (`isDialogFrameBoundary` as `isDialogBoundary`), because backend files cannot import harness ones.
 
 **Identity and dedup**
 - A process is PID plus start time (`processInstanceId`), not PID alone. Never look up a remote pane's PID in the local process table.

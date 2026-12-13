@@ -317,6 +317,11 @@ export class FinishedUnseenStore {
     return this.leases.isViewing(terminalId, paseoAgentId);
   }
 
+  /** Strictly read-only check for whether any unexpired viewer lease matches `terminalId` or `paseoAgentId`. */
+  hasActiveViewerLease(terminalId: string, paseoAgentId?: string | null): boolean {
+    return this.leases.hasActiveViewerLease(terminalId, paseoAgentId);
+  }
+
   /** Clear all unseen entries for `terminalId`. Returns `true` if any entry was removed. */
   clearTerminal(terminalId: string): boolean {
     if (!terminalId) return false;

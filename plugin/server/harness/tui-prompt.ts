@@ -9,6 +9,7 @@ import {
 } from "../backend/protocol.js";
 import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
+import { createLogger, extractErrorCode } from "../log.js";
 import { classifyPromptDelivery } from "../prompt.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
 import { verifyPastedInput } from "./prompt-guard-verify.js";
@@ -22,8 +23,11 @@ import {
 } from "./prompt-guards.js";
 import type { HarnessAdapter, InputTarget, PromptDelivery } from "./types.js";
 
+const log = createLogger("prompt");
 const DEFAULT_PROMPT_SETTLE_MS = 120;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
+
+type ScreenReadPhase = "check_input" | "pre_send" | "pre_send_attachments" | "post_paste";
 
 export interface TuiPromptOptions {
   readonly harness: GuardedPromptHarnessId;
@@ -37,7 +41,8 @@ async function readVisibleScreen(
   request: BackendRequestFn,
   paneId: string,
   signal: AbortSignal,
-  stripAnsi = true,
+  stripAnsi: boolean,
+  meta: { phase: ScreenReadPhase; adapter: string },
 ): Promise<string | null> {
   try {
     const raw = await request(
@@ -46,8 +51,23 @@ async function readVisibleScreen(
       { signal },
     );
     const parsed = PaneReadResultSchema.safeParse(raw);
-    return parsed.success ? parsed.data.read.text : null;
-  } catch {
+    if (!parsed.success) {
+      log.warn("screen_read_failed", {
+        phase: meta.phase,
+        paneId,
+        adapter: meta.adapter,
+        reason: "schema_invalid",
+      });
+      return null;
+    }
+    return parsed.data.read.text;
+  } catch (err) {
+    log.warn("screen_read_failed", {
+      phase: meta.phase,
+      paneId,
+      adapter: meta.adapter,
+      backendErrorCode: extractErrorCode(err),
+    });
     return null;
   }
 }
@@ -71,7 +91,7 @@ type OccupantCheckFailure = { readonly code: "process_changed" | "unavailable"; 
 async function verifyOccupantBeforeWrite(
   request: BackendRequestFn,
   target: InputTarget & { paneId: string },
-  options: Pick<TuiPromptOptions, "label" | "nativeKind">,
+  options: Pick<TuiPromptOptions, "harness" | "label" | "nativeKind">,
   signal: AbortSignal,
   checkProcess: boolean,
 ): Promise<OccupantCheckFailure | null> {
@@ -79,10 +99,22 @@ async function verifyOccupantBeforeWrite(
   try {
     rawAgent = await request("agent.get", { target: target.paneId }, { signal });
   } catch (error) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "agent_get",
+      backendErrorCode: extractErrorCode(error),
+    });
     return { code: "unavailable", message: `Could not verify ${options.label} in the terminal before writing: ${errorText(error)}` };
   }
   const parsedAgent = AgentInfoResultSchema.safeParse(rawAgent);
   if (!parsedAgent.success) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "agent_get",
+      reason: "schema_invalid",
+    });
     return {
       code: "unavailable",
       message: `Could not verify ${options.label} in the terminal before writing: unexpected agent.get reply`,
@@ -90,12 +122,30 @@ async function verifyOccupantBeforeWrite(
   }
   const agent = parsedAgent.data.agent;
   if (agent.launch_pending || !agent.agent) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "agent_get",
+      reason: agent.launch_pending ? "launch_pending" : "not_occupant",
+    });
     return { code: "unavailable", message: `${options.label} is not ready for input yet` };
   }
   if (agent.agent !== options.nativeKind) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "agent_get",
+      reason: "not_occupant",
+    });
     return { code: "process_changed", message: `The terminal no longer runs ${options.label}` };
   }
   if (agent.agent_status === "blocked") {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "agent_get",
+      reason: "agent_blocked",
+    });
     return { code: "unavailable", message: `${options.label} is waiting for approval in the terminal` };
   }
   if (!checkProcess) return null;
@@ -104,19 +154,43 @@ async function verifyOccupantBeforeWrite(
   try {
     rawProcess = await request("pane.process_info", { pane_id: target.paneId }, { signal });
   } catch (error) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "process_info",
+      backendErrorCode: extractErrorCode(error),
+    });
     return { code: "unavailable", message: `Could not verify the terminal process before writing: ${errorText(error)}` };
   }
   const parsedProcess = PaneProcessInfoResultSchema.safeParse(rawProcess);
   if (!parsedProcess.success) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "process_info",
+      reason: "schema_invalid",
+    });
     return {
       code: "unavailable",
       message: "Could not verify the terminal process before writing: unexpected pane.process_info reply",
     };
   }
   if (parsedProcess.data.process_info.foreground_unknown) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "process_info",
+      reason: "foreground_unknown",
+    });
     return { code: "unavailable", message: "Could not verify the terminal process before writing" };
   }
   if (parsedProcess.data.process_info.foreground_process_group_id !== target.pid) {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "process_info",
+      reason: "pid_mismatch",
+    });
     return { code: "process_changed", message: "The foreground process in the terminal changed" };
   }
   return null;
@@ -174,12 +248,21 @@ export function createTuiPromptSupport(
       }
       const controlChar = findDisallowedControlChar(text);
       if (controlChar !== null) {
+        log.warn("pre_send_lexical_rejected", {
+          paneId: target.paneId,
+          adapter: options.harness,
+          phase: "check_input",
+          lexicalHazardKind: "control_char",
+        });
         return {
           type: "rejected",
           message: formatLexicalRejection(options.label, { kind: "control_char", codePoint: controlChar }),
         };
       }
-      const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
+      const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false, {
+        phase: "check_input",
+        adapter: options.harness,
+      });
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
       }
@@ -189,6 +272,12 @@ export function createTuiPromptSupport(
         parsed.kind === "bash_mode" ||
         parsed.kind === "completion_menu"
       ) {
+        log.warn("pre_send_guard_rejected", {
+          paneId: target.paneId,
+          adapter: options.harness,
+          phase: "check_input",
+          preParsedKind: parsed.kind,
+        });
         return {
           type: "rejected",
           message: formatPreSendRejection(options.label, parsed),
@@ -199,6 +288,12 @@ export function createTuiPromptSupport(
       if (text.trim()) {
         const hazard = checkLexicalPromptHazard(options.harness, text);
         if (hazard) {
+          log.warn("pre_send_lexical_rejected", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            phase: "check_input",
+            lexicalHazardKind: hazard.kind,
+          });
           return {
             type: "rejected",
             message: formatLexicalRejection(options.label, hazard),
@@ -231,6 +326,13 @@ export function createTuiPromptSupport(
       // (both split paste and agent.prompt fallback/steer) so raw control keys never reach the terminal.
       const controlChar = findDisallowedControlChar(text);
       if (controlChar !== null) {
+        log.warn("pre_send_lexical_rejected", {
+          paneId: target.paneId,
+          adapter: options.harness,
+          phase: "submit",
+          lexicalHazardKind: "control_char",
+          hasAttachments,
+        });
         const rejection = formatLexicalRejection(options.label, { kind: "control_char", codePoint: controlChar });
         return hasAttachments
           ? {
@@ -247,7 +349,10 @@ export function createTuiPromptSupport(
         // skip the pre-send draft check so we do not re-reject and strand the pasted images (capable backends
         // still run the pre-write occupant check below before delegating to `agent.prompt`).
         if (usesSplitVerify) {
-          const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
+          const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false, {
+            phase: "pre_send_attachments",
+            adapter: options.harness,
+          });
           if (ctx.signal.aborted) {
             return {
               type: "written_not_submitted",
@@ -259,6 +364,13 @@ export function createTuiPromptSupport(
               ? parseInputBox(options.harness, preScreen, { allowUnstyledSingleLineDraft: true })
               : { kind: "unknown" };
           if (preParsed.kind === "completion_menu" || preParsed.kind === "bash_mode") {
+            log.warn("pre_send_guard_rejected", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              phase: "pre_send_attachments",
+              preParsedKind: preParsed.kind,
+              hasAttachments: true,
+            });
             return {
               type: "written_not_submitted",
               message: formatWrittenNotSubmitted(preParsed.kind, undefined, "images"),
@@ -271,7 +383,10 @@ export function createTuiPromptSupport(
       } else {
         // (a) Pre-send draft / mode / popup check across all backends (with ANSI attributes preserved
         //     so dim placeholder suggestions are never mistaken for real user drafts).
-        const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false);
+        const preScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false, {
+          phase: "pre_send",
+          adapter: options.harness,
+        });
         if (ctx.signal.aborted) {
           return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
         }
@@ -282,6 +397,13 @@ export function createTuiPromptSupport(
           preParsed.kind === "bash_mode" ||
           preParsed.kind === "completion_menu"
         ) {
+          log.warn("pre_send_guard_rejected", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            phase: "pre_send",
+            preParsedKind: preParsed.kind,
+            hasAttachments: false,
+          });
           return {
             type: "rejected",
             message: formatPreSendRejection(options.label, preParsed),
@@ -292,6 +414,13 @@ export function createTuiPromptSupport(
         //     so prompts ending in `@word` or starting with `!` are refused cleanly before anything is written.
         const hazard = checkLexicalPromptHazard(options.harness, text);
         if (hazard) {
+          log.warn("pre_send_lexical_rejected", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            phase: "pre_send",
+            lexicalHazardKind: hazard.kind,
+            hasAttachments: false,
+          });
           return {
             type: "rejected",
             message: formatLexicalRejection(options.label, hazard),
@@ -348,6 +477,12 @@ export function createTuiPromptSupport(
             { signal: ctx.signal },
           );
         } catch (error) {
+          log.warn("send_text_failed", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            backendErrorCode: extractErrorCode(error),
+            hasAttachments,
+          });
           if (error instanceof BackendError && error.code === "process_changed") {
             return refuseOccupant({ code: "process_changed", message: error.message }, hasAttachments);
           }
@@ -379,7 +514,10 @@ export function createTuiPromptSupport(
           };
         }
 
-        const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true);
+        const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true, {
+          phase: "post_paste",
+          adapter: options.harness,
+        });
         if (ctx.signal.aborted) {
           return {
             type: "written_not_submitted",
@@ -387,6 +525,12 @@ export function createTuiPromptSupport(
           };
         }
         if (postScreen === null) {
+          log.warn("post_paste_verify_failed", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            verifyReason: "unrecognised",
+            hasAttachments,
+          });
           return {
             type: "written_not_submitted",
             message: formatWrittenNotSubmitted("unrecognised", undefined, pastedSubject),
@@ -398,6 +542,12 @@ export function createTuiPromptSupport(
           ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
         });
         if (!check.ok) {
+          log.warn("post_paste_verify_failed", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            verifyReason: check.reason,
+            hasAttachments,
+          });
           return {
             type: "written_not_submitted",
             message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
@@ -420,12 +570,26 @@ export function createTuiPromptSupport(
           );
           const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
           if (!parsedWrite.success) {
+            log.warn("guarded_enter_failed", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              reason: "schema_invalid",
+              hasAttachments,
+              outcome: "uncertain",
+            });
             return {
               type: "uncertain",
               message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply`,
             };
           }
           if (parsedWrite.data.type === "rejected") {
+            log.warn("guarded_enter_rejected", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              guardedCode: parsedWrite.data.code,
+              hasAttachments,
+              outcome: "written_not_submitted",
+            });
             return {
               type: "written_not_submitted",
               message: formatWrittenNotSubmitted(parsedWrite.data.code, parsedWrite.data.message, pastedSubject),
@@ -433,6 +597,13 @@ export function createTuiPromptSupport(
           }
           return { type: "accepted" };
         } catch (error) {
+          log.warn("guarded_enter_failed", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            backendErrorCode: extractErrorCode(error),
+            hasAttachments,
+            outcome: "uncertain",
+          });
           return {
             type: "uncertain",
             message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
@@ -471,6 +642,14 @@ export function createTuiPromptSupport(
           ),
         );
       } catch (error) {
+        log.warn("agent_prompt_failed", {
+          paneId: target.paneId,
+          terminalId: target.terminalId,
+          adapter: options.harness,
+          delivery: isSteer ? "steer" : "auto",
+          backendErrorCode: extractErrorCode(error),
+          hasAttachments,
+        });
         // Backend refused `expected_pid` before writing anything: same outcome as the occupant check above.
         if (error instanceof BackendError && error.code === "process_changed") {
           return refuseOccupant({ code: "process_changed", message: error.message }, hasAttachments);

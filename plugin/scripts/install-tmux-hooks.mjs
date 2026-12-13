@@ -11,6 +11,8 @@ import {
   CLAUDE_HOOK_EVENT_KEYS,
   CLAUDE_STATUSLINE_SCRIPT_NAME,
   HC_EVENTS_SUBDIR,
+  HOOK_DECISION_SOCKET_NAME,
+  HOOK_DECISION_SOCKET_SUBDIR,
   HOOK_SCRIPT_NAME,
   REX_EVENTS_SUBDIR,
   TMUX_EVENTS_SUBDIR,
@@ -31,16 +33,26 @@ export const TMUX_HOOK_MARKER = "paseo-mux tmux session hook";
 export const HOOK_PID_ANCESTRY_MARKER = "paseo-mux hook records pid ancestry";
 /** Marks Claude Code hooks that also record async lifecycle events; older Claude hooks report as outdated. */
 export const HOOK_EVENTS_MARKER = "paseo-mux hook records lifecycle events";
+/** Marks Claude Code hooks that support synchronous permission decisions over the local Unix decision socket. */
+export const HOOK_APPROVAL_DECISION_MARKER = "paseo-mux hook supports permission decisions";
 export {
   CLAUDE_HOOK_EVENT_KEYS,
   CLAUDE_STATUSLINE_SCRIPT_NAME,
   HC_EVENTS_SUBDIR,
+  HOOK_DECISION_SOCKET_NAME,
+  HOOK_DECISION_SOCKET_SUBDIR,
   HOOK_SCRIPT_NAME,
   REX_EVENTS_SUBDIR,
   TMUX_EVENTS_SUBDIR,
 };
 export const CLAUDE_STATUSLINE_MARKER = "paseo-mux claude statusline hook";
 export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
+/** Minimum Claude Code version verified for synchronous PermissionRequest hook decisions. */
+export const CLAUDE_PERMISSION_DECISION_MIN_VERSION = "2.1.332";
+/** Per-hook timeout (seconds) registered on synchronous PermissionRequest entries (above max 120s wait). */
+export const CLAUDE_PERMISSION_DECISION_TIMEOUT_SEC = 150;
+/** Per-hook timeout (seconds) registered on Antigravity CLI (`agy`) synchronous session hooks. */
+export const AGY_HOOK_TIMEOUT_SEC = 5;
 
 /**
  * Official Claude Code version floors for hook events & features (verified against anthropics/claude-code CHANGELOG.md):
@@ -48,7 +60,7 @@ export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
  * - async: true floor:  2.1.75  (async hooks added ~2.1.0; 2.1.72 fixed stdin delivery; 2.1.75 suppressed noisy completion
  *                                messages by default. All new lifecycle hooks require `async: true` -> gated on >= 2.1.75)
  * - UserPromptSubmit:   1.0.54  (async -> gated on >= 2.1.75)
- * - PermissionRequest:  2.0.45  (async -> gated on >= 2.1.75)
+ * - PermissionRequest:  2.0.45  (async display-only on 2.1.75–2.1.331; synchronous with timeout 150s on >= 2.1.332)
  * - PostToolUse:        1.0.x   (async -> gated on >= 2.1.75)
  * - PostToolUseFailure: ~2.1.0  (async -> gated on >= 2.1.75)
  * - Stop:               1.0.x   (async -> gated on >= 2.1.75)
@@ -60,7 +72,13 @@ export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
  */
 export const CLAUDE_LIFECYCLE_HOOK_SPECS = Object.freeze([
   Object.freeze({ eventKey: "UserPromptSubmit", minVersion: "2.1.75", async: true }),
-  Object.freeze({ eventKey: "PermissionRequest", minVersion: "2.1.75", async: true }),
+  Object.freeze({
+    eventKey: "PermissionRequest",
+    minVersion: "2.1.75",
+    async: true,
+    syncMinVersion: CLAUDE_PERMISSION_DECISION_MIN_VERSION,
+    syncTimeout: CLAUDE_PERMISSION_DECISION_TIMEOUT_SEC,
+  }),
   Object.freeze({ eventKey: "PostToolUse", minVersion: "2.1.75", async: true }),
   Object.freeze({ eventKey: "PostToolUseFailure", minVersion: "2.1.75", async: true }),
   Object.freeze({ eventKey: "Stop", minVersion: "2.1.75", async: true }),
@@ -70,7 +88,7 @@ export const CLAUDE_LIFECYCLE_HOOK_SPECS = Object.freeze([
 
 /**
  * @typedef {{ major: number; minor: number; patch: number; prerelease?: boolean }} Semver
- * @typedef {{ eventKey: string; matcher?: string; async?: boolean }} ClaudeLikeHookSpec
+ * @typedef {{ eventKey: string; matcher?: string; async?: boolean; timeout?: number }} ClaudeLikeHookSpec
  */
 
 /**
@@ -143,6 +161,13 @@ export function selectClaudeHookEvents(version) {
   for (const spec of CLAUDE_LIFECYCLE_HOOK_SPECS) {
     const floor = parseClaudeSemver(spec.minVersion);
     if (version && floor && compareSemver(version, floor) >= 0) {
+      if ("syncMinVersion" in spec && "syncTimeout" in spec) {
+        const syncFloor = parseClaudeSemver(spec.syncMinVersion);
+        if (syncFloor && compareSemver(version, syncFloor) >= 0) {
+          registered.push({ eventKey: spec.eventKey, async: false, timeout: spec.syncTimeout });
+          continue;
+        }
+      }
       registered.push({ eventKey: spec.eventKey, async: spec.async });
     } else {
       skipped.push({ eventKey: spec.eventKey, minVersion: spec.minVersion });
@@ -263,7 +288,8 @@ export function buildShellHookScript({ agent, idFields, pathFields = [], emitEmp
   const exitHelper = emitEmptyJson ? "printf '{}\\n'\n  exit 0" : "exit 0";
   const idList = JSON.stringify(idFields);
   const pathList = JSON.stringify(pathFields);
-  const eventsMarkerLine = agent === "claude" ? `# ${HOOK_EVENTS_MARKER}\n` : "";
+  const eventsMarkerLine =
+    agent === "claude" ? `# ${HOOK_EVENTS_MARKER}\n# ${HOOK_APPROVAL_DECISION_MARKER}\n` : "";
   return `#!/bin/sh
 # ${TMUX_HOOK_MARKER} (${agent})
 # ${HOOK_PID_ANCESTRY_MARKER}
@@ -282,7 +308,7 @@ REX_ID="\${REX_BLOCK:-}"
 command -v python3 >/dev/null 2>&1 || noop
 
 python3 -c '
-import datetime, json, os, re, secrets, sys, tempfile, time
+import datetime, hashlib, json, os, re, secrets, socket, stat as stat_mod, sys, tempfile, time
 
 # Capture hook start timestamp immediately before stdin read or process inspection.
 ts_ms = int(time.time() * 1000)
@@ -326,16 +352,30 @@ CLAUDE_LIFECYCLE_EVENTS = {
 event_name = payload.get("hook_event_name") if isinstance(payload.get("hook_event_name"), str) else None
 is_claude_lifecycle = agent == "claude" and event_name in CLAUDE_LIFECYCLE_EVENTS
 
-# Ignore Claude Code subagents for SessionStart; NEVER ignore PermissionRequest subagents (they appear in the same pane).
-if agent == "claude" and not is_claude_lifecycle and payload.get("agent_id"):
-    raise SystemExit(0)
-
 def pick(keys):
     for k in keys:
         v = payload.get(k)
         if isinstance(v, str) and v.strip():
             return v.strip()
     return None
+
+# Ignore Claude Code and Codex subagents for SessionStart; NEVER ignore Claude PermissionRequest subagents (they appear in the same pane).
+if agent in ("claude", "codex") and not is_claude_lifecycle and payload.get("agent_id"):
+    raise SystemExit(0)
+
+# Antigravity (agy) guards (run before parent_chain / ps / disk I/O):
+# 1. Subagent guard: ignore subagent hooks (rootConversationId != conversationId) so they never overwrite the main pane session mapping.
+# 2. PreInvocation fast-exit: skip invocationNum > 0 so multi-step turns do not incur ps + disk writes on every LLM step.
+if agent == "agy":
+    root_cid = pick(["rootConversationId", "root_conversation_id"])
+    conv_id = pick(["conversationId", "conversation_id"])
+    if root_cid and (not conv_id or root_cid != conv_id):
+        raise SystemExit(0)
+    inv_num = payload.get("invocationNum")
+    if inv_num is None:
+        inv_num = payload.get("invocation_num")
+    if isinstance(inv_num, (int, float)) and not isinstance(inv_num, bool) and inv_num > 0:
+        raise SystemExit(0)
 
 if is_claude_lifecycle:
     session_id = pick(["session_id"])
@@ -480,6 +520,238 @@ if is_claude_lifecycle:
                 base_event["toolInputBytes"] = ti_bytes
         except Exception:
             base_event["toolInputTruncated"] = True
+
+    HOOK_DECISION_ALLOWLIST = ("Bash", "Edit", "Write", "NotebookEdit")
+    HOOK_DECISION_DENYLIST = ("AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "EnterWorktree", "ExitWorktree")
+    MAX_SOCKET_PATH_BYTES = 100
+    MAX_HOOK_REQUEST_BYTES = 32768
+    MAX_HOOK_RESPONSE_BYTES = 8192
+
+    def expand_tilde_home(val, home_dir):
+        if val == "~":
+            return home_dir
+        if val.startswith("~/"):
+            return os.path.join(home_dir, val[2:])
+        return val
+
+    def resolve_from_home(val, home_dir):
+        expanded = expand_tilde_home(val, home_dir)
+        return os.path.normpath(os.path.join(home_dir, expanded))
+
+    def canonicalize_deepest_existing(target_path):
+        normalized = os.path.normpath(os.path.abspath(target_path))
+        trailing = []
+        current = normalized
+        while True:
+            if os.path.exists(current):
+                try:
+                    real = os.path.realpath(current)
+                    return os.path.join(real, *trailing) if trailing else real
+                except OSError:
+                    pass
+            parent = os.path.dirname(current)
+            if parent == current:
+                return normalized
+            trailing.insert(0, os.path.basename(current))
+            current = parent
+
+    def resolve_hook_socket_path():
+        home_dir = os.path.abspath(os.path.expanduser("~"))
+        override_raw = os.environ.get("PASEO_MUX_HOOK_SOCKET", "").strip()
+        if override_raw:
+            cand = resolve_from_home(override_raw, home_dir)
+            return cand if len(cand.encode("utf-8")) <= MAX_SOCKET_PATH_BYTES else None
+        xdg_raw = os.environ.get("XDG_STATE_HOME", "").strip()
+        xdg_state = resolve_from_home(xdg_raw, home_dir) if xdg_raw else os.path.join(home_dir, ".local", "state")
+        state_base = os.path.join(xdg_state, "paseo-mux")
+        primary = os.path.join(state_base, "${HOOK_DECISION_SOCKET_SUBDIR}", "${HOOK_DECISION_SOCKET_NAME}")
+        if len(primary.encode("utf-8")) <= MAX_SOCKET_PATH_BYTES:
+            return primary
+        canonical = canonicalize_deepest_existing(state_base)
+        hash8 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+        fallback = f"/tmp/pmx-hk-{os.getuid()}-{hash8}/${HOOK_DECISION_SOCKET_NAME}"
+        return fallback if len(fallback.encode("utf-8")) <= MAX_SOCKET_PATH_BYTES else None
+
+    def check_socket_security(sock_path):
+        parent_dir = os.path.dirname(sock_path)
+        if not parent_dir:
+            return False
+        uid = os.getuid()
+        try:
+            dir_st = os.lstat(parent_dir)
+        except OSError:
+            return False
+        if stat_mod.S_ISLNK(dir_st.st_mode) or not stat_mod.S_ISDIR(dir_st.st_mode):
+            return False
+        if dir_st.st_uid != uid or (dir_st.st_mode & 0o077) != 0:
+            return False
+        try:
+            sock_st = os.lstat(sock_path)
+        except OSError:
+            return False
+        if stat_mod.S_ISLNK(sock_st.st_mode) or not stat_mod.S_ISSOCK(sock_st.st_mode):
+            return False
+        if sock_st.st_uid != uid or (sock_st.st_mode & 0o077) != 0:
+            return False
+        return True
+
+    def try_hook_decision():
+        sock_path = resolve_hook_socket_path()
+        if not sock_path or not check_socket_security(sock_path):
+            return "fallback"
+
+        max_wait_ms = 120000
+        raw_wait = os.environ.get("PASEO_MUX_HOOK_WAIT_MS", "").strip()
+        if raw_wait and re.fullmatch(r"\\d+", raw_wait):
+            parsed_wait = int(raw_wait)
+            if 100 <= parsed_wait <= 120000:
+                max_wait_ms = parsed_wait
+
+        pane_hints = {}
+        if valid_tmux:
+            pane_hints["tmux"] = pane_id
+        if valid_hc:
+            pane_hints["hc"] = hc_id
+        if valid_rex:
+            pane_hints["rex"] = rex_id
+
+        nonce = secrets.token_hex(8)
+        req = {
+            "v": 1,
+            "nonce": nonce,
+            "agent": "claude",
+            "event": "PermissionRequest",
+            "pane": pane_hints,
+            "sessionId": value,
+            "ts": ts_ms,
+            "pid": os.getppid(),
+            "ancestors": ancestors,
+            "toolName": base_event["toolName"],
+            "toolInputTruncated": False,
+            "maxWaitMs": max_wait_ms,
+        }
+        if "agentId" in base_event:
+            req["agentId"] = base_event["agentId"]
+        raw_agent_type = payload.get("agent_type")
+        if isinstance(raw_agent_type, str) and raw_agent_type.strip():
+            req["agentType"] = raw_agent_type.strip()[:128]
+        if "toolInput" in base_event:
+            req["toolInput"] = base_event["toolInput"]
+
+        try:
+            req_line = (json.dumps(req, separators=(",", ":")) + "\\n").encode("utf-8")
+        except Exception:
+            return "fallback"
+        if len(req_line) > MAX_HOOK_REQUEST_BYTES:
+            return "fallback"
+
+        read_timeout_sec = min(max_wait_ms / 1000.0 + 5.0, 145.0)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        line_bytes = None
+        try:
+            sock.settimeout(0.5)
+            sock.connect(sock_path)
+            sock.sendall(req_line)
+            deadline = time.monotonic() + read_timeout_sec
+            buf = bytearray()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "fallback"
+                sock.settimeout(remaining)
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                nl = buf.find(b"\\n")
+                if nl != -1:
+                    if nl + 1 > MAX_HOOK_RESPONSE_BYTES:
+                        return "fallback"
+                    line_bytes = bytes(buf[:nl])
+                    break
+                if len(buf) > MAX_HOOK_RESPONSE_BYTES:
+                    return "fallback"
+        except Exception:
+            return "fallback"
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+        if line_bytes is None:
+            return "fallback"
+
+        try:
+            resp = json.loads(line_bytes.decode("utf-8"))
+        except Exception:
+            return "fallback"
+        if not isinstance(resp, dict):
+            return "fallback"
+        resp_v = resp.get("v")
+        if isinstance(resp_v, bool) or resp_v != 1:
+            return "fallback"
+        if resp.get("nonce") != nonce:
+            return "fallback"
+        action = resp.get("action")
+        if not isinstance(action, str):
+            return "fallback"
+
+        if action == "allow":
+            req_id = resp.get("requestId")
+            if not isinstance(req_id, str) or not req_id.strip():
+                return "fallback"
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {"behavior": "allow"},
+                }
+            }
+            sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\\n")
+            sys.stdout.flush()
+            return "decided"
+
+        if action == "deny":
+            req_id = resp.get("requestId")
+            if not isinstance(req_id, str) or not req_id.strip():
+                return "fallback"
+            decision = {"behavior": "deny"}
+            msg = resp.get("message")
+            if isinstance(msg, str) and msg:
+                decision["message"] = msg
+            if resp.get("interrupt") is True:
+                decision["interrupt"] = True
+            out = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": decision,
+                }
+            }
+            sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\\n")
+            sys.stdout.flush()
+            return "decided"
+
+        if action == "cancelled":
+            return "cancelled"
+
+        return "fallback"
+
+    tool_name_val = base_event.get("toolName")
+    tool_kind_val = payload.get("tool_kind")
+    if (
+        event_name == "PermissionRequest"
+        and isinstance(tool_name_val, str)
+        and tool_name_val in HOOK_DECISION_ALLOWLIST
+        and tool_name_val not in HOOK_DECISION_DENYLIST
+        and tool_kind_val != "mcp_skill"
+        and not base_event.get("toolInputTruncated")
+    ):
+        try:
+            decision_outcome = try_hook_decision()
+        except Exception:
+            decision_outcome = "fallback"
+        if decision_outcome in ("decided", "cancelled"):
+            raise SystemExit(0)
 
     tag = "perm" if event_name == "PermissionRequest" else "ev"
     rand_hex = secrets.token_hex(4)
@@ -670,7 +942,7 @@ else:
             "ancestors": ancestors,
             "updatedAt": now_iso,
         })
-' "$PANE_ID" "$HC_ID" "$REX_ID" ${JSON.stringify(agent)} '${idList}' '${pathList}' >/dev/null 2>&1 || true
+' "$PANE_ID" "$HC_ID" "$REX_ID" ${JSON.stringify(agent)} '${idList}' '${pathList}' 2>/dev/null || true
 
 noop
 `;
@@ -903,7 +1175,7 @@ function upsertClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
 /**
  * Upsert one or more hook event registrations for `hookCommand` into a Claude/Codex JSON config in a single atomic
  * write. Preserves all foreign user hooks on the same events and updates an existing managed entry in-place if its
- * `async` flag differs from the desired spec.
+ * `async` flag or `timeout` differs from the desired spec.
  * @param {string} configPath
  * @param {string} hookCommand
  * @param {readonly ClaudeLikeHookSpec[]} eventSpecs
@@ -922,6 +1194,8 @@ export function upsertClaudeLikeHookConfig(configPath, hookCommand, eventSpecs, 
   let changed = false;
   for (const spec of eventSpecs) {
     const wantAsync = Boolean(spec.async);
+    const wantTimeout =
+      typeof spec.timeout === "number" && Number.isFinite(spec.timeout) && spec.timeout > 0 ? spec.timeout : undefined;
     /** @type {unknown[]} */
     const rawList = Array.isArray(hooks[spec.eventKey]) ? /** @type {unknown[]} */ (hooks[spec.eventKey]) : [];
     let found = false;
@@ -934,12 +1208,16 @@ export function upsertClaudeLikeHookConfig(configPath, hookCommand, eventSpecs, 
       const nextEntryHooks = entryObj.hooks.map((/** @type {unknown} */ h) => {
         if (!h || typeof h !== "object" || /** @type {{ command?: unknown }} */ (h).command !== hookCommand) return h;
         found = true;
-        const currentAsync = Boolean(/** @type {{ async?: unknown }} */ (h).async);
-        if (currentAsync === wantAsync) return h;
+        const hObj = /** @type {Record<string, unknown>} */ (h);
+        const asyncMatches = wantAsync ? hObj.async === true : !Object.hasOwn(hObj, "async");
+        const timeoutMatches = wantTimeout !== undefined ? hObj.timeout === wantTimeout : !Object.hasOwn(hObj, "timeout");
+        if (asyncMatches && timeoutMatches) return h;
         entryChanged = true;
-        const copy = { .../** @type {Record<string, unknown>} */ (h) };
+        const copy = { ...hObj };
         if (wantAsync) copy.async = true;
         else delete copy.async;
+        if (wantTimeout !== undefined) copy.timeout = wantTimeout;
+        else delete copy.timeout;
         return copy;
       });
       if (!entryChanged) return entry;
@@ -949,9 +1227,12 @@ export function upsertClaudeLikeHookConfig(configPath, hookCommand, eventSpecs, 
 
     if (!found) {
       changed = true;
-      const hookEntry = wantAsync
-        ? { type: "command", command: hookCommand, async: true }
-        : { type: "command", command: hookCommand };
+      const hookEntry = {
+        type: "command",
+        command: hookCommand,
+        ...(wantAsync ? { async: true } : {}),
+        ...(wantTimeout !== undefined ? { timeout: wantTimeout } : {}),
+      };
       nextList.push({
         ...(spec.matcher ? { matcher: spec.matcher } : {}),
         hooks: [hookEntry],
@@ -967,29 +1248,61 @@ export function upsertClaudeLikeHookConfig(configPath, hookCommand, eventSpecs, 
 }
 
 /**
+ * Build the Antigravity CLI (`agy`) `hooks.json` entry under `LEGACY_HOOKS_ENTRY` (`"paseo-mux-tmux"`).
+ * `SessionStart` and `PreInvocation` take flat handler arrays (never matcher groups).
+ * @param {string} hookCommand
+ */
+function buildAgyHookEntry(hookCommand) {
+  const handler = { type: "command", command: hookCommand, timeout: AGY_HOOK_TIMEOUT_SEC };
+  return {
+    SessionStart: [{ ...handler }],
+    PreInvocation: [{ ...handler }],
+  };
+}
+
+/**
+ * @param {unknown} actual
+ * @param {string} hookCommand
+ * @returns {boolean}
+ */
+function isDesiredAgyHookEntry(actual, hookCommand) {
+  if (!actual || typeof actual !== "object" || Array.isArray(actual)) return false;
+  const obj = /** @type {Record<string, unknown>} */ (actual);
+  const keys = Object.keys(obj);
+  if (keys.length !== 2 || !Object.hasOwn(obj, "SessionStart") || !Object.hasOwn(obj, "PreInvocation")) return false;
+  for (const key of ["SessionStart", "PreInvocation"]) {
+    const list = obj[key];
+    if (!Array.isArray(list) || list.length !== 1) return false;
+    const item = list[0];
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const h = /** @type {Record<string, unknown>} */ (item);
+    const hKeys = Object.keys(h);
+    if (
+      hKeys.length !== 3 ||
+      h.type !== "command" ||
+      h.command !== hookCommand ||
+      h.timeout !== AGY_HOOK_TIMEOUT_SEC
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * @param {string} configPath
  * @param {string} hookCommand
  * @param {boolean} dryRun
  * @returns {"skipped-symlink" | "unchanged" | "updated"}
  */
-function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
+export function upsertAgyHookConfig(configPath, hookCommand, dryRun) {
   if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
   const existing = cfg["paseo-mux-tmux"];
-  const desired = {
-    event: "PreInvocation",
-    command: hookCommand,
-  };
-  if (
-    existing &&
-    typeof existing === "object" &&
-    "command" in existing &&
-    "event" in existing &&
-    existing.command === desired.command &&
-    existing.event === desired.event
-  ) {
+  if (isDesiredAgyHookEntry(existing, hookCommand)) {
     return "unchanged";
   }
+  const desired = buildAgyHookEntry(hookCommand);
   const next = { ...cfg, "paseo-mux-tmux": desired };
   if (!dryRun) writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o644));
   return "updated";

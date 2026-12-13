@@ -18,14 +18,20 @@ Collect these three artefacts first:
    - `paseoUsageGuard`: `{ configPath, usageEnabled, safe, warning }`
    - `cliVersions`, `compatWarnings`
    - `hookStatusComparison` (local tmux + Claude shadow counters only)
-   - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }`
+   - `observability` (privacy-safe aggregate counters and bounded summaries, omitted when empty; schema in `plugin/shared/observability.ts`, store in `plugin/server/observability.ts`): `delivery`, `sessions` (including up to 10 `recentFreezes` with allowlisted `{ at, paneId, adapter, reason }`), `dedup`, `sessionRef`, `transcript`, and `unseen`
+   - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }` plus optional allowlisted metadata fields (`agent`, `status`, `plain`, `pid`, `tty`, `finishedUnseen`, `sessionRefLayer`)
    - `counts`: `{ agents, inputReady, degraded, readOnly, unknown }`
 2. **Plugin logs** (`paseo plugin logs paseo-mux` and `$PASEO_HOME/daemon.log`).
-   - **Important current limitation (tracked in [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):** `PluginServerContext` exposes no `logger`, and `plugin/server/` contains only **three** `console.*` calls in total:
+   - **Structured logger (`plugin/server/log.ts`):** emits single-line `key=value` entries prefixed with `[paseo-mux:<subsystem>] level=<level> event=<event> ...`.
+     - `debug`, `info`, and `warn` are routed to `console.log` (`stdout`) so routine warnings stay visible without tripping stderr log gates; `error` is routed to `console.error` (`stderr`) and reserved for unexpected errors.
+     - `debug` output is opt-in via `PASEO_MUX_DEBUG` (`1`, `true`, `*`, or a comma-separated list of subsystem names).
+     - Built-in per-key rate limiting suppresses repetitive bursts and appends `suppressed=<N>` on the next allowed emission.
+     - Hard privacy guard: strips ANSI/control characters, caps string values to 80 chars, redacts forbidden field keys (prompts, screen text, commands, transcripts, tokens, secrets, etc.) to `[redacted]`, and extracts error codes via `extractErrorCode` (never raw `err.message`).
+   - **Rollout status (tracked in [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):** the structured logger, privacy-safe counter store (`plugin/server/observability.ts`), and allowlisted `mux.diagnostics` `observability` fields are in place, while area-specific instrumentation for prompt delivery failures, chat freezes, approval refusals, dedup drops, session-ref/transcript issues, and unseen/poller transitions lands in the follow-up PRs for `#304`. Until those follow-up PRs land, `plugin/server/` still emits only the existing three legacy `console.*` lines:
      - `plugin/server/metadata-mirror.ts`: `[paseo-mux] failed to mirror agent metadata for <agentId>: <detail>` (`console.warn`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> invoked (<adapter.id>)` (`console.log`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> (<adapter.id>) failed: <detail>` (`console.error`)
-   - Prompt delivery failures, chat freezes, approval refusals, dedup drops, session-ref misses, and badge transitions emit **no** server log lines today. Check `paseo plugin logs paseo-mux` for uncaught exceptions, bundle/startup failures, or those three lines, then rely on the exact UI error/notice text, `mux.diagnostics`, and backend CLI / state-file probes below.
+   - Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:<subsystem>]` lines, uncaught exceptions, bundle/startup failures, or the legacy lines above, then use `mux.diagnostics` and the backend CLI / state-file probes below.
 3. **Exact chat error / notice text and client console** (client `console.warn` only logs `[mux] Reconnect failed for <agentId>: <reason>` in `plugin/client/home.tsx` and `[mux] Couldn't refresh <label> quota: <message>` in `plugin/client/shortcuts.ts`).
 
 ---
@@ -36,8 +42,29 @@ All failed `session.prompt_result` events carry `PromptErrorCode` (`plugin/serve
 
 ### Start here
 
-1. Check `paseo plugin logs paseo-mux` for uncaught exceptions (note: `PromptController.emitResult` in `plugin/server/prompt.ts` emits no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:prompt]` log lines (all emitted on `stdout`; zero prompt text, screen contents, commands, tokens, or raw `err.message` are ever logged):
+   - **Outcome choke point (`plugin/server/prompt.ts`, `plugin/server/prompt-idempotency.ts`):**
+     - `event=delivery_accepted` (`info`): `paneId`, `terminalId`, `adapter`, `delivery`, `outcome` (`turn` / `steer`), optional `pastedCount`
+     - `event=delivery_failed` (`warn`): `paneId`, `terminalId`, `adapter`, `delivery`, `code` (`not_written` / `written_not_submitted` / `delivery_uncertain`), `reason`, optional `backendErrorCode`, optional `pastedCount`
+     - `event=delivery_uncertain` (`warn`): `paneId`, `terminalId`, `adapter`, `delivery`, `code=delivery_uncertain`, `reason`, optional `backendErrorCode`, optional `pastedCount`
+     - `event=classify_delivery_error` (`warn`): `terminalId`, `backendErrorCode`, `outcome` (`rejected` / `uncertain`)
+     - `event=classify_delivery_mismatch` (`warn`): `terminalId`, `reason` (`schema_invalid` / `terminal_mismatch` / `agent_kind_mismatch` / `session_ref_mismatch`), `outcome=uncertain`
+     - `event=ended_turn_replay` (`warn`): `paneId`, `terminalId`, `adapter`, `delivery`, `code=delivery_uncertain`, `reason=ended_turn_replay`, `turnEndState`
+   - **TUI split-verify & pre-send guards (`plugin/server/harness/tui-prompt.ts`):**
+     - `event=screen_read_failed` (`warn`): `phase` (`check_input` / `pre_send` / `pre_send_attachments` / `post_paste`), `paneId`, `adapter`, `backendErrorCode` or `reason=schema_invalid`
+     - `event=occupant_check_failed` (`warn`): `paneId`, `adapter`, `phase` (`agent_get` / `process_info`), `backendErrorCode` or `reason` (`schema_invalid` / `launch_pending` / `not_occupant` / `agent_blocked` / `foreground_unknown` / `pid_mismatch`)
+     - `event=pre_send_guard_rejected` (`warn`): `paneId`, `adapter`, `phase`, `preParsedKind` (`draft` / `bash_mode` / `completion_menu`), optional `hasAttachments`
+     - `event=pre_send_lexical_rejected` (`warn`): `paneId`, `adapter`, `phase`, `lexicalHazardKind` (`control_char` / `leading_bang` / `trailing_mention`), optional `hasAttachments`
+     - `event=send_text_failed` (`warn`), `event=post_paste_verify_failed` (`warn`, `verifyReason`), `event=guarded_enter_rejected` (`warn`, `guardedCode`), `event=guarded_enter_failed` (`warn`), `event=agent_prompt_failed` (`warn`, `backendErrorCode`)
+   - **Image paste & interrupt (`plugin/server/prompt-image-paste.ts`, `plugin/server/prompt-interrupt.ts`):**
+     - `event=image_paste_fallback` (`info`), `event=image_paste_aborted` / `image_paste_rejected` / `image_paste_error` / `image_paste_partial_failed` / `image_paste_pre_enter_read_failed` / `image_paste_pre_enter_validate_failed` / `image_paste_pre_enter_refused` / `image_paste_guarded_enter_rejected` / `image_paste_guarded_enter_failed` (`warn`)
+     - `event=native_interrupt_downgraded` (`info`, `backendErrorCode=unknown_method`), `event=interrupt_still_working` / `native_interrupt_reply_invalid` / `interrupt_adapter_outcome` / `interrupt_failed` (`warn`), `event=interrupt_watch_reconcile_failed` (`debug`, enable via `PASEO_MUX_DEBUG=prompt`)
+   - **Turn reservation lifecycle (`plugin/server/turns.ts`):**
+     - `event=pending_uncertain` (`warn`), `event=uncertain_reservation_failed` (`warn`, `reason=foreign_user_entry|idle_settled`, `code=delivery_uncertain`), `event=uncertain_reservation_canceled` (`info`), `event=unknown_status_expired` (`warn`), `event=binding_lost_turn_failed` (`warn`), `event=disconnected_turn_expired` (`warn`, `elapsedMs`)
+   - **Pi companion socket (`plugin/server/harness/pi/input.ts`):**
+     - `event=pi_companion_call_failed` (`warn`, `op=submit|steer|abort`, `pid`, `failureKind`, `wrote`, `outcome`), `event=pi_companion_refused` (`warn`, `refusalCode`, `wrote=true`), `event=pi_companion_rejected` (`warn`, `reason`, `wrote=false`), `event=pi_companion_uncertain` (`warn`, `reason`, `wrote=true`)
 2. Check `mux.diagnostics`:
+   - `observability.delivery`: `{ accepted, notWritten, writtenNotSubmitted, deliveryUncertain, byReason }` (omitted when all counters are zero)
    - `backend.connected` and `backends.<name>.{available, reason, error}`
    - `agents[]` entry for the pane: `inputReady`, `inputMode` (`"companion" | "degraded" | "readonly" | null`), `blockingSubprocess`
    - `companions.pi.state` (for Pi)
@@ -70,7 +97,7 @@ Prompt failed
 │  │  ├─ "...a completion menu opened after pasting" (`completion_menu`)
 │  │  ├─ "...the terminal switched to shell/bash mode after pasting" (`bash_mode`)
 │  │  ├─ "...the input box did not match the pasted text" (`mismatch` — hidden draft, dropped chars, or collapsed paste badge count mismatch)
-│  │  └─ "...Paseo could not verify the input box after pasting" (`unrecognised` — post-paste `pane.read` failed or box chrome lost; note `readVisibleScreen` swallows read errors)
+│  │  └─ "...Paseo could not verify the input box after pasting" (`unrecognised` — post-paste `pane.read` failed or box chrome lost; check `[paseo-mux:prompt] event=screen_read_failed phase=post_paste` for `backendErrorCode` / `reason=schema_invalid`)
 │  │     └─ `plugin/server/harness/tui-prompt.ts`, `plugin/server/harness/prompt-guards.ts`
 │  ├─ `pane.guarded_send_keys(["enter"])` returned `type: "rejected"`:
 │  │  ├─ `screen_changed` ("...the terminal screen changed before Enter could be sent")

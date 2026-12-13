@@ -1,6 +1,9 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { observabilityDiagnosticsSchema } from "./observability.js";
 import { USAGE_GUARD_DISABLE_RPC_NAME } from "./persisted-names.js";
+
+export * from "./observability.js";
 
 /**
  * P3.7 management RPC contracts, shared by server handlers (`server.handle`) and the client (`useRpc`).
@@ -490,6 +493,24 @@ export const hookStatusComparisonSchema = z.object({
 export type HookStatusComparison = z.infer<typeof hookStatusComparisonSchema>;
 
 /**
+ * Privacy-safe aggregate counters from the synchronous hook decision broker (pure integer counts only;
+ * never carries commands, tool inputs, prompts, paths, pane IDs, or session IDs).
+ */
+export const hookDecisionStatsSchema = z.object({
+  active: z.number().int().nonnegative(),
+  admitted: z.number().int().nonnegative(),
+  allowed: z.number().int().nonnegative(),
+  denied: z.number().int().nonnegative(),
+  fallbacks: z.number().int().nonnegative(),
+  cancelled: z.number().int().nonnegative(),
+  expired: z.number().int().nonnegative(),
+  disconnected: z.number().int().nonnegative(),
+  uncertain: z.number().int().nonnegative(),
+  capacityRejected: z.number().int().nonnegative(),
+});
+export type HookDecisionStats = z.infer<typeof hookDecisionStatsSchema>;
+
+/**
  * Everything a bug report needs from the daemon side, and nothing else: no prompts, titles, folders,
  * transcript text, environment values or file contents. The server builds it from an allowlist
  * (`server/diagnostics.ts`), and the schema strips any other key.
@@ -524,11 +545,22 @@ export const diagnosticsSchema = z.object({
   compatWarnings: z.array(compatWarningSchema).optional(),
   /** Optional tmux-only hook-vs-screen shadow comparison counters (omitted when zero samples recorded). */
   hookStatusComparison: hookStatusComparisonSchema.optional(),
+  /** Optional synchronous hook approval decision counters (omitted when all counters are zero). */
+  hookDecisions: hookDecisionStatsSchema.optional(),
+  /** Optional privacy-safe observability counters and bounded summaries (omitted when empty). */
+  observability: observabilityDiagnosticsSchema.optional(),
   agents: z.array(z.object({
     paneId: z.string(),
     inputReady: z.boolean().nullable(),
     inputMode: inputModeSchema.nullable().optional(),
     blockingSubprocess: blockingSubprocessSchema.optional(),
+    agent: z.string().nullable().optional(),
+    status: z.string().optional(),
+    plain: z.boolean().optional(),
+    pid: z.number().int().positive().nullable().optional(),
+    tty: z.string().nullable().optional(),
+    finishedUnseen: z.boolean().optional(),
+    sessionRefLayer: z.string().nullable().optional(),
   })),
   counts: z.object({
     agents: z.number().int(),

@@ -34,8 +34,9 @@ describe("persisted on-disk names", () => {
     expect(cleanupCore.REX_EVENTS_SUBDIR).toBe(names.REX_EVENTS_SUBDIR);
     expect(cleanupCore.CLAUDE_HOOK_EVENT_KEYS).toEqual(names.CLAUDE_HOOK_EVENT_KEYS);
     expect(cleanupCore.LEGACY_HOOKS_ENTRY).toBe(names.LEGACY_HOOKS_ENTRY);
-    // `install-tmux-hooks.mjs` will mirror these hook decision constants when updated in PR 4.
-    expect(names.HOOK_APPROVAL_DECISION_MARKER).toBe("paseo-mux hook supports permission decisions");
+    expect(tmuxHooks.HOOK_APPROVAL_DECISION_MARKER).toBe(names.HOOK_APPROVAL_DECISION_MARKER);
+    expect(tmuxHooks.HOOK_DECISION_SOCKET_SUBDIR).toBe(names.HOOK_DECISION_SOCKET_SUBDIR);
+    expect(tmuxHooks.HOOK_DECISION_SOCKET_NAME).toBe(names.HOOK_DECISION_SOCKET_NAME);
     expect(cleanupCore.HOOK_DECISION_SOCKET_SUBDIR).toBe(names.HOOK_DECISION_SOCKET_SUBDIR);
     expect(cleanupCore.HOOK_DECISION_SOCKET_NAME).toBe(names.HOOK_DECISION_SOCKET_NAME);
     expect(hookSocketPath.STATE_DIR_NAME).toBe(names.STATE_DIR_NAME);
