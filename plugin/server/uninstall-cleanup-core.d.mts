@@ -5,6 +5,8 @@ export declare const CLAUDE_STATUSLINE_SCRIPT_NAME: string;
 export declare const TMUX_EVENTS_SUBDIR: string;
 export declare const HC_EVENTS_SUBDIR: string;
 export declare const REX_EVENTS_SUBDIR: string;
+export declare const HOOK_DECISION_SOCKET_SUBDIR: string;
+export declare const HOOK_DECISION_SOCKET_NAME: string;
 export declare const CLAUDE_HOOK_EVENT_KEYS: readonly string[];
 export declare const LEGACY_HOOKS_ENTRY: string;
 export declare const KNOWN_STATE_FILES: readonly string[];
@@ -34,6 +36,7 @@ export interface CleanupStateDirsOptions {
   home?: string;
   dryRun?: boolean;
   scope?: CleanupStateScope;
+  getuid?: () => number;
   log?: (message: string) => void;
 }
 

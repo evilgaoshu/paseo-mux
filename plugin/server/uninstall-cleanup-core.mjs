@@ -11,6 +11,9 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { cleanupHookSocketDir, computeHookSocketFallbackDir, HOOK_DECISION_SOCKET_NAME, HOOK_DECISION_SOCKET_SUBDIR } from "./hook-socket-path.mjs";
+
+export { HOOK_DECISION_SOCKET_NAME, HOOK_DECISION_SOCKET_SUBDIR };
 
 export const STATE_DIR_NAME = "paseo-mux";
 export const FINISHED_UNSEEN_STATE_FILE = "finished-unseen.json";
@@ -151,6 +154,7 @@ const FORBIDDEN_EXACT_SYSTEM_DIRS = Object.freeze([
  *   home?: string;
  *   dryRun?: boolean;
  *   scope?: CleanupStateScope;
+ *   getuid?: () => number;
  *   log?: (message: string) => void;
  * }} CleanupStateDirsOptions
  *
@@ -833,6 +837,13 @@ export function cleanupStateDirs(options = {}) {
 
   for (const [dirPath, patterns] of dirPatterns.entries()) {
     cleanSingleStateDir(dirPath, patterns, { dryRun, log, safetyOptions, result });
+  }
+
+  const hookSocketOpts = { dryRun, log, getuid: options.getuid, checkSafeDir: (/** @type {string} */ p) => isSafeStateDir(p, safetyOptions), result };
+  if (stateBaseIsRealDir) cleanupHookSocketDir(path.join(stateBase, HOOK_DECISION_SOCKET_SUBDIR), hookSocketOpts);
+  if (stateBaseSafety.safe) {
+    const uid = typeof options.getuid === "function" ? options.getuid() : undefined;
+    cleanupHookSocketDir(computeHookSocketFallbackDir(stateBase, uid), hookSocketOpts);
   }
 
   if (stateBaseIsRealDir) {
