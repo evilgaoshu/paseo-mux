@@ -105,6 +105,25 @@ export const overviewLastReplySchema = z.object({
 });
 export type OverviewLastReply = z.infer<typeof overviewLastReplySchema>;
 
+export const paneCloseSessionRefSchema = z.object({
+  kind: z.string().min(1).max(64),
+  value: z.string().min(1).max(1024),
+});
+export type PaneCloseSessionRef = z.infer<typeof paneCloseSessionRefSchema>;
+
+export const paneCloseIdentitySchema = z.object({
+  plain: z.boolean(),
+  agentKind: z.string().max(80).nullable().optional(),
+  sessionRef: paneCloseSessionRefSchema.nullable().optional(),
+  isShell: z.boolean().optional(),
+  program: z.string().max(80).nullable().optional(),
+  pid: z.number().int().positive().nullable().optional(),
+  processInstanceId: z.string().max(160).nullable().optional(),
+  shellPid: z.number().int().positive().nullable().optional(),
+  shellInstanceId: z.string().max(160).nullable().optional(),
+});
+export type PaneCloseIdentity = z.infer<typeof paneCloseIdentitySchema>;
+
 export const overviewAgentSchema = z.object({
   /** Which backend owns this pane; absent when the id belongs to none (tests). */
   backend: backendKindSchema.optional(),
@@ -207,6 +226,8 @@ export const overviewAgentSchema = z.object({
   pid: z.number().int().positive().nullable().optional(),
   /** Controlling TTY device path when sampled for this overview snapshot; display-only in Details. */
   tty: z.string().max(120).nullable().optional(),
+  /** Local pane identity snapshot for live pre-close verification; omitted for remote panes and older daemons. */
+  closeIdentity: paneCloseIdentitySchema.nullable().optional(),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 
@@ -534,9 +555,13 @@ export const muxPaneCloseRpc = defineRpc({
     terminalId: z.string().min(1),
     paneId: z.string().min(1),
     archiveChat: z.boolean().optional(),
+    expected: paneCloseIdentitySchema.optional(),
+    confirmUnverified: z.boolean().optional(),
   }),
   output: z.object({
-    closed: z.literal(true),
+    closed: z.boolean(),
+    status: z.enum(["closed", "changed", "unverified"]).optional(),
+    reason: z.string().optional(),
     archived: z.array(z.string()),
     archiveFailures: z.array(z.object({ id: z.string(), error: z.string() })),
   }),

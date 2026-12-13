@@ -6,9 +6,21 @@ import { expandHome, suggestFolders } from "./folders.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { RestartError, restartAgent } from "./restart.js";
 import { paneClaims } from "./pane-claims.js";
+import { verifyPaneCloseIdentity } from "./pane-close-verify.js";
+import { backendKindOfBackendId } from "./backend/composite.js";
+import { processInstanceId, type ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import { listPaneTargets } from "./backend/targets.js";
 import { BackendError } from "./backend/types.js";
-import { type AgentInfo, type PaneProcessIdentityResult, PaneProcessIdentityResultSchema, PaneListResultSchema, TabCreatedResultSchema, WorkspaceCreatedResultSchema } from "./backend/protocol.js";
+import {
+  type AgentInfo,
+  AgentListResultSchema,
+  type PaneProcessIdentityResult,
+  PaneProcessIdentityResultSchema,
+  PaneProcessInfoResultSchema,
+  PaneListResultSchema,
+  TabCreatedResultSchema,
+  WorkspaceCreatedResultSchema,
+} from "./backend/protocol.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext } from "./rpc-context.js";
 import { errorMessage } from "./rpc-support.js";
@@ -190,20 +202,230 @@ export function registerPaneCreateRpc(server: Pick<PluginServerContext, "handle"
 
 export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
   const { deps, finishedUnseen } = ctx;
-  server.handle(muxPaneCloseRpc, async ({ terminalId, paneId, archiveChat }, { paseo }) => {
+  server.handle(muxPaneCloseRpc, async ({ terminalId, paneId, archiveChat, expected, confirmUnverified }, { paseo }) => {
+    // Step 0: Reject remote terminal/pane IDs immediately before touching any backend or local OS process table.
     const remoteHost = remoteHostOf(terminalId) ?? remoteHostOf(paneId);
     if (remoteHost) {
       throw new Error(`Panes on remote host ${remoteHost} can't be closed from this Paseo daemon.`);
     }
+
+    const paneBackend = backendKindOfBackendId(paneId);
+    const terminalBackend = backendKindOfBackendId(terminalId);
+    if (paneBackend !== null && terminalBackend !== null && paneBackend !== terminalBackend) {
+      ctx.notifyOverviewDirty();
+      return {
+        closed: false,
+        status: "changed" as const,
+        reason: "This pane no longer matches the selected terminal; nothing was closed.",
+        archived: [],
+        archiveFailures: [],
+      };
+    }
+    const targetBackend = paneBackend ?? terminalBackend ?? undefined;
+
     const { backendMode } = await deps.readSettings();
     const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
-    await active.req("pane.close", { pane_id: paneId });
+
+    // Step 1: Always verify live `terminalId <-> paneId` mapping via uncached `pane.list({ fresh: true })`.
+    let paneMappingVerified = false;
+    try {
+      const listed = PaneListResultSchema.parse(
+        await active.req("pane.list", { fresh: true, ...(targetBackend ? { backend: targetBackend } : {}) }),
+      );
+      const byPane = listed.panes.find((p) => p.pane_id === paneId);
+      const byTerm = listed.panes.find((p) => p.terminal_id === terminalId);
+      if (!byPane || byPane.terminal_id !== terminalId || (byTerm && byTerm.pane_id !== paneId)) {
+        ctx.notifyOverviewDirty();
+        return {
+          closed: false,
+          status: "changed" as const,
+          reason: "This pane no longer matches the selected terminal; nothing was closed.",
+          archived: [],
+          archiveFailures: [],
+        };
+      }
+      paneMappingVerified = true;
+    } catch (error) {
+      if (!confirmUnverified) {
+        return {
+          closed: false,
+          status: "unverified" as const,
+          reason: `Could not verify live pane identity before closing (${errorMessage(error)}).`,
+          archived: [],
+          archiveFailures: [],
+        };
+      }
+    }
+
+    // Step 2: Check remote host and read live process instance identity via `pane.process_identity` (never cached).
+    let liveIdentity: PaneProcessIdentityResult | null = null;
+    let liveIdentityError: string | null = null;
+    try {
+      const raw = await active.req("pane.process_identity", { pane_id: paneId });
+      const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
+      if (parsed.success) {
+        liveIdentity = parsed.data;
+      } else {
+        liveIdentityError = "Invalid pane.process_identity response";
+      }
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "unknown_method") {
+        liveIdentityError = error.message;
+      } else if (expected) {
+        liveIdentityError = errorMessage(error);
+      } else {
+        // Legacy clients omitting `expected` cannot respond to an `unverified` second-confirmation prompt;
+        // once live `pane.list` confirmed the local `terminalId <-> paneId` mapping and prefix checks passed,
+        // only propagate fatal non-unavailable identity errors if needed, otherwise let `pane.close` proceed.
+        liveIdentityError = errorMessage(error);
+      }
+    }
+    if (liveIdentity && (liveIdentity.remote || liveIdentity.host !== null)) {
+      throw new Error(`Panes on remote host ${liveIdentity.host ?? "unknown"} can't be closed from this Paseo daemon.`);
+    }
+
+    // Step 3: When `expected` identity was supplied, verify live agent, process, and shell identity.
+    let verifiedPid: number | undefined;
+    if (expected) {
+      const [agentResult, procResult] = await Promise.allSettled([
+        active.req("agent.list", { terminal_id: terminalId }).then((r) => AgentListResultSchema.parse(r).agents),
+        active.req("pane.process_info", { pane_id: paneId }).then((r) => PaneProcessInfoResultSchema.parse(r).process_info),
+      ]);
+      const agentListOk = agentResult.status === "fulfilled";
+      const liveAgents = agentListOk ? agentResult.value : [];
+      const liveAgent =
+        liveAgents.find((a) => a.pane_id === paneId || a.terminal_id === terminalId) ?? null;
+      const agentListError = agentResult.status === "rejected" ? errorMessage(agentResult.reason) : null;
+
+      if (liveAgent && (liveAgent.pane_id !== paneId || liveAgent.terminal_id !== terminalId)) {
+        ctx.notifyOverviewDirty();
+        return {
+          closed: false,
+          status: "changed" as const,
+          reason: "This pane no longer matches the selected terminal; nothing was closed.",
+          archived: [],
+          archiveFailures: [],
+        };
+      }
+
+      const liveAgentRemoteHost = liveAgent ? (remoteHostOf(liveAgent.terminal_id) ?? remoteHostOf(liveAgent.pane_id)) : null;
+      if (liveAgentRemoteHost) {
+        throw new Error(`Panes on remote host ${liveAgentRemoteHost} can't be closed from this Paseo daemon.`);
+      }
+
+      const rawProc = procResult.status === "fulfilled" ? procResult.value : null;
+      const liveProcess = rawProc && rawProc.pane_id === paneId ? rawProc : null;
+      const liveProcessError =
+        procResult.status === "rejected"
+          ? errorMessage(procResult.reason)
+          : rawProc && rawProc.pane_id !== paneId
+            ? `Pane process info resolved to a different pane (${rawProc.pane_id})`
+            : null;
+
+      let liveShellInstanceId: string | null = null;
+      const liveShellPid =
+        liveProcess &&
+        typeof liveProcess.shell_pid === "number" &&
+        Number.isSafeInteger(liveProcess.shell_pid) &&
+        liveProcess.shell_pid > 0
+          ? liveProcess.shell_pid
+          : null;
+      if (liveShellPid !== null) {
+        if (liveIdentity && !liveIdentity.remote && liveIdentity.pid === liveShellPid && liveIdentity.instanceId) {
+          liveShellInstanceId = liveIdentity.instanceId;
+        } else {
+          try {
+            const readId =
+              deps.readProcessInstanceId ??
+              ((pid: number, opts?: ProcessIdentityReadOptions) => processInstanceId(pid, opts));
+            const shellId = await readId(liveShellPid, { fresh: true });
+            liveShellInstanceId = shellId?.trim() || null;
+          } catch {
+            liveShellInstanceId = null;
+          }
+        }
+      }
+
+      const verified = verifyPaneCloseIdentity({
+        expected,
+        agentListOk,
+        agentListError,
+        liveAgent,
+        liveProcess,
+        liveProcessError,
+        liveIdentity,
+        liveIdentityError,
+        liveShellInstanceId,
+      });
+
+      if (verified.outcome === "changed") {
+        ctx.notifyOverviewDirty();
+        return {
+          closed: false,
+          status: "changed" as const,
+          reason: verified.reason,
+          archived: [],
+          archiveFailures: [],
+        };
+      }
+      if (verified.outcome === "unverified") {
+        if (!confirmUnverified) {
+          return {
+            closed: false,
+            status: "unverified" as const,
+            reason: verified.reason,
+            archived: [],
+            archiveFailures: [],
+          };
+        }
+      } else {
+        verifiedPid = verified.verifiedPid;
+      }
+    }
+
+    // Step 4: Close pane (with backend live `expected_pid` re-check right before kill when verified).
+    try {
+      await active.req("pane.close", {
+        pane_id: paneId,
+        ...(verifiedPid !== undefined ? { expected_pid: verifiedPid } : {}),
+      });
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "process_changed") {
+        ctx.notifyOverviewDirty();
+        return {
+          closed: false,
+          status: "changed" as const,
+          reason: "The process running in this pane changed before it could be closed.",
+          archived: [],
+          archiveFailures: [],
+        };
+      }
+      if (error instanceof BackendError && error.code === "unavailable" && expected && !confirmUnverified) {
+        return {
+          closed: false,
+          status: "unverified" as const,
+          reason: errorMessage(error),
+          archived: [],
+          archiveFailures: [],
+        };
+      }
+      throw error;
+    }
+
+    // Step 5: Clear unseen state, archive bound chats if requested and mapping was verified, notify overview.
     finishedUnseen.clearTerminal(terminalId);
 
     const archived: string[] = [];
     const archiveFailures: Array<{ id: string; error: string }> = [];
     try {
       if (archiveChat === true) {
+        if (!paneMappingVerified) {
+          archiveFailures.push({
+            id: terminalId,
+            error: "Skipped chat archive because the pane-to-terminal mapping could not be verified live.",
+          });
+          return { closed: true as const, archived, archiveFailures };
+        }
         let chats: MuxChat[];
         try {
           chats = await muxChats(paseo, deps.harnesses);

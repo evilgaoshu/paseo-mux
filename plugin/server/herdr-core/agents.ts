@@ -8,7 +8,7 @@ import {
 } from "../backend/shell-quote.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { InterruptPaneOptions, SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
+import type { ClosePaneOptions, InterruptPaneOptions, SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
 import {
   PaneInterruptOutcomeSchema,
   type AgentInfo,
@@ -226,9 +226,25 @@ export class HerdrCoreAgents {
     return { type: "ok" };
   }
 
-  async closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  async closePane(paneId: string, options: ClosePaneOptions = {}): Promise<{ type: "ok" }> {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (options.expectedPid !== undefined) {
+      if (!Number.isSafeInteger(options.expectedPid) || options.expectedPid <= 0) {
+        throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
+      }
+      const liveTerm = await this.fetchLiveTerminal(addr, options);
+      if (!liveTerm) {
+        throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
+      }
+      const liveProc = buildProcessInfo(liveTerm, null);
+      if (liveProc.foreground_unknown) {
+        throw new BackendError("unavailable", `Could not verify the foreground process for herdr-core terminal ${paneId}`);
+      }
+      if (liveProc.foreground_process_group_id !== options.expectedPid) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+    }
     await this.rpc.rpcCall("terminal.kill", { terminal: addr }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal);
     this.addresses.prune(addr);
     this.snapshots.invalidate();

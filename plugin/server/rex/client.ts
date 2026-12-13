@@ -4,6 +4,7 @@ import {
   type BackendMethod,
   type BackendParams,
   type BackendResults,
+  type ClosePaneOptions,
   type GuardedSendKeysOptions,
   type PaneBackend,
   type SendKeysOptions,
@@ -538,13 +539,13 @@ export class RexClient implements PaneBackend {
     return this.snapshots.listTabs(options);
   }
 
-  listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
-    return this.snapshots.listPanes(options);
+  listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+    return this.snapshots.listPanes(options, fresh);
   }
 
   /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
-  snapshotState(options: RequestOptions = {}): Promise<RexObserverSnapshot> {
-    return this.snapshots.snapshotState(options);
+  snapshotState(options: RequestOptions = {}, fresh = false): Promise<RexObserverSnapshot> {
+    return this.snapshots.snapshotState(options, fresh);
   }
 
   /**
@@ -578,7 +579,7 @@ export class RexClient implements PaneBackend {
     return this.agents.closeTab(tabId, options);
   }
 
-  closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  closePane(paneId: string, options: ClosePaneOptions = {}): Promise<{ type: "ok" }> {
     return this.agents.closePane(paneId, options);
   }
 

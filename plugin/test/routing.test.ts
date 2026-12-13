@@ -136,9 +136,12 @@ it("enablePi hides and restores Pi routing without changing Generic routing", as
   const disabled = await overview();
   expect(disabled.piEnabled).toBe(false);
   const [piRow, genericRow] = disabled.workspaces[0].tabs[0].agents;
-  expect(piRow).toMatchObject({ kind: "pi", harness: null, provider: null, canRestart: false, duplicateChatIds: [] });
+  expect(piRow).toMatchObject({ kind: "pi", harness: null, provider: null, canRestart: false, inputReady: null, inputMode: null, duplicateChatIds: [] });
   expect(genericRow).toMatchObject({ kind: "claude", provider: "mux-generic" });
-  expect(fake.requestsFor("pane.process_info").filter((request) => request.params.pane_id === "pane-pi")).toHaveLength(0);
+  // Disabled harness skips inputReady/companion probes; only the single cached overview closeIdentity read occurs.
+  const piProcReads = fake.requestsFor("pane.process_info").filter((request) => request.params.pane_id === "pane-pi");
+  expect(piProcReads).toHaveLength(1);
+  expect(piProcReads[0]?.params.cached).toBe(true);
 
   piEnabled = true;
   const enabled = await overview();

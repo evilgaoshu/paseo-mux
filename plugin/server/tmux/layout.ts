@@ -2,11 +2,13 @@ import { realpath as defaultRealpath } from "node:fs/promises";
 import { normalize, sep } from "node:path";
 import { sleep as defaultSleep } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
+import type { ClosePaneOptions } from "../backend/pane-backend.js";
 import { BackendError, isAbortedOrRetiredError, type RequestOptions } from "../backend/types.js";
 import type { PaneListResult, TabCreatedResult, TabListResult, WorkspaceCreatedResult, WorkspaceListResult } from "../backend/protocol.js";
 import { rollupStatus } from "../backend/shell-quote.js";
 import { parseTmuxPaneId, parseTmuxTabId, parseTmuxWorkspaceId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import { isNoServerError, safeRawListSessions, safeRawListWindows, TMUX_FIELD_SEP, type TmuxExecFn } from "./exec.js";
+import type { TmuxPaneProcesses } from "./pane-process.js";
 import type { TmuxSnapshotStore } from "./snapshot.js";
 
 export const DEFAULT_SESSION_NAME = "paseo";
@@ -30,6 +32,7 @@ export function sanitizeSessionLabel(label: string | undefined): string {
 export interface TmuxLayoutDeps {
   execTmux: TmuxExecFn;
   snapshots: TmuxSnapshotStore;
+  processes?: TmuxPaneProcesses;
   scope?: DisposeScope;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -42,6 +45,7 @@ export interface TmuxLayoutDeps {
 export class TmuxLayout {
   private readonly execTmux: TmuxExecFn;
   private readonly snapshots: TmuxSnapshotStore;
+  private readonly processes?: TmuxPaneProcesses;
   private readonly scope?: DisposeScope;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -52,6 +56,7 @@ export class TmuxLayout {
   constructor(deps: TmuxLayoutDeps) {
     this.execTmux = deps.execTmux;
     this.snapshots = deps.snapshots;
+    this.processes = deps.processes;
     this.scope = deps.scope;
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? defaultSleep;
@@ -314,14 +319,29 @@ export class TmuxLayout {
     }
   }
 
-  async listPanes(options: RequestOptions = {}): Promise<PaneListResult> {
-    const { panes } = await this.snapshots.snapshotState(options);
+  async listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+    const { panes } = await this.snapshots.snapshotState(options, fresh);
     return { type: "pane_list", panes };
   }
 
-  async closePane(paneId: string, options: RequestOptions = {}): Promise<{ type: "ok" }> {
+  async closePane(paneId: string, options: ClosePaneOptions = {}): Promise<{ type: "ok" }> {
     const rawPaneId = parseTmuxPaneId(paneId);
     if (!rawPaneId) throw new BackendError("invalid_params", `Invalid tmux pane_id: ${paneId}`);
+    if (options.expectedPid !== undefined) {
+      if (!Number.isSafeInteger(options.expectedPid) || options.expectedPid <= 0) {
+        throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
+      }
+      if (!this.processes) {
+        throw new BackendError("unavailable", `Could not verify the foreground process for tmux pane ${paneId}`);
+      }
+      const proc = await this.processes.getProcessInfo(paneId, options);
+      if (proc.foreground_unknown) {
+        throw new BackendError("unavailable", `Could not verify the foreground process for tmux pane ${paneId}`);
+      }
+      if (proc.foreground_process_group_id !== options.expectedPid) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+    }
     try {
       await this.execTmux(["kill-pane", "-t", rawPaneId], { signal: options.signal });
       this.snapshots.invalidate();

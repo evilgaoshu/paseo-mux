@@ -35,9 +35,10 @@ export interface BackendParams {
   "tab.list": { workspace_id?: string };
   "tab.create": { workspace_id?: string; cwd?: string; label?: string; focus?: boolean };
   "tab.close": { tab_id: string };
-  /** `backend` scopes listing to a single backend in the composite backend without fan-out or cross-backend dedup. */
-  "pane.list": { workspace_id?: string; tab_id?: string; backend?: BackendKind };
-  "pane.close": { pane_id: string };
+  /** `backend` scopes listing to a single backend in the composite backend without fan-out or cross-backend dedup. `fresh`: bypass short-lived snapshot caches and list live. */
+  "pane.list": { workspace_id?: string; tab_id?: string; backend?: BackendKind; fresh?: boolean };
+  /** `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group matches this PID immediately before closing. */
+  "pane.close": { pane_id: string; expected_pid?: number };
   /** `cached`: an overview read that may be served from a backend's short-lived cache; otherwise read live. */
   "pane.process_info": { pane_id: string; cached?: boolean };
   /** `cached`: an overview/dedup probe that may use a backend's short-lived cache; otherwise inspect live. */
@@ -155,6 +156,11 @@ export interface PaneReadOptions {
   stripAnsi: boolean;
 }
 
+export interface ClosePaneOptions extends RequestOptions {
+  /** Optional expected foreground process group PID to re-verify live immediately before closing. */
+  expectedPid?: number;
+}
+
 export interface SendKeysOptions extends RequestOptions {
   /** Verify the pane is writable (not dead/finished, in copy-mode, or at a hidden password prompt) before writing. */
   checkWritable?: boolean;
@@ -257,9 +263,9 @@ export interface PaneBackend {
   listTabs(options?: RequestOptions): Promise<TabListResult>;
   createTab(params: { workspaceId?: string; cwd?: string; label?: string }, options?: RequestOptions): Promise<TabCreatedResult>;
   closeTab(tabId: string, options?: RequestOptions): Promise<OkResult>;
-  listPanes(options?: RequestOptions): Promise<PaneListResult>;
+  listPanes(options?: RequestOptions, fresh?: boolean): Promise<PaneListResult>;
   /** Optional: backends without a pane-close primitive reject `pane.close` as unknown. */
-  closePane?(paneId: string, options?: RequestOptions): Promise<OkResult>;
+  closePane?(paneId: string, options?: ClosePaneOptions): Promise<OkResult>;
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   inspectProcessIdentity(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessIdentityResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
@@ -320,10 +326,27 @@ export function dispatchBackendRequest<M extends BackendMethod>(
       case "tab.close":
         return backend.closeTab(String(raw.tab_id ?? ""), options);
       case "pane.list":
-        return backend.listPanes(options);
-      case "pane.close":
+        return backend.listPanes(options, raw.fresh === true);
+      case "pane.close": {
         if (!backend.closePane) break;
-        return backend.closePane(String(raw.pane_id ?? ""), options);
+        let expectedPid: number | undefined;
+        if (raw.expected_pid !== undefined) {
+          if (
+            typeof raw.expected_pid !== "number" ||
+            !Number.isSafeInteger(raw.expected_pid) ||
+            raw.expected_pid <= 0
+          ) {
+            return Promise.reject(
+              new BackendError("invalid_params", `Invalid expected_pid: ${String(raw.expected_pid)}`),
+            );
+          }
+          expectedPid = raw.expected_pid;
+        }
+        return backend.closePane(
+          String(raw.pane_id ?? ""),
+          expectedPid !== undefined ? { ...options, expectedPid } : options,
+        );
+      }
       case "pane.process_info":
         return backend.paneProcessInfo(String(raw.pane_id ?? ""), options, raw.cached === true);
       case "pane.process_identity":

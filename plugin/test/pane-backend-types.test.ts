@@ -265,12 +265,18 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
     expect(b.closeTab).toHaveBeenCalledWith("tmux:@1", opts);
 
     expect(await dispatchBackendRequest(b, "test", "pane.list", {}, opts)).toEqual(SAMPLE_RESULTS["pane.list"]);
-    expect(b.listPanes).toHaveBeenCalledWith(opts);
+    expect(b.listPanes).toHaveBeenCalledWith(opts, false);
+    expect(await dispatchBackendRequest(b, "test", "pane.list", { fresh: true }, opts)).toEqual(SAMPLE_RESULTS["pane.list"]);
+    expect(b.listPanes).toHaveBeenLastCalledWith(opts, true);
 
     expect(await dispatchBackendRequest(b, "test", "pane.close", { pane_id: "tmux:%1" }, opts)).toEqual(
       SAMPLE_RESULTS["pane.close"],
     );
     expect(b.closePane).toHaveBeenCalledWith("tmux:%1", opts);
+    expect(
+      await dispatchBackendRequest(b, "test", "pane.close", { pane_id: "tmux:%1", expected_pid: 4242 }, opts),
+    ).toEqual(SAMPLE_RESULTS["pane.close"]);
+    expect(b.closePane).toHaveBeenLastCalledWith("tmux:%1", { ...opts, expectedPid: 4242 });
 
     expect(
       await dispatchBackendRequest(b, "test", "pane.process_info", { pane_id: "tmux:%1", cached: true }, opts),
@@ -397,6 +403,13 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
 
     await untypedDispatch(b, "test", "pane.close", { pane_id: 99 });
     expect(b.closePane).toHaveBeenLastCalledWith("99", {});
+    const closeCallsBeforeBadPid = vi.mocked(b.closePane!).mock.calls.length;
+    for (const badPid of ["4242", 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      await expect(
+        untypedDispatch(b, "test", "pane.close", { pane_id: "p1", expected_pid: badPid }),
+      ).rejects.toMatchObject({ code: "invalid_params" });
+    }
+    expect(vi.mocked(b.closePane!).mock.calls.length).toBe(closeCallsBeforeBadPid);
 
     await untypedDispatch(b, "test", "pane.process_info", { pane_id: undefined, cached: "true" });
     expect(b.paneProcessInfo).toHaveBeenLastCalledWith("", {}, false);
