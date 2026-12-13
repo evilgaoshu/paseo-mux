@@ -23,6 +23,7 @@ npx vitest run test/turns.test.ts -t "part of a test name"
 | `test:e2e:daemon` | `paseo`, `tmux`; `herdr-core` for its cases | yes |
 | `test:e2e:frontend` | `paseo`, `tmux`, `herdr-core`, Playwright Chromium | yes |
 | `test:e2e:real-cli` | `paseo`, `tmux`, the real agent CLIs | no (opt-in locally; also runs in non-blocking nightly `ci-nightly-compat.yml` `real-cli` job) |
+| Release gate (`release-gate.yml`) | everything above, plus the real-CLI canary against the latest agent CLIs (`real-cli-canary.yml`, blocking) | no: runs on `v*` tags and on demand before a release; see [docs/RELEASING.md](docs/RELEASING.md) |
 
 - The herdr-core, Rex and e2e suites **skip** when a tool is missing, and a skip is not a pass. `PASEO_MUX_E2E_REQUIRED=1` (set in CI) turns a skip into a failure.
 - `.github/workflows/ci-macos.yml` (unit tests, the real tmux, Rex and herdr-core smokes and the daemon e2e, on arm64) is not a merge gate and only runs on PRs that touch certain paths. `npm audit` is advisory.

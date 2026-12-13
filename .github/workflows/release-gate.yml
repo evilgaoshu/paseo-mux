@@ -1,0 +1,64 @@
+name: Release gate
+
+# Everything a release needs green, with no continue-on-error: the version check, the full PR CI (ci.yml), the macOS
+# workflow and the real-CLI canary against the latest agent CLIs (blocking). Runs on v* tag pushes and on demand
+# before tagging (see docs/RELEASING.md). Never runs on pull requests: upstream TUI drift must not block unrelated PRs.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Version check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node .github/scripts/check-release-version.mjs
+
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  macos:
+    name: CI (macOS)
+    uses: ./.github/workflows/ci-macos.yml
+
+  real-cli:
+    name: Real-CLI canary
+    uses: ./.github/workflows/real-cli-canary.yml
+    with:
+      blocking: true
+
+  gate:
+    name: Release gate
+    needs: [version, ci, macos, real-cli]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const needs = JSON.parse(process.env.RESULTS);
+            const failed = Object.entries(needs).filter(([, job]) => job.result !== "success");
+            for (const [name, job] of failed) console.log(`::error::${name}: ${job.result}`);
+            if (failed.length > 0) process.exit(1);
+            console.log("All release checks passed.");
+          '
