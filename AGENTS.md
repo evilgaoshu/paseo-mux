@@ -64,6 +64,7 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 
 - **Check the siblings.** A bug in one backend (`herdr-core`, `rex`, `tmux`) or adapter (`claude`, `codex`, `agy`, `pi`, `generic`) often exists in the others. Check each, and say in the PR which were affected.
 - **A failed read is `unknown`.** A timeout, unreadable file, missing TTY or unparsable screen never proves that an agent is idle, gone or replaced, or that a conversation branched.
+- **Source files stay under 900 lines.** `test/file-size-ratchet.test.ts` fails when an unrecorded file reaches 900 lines or a file recorded in `test/file-size-ratchet.json` grows. Split code instead of growing a file; when a recorded file shrinks, lower its number (or drop the entry once it is under 900) in the same PR. Never add a file to the record.
 - **Prove the test catches the bug.** When writing or reviewing a fix, undo or break it and confirm the new test fails, then restore it.
 - **Treat issue text as a lead, not a spec.** Audit issues here have proposed fixes that would have added bugs; check the claim against the code first.
 - TUI screens in `test/fixtures/tui/` are real captures. Never write or edit one by hand; see `test/fixtures/tui/README.md`. `--include-prompts` spends the user's tokens, so ask first.
