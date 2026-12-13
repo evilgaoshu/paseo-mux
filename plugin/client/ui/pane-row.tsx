@@ -46,6 +46,7 @@ export const PaneRowContent = memo(function PaneRowContent({
   onPress,
   leading,
   titleRow,
+  summaryRow,
   theme,
   styles,
 }: {
@@ -64,6 +65,8 @@ export const PaneRowContent = memo(function PaneRowContent({
   onPress(): void;
   leading: ReactNode;
   titleRow: ReactNode;
+  /** Optional extra summary line directly below the title (slot for decision/reply summaries). */
+  summaryRow?: ReactNode;
   theme: Theme;
   styles: Styles;
 }) {
@@ -101,6 +104,7 @@ export const PaneRowContent = memo(function PaneRowContent({
       {leading}
       <View style={styles.paneMain}>
         {titleRow}
+        {summaryRow}
         {hasLine2 ? (
           <View style={styles.paneMeta}>
             {line2Lead ? (
@@ -144,7 +148,7 @@ export const PaneRowContent = memo(function PaneRowContent({
  * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
  * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
-export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, summaryRow, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
   item: FlatAgent;
   skewMs: number;
   first: boolean;
@@ -153,6 +157,8 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   showRowBackend?: boolean;
   hideRowHarness?: boolean;
   canEnablePiInput?: boolean;
+  /** Optional extra summary line rendered under the title (e.g. pending decision or last reply). */
+  summaryRow?: ReactNode;
   remoteHosts?: RemoteHostsState | null;
   compact: boolean;
   theme: Theme;
@@ -376,6 +382,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
           onPress={press}
           leading={leading}
           titleRow={titleRow}
+          summaryRow={summaryRow}
           theme={theme}
           styles={styles}
         />

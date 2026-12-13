@@ -1198,7 +1198,7 @@ describe("Project section newTarget (+ button resolution)", () => {
         cwd: "/Users/alice/app",
       }),
     ];
-    for (const by of ["host", "agent", "backend", "activity"] as const) {
+    for (const by of ["status", "host", "agent", "backend", "activity"] as const) {
       const sections = groupedSections(workspaces, "all", "", "all", "all", { by });
       expect(sections.length, by).toBeGreaterThan(0);
       for (const section of sections) {

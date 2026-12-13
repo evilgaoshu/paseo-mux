@@ -2,6 +2,7 @@ import type { BackendKind } from "../shared/rpc.js";
 import {
   BACKEND_FILTERS,
   DEFAULT_OVERVIEW_SORT,
+  defaultOverviewSort,
   defaultSortDirection,
   OVERVIEW_GROUP_OPTIONS,
   PANE_FILTERS,
@@ -14,8 +15,8 @@ import {
 } from "./view.js";
 
 /**
- * In-memory per-host persistence for Mux Overview controls (`filter`, `hostFilter`, `backendFilter`, `search`, `sort`)
- * across client navigation within the current session. Keyed by `hostId ?? "__default__"`.
+ * In-memory per-host persistence for Mux Overview controls (`filter`, `hostFilter`, `backendFilter`, `search`, `sort`,
+ * `sortExplicit`, `idleExpanded`) across client navigation within the current session. Keyed by `hostId ?? "__default__"`.
  */
 export interface OverviewPersistedState {
   filter: PaneFilter;
@@ -23,6 +24,10 @@ export interface OverviewPersistedState {
   backendFilter: BackendFilter;
   search: string;
   sort: OverviewSort;
+  /** True once the user explicitly selected a sort/group option in this host's session; otherwise layout default applies. */
+  sortExplicit?: boolean;
+  /** Session-local expansion state for the Idle section under status grouping (collapsed by default). */
+  idleExpanded?: boolean;
 }
 
 export const DEFAULT_OVERVIEW_STATE: OverviewPersistedState = Object.freeze({
@@ -32,6 +37,14 @@ export const DEFAULT_OVERVIEW_STATE: OverviewPersistedState = Object.freeze({
   search: "",
   sort: Object.freeze({ ...DEFAULT_OVERVIEW_SORT }),
 });
+
+/** Resolve the active sort for `compact` vs wide layouts while respecting any explicit user choice in this session. */
+export function effectiveOverviewSort(
+  state: Pick<OverviewPersistedState, "sort" | "sortExplicit">,
+  compact: boolean,
+): OverviewSort {
+  return state.sortExplicit ? state.sort : defaultOverviewSort(compact);
+}
 
 const DEFAULT_HOST_KEY = "__default__";
 const VALID_FILTERS = new Set<string>(PANE_FILTERS.map((entry) => entry.id));
@@ -48,11 +61,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function sanitizeSort(raw: unknown): OverviewSort {
-  if (!isPlainRecord(raw)) return { ...DEFAULT_OVERVIEW_SORT };
+function parseValidSort(raw: unknown): OverviewSort | null {
+  if (!isPlainRecord(raw)) return null;
   const rawBy = raw.by;
   if (typeof rawBy !== "string" || !VALID_GROUP_BY.has(rawBy)) {
-    return { ...DEFAULT_OVERVIEW_SORT };
+    return null;
   }
   const by = rawBy as OverviewGroupBy;
   const rawDir = raw.dir;
@@ -73,8 +86,19 @@ export function sanitizeOverviewState(raw: unknown): OverviewPersistedState {
       ? (raw.backendFilter as BackendFilter)
       : "all";
   const search = typeof raw.search === "string" ? raw.search : "";
-  const sort = sanitizeSort(raw.sort);
-  return { filter, hostFilter, backendFilter, search, sort };
+  const validSort = parseValidSort(raw.sort);
+  const sort = validSort ?? { ...DEFAULT_OVERVIEW_SORT };
+  const sortExplicit = raw.sortExplicit === true && validSort !== null;
+  const idleExpanded = raw.idleExpanded === true;
+  return {
+    filter,
+    hostFilter,
+    backendFilter,
+    search,
+    sort,
+    ...(sortExplicit ? { sortExplicit: true } : {}),
+    ...(idleExpanded ? { idleExpanded: true } : {}),
+  };
 }
 
 /**
@@ -106,7 +130,9 @@ function sameState(a: OverviewPersistedState, b: OverviewPersistedState): boolea
     a.backendFilter === b.backendFilter &&
     a.search === b.search &&
     a.sort.by === b.sort.by &&
-    a.sort.dir === b.sort.dir
+    a.sort.dir === b.sort.dir &&
+    Boolean(a.sortExplicit) === Boolean(b.sortExplicit) &&
+    Boolean(a.idleExpanded) === Boolean(b.idleExpanded)
   );
 }
 
@@ -122,12 +148,15 @@ export function setOverviewState(
 ): OverviewPersistedState {
   const key = hostKey(hostId);
   const prev = stateByHost.get(key) ?? DEFAULT_OVERVIEW_STATE;
+  const sortPatched = patch.sort !== undefined;
   const merged = {
     filter: patch.filter !== undefined ? patch.filter : prev.filter,
     hostFilter: patch.hostFilter !== undefined ? patch.hostFilter : prev.hostFilter,
     backendFilter: patch.backendFilter !== undefined ? patch.backendFilter : prev.backendFilter,
     search: patch.search !== undefined ? patch.search : prev.search,
-    sort: patch.sort !== undefined ? patch.sort : prev.sort,
+    sort: sortPatched ? patch.sort : prev.sort,
+    sortExplicit: patch.sortExplicit !== undefined ? patch.sortExplicit : sortPatched ? true : prev.sortExplicit,
+    idleExpanded: patch.idleExpanded !== undefined ? patch.idleExpanded : prev.idleExpanded,
   };
   const next = sanitizeOverviewState(merged);
   if (sameState(prev, next)) return prev;

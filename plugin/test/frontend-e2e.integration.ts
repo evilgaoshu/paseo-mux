@@ -1173,6 +1173,19 @@ esac
       expect(overviewScrollWidth).toBeLessThanOrEqual(390);
 
       // Open PaneSheet for the local Pi pane (no companion installed in sandbox HOME -> exercises both PR #177 & PR #182).
+      // Compact defaults to status grouping with Idle collapsed by default, so expand Idle first to reveal the Pi row.
+      const idleToggle = mobilePage
+        .locator("button[aria-label^='Idle,'], [role='button'][aria-label^='Idle,']")
+        .first();
+      await idleToggle.waitFor({ state: "visible", timeout: 10_000 });
+      expect(await idleToggle.getAttribute("aria-expanded")).toBe("false");
+      await idleToggle.click();
+      await waitFor(
+        "mobile-390 Idle section expanded",
+        async () => ((await idleToggle.getAttribute("aria-expanded")) === "true" ? true : undefined),
+        10_000,
+      );
+
       // Compact rows hide redundant `paneHarness` text on line 1 (HarnessBadge conveys the icon), so match the Pi row
       // via its accessible `agentSpeech` label and click the "More for ..." button on the same horizontal band.
       const piRow = mobilePage
@@ -1780,8 +1793,9 @@ esac
         );
 
     const initialRadios = await readSortRadios();
-    expect(initialRadios.length).toBe(5);
+    expect(initialRadios.length).toBe(6);
     expect(initialRadios.find((r) => r.label.startsWith("Project"))?.ariaChecked).toBe("true");
+    expect(initialRadios.find((r) => r.label.startsWith("Status"))?.ariaChecked).toBe("false");
     expect(initialRadios.find((r) => r.label.startsWith("Activity"))?.ariaChecked).toBe("false");
 
     const initialOrderTabs = await readTabs("Order");

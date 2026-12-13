@@ -7,7 +7,7 @@ import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, backendOf, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, PASEO_MUX_INSTALL_COMMAND, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import { parseOverviewParams } from "./notifications.js";
-import { getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
+import { effectiveOverviewSort, getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
 import {
   ACTION_JUMP_NEXT_BLOCKED,
   ACTION_REFRESH_OVERVIEW,
@@ -25,6 +25,7 @@ import {
   blockedAgents,
   chipCounts,
   DEFAULT_OVERVIEW_SORT,
+  defaultOverviewSort,
   filterCountsOf,
   groupedSectionsOf,
   indexOverview,
@@ -42,6 +43,7 @@ import {
   type SectionNewTarget,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
+import { BlockedBannerRow, BlockedBannerSingleBody } from "./ui/blocked-banner.js";
 import { FilterSheet } from "./ui/filter-sheet.js";
 import * as overviewHooks from "./ui/hooks.js";
 import { useCopyText, useInstallCompanion, useOverview, useRemoteHosts, type RemoteHostsState } from "./ui/hooks.js";
@@ -269,6 +271,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const [searchFocused, setSearchFocused] = useState(false);
   const [focusedTerminalId, setFocusedTerminalId] = useState<string | null>(null);
   const [sort, setSortState] = useState<OverviewSort>(() => initialPersisted.sort);
+  const [sortExplicit, setSortExplicitState] = useState<boolean>(() => Boolean(initialPersisted.sortExplicit));
+  const [idleExpanded, setIdleExpandedState] = useState<boolean>(() => Boolean(initialPersisted.idleExpanded));
   const lastHostIdRef = useRef<string | null>(hostId);
   useEffect(() => {
     if (lastHostIdRef.current === hostId) return;
@@ -279,6 +283,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setBackendFilterState(saved.backendFilter);
     setSearchState(saved.search);
     setSortState(saved.sort);
+    setSortExplicitState(Boolean(saved.sortExplicit));
+    setIdleExpandedState(Boolean(saved.idleExpanded));
   }, [hostId]);
 
   const setFilter = useCallback((next: PaneFilter) => {
@@ -299,8 +305,14 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   }, [hostId]);
   const setSort = useCallback((next: OverviewSort) => {
     setSortState(next);
-    setOverviewState(hostId, { sort: next });
+    setSortExplicitState(true);
+    setOverviewState(hostId, { sort: next, sortExplicit: true });
   }, [hostId]);
+  const toggleIdleExpanded = useCallback(() => {
+    const next = !idleExpanded;
+    setIdleExpandedState(next);
+    setOverviewState(hostId, { idleExpanded: next });
+  }, [hostId, idleExpanded]);
 
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
@@ -327,7 +339,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const hasData = Boolean(data);
   useEffect(() => {
     if (!hasData) return;
-    const current = { filter, hostFilter, backendFilter, search, sort };
+    const current = { filter, hostFilter, backendFilter, search, sort, sortExplicit, idleExpanded };
     const reconciled = reconcileOverviewState(current, hosts, backends);
     if (reconciled === current) return;
     if (reconciled.hostFilter !== hostFilter) {
@@ -338,7 +350,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
       setBackendFilterState(reconciled.backendFilter);
       setOverviewState(hostId, { backendFilter: reconciled.backendFilter });
     }
-  }, [hasData, filter, hostFilter, backendFilter, search, sort, hosts, backends, hostId]);
+  }, [hasData, filter, hostFilter, backendFilter, search, sort, sortExplicit, idleExpanded, hosts, backends, hostId]);
   // Remote hosts poll only within the Host and Backend filters: none under "local", just the chosen one under a remote
   // host, none under tmux, and only machines with panes on the chosen backend under herdr-core or Rex.
   const remoteHosts = useRemoteHosts(workspaces, hostId, activeHost, activeBackend, hasData);
@@ -369,8 +381,14 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     return next ?? 0;
   }, [data?.serverNow, query.dataUpdatedAt]);
 
+  // Compact defaults to status-first grouping while wide defaults to project; an explicit SortSheet choice always wins
+  // for this host's session and is preserved across compact <-> wide layout transitions.
+  const effectiveSort = useMemo(
+    () => effectiveOverviewSort({ sort, sortExplicit }, compact),
+    [sort, sortExplicit, compact],
+  );
   // When all panes close and only empty workspaces remain, the sort bar is hidden; fall back to `project` so empty workspaces stay reachable.
-  const activeSort: OverviewSort = items.length > 0 ? sort : DEFAULT_OVERVIEW_SORT;
+  const activeSort: OverviewSort = items.length > 0 ? effectiveSort : DEFAULT_OVERVIEW_SORT;
   const [activityTick, setActivityTick] = useState(0);
   useEffect(() => {
     if (activeSort.by !== "activity") setActivityTick(0);
@@ -408,7 +426,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   );
   const activeSortOption = overviewGroupOption(activeSort.by);
   const activeSortDirectionLabel = activeSort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
-  const isCustomSort = activeSort.by !== DEFAULT_OVERVIEW_SORT.by || activeSort.dir !== DEFAULT_OVERVIEW_SORT.dir;
+  const defaultSort = defaultOverviewSort(compact);
+  const isCustomSort = activeSort.by !== defaultSort.by || activeSort.dir !== defaultSort.dir;
   const sortIconColor = compact && isCustomSort ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
   const activeFilterCount = (activeHost !== "all" ? 1 : 0) + (activeBackend !== "all" ? 1 : 0);
   const filterIconColor = activeFilterCount > 0 ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
@@ -467,18 +486,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const openAgentHandle = useOptionalOpenAgent(navigation, refresh, remoteHosts);
   const markPaneSeen = useOptionalMarkPaneSeen();
 
-  const handleJumpNextBlocked = useCallback(() => {
-    if (blocked.length === 0) {
-      toast?.show("No blocked Mux panes", { variant: "info" });
-      return;
-    }
-    const target = pickNextBlocked(
-      blocked,
-      lastJumpedBlockedTerminalId(),
-      viewedAgentIds(),
-      viewedTerminalIds(),
-    );
-    if (!target) return;
+  const openBlockedItem = useCallback((target: FlatAgent) => {
     recordJumpedBlockedTerminalId(target.agent.terminalId);
     const remoteMachine = remoteHostOf(target.agent.terminalId);
     const remoteStatus = remoteMachine ? remoteHosts.byMachine.get(remoteMachine) : undefined;
@@ -497,7 +505,29 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setBackendFilter("all");
     setSearch("");
     setFocusedTerminalId(target.agent.terminalId);
-  }, [blocked, toast, remoteHosts, navigation, openAgentHandle, setFilter, setHostFilter, setBackendFilter, setSearch]);
+  }, [remoteHosts, navigation, openAgentHandle, setFilter, setHostFilter, setBackendFilter, setSearch]);
+
+  const handleJumpNextBlocked = useCallback(() => {
+    if (blocked.length === 0) {
+      toast?.show("No blocked Mux panes", { variant: "info" });
+      return;
+    }
+    const target = pickNextBlocked(
+      blocked,
+      lastJumpedBlockedTerminalId(),
+      viewedAgentIds(),
+      viewedTerminalIds(),
+    );
+    if (!target) return;
+    openBlockedItem(target);
+  }, [blocked, toast, openBlockedItem]);
+
+  const showAllBlocked = useCallback(() => {
+    setFilter("blocked");
+    setHostFilter("all");
+    setBackendFilter("all");
+    setSearch("");
+  }, [setFilter, setHostFilter, setBackendFilter, setSearch]);
 
   const actionScope = useOptionalActionScope(OVERVIEW_ACTION_SCOPE);
   const actionHandlerOptions = actionScope !== undefined ? { scope: actionScope } : undefined;
@@ -544,30 +574,43 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   );
   const Shortcut = optionalExport(PaseoUi, "Shortcut");
 
+  // Under status grouping, Idle starts collapsed unless the user expanded it for this session, explicitly filtered to
+  // Idle, or typed a search query. When filter === "idle" or search is active, Idle is forced open and non-collapsible
+  // so there is no dead collapse button. `unknown` status is a separate bucket and is never collapsed.
+  const canCollapseIdle = filter !== "idle" && search.trim().length === 0;
+  const idleCollapsed = canCollapseIdle && !idleExpanded;
+
   // A new function whenever anything a section shows changes, which is also what tells the (pure) list to re-render its
   // mounted cells; the memoized WorkspaceSection then skips the sections whose props are unchanged.
   const renderSection = useCallback(
-    ({ item: section }: { item: PaneSection }) => (
-      <WorkspaceSection
-        section={section}
-        skewMs={skew}
-        multiHost={multiHost}
-        multiBackend={multiBackend}
-        canEnablePiInput={canEnablePiInput}
-        hideRemoteFootnote
-        remoteHosts={remoteHosts}
-        compact={compact}
-        theme={theme}
-        styles={styles}
-        navigation={navigation}
-        onChanged={refresh}
-        onMore={openPane}
-        onClosePane={openClosePane}
-        onNew={openNew}
-        onMapHost={openMapHost}
-      />
-    ),
-    [skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, openMapHost],
+    ({ item: section }: { item: PaneSection }) => {
+      const isCollapsibleIdle =
+        canCollapseIdle && activeSort.by === "status" && section.groupBy === "status" && section.statusBucket === "idle";
+      return (
+        <WorkspaceSection
+          section={section}
+          skewMs={skew}
+          multiHost={multiHost}
+          multiBackend={multiBackend}
+          canEnablePiInput={canEnablePiInput}
+          hideRemoteFootnote
+          collapsible={isCollapsibleIdle}
+          collapsed={isCollapsibleIdle ? idleCollapsed : false}
+          onToggleCollapse={isCollapsibleIdle ? toggleIdleExpanded : undefined}
+          remoteHosts={remoteHosts}
+          compact={compact}
+          theme={theme}
+          styles={styles}
+          navigation={navigation}
+          onChanged={refresh}
+          onMore={openPane}
+          onClosePane={openClosePane}
+          onNew={openNew}
+          onMapHost={openMapHost}
+        />
+      );
+    },
+    [canCollapseIdle, activeSort.by, idleCollapsed, toggleIdleExpanded, skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, openMapHost],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -680,15 +723,38 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           title={blocked.length === 1 ? "1 agent needs you" : `${blocked.length} agents need you`}
           styles={styles}
           theme={theme}
-          action={(
-            <>
-              <Button label="Show" onPress={() => { setFilter("blocked"); setHostFilter("all"); setBackendFilter("all"); }} styles={styles} />
-              <Button label="Next" onPress={handleJumpNextBlocked} styles={styles} />
-              {!compact && Shortcut ? <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} /> : null}
-            </>
-          )}
+          action={
+            blocked.length === 1 ? (
+              <>
+                <Button kind="primary" label="Open" onPress={() => openBlockedItem(blocked[0]!)} styles={styles} />
+                {!compact && Shortcut ? <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} /> : null}
+              </>
+            ) : blocked.length > 3 ? (
+              <>
+                <Button label={`Show all ${blocked.length}`} onPress={showAllBlocked} styles={styles} />
+                {!compact && Shortcut ? <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} /> : null}
+              </>
+            ) : !compact && Shortcut ? (
+              <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} />
+            ) : undefined
+          }
         >
-          {blocked.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (blocked.length > 3 ? ", …" : "")}
+          {blocked.length === 1 ? (
+            <BlockedBannerSingleBody item={blocked[0]!} skewMs={skew} styles={styles} />
+          ) : (
+            <View style={styles.bannerList}>
+              {blocked.slice(0, 3).map((item) => (
+                <BlockedBannerRow
+                  key={item.agent.terminalId}
+                  item={item}
+                  skewMs={skew}
+                  onPress={openBlockedItem}
+                  theme={theme}
+                  styles={styles}
+                />
+              ))}
+            </View>
+          )}
         </Banner>
       ) : null}
 
@@ -797,7 +863,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
                 );
               })}
             </View>
-            {activeHost !== "all" ? (
+            {!compact && activeHost !== "all" ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Clear host filter: ${activeHost}`}
@@ -815,7 +881,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
                 </View>
               </Pressable>
             ) : null}
-            {activeBackend !== "all" ? (
+            {!compact && activeBackend !== "all" ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Clear backend filter: ${backendLabel(activeBackend)}`}
@@ -834,6 +900,46 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
               </Pressable>
             ) : null}
           </ScrollView>
+          {compact && activeFilterCount > 0 ? (
+            <View style={styles.wrap}>
+              {activeHost !== "all" ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Clear host filter: ${activeHost}`}
+                  onPress={() => setHostFilter("all")}
+                  style={({ pressed, hovered, focused }: WebPressableState) => [
+                    styles.chipOn,
+                    hovered && styles.hovered,
+                    focused && styles.focused,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.chipTextOn} numberOfLines={1}>{`Host: ${activeHost}`}</Text>
+                  <View accessibilityElementsHidden importantForAccessibility="no">
+                    <Icon name="X" size={12} color={toneColor(theme, "accent")} />
+                  </View>
+                </Pressable>
+              ) : null}
+              {activeBackend !== "all" ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Clear backend filter: ${backendLabel(activeBackend)}`}
+                  onPress={() => setBackendFilter("all")}
+                  style={({ pressed, hovered, focused }: WebPressableState) => [
+                    styles.chipOn,
+                    hovered && styles.hovered,
+                    focused && styles.focused,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.chipTextOn} numberOfLines={1}>{`Backend: ${backendLabel(activeBackend)}`}</Text>
+                  <View accessibilityElementsHidden importantForAccessibility="no">
+                    <Icon name="X" size={12} color={toneColor(theme, "accent")} />
+                  </View>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -983,7 +1089,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
       />
       <SortSheet
         open={sheet?.kind === "sort"}
-        sort={sort}
+        sort={effectiveSort}
         onChange={setSort}
         onClose={closeSheet}
         theme={theme}

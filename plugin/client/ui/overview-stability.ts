@@ -110,6 +110,7 @@ function sameSection(a: PaneSection, b: PaneSection, nextItems: readonly FlatAge
     a.title === b.title &&
     a.newWorkspaceId === b.newWorkspaceId &&
     a.backendKind === b.backendKind &&
+    a.statusBucket === b.statusBucket &&
     sameWorkspace(a.workspace, b.workspace) &&
     sameOptionalStringArray(a.backends, b.backends) &&
     sameOptionalStringArray(a.remoteMachines, b.remoteMachines) &&
