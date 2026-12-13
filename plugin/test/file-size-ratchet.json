@@ -11,7 +11,6 @@
     "server/backend/composite.ts": 952,
     "server/harness/pi/adapter.ts": 1173,
     "server/provider.ts": 922,
-    "server/rex/parse.ts": 980,
-    "server/rex/snapshot.ts": 1047
+    "server/rex/parse.ts": 980
   }
 }

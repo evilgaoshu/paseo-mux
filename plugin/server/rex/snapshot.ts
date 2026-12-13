@@ -1,27 +1,19 @@
-import { isAbortedOrRetiredError, type RequestOptions } from "../backend/types.js";
+import type { RequestOptions } from "../backend/types.js";
 import type {
-  AgentInfo,
-  PaneInfo,
   PaneListResult,
-  PaneProcessInfo,
   TabListResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import { rollupStatus } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
-import { isValidRexBlockId, isValidRexSessionId, isValidRexWindowId, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
+import { toRexPaneId } from "./ids.js";
 import type { RexIncrementalEventResult, RexObserverSnapshot } from "./observer.js";
-import { isEnoentBinaryError, isRexServerUnreachable, MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
+import { MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
 import {
-  asNumber,
-  asRecord,
-  asString,
   emptyHostSnapshot,
   type HostSnapshot,
   type ParsedRexEvent,
-  parseJsonSafe,
   parseRexHostsJson,
   type RawRexBlock,
   type RawRexSession,
@@ -32,6 +24,25 @@ import {
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { InspectedRexBlock, RexBlockEventPatchResult } from "./session-resolve.js";
+import {
+  rawListBlocksFor as rawListBlocksForImpl,
+  rawListSessionLayoutFor as rawListSessionLayoutForImpl,
+  rawListSessionsFor as rawListSessionsForImpl,
+  rawListWindowsFor as rawListWindowsForImpl,
+  type RexListingBehavior,
+} from "./snapshot-listings.js";
+import {
+  applyObservedEvent as applyObservedEventImpl,
+  refreshObservedBlocks as refreshObservedBlocksImpl,
+  type RexObservedContext,
+} from "./snapshot-observed.js";
+import {
+  buildHostSnapshot,
+  markHostSnapshotStale,
+  mergeHostSnapshots,
+  projectTabs,
+  projectWorkspaces,
+} from "./snapshot-projection.js";
 
 export interface RexBlockInspectOptions {
   /** True for live validation/write checks: never preserve stale state, throw on probe failure. */
@@ -48,19 +59,6 @@ export type RexBlockInspectFn = (
   options: RequestOptions,
   inspectOptions?: RexBlockInspectOptions,
 ) => Promise<InspectedRexBlock | null>;
-
-function markHostSnapshotStale(snap: HostSnapshot, fetchedAt?: number): HostSnapshot {
-  const panes = snap.panes.map((p) => (p.stale ? p : { ...p, stale: true }));
-  const agents = snap.agents.map((a) => (a.stale ? a : { ...a, stale: true }));
-  return {
-    ...snap,
-    panes,
-    agents,
-    stale: true,
-    lastFreshAt: snap.lastFreshAt ?? snap.fetchedAt,
-    ...(fetchedAt !== undefined ? { fetchedAt } : {}),
-  };
-}
 
 export type RexBlockRefreshInspectFn = (
   block: RawRexBlock,
@@ -119,6 +117,26 @@ export class RexHostSnapshots {
     this.inspectBlockForRefresh = deps.inspectBlockForRefresh;
     this.applyBlockEvent = deps.applyBlockEvent;
     this.refreshBlockState = deps.refreshBlockState;
+  }
+
+  private get listingDeps() {
+    return { scope: this.scope, transport: this.transport };
+  }
+
+  private get observedContext(): RexObservedContext {
+    return {
+      config: this.config,
+      scope: this.scope,
+      blocks: this.blocks,
+      observedState: this.observedState,
+      inspectBlock: this.inspectBlock,
+      inspectBlockForRefresh: this.inspectBlockForRefresh,
+      applyBlockEvent: this.applyBlockEvent,
+      refreshBlockState: this.refreshBlockState,
+      generationOf: (hostKey) => this.generationOf(hostKey),
+      publishObservedSnapshot: (host, snap, expectedGeneration) =>
+        this.publishObservedSnapshot(host, snap, expectedGeneration),
+    };
   }
 
   private hostCache(key: string): SnapshotCache<HostSnapshot> {
@@ -237,44 +255,11 @@ export class RexHostSnapshots {
   }
 
   async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
-    const snap = await this.fullSnapshot(options);
-
-    const workspaces = snap.sessions.map((session, idx) => {
-      const wsId = toRexWorkspaceId(session.id, session.host);
-      const wsPanes = snap.panes.filter((p) => p.workspace_id === wsId);
-      const wsWindows = snap.windows.filter((w) => w.host === session.host && w.sessionId === session.id);
-      const activeWin = wsWindows.find((w) => w.active) ?? wsWindows[0];
-      return {
-        workspace_id: wsId,
-        number: idx + 1,
-        label: session.label || session.id.slice("session:".length),
-        focused: wsPanes.some((p) => p.focused),
-        pane_count: wsPanes.length,
-        tab_count: wsWindows.length || 1,
-        active_tab_id: activeWin ? toRexTabId(activeWin.id, session.host) : (wsPanes[0]?.tab_id ?? null),
-        agent_status: rollupStatus(wsPanes.map((p) => p.agent_status)),
-      };
-    });
-    return { type: "workspace_list", workspaces };
+    return projectWorkspaces(await this.fullSnapshot(options));
   }
 
   async listTabs(options: RequestOptions = {}): Promise<TabListResult> {
-    const snap = await this.fullSnapshot(options);
-    const tabs = snap.windows.map((win) => {
-      const wsId = toRexWorkspaceId(win.sessionId, win.host);
-      const tabId = toRexTabId(win.id, win.host);
-      const tabPanes = snap.panes.filter((p) => p.tab_id === tabId);
-      return {
-        tab_id: tabId,
-        workspace_id: wsId,
-        number: win.index + 1,
-        label: win.label || `Window ${win.index + 1}`,
-        focused: win.active || tabPanes.some((p) => p.focused),
-        pane_count: tabPanes.length,
-        agent_status: rollupStatus(tabPanes.map((p) => p.agent_status)),
-      };
-    });
-    return { type: "tab_list", tabs };
+    return projectTabs(await this.fullSnapshot(options));
   }
 
   async listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
@@ -293,37 +278,11 @@ export class RexHostSnapshots {
     // Prevent unhandled rejection if `rawListRemoteHosts` aborts/throws before `localPromise` is awaited below.
     localPromise.catch(() => undefined);
     const remoteHosts = this.config.includeRemoteHosts ? await this.rawListRemoteHosts(options) : [];
-    const [localSnap, ...remoteSnaps] = await Promise.all([
+    const snaps = await Promise.all([
       localPromise,
       ...remoteHosts.map((host) => this.getHostSnapshot(host, options, fresh)),
     ]);
-    const sessions: RawRexSession[] = [];
-    const windows: RawRexWindow[] = [];
-    const blocks: RawRexBlock[] = [];
-    const panes: PaneInfo[] = [];
-    const agents: AgentInfo[] = [];
-    const processByPaneId = new Map<string, PaneProcessInfo>();
-    const blockStateByPaneId = new Map<string, RexBlockInspectState>();
-    for (const snap of [localSnap, ...remoteSnaps]) {
-      sessions.push(...snap.sessions);
-      windows.push(...snap.windows);
-      blocks.push(...snap.blocks);
-      panes.push(...snap.panes);
-      agents.push(...snap.agents);
-      for (const [k, v] of snap.processByPaneId) processByPaneId.set(k, v);
-      for (const [k, v] of snap.blockStateByPaneId) blockStateByPaneId.set(k, v);
-    }
-    return {
-      host: null,
-      sessions,
-      windows,
-      blocks,
-      panes,
-      agents,
-      processByPaneId,
-      blockStateByPaneId,
-      fetchedAt: this.config.now(),
-    };
+    return mergeHostSnapshots(snaps, this.config.now());
   }
 
   startRemoteHostFetch(host: string): Promise<HostSnapshot> {
@@ -463,81 +422,6 @@ export class RexHostSnapshots {
     );
   }
 
-  private replacePaneInSnapshot(
-    snap: HostSnapshot,
-    inspected: InspectedRexBlock,
-    createdBlock?: RawRexBlock,
-  ): HostSnapshot {
-    const paneId = inspected.pane.pane_id;
-    const blockId = inspected.state.block.id;
-
-    let blocks = snap.blocks;
-    if (createdBlock) {
-      const existingIdx = snap.blocks.findIndex((b) => b.id === blockId);
-      blocks =
-        existingIdx >= 0
-          ? snap.blocks.map((b, i) => (i === existingIdx ? inspected.state.block : b))
-          : [...snap.blocks, inspected.state.block];
-    } else {
-      const existingIdx = snap.blocks.findIndex((b) => b.id === blockId);
-      if (existingIdx >= 0 && snap.blocks[existingIdx] !== inspected.state.block) {
-        blocks = snap.blocks.map((b, i) => (i === existingIdx ? inspected.state.block : b));
-      }
-    }
-
-    const paneIdx = snap.panes.findIndex((p) => p.pane_id === paneId);
-    const panes =
-      paneIdx >= 0
-        ? snap.panes.map((p, i) => (i === paneIdx ? inspected.pane : p))
-        : [...snap.panes, inspected.pane];
-
-    const agentIdx = snap.agents.findIndex((a) => a.pane_id === paneId);
-    let agents: AgentInfo[];
-    if (inspected.agent) {
-      agents =
-        agentIdx >= 0
-          ? snap.agents.map((a, i) => (i === agentIdx ? inspected.agent! : a))
-          : [...snap.agents, inspected.agent];
-    } else {
-      agents = agentIdx >= 0 ? snap.agents.filter((_, i) => i !== agentIdx) : snap.agents;
-    }
-
-    const processByPaneId = new Map(snap.processByPaneId);
-    processByPaneId.set(paneId, inspected.proc);
-    const blockStateByPaneId = new Map(snap.blockStateByPaneId);
-    blockStateByPaneId.set(paneId, inspected.state);
-
-    return {
-      ...snap,
-      blocks,
-      panes,
-      agents,
-      processByPaneId,
-      blockStateByPaneId,
-      fetchedAt: this.config.now(),
-      lastFreshAt: this.config.now(),
-      stale: false,
-    };
-  }
-
-  private removePaneFromSnapshot(snap: HostSnapshot, paneId: string, blockId: string): HostSnapshot {
-    const processByPaneId = new Map(snap.processByPaneId);
-    processByPaneId.delete(paneId);
-    const blockStateByPaneId = new Map(snap.blockStateByPaneId);
-    blockStateByPaneId.delete(paneId);
-    return {
-      ...snap,
-      blocks: snap.blocks.filter((b) => b.id !== blockId),
-      panes: snap.panes.filter((p) => p.pane_id !== paneId),
-      agents: snap.agents.filter((a) => a.pane_id !== paneId),
-      processByPaneId,
-      blockStateByPaneId,
-      fetchedAt: this.config.now(),
-      lastFreshAt: this.config.now(),
-      stale: false,
-    };
-  }
-
   private async publishObservedSnapshot(
     host: string | null,
     snap: HostSnapshot,
@@ -555,99 +439,12 @@ export class RexHostSnapshots {
    * Apply a parsed Rex push event directly against the observed host snapshot (zero `rex` CLI subprocesses when
    * the event payload carries the state change), or return a targeted block refresh / full reconcile request.
    */
-  async applyObservedEvent(
+  applyObservedEvent(
     host: string | null,
     event: ParsedRexEvent,
     options: RequestOptions,
   ): Promise<RexIncrementalEventResult> {
-    if (event.kind === "ignore") return { kind: "noop" };
-    if (event.kind === "resync" || event.kind === "full_reconcile") {
-      return { kind: "full_reconcile" };
-    }
-    const hostKey = host ?? "";
-    const currentSnap = this.observedState.get(hostKey);
-    if (!currentSnap) {
-      return { kind: "full_reconcile" };
-    }
-
-    if (event.kind === "block_closed") {
-      const paneId = toRexPaneId(event.blockId, host);
-      if (!currentSnap.blockStateByPaneId.has(paneId)) {
-        return { kind: "noop" };
-      }
-      const startGen = this.generationOf(hostKey);
-      const nextSnap = this.removePaneFromSnapshot(currentSnap, paneId, event.blockId);
-      this.blocks.evictBlock(paneId);
-      await this.publishObservedSnapshot(host, nextSnap, startGen);
-      return { kind: "patched", snapshot: { panes: nextSnap.panes, agents: nextSnap.agents } };
-    }
-
-    if (event.kind === "block_created") {
-      if (
-        event.sessionId &&
-        event.windowId &&
-        currentSnap.sessions.some((s) => s.id === event.sessionId) &&
-        currentSnap.windows.some((w) => w.id === event.windowId && w.sessionId === event.sessionId)
-      ) {
-        return {
-          kind: "refresh_block",
-          request: {
-            blockId: event.blockId,
-            sessionId: event.sessionId,
-            scopes: new Set<RexBlockRefreshScope>(["all"]),
-            created: { windowId: event.windowId, label: event.label, focused: event.focused },
-          },
-        };
-      }
-      return { kind: "full_reconcile" };
-    }
-
-    if (event.kind === "block_refresh") {
-      const paneId = toRexPaneId(event.blockId, host);
-      if (!currentSnap.blockStateByPaneId.has(paneId)) {
-        return { kind: "full_reconcile" };
-      }
-      return {
-        kind: "refresh_block",
-        request: {
-          blockId: event.blockId,
-          sessionId: event.sessionId,
-          scopes: new Set<RexBlockRefreshScope>([event.scope]),
-        },
-      };
-    }
-
-    if (!this.applyBlockEvent) {
-      return { kind: "full_reconcile" };
-    }
-
-    const paneId = toRexPaneId(event.blockId, host);
-    const blockState = currentSnap.blockStateByPaneId.get(paneId);
-    if (!blockState) {
-      return { kind: "full_reconcile" };
-    }
-
-    const startGen = this.generationOf(hostKey);
-    const patch = await this.applyBlockEvent(blockState, event, options);
-    if (patch.kind === "noop") return { kind: "noop" };
-    if (patch.kind === "refresh") {
-      return {
-        kind: "refresh_block",
-        request: {
-          blockId: event.blockId,
-          sessionId: event.sessionId ?? blockState.block.sessionId,
-          scopes: new Set<RexBlockRefreshScope>([patch.scope]),
-        },
-      };
-    }
-
-    const latestSnap = this.observedState.get(hostKey);
-    if (!latestSnap) {
-      return { kind: "full_reconcile" };
-    }
-    const nextSnap = this.replacePaneInSnapshot(latestSnap, patch.inspected);
-    await this.publishObservedSnapshot(host, nextSnap, startGen);
-    return { kind: "patched", snapshot: { panes: nextSnap.panes, agents: nextSnap.agents } };
+    return applyObservedEventImpl(this.observedContext, host, event, options);
   }
 
   /**
@@ -655,62 +452,12 @@ export class RexHostSnapshots {
    * sessions, windows, or unchanged blocks. Returns `null` when any block is unknown/missing or host state
    * was structurally invalidated so the observer falls back to a full reconcile.
    */
-  async refreshObservedBlocks(
+  refreshObservedBlocks(
     host: string | null,
     requests: readonly RexBlockRefreshRequest[],
     options: RequestOptions,
   ): Promise<RexObserverSnapshot | null> {
-    if (!this.refreshBlockState) return null;
-    const hostKey = host ?? "";
-    const currentSnap = this.observedState.get(hostKey);
-    if (!currentSnap || requests.length === 0) return null;
-    const startGen = this.generationOf(hostKey);
-
-    const results = await mapConcurrent(requests, host ? 2 : 8, async (req) => {
-      if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
-      const paneId = toRexPaneId(req.blockId, host);
-      const existing = currentSnap.blockStateByPaneId.get(paneId);
-      if (existing) {
-        const refreshed = await this.refreshBlockState!(existing, req.scopes, options);
-        return refreshed ? { inspected: refreshed, createdBlock: undefined } : null;
-      }
-      if (req.created && req.sessionId) {
-        const hasSession = currentSnap.sessions.some((s) => s.id === req.sessionId);
-        const hasWindow = currentSnap.windows.some(
-          (w) => w.id === req.created!.windowId && w.sessionId === req.sessionId,
-        );
-        if (!hasSession || !hasWindow) return null;
-        const winBlockCount = currentSnap.blocks.filter((b) => b.windowId === req.created!.windowId).length;
-        const newBlock: RawRexBlock = {
-          host,
-          id: req.blockId,
-          sessionId: req.sessionId,
-          windowId: req.created.windowId,
-          label: req.created.label,
-          index: winBlockCount,
-          focused: req.created.focused,
-        };
-        const inspected = this.inspectBlockForRefresh
-          ? await this.inspectBlockForRefresh(newBlock, options)
-          : await this.inspectBlock(newBlock, options);
-        return inspected ? { inspected, createdBlock: newBlock } : null;
-      }
-      return null;
-    });
-
-    if (results.some((r) => r === null)) {
-      return null;
-    }
-
-    let nextSnap = this.observedState.get(hostKey);
-    if (!nextSnap) return null;
-    for (const item of results) {
-      if (item) {
-        nextSnap = this.replacePaneInSnapshot(nextSnap, item.inspected, item.createdBlock);
-      }
-    }
-    await this.publishObservedSnapshot(host, nextSnap, startGen);
-    return { panes: nextSnap.panes, agents: nextSnap.agents };
+    return refreshObservedBlocksImpl(this.observedContext, host, requests, options);
   }
 
   /** Shared local fetch without a caller-specific signal, so one caller aborting cannot cancel another. */
@@ -755,46 +502,9 @@ export class RexHostSnapshots {
       });
     });
 
-    const liveBlocks: RawRexBlock[] = [];
-    const panes: PaneInfo[] = [];
-    const agents: AgentInfo[] = [];
-    const processByPaneId = new Map<string, PaneProcessInfo>();
-    const blockStateByPaneId = new Map<string, RexBlockInspectState>();
-    for (const item of inspected) {
-      if (!item) continue;
-      liveBlocks.push(item.state.block);
-      panes.push(item.pane);
-      if (item.agent) agents.push(item.agent);
-      processByPaneId.set(item.pane.pane_id, item.proc);
-      blockStateByPaneId.set(item.pane.pane_id, item.state);
-    }
-    const nowMs = this.config.now();
-    const allBlocksStale = panes.length > 0 && panes.every((p) => p.stale);
-    let lastFreshAt = nowMs;
-    if (allBlocksStale) {
-      let oldestOrigin = nowMs;
-      for (const state of blockStateByPaneId.values()) {
-        if (typeof state.lastFreshAt === "number" && state.lastFreshAt > 0) {
-          oldestOrigin = Math.min(oldestOrigin, state.lastFreshAt);
-        }
-      }
-      lastFreshAt = oldestOrigin;
-    }
-    const snap: HostSnapshot = {
-      host,
-      sessions,
-      windows,
-      blocks: liveBlocks,
-      panes,
-      agents,
-      processByPaneId,
-      blockStateByPaneId,
-      fetchedAt: nowMs,
-      lastFreshAt,
-      ...(allBlocksStale ? { stale: true } : {}),
-    };
+    const snap = buildHostSnapshot(host, sessions, windows, inspected, this.config.now());
     if (listingState.ok && this.generationOf(hostKey) === generation) {
-      this.blocks.pruneHost(host, new Set(panes.map((p) => p.pane_id)));
+      this.blocks.pruneHost(host, new Set(snap.panes.map((p) => p.pane_id)));
       if (!this.scope.disposed) {
         this.observedState.set(hostKey, snap);
       }
@@ -840,208 +550,32 @@ export class RexHostSnapshots {
     return raceAbort(promise, effective, REX_ABORT_MESSAGE);
   }
 
-  async rawListSessionsFor(
+  rawListSessionsFor(
     host: string | null,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
+    behavior: RexListingBehavior = {},
   ): Promise<RawRexSession[]> {
-    try {
-      const { stdout } = await this.transport.runServerFor(host, ["ls", "--json"], { signal: options.signal });
-      const parsed = parseJsonSafe(stdout);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(asRecord(parsed)?.sessions)
-          ? (asRecord(parsed)!.sessions as unknown[])
-          : [];
-      const out: RawRexSession[] = [];
-      for (const item of list) {
-        const rec = asRecord(item);
-        if (!rec) continue;
-        const rawId = asString(rec.session_id) ?? asString(rec.id);
-        if (!rawId) continue;
-        const id = rawId.startsWith("session:") ? rawId : `session:${rawId}`;
-        if (!isValidRexSessionId(id)) continue;
-        out.push({ host, id, label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "" });
-      }
-      return out;
-    } catch (error) {
-      if (isAbortedOrRetiredError(error)) throw error;
-      if (behavior.listingState) behavior.listingState.ok = false;
-      if (host !== null) {
-        if (behavior.throwOnRemoteError) throw error;
-        return [];
-      }
-      if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
-      throw error;
-    }
+    return rawListSessionsForImpl(this.listingDeps, host, options, behavior);
   }
 
-  private parseWindowsAndEmbeddedBlocks(
-    host: string | null,
-    sessionId: string,
-    stdout: string,
-  ): { windows: RawRexWindow[]; blocks: RawRexBlock[]; hasEmbeddedLayers: boolean; focusedBlockIds: Set<string> } {
-    const parsed = parseJsonSafe(stdout);
-    const root = asRecord(parsed);
-    const activeWindowId = asString(root?.active_window_id) ?? null;
-    const list = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(root?.windows)
-        ? (root.windows as unknown[])
-        : [];
-    const windows: RawRexWindow[] = [];
-    const blocks: RawRexBlock[] = [];
-    const seenBlockIds = new Set<string>();
-    const focusedBlockIds = new Set<string>();
-    let hasEmbeddedLayers = false;
-
-    for (let i = 0; i < list.length; i++) {
-      const rec = asRecord(list[i]);
-      if (!rec) continue;
-      const rawId = asString(rec.window_id) ?? asString(rec.id);
-      if (!rawId) continue;
-      const id = rawId.startsWith("window:") ? rawId : `window:${rawId}`;
-      if (!isValidRexWindowId(id)) continue;
-      const focusedBlock = asString(rec.focused_block_id);
-      if (focusedBlock && (!activeWindowId || id === activeWindowId)) {
-        focusedBlockIds.add(focusedBlock);
-      }
-      windows.push({
-        host,
-        id,
-        sessionId,
-        label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "",
-        index: asNumber(rec.index) ?? i,
-        active: activeWindowId ? id === activeWindowId : (rec.active === true || rec.focused === true),
-      });
-
-      if (Array.isArray(rec.layers)) {
-        hasEmbeddedLayers = true;
-        let blockIdx = 0;
-        for (const layer of rec.layers) {
-          const layerRec = asRecord(layer);
-          const layerBlocks = Array.isArray(layerRec?.blocks) ? (layerRec.blocks as unknown[]) : [];
-          for (const item of layerBlocks) {
-            const bRec = asRecord(item);
-            if (!bRec) continue;
-            const creator = asString(bRec.creator_name) ?? asString(bRec.creator);
-            if (creator && creator !== "com.superlogical.terminal") continue;
-            const rawBlockId = asString(bRec.block_id) ?? asString(bRec.id);
-            if (!rawBlockId) continue;
-            const blockId = rawBlockId.startsWith("block:") ? rawBlockId : `block:${rawBlockId}`;
-            if (!isValidRexBlockId(blockId) || seenBlockIds.has(blockId)) continue;
-            seenBlockIds.add(blockId);
-            blocks.push({
-              host,
-              id: blockId,
-              sessionId,
-              windowId: id,
-              label: asString(bRec.label)?.trim() ?? asString(bRec.title)?.trim() ?? "",
-              index: asNumber(bRec.index) ?? blockIdx++,
-              focused: focusedBlockIds.size > 0 ? focusedBlockIds.has(blockId) : (bRec.focused === true || bRec.active === true),
-            });
-          }
-        }
-      }
-    }
-    return { windows, blocks, hasEmbeddedLayers, focusedBlockIds };
-  }
-
-  async rawListSessionLayoutFor(
+  rawListSessionLayoutFor(
     host: string | null,
     sessionId: string,
     options: RequestOptions,
-    behavior: { throwOnRemoteError?: boolean; listingState?: { ok: boolean } } = {},
+    behavior: RexListingBehavior = {},
   ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
-    if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
-    try {
-      const winRes = await this.transport.runServerFor(host, ["window", "ls", "-s", sessionId, "--json"], {
-        signal: options.signal,
-      }).catch((error) => {
-        if (isAbortedOrRetiredError(error)) throw error;
-        if (behavior.listingState) behavior.listingState.ok = false;
-        if (host !== null && behavior.throwOnRemoteError) throw error;
-        return { stdout: "", stderr: "" };
-      });
-      const { windows, blocks, hasEmbeddedLayers, focusedBlockIds } = this.parseWindowsAndEmbeddedBlocks(
-        host,
-        sessionId,
-        winRes.stdout,
-      );
-      if (hasEmbeddedLayers) {
-        return { windows, blocks };
-      }
-
-      const blkRes = await this.transport.runServerFor(host, ["block", "ls", "-s", sessionId, "--json"], {
-        signal: options.signal,
-      });
-      const parsed = parseJsonSafe(blkRes.stdout);
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(asRecord(parsed)?.blocks)
-          ? (asRecord(parsed)!.blocks as unknown[])
-          : [];
-      const fallbackBlocks: RawRexBlock[] = [];
-      for (let i = 0; i < list.length; i++) {
-        const rec = asRecord(list[i]);
-        if (!rec) continue;
-        const creator = asString(rec.creator_name) ?? asString(rec.creator);
-        if (creator && creator !== "com.superlogical.terminal") continue;
-        const rawId = asString(rec.block_id) ?? asString(rec.id);
-        const rawWid = asString(rec.window_id) ?? asString(rec.windowId);
-        if (!rawId || !rawWid) continue;
-        const id = rawId.startsWith("block:") ? rawId : `block:${rawId}`;
-        const windowId = rawWid.startsWith("window:") ? rawWid : `window:${rawWid}`;
-        if (!isValidRexBlockId(id) || !isValidRexWindowId(windowId)) continue;
-        fallbackBlocks.push({
-          host,
-          id,
-          sessionId,
-          windowId,
-          label: asString(rec.label)?.trim() ?? asString(rec.title)?.trim() ?? "",
-          index: asNumber(rec.index) ?? i,
-          focused: focusedBlockIds.size > 0 ? focusedBlockIds.has(id) : (rec.focused === true || rec.active === true),
-        });
-      }
-      return { windows, blocks: fallbackBlocks };
-    } catch (error) {
-      if (isAbortedOrRetiredError(error)) throw error;
-      if (behavior.listingState) behavior.listingState.ok = false;
-      if (host !== null && behavior.throwOnRemoteError) throw error;
-      if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
-        return { windows: [], blocks: [] };
-      }
-      return { windows: [], blocks: [] };
-    }
+    return rawListSessionLayoutForImpl(this.listingDeps, host, sessionId, options, behavior);
   }
 
-  async rawListWindowsFor(host: string | null, options: RequestOptions): Promise<RawRexWindow[]> {
-    const sessions = await this.rawListSessionsFor(host, options);
-    const out: RawRexWindow[] = [];
-    for (const session of sessions) {
-      if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
-      try {
-        const { stdout } = await this.transport.runServerFor(host, ["window", "ls", "-s", session.id, "--json"], {
-          signal: options.signal,
-        });
-        out.push(...this.parseWindowsAndEmbeddedBlocks(host, session.id, stdout).windows);
-      } catch (error) {
-        if (isAbortedOrRetiredError(error)) throw error;
-        if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
-      }
-    }
-    return out;
+  rawListWindowsFor(host: string | null, options: RequestOptions): Promise<RawRexWindow[]> {
+    return rawListWindowsForImpl(this.listingDeps, host, options);
   }
 
-  async rawListBlocksFor(
+  rawListBlocksFor(
     host: string | null,
     options: RequestOptions,
     behavior: { throwOnRemoteError?: boolean } = {},
   ): Promise<RawRexBlock[]> {
-    const sessions = await this.rawListSessionsFor(host, options, behavior);
-    const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-      this.rawListSessionLayoutFor(host, session.id, options, behavior),
-    );
-    return layouts.flatMap((layout) => layout.blocks);
+    return rawListBlocksForImpl(this.listingDeps, host, options, behavior);
   }
 }
