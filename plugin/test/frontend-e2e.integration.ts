@@ -1461,6 +1461,10 @@ esac
     if (await refreshBeforeRestart.isVisible().catch(() => false)) {
       await refreshBeforeRestart.click();
     }
+    const chatSteerBtn = desktopPage
+      .locator("button[aria-label='Chat for E2E Steer Claude']:visible, [role='button'][aria-label='Chat for E2E Steer Claude']:visible")
+      .first();
+    await chatSteerBtn.waitFor({ state: "visible", timeout: 15_000 });
     const moreSteerBtn = desktopPage
       .locator("button[aria-label='More for E2E Steer Claude']:visible, [role='button'][aria-label='More for E2E Steer Claude']:visible")
       .first();
@@ -1469,8 +1473,9 @@ esac
 
     const paneDialog = desktopPage.locator("[role='dialog']").first();
     await paneDialog.waitFor({ state: "visible", timeout: 10_000 });
-    // `Open chat` (vs `Attach a chat`) proves PaneSheet has hydrated the bound `paseoAgentId` before we trigger Restart.
-    await paneDialog.locator("button, [role='button']").filter({ hasText: /^Open chat$/ }).first().waitFor({ state: "visible", timeout: 15_000 });
+    // Desktop rows already show inline Chat/Terminal pills, so desktop PaneSheet omits duplicate Open chat / Open in terminal buttons.
+    expect(await paneDialog.locator("button, [role='button']").filter({ hasText: /^Open chat$/ }).count()).toBe(0);
+    expect(await paneDialog.locator("button, [role='button']").filter({ hasText: /^Open in terminal$/ }).count()).toBe(0);
     const restartTrigger = paneDialog.locator("button, [role='button']").filter({ hasText: /^Restart agent$/ }).first();
     await restartTrigger.waitFor({ state: "visible", timeout: 10_000 });
     await restartTrigger.click();

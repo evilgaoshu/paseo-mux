@@ -7,6 +7,7 @@ import { agentLabel, agentRowSummary, backendLabel, deriveProject, errorMessage,
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
 import { paneBackend, type FlatAgent } from "../view.js";
+import { isPointerOnlyFocus } from "./focus-visible.js";
 import { useOpenAgent, useOpenAgentInFlight, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
 import { BackendIcon, Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
@@ -92,7 +93,7 @@ export const PaneRowContent = memo(function PaneRowContent({
       accessibilityHint={actionHint}
       disabled={pressDisabled}
       onPress={onPress}
-      onFocus={onFocusChange ? () => onFocusChange(true) : undefined}
+      onFocus={onFocusChange ? (event: unknown) => onFocusChange(!isPointerOnlyFocus(event)) : undefined}
       onBlur={onFocusChange ? () => onFocusChange(false) : undefined}
       onPressIn={onPressChange ? () => onPressChange(true) : undefined}
       onPressOut={onPressChange ? () => onPressChange(false) : undefined}

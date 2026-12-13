@@ -141,7 +141,7 @@ export async function buildOverviewSnapshot(
         }),
       ).then((entries) => new Map(entries)),
       Promise.all(
-        localAgents.map((agent) =>
+        agents.map((agent) =>
           fetchedProcesses.has(agent.terminal_id)
             ? Promise.resolve(fetchedProcesses.get(agent.terminal_id) ?? null)
             : fetchCachedPaneProcess(active.req, agent.pane_id, processCache),
@@ -353,16 +353,16 @@ export async function buildOverviewSnapshot(
                 ? processInfo.shell_pid
                 : null;
             const closeIdentity: PaneCloseIdentity | undefined =
-              isLocal && (!plain || processInfo !== null || program !== null)
+              !plain || processInfo !== null || program !== null
                 ? {
                     plain,
                     agentKind: plain ? null : (agent.agent ?? null),
                     sessionRef: plain ? null : sessionRefOf(agent),
                     ...(plain ? { isShell: program?.isShell ?? false, program: program?.name ?? null } : {}),
                     pid: fgPid,
-                    processInstanceId: fgPid !== null ? (localInstanceIds.get(fgPid) ?? null) : null,
+                    processInstanceId: isLocal && fgPid !== null ? (localInstanceIds.get(fgPid) ?? null) : null,
                     shellPid,
-                    shellInstanceId: shellPid !== null ? (localInstanceIds.get(shellPid) ?? null) : null,
+                    shellInstanceId: isLocal && shellPid !== null ? (localInstanceIds.get(shellPid) ?? null) : null,
                   }
                 : undefined;
             const sampledPid = processInfo

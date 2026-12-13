@@ -5,7 +5,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { BackendsHealth, OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, backendOf, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, PASEO_MUX_INSTALL_COMMAND, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import {
   focusedBannerState,
   parseOverviewParams,
@@ -51,14 +51,14 @@ import {
 import { BackendsSheet } from "./ui/backends-sheet.js";
 import { BlockedBannerRow, BlockedBannerSingleBody } from "./ui/blocked-banner.js";
 import { FilterSheet } from "./ui/filter-sheet.js";
+import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./ui/focus-visible.js";
 import * as overviewHooks from "./ui/hooks.js";
-import { useCopyText, useInstallCompanion, useOverview, useRemoteHosts, type RemoteHostsState } from "./ui/hooks.js";
+import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { RefreshButton } from "./ui/refresh-button.js";
-import { RemoteHostAliasSheet } from "./ui/remote-host-alias-picker.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles, type Styles, type WebPressableState } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
@@ -69,8 +69,7 @@ type Sheet =
   | { kind: "new"; workspaceId: string | null; target?: SectionNewTarget | null }
   | { kind: "backends" }
   | { kind: "filter" }
-  | { kind: "sort" }
-  | { kind: "map-host"; machine: string };
+  | { kind: "sort" };
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
 
@@ -170,12 +169,14 @@ export const OverviewStatusBadge = memo(function OverviewStatusBadge({
       accessibilityRole="button"
       accessibilityLabel={`Backends: ${status.text}`}
       onPress={onOpenBackends}
+      onFocus={recordFocusEvent}
+      onBlur={recordBlurEvent}
       hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         styles.backendsLink,
         { maxWidth: "100%" as const },
         hovered && styles.hovered,
-        focused && styles.focused,
+        focused && !isFocusOutlineSuppressed() && styles.focused,
         pressed && styles.pressed,
       ]}
     >
@@ -192,124 +193,6 @@ function sectionKey(section: PaneSection): string {
 /** The space between workspace sections (the list's cells can't use `gap`; see `styles.overviewContent`). */
 function SectionGap() {
   return <View style={{ height: SPACE.lg }} />;
-}
-
-interface RemoteHostBannerItem {
-  readonly machine: string;
-  readonly count: number;
-  readonly tone: "warning" | "muted";
-  readonly title: string;
-  readonly text: string;
-  readonly showCopySetup: boolean;
-  readonly canMapHost?: boolean;
-}
-
-/** Converge duplicate per-section setup footnotes into at most one host-level Banner per unresolved remote machine. */
-function remoteHostBannerItems(
-  sections: readonly PaneSection[],
-  remoteHosts: RemoteHostsState,
-): RemoteHostBannerItem[] {
-  const countsByMachine = new Map<string, number>();
-  for (const section of sections) {
-    const legacyBackend = backendOf({ backend: section.workspace.backend, workspaceId: section.workspace.id });
-    const sectionBackends = section.backends ?? (legacyBackend ? [legacyBackend] : []);
-    if (!sectionBackends.some((backend) => backend === "herdr-core" || backend === "rex")) continue;
-    let countedItem = false;
-    for (const item of section.items) {
-      const machine = remoteHostOf(item.agent.terminalId);
-      if (!machine) continue;
-      countsByMachine.set(machine, (countsByMachine.get(machine) ?? 0) + 1);
-      countedItem = true;
-    }
-    if (!countedItem) {
-      for (const machine of section.remoteMachines) {
-        if (!countsByMachine.has(machine)) countsByMachine.set(machine, 0);
-      }
-    }
-  }
-  const out: RemoteHostBannerItem[] = [];
-  for (const machine of [...countsByMachine.keys()].sort((a, b) => a.localeCompare(b))) {
-    const count = countsByMachine.get(machine) ?? 0;
-    const paneSuffix = count > 0 ? ` (${count} ${count === 1 ? "pane" : "panes"})` : "";
-    if (!remoteHosts.supported) {
-      out.push({
-        machine,
-        count,
-        tone: "warning",
-        title: count > 0 ? `${machine} · ${count} unmatched ${count === 1 ? "pane" : "panes"}` : `${machine} · remote host`,
-        text: "Set up Paseo and paseo-mux on this machine to attach chats.",
-        showCopySetup: true,
-      });
-      continue;
-    }
-    const status = remoteHosts.byMachine.get(machine);
-    if (!status || status.kind === "ready" || status.kind === "loading") continue;
-    switch (status.kind) {
-      case "unmatched":
-        out.push({
-          machine,
-          count,
-          tone: "warning",
-          title: count > 0 ? `${machine} · ${count} unmatched ${count === 1 ? "pane" : "panes"}` : `${machine} · unmatched host`,
-          text: "Set up Paseo and paseo-mux on this machine to attach chats.",
-          showCopySetup: true,
-          canMapHost: true,
-        });
-        break;
-      case "missing-plugin":
-        out.push({
-          machine,
-          count,
-          tone: "warning",
-          title: `${machine} · install paseo-mux${paneSuffix}`,
-          text: `Paseo is connected (${status.hostLabel}), but the paseo-mux plugin is not installed there.`,
-          showCopySetup: true,
-        });
-        break;
-      case "offline":
-        out.push({
-          machine,
-          count,
-          tone: "muted",
-          title: `${status.hostLabel} is offline in Paseo${paneSuffix}`,
-          text: `Connect ${status.hostLabel} in Paseo to attach or open chats for panes on ${machine}.`,
-          showCopySetup: false,
-        });
-        break;
-      case "ambiguous":
-        out.push({
-          machine,
-          count,
-          tone: "warning",
-          title: `Multiple Paseo hosts match ${machine}${paneSuffix}`,
-          text: "Keep a single matching Paseo host so Mux knows where to attach chats.",
-          showCopySetup: false,
-          canMapHost: true,
-        });
-        break;
-      case "query-error":
-        out.push({
-          machine,
-          count,
-          tone: "warning",
-          title: `Couldn't load chats from ${status.hostLabel}${paneSuffix}`,
-          text: status.error,
-          showCopySetup: false,
-        });
-        break;
-      case "no-backend":
-        out.push({
-          machine,
-          count,
-          tone: "warning",
-          title: `paseo-mux on ${status.hostLabel} has no terminal backend${paneSuffix}`,
-          text: "Enable or start a terminal backend on the remote host to attach chats.",
-          showCopySetup: false,
-        });
-        break;
-    }
-  }
-  return out;
 }
 
 /**
@@ -400,8 +283,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
   const openFilter = useCallback(() => setSheet({ kind: "filter" }), []);
   const openBackends = useCallback(() => setSheet({ kind: "backends" }), []);
-  const openMapHost = useCallback((machine: string) => setSheet({ kind: "map-host", machine }), []);
-  const copyText = useCopyText();
 
   // Panes are flattened, sorted and grouped once per data change, never on a clock tick, so rows don't jump; the counts,
   // chips and visible sections only filter that, and `items` is the same flat list (in the overview's order).
@@ -497,10 +378,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     prevSectionsRef.current = stabilized;
     return stabilized;
   }, [index, filter, search, activeHost, activeBackend, activeSort, referenceNowMs, unmatchedHosts]);
-  const remoteBanners = useMemo(
-    () => remoteHostBannerItems(sections, remoteHosts),
-    [sections, remoteHosts],
-  );
   const activeSortOption = overviewGroupOption(activeSort.by);
   const activeSortDirectionLabel = activeSort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
   const defaultSort = defaultOverviewSort(compact);
@@ -747,11 +624,10 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           onChanged={refresh}
           onMore={openPane}
           onNew={openNew}
-          onMapHost={openMapHost}
         />
       );
     },
-    [canCollapseIdle, activeSort.by, idleCollapsed, toggleIdleExpanded, skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openNew, openMapHost],
+    [canCollapseIdle, activeSort.by, idleCollapsed, toggleIdleExpanded, skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openNew],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -950,11 +826,13 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
               accessibilityLabel={activeFilterCount > 0 ? `Filter panes (${activeFilterCount} active)` : "Filter panes"}
               accessibilityHint="Opens Host and Backend filters"
               onPress={openFilter}
+              onFocus={recordFocusEvent}
+              onBlur={recordBlurEvent}
               style={({ pressed, hovered, focused }: WebPressableState) => [
                 styles.sortTrigger,
                 activeFilterCount > 0 && styles.filterTriggerActive,
                 hovered && styles.controlHovered,
-                focused && styles.focused,
+                focused && !isFocusOutlineSuppressed() && styles.focused,
                 pressed && styles.pressed,
               ]}
             >
@@ -979,10 +857,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
               accessibilityLabel={`Sort and group: ${activeSortOption.label}, ${activeSortDirectionLabel}`}
               accessibilityHint="Opens grouping and sort options"
               onPress={openSort}
+              onFocus={recordFocusEvent}
+              onBlur={recordBlurEvent}
               style={({ pressed, hovered, focused }: WebPressableState) => [
                 styles.sortTrigger,
                 hovered && styles.controlHovered,
-                focused && styles.focused,
+                focused && !isFocusOutlineSuppressed() && styles.focused,
                 pressed && styles.pressed,
               ]}
             >
@@ -1030,10 +910,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
                 accessibilityRole="button"
                 accessibilityLabel={`Clear host filter: ${activeHost}`}
                 onPress={() => setHostFilter("all")}
+                onFocus={recordFocusEvent}
+                onBlur={recordBlurEvent}
                 style={({ pressed, hovered, focused }: WebPressableState) => [
                   styles.chipOn,
                   hovered && styles.hovered,
-                  focused && styles.focused,
+                  focused && !isFocusOutlineSuppressed() && styles.focused,
                   pressed && styles.pressed,
                 ]}
               >
@@ -1048,10 +930,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
                 accessibilityRole="button"
                 accessibilityLabel={`Clear backend filter: ${backendLabel(activeBackend)}`}
                 onPress={() => setBackendFilter("all")}
+                onFocus={recordFocusEvent}
+                onBlur={recordBlurEvent}
                 style={({ pressed, hovered, focused }: WebPressableState) => [
                   styles.chipOn,
                   hovered && styles.hovered,
-                  focused && styles.focused,
+                  focused && !isFocusOutlineSuppressed() && styles.focused,
                   pressed && styles.pressed,
                 ]}
               >
@@ -1069,10 +953,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
                   accessibilityRole="button"
                   accessibilityLabel={`Clear host filter: ${activeHost}`}
                   onPress={() => setHostFilter("all")}
+                  onFocus={recordFocusEvent}
+                  onBlur={recordBlurEvent}
                   style={({ pressed, hovered, focused }: WebPressableState) => [
                     styles.chipOn,
                     hovered && styles.hovered,
-                    focused && styles.focused,
+                    focused && !isFocusOutlineSuppressed() && styles.focused,
                     pressed && styles.pressed,
                   ]}
                 >
@@ -1087,10 +973,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
                   accessibilityRole="button"
                   accessibilityLabel={`Clear backend filter: ${backendLabel(activeBackend)}`}
                   onPress={() => setBackendFilter("all")}
+                  onFocus={recordFocusEvent}
+                  onBlur={recordBlurEvent}
                   style={({ pressed, hovered, focused }: WebPressableState) => [
                     styles.chipOn,
                     hovered && styles.hovered,
-                    focused && styles.focused,
+                    focused && !isFocusOutlineSuppressed() && styles.focused,
                     pressed && styles.pressed,
                   ]}
                 >
@@ -1125,46 +1013,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     </View>
   ) : null;
 
-  const footer = remoteBanners.length > 0 ? (
-    <View style={[styles.stack, { marginTop: sections.length > 0 ? SPACE.lg : 0 }]}>
-      {remoteBanners.map((banner) => (
-        <Banner
-          key={banner.machine}
-          tone={banner.tone}
-          title={banner.title}
-          styles={styles}
-          theme={theme}
-          action={
-            banner.canMapHost || banner.showCopySetup ? (
-              <View style={styles.wrap}>
-                {banner.canMapHost ? (
-                  <Button
-                    kind="secondary"
-                    label="Map to Paseo host"
-                    accessibilityLabel={`Map ${banner.machine} to Paseo host`}
-                    onPress={() => openMapHost(banner.machine)}
-                    styles={styles}
-                  />
-                ) : null}
-                {banner.showCopySetup ? (
-                  <Button
-                    kind="secondary"
-                    label="Copy setup command"
-                    accessibilityLabel={`Copy setup command for ${banner.machine}`}
-                    onPress={() => void copyText(PASEO_MUX_INSTALL_COMMAND)}
-                    styles={styles}
-                  />
-                ) : null}
-              </View>
-            ) : undefined
-          }
-        >
-          {banner.text}
-        </Banner>
-      ))}
-    </View>
-  ) : null;
-
   return (
     <View style={styles.screen}>
       {activeSort.by === "activity" ? <ActivityBucketClock onTick={setActivityTick} /> : null}
@@ -1177,7 +1025,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         ItemSeparatorComponent={SectionGap}
         ListHeaderComponent={header}
         ListEmptyComponent={emptyState}
-        ListFooterComponent={footer}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         refreshControl={
@@ -1195,6 +1042,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         skewMs={skew}
         companion={companion}
         remoteHosts={remoteHosts}
+        compact={compact}
         stale={stale}
         staleReason={staleReason}
         theme={theme}
@@ -1249,13 +1097,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         open={sheet?.kind === "sort"}
         sort={effectiveSort}
         onChange={setSort}
-        onClose={closeSheet}
-        theme={theme}
-        styles={styles}
-      />
-      <RemoteHostAliasSheet
-        machine={sheet?.kind === "map-host" ? sheet.machine : null}
-        remoteHosts={remoteHosts}
         onClose={closeSheet}
         theme={theme}
         styles={styles}

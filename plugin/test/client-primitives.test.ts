@@ -323,4 +323,59 @@ describe("Lucide Icon primitives (StatusGlyph, IconButton, SortDirectionIcon)", 
       expect.arrayContaining([styles.chipOn, styles.hovered, styles.focused]),
     );
   });
+
+  it("suppresses focus outline after pointer focus / modal dismissal on IconButton, Button, RowButton, and Chip while preserving keyboard :focus-visible", async () => {
+    const stylesPath = "../client/ui/styles.js";
+    const primitivesPath = "../client/ui/primitives.js";
+    const focusPath = "../client/ui/focus-visible.js";
+    const { useStyles } = (await import(stylesPath)) as {
+      useStyles: (theme: typeof THEME, compact: boolean) => Record<string, Record<string, unknown>>;
+    };
+    const { Button, Chip, IconButton, RowButton } = (await import(primitivesPath)) as {
+      Button: (props: Record<string, unknown>) => ElementNode;
+      Chip: (props: Record<string, unknown>) => ElementNode;
+      IconButton: (props: Record<string, unknown>) => ElementNode;
+      RowButton: (props: Record<string, unknown>) => ElementNode;
+    };
+    const { resetInputModalityForTests } = (await import(focusPath)) as {
+      resetInputModalityForTests: () => void;
+    };
+
+    const styles = useStyles(THEME, false);
+    type StyleFn = (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
+    type FocusFn = (event: unknown) => void;
+    type BlurFn = () => void;
+
+    const onFocusChange = vi.fn();
+    const controls = [
+      IconButton({ icon: "Ellipsis", label: "More for bash", onPress: vi.fn(), onFocusChange, styles }),
+      Button({ label: "Copy", onPress: vi.fn(), styles }),
+      RowButton({ label: "Terminal", accessibilityLabel: "Terminal", onPress: vi.fn(), styles }),
+      Chip({ label: "All", selected: false, onPress: vi.fn(), styles, theme: THEME }),
+    ];
+
+    try {
+      for (const el of controls) {
+        resetInputModalityForTests();
+        const styleFn = el.props!.style as StyleFn;
+        const onFocus = el.props!.onFocus as FocusFn;
+        const onBlur = el.props!.onBlur as BlurFn;
+
+        // Pointer focus (:focus-visible === false) suppresses the green outline ring.
+        onFocus({ target: { matches: () => false } });
+        expect(styleFn({ pressed: false, hovered: false, focused: true })).not.toContain(styles.focused);
+
+        // Keyboard focus (:focus-visible === true) restores the accessible outline ring.
+        onFocus({ target: { matches: () => true } });
+        expect(styleFn({ pressed: false, hovered: false, focused: true })).toContain(styles.focused);
+
+        onBlur();
+      }
+      expect(onFocusChange).toHaveBeenNthCalledWith(1, false);
+      expect(onFocusChange).toHaveBeenNthCalledWith(2, true);
+      expect(onFocusChange).toHaveBeenNthCalledWith(3, false);
+    } finally {
+      resetInputModalityForTests();
+    }
+  });
 });

@@ -26,6 +26,8 @@ export interface PaneCloseVerifyInput {
   liveIdentityError?: string | null;
   /** Live process instance ID of the pane's root shell (`liveProcess.shell_pid`), when readable. */
   liveShellInstanceId: string | null;
+  /** Remote host name when closing a remote pane via herdr-core / Rex (local OS start-time checks are skipped). */
+  remoteHost?: string | null;
 }
 
 function positivePid(value: number | null | undefined): number | null {
@@ -82,14 +84,19 @@ export function verifyPaneCloseIdentity(input: PaneCloseVerifyInput): PaneCloseV
     liveIdentity,
     liveIdentityError,
     liveShellInstanceId,
+    remoteHost,
   } = input;
 
+  const isRemote = nonEmpty(remoteHost) !== null;
   const procFgPid =
     liveProcess && !liveProcess.foreground_unknown ? positivePid(liveProcess.foreground_process_group_id) : null;
-  const identityPid = liveIdentity && !liveIdentity.remote ? positivePid(liveIdentity.pid) : null;
+  const identityPid =
+    liveIdentity && (isRemote ? liveIdentity.remote : !liveIdentity.remote) ? positivePid(liveIdentity.pid) : null;
   const livePid = procFgPid ?? identityPid;
   const liveInstanceId =
-    liveIdentity?.supported && !liveIdentity.remote ? nonEmpty(liveIdentity.instanceId) : null;
+    liveIdentity?.supported && (isRemote ? liveIdentity.remote : !liveIdentity.remote)
+      ? nonEmpty(liveIdentity.instanceId)
+      : null;
 
   const pidDisagreedBetweenReads = procFgPid !== null && identityPid !== null && procFgPid !== identityPid;
 
@@ -137,6 +144,18 @@ export function verifyPaneCloseIdentity(input: PaneCloseVerifyInput): PaneCloseV
     }
     if (liveProcess.foreground_unknown) {
       return { outcome: "unverified", reason: "Could not verify the foreground process in this pane." };
+    }
+    if (isRemote) {
+      if (expectedPid === null) {
+        return {
+          outcome: "unverified",
+          reason: "Missing baseline process PID for this remote pane; cannot verify whether the process was replaced.",
+        };
+      }
+      if (livePid === null) {
+        return { outcome: "unverified", reason: "Could not determine the live foreground process PID for this pane." };
+      }
+      return { outcome: "match", verifiedPid: livePid };
     }
     if (!expectedInstanceId) {
       return {
@@ -199,6 +218,18 @@ export function verifyPaneCloseIdentity(input: PaneCloseVerifyInput): PaneCloseV
     if (liveProcess.foreground_unknown) {
       return { outcome: "unverified", reason: "Could not verify the foreground process in this pane." };
     }
+    if (isRemote) {
+      if (expectedShellPid === null && expectedFgPid === null) {
+        return {
+          outcome: "unverified",
+          reason: "Missing baseline shell PID for this remote pane; cannot verify whether the shell was replaced.",
+        };
+      }
+      if (livePid === null) {
+        return { outcome: "unverified", reason: "Could not determine the live foreground process PID for this pane." };
+      }
+      return { outcome: "match", verifiedPid: livePid };
+    }
     if (!expectedShellId || !effectiveLiveShellId) {
       return { outcome: "unverified", reason: "Could not verify the root shell instance identity for this pane." };
     }
@@ -248,6 +279,18 @@ export function verifyPaneCloseIdentity(input: PaneCloseVerifyInput): PaneCloseV
   }
   if (liveProcess.foreground_unknown) {
     return { outcome: "unverified", reason: "Could not verify the foreground process in this pane." };
+  }
+  if (isRemote) {
+    if (expectedPid === null) {
+      return {
+        outcome: "unverified",
+        reason: "Missing baseline process PID for this remote pane; cannot verify whether the process was replaced.",
+      };
+    }
+    if (livePid === null) {
+      return { outcome: "unverified", reason: "Could not determine the live foreground process PID for this pane." };
+    }
+    return { outcome: "match", verifiedPid: livePid };
   }
   if (!expectedInstanceId) {
     return {

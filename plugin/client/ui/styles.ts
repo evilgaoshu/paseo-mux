@@ -483,6 +483,17 @@ export function useStyles(theme: Theme, compact: boolean) {
 
       // Sheets
       sheetSection: { gap: SPACE.sm },
+      sheetMetaRow: { flexDirection: "row" as const, alignItems: "center" as const, flexWrap: "wrap" as const, gap: 6 },
+      remoteCard: {
+        backgroundColor: c.surface1,
+        borderColor: c.border,
+        borderWidth: 1,
+        borderRadius: RADIUS.lg,
+        padding: SPACE.md,
+        gap: SPACE.md,
+      },
+      remoteCardHeader: { flexDirection: "row" as const, alignItems: "flex-start" as const, gap: SPACE.sm + 2 },
+      remoteCardBody: { flex: 1, minWidth: 0, gap: 4 },
       sortOption: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
@@ -503,9 +514,26 @@ export function useStyles(theme: Theme, compact: boolean) {
       actions: compact
         ? { flexDirection: "column" as const, flexWrap: "nowrap" as const, gap: SPACE.sm, alignItems: "stretch" as const }
         : { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: SPACE.sm, alignItems: "center" as const },
-      detail: { flexDirection: "row" as const, gap: SPACE.md, alignItems: "flex-start" as const },
-      detailLabel: { color: c.foregroundMuted, fontSize: 13, width: compact ? 96 : 120, flexShrink: 0 },
-      detailValue: { color: c.foreground, fontSize: 13, flex: 1, minWidth: 0 },
+      detailCard: {
+        backgroundColor: c.surface1,
+        borderColor: c.border,
+        borderWidth: 1,
+        borderRadius: RADIUS.lg,
+        overflow: "hidden" as const,
+      },
+      detail: {
+        flexDirection: "row" as const,
+        justifyContent: "space-between" as const,
+        gap: SPACE.md,
+        alignItems: "baseline" as const,
+        paddingHorizontal: SPACE.md,
+        paddingVertical: SPACE.sm + 1,
+      },
+      detailDivider: { borderTopColor: c.border, borderTopWidth: 1 },
+      detailLabel: { color: c.foregroundMuted, fontSize: 13, width: compact ? 96 : 112, flexShrink: 0 },
+      detailValue: { color: c.foreground, fontSize: 13, flex: 1, minWidth: 0, textAlign: "right" as const },
+      detailValueMono: { color: c.foreground, fontSize: 12, fontFamily: monoFontFamily(), flex: 1, minWidth: 0, textAlign: "right" as const },
+      detailValueNote: { color: c.foregroundMuted, fontSize: 12 },
       codeBox: { backgroundColor: c.surface2, borderColor: c.border, borderWidth: 1, borderRadius: RADIUS.md, padding: SPACE.sm, paddingLeft: SPACE.md, flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
 
       // Form fields (FolderField's shape included)

@@ -7,6 +7,7 @@ import type { BackendKind, PaneAgentStatus } from "../../shared/rpc.js";
 import { backendIconSvg, harnessBadgeSpec, statusFilterIconName, statusTone, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
 import type { OverviewGroupBy, SortDirection, StatusSectionBucket } from "../view.js";
 import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
+import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./focus-visible.js";
 
 export function Button({ label, onPress, styles, kind = "secondary", disabled, accessibilityLabel }: {
   label: string;
@@ -37,10 +38,12 @@ export function Button({ label, onPress, styles, kind = "secondary", disabled, a
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
+      onFocus={recordFocusEvent}
+      onBlur={recordBlurEvent}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         box,
         hovered && !disabled && styles.hovered,
-        focused && !disabled && styles.focused,
+        focused && !disabled && !isFocusOutlineSuppressed() && styles.focused,
         pressed && !disabled && styles.pressed,
         disabled && styles.disabled,
       ]}
@@ -63,11 +66,13 @@ export function RowButton({ label, accessibilityLabel, icon, on, warn, disabled,
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
+      onFocus={recordFocusEvent}
+      onBlur={recordBlurEvent}
       hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         box,
         hovered && !disabled && styles.hovered,
-        focused && !disabled && styles.focused,
+        focused && !disabled && !isFocusOutlineSuppressed() && styles.focused,
         pressed && !disabled && styles.pressed,
         disabled && styles.disabled,
       ]}
@@ -98,14 +103,20 @@ export function IconButton({ icon, label, onPress, styles, color, size = 16, dis
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={onPress}
-      onFocus={onFocusChange ? () => onFocusChange(true) : undefined}
-      onBlur={onFocusChange ? () => onFocusChange(false) : undefined}
+      onFocus={(event: unknown) => {
+        const pointerOnly = recordFocusEvent(event);
+        onFocusChange?.(!pointerOnly);
+      }}
+      onBlur={() => {
+        recordBlurEvent();
+        onFocusChange?.(false);
+      }}
       hitSlop={6}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         styles.iconButton,
         dimmed && !hovered && !focused && !pressed && !disabled && styles.iconButtonDimmed,
         hovered && !disabled && styles.surfaceHovered,
-        focused && !disabled && styles.focused,
+        focused && !disabled && !isFocusOutlineSuppressed() && styles.focused,
         pressed && !disabled && styles.iconButtonPressed,
         disabled && styles.disabled,
       ]}
@@ -143,11 +154,13 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
       accessibilityLabel={count === undefined ? label : `${label}, ${count}`}
       disabled={disabled}
       onPress={onPress}
+      onFocus={recordFocusEvent}
+      onBlur={recordBlurEvent}
       hitSlop={{ top: 7, bottom: 7, left: 2, right: 2 }}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         baseStyle,
         hovered && !disabled && (selected ? styles.hovered : styles.controlHovered),
-        focused && !disabled && styles.focused,
+        focused && !disabled && !isFocusOutlineSuppressed() && styles.focused,
         pressed && !disabled && styles.pressed,
         disabled && styles.disabled,
       ]}

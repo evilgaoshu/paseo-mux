@@ -726,16 +726,30 @@ describe("mux.pane.close", () => {
     fake.reply("pane.close", { type: "ok" });
   };
 
-  it("rejects remote panes cleanly without touching the backend", async () => {
-    replyCloseOk();
+  it("closes matching remote panes via the backend while rejecting mismatched local/remote IDs without touching pane.close", async () => {
+    fake.reply("pane.list", {
+      type: "pane_list",
+      panes: [
+        pane("p1", "tab1", "/first"),
+        { pane_id: "hc:box/t1", terminal_id: "hc:box/t1", workspace_id: "hc:box/ws:1", tab_id: "hc:box/tab:1", focused: false, cwd: "/remote", agent_status: "unknown", revision: 1 },
+      ],
+    });
+    fake.reply("pane.close", { type: "ok" });
     const { call } = setup();
-    await expect(
-      call(muxPaneCloseRpc, { terminalId: "hc:box/t1", paneId: "hc:box/t1", archiveChat: true }),
-    ).rejects.toThrow(/remote host box/i);
-    await expect(
-      call(muxPaneCloseRpc, { terminalId: "t-local", paneId: "rex:dev@host/block:b1" }),
-    ).rejects.toThrow(/remote host dev@host/i);
+
+    // Mixed local/remote terminalId vs paneId is refused immediately with status: "changed" and zero pane.close calls.
+    const mixed = muxPaneCloseRpc.output.parse(
+      await call(muxPaneCloseRpc, { terminalId: "t-local", paneId: "rex:dev@host/block:b1" }),
+    );
+    expect(mixed).toMatchObject({ closed: false, status: "changed", archived: [], archiveFailures: [] });
     expect(fake.requestsFor("pane.close")).toHaveLength(0);
+
+    // Matching remote herdr-core pane closes cleanly through backend pane.close.
+    const remoteRes = muxPaneCloseRpc.output.parse(
+      await call(muxPaneCloseRpc, { terminalId: "hc:box/t1", paneId: "hc:box/t1", archiveChat: false }),
+    );
+    expect(remoteRes).toEqual({ closed: true, archived: [], archiveFailures: [] });
+    expect(fake.requestsFor("pane.close").at(-1)?.params).toEqual({ pane_id: "hc:box/t1" });
   });
 
   it("closes the pane, clears finishedUnseen, and skips chat archival when archiveChat is false or omitted", async () => {

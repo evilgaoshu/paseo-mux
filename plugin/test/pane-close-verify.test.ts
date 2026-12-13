@@ -633,8 +633,16 @@ describe("mux.overview closeIdentity population", () => {
         shellPid: 400,
         shellInstanceId: "400@start",
       });
-      // Remote pane NEVER gets closeIdentity and NEVER probes local OS PIDs 900/901!
-      expect(byPane.get("hc:box/t9")?.closeIdentity).toBeUndefined();
+      // Remote pane gets baseline closeIdentity (PIDs only, null instanceIds) and NEVER probes local OS PIDs 900/901!
+      expect(byPane.get("hc:box/t9")?.closeIdentity).toEqual({
+        plain: false,
+        agentKind: "claude",
+        sessionRef: { kind: "id", value: "sess-1" },
+        pid: 901,
+        processInstanceId: null,
+        shellPid: 900,
+        shellInstanceId: null,
+      });
       expect(readIds).not.toContain(900);
       expect(readIds).not.toContain(901);
     } finally {
@@ -1170,5 +1178,193 @@ describe("mux.pane.close + real backend clients (TmuxClient, HerdrCoreClient, Re
     const legacyMismatch = await callClose({ terminalId: "t1", paneId: "p1", confirmUnverified: true }, paseo);
     expect(legacyMismatch).toMatchObject({ closed: false, status: "changed", archived: [], archiveFailures: [] });
     expect(closeCalls).toBe(1);
+  });
+
+  it("closes remote herdr-core & Rex panes with live verification (expectedPid), rejects changed/mismatched panes, supports confirmUnverified, and never probes local OS PIDs", async () => {
+    // Pure unit checks for remote verification
+    const remoteShellExpected: PaneCloseIdentity = {
+      plain: true,
+      agentKind: null,
+      sessionRef: null,
+      isShell: true,
+      program: "bash",
+      pid: 982,
+      processInstanceId: null,
+      shellPid: 982,
+      shellInstanceId: null,
+    };
+    const remoteShellProc: PaneProcessInfo = {
+      pane_id: "hc:lacc/t5",
+      shell_pid: 982,
+      foreground_process_group_id: 982,
+      tty: "/dev/pts/4",
+      foreground_processes: [{ pid: 982, name: "bash", argv0: "-bash", argv: ["-bash"] }],
+    };
+    const remoteIdentity: PaneProcessIdentityResult = {
+      type: "pane_process_identity",
+      supported: false,
+      remote: true,
+      host: "lacc",
+      pid: 982,
+      instanceId: null,
+      tty: "/dev/pts/4",
+      reason: "Remote backend does not expose a stable process start-time or instance identity",
+    };
+
+    expect(
+      verifyPaneCloseIdentity({
+        expected: remoteShellExpected,
+        agentListOk: true,
+        liveAgent: null,
+        liveProcess: remoteShellProc,
+        liveIdentity: remoteIdentity,
+        liveShellInstanceId: null,
+        remoteHost: "lacc",
+      }),
+    ).toEqual({ outcome: "match", verifiedPid: 982 });
+
+    // Foreground program started in remote shell -> changed (never bypassable)
+    expect(
+      verifyPaneCloseIdentity({
+        expected: remoteShellExpected,
+        agentListOk: true,
+        liveAgent: null,
+        liveProcess: {
+          ...remoteShellProc,
+          foreground_process_group_id: 999,
+          foreground_processes: [{ pid: 999, name: "vim", argv0: "vim", argv: ["vim"] }],
+        },
+        liveIdentity: { ...remoteIdentity, pid: 999 },
+        liveShellInstanceId: null,
+        remoteHost: "lacc",
+      }).outcome,
+    ).toBe("changed");
+
+    // Unknown foreground on remote shell -> unverified (prompts confirmUnverified)
+    expect(
+      verifyPaneCloseIdentity({
+        expected: remoteShellExpected,
+        agentListOk: true,
+        liveAgent: null,
+        liveProcess: { ...remoteShellProc, foreground_unknown: true, foreground_processes: [] },
+        liveIdentity: { ...remoteIdentity, pid: null },
+        liveShellInstanceId: null,
+        remoteHost: "lacc",
+      }).outcome,
+    ).toBe("unverified");
+
+    // Full RPC flow against fake backend for remote herdr-core pane: NEVER touches local readProcessInstanceId!
+    const readIds: number[] = [];
+    const closeCalls: Array<Record<string, unknown>> = [];
+    let liveFgPid: number | null = 982;
+    let liveFgUnknown = false;
+
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+    const stop = registerManagementRpcs(
+      {
+        handle: ((contract: { name: string }, handler: (input: unknown, ctx: unknown) => Promise<unknown>) => {
+          handlers.set(contract.name, handler);
+        }) as never,
+      },
+      {
+        readSettings: async () => ({ piEnabled: true }),
+        harnesses: [claudeAdapter],
+        companionStatus: async () => ({ state: "current" }),
+        paseoUsageGuard: async () => ({ configPath: "/tmp/c.json", usageEnabled: false, safe: true, warning: null }),
+        readProcessInstanceId: async (pid) => {
+          readIds.push(pid);
+          return `${pid}@local`;
+        },
+        backend: {
+          connect: async () => ({ version: "1.0.0" }),
+          request: mockBackendRequest(async (method, params) => {
+            if (method === "pane.list") {
+              return {
+                type: "pane_list",
+                panes: [
+                  {
+                    pane_id: "hc:lacc/t5",
+                    terminal_id: "hc:lacc/t5",
+                    workspace_id: "hc:lacc/ws:1",
+                    tab_id: "hc:lacc/tab:1",
+                    focused: false,
+                    cwd: "/root/repo/paseo-mux",
+                    agent_status: "unknown",
+                    revision: 1,
+                  },
+                ],
+              };
+            }
+            if (method === "pane.process_identity") {
+              return { ...remoteIdentity, pid: liveFgPid };
+            }
+            if (method === "agent.list") {
+              return { type: "agent_list", agents: [] };
+            }
+            if (method === "pane.process_info") {
+              return {
+                type: "pane_process_info",
+                process_info: {
+                  pane_id: "hc:lacc/t5",
+                  shell_pid: 982,
+                  foreground_process_group_id: liveFgPid,
+                  foreground_unknown: liveFgUnknown,
+                  tty: "/dev/pts/4",
+                  foreground_processes: liveFgUnknown ? [] : [{ pid: liveFgPid ?? 982, name: "bash", argv0: "-bash", argv: ["-bash"] }],
+                },
+              };
+            }
+            if (method === "pane.close") {
+              closeCalls.push((params as Record<string, unknown>) ?? {});
+              return { type: "ok" };
+            }
+            throw new BackendError("unknown_method", `unknown: ${method}`);
+          }),
+        },
+      },
+    );
+    cleanups.push(stop);
+
+    const callClose = async (input: unknown) =>
+      muxPaneCloseRpc.output.parse(
+        await handlers.get(muxPaneCloseRpc.name)!(input, {
+          paseo: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } },
+        }),
+      );
+
+    // 1. Live match -> closes with expected_pid: 982 and ZERO local OS PID reads.
+    const okRes = await callClose({
+      terminalId: "hc:lacc/t5",
+      paneId: "hc:lacc/t5",
+      archiveChat: false,
+      expected: remoteShellExpected,
+    });
+    expect(okRes).toEqual({ closed: true, archived: [], archiveFailures: [] });
+    expect(closeCalls).toEqual([{ pane_id: "hc:lacc/t5", expected_pid: 982 }]);
+    expect(readIds).toEqual([]);
+
+    // 2. Unverified foreground -> prompts unverified; confirmUnverified: true proceeds without expected_pid.
+    liveFgUnknown = true;
+    liveFgPid = null;
+    const unverifiedRes = await callClose({
+      terminalId: "hc:lacc/t5",
+      paneId: "hc:lacc/t5",
+      archiveChat: false,
+      expected: remoteShellExpected,
+    });
+    expect(unverifiedRes).toMatchObject({ closed: false, status: "unverified" });
+    expect(closeCalls).toHaveLength(1);
+
+    const forcedRes = await callClose({
+      terminalId: "hc:lacc/t5",
+      paneId: "hc:lacc/t5",
+      archiveChat: false,
+      expected: remoteShellExpected,
+      confirmUnverified: true,
+    });
+    expect(forcedRes).toEqual({ closed: true, archived: [], archiveFailures: [] });
+    expect(closeCalls).toHaveLength(2);
+    expect(closeCalls[1]).toEqual({ pane_id: "hc:lacc/t5" });
+    expect(readIds).toEqual([]);
   });
 });

@@ -519,7 +519,7 @@ export interface RowActions {
   openTerminal: boolean;
   /** Restart the agent in place; never offered for a remote `herdr-core` pane (its process is on the other machine). */
   restart: boolean;
-  /** Close the terminal pane on the local backend; never offered for remote panes (this daemon only closes local panes). */
+  /** Close the terminal pane via its backend (local or remote herdr-core / Rex). */
   closePane: boolean;
   /** Target Paseo host `serverId` when `openAgent` targets a matched remote `herdr-core` host; omitted otherwise. */
   serverId?: string;
@@ -586,7 +586,7 @@ export function rowActions(
   const hasCwd = Boolean(agent.cwd);
   const openTerminal = Boolean(canNavigate && agent.attach && (hasCwd || remote));
   const restart = remote ? false : agent.canRestart;
-  const closePane = !remote;
+  const closePane = true;
 
   if (!canNavigate) {
     return { openAgent: null, openTerminal, restart, closePane };
