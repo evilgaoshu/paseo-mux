@@ -5,7 +5,12 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "no
 import { promisify } from "node:util";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { ancestorConfinedToRoots, confinedRegularSessionPath, lexicallyInside } from "../../activity.js";
+import { createLogger, extractErrorCode } from "../../log.js";
+import { observability } from "../../observability.js";
 import type { HarnessHostContext } from "../types.js";
+
+const sessionRefLog = createLogger("session-ref");
+const LSOF_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
 
 const execFileAsync = promisify(execFile);
 const LSOF_PATH = "/usr/sbin/lsof";
@@ -187,12 +192,34 @@ export function parseLsofNameLines(stdout: string): string[] {
   return paths;
 }
 
+function classifyLsofError(err: unknown): { reason: "lsof_timeout" | "lsof_error"; errno: string } {
+  if (err && typeof err === "object") {
+    const rec = err as { killed?: unknown; signal?: unknown; code?: unknown };
+    if (rec.killed === true || rec.signal === "SIGTERM" || rec.code === "ETIMEDOUT") {
+      return { reason: "lsof_timeout", errno: rec.code === "ETIMEDOUT" ? "ETIMEDOUT" : "SIGTERM" };
+    }
+    if (typeof rec.code === "number" && Number.isSafeInteger(rec.code)) {
+      return { reason: "lsof_error", errno: `exit_${rec.code}` };
+    }
+  }
+  return { reason: "lsof_error", errno: extractErrorCode(err) };
+}
+
 async function listOpenFilesLinux(pid: number, procRoot: string): Promise<string[] | null> {
   const fdDir = join(procRoot, String(pid), "fd");
   let entries: string[];
   try {
     entries = await readdir(fdDir);
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      const errno = extractErrorCode(err);
+      sessionRefLog.debug(
+        "proc_fd_unreadable",
+        { adapter: "agy", pid, errno },
+        { key: `proc_fd:agy:${pid}:${errno}`, ...LSOF_LOG_RATE_LIMIT },
+      );
+    }
     return null;
   }
   const targets: string[] = [];
@@ -206,16 +233,31 @@ async function listOpenFilesLinux(pid: number, procRoot: string): Promise<string
   return targets;
 }
 
-async function execLsofDarwin(pid: number): Promise<string[] | null> {
+export type AgyLsofRunner = (pid: number) => Promise<{ stdout: string }>;
+
+const defaultAgyLsofRunner: AgyLsofRunner = (pid) =>
+  execFileAsync(LSOF_PATH, ["-nP", "-Fn", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: LSOF_TIMEOUT_MS,
+    maxBuffer: 2 * 1024 * 1024,
+    env: { ...process.env, LC_ALL: "C" },
+  });
+
+export async function execLsofDarwin(
+  pid: number,
+  runLsof: AgyLsofRunner = defaultAgyLsofRunner,
+): Promise<string[] | null> {
   try {
-    const { stdout } = await execFileAsync(LSOF_PATH, ["-nP", "-Fn", "-p", String(pid)], {
-      encoding: "utf8",
-      timeout: LSOF_TIMEOUT_MS,
-      maxBuffer: 2 * 1024 * 1024,
-      env: { ...process.env, LC_ALL: "C" },
-    });
+    const { stdout } = await runLsof(pid);
     return parseLsofNameLines(stdout);
-  } catch {
+  } catch (err) {
+    const { reason, errno } = classifyLsofError(err);
+    observability.recordSessionRefMiss(reason);
+    sessionRefLog.warn(
+      "lsof_failed",
+      { adapter: "agy", pid, reason, errno },
+      { key: `lsof:agy:${pid}:${reason}:${errno}`, ...LSOF_LOG_RATE_LIMIT },
+    );
     return null;
   }
 }

@@ -11,6 +11,7 @@ import { disablePaseoUsagePolling } from "./paseo-usage-guard.js";
 import { processInstanceId } from "./backend/process-instance.js";
 import { isDefaultBlockingSubprocessReaderDisabled } from "./backend/blocking-subprocess.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
+import { resolveDiagnosticsSessionRefLayer } from "./backend/session-ref.js";
 import { type AgentInfo, type IntegrationInfo, IntegrationListResultSchema, type PaneProcessInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import type { PaneBackendClient } from "./backend/composite.js";
 import { mergeIntegrations } from "./backend/composite-merge.js";
@@ -635,6 +636,9 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
         const proc = fetchedProcesses.get(agent.terminal_id) ?? cachedProcesses.get(agent.pane_id) ?? null;
         const sampledPid = sampleProcessPid(proc);
         const sampledTty = proc?.tty?.trim() || null;
+        const sessionRefLayer = agent.agent
+          ? resolveDiagnosticsSessionRefLayer(agent.pane_id, agent.agent_session)
+          : undefined;
         return {
           paneId: agent.pane_id,
           inputReady: mode === null ? null : mode === "companion",
@@ -645,6 +649,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
           plain: !agent.agent,
           ...(sampledPid !== null ? { pid: sampledPid } : {}),
           ...(sampledTty !== null ? { tty: sampledTty } : proc && proc.tty === null ? { tty: null } : {}),
+          ...(sessionRefLayer !== undefined ? { sessionRefLayer } : {}),
         };
       });
     } catch (error) {

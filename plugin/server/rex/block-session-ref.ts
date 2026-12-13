@@ -1,12 +1,16 @@
 import type { AgentSessionInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { extractSessionRefFromArgv, resolveLayeredSessionRef } from "../backend/session-ref.js";
 import type { RequestOptions } from "../backend/types.js";
+import { createLogger, extractErrorCode } from "../log.js";
 import { blockCallJsonResult } from "./block-call.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import { readRexSessionHook } from "./hooks.js";
 import { toRexPaneId } from "./ids.js";
 import type { RawRexBlock, RexBlockInspectState } from "./parse.js";
 import { extractResumeRecords } from "./parse-inspect.js";
+
+const log = createLogger("session-ref");
+const REX_SESSION_REF_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
 
 export interface RexSessionRefDeps {
   config: RexCoreConfig;
@@ -23,6 +27,7 @@ export function resolveLocalBlockSessionRef(
 ): Promise<AgentSessionInfo | null> {
   const fgProc = proc.foreground_processes[0];
   return resolveLayeredSessionRef({
+    paneId: toRexPaneId(block.id, block.host),
     agentKind,
     argvSourcePrefix: "rex",
     isLocal: !block.host,
@@ -48,6 +53,7 @@ export async function resolveBlockSessionRef(
   const paneId = toRexPaneId(block.id, block.host);
   const fgPid = fgProc?.pid ?? proc.foreground_process_group_id ?? null;
   return resolveLayeredSessionRef({
+    paneId,
     agentKind,
     argvSourcePrefix: "rex",
     isLocal: !block.host,
@@ -65,9 +71,20 @@ export async function resolveBlockSessionRef(
       const hostKey = block.host ?? "";
       if (resumeRes.status === "unsupported") {
         blocks.hostResumeUnsupported.add(hostKey);
+        log.debug(
+          "rex_resume_records",
+          { paneId, agent: agentKind, reason: "unsupported" },
+          { key: `rex_resume:${hostKey || "local"}:unsupported`, ...REX_SESSION_REF_LOG_RATE_LIMIT },
+        );
         return { kind: "absent" };
       }
       if (resumeRes.status === "failed") {
+        const backendErrorCode = extractErrorCode(resumeRes.error);
+        log.debug(
+          "rex_resume_records",
+          { paneId, agent: agentKind, reason: "failed", backendErrorCode },
+          { key: `rex_resume:${paneId}:failed:${backendErrorCode}`, ...REX_SESSION_REF_LOG_RATE_LIMIT },
+        );
         const prevFgPid = prevState?.proc.foreground_processes[0]?.pid ?? null;
         const nextFgPid = fgProc?.pid ?? null;
         if (prevState?.agentSession && prevState.agentKind === agentKind && prevFgPid !== null && nextFgPid === prevFgPid) {
@@ -100,6 +117,11 @@ export async function resolveBlockSessionRef(
       if (matches.length === 0) {
         if (fgPid !== null && (behavior.explicitResumeEvent || blocks.liveResumePidByBlock.get(paneId) === fgPid)) {
           if (behavior.explicitResumeEvent) blocks.liveResumePidByBlock.set(paneId, fgPid);
+          log.debug(
+            "rex_resume_records",
+            { paneId, agent: agentKind, reason: "cleared" },
+            { key: `rex_resume:${paneId}:cleared`, ...REX_SESSION_REF_LOG_RATE_LIMIT },
+          );
           return { kind: "cleared" };
         }
         return { kind: "absent" };
@@ -110,6 +132,11 @@ export async function resolveBlockSessionRef(
       for (let i = 1; i < pool.length; i++) {
         const other = pool[i]!.info;
         if (other.kind !== first.kind || other.value !== first.value) {
+          log.debug(
+            "rex_resume_records",
+            { paneId, agent: agentKind, reason: "ambiguous" },
+            { key: `rex_resume:${paneId}:ambiguous`, ...REX_SESSION_REF_LOG_RATE_LIMIT },
+          );
           return { kind: "ambiguous" };
         }
       }

@@ -373,13 +373,11 @@ export class TmuxSnapshotStore {
           return null;
         }),
       resolveLayeredSessionRef({
+        paneId: entry.nsPaneId,
         agentKind: detectedKind,
         argvSourcePrefix: "tmux",
         isLocal: true,
-        readHook: async (livePids) => {
-          const hookSession = await readTmuxSessionHook(raw.id, this.hookStore, livePids);
-          return hookSession && hookSession.agent === detectedKind ? hookSession : null;
-        },
+        readHook: (livePids) => readTmuxSessionHook(raw.id, this.hookStore, livePids, detectedKind),
         foregroundArgv: leaderProc?.argv,
         proc,
         pidContext: { home: this.hookStore.home, env: this.hookStore.env },

@@ -117,6 +117,7 @@ export async function readTmuxSessionHook(
   rawPaneId: string,
   opts: TmuxHookStoreOptions = {},
   livePids?: ReadonlySet<number> | null,
+  expectedAgent?: string | null,
 ): Promise<AgentSessionInfo | null> {
   const parsedPane = parseTmuxPaneId(rawPaneId);
   if (!parsedPane) return null;
@@ -127,6 +128,7 @@ export async function readTmuxSessionHook(
     idField: "paneId",
     expectedId: parsedPane,
     sourcePrefix: "tmux",
+    expectedAgent,
     validateValue: sanitizeStrictHookValue,
     livePids,
   });

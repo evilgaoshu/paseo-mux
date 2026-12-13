@@ -8,12 +8,16 @@ import { randomUUID } from "node:crypto";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
 import { monotonicNow } from "../../backend/ps-table-cache.js";
-import { createLogger } from "../../log.js";
+import { createLogger, extractErrorCode } from "../../log.js";
+import { observability } from "../../observability.js";
 import { InputValidationFreezeError, type ConfigureResult, type HarnessConfig, type HarnessModel, type InterruptResult, type PromptDelivery } from "../types.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
 import { COMPANION_SHA256 } from "./companion-hash.js";
 import { normalizePiSessionPath } from "./session-path.js";
+
+const sessionRefLog = createLogger("session-ref");
+const PI_SESSION_REF_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
 
 const log = createLogger("prompt");
 
@@ -137,28 +141,69 @@ export async function discoverPiSessionRef(
   let started: string;
   try {
     started = await deps.processIdentity(pid);
-  } catch {
+  } catch (err) {
+    const errno = extractErrorCode(err);
+    observability.recordSessionRefMiss("process_identity_error");
+    sessionRefLog.debug(
+      "pi_session_ref_miss",
+      { pid, reason: "process_identity_error", errno },
+      { key: `pi_miss:${pid}:process_identity_error:${errno}`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
+    );
     return null;
   }
   const handshakeStartedAt = (deps.now ?? monotonicNow)();
   const outcome = await call(pid, "inspect", { models: false }, signal, deps);
-  if (outcome.type !== "reply") return null;
-  const { reply } = outcome;
-  if (
-    reply.type !== "inspected" ||
-    reply.mode !== "tui" ||
-    reply.companionSha256 !== COMPANION_SHA256 ||
-    typeof reply.sessionFile !== "string"
-  ) {
+  if (outcome.type !== "reply") {
+    if (outcome.kind !== "no_socket") {
+      observability.recordSessionRefMiss("socket_unavailable");
+      sessionRefLog.debug(
+        "pi_session_ref_miss",
+        { pid, reason: "socket_unavailable", failureKind: outcome.kind },
+        { key: `pi_miss:${pid}:socket_unavailable:${outcome.kind}`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
+      );
+    }
     return null;
   }
+  const { reply } = outcome;
+  if (reply.companionSha256 !== COMPANION_SHA256) {
+    observability.recordSessionRefMiss("companion_sha_mismatch");
+    sessionRefLog.warn(
+      "pi_session_ref_miss",
+      { pid, reason: "companion_sha_mismatch" },
+      { key: `pi_miss:${pid}:companion_sha_mismatch`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
+    );
+    return null;
+  }
+  if (reply.type !== "inspected" || reply.mode !== "tui") {
+    observability.recordSessionRefMiss("non_tui_mode");
+    sessionRefLog.debug(
+      "pi_session_ref_miss",
+      { pid, reason: "non_tui_mode" },
+      { key: `pi_miss:${pid}:non_tui_mode`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
+    );
+    return null;
+  }
+  if (typeof reply.sessionFile !== "string") return null;
   const sessionFile = normalizePiSessionPath(reply.sessionFile);
   if (!sessionFile) return null;
   try {
     if ((await deps.processIdentity(pid, { fresh: true, startedAfter: handshakeStartedAt })) !== started) {
+      observability.recordSessionRefMiss("pid_mismatch");
+      sessionRefLog.warn(
+        "pi_session_ref_miss",
+        { pid, reason: "pid_mismatch" },
+        { key: `pi_miss:${pid}:pid_mismatch`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
+      );
       return null;
     }
-  } catch {
+  } catch (err) {
+    const errno = extractErrorCode(err);
+    observability.recordSessionRefMiss("process_identity_error");
+    sessionRefLog.debug(
+      "pi_session_ref_miss",
+      { pid, reason: "process_identity_error", errno },
+      { key: `pi_miss:${pid}:process_identity_error:${errno}`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
+    );
     return null;
   }
   return { kind: "path", value: sessionFile };

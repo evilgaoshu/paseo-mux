@@ -3,7 +3,12 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve } from "node:path";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { confinedRegularSessionPath } from "../../activity.js";
+import { createLogger, extractErrorCode } from "../../log.js";
 import { LruCache } from "../../lru.js";
+import { observability } from "../../observability.js";
+
+const sessionRefLog = createLogger("session-ref");
+const CLAUDE_PID_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
 
 const MAX_PROJECT_SCAN = 2048;
 /** Bound on remembered `(projects dir, session id) -> transcript path` scan hits. */
@@ -126,17 +131,64 @@ export async function readClaudePidSessionId(
 ): Promise<string | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   const filePath = join(claudeConfigDir(ctx), "sessions", `${pid}.json`);
-  try {
-    const stat = await lstat(filePath);
-    if (!stat.isFile() || stat.size > MAX_PID_SESSION_BYTES) return null;
-    const parsed = JSON.parse(await readFile(filePath, "utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const record = parsed as Record<string, unknown>;
-    if (record.pid !== pid || typeof record.sessionId !== "string") return null;
-    return isValidClaudeSessionId(record.sessionId) ? record.sessionId : null;
-  } catch {
+  const reject = (
+    reason: "unsafe_or_oversized" | "pid_mismatch" | "invalid_session_id" | "read_error",
+    errno?: string,
+  ): null => {
+    observability.recordSessionRefMiss(`claude_pid_${reason}`);
+    sessionRefLog.warn(
+      "claude_pid_session_rejected",
+      {
+        reason,
+        pid,
+        ...(errno ? { errno } : {}),
+      },
+      {
+        key: `claude_pid:${pid}:${reason}:${errno ?? ""}`,
+        ...CLAUDE_PID_LOG_RATE_LIMIT,
+      },
+    );
     return null;
+  };
+
+  let stat;
+  try {
+    stat = await lstat(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    return reject("read_error", extractErrorCode(err));
   }
+  if (!stat.isFile() || stat.size > MAX_PID_SESSION_BYTES) {
+    return reject("unsafe_or_oversized");
+  }
+
+  let text: string;
+  try {
+    text = await readFile(filePath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    return reject("read_error", extractErrorCode(err));
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    return reject("read_error", "invalid_json");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return reject("read_error", "invalid_json");
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.pid !== pid) {
+    return reject("pid_mismatch");
+  }
+  if (typeof record.sessionId !== "string" || !isValidClaudeSessionId(record.sessionId)) {
+    return reject("invalid_session_id");
+  }
+  return record.sessionId;
 }
 
 /**
