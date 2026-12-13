@@ -35,13 +35,19 @@ export interface MuxChat {
 }
 
 /** Every unarchived Paseo chat owned by one of the registered harness providers. */
-export async function muxChats(paseo: PaseoApi, harnesses: readonly HarnessAdapter[]): Promise<MuxChat[]> {
+export async function muxChats(
+  paseo: PaseoApi,
+  harnesses: readonly HarnessAdapter[],
+  options?: { signal?: AbortSignal },
+): Promise<MuxChat[]> {
   // Keyed by agent id: a list whose order shifts between pages can return one chat twice; the newest copy wins.
   const chats = new Map<string, MuxChat>();
   const byProvider = new Map(harnesses.map((adapter) => [`mux-${adapter.id}`, adapter]));
   let cursor: string | undefined;
   for (let page = 0; page < 50; page++) {
+    if (options?.signal?.aborted) break;
     const result = await paseo.agents.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+    if (options?.signal?.aborted) break;
     for (const { agent } of result.entries) {
       const adapter = byProvider.get(agent.provider);
       const persistence = adapter && !agent.archivedAt ? decodePluginPersistence(agent.persistence) : null;
@@ -90,7 +96,9 @@ export async function paneProcesses(
   agents: ReadonlyMap<string, AgentInfo>,
   resolver: AdapterResolver,
   read: BackendRequestFn,
+  options?: { signal?: AbortSignal },
 ): Promise<PaneProcesses> {
+  if (options?.signal?.aborted) return new Map();
   const panes = new Map<string, AgentInfo>();
   for (const chat of chats) {
     const agent = agents.get(chat.terminalId);
@@ -102,9 +110,13 @@ export async function paneProcesses(
       panes.set(chat.terminalId, agent);
     }
   }
+  const reqOptions = options?.signal ? { signal: options.signal } : undefined;
   return new Map(await Promise.all([...panes].map(async ([terminalId, agent]): Promise<[string, PaneProcessInfo | null]> => {
     try {
-      const { process_info: info } = PaneProcessInfoResultSchema.parse(await read("pane.process_info", { pane_id: agent.pane_id, cached: true }));
+      const raw = reqOptions
+        ? await read("pane.process_info", { pane_id: agent.pane_id, cached: true }, reqOptions)
+        : await read("pane.process_info", { pane_id: agent.pane_id, cached: true });
+      const { process_info: info } = PaneProcessInfoResultSchema.parse(raw);
       // An alias answer (the backend resolved a moved pane id) is not evidence about this terminal.
       return [terminalId, info.pane_id === agent.pane_id ? info : null];
     } catch {

@@ -136,7 +136,7 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
     const listFn = paseo.agents.list.bind(paseo.agents);
     const [liveAgents, chats] = await Promise.all([
       deps.listAgents(reqSignal, candidate.terminalId).catch(() => []),
-      muxChats({ agents: { list: listFn } } as never, resolver.all ?? [adapter]).catch(() => []),
+      muxChats({ agents: { list: listFn } } as never, resolver.all ?? [adapter], { signal: reqSignal }).catch(() => []),
     ]);
     if (isClosed() || reqSignal.aborted) return null;
     if (!knownArchived && chats.some((chat) => chat.agentId === candidate.agentId)) {
@@ -146,7 +146,8 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
       const liveMap = new Map(
         liveAgents.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]),
       );
-      const processes = await paneProcesses(chats, liveMap, resolver, deps.request).catch(() => undefined);
+      const processes = await paneProcesses(chats, liveMap, resolver, deps.request, { signal: reqSignal }).catch(() => undefined);
+      if (isClosed() || reqSignal.aborted) return null;
       const hasOtherOwner = chats.some(
         (chat) =>
           chat.terminalId === candidate.terminalId &&
