@@ -57,11 +57,13 @@ export interface MuxNotifier {
    */
   observePane(input: NotifyPaneInput): boolean;
   /**
-   * Prune baselines for panes that have disappeared on healthy backends/reachable remote groups,
-   * mirroring `FinishedUnseenStore.prune` so backend outages do not wipe baselines.
+   * Prune baselines for panes that have disappeared on healthy backends/reachable remote groups
+   * (mirroring `FinishedUnseenStore.prune` so backend outages do not wipe baselines) and mark those
+   * healthy, non-stale scopes as baselined so panes first appearing `blocked` later at runtime can
+   * trigger a confirmed approval notification.
    */
   prune(liveAgents: Iterable<LivePaneIdentity>, healthyBackends: ReadonlySet<BackendKind> | "all"): void;
-  /** Clear all per-pane baselines so re-enabling background notifications establishes fresh baselines without retroactive firing. */
+  /** Clear all per-pane baselines and baselined scope state so re-enabling notifications establishes fresh baselines without retroactive firing. */
   reset(): void;
 }
 
@@ -69,10 +71,17 @@ interface NotifierBaseline {
   sessionRef: AgentSessionRef | null;
   agentKind: string | null;
   status: AgentStatus;
+  /**
+   * True when a pane was first observed already `blocked` inside an already-baselined scope and
+   * requires a second consecutive `blocked` sample before sending one approval notification.
+   */
+  pendingBlockedConfirm: boolean;
   stateChangeSeq: number | null;
   observedAt: number | null;
   paseoAgentId: string | null;
 }
+
+const ALL_LOCAL_BACKENDS: readonly BackendKind[] = ["herdr-core", "rex", "tmux"];
 
 function finiteOrNull(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -182,33 +191,70 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
   const isViewing = options.isViewing;
   const isHandledByHost = options.isHandledByHost;
   const baselines = new Map<string, NotifierBaseline>();
+  const baselinedLocalBackends = new Set<BackendKind>();
+  let baselinedAllLocal = false;
+  const baselinedRemoteGroups = new Set<string>();
+  const staleLocalSincePrune = new Set<BackendKind>();
+  let sawAnyStaleLocalSincePrune = false;
+  const staleRemoteSincePrune = new Set<string>();
+
+  const isScopeBaselined = (terminalId: string): boolean => {
+    const group = remoteGroupOf(terminalId);
+    if (group !== null) return baselinedRemoteGroups.has(group);
+    const backend = backendKindOfTerminalId(terminalId);
+    if (backend !== undefined) return baselinedLocalBackends.has(backend);
+    return baselinedAllLocal;
+  };
 
   const observePane = (input: NotifyPaneInput): boolean => {
-    if (input.plain || !input.terminalId || input.stale) return false;
+    if (input.plain || !input.terminalId) return false;
+    if (input.stale) {
+      const group = remoteGroupOf(input.terminalId);
+      if (group !== null) {
+        staleRemoteSincePrune.add(group);
+      } else {
+        sawAnyStaleLocalSincePrune = true;
+        const backend = backendKindOfTerminalId(input.terminalId);
+        if (backend !== undefined) staleLocalSincePrune.add(backend);
+      }
+      return false;
+    }
     const { terminalId, sessionRef, status } = input;
     const agentKind = input.agentKind || null;
     const stateChangeSeq = finiteOrNull(input.stateChangeSeq);
     const observedAt = finiteOrNull(input.observedAt);
     const prev = baselines.get(terminalId);
 
-    const fresh = (): NotifierBaseline => ({
+    const fresh = (pendingBlockedConfirm = false): NotifierBaseline => ({
       sessionRef,
       agentKind,
       status,
+      pendingBlockedConfirm,
       stateChangeSeq,
       observedAt,
       paseoAgentId: input.paseoAgentId ?? null,
     });
 
-    // Startup suppression: first sight establishes baseline only and never notifies.
+    // First sight of this terminal:
+    // - Before its scope has completed an initial healthy baseline sample (startup, backend recovery,
+    //   first remote host connect, or after `reset()`), establish baseline only and never notify.
+    // - Once its scope is baselined, a newly appearing pane first seen `blocked` arms a one-time
+    //   confirmation so two consecutive `blocked` samples send one approval notification.
     if (!prev) {
-      baselines.set(terminalId, fresh());
+      const effectiveAgentId = input.paseoAgentId ?? null;
+      const shouldConfirmBlocked =
+        status === "blocked" &&
+        isScopeBaselined(terminalId) &&
+        input.notificationsEnabled &&
+        !isViewing?.(terminalId, effectiveAgentId) &&
+        !isHandledByHost?.(terminalId, "blocked", effectiveAgentId);
+      baselines.set(terminalId, fresh(shouldConfirmBlocked));
       return false;
     }
 
     // Session or agent-kind switch: reset baseline without emitting a stale transition.
     if ((prev.sessionRef !== null && !sameRef(prev.sessionRef, sessionRef)) || kindsDiffer(prev.agentKind, agentKind)) {
-      baselines.set(terminalId, fresh());
+      baselines.set(terminalId, fresh(false));
       return false;
     }
 
@@ -223,17 +269,22 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
     }
 
     const effectiveAgentId = input.paseoAgentId !== undefined ? input.paseoAgentId : prev.paseoAgentId;
+    // `unknown` never proves a state change: preserve the last definite status (and any pending
+    // confirmation) while still advancing sequence/metadata fields.
+    const nextStatus: AgentStatus = status === "unknown" ? prev.status : status;
+    const nextPendingBlockedConfirm = status === "unknown" ? prev.pendingBlockedConfirm : false;
     const next: NotifierBaseline = {
       sessionRef,
       agentKind: agentKind ?? prev.agentKind,
-      status,
+      status: nextStatus,
+      pendingBlockedConfirm: nextPendingBlockedConfirm,
       stateChangeSeq: stateChangeSeq ?? prev.stateChangeSeq,
       observedAt: observedAt ?? prev.observedAt,
       paseoAgentId: effectiveAgentId,
     };
 
     let kind: MuxNotificationKind | null = null;
-    if (prev.status !== "blocked" && status === "blocked") {
+    if (status === "blocked" && (prev.status !== "blocked" || prev.pendingBlockedConfirm)) {
       kind = "blocked";
     } else if (input.newlyFinishedUnseen && (status === "idle" || status === "done")) {
       kind = "finished";
@@ -264,12 +315,29 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
   ): void => {
     const allLiveTerminals = new Set<string>();
     const liveRemoteGroups = new Set<string>();
+    const staleLocalBackends = new Set<BackendKind>(staleLocalSincePrune);
+    const staleRemoteGroups = new Set<string>(staleRemoteSincePrune);
+    let anyStaleLocal = sawAnyStaleLocalSincePrune;
+
+    staleLocalSincePrune.clear();
+    staleRemoteSincePrune.clear();
+    sawAnyStaleLocalSincePrune = false;
+
     for (const agent of liveAgents) {
       if (!agent.terminalId) continue;
       allLiveTerminals.add(agent.terminalId);
       const group = remoteGroupOf(agent.terminalId);
-      if (group) liveRemoteGroups.add(group);
+      if (group) {
+        liveRemoteGroups.add(group);
+        if (agent.stale) staleRemoteGroups.add(group);
+      } else if (agent.stale) {
+        anyStaleLocal = true;
+        const backend = backendKindOfTerminalId(agent.terminalId);
+        if (backend !== undefined) staleLocalBackends.add(backend);
+      }
     }
+    const isBackendHealthy = (backend: BackendKind | undefined): boolean =>
+      healthyBackends === "all" || (backend !== undefined && healthyBackends.has(backend));
     const mayPrune = (terminalId: string): boolean => {
       if (healthyBackends !== "all") {
         const backend = backendKindOfTerminalId(terminalId);
@@ -283,10 +351,38 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
         baselines.delete(terminalId);
       }
     }
+    if (healthyBackends === "all") {
+      for (const backend of ALL_LOCAL_BACKENDS) {
+        if (!staleLocalBackends.has(backend)) {
+          baselinedLocalBackends.add(backend);
+        }
+      }
+      if (!anyStaleLocal) {
+        baselinedAllLocal = true;
+      }
+    } else {
+      for (const backend of healthyBackends) {
+        if (!staleLocalBackends.has(backend)) {
+          baselinedLocalBackends.add(backend);
+        }
+      }
+    }
+    for (const group of liveRemoteGroups) {
+      if (staleRemoteGroups.has(group)) continue;
+      if (isBackendHealthy(backendKindOfTerminalId(group))) {
+        baselinedRemoteGroups.add(group);
+      }
+    }
   };
 
   const reset = (): void => {
     baselines.clear();
+    baselinedLocalBackends.clear();
+    baselinedAllLocal = false;
+    baselinedRemoteGroups.clear();
+    staleLocalSincePrune.clear();
+    sawAnyStaleLocalSincePrune = false;
+    staleRemoteSincePrune.clear();
   };
 
   return { observePane, prune, reset };

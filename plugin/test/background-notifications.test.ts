@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginNotificationSendInput, PluginNotifications } from "@getpaseo/plugin/server";
 import type { PaneBackendClient } from "../server/backend/composite.js";
-import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
+import type { AgentInfo, AgentStatus, PaneInfo } from "../server/backend/protocol.js";
 import type { ApprovalsEnabled } from "../server/approvals.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { persistenceOf } from "../server/binding.js";
@@ -139,6 +139,12 @@ function makePersistedChatPaseo(chats: Array<{ id: string; terminalId: string; s
 
 interface HarnessOptions {
   initialAgents?: AgentInfo[];
+  initialExtraPanes?: PaneInfo[];
+  backendMode?: "auto" | "herdr-core" | "rex" | "tmux";
+  initialTmuxAgents?: AgentInfo[];
+  initialTmuxDown?: boolean;
+  initialRexAgents?: AgentInfo[];
+  initialRexDown?: boolean;
   notificationsEnabled?: boolean;
   withNotifications?: boolean;
   statePollMs?: number;
@@ -151,11 +157,104 @@ interface HarnessOptions {
   onAgentList?: () => Promise<AgentInfo[]>;
 }
 
+function makeFakeBackendClient(opts: {
+  getAgents: () => Promise<AgentInfo[]> | AgentInfo[];
+  getExtraPanes?: () => PaneInfo[];
+  isDown: () => boolean;
+  version: string;
+  onMethod?: (method: string) => void;
+  onPing?: () => void;
+}): PaneBackendClient {
+  return {
+    ping: async () => {
+      opts.onPing?.();
+      if (opts.isDown()) throw new Error("backend down");
+      const list = await opts.getAgents();
+      return { type: "pong", version: opts.version, protocol: 1, capabilities: { herdrCoreVersion: opts.version, terminals: list.length } };
+    },
+    integrationList: async () => ({ type: "integration_list", integrations: [] }),
+    subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    request: mockBackendRequest(async (method: string) => {
+      opts.onMethod?.(method);
+      if (opts.isDown()) throw new Error("backend down");
+      const list = await opts.getAgents();
+      if (method === "workspace.list") {
+        const wsIds = [...new Set(list.map((a) => a.workspace_id))];
+        return {
+          type: "workspace_list",
+          workspaces: wsIds.map((id, index) => ({
+            workspace_id: id,
+            number: index + 1,
+            label: `ws-${index + 1}`,
+            focused: index === 0,
+            agent_status: list.find((a) => a.workspace_id === id)?.agent_status ?? "idle",
+          })),
+        };
+      }
+      if (method === "tab.list") {
+        const tabMap = new Map<string, AgentInfo>();
+        for (const a of list) {
+          if (!tabMap.has(a.tab_id)) tabMap.set(a.tab_id, a);
+        }
+        return {
+          type: "tab_list",
+          tabs: [...tabMap.values()].map((a, index) => ({
+            tab_id: a.tab_id,
+            workspace_id: a.workspace_id,
+            number: index + 1,
+            label: `tab-${index + 1}`,
+            focused: index === 0,
+            agent_status: a.agent_status,
+          })),
+        };
+      }
+      if (method === "pane.list") {
+        const agentPanes: PaneInfo[] = list.map((a) => ({
+          pane_id: a.pane_id,
+          terminal_id: a.terminal_id,
+          workspace_id: a.workspace_id,
+          tab_id: a.tab_id,
+          focused: a.focused,
+          cwd: a.cwd,
+          agent: a.agent,
+          title: a.title,
+          agent_status: a.agent_status,
+          state_labels: a.state_labels,
+          tokens: a.tokens,
+          agent_session: a.agent_session,
+          revision: a.revision,
+          ...(a.stale ? { stale: true } : {}),
+        }));
+        return {
+          type: "pane_list",
+          panes: [...agentPanes, ...(opts.getExtraPanes?.() ?? [])],
+        };
+      }
+      if (method === "agent.list") {
+        return { type: "agent_list", agents: list };
+      }
+      if (method === "pane.process_info") {
+        return { type: "pane_process_info", process_info: { pane_id: "hc:p1", foreground_processes: [] } };
+      }
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "hc:p1", text: "" } };
+      }
+      throw new Error(`unexpected method ${method}`);
+    }),
+  };
+}
+
 function createTestHarness(opts: HarnessOptions = {}) {
   let clock = 1_000_000;
   let agents = opts.initialAgents ?? [makeAgent()];
+  let extraPanes = opts.initialExtraPanes ?? [];
+  let tmuxAgents = opts.initialTmuxAgents ?? [];
+  let tmuxDown = opts.initialTmuxDown ?? false;
+  let rexAgents = opts.initialRexAgents ?? [];
+  let rexDown = opts.initialRexDown ?? false;
   let notificationsEnabled = opts.notificationsEnabled ?? true;
   let backendDown = false;
+  const backendMode = opts.backendMode ?? "herdr-core";
 
   const methodCounts: Record<string, number> = {};
   let pingCalls = 0;
@@ -176,78 +275,34 @@ function createTestHarness(opts: HarnessOptions = {}) {
           }),
         };
 
-  const hcClient: PaneBackendClient = {
-    ping: async () => {
+  const hcClient = makeFakeBackendClient({
+    getAgents: () => (opts.onAgentList ? opts.onAgentList() : agents),
+    getExtraPanes: () => extraPanes,
+    isDown: () => backendDown,
+    version: "0.3.0",
+    onMethod: bump,
+    onPing: () => {
       pingCalls += 1;
-      if (backendDown) throw new Error("backend down");
-      return { type: "pong", version: "0.3.0", protocol: 1, capabilities: { herdrCoreVersion: "0.3.0", terminals: agents.length } };
     },
-    integrationList: async () => ({ type: "integration_list", integrations: [] }),
-    subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
-    request: mockBackendRequest(async (method: string) => {
-      bump(method);
-      if (backendDown) throw new Error("backend down");
-      if (method === "workspace.list") {
-        const wsIds = [...new Set(agents.map((a) => a.workspace_id))];
-        return {
-          type: "workspace_list",
-          workspaces: wsIds.map((id, index) => ({
-            workspace_id: id,
-            number: index + 1,
-            label: `ws-${index + 1}`,
-            focused: index === 0,
-            agent_status: agents.find((a) => a.workspace_id === id)?.agent_status ?? "idle",
-          })),
-        };
-      }
-      if (method === "tab.list") {
-        const tabMap = new Map<string, AgentInfo>();
-        for (const a of agents) {
-          if (!tabMap.has(a.tab_id)) tabMap.set(a.tab_id, a);
-        }
-        return {
-          type: "tab_list",
-          tabs: [...tabMap.values()].map((a, index) => ({
-            tab_id: a.tab_id,
-            workspace_id: a.workspace_id,
-            number: index + 1,
-            label: `tab-${index + 1}`,
-            focused: index === 0,
-            agent_status: a.agent_status,
-          })),
-        };
-      }
-      if (method === "pane.list") {
-        return {
-          type: "pane_list",
-          panes: agents.map((a) => ({
-            pane_id: a.pane_id,
-            terminal_id: a.terminal_id,
-            workspace_id: a.workspace_id,
-            tab_id: a.tab_id,
-            focused: a.focused,
-            cwd: a.cwd,
-            agent: a.agent,
-            title: a.title,
-            agent_status: a.agent_status,
-            agent_session: a.agent_session,
-            revision: a.revision,
-          })),
-        };
-      }
-      if (method === "agent.list") {
-        const list = opts.onAgentList ? await opts.onAgentList() : agents;
-        return { type: "agent_list", agents: list };
-      }
-      if (method === "pane.process_info") {
-        return { type: "pane_process_info", process_info: { pane_id: "hc:p1", foreground_processes: [] } };
-      }
-      if (method === "pane.read") {
-        return { type: "pane_read", read: { pane_id: "hc:p1", text: "" } };
-      }
-      throw new Error(`unexpected method ${method}`);
-    }),
-  };
+  });
+
+  const tmuxClient =
+    opts.initialTmuxAgents !== undefined || opts.initialTmuxDown !== undefined
+      ? makeFakeBackendClient({
+          getAgents: () => tmuxAgents,
+          isDown: () => tmuxDown,
+          version: "3.4.0",
+        })
+      : undefined;
+
+  const rexClient =
+    opts.initialRexAgents !== undefined || opts.initialRexDown !== undefined
+      ? makeFakeBackendClient({
+          getAgents: () => rexAgents,
+          isDown: () => rexDown,
+          version: "0.1.0",
+        })
+      : undefined;
 
   type AnyHandler = (input: unknown, ctx: unknown) => unknown;
   const handlers = new Map<string, AnyHandler>();
@@ -257,11 +312,13 @@ function createTestHarness(opts: HarnessOptions = {}) {
       opts.readSettingsOverride ??
       (async () => ({
         piEnabled: true,
-        backendMode: "herdr-core",
+        backendMode,
         notificationsEnabled,
       })),
     herdrCoreClient: hcClient,
     findHerdrCore: async () => null,
+    ...(tmuxClient ? { tmuxClient, findTmux: async () => "/usr/bin/tmux" } : {}),
+    ...(rexClient ? { rexClient, findRex: async () => "/usr/bin/rex" } : {}),
     harnesses,
     notifications,
     openSessions: opts.openSessions,
@@ -343,6 +400,21 @@ function createTestHarness(opts: HarnessOptions = {}) {
     },
     setAgents: (next: AgentInfo[]) => {
       agents = next;
+    },
+    setExtraPanes: (next: PaneInfo[]) => {
+      extraPanes = next;
+    },
+    setTmuxAgents: (next: AgentInfo[]) => {
+      tmuxAgents = next;
+    },
+    setTmuxDown: (down: boolean) => {
+      tmuxDown = down;
+    },
+    setRexAgents: (next: AgentInfo[]) => {
+      rexAgents = next;
+    },
+    setRexDown: (down: boolean) => {
+      rexDown = down;
     },
     setNotificationsEnabled: (enabled: boolean) => {
       notificationsEnabled = enabled;
@@ -445,6 +517,9 @@ describe("Background low-frequency sampling and notification dedup", () => {
     await flushMicrotasks();
     expect(disabled.counts()["agent.list"]).toBe(1);
     expect(disabled.sent).toHaveLength(0);
+    // Additional background ticks while still blocked must keep 0 notifications.
+    await disabled.advance(DEFAULT_BACKGROUND_STATE_POLL_MS * 2);
+    expect(disabled.sent).toHaveLength(0);
 
     // Case B: live ON -> OFF immediately stops sampling; OFF -> ON resumes without retroactively firing for transitions during OFF.
     const live = createTestHarness({
@@ -467,11 +542,14 @@ describe("Background low-frequency sampling and notification dedup", () => {
     expect(live.counts()).toEqual({ ping: 0 });
     expect(live.sent).toHaveLength(0);
 
-    // Toggle back ON while agent is STILL blocked -> baseline was reset when disabled, so NO retroactive notification!
+    // Toggle back ON while agent is STILL blocked -> baseline AND baselined scopes were reset when disabled,
+    // so neither the initial poll nor subsequent background ticks retroactively fire!
     live.setNotificationsEnabled(true);
     live.triggerSettingsChange();
     await flushMicrotasks();
     expect(live.counts()["agent.list"]).toBe(1);
+    expect(live.sent).toHaveLength(0);
+    await live.advance(DEFAULT_BACKGROUND_STATE_POLL_MS * 2);
     expect(live.sent).toHaveLength(0);
 
     // A NEW transition after re-enabling fires normally.
@@ -938,6 +1016,398 @@ describe("Background low-frequency sampling and notification dedup", () => {
     await h.advance(300_000);
     expect(h.counts()).toEqual({ ping: 0 });
     expect(h.sent).toHaveLength(0);
+  });
+
+  it("10. confirms a brand-new blocked pane in an already-baselined scope (0 panes or plain-only startup) on 2nd background sample (30s/60s/90s) and cancels if it leaves blocked", async () => {
+    vi.useFakeTimers();
+
+    // Part A: backend starts with 0 panes -> scope is baselined at t=0s.
+    const emptyStart = createTestHarness({ initialAgents: [] });
+    stops.push(emptyStart.stop);
+    await flushMicrotasks();
+    expect(emptyStart.sent).toHaveLength(0);
+
+    // Brand-new pane appears already blocked before 30s tick.
+    emptyStart.setAgents([makeAgent({ terminal_id: "hc:t-new", agent_status: "blocked", state_change_seq: 1 })]);
+    await emptyStart.advance(DEFAULT_BACKGROUND_STATE_POLL_MS); // 30s: 1st sight -> pending confirmation
+    expect(emptyStart.sent).toHaveLength(0);
+
+    await emptyStart.advance(DEFAULT_BACKGROUND_STATE_POLL_MS); // 60s: 2nd consecutive blocked -> fires once
+    expect(emptyStart.sent).toHaveLength(1);
+    expect(emptyStart.sent[0]!.key).toBe("mux:blocked:hc:t-new");
+
+    await emptyStart.advance(DEFAULT_BACKGROUND_STATE_POLL_MS); // 90s: 3rd consecutive blocked -> no repeat
+    expect(emptyStart.sent).toHaveLength(1);
+
+    // Part B: plain-only startup + pre-existing blocked pane vs transient new blocked pane.
+    const plainAndTransient = createTestHarness({
+      initialAgents: [makeAgent({ terminal_id: "hc:t-pre-blocked", agent_status: "blocked", state_change_seq: 1 })],
+      initialExtraPanes: [
+        {
+          pane_id: "hc:p-shell",
+          terminal_id: "hc:t-shell",
+          workspace_id: "hc:ws:1",
+          tab_id: "hc:tab:1:1",
+          focused: false,
+          cwd: "/tmp",
+          agent: null,
+          title: "zsh",
+          agent_status: "idle",
+          state_labels: {},
+          tokens: {},
+          agent_session: null,
+          revision: 1,
+        },
+      ],
+    });
+    stops.push(plainAndTransient.stop);
+    await flushMicrotasks();
+    expect(plainAndTransient.sent).toHaveLength(0);
+
+    // Pre-existing blocked stays quiet; brand-new transient pane appears blocked at 30s -> pending confirmation.
+    plainAndTransient.setAgents([
+      makeAgent({ terminal_id: "hc:t-pre-blocked", agent_status: "blocked", state_change_seq: 1 }),
+      makeAgent({ terminal_id: "hc:t-transient", agent_status: "blocked", state_change_seq: 1 }),
+    ]);
+    await plainAndTransient.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(plainAndTransient.sent).toHaveLength(0);
+
+    // Transient pane transitions to working before 60s tick -> pending confirmation cancelled (0 notifications).
+    plainAndTransient.setAgents([
+      makeAgent({ terminal_id: "hc:t-pre-blocked", agent_status: "blocked", state_change_seq: 1 }),
+      makeAgent({ terminal_id: "hc:t-transient", agent_status: "working", state_change_seq: 2 }),
+    ]);
+    await plainAndTransient.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(plainAndTransient.sent).toHaveLength(0);
+
+    // Genuine working -> blocked at 90s fires 1 time (pre-existing blocked still 0).
+    plainAndTransient.setAgents([
+      makeAgent({ terminal_id: "hc:t-pre-blocked", agent_status: "blocked", state_change_seq: 1 }),
+      makeAgent({ terminal_id: "hc:t-transient", agent_status: "blocked", state_change_seq: 3 }),
+    ]);
+    await plainAndTransient.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(plainAndTransient.sent).toHaveLength(1);
+    expect(plainAndTransient.sent[0]!.key).toBe("mux:blocked:hc:t-transient");
+  });
+
+  it("11. suppresses unknown flaps in background loop (working->blocked->unknown->blocked sends 1; ->working->blocked sends 2; pending->unknown->blocked confirms once)", async () => {
+    vi.useFakeTimers();
+    const h = createTestHarness({
+      initialAgents: [makeAgent({ terminal_id: "hc:t1", agent_status: "working", state_change_seq: 1 })],
+    });
+    stops.push(h.stop);
+    await flushMicrotasks();
+    expect(h.sent).toHaveLength(0);
+
+    // 30s: working -> blocked (#1)
+    h.setAgents([makeAgent({ terminal_id: "hc:t1", agent_status: "blocked", state_change_seq: 2 })]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(1);
+
+    // 60s: blocked -> unknown
+    h.setAgents([makeAgent({ terminal_id: "hc:t1", agent_status: "unknown", state_change_seq: 3 })]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(1);
+
+    // 90s: unknown -> blocked (must NOT double-fire)
+    h.setAgents([makeAgent({ terminal_id: "hc:t1", agent_status: "blocked", state_change_seq: 4 })]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(1);
+
+    // 120s -> 150s -> 180s: blocked -> unknown -> working -> blocked (#2)
+    h.setAgents([makeAgent({ terminal_id: "hc:t1", agent_status: "unknown", state_change_seq: 5 })]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    h.setAgents([makeAgent({ terminal_id: "hc:t1", agent_status: "working", state_change_seq: 6 })]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    h.setAgents([makeAgent({ terminal_id: "hc:t1", agent_status: "blocked", state_change_seq: 7 })]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(2);
+
+    // New pane in baselined scope: blocked (pending) -> unknown -> blocked confirms once and does not repeat.
+    h.setAgents([
+      makeAgent({ terminal_id: "hc:t1", agent_status: "blocked", state_change_seq: 7 }),
+      makeAgent({ terminal_id: "hc:t-new-unk", agent_status: "blocked", state_change_seq: 1 }),
+    ]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(2);
+
+    h.setAgents([
+      makeAgent({ terminal_id: "hc:t1", agent_status: "blocked", state_change_seq: 7 }),
+      makeAgent({ terminal_id: "hc:t-new-unk", agent_status: "unknown", state_change_seq: 2 }),
+    ]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(2);
+
+    h.setAgents([
+      makeAgent({ terminal_id: "hc:t1", agent_status: "blocked", state_change_seq: 7 }),
+      makeAgent({ terminal_id: "hc:t-new-unk", agent_status: "blocked", state_change_seq: 3 }),
+    ]);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(3);
+    expect(h.sent[2]!.key).toBe("mux:blocked:hc:t-new-unk");
+
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(3);
+  });
+
+  it("12. baselines newly reachable remote hosts (hc and rex) and secondary backends (tmux) without startup noise, then confirms later brand-new blocked panes", async () => {
+    vi.useFakeTimers();
+    const h = createTestHarness({
+      backendMode: "auto",
+      healthCacheTtlMs: 0,
+      initialAgents: [makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 })],
+      initialTmuxAgents: [],
+      initialTmuxDown: true,
+      initialRexAgents: [],
+      initialRexDown: false,
+    });
+    stops.push(h.stop);
+
+    // Startup: local herdr-core and local rex are healthy; tmux is down; no remote hosts reachable yet.
+    await flushMicrotasks();
+    expect(h.sent).toHaveLength(0);
+
+    // Tick 1 (30s): remote hc host, remote rex host, and secondary tmux backend become reachable with pre-existing blocked panes.
+    const hcRemotePre = makeAgent({
+      terminal_id: "hc:remote-a/t1",
+      pane_id: "hc:remote-a/p1",
+      workspace_id: "hc:remote-a/ws:1",
+      tab_id: "hc:remote-a/tab:1:1",
+      agent_status: "blocked",
+      state_change_seq: 1,
+    });
+    const rexRemotePre = makeAgent({
+      terminal_id: "rex:host-b/block:b1",
+      pane_id: "rex:host-b/block:b1",
+      workspace_id: "rex:host-b/ws:1",
+      tab_id: "rex:host-b/tab:1:1",
+      agent_status: "blocked",
+      state_change_seq: 1,
+    });
+    const tmuxPre = makeAgent({
+      terminal_id: "tmux:%1",
+      pane_id: "tmux:%1",
+      workspace_id: "tmux:$1",
+      tab_id: "tmux:@1",
+      agent_status: "blocked",
+      state_change_seq: 1,
+    });
+
+    h.setAgents([makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 }), hcRemotePre]);
+    h.setRexAgents([rexRemotePre]);
+    h.setTmuxAgents([tmuxPre]);
+    h.setTmuxDown(false);
+
+    // Across 3 ticks while pre-existing panes remain blocked -> 0 notifications!
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(h.sent).toHaveLength(0);
+
+    // Brand-new blocked panes added later in each now-baselined scope confirm on 2nd consecutive sample.
+    const hcRemoteNew = makeAgent({
+      terminal_id: "hc:remote-a/t2",
+      pane_id: "hc:remote-a/p2",
+      workspace_id: "hc:remote-a/ws:1",
+      tab_id: "hc:remote-a/tab:1:1",
+      agent_status: "blocked",
+      state_change_seq: 1,
+    });
+    const rexRemoteNew = makeAgent({
+      terminal_id: "rex:host-b/block:b2",
+      pane_id: "rex:host-b/block:b2",
+      workspace_id: "rex:host-b/ws:1",
+      tab_id: "rex:host-b/tab:1:1",
+      agent_status: "blocked",
+      state_change_seq: 1,
+    });
+    const tmuxNew = makeAgent({
+      terminal_id: "tmux:%2",
+      pane_id: "tmux:%2",
+      workspace_id: "tmux:$1",
+      tab_id: "tmux:@1",
+      agent_status: "blocked",
+      state_change_seq: 1,
+    });
+
+    h.setAgents([makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 }), hcRemotePre, hcRemoteNew]);
+    h.setRexAgents([rexRemotePre, rexRemoteNew]);
+    h.setTmuxAgents([tmuxPre, tmuxNew]);
+
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS); // 1st sight -> pending confirmation
+    expect(h.sent).toHaveLength(0);
+
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS); // 2nd consecutive blocked -> fires 1 each
+    expect(h.sent.map((n) => n.key).sort()).toEqual([
+      "mux:blocked:hc:remote-a/t2",
+      "mux:blocked:rex:host-b/block:b2",
+      "mux:blocked:tmux:%2",
+    ]);
+
+    await h.advance(DEFAULT_BACKGROUND_STATE_POLL_MS); // 3rd -> no repeat
+    expect(h.sent).toHaveLength(3);
+  });
+
+  it("13. defers baselining for stale initial remote cache and suppresses runtime-new blocked panes covered by host sessions", async () => {
+    vi.useFakeTimers();
+
+    // Part A: stale: true on initial remote sample defers baselining until fresh sample arrives.
+    const staleHost = createTestHarness({
+      initialAgents: [
+        makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 }),
+        makeAgent({
+          terminal_id: "hc:warm/t1",
+          pane_id: "hc:warm/p1",
+          workspace_id: "hc:warm/ws:1",
+          tab_id: "hc:warm/tab:1:1",
+          agent_status: "blocked",
+          state_change_seq: 1,
+          stale: true,
+        }),
+      ],
+    });
+    stops.push(staleHost.stop);
+    await flushMicrotasks();
+    expect(staleHost.sent).toHaveLength(0);
+
+    // Next ticks bring fresh blocked remote panes -> treated as startup-suppressed (0 notifications across multiple ticks).
+    staleHost.setAgents([
+      makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 }),
+      makeAgent({
+        terminal_id: "hc:warm/t1",
+        pane_id: "hc:warm/p1",
+        workspace_id: "hc:warm/ws:1",
+        tab_id: "hc:warm/tab:1:1",
+        agent_status: "blocked",
+        state_change_seq: 2,
+      }),
+    ]);
+    await staleHost.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    await staleHost.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    await staleHost.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(staleHost.sent).toHaveLength(0);
+
+    // Later brand-new blocked pane on the now-baselined warm remote host confirms on 2nd sample.
+    staleHost.setAgents([
+      makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 }),
+      makeAgent({
+        terminal_id: "hc:warm/t1",
+        pane_id: "hc:warm/p1",
+        workspace_id: "hc:warm/ws:1",
+        tab_id: "hc:warm/tab:1:1",
+        agent_status: "blocked",
+        state_change_seq: 2,
+      }),
+      makeAgent({
+        terminal_id: "hc:warm/t2",
+        pane_id: "hc:warm/p2",
+        workspace_id: "hc:warm/ws:1",
+        tab_id: "hc:warm/tab:1:1",
+        agent_status: "blocked",
+        state_change_seq: 1,
+      }),
+    ]);
+    await staleHost.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(staleHost.sent).toHaveLength(0);
+    await staleHost.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(staleHost.sent).toHaveLength(1);
+    expect(staleHost.sent[0]!.key).toBe("mux:blocked:hc:warm/t2");
+
+    // Part B: runtime-new blocked pane covered by host session (isHandledByHost: true) does not retroactively fire when session closes.
+    const openSessions = new OpenSessions();
+    const hosted = createTestHarness({
+      initialAgents: [],
+      openSessions,
+    });
+    stops.push(hosted.stop);
+    await flushMicrotasks();
+    expect(hosted.sent).toHaveLength(0);
+
+    const activeSession = makeFakeSession({
+      terminalId: "hc:t-hosted",
+      paseoAgentId: "pa-hosted",
+      outcome: "active",
+      connected: true,
+      approvalsEnabled: "on",
+    });
+    openSessions.add(activeSession);
+    hosted.setAgents([makeAgent({ terminal_id: "hc:t-hosted", agent_status: "blocked", state_change_seq: 1 })]);
+    await hosted.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(hosted.sent).toHaveLength(0);
+
+    // Session closes while pane stays blocked -> must NOT retroactively fire on subsequent ticks.
+    openSessions.delete(activeSession);
+    await hosted.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    await hosted.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(hosted.sent).toHaveLength(0);
+
+    // Part C: stale plain-only initial snapshot (agents: [], panes: [{ stale: true }]) must NOT prematurely baseline scope.
+    const stalePlainPane: PaneInfo = {
+      pane_id: "hc:warm-plain/p0",
+      terminal_id: "hc:warm-plain/t0",
+      workspace_id: "hc:warm-plain/ws:1",
+      tab_id: "hc:warm-plain/tab:1:1",
+      focused: false,
+      cwd: "/srv/warm",
+      agent: null,
+      title: "zsh",
+      agent_status: "unknown",
+      state_labels: {},
+      tokens: {},
+      agent_session: null,
+      revision: 1,
+      stale: true,
+    };
+    const stalePlain = createTestHarness({
+      initialAgents: [makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 })],
+      initialExtraPanes: [stalePlainPane],
+    });
+    stops.push(stalePlain.stop);
+    await flushMicrotasks();
+    expect(stalePlain.sent).toHaveLength(0);
+
+    // Fresh listing arrives with pre-existing blocked agent on that remote host -> startup-suppressed (0 notifications).
+    stalePlain.setExtraPanes([]);
+    stalePlain.setAgents([
+      makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 }),
+      makeAgent({
+        terminal_id: "hc:warm-plain/t1",
+        pane_id: "hc:warm-plain/p1",
+        workspace_id: "hc:warm-plain/ws:1",
+        tab_id: "hc:warm-plain/tab:1:1",
+        agent_status: "blocked",
+        state_change_seq: 1,
+      }),
+    ]);
+    await stalePlain.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    await stalePlain.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    await stalePlain.advance(DEFAULT_BACKGROUND_STATE_POLL_MS);
+    expect(stalePlain.sent).toHaveLength(0);
+
+    // Also verify overview (`mergePlainPanes`) preserves stale plain pane flag and defers baselining cleanly.
+    const stalePlainOverview = createTestHarness({
+      initialAgents: [makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 })],
+      initialExtraPanes: [stalePlainPane],
+    });
+    stops.push(stalePlainOverview.stop);
+    await flushMicrotasks();
+    await stalePlainOverview.overview();
+    expect(stalePlainOverview.sent).toHaveLength(0);
+    stalePlainOverview.setExtraPanes([]);
+    stalePlainOverview.setAgents([
+      makeAgent({ terminal_id: "hc:t-local", agent_status: "working", state_change_seq: 1 }),
+      makeAgent({
+        terminal_id: "hc:warm-plain/t1",
+        pane_id: "hc:warm-plain/p1",
+        workspace_id: "hc:warm-plain/ws:1",
+        tab_id: "hc:warm-plain/tab:1:1",
+        agent_status: "blocked",
+        state_change_seq: 1,
+      }),
+    ]);
+    await stalePlainOverview.advance(5_000);
+    await stalePlainOverview.advance(5_000);
+    expect(stalePlainOverview.sent).toHaveLength(0);
   });
 
   it("OpenSessions.activeForTerminal and activeAgentIdForTerminal filter aborted, readonly, disconnected, empty, and missing-id sessions", () => {

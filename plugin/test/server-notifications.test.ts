@@ -444,9 +444,369 @@ describe("MuxNotifier", () => {
 
     // Now prune gone local herdr-core pane on healthy backend
     notifier.prune([], new Set(["herdr-core"]));
-    // Reappearing as blocked is treated as first sight (startup suppressed)
+    // Reappearing as blocked in an already-baselined scope awaits a second consecutive sample before notifying
     expect(notifier.observePane(baseInput({ terminalId: "hc:local-1", status: "blocked" }))).toBe(false);
     expect(sent).toHaveLength(2);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:local-1", status: "blocked" }))).toBe(true);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.key).toBe("mux:blocked:hc:local-1");
+    expect(notifier.observePane(baseInput({ terminalId: "hc:local-1", status: "blocked" }))).toBe(false);
+    expect(sent).toHaveLength(3);
+  });
+
+  it("suppresses pre-existing blocked panes at startup across multiple subsequent polls", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+
+    const preExisting = [
+      baseInput({ terminalId: "hc:t-start", status: "blocked", stateChangeSeq: 1 }),
+      baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked", stateChangeSeq: 1 }),
+      baseInput({ terminalId: "hc:lab/t1", paneId: "hc:lab/p1", status: "blocked", stateChangeSeq: 1 }),
+      baseInput({ terminalId: "rex:srv1/block:b1", paneId: "rex:srv1/block:b1", status: "blocked", stateChangeSeq: 1 }),
+    ];
+
+    for (const item of preExisting) {
+      expect(notifier.observePane(item)).toBe(false);
+    }
+    notifier.prune(
+      preExisting.map((item) => ({ terminalId: item.terminalId, sessionRef: item.sessionRef })),
+      "all",
+    );
+
+    // Subsequent polls while still blocked must never fire.
+    for (let poll = 2; poll <= 4; poll += 1) {
+      for (const item of preExisting) {
+        expect(notifier.observePane({ ...item, stateChangeSeq: poll, observedAt: poll * 1_000 })).toBe(false);
+      }
+      notifier.prune(
+        preExisting.map((item) => ({ terminalId: item.terminalId, sessionRef: item.sessionRef })),
+        "all",
+      );
+    }
+    expect(sent).toHaveLength(0);
+  });
+
+  it("confirms a brand-new blocked pane in an already-baselined scope (including empty/plain-only startup) on the 2nd sample without repeating", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+
+    // Empty local herdr-core startup: prune establishes baseline for herdr-core even with 0 panes.
+    notifier.prune([], new Set(["herdr-core"]));
+
+    // Brand-new pane first seen blocked -> arms confirmation (false), confirms on 2nd (true), no repeat on 3rd (false).
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-new", status: "blocked", stateChangeSeq: 1 }))).toBe(false);
+    expect(sent).toHaveLength(0);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-new", status: "blocked", stateChangeSeq: 1 }))).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.key).toBe("mux:blocked:hc:t-new");
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-new", status: "blocked", stateChangeSeq: 1 }))).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    // Plain-only startup on tmux: prune establishes baseline for tmux.
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%0", paneId: "tmux:%0", plain: true, status: "idle" }))).toBe(false);
+    notifier.prune([{ terminalId: "tmux:%0", sessionRef: null, plain: true }], new Set(["tmux"]));
+
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked" }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked" }))).toBe(false);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.key).toBe("mux:blocked:tmux:%1");
+  });
+
+  it("cancels pending confirmation when a newly appearing blocked pane transitions to working or idle before 2nd sample, then fires on a later genuine transition", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+    notifier.prune([], new Set(["herdr-core"]));
+
+    // Pane A: blocked (1st) -> working (cancels pending confirm) -> later working -> blocked fires once.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-a", status: "blocked", stateChangeSeq: 1 }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-a", status: "working", stateChangeSeq: 2 }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-a", status: "working", stateChangeSeq: 2 }))).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-a", status: "blocked", stateChangeSeq: 3 }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-a", status: "blocked", stateChangeSeq: 3 }))).toBe(false);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.key).toBe("mux:blocked:hc:t-a");
+
+    // Pane B: blocked (1st) -> idle (cancels pending confirm) -> later idle -> blocked fires once.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-b", status: "blocked", stateChangeSeq: 1 }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-b", status: "idle", stateChangeSeq: 2 }))).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-b", status: "blocked", stateChangeSeq: 3 }))).toBe(true);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.key).toBe("mux:blocked:hc:t-b");
+  });
+
+  it("preserves last definite status across unknown samples while advancing seq/metadata, and re-notifies only after unknown -> working -> blocked", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+
+    // working -> blocked fires #1
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "working", stateChangeSeq: 1, observedAt: 100, paseoAgentId: "pa-old" }),
+      ),
+    ).toBe(false);
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "blocked", stateChangeSeq: 2, observedAt: 200, paseoAgentId: "pa-old" }),
+      ),
+    ).toBe(true);
+    expect(sent).toHaveLength(1);
+
+    // unknown advances seq/observedAt/paseoAgentId while preserving status = "blocked"
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "unknown", stateChangeSeq: 5, observedAt: 500, paseoAgentId: "pa-updated" }),
+      ),
+    ).toBe(false);
+
+    // Out-of-order working snapshot with seq 4 < 5 must be ignored (proving seq/observedAt advanced on unknown)
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "working", stateChangeSeq: 4, observedAt: 400, paseoAgentId: undefined }),
+      ),
+    ).toBe(false);
+
+    // Returning to blocked does NOT double-fire (still 1)
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "blocked", stateChangeSeq: 6, observedAt: 600, paseoAgentId: undefined }),
+      ),
+    ).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    // unknown -> working -> blocked fires #2 and preserves updated paseoAgentId metadata
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "unknown", stateChangeSeq: 7, observedAt: 700, paseoAgentId: undefined }),
+      ),
+    ).toBe(false);
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "working", stateChangeSeq: 8, observedAt: 800, paseoAgentId: undefined }),
+      ),
+    ).toBe(false);
+    expect(
+      notifier.observePane(
+        baseInput({ terminalId: "hc:t-unk", status: "blocked", stateChangeSeq: 9, observedAt: 900, paseoAgentId: undefined }),
+      ),
+    ).toBe(true);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.open).toEqual({ type: "agent", agentId: "pa-updated" });
+  });
+
+  it("baselines newly reachable remote hosts (hc and rex) and secondary backends without startup noise, then confirms later new blocked panes", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+
+    // Local herdr-core starts healthy and baselined; tmux, rex, and remote groups have not been seen yet.
+    notifier.prune([], new Set(["herdr-core"]));
+
+    // Remote hc host, remote rex host, and secondary tmux backend become reachable with pre-existing blocked panes.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:lab/t1", paneId: "hc:lab/p1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "rex:srv1/block:b1", paneId: "rex:srv1/block:b1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked" }))).toBe(false);
+    const liveInitial = [
+      { terminalId: "hc:lab/t1", sessionRef: { kind: "id" as const, value: "sess-1" } },
+      { terminalId: "rex:srv1/block:b1", sessionRef: { kind: "id" as const, value: "sess-1" } },
+      { terminalId: "tmux:%1", sessionRef: { kind: "id" as const, value: "sess-1" } },
+    ];
+    notifier.prune(liveInitial, new Set(["herdr-core", "rex", "tmux"]));
+
+    // Subsequent polls while those pre-existing panes remain blocked -> 0 notifications.
+    for (let i = 0; i < 2; i += 1) {
+      expect(notifier.observePane(baseInput({ terminalId: "hc:lab/t1", paneId: "hc:lab/p1", status: "blocked" }))).toBe(false);
+      expect(notifier.observePane(baseInput({ terminalId: "rex:srv1/block:b1", paneId: "rex:srv1/block:b1", status: "blocked" }))).toBe(false);
+      expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked" }))).toBe(false);
+    }
+    expect(sent).toHaveLength(0);
+
+    // Brand-new panes added later in each now-baselined scope confirm on 2nd consecutive blocked sample.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:lab/t2", paneId: "hc:lab/p2", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "rex:srv1/block:b2", paneId: "rex:srv1/block:b2", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%2", paneId: "tmux:%2", status: "blocked" }))).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    expect(notifier.observePane(baseInput({ terminalId: "hc:lab/t2", paneId: "hc:lab/p2", status: "blocked" }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "rex:srv1/block:b2", paneId: "rex:srv1/block:b2", status: "blocked" }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%2", paneId: "tmux:%2", status: "blocked" }))).toBe(true);
+    expect(sent.map((n) => n.key)).toEqual([
+      "mux:blocked:hc:lab/t2",
+      "mux:blocked:rex:srv1/block:b2",
+      "mux:blocked:tmux:%2",
+    ]);
+
+    // 3rd sample does not repeat, and a brand-new UNSEEN remote host (hc:other) is still startup-suppressed.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:lab/t2", paneId: "hc:lab/p2", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:other/t1", paneId: "hc:other/p1", status: "blocked" }))).toBe(false);
+    notifier.prune(
+      [...liveInitial, { terminalId: "hc:other/t1", sessionRef: { kind: "id" as const, value: "sess-1" } }],
+      new Set(["herdr-core", "rex", "tmux"]),
+    );
+    expect(notifier.observePane(baseInput({ terminalId: "hc:other/t1", paneId: "hc:other/p1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:other/t1", paneId: "hc:other/p1", status: "blocked" }))).toBe(false);
+    expect(sent).toHaveLength(3);
+  });
+
+  it("clears baselined scopes on reset() so panes staying blocked after reset never confirm", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+
+    notifier.observePane(baseInput({ terminalId: "hc:t1", status: "working" }));
+    notifier.observePane(baseInput({ terminalId: "hc:lab/t1", paneId: "hc:lab/p1", status: "working" }));
+    notifier.prune(
+      [
+        { terminalId: "hc:t1", sessionRef: { kind: "id", value: "sess-1" } },
+        { terminalId: "hc:lab/t1", sessionRef: { kind: "id", value: "sess-1" } },
+      ],
+      "all",
+    );
+
+    notifier.reset();
+
+    // First poll after reset re-establishes baselines; subsequent polls while still blocked must NOT fire.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:lab/t1", paneId: "hc:lab/p1", status: "blocked" }))).toBe(false);
+    notifier.prune(
+      [
+        { terminalId: "hc:t1", sessionRef: { kind: "id", value: "sess-1" } },
+        { terminalId: "hc:lab/t1", sessionRef: { kind: "id", value: "sess-1" } },
+      ],
+      "all",
+    );
+
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:lab/t1", paneId: "hc:lab/p1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t1", status: "blocked" }))).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("defers scope baselining when initial sample is stale so subsequent fresh blocked panes are startup-suppressed", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+
+    // Initial warm-expired remote sample arrives stale: must not baseline hc:warm or tmux.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:warm/t1", paneId: "hc:warm/p1", status: "blocked", stale: true }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked", stale: true }))).toBe(false);
+    notifier.prune(
+      [
+        { terminalId: "hc:warm/t1", sessionRef: { kind: "id", value: "sess-1" }, stale: true },
+        { terminalId: "tmux:%1", sessionRef: { kind: "id", value: "sess-1" }, stale: true },
+      ],
+      new Set(["herdr-core", "tmux"]),
+    );
+
+    // Next poll brings fresh data: pre-existing blocked panes establish baseline only (0 notifications even across multiple polls).
+    expect(notifier.observePane(baseInput({ terminalId: "hc:warm/t1", paneId: "hc:warm/p1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:warm/t2", paneId: "hc:warm/p2", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked" }))).toBe(false);
+    notifier.prune(
+      [
+        { terminalId: "hc:warm/t1", sessionRef: { kind: "id", value: "sess-1" } },
+        { terminalId: "hc:warm/t2", sessionRef: { kind: "id", value: "sess-1" } },
+        { terminalId: "tmux:%1", sessionRef: { kind: "id", value: "sess-1" } },
+      ],
+      new Set(["herdr-core", "tmux"]),
+    );
+
+    expect(notifier.observePane(baseInput({ terminalId: "hc:warm/t1", paneId: "hc:warm/p1", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:warm/t2", paneId: "hc:warm/p2", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%1", paneId: "tmux:%1", status: "blocked" }))).toBe(false);
+    expect(sent).toHaveLength(0);
+
+    // After fresh baselining, a later brand-new blocked pane in hc:warm or tmux DOES confirm on 2nd sample.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:warm/t3", paneId: "hc:warm/p3", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:warm/t3", paneId: "hc:warm/p3", status: "blocked" }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%2", paneId: "tmux:%2", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%2", paneId: "tmux:%2", status: "blocked" }))).toBe(true);
+    expect(sent.map((n) => n.key)).toEqual(["mux:blocked:hc:warm/t3", "mux:blocked:tmux:%2"]);
+  });
+
+  it("does not arm pending blocked confirmation when first sight is suppressed by notificationsEnabled, isViewing, or isHandledByHost", () => {
+    const { sent, send } = makeSender();
+    let viewing = false;
+    let hostHandled = false;
+    const notifier = createMuxNotifier({
+      send,
+      isViewing: () => viewing,
+      isHandledByHost: () => hostHandled,
+    });
+    notifier.prune([], new Set(["herdr-core"]));
+
+    // 1. Appears blocked while notificationsEnabled: false -> re-enabling does not retroactively fire.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-disabled", status: "blocked", notificationsEnabled: false }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-disabled", status: "blocked", notificationsEnabled: true }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-disabled", status: "blocked", notificationsEnabled: true }))).toBe(false);
+
+    // 2. Appears blocked while isViewing: true -> leaving view does not retroactively fire.
+    viewing = true;
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-viewed", status: "blocked" }))).toBe(false);
+    viewing = false;
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-viewed", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-viewed", status: "blocked" }))).toBe(false);
+
+    // 3. Appears blocked while isHandledByHost: true -> closing host session does not retroactively fire.
+    hostHandled = true;
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-host", status: "blocked" }))).toBe(false);
+    hostHandled = false;
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-host", status: "blocked" }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-host", status: "blocked" }))).toBe(false);
+
+    expect(sent).toHaveLength(0);
+  });
+
+  it("confirms blocked (pending) -> unknown -> blocked once, and fires immediately on unknown (first sight) -> blocked", () => {
+    const { sent, send } = makeSender();
+    const notifier = createMuxNotifier({ send });
+    notifier.prune([], new Set(["herdr-core"]));
+
+    // blocked (pending confirm) -> unknown -> blocked confirms once and does not repeat.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-pending-unk", status: "blocked", stateChangeSeq: 1 }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-pending-unk", status: "unknown", stateChangeSeq: 2 }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-pending-unk", status: "blocked", stateChangeSeq: 3 }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-pending-unk", status: "blocked", stateChangeSeq: 4 }))).toBe(false);
+
+    // unknown (first sight) -> blocked fires immediately on transition (in both unbaselined and baselined scopes).
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%9", paneId: "tmux:%9", status: "unknown", stateChangeSeq: 1 }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%9", paneId: "tmux:%9", status: "blocked", stateChangeSeq: 2 }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "tmux:%9", paneId: "tmux:%9", status: "blocked", stateChangeSeq: 3 }))).toBe(false);
+
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-first-unk", status: "unknown", stateChangeSeq: 1 }))).toBe(false);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-first-unk", status: "blocked", stateChangeSeq: 2 }))).toBe(true);
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-first-unk", status: "blocked", stateChangeSeq: 3 }))).toBe(false);
+
+    // Lazy sessionRef adoption (`null -> ref`) while pending confirmation still confirms on the 2nd consecutive blocked sample.
+    expect(notifier.observePane(baseInput({ terminalId: "hc:t-lazy-pending", sessionRef: null, status: "blocked", stateChangeSeq: 1 }))).toBe(false);
+    expect(
+      notifier.observePane(
+        baseInput({
+          terminalId: "hc:t-lazy-pending",
+          sessionRef: { kind: "id", value: "adopted-pending" },
+          status: "blocked",
+          stateChangeSeq: 2,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      notifier.observePane(
+        baseInput({
+          terminalId: "hc:t-lazy-pending",
+          sessionRef: { kind: "id", value: "adopted-pending" },
+          status: "blocked",
+          stateChangeSeq: 3,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(sent.map((n) => n.key)).toEqual([
+      "mux:blocked:hc:t-pending-unk",
+      "mux:blocked:tmux:%9",
+      "mux:blocked:hc:t-first-unk",
+      "mux:blocked:hc:t-lazy-pending",
+    ]);
   });
 
   it("hashes long terminalIds into deterministic keys <= 128 chars and clips oversized title/body", () => {

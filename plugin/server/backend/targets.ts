@@ -48,6 +48,7 @@ export function mergePlainPanes(agents: readonly AgentInfo[], panes: readonly Pa
     cwd: pane.cwd ?? null,
     foreground_cwd: pane.foreground_cwd ?? null,
     revision: pane.revision,
+    ...(pane.stale ? { stale: true } : {}),
   }));
   return [...agents, ...plain];
 }
