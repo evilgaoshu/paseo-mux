@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, truncate, writeFile } 
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openPiTranscript, piAdapter } from "../server/harness/pi/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
+import { openPiTranscript } from "../server/harness/pi/transcript-reader.js";
 import { findPiForks } from "../server/harness/pi/forks.js";
 import { capabilitiesFor } from "../server/session-types.js";
 import {

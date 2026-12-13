@@ -1,7 +1,8 @@
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openPiTranscript, piAdapter } from "../server/harness/pi/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
+import { openPiTranscript } from "../server/harness/pi/transcript-reader.js";
 import { mapPiBranchToProviderItems } from "../server/harness/pi/to-provider-items.js";
 import { activePiBranch, observePiBranch, parsePiTranscript, piTitle } from "../server/harness/pi/transcript.js";
 import { mockBackendRequest } from "./fake-backend.js";

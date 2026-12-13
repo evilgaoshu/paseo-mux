@@ -9,7 +9,7 @@ import { bindingOf } from "../server/binding.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { openJsonlTranscript, parseJsonlRecords, type IncrementalJsonlParser } from "../server/harness/jsonl-tail.js";
 import { DEFAULT_MAX_LINE_BYTES } from "../server/file-tail.js";
-import { openPiTranscript } from "../server/harness/pi/adapter.js";
+import { openPiTranscript } from "../server/harness/pi/transcript-reader.js";
 import { MAX_PI_TRANSCRIPT_BYTES } from "../server/harness/pi/session-path.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { makeFakeAdapter } from "./fake-harness.js";

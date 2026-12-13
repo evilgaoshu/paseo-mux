@@ -6,7 +6,7 @@ import type { ProviderEvent, ProviderSessionConfig, ProviderTimelineItem } from 
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import { openClaudeTranscript } from "../server/harness/claude/adapter.js";
-import { openPiTranscript } from "../server/harness/pi/adapter.js";
+import { openPiTranscript } from "../server/harness/pi/transcript-reader.js";
 import type { HarnessAdapter, TranscriptSnapshot } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { diffTimeline, emptyTimelineState, hashItem, seedTimeline } from "../server/timeline.js";

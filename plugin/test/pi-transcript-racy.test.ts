@@ -15,7 +15,7 @@ vi.mock("../server/harness/pi/session-path.js", async (importOriginal) => {
     },
   };
 });
-const { openPiTranscript } = await import("../server/harness/pi/adapter.js");
+const { openPiTranscript } = await import("../server/harness/pi/transcript-reader.js");
 
 const dirs: string[] = [];
 afterEach(async () => {
