@@ -15,7 +15,6 @@
     "server/harness/pi/adapter.ts": 1180,
     "server/provider.ts": 930,
     "server/rex/parse.ts": 980,
-    "server/rex/session-resolve.ts": 1311,
     "server/rex/snapshot.ts": 1047
   }
 }

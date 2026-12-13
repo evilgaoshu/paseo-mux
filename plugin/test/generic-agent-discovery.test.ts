@@ -7,7 +7,7 @@ import { GENERIC_AGENT_KINDS, GENERIC_AGENT_PROBES } from "../server/harness/gen
 import { buildAgentProbeTable, createResolver, harnesses } from "../server/harness/registry.js";
 import { detectHcAgentKind, type HcTerminal } from "../server/herdr-core/parse.js";
 import { createMuxProvider } from "../server/provider.js";
-import { detectRexAgentKind } from "../server/rex/session-resolve.js";
+import { detectRexAgentKind } from "../server/rex/block-inspect.js";
 import { capabilitiesFor } from "../server/session-types.js";
 import { detectTmuxAgentKind, detectTmuxScreenStatus } from "../server/tmux/detect.js";
 import { harnessBadgeSpec, LAUNCHABLE_AGENTS, rowActions } from "../client/helpers.js";

@@ -50,7 +50,8 @@ import {
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
-import { isRexBlockNotFoundError, type RexInspector } from "./session-resolve.js";
+import { isRexBlockNotFoundError } from "./block-call.js";
+import type { RexInspector } from "./session-resolve.js";
 
 /** Workspace/tab/pane writes and agent interaction of `RexClient`. */
 export class RexAgents {
