@@ -1,6 +1,8 @@
 import { lstat, readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { resolveHookStateDir, type ResolveHookStateDirParams } from "./hook-store.js";
+import { HC_EVENTS_SUBDIR, REX_EVENTS_SUBDIR, TMUX_EVENTS_SUBDIR } from "../../shared/persisted-names.js";
+import { remoteHostOf } from "../../shared/remote.js";
+import { resolveHookStateDir, type HookStoreHostOptions, type ResolveHookStateDirParams } from "./hook-store.js";
 import { readLocalProcessStartTimeMs } from "./process-start-time.js";
 
 /** Default TTL (30 minutes) after which hook lifecycle event files are treated as expired and pruned. */
@@ -107,6 +109,83 @@ export interface ReadHookEventsOptions {
   ttlMs?: number;
   /** When true (default), best-effort unlink expired files and superseded `PermissionRequest` files. */
   pruneStaleFiles?: boolean;
+}
+
+/** Resolved local backend hook events directory and record identity fields for one local pane. */
+export interface LocalPaneHookEventsTarget {
+  readonly eventsDir: string;
+  readonly filePrefix: string;
+  readonly idField: "paneId" | "address" | "blockId";
+  readonly expectedId: string;
+}
+
+const LOCAL_TMUX_PANE_RE = /^%\d+$/;
+const LOCAL_HC_ADDR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const LOCAL_REX_UUID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Resolve the local hook events directory and pane identity fields for a local backend pane ID
+ * (`tmux:%N`, local `hc:<addr>`, or local `rex:block:<uuid>`).
+ * Returns `null` for remote panes, workspace/tab IDs, or unrecognized/unsafe IDs.
+ */
+export function resolveLocalPaneHookEventsTarget(
+  paneId: string,
+  opts: HookStoreHostOptions = {},
+): LocalPaneHookEventsTarget | null {
+  if (typeof paneId !== "string" || !paneId || remoteHostOf(paneId) !== null) return null;
+
+  if (paneId.startsWith("tmux:")) {
+    const raw = paneId.slice("tmux:".length);
+    if (!LOCAL_TMUX_PANE_RE.test(raw)) return null;
+    return {
+      eventsDir: resolveHookEventsDir({
+        subdir: TMUX_EVENTS_SUBDIR,
+        envVar: "PASEO_MUX_TMUX_EVENTS_DIR",
+        home: opts.home,
+        env: opts.env,
+      }),
+      filePrefix: `pane-${raw.slice(1)}`,
+      idField: "paneId",
+      expectedId: raw,
+    };
+  }
+
+  if (paneId.startsWith("hc:")) {
+    const raw = paneId.slice("hc:".length);
+    if (!raw || raw.startsWith("ws:") || raw.startsWith("tab:") || raw.includes("/") || raw.includes("..")) return null;
+    if (!LOCAL_HC_ADDR_RE.test(raw)) return null;
+    return {
+      eventsDir: resolveHookEventsDir({
+        subdir: HC_EVENTS_SUBDIR,
+        envVar: "PASEO_MUX_HC_EVENTS_DIR",
+        home: opts.home,
+        env: opts.env,
+      }),
+      filePrefix: `addr-${raw}`,
+      idField: "address",
+      expectedId: raw,
+    };
+  }
+
+  if (paneId.startsWith("rex:")) {
+    const raw = paneId.slice("rex:".length);
+    if (!raw.startsWith("block:") || raw.includes("/") || raw.includes("..")) return null;
+    const uuid = raw.slice("block:".length);
+    if (!LOCAL_REX_UUID_RE.test(uuid)) return null;
+    return {
+      eventsDir: resolveHookEventsDir({
+        subdir: REX_EVENTS_SUBDIR,
+        envVar: "PASEO_MUX_REX_EVENTS_DIR",
+        home: opts.home,
+        env: opts.env,
+      }),
+      filePrefix: `block-${uuid}`,
+      idField: "blockId",
+      expectedId: raw,
+    };
+  }
+
+  return null;
 }
 
 /** Resolve a per-backend hook events directory with explicit override > env override > XDG_STATE_HOME > ~/.local/state. */
@@ -289,25 +368,10 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
 
   // Best-effort scrub superseded PermissionRequest files (e.g. if an async PermissionRequest finished writing after
   // its resolving PostToolUse/Stop already ran) so sensitive `toolInput` does not linger on disk. Scope-aware:
-  // only unlinks permissions that are actually cleared by a subsequent event for the same scope (or a main turn boundary).
+  // preserves all concurrent unhandled PermissionRequests (same-scope or cross-scope) so ambiguity detection
+  // fails closed, while unlinking every permission actually cleared by a subsequent resolving event.
   if (prune && valid.length > 0) {
-    const activePermFiles = new Set<string>();
-    const activeByScope = new Map<string, HookEventRecord>();
-    for (const ev of deduped) {
-      const scopeKey = ev.agentId ?? "";
-      const isMain = !ev.agentId;
-      if (ev.event === "PermissionRequest") {
-        activeByScope.set(scopeKey, ev);
-      } else if (ev.event === "PostToolUse" || ev.event === "PostToolUseFailure") {
-        activeByScope.delete(scopeKey);
-      } else if (isMain) {
-        // Main-agent UserPromptSubmit / Stop / StopFailure / Interrupt clears all pending permissions for this turn.
-        activeByScope.clear();
-      } else {
-        activeByScope.delete(scopeKey);
-      }
-    }
-    for (const active of activeByScope.values()) activePermFiles.add(active.fileName);
+    const activePermFiles = new Set<string>(listPendingHookPermissions(deduped).map((active) => active.fileName));
     for (const ev of valid) {
       if (ev.event === "PermissionRequest" && !activePermFiles.has(ev.fileName)) {
         void safeUnlinkRegular(join(opts.eventsDir, ev.fileName));
@@ -316,6 +380,68 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
   }
 
   return deduped;
+}
+
+/**
+ * Return all currently unhandled `PermissionRequest` records from validated, timestamp-sorted hook events.
+ * Preserves concurrent unresolved permissions across both different subagent scopes (`agentId`) and multiple
+ * concurrent requests within the same scope so callers can strictly require `pending.length === 1`.
+ */
+export function listPendingHookPermissions(events: readonly HookEventRecord[]): HookEventRecord[] {
+  const pendingByScope = new Map<string, HookEventRecord[]>();
+
+  for (const ev of events) {
+    const scopeKey = ev.agentId ?? "";
+    const isMain = !ev.agentId;
+
+    switch (ev.event) {
+      case "UserPromptSubmit":
+        if (isMain) pendingByScope.clear();
+        break;
+      case "PermissionRequest": {
+        const queue = pendingByScope.get(scopeKey);
+        if (queue) queue.push(ev);
+        else pendingByScope.set(scopeKey, [ev]);
+        break;
+      }
+      case "PostToolUse":
+      case "PostToolUseFailure": {
+        const queue = pendingByScope.get(scopeKey);
+        if (!queue || queue.length === 0) break;
+        let removeIdx = -1;
+        if (ev.toolUseId) {
+          removeIdx = queue.findIndex((item) => item.toolUseId === ev.toolUseId);
+        }
+        if (removeIdx < 0) {
+          if (ev.toolName) {
+            // Match the earliest queued permission for the same tool (or without a toolName);
+            // never let an unrelated auto-approved tool (e.g. Read) pop a live Bash PermissionRequest.
+            removeIdx = queue.findIndex((item) => !item.toolName || item.toolName === ev.toolName);
+          } else {
+            removeIdx = 0;
+          }
+        }
+        if (removeIdx >= 0) {
+          queue.splice(removeIdx, 1);
+        }
+        if (queue.length === 0) pendingByScope.delete(scopeKey);
+        break;
+      }
+      case "Stop":
+      case "StopFailure":
+      case "Interrupt":
+        if (isMain) pendingByScope.clear();
+        else pendingByScope.delete(scopeKey);
+        break;
+    }
+  }
+
+  const pending: HookEventRecord[] = [];
+  for (const queue of pendingByScope.values()) {
+    for (const item of queue) pending.push(item);
+  }
+  pending.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.fileName.localeCompare(b.fileName)));
+  return pending;
 }
 
 /**
@@ -329,53 +455,37 @@ export function deriveHookStatus(events: readonly HookEventRecord[]): HookDerive
   }
 
   let mainStatus: "unknown" | "idle" | "working" = "unknown";
-  const pendingPermissions = new Map<string, HookEventRecord>();
   let latestEvent: HookLifecycleEventName | null = null;
   let latestEventTs: number | null = null;
 
   for (const ev of events) {
     latestEvent = ev.event;
     latestEventTs = ev.ts;
-    const scopeKey = ev.agentId ?? "";
     const isMain = !ev.agentId;
 
     switch (ev.event) {
       case "UserPromptSubmit":
-        if (isMain) {
-          mainStatus = "working";
-          pendingPermissions.clear();
-        }
-        break;
-      case "PermissionRequest":
-        pendingPermissions.set(scopeKey, ev);
+        if (isMain) mainStatus = "working";
         break;
       case "PostToolUse":
       case "PostToolUseFailure":
-        pendingPermissions.delete(scopeKey);
         if (isMain) mainStatus = "working";
         break;
       case "Stop":
       case "StopFailure":
       case "Interrupt":
-        if (isMain) {
-          mainStatus = "idle";
-          pendingPermissions.clear();
-        } else {
-          pendingPermissions.delete(scopeKey);
-        }
+        if (isMain) mainStatus = "idle";
         break;
     }
   }
 
-  if (pendingPermissions.size > 0) {
-    let newestPerm: HookEventRecord | null = null;
-    for (const perm of pendingPermissions.values()) {
-      if (!newestPerm || perm.ts >= newestPerm.ts) newestPerm = perm;
-    }
+  const pending = listPendingHookPermissions(events);
+  if (pending.length > 0) {
+    const newestPerm = pending[pending.length - 1]!;
     return {
       status: "blocked",
-      latestEvent: newestPerm?.event ?? latestEvent,
-      latestEventTs: newestPerm?.ts ?? latestEventTs,
+      latestEvent: newestPerm.event,
+      latestEventTs: newestPerm.ts,
       hasData: true,
       activePermission: newestPerm,
     };
