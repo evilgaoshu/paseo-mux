@@ -1,6 +1,6 @@
 import { connectivityTargetLabel, fillAttachPlaceholder } from "./backend/attach.js";
 import type { RestoredPromptOutcome } from "./harness/types.js";
-import type { PromptResult } from "./prompt.js";
+import type { PromptResult } from "./prompt-idempotency.js";
 import type { MuxHarnessSession } from "./session.js";
 import type { TurnEffect } from "./turns.js";
 

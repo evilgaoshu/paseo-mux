@@ -1,0 +1,269 @@
+import {
+  PaneInterruptResultSchema,
+  PaneProcessInfoResultSchema,
+} from "./backend/protocol.js";
+import { BackendError, InputValidationFreezeError } from "./backend/types.js";
+import { isPlainShellForeground } from "./shell.js";
+import type { MuxHarnessSession } from "./session.js";
+
+/**
+ * Bounded observation window (ms) after sending interrupt keys on backends without `nativeInterrupt`
+ * (aligned with the 3 s native interrupt watch). Emits `still_working` warning if the turn stays active;
+ * never auto-resends keys.
+ */
+export const DEFAULT_FALLBACK_INTERRUPT_CONFIRM_MS = 3_000;
+export const DEFAULT_FALLBACK_INTERRUPT_POLL_MS = 500;
+
+export class PromptInterruptController {
+  private interruptWatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private interruptWatchSeq = 0;
+
+  constructor(private readonly session: MuxHarnessSession) {}
+
+  /** Stop any active post-interrupt confirmation watch without clearing prompt idempotency records. */
+  cancelWatch(): void {
+    this.interruptWatchSeq++;
+    if (this.interruptWatchTimer !== null) {
+      clearTimeout(this.interruptWatchTimer);
+      this.interruptWatchTimer = null;
+    }
+  }
+
+  /**
+   * Observe a non-`nativeInterrupt` Stop for a bounded window without ever resending keys.
+   * Reconciles live state until either the turn ends (`!active()`) or the window expires —
+   * emitting the same `still_working` warning as native interrupt if the agent is still working/blocked.
+   */
+  private watchFallbackInterrupt(generation: number, turnId: string, keyLabel: string): void {
+    this.cancelWatch();
+    const session = this.session;
+    const state = session.state;
+    const seq = this.interruptWatchSeq;
+    const confirmMs = Math.max(0, session.deps.interruptConfirmMs ?? DEFAULT_FALLBACK_INTERRUPT_CONFIRM_MS);
+    const pollMs = Math.max(10, session.deps.interruptPollMs ?? DEFAULT_FALLBACK_INTERRUPT_POLL_MS);
+    const maxPolls = Math.max(1, Math.ceil(confirmMs / pollMs) + 2);
+    const startedAt = session.now();
+    let polls = 0;
+
+    const active = (): boolean =>
+      this.interruptWatchSeq === seq &&
+      session.current(generation) &&
+      state.outcome === "active" &&
+      state.connected &&
+      state.tracker.activeTurn === turnId &&
+      (state.tracker.isActive || state.tracker.isUncertain);
+
+    const scheduleNext = (): void => {
+      if (!active()) return;
+      const remaining = confirmMs - (session.now() - startedAt);
+      const delay = remaining <= 0 ? 0 : Math.min(pollMs, remaining);
+      const timer = setTimeout(() => {
+        if (this.interruptWatchTimer === timer) this.interruptWatchTimer = null;
+        void tick();
+      }, delay);
+      timer.unref?.();
+      this.interruptWatchTimer = timer;
+    };
+
+    const tick = async (): Promise<void> => {
+      if (!active()) return;
+      polls++;
+      try {
+        await session.live.reconcile();
+      } catch {
+        return;
+      }
+      if (!active()) return;
+      const elapsed = session.now() - startedAt;
+      if (elapsed >= confirmMs) {
+        if (state.status === "working" || state.status === "blocked") {
+          session.emit({
+            type: "session.notice",
+            sessionId: session.sessionId,
+            notice: {
+              id: "interrupt-pending",
+              severity: "warning",
+              title: "Interrupt has not ended the turn",
+              description: `Sent ${keyLabel}, but the agent is still working; check the attached terminal.`,
+            },
+          });
+          state.tracker.interruptRequested({ noticed: true });
+        }
+        return;
+      }
+      if (polls >= maxPolls) return;
+      scheduleNext();
+    };
+
+    scheduleNext();
+  }
+
+  async interrupt(requestId: string, inFlight: Promise<void> | null): Promise<void> {
+    const session = this.session;
+    const state = session.state;
+    const done = () => session.emit({ type: "request.completed", requestId });
+    if (session.isAborted) return;
+    // A Stop pressed while the prompt is still being delivered applies to that turn once it starts;
+    // a rejected delivery has no turn to stop, an uncertain one is handled below.
+    if (inFlight) await inFlight.catch(() => undefined);
+    if (session.isAborted) return;
+    const stoppable = () => state.tracker.isActive || state.tracker.isUncertain;
+    if (state.outcome !== "active" || !state.connected || !stoppable()) { done(); return; }
+    const generation = state.generation;
+    try {
+      const agent = await session.validateAgent();
+      if (!session.current(generation) || !agent || !state.connected || !stoppable()) { done(); return; }
+      if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
+        // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
+        // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
+        if (agent.agent_status === "idle" || agent.agent_status === "done") {
+          if (state.tracker.cancelUncertain("Stopped. Paseo could not confirm delivery; nothing was resent.")) {
+            state.pending = null;
+            state.workingSeen = false;
+          }
+        }
+        done();
+        return;
+      }
+      let fallbackKeys: readonly string[] | undefined;
+      if (session.adapter.interrupt) {
+        const occupant = state.binding.occupant;
+        if (!occupant) {
+          session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+            id: "interrupt-unavailable", severity: "warning", title: "Stop is not available for this agent",
+            description: "Paseo has not verified a running agent instance for this chat yet; nothing was sent. Stop it in the terminal.",
+          } });
+          done();
+          return;
+        }
+        const result = await session.adapter.interrupt({ pid: occupant.pid, ref: state.binding.sessionRef,
+          instanceId: occupant.instanceId, agentKind: agent.agent ?? null }, session.signal);
+        if (!session.current(generation)) return;
+        if (result.type === "fallback") {
+          fallbackKeys = result.keys;
+        } else {
+          if (result.type === "rejected" || result.type === "uncertain") {
+            session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+              id: "interrupt-failed", severity: "error",
+              title: result.type === "rejected" ? "Interrupt could not be delivered" : "Interrupt could not be confirmed",
+              description: result.message,
+            } });
+          }
+          // An uncertain Stop may have landed. "idle" ran nothing, so the turn's own end is not relabelled.
+          if (result.type !== "rejected" && result.type !== "idle") state.tracker.interruptRequested();
+          done();
+          return;
+        }
+      }
+      const keys = fallbackKeys ?? session.adapter.interruptKeysFor?.(agent.agent) ?? session.adapter.interruptKeys;
+      if (!keys.length) {
+        session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+          id: "interrupt-unavailable", severity: "warning", title: "Stop is not available for this agent",
+          description: "Paseo has no safe interrupt key for this agent; no key was sent. Stop it in the terminal.",
+        } });
+        done();
+        return;
+      }
+      const expectedPid = state.binding.occupant?.pid ?? state.process?.foreground_process_group_id ?? undefined;
+      if (session.deps.capabilities?.(agent.pane_id)?.nativeInterrupt) {
+        let nativeSupported = true;
+        let rawResult: unknown;
+        try {
+          rawResult = await session.deps.request(
+            "pane.interrupt",
+            {
+              pane_id: agent.pane_id,
+              ...(typeof expectedPid === "number" && Number.isFinite(expectedPid) && expectedPid > 0
+                ? { expected_pid: expectedPid }
+                : {}),
+            },
+            { signal: session.signal },
+          );
+        } catch (error) {
+          if (error instanceof BackendError && error.code === "unknown_method") {
+            nativeSupported = false;
+          } else {
+            throw error;
+          }
+        }
+        if (nativeSupported) {
+          if (!session.current(generation)) return;
+          const parsed = PaneInterruptResultSchema.safeParse(rawResult);
+          if (!parsed.success) {
+            session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+              id: "interrupt-failed", severity: "error", title: "Interrupt could not be confirmed",
+              description: "The backend interrupt response could not be confirmed; check the attached terminal.",
+            } });
+            state.tracker.interruptRequested();
+          } else if (parsed.data.outcome === "still_working") {
+            session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+              id: "interrupt-pending", severity: "warning", title: "Interrupt has not ended the turn",
+              description: `Sent ${parsed.data.key || "interrupt"}, but the agent is still working; check the attached terminal.`,
+            } });
+            state.tracker.interruptRequested({ noticed: true });
+          } else {
+            state.tracker.interruptRequested();
+            if (parsed.data.outcome === "stopped" || parsed.data.outcome === "exited") {
+              void session.live.reconcile();
+            }
+          }
+          done();
+          return;
+        }
+      }
+      // Backends without `nativeInterrupt` (or an older backend returning `unknown_method`):
+      // re-verify the live foreground process and occupant immediately before sending keys
+      // (never cached), send interrupt keys ONCE (never auto-resend), and observe for a bounded window.
+      const rawProc = await session.deps.request(
+        "pane.process_info",
+        { pane_id: agent.pane_id },
+        { signal: session.signal },
+      );
+      if (!session.current(generation)) return;
+      const parsedProc = PaneProcessInfoResultSchema.safeParse(rawProc);
+      if (!parsedProc.success) {
+        throw new BackendError("unavailable", "Could not verify the foreground process before sending interrupt");
+      }
+      const liveProc = parsedProc.data.process_info;
+      if (liveProc.foreground_unknown) {
+        throw new BackendError("unavailable", "Could not verify the foreground process before sending interrupt");
+      }
+      if (
+        liveProc.pane_id !== agent.pane_id ||
+        !liveProc.foreground_process_group_id ||
+        (typeof expectedPid === "number" && Number.isFinite(expectedPid) && expectedPid > 0 &&
+          liveProc.foreground_process_group_id !== expectedPid) ||
+        isPlainShellForeground(liveProc) ||
+        !session.adapter.isOccupant(liveProc)
+      ) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+      await session.deps.request(
+        "pane.send_keys",
+        {
+          pane_id: agent.pane_id,
+          keys: [...keys],
+          check_writable: true,
+          expected_pid: liveProc.foreground_process_group_id,
+        },
+        { signal: session.signal },
+      );
+      if (!session.current(generation)) return;
+      state.tracker.interruptRequested();
+      const interruptedTurnId = state.tracker.activeTurn;
+      if (interruptedTurnId) {
+        this.watchFallbackInterrupt(generation, interruptedTurnId, keys.join("+") || "interrupt");
+      }
+    } catch (error) {
+      if (session.isAborted) return;
+      if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
+        session.freeze(error.title, error.message);
+      }
+      session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
+        id: "interrupt-failed", severity: "error", title: "Interrupt could not be delivered",
+        description: error instanceof Error ? error.message : String(error),
+      } });
+    }
+    done();
+  }
+}
