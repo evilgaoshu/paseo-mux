@@ -16,7 +16,6 @@
     "server/harness/claude/transcript.ts": 905,
     "server/harness/codex/to-provider-items.ts": 1069,
     "server/harness/pi/adapter.ts": 1180,
-    "server/harness/prompt-guards.ts": 1700,
     "server/harness/tui-approvals.ts": 1855,
     "server/prompt.ts": 1143,
     "server/provider.ts": 933,

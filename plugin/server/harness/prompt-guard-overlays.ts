@@ -1,0 +1,293 @@
+import { BOX_SIDE_RE } from "./prompt-guard-ansi.js";
+import { BOX_BOTTOM_RE, BOX_TOP_RE, HORIZONTAL_RULE_RE, stripLineCursors } from "./prompt-guard-box.js";
+import type { CompletionMenuKind, ParsedInputBox } from "./prompt-guards.js";
+
+/** Explicit completion popup footer/hint markers (including real Codex `enter/tab insert · esc close · ↑/↓ select`). */
+export const COMPLETION_HINT_RE =
+  /(?:\btab\s+to\s+(?:auto)?complete\b|\benter\/tab\s+insert\b|\besc\s+close\b|\bselect\s+(?:a\s+)?(?:file|command|item)\b|↑\s*\/\s*↓|↑↓)/i;
+
+/**
+ * Slash command completion candidate row, including real Claude Code alias syntax
+ * (e.g. `  ❯ /usage (cost)   Show session cost…`, `  /compact   Compact conversation`, `› /status  show…`).
+ */
+export const SLASH_COMPLETION_ROW_RE =
+  /^\s*(?:[❯›>▶]\s+)?\/[A-Za-z][A-Za-z0-9:_-]*(?:\s+\([^)\n]+\))?(?:\s{2,}\S.*|\s*)$/;
+
+/** Cursor-highlighted slash command row used to verify Enter will execute the exact typed command (not a prefix completion). */
+const HIGHLIGHTED_SLASH_ROW_RE =
+  /^\s*[❯›>▶]\s+(\/[A-Za-z][A-Za-z0-9:_-]*)(?:\s+\(([^)\n]+)\))?(?:\s{2,}\S.*|\s*)$/;
+
+/**
+ * A parenthetical after a highlighted slash command is read as aliases only when it is wholly a
+ * comma-separated list of command names (`(cost)`, `(reset, new)`, `(/q)`); anything else such as
+ * `(current: opus)` or `(runs the tests)` is a label, not an alias, and grants nothing.
+ */
+const SLASH_ALIAS_TOKEN_SRC = String.raw`\/?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*`;
+const SLASH_ALIAS_LIST_RE = new RegExp(String.raw`^\s*${SLASH_ALIAS_TOKEN_SRC}(?:\s*,\s*${SLASH_ALIAS_TOKEN_SRC})*\s*$`);
+/** Source/status tags Claude Code and others render in parentheses next to a command name; never aliases. */
+const SLASH_LABEL_WORDS = new Set(["user", "project", "local", "mcp", "plugin", "builtin", "beta", "experimental", "deprecated"]);
+
+/** Real Claude Code `@file` completion row rendered above the input box (`    + path/to/file.ts`). */
+const CLAUDE_FILE_PLUS_ROW_RE = /^\s*(?:[❯›>▶]\s+)?\+\s+(\S.*)$/;
+
+/** Selection cursor on a completion candidate row (strictly excludes `>>` mode banners). */
+export const COMPLETION_CURSOR_ROW_RE = /^\s*(?:[❯›▶]\s+|>(?!>)\s+)\S/;
+
+/** File path or `@` mention candidate token (relative path, filename with extension, dotfile, or `@mention`). */
+const FILE_OR_MENTION_TOKEN_RE =
+  /^(?:@[A-Za-z0-9._/-]*|\.\.?\/[^\s]+|[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]*|[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+|\.[A-Za-z0-9_-]+(?:\/[A-Za-z0-9._/-]*)?|Makefile|Dockerfile|LICENSE|README)$/i;
+
+/** A single-column or description-annotated file/mention completion row. */
+export function isFileOrMentionCandidateLine(line: string): boolean {
+  const withoutCursor = line.replace(/^\s*(?:[❯›▶]\s+|>(?!>)\s+)/, "").trim();
+  if (!withoutCursor) return false;
+  // Split off optional right-aligned description/hint separated by 2+ spaces (e.g. `README.md   (tab to autocomplete)`).
+  const firstCol = withoutCursor.split(/\s{2,}/)[0]!.trim();
+  if (!firstCol || firstCol.includes(" ")) return false;
+  return FILE_OR_MENTION_TOKEN_RE.test(firstCol);
+}
+
+/** Real Claude Code `+ foo.txt` / `+ path/to/file.md` completion row. */
+function isClaudeFilePlusRow(line: string): boolean {
+  const match = line.match(CLAUDE_FILE_PLUS_ROW_RE);
+  if (!match) return false;
+  return isFileOrMentionCandidateLine(match[1]!);
+}
+
+export interface FooterMatcher {
+  isExplicitFooter: (line: string) => boolean;
+  isStatusBar: (line: string) => boolean;
+}
+
+export interface DetectedOverlay {
+  kind: CompletionMenuKind;
+  /** Lowercased commands matched by the uniquely cursor-highlighted slash row (empty if none or ambiguous). */
+  highlightedSlashCommands?: readonly string[];
+}
+
+/**
+ * Extract the exact slash command(s) accepted by a uniquely cursor-highlighted slash row in a popup
+ * (e.g. `❯ /usage (cost)` -> `["/usage", "/cost"]`; `› /status` -> `["/status"]`).
+ * Returns `[]` if zero or multiple cursor-highlighted slash rows are visible (fail-closed).
+ */
+export function extractHighlightedSlashCommands(lines: readonly string[]): string[] {
+  let matched: string[] | null = null;
+  for (const line of lines) {
+    const m = line.match(HIGHLIGHTED_SLASH_ROW_RE);
+    if (!m) continue;
+    if (matched !== null) {
+      // Multiple cursor rows -> ambiguous highlight; fail closed.
+      return [];
+    }
+    const cmds = [m[1]!.toLowerCase()];
+    if (m[2] && SLASH_ALIAS_LIST_RE.test(m[2])) {
+      for (const rawAlias of m[2].split(",")) {
+        const alias = rawAlias.trim().replace(/^\//, "").toLowerCase();
+        if (!SLASH_LABEL_WORDS.has(alias)) cmds.push(`/${alias}`);
+      }
+    }
+    matched = cmds;
+  }
+  return matched ?? [];
+}
+
+/**
+ * Detect whether the non-empty lines below an input box represent a completion overlay
+ * rather than normal status/shortcut footer lines.
+ */
+export function detectCompletionOverlayBelow(
+  belowLines: readonly string[],
+  boxText: string,
+  footer: FooterMatcher,
+): DetectedOverlay | null {
+  const nonEmpty = belowLines.map((l) => stripLineCursors(l)).filter((l) => l.trim().length > 0);
+  if (nonEmpty.length === 0) return null;
+
+  const hasAtTrigger = /(?:^|[\s([{"'])@/.test(boxText);
+  const hasSlashTrigger = boxText.trimStart().startsWith("/");
+
+  let slashRows = 0;
+  let fileRows = 0;
+  let cursorRows = 0;
+  let candidateRows = 0;
+  let hasHint = false;
+
+  for (const line of nonEmpty) {
+    const trimmed = line.trim();
+    if (COMPLETION_HINT_RE.test(trimmed)) {
+      hasHint = true;
+      continue;
+    }
+    if (footer.isExplicitFooter(trimmed)) continue;
+    if (COMPLETION_CURSOR_ROW_RE.test(line)) {
+      cursorRows++;
+      candidateRows++;
+      if (SLASH_COMPLETION_ROW_RE.test(line)) {
+        slashRows++;
+      } else if (isFileOrMentionCandidateLine(line) || isClaudeFilePlusRow(line)) {
+        fileRows++;
+      }
+      continue;
+    }
+    if (footer.isStatusBar(trimmed)) continue;
+    if (SLASH_COMPLETION_ROW_RE.test(line)) {
+      slashRows++;
+      candidateRows++;
+      continue;
+    }
+    if (isClaudeFilePlusRow(line) || isFileOrMentionCandidateLine(line)) {
+      fileRows++;
+      candidateRows++;
+      continue;
+    }
+    if (hasSlashTrigger && /^\/[A-Za-z0-9:_-]+/.test(trimmed)) {
+      slashRows++;
+      candidateRows++;
+    }
+  }
+
+  // With an EMPTY box there is no `/` or `@` trigger that could have opened a menu, so a lone `/word`,
+  // cursor or hint row (e.g. a wrapped Claude footer `/effort`) is not evidence of one. Require a
+  // multi-row candidate list that is highlighted, hinted, or several rows of one candidate kind.
+  // Boxes with text keep the per-trigger rules below (fail-closed).
+  if (
+    boxText.trim() === "" &&
+    !(candidateRows >= 2 && (hasHint || cursorRows >= 1 || slashRows >= 2 || fileRows >= 2))
+  ) {
+    return null;
+  }
+
+  if (fileRows > 0 && (hasAtTrigger || fileRows >= 2 || cursorRows > 0 || hasHint)) {
+    return { kind: "mention" };
+  }
+  if (slashRows > 0) {
+    const highlighted = extractHighlightedSlashCommands(nonEmpty);
+    return { kind: "slash", ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
+  }
+  if (cursorRows > 0 || hasHint) {
+    const kind = hasAtTrigger ? "mention" : hasSlashTrigger ? "slash" : "other";
+    const highlighted = kind === "slash" ? extractHighlightedSlashCommands(nonEmpty) : [];
+    return { kind, ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
+  }
+  return null;
+}
+
+/**
+ * Detect a completion popup rendered directly above the input box.
+ * Real Claude Code 2.1.x (`+ foo.txt`, `❯ /usage (cost)`), real Codex 0.174.x (`› /status`,
+ * `file.md ... File` + `enter/tab insert · esc close`), and Antigravity floating popups all render
+ * directly above the top rule/border of the input box.
+ *
+ * Requires strong completion signals so normal assistant output or status banners above an idle box
+ * are never misclassified as an open popup.
+ */
+export function detectCompletionOverlayAbove(
+  lines: readonly string[],
+  topIdx: number,
+  boxText: string,
+  footer?: FooterMatcher,
+): DetectedOverlay | null {
+  const rawAbove: string[] = [];
+  let cursor = topIdx - 1;
+  let insidePopupBox = false;
+  if (cursor >= 0 && BOX_BOTTOM_RE.test(lines[cursor]!)) {
+    insidePopupBox = true;
+    cursor--;
+  }
+  for (let steps = 0; cursor >= 0 && steps < 16; cursor--, steps++) {
+    const line = lines[cursor]!;
+    if (insidePopupBox) {
+      if (BOX_TOP_RE.test(line)) break;
+      const side = line.match(BOX_SIDE_RE);
+      if (!side) break;
+      if (side[1]!.trim().length > 0) rawAbove.unshift(stripLineCursors(side[1]!));
+      continue;
+    }
+    if (line.trim() === "" || HORIZONTAL_RULE_RE.test(line) || BOX_TOP_RE.test(line) || BOX_BOTTOM_RE.test(line)) {
+      break;
+    }
+    rawAbove.unshift(stripLineCursors(line));
+  }
+  if (rawAbove.length === 0) return null;
+
+  const hasAtTrigger = /(?:^|[\s([{"'])@/.test(boxText);
+  const hasSlashTrigger = boxText.trimStart().startsWith("/");
+
+  let slashRows = 0;
+  let fileRows = 0;
+  let plusFileRows = 0;
+  let cursorRows = 0;
+  let hasHint = false;
+
+  for (const line of rawAbove) {
+    const trimmed = line.trim();
+    if (COMPLETION_HINT_RE.test(trimmed)) {
+      hasHint = true;
+      continue;
+    }
+    if (SLASH_COMPLETION_ROW_RE.test(line)) {
+      slashRows++;
+      if (COMPLETION_CURSOR_ROW_RE.test(line)) cursorRows++;
+      continue;
+    }
+    if (footer && (footer.isExplicitFooter(trimmed) || footer.isStatusBar(trimmed))) {
+      continue;
+    }
+    if (isClaudeFilePlusRow(line)) {
+      plusFileRows++;
+      fileRows++;
+    } else if (isFileOrMentionCandidateLine(line)) {
+      fileRows++;
+    }
+    if (COMPLETION_CURSOR_ROW_RE.test(line)) cursorRows++;
+  }
+
+  // Above the box is normally assistant output, so with an empty box (no trigger) require a multi-row
+  // candidate list that is visibly a popup: highlighted, hinted, or framed in its own box. A plain list
+  // of commands or files in the transcript, or a stray `> quote` line, is not one.
+  if (
+    boxText.trim() === "" &&
+    !(slashRows + fileRows >= 2 && (hasHint || cursorRows >= 1 || insidePopupBox))
+  ) {
+    return null;
+  }
+
+  const slashOverlay = (): DetectedOverlay => {
+    const highlighted = extractHighlightedSlashCommands(rawAbove);
+    return { kind: "slash", ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
+  };
+
+  if (hasHint) {
+    if (fileRows > 0 || hasAtTrigger) return { kind: "mention" };
+    if (slashRows > 0 || hasSlashTrigger) return slashOverlay();
+    return { kind: "other" };
+  }
+  // Real Claude `@foo` renders `    + foo.txt` rows directly above the input rule.
+  if (plusFileRows >= 2 || (plusFileRows >= 1 && (hasAtTrigger || cursorRows >= 1))) {
+    return { kind: "mention" };
+  }
+  if (slashRows >= 2 || (slashRows >= 1 && (hasSlashTrigger || cursorRows >= 1 || insidePopupBox))) {
+    return slashOverlay();
+  }
+  if (fileRows >= 2 && (hasAtTrigger || cursorRows >= 1 || insidePopupBox)) {
+    return { kind: "mention" };
+  }
+  if (fileRows >= 1 && hasAtTrigger && (cursorRows >= 1 || insidePopupBox || rawAbove.length === fileRows)) {
+    return { kind: "mention" };
+  }
+  if (cursorRows >= 1 && rawAbove.length >= 2 && (fileRows >= 1 || slashRows >= 1 || insidePopupBox)) {
+    return fileRows >= 1 ? { kind: "mention" } : slashOverlay();
+  }
+  return null;
+}
+
+export function formatCompletionMenu(text: string, overlay: DetectedOverlay): ParsedInputBox {
+  return {
+    kind: "completion_menu",
+    text,
+    menuKind: overlay.kind,
+    ...(overlay.highlightedSlashCommands?.length
+      ? { highlightedSlashCommands: overlay.highlightedSlashCommands }
+      : {}),
+  };
+}

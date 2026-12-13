@@ -8,11 +8,11 @@ import {
 } from "../../scripts/capture-tui-fixtures.mjs";
 import type { AgentStatus } from "../../server/backend/protocol.js";
 import { stripAnsi } from "../../server/backend/shell-quote.js";
-import {
-  parseInputBox,
-  verifyPastedInput,
-  type GuardedPromptHarnessId,
-  type PastedInputFailureReason,
+import { parseInputBox } from "../../server/harness/prompt-guard-parsers.js";
+import { verifyPastedInput } from "../../server/harness/prompt-guard-verify.js";
+import type {
+  GuardedPromptHarnessId,
+  PastedInputFailureReason,
 } from "../../server/harness/prompt-guards.js";
 import { parseDialog } from "../../server/harness/tui-approvals.js";
 import { detectTmuxScreenStatus } from "../../server/tmux/detect.js";

@@ -17,13 +17,13 @@ import {
   WRAPPED_DRAFT_TEXT,
 } from "../scripts/capture-tui-fixtures.mjs";
 import { stripAnsi } from "../server/backend/shell-quote.js";
+import { parseInputBox } from "../server/harness/prompt-guard-parsers.js";
+import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";
 import {
   checkLexicalPromptHazard,
-  parseInputBox,
   type GuardedPromptHarnessId,
   type ParsedInputBox,
   type PastedInputCheck,
-  verifyPastedInput,
 } from "../server/harness/prompt-guards.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
