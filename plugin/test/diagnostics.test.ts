@@ -3,12 +3,12 @@ import { readFile } from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { buildDiagnostics, formatHookStatusComparisonSummary, type DiagnosticsInput } from "../server/diagnostics.js";
 import { ObservabilityStore } from "../server/observability.js";
 import { PLUGIN_VERSION } from "../server/plugin-version.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { muxDiagnosticsRpc, diagnosticsSchema, type Diagnostics } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxOverviewRpc, diagnosticsSchema, type Diagnostics, type HookStatusComparison } from "../shared/rpc.js";
 import { diagnosticsText } from "../client/helpers-backend.js";
 import { FakeBackend } from "./fake-backend.js";
 
@@ -451,6 +451,253 @@ it("buildDiagnostics allowlists and sanitizes nodeVersion, sessionHooks, and bac
   expect(JSON.stringify(out)).not.toContain("bob");
   expect(JSON.stringify(out)).not.toContain("secret");
   expect(JSON.stringify(out)).not.toContain("second-line");
+});
+
+it("formatHookStatusComparisonSummary formats single-line privacy-safe summaries with floored rates and only non-zero disagreement categories", () => {
+  const sample: HookStatusComparison = {
+    totalObservations: 215,
+    comparedSamples: 999, // spoofed — must be recomputed
+    agreementRateBps: 10000, // spoofed — must be recomputed
+    agreementRatePct: 100, // spoofed — must be recomputed
+    agreements: 197,
+    noData: 10,
+    transientSkew: 2,
+    knownDivergences: { postApprovalRunning: 3 },
+    disagreements: {
+      total: 3,
+      hookBlockedScreenIdle: 1,
+      hookWorkingScreenIdle: 2,
+      hookWorkingScreenBlocked: 0,
+      hookIdleScreenWorking: 0,
+      hookIdleScreenBlocked: 0,
+      other: 0,
+    },
+    ...({ secretCmd: "rm -rf /secret", paneId: "tmux:%1" } as object),
+  };
+
+  const formatted = formatHookStatusComparisonSummary(sample);
+  expect(formatted).toBe(
+    "[paseo-mux] hookStatusComparison: agreement=98.50% (197/200) total=215 noData=10 transientSkew=2 postApprovalRunning=3 disagreements=3 (hookBlockedScreenIdle=1, hookWorkingScreenIdle=2)",
+  );
+  expect(formatted).not.toContain("\n");
+  expect(formatted).not.toContain("secret");
+  expect(formatted).not.toContain("tmux:%1");
+
+  // 999/1000 and 99999/100000 must floor, never rounding up to 100.00%
+  expect(
+    formatHookStatusComparisonSummary({
+      agreements: 999,
+      noData: 0,
+      transientSkew: 0,
+      knownDivergences: { postApprovalRunning: 0 },
+      disagreements: {
+        total: 1,
+        hookBlockedScreenIdle: 0,
+        hookWorkingScreenIdle: 0,
+        hookWorkingScreenBlocked: 0,
+        hookIdleScreenWorking: 0,
+        hookIdleScreenBlocked: 0,
+        other: 1,
+      },
+    }),
+  ).toBe(
+    "[paseo-mux] hookStatusComparison: agreement=99.90% (999/1000) total=1000 noData=0 transientSkew=0 postApprovalRunning=0 disagreements=1 (other=1)",
+  );
+
+  expect(
+    formatHookStatusComparisonSummary({
+      agreements: 99999,
+      noData: 0,
+      transientSkew: 0,
+      knownDivergences: { postApprovalRunning: 0 },
+      disagreements: {
+        total: 1,
+        hookBlockedScreenIdle: 0,
+        hookWorkingScreenIdle: 0,
+        hookWorkingScreenBlocked: 0,
+        hookIdleScreenWorking: 0,
+        hookIdleScreenBlocked: 0,
+        other: 1,
+      },
+    }),
+  ).toBe(
+    "[paseo-mux] hookStatusComparison: agreement=99.99% (99999/100000) total=100000 noData=0 transientSkew=0 postApprovalRunning=0 disagreements=1 (other=1)",
+  );
+
+  // Zero compared samples -> n/a (0/0) and no parenthesized disagreement breakdown
+  expect(
+    formatHookStatusComparisonSummary({
+      totalObservations: 5,
+      agreements: 0,
+      noData: 5,
+      transientSkew: 0,
+      knownDivergences: { postApprovalRunning: 0 },
+      disagreements: {
+        total: 0,
+        hookBlockedScreenIdle: 0,
+        hookWorkingScreenIdle: 0,
+        hookWorkingScreenBlocked: 0,
+        hookIdleScreenWorking: 0,
+        hookIdleScreenBlocked: 0,
+        other: 0,
+      },
+    }),
+  ).toBe(
+    "[paseo-mux] hookStatusComparison: agreement=n/a (0/0) total=5 noData=5 transientSkew=0 postApprovalRunning=0 disagreements=0",
+  );
+});
+
+it("mux.diagnostics logs formatted hookStatusComparison when present, stays silent when absent, and tolerates logger throws", async () => {
+  fake.reply("agent.list", { type: "agent_list", agents: [] });
+  const logs: string[] = [];
+
+  const comparison: HookStatusComparison = {
+    totalObservations: 215,
+    agreements: 197,
+    noData: 10,
+    transientSkew: 2,
+    knownDivergences: { postApprovalRunning: 3 },
+    disagreements: {
+      total: 3,
+      hookBlockedScreenIdle: 1,
+      hookWorkingScreenIdle: 2,
+      hookWorkingScreenBlocked: 0,
+      hookIdleScreenWorking: 0,
+      hookIdleScreenBlocked: 0,
+      other: 0,
+    },
+  };
+
+  const withData = await setup({
+    readHookStatusComparison: () => comparison,
+    log: (msg) => logs.push(msg),
+  })();
+  expect(withData.hookStatusComparison).toMatchObject({
+    totalObservations: 215,
+    comparedSamples: 200,
+    agreementRateBps: 9850,
+    agreementRatePct: 98,
+  });
+  expect(logs).toEqual([
+    "[paseo-mux] hookStatusComparison: agreement=98.50% (197/200) total=215 noData=10 transientSkew=2 postApprovalRunning=3 disagreements=3 (hookBlockedScreenIdle=1, hookWorkingScreenIdle=2)",
+  ]);
+
+  // Absent comparison -> no log emitted
+  logs.length = 0;
+  const withoutData = await setup({
+    readHookStatusComparison: () => null,
+    log: (msg) => logs.push(msg),
+  })();
+  expect(withoutData.hookStatusComparison).toBeUndefined();
+  expect(logs).toEqual([]);
+
+  // Logger throw must never break mux.diagnostics
+  const resilient = await setup({
+    readHookStatusComparison: () => comparison,
+    log: () => {
+      throw new Error("logger broken");
+    },
+  })();
+  expect(resilient.hookStatusComparison?.comparedSamples).toBe(200);
+});
+
+it("StatePoller logs hookStatusComparison throttled by interval only when data exists and counters changed", async () => {
+  vi.useFakeTimers();
+  let stop: (() => void) | undefined;
+  try {
+    let clock = 1_000_000;
+    const logs: string[] = [];
+    let currentComparison: HookStatusComparison | null = null;
+
+    const handlers = new Map<string, Handler>();
+    const request = vi.fn(async (method: string) => {
+      if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+      if (method === "tab.list") return { type: "tab_list", tabs: [] };
+      if (method === "pane.list") return { type: "pane_list", panes: [] };
+      if (method === "agent.list") return { type: "agent_list", agents: [] };
+      throw new Error(`unexpected ${method}`);
+    });
+
+    stop = registerSocketRpcs(
+      { handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never },
+      {
+        socketPath: fake.socketPath,
+        request: request as never,
+        readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.3" }),
+        harnesses: [piAdapter],
+        companionStatus: async () => ({ state: "current" }),
+        paseoUsageGuard: async () => safeGuard(join(dir, ".paseo", "config.json")),
+        statePollMs: 1000,
+        statePollLeaseMs: 60_000,
+        hookStatusComparisonLogIntervalMs: 10_000,
+        now: () => clock,
+        readHookStatusComparison: () => currentComparison,
+        log: (msg) => logs.push(msg),
+      },
+    );
+
+    const paseo = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
+    const callOverview = () => handlers.get(muxOverviewRpc.name)!({}, { paseo });
+
+    // Poll 1: null comparison -> no log
+    await callOverview();
+    expect(logs).toEqual([]);
+
+    // Poll 2: data appears -> logs immediately on first non-empty sample
+    currentComparison = {
+      totalObservations: 10,
+      agreements: 10,
+      noData: 0,
+      transientSkew: 0,
+      knownDivergences: { postApprovalRunning: 0 },
+      disagreements: {
+        total: 0,
+        hookBlockedScreenIdle: 0,
+        hookWorkingScreenIdle: 0,
+        hookWorkingScreenBlocked: 0,
+        hookIdleScreenWorking: 0,
+        hookIdleScreenBlocked: 0,
+        other: 0,
+      },
+    };
+    clock += 1000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toEqual([
+      "[paseo-mux] hookStatusComparison: agreement=100.00% (10/10) total=10 noData=0 transientSkew=0 postApprovalRunning=0 disagreements=0",
+    ]);
+
+    // Poll 3 (+2s, within 10s throttle): counters changed, but throttled -> no new log
+    currentComparison = {
+      ...currentComparison,
+      totalObservations: 12,
+      agreements: 11,
+      disagreements: {
+        ...currentComparison.disagreements,
+        total: 1,
+        hookWorkingScreenIdle: 1,
+      },
+    };
+    clock += 2000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toHaveLength(1);
+
+    // Poll 4 (+10s from last log): interval elapsed AND counters changed -> emits updated summary
+    clock += 8000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toEqual([
+      "[paseo-mux] hookStatusComparison: agreement=100.00% (10/10) total=10 noData=0 transientSkew=0 postApprovalRunning=0 disagreements=0",
+      "[paseo-mux] hookStatusComparison: agreement=91.66% (11/12) total=12 noData=0 transientSkew=0 postApprovalRunning=0 disagreements=1 (hookWorkingScreenIdle=1)",
+    ]);
+
+    // Poll 5 (+15s from last log): interval elapsed, BUT counters unchanged -> must NOT log again
+    clock += 15_000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toHaveLength(2);
+  } finally {
+    stop?.();
+    vi.useRealTimers();
+  }
 });
 
 it("buildDiagnostics includes allowlisted observability counters and optional agent metadata, and omits empty observability", () => {

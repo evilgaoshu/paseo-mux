@@ -100,6 +100,10 @@ export interface ManagementDeps {
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
   /** Optional reader for tmux hook-vs-screen shadow comparison counters surfaced in `mux.diagnostics`. */
   readHookStatusComparison?(): HookStatusComparison | null;
+  /** Optional logger for daemon plugin logs (`paseo plugin logs paseo-mux`). Omitted in unit tests unless injected. */
+  log?: (message: string) => void;
+  /** Minimum interval (ms) between periodic `hookStatusComparison` summary logs emitted by `StatePoller`. Defaults to 5 minutes. */
+  hookStatusComparisonLogIntervalMs?: number;
   /** Optional reader for synchronous hook approval decision counters surfaced in `mux.diagnostics`. */
   readHookDecisionStats?(): HookDecisionStats | null;
   /** Optional reader for privacy-safe observability counters surfaced in `mux.diagnostics`. */

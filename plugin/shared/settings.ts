@@ -1,5 +1,6 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { MUX_SETTINGS_ID } from "./persisted-names.js";
 import { normalizeRemoteHostAliases, type RemoteHostAliases } from "./remote.js";
 
 export type { RemoteHostAliases };
@@ -30,7 +31,7 @@ export function isValidHookApprovalWaitSeconds(value: number): boolean {
 }
 
 export const muxSettings = defineSettings({
-  id: "mux-connection",
+  id: MUX_SETTINGS_ID,
   scope: "host",
   version: 1,
   schema: z.object({
@@ -62,6 +63,8 @@ export const muxSettings = defineSettings({
       .int(HOOK_APPROVAL_WAIT_SCHEMA_ERROR)
       .refine(isValidHookApprovalWaitSeconds, HOOK_APPROVAL_WAIT_SCHEMA_ERROR)
       .default(DEFAULT_HOOK_APPROVAL_WAIT_SECONDS),
+    /** Experimental (off by default): prefer validated local lifecycle hook events over terminal screen detection for agent status, falling back to screen detection when missing/expired/invalid. */
+    preferHookStatus: z.boolean().default(false),
     /** Explicit remote machine name -> Paseo host `serverId` aliases (case-sensitive keys; never stores mutable labels). */
     remoteHostAliases: z.record(z.string(), z.string()).default({}),
   }).transform(({ enablePi, enableOmp, remoteHostAliases, ...values }) => ({

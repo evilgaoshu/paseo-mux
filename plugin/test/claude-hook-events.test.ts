@@ -1336,6 +1336,10 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
     tracker.observe("tmux:%3", "blocked", mkDerived("idle", "Stop"), 12_000);
 
     expect(tracker.snapshot()).toEqual({
+      totalObservations: 11,
+      comparedSamples: 4,
+      agreementRateBps: 5000,
+      agreementRatePct: 50,
       agreements: 2,
       noData: 1,
       transientSkew: 1,
@@ -1352,7 +1356,53 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
     });
   });
 
-  it("buildDiagnostics allowlists ONLY integer counters for hookStatusComparison and strips any stray sensitive fields", () => {
+  it("computes floored integer agreementRateBps and agreementRatePct (never rounding 99.9% up to 100%) and omits rates when comparedSamples is 0", () => {
+    const mkDerived = (status: "idle" | "working" | "blocked", latestEvent: HookEventRecord["event"]) => ({
+      status,
+      latestEvent,
+      latestEventTs: 1000,
+      hasData: true,
+      activePermission: null,
+    });
+
+    // 999 agreements + 1 sustained disagreement = 1000 compared -> 9990 bps, 99% (never 100%)
+    const tracker = new TmuxHookShadowTracker({ minSustainedPolls: 2, minSustainedMs: 1500 });
+    for (let i = 0; i < 999; i++) {
+      tracker.observe("tmux:%1", "working", mkDerived("working", "UserPromptSubmit"), i * 1000);
+    }
+    tracker.observe("tmux:%1", "idle", mkDerived("working", "PostToolUse"), 2_000_000);
+    tracker.observe("tmux:%1", "idle", mkDerived("working", "PostToolUse"), 2_002_000);
+
+    expect(tracker.snapshot()).toMatchObject({
+      totalObservations: 1001,
+      comparedSamples: 1000,
+      agreementRateBps: 9990,
+      agreementRatePct: 99,
+      agreements: 999,
+      disagreements: { total: 1, hookWorkingScreenIdle: 1 },
+    });
+
+    // Exact 100% agreement -> 10000 bps, 100%
+    const perfect = new TmuxHookShadowTracker();
+    perfect.observe("tmux:%1", "idle", mkDerived("idle", "Stop"), 0);
+    expect(perfect.snapshot()).toMatchObject({
+      totalObservations: 1,
+      comparedSamples: 1,
+      agreementRateBps: 10000,
+      agreementRatePct: 100,
+    });
+
+    // Zero compared samples (noData only) -> omits agreementRateBps and agreementRatePct
+    const noDataOnly = new TmuxHookShadowTracker();
+    noDataOnly.observe("tmux:%1", "idle", deriveHookStatus([]), 0);
+    const noDataSnap = noDataOnly.snapshot()!;
+    expect(noDataSnap.totalObservations).toBe(1);
+    expect(noDataSnap.comparedSamples).toBe(0);
+    expect(noDataSnap.agreementRateBps).toBeUndefined();
+    expect(noDataSnap.agreementRatePct).toBeUndefined();
+  });
+
+  it("buildDiagnostics allowlists ONLY integer counters for hookStatusComparison, rejects spoofed rates/floats, and strips any stray sensitive fields", () => {
     const out = buildDiagnostics({
       pluginVersion: "1.0.0",
       piEnabled: true,
@@ -1360,6 +1410,10 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
       companion: { state: "current" },
       agents: [],
       hookStatusComparison: {
+        totalObservations: 1, // spoofed below sum (10 + 2 + 3 + 2 = 17)
+        comparedSamples: 999, // spoofed
+        agreementRateBps: 10000, // spoofed
+        agreementRatePct: 100, // spoofed
         agreements: 10,
         noData: 2,
         transientSkew: 1,
@@ -1381,6 +1435,10 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
       } as DiagnosticsInput["hookStatusComparison"],
     });
     expect(diagnosticsSchema.parse(out).hookStatusComparison).toEqual({
+      totalObservations: 17,
+      comparedSamples: 12,
+      agreementRateBps: 8333,
+      agreementRatePct: 83,
       agreements: 10,
       noData: 2,
       transientSkew: 1,
@@ -1399,6 +1457,51 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
     for (const leaked of ["rm -rf", SESSION_A, "secret prompt", "/Users/alice", "tmux:%7", "curl secret"]) {
       expect(serialized).not.toContain(leaked);
     }
+
+    // Floats and negative values are coerced to 0; comparedSamples === 0 omits spoofed derived rates
+    const zeroed = buildDiagnostics({
+      pluginVersion: "1.0.0",
+      piEnabled: true,
+      backend: { connected: true, version: "tmux 3.5a", error: null },
+      companion: { state: "current" },
+      agents: [],
+      hookStatusComparison: {
+        totalObservations: 4.5,
+        comparedSamples: 50,
+        agreementRateBps: 9999,
+        agreementRatePct: 99,
+        agreements: 3.7,
+        noData: -2,
+        transientSkew: Number.NaN,
+        knownDivergences: { postApprovalRunning: 1.2 },
+        disagreements: {
+          total: 2.5,
+          hookBlockedScreenIdle: 0,
+          hookWorkingScreenIdle: 0,
+          hookWorkingScreenBlocked: 0,
+          hookIdleScreenWorking: 0,
+          hookIdleScreenBlocked: 0,
+          other: 0,
+        },
+      } as DiagnosticsInput["hookStatusComparison"],
+    });
+    expect(zeroed.hookStatusComparison).toEqual({
+      totalObservations: 0,
+      comparedSamples: 0,
+      agreements: 0,
+      noData: 0,
+      transientSkew: 0,
+      knownDivergences: { postApprovalRunning: 0 },
+      disagreements: {
+        total: 0,
+        hookBlockedScreenIdle: 0,
+        hookWorkingScreenIdle: 0,
+        hookWorkingScreenBlocked: 0,
+        hookIdleScreenWorking: 0,
+        hookIdleScreenBlocked: 0,
+        other: 0,
+      },
+    });
   });
 
   it("produces 100% identical TmuxClient agent_status, state_change_seq, completion_seq, and keystroke delivery with vs without conflicting hook event records", async () => {
@@ -1512,6 +1615,10 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
 
       // Shadow comparison counters WERE recorded cleanly on `withHooks`, and `noData` on `withoutHooks`
       expect(withHooks.client.getHookStatusComparison()).toEqual({
+        totalObservations: 5,
+        comparedSamples: 1,
+        agreementRateBps: 0,
+        agreementRatePct: 0,
         agreements: 0,
         noData: 0,
         transientSkew: 1,
@@ -1527,6 +1634,8 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
         },
       });
       expect(withoutHooks.client.getHookStatusComparison()).toEqual({
+        totalObservations: 5,
+        comparedSamples: 0,
         agreements: 0,
         noData: 5,
         transientSkew: 0,

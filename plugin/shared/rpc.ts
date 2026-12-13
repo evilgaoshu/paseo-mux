@@ -469,6 +469,10 @@ export type SessionHookStatus = z.infer<typeof sessionHookStatusSchema>;
  * never carries commands, prompts, paths, pane IDs, or session IDs).
  */
 export const hookStatusComparisonSchema = z.object({
+  totalObservations: z.number().int().nonnegative().optional(),
+  comparedSamples: z.number().int().nonnegative().optional(),
+  agreementRateBps: z.number().int().min(0).max(10000).optional(),
+  agreementRatePct: z.number().int().min(0).max(100).optional(),
   agreements: z.number().int().nonnegative(),
   noData: z.number().int().nonnegative(),
   transientSkew: z.number().int().nonnegative(),

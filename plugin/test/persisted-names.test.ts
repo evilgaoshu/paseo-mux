@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
 import { muxUsageGuardDisableRpc } from "../shared/rpc.js";
+import { muxSettings } from "../shared/settings.js";
 import * as cleanupCore from "../server/uninstall-cleanup-core.mjs";
 import * as hookSocketPath from "../server/hook-socket-path.mjs";
 import * as tmuxHooks from "../scripts/install-tmux-hooks.mjs";
@@ -57,5 +58,14 @@ describe("persisted on-disk names", () => {
     expect(muxUsageGuardDisableRpc.name).toBe(names.USAGE_GUARD_DISABLE_RPC_NAME);
     expect(names.USAGE_GUARD_DISABLE_RPC_NAME).toBe("mux.usage-guard.disable");
     expect(names.PASEO_CONFIG_BACKUP_PREFIX).toBe("config.json.paseo-mux-backup-");
+  });
+
+  it("settings id and preferHookStatus key match persisted-names constants and default to false", () => {
+    expect(names.MUX_SETTINGS_ID).toBe("mux-connection");
+    expect(muxSettings.id).toBe(names.MUX_SETTINGS_ID);
+    expect(names.PREFER_HOOK_STATUS_SETTING_KEY).toBe("preferHookStatus");
+    expect(muxSettings.schema.parse({})[names.PREFER_HOOK_STATUS_SETTING_KEY]).toBe(false);
+    expect(muxSettings.schema.parse({ preferHookStatus: true })[names.PREFER_HOOK_STATUS_SETTING_KEY]).toBe(true);
+    expect(muxSettings.schema.parse({ preferHookStatus: false })[names.PREFER_HOOK_STATUS_SETTING_KEY]).toBe(false);
   });
 });

@@ -141,6 +141,12 @@ function MuxSettingsForm({
     },
     [saveImmediate],
   );
+  const togglePreferHookStatus = useCallback(
+    async (preferHookStatus: boolean) => {
+      await saveImmediate({ preferHookStatus });
+    },
+    [saveImmediate],
+  );
   const changeBackendMode = useCallback(
     async (backendMode: BackendMode) => {
       await saveImmediate({ backendMode });
@@ -344,6 +350,17 @@ function MuxSettingsForm({
         dangerStyle={danger}
         onSave={saveHookApprovalWait}
       />
+      <SettingsSection title="Experimental">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Hook-first status detection (Experimental)"
+            hint="Prefer validated local lifecycle hook events over terminal screen detection for agent status, falling back to screen detection when events are missing, expired, or invalid. Requires optional hooks installed."
+            value={settings.values.preferHookStatus ?? false}
+            disabled={settings.saving}
+            onValueChange={(enabled) => void togglePreferHookStatus(enabled)}
+          />
+        </SettingsCard>
+      </SettingsSection>
       {settings.values.enablePi ? <PiCompanion theme={theme} compact={compact} /> : null}
       <CopyDiagnostics theme={theme} compact={compact} />
     </>

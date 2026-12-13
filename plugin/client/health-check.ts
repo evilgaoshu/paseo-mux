@@ -4,6 +4,7 @@ import type {
   BackendKind,
   CompanionStatus,
   Diagnostics,
+  HookStatusComparison,
   SessionHookStatus,
 } from "../shared/rpc.js";
 import {
@@ -97,9 +98,9 @@ export interface HealthCheckAgentRow {
 }
 
 export interface HealthCheckConfigurationItem {
-  readonly id: "paseo-usage-polling";
+  readonly id: "paseo-usage-polling" | "hook-status-comparison";
   readonly label: string;
-  readonly statusLabel: "Safe" | "Warning" | "Not checked";
+  readonly statusLabel: string;
   readonly tone: Extract<StatusTone, "success" | "warning" | "muted">;
   readonly detail: string | null;
   readonly action: "disable" | null;
@@ -466,6 +467,69 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
   });
 }
 
+function safeNonNegInt(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function buildHookStatusComparisonItem(raw: HookStatusComparison): HealthCheckConfigurationItem {
+  const agreements = safeNonNegInt(raw.agreements);
+  const noData = safeNonNegInt(raw.noData);
+  const transientSkew = safeNonNegInt(raw.transientSkew);
+  const postApprovalRunning = safeNonNegInt(raw.knownDivergences?.postApprovalRunning);
+  const categories = [
+    ["hookBlockedScreenIdle", safeNonNegInt(raw.disagreements?.hookBlockedScreenIdle)],
+    ["hookWorkingScreenIdle", safeNonNegInt(raw.disagreements?.hookWorkingScreenIdle)],
+    ["hookWorkingScreenBlocked", safeNonNegInt(raw.disagreements?.hookWorkingScreenBlocked)],
+    ["hookIdleScreenWorking", safeNonNegInt(raw.disagreements?.hookIdleScreenWorking)],
+    ["hookIdleScreenBlocked", safeNonNegInt(raw.disagreements?.hookIdleScreenBlocked)],
+    ["other", safeNonNegInt(raw.disagreements?.other)],
+  ] as const;
+  const categorySum = categories.reduce((sum, [, count]) => sum + count, 0);
+  const totalDisagreements = Math.max(safeNonNegInt(raw.disagreements?.total), categorySum);
+  const comparedSamples = agreements + totalDisagreements;
+  const agreementRateBps =
+    comparedSamples > 0
+      ? Number((BigInt(agreements) * 10_000n) / BigInt(comparedSamples))
+      : undefined;
+
+  let statusLabel: string;
+  let tone: HealthCheckConfigurationItem["tone"];
+  if (comparedSamples === 0 || agreementRateBps === undefined) {
+    statusLabel = "No compared samples";
+    tone = "muted";
+  } else {
+    const tenths = Math.floor(agreementRateBps / 10);
+    const whole = Math.floor(tenths / 10);
+    const tenth = tenths % 10;
+    statusLabel = tenth === 0 ? `${whole}% match` : `${whole}.${tenth}% match`;
+    tone = agreementRateBps >= 9500 ? "success" : "warning";
+  }
+
+  const nonZeroDisagreements = categories
+    .filter(([, count]) => count > 0)
+    .map(([key, count]) => `${key}=${count}`);
+  const detailParts = [
+    comparedSamples > 0
+      ? `${comparedSamples} compared (${agreements} agreed, ${totalDisagreements} disagreed)`
+      : "0 compared",
+    `noData ${noData}`,
+    `transientSkew ${transientSkew}`,
+    `postApprovalRunning ${postApprovalRunning}`,
+  ];
+  if (nonZeroDisagreements.length > 0) {
+    detailParts.push(`disagreements: ${nonZeroDisagreements.join(", ")}`);
+  }
+
+  return {
+    id: "hook-status-comparison",
+    label: "Hook status comparison",
+    statusLabel,
+    tone,
+    detail: detailParts.join(" · "),
+    action: null,
+  };
+}
+
 /**
  * Pure structured data model for the on-demand Settings Health Check UI.
  * Never computes overall scores or unsupported capability tiers, and never turns a null CLI version into "not installed".
@@ -547,6 +611,9 @@ export function buildHealthCheckReport(diagnostics: Diagnostics): HealthCheckRep
             action: "disable",
           },
   ];
+  if (diagnostics.hookStatusComparison) {
+    configuration.push(buildHookStatusComparisonItem(diagnostics.hookStatusComparison));
+  }
 
   return { environment, backends, agents, configuration };
 }

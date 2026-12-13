@@ -25,7 +25,11 @@ import { checkDirectory } from "./rpc-support.js";
 export type { ManagementDeps } from "./rpc-context.js";
 export { DEFAULT_FIND_ON_PATH_TTL_MS, clearFindOnPathCache, findOnPath, withDeadline, checkDirectory } from "./rpc-support.js";
 export { FACTS_DEADLINE_MS } from "./rpc-probes.js";
-export { DEFAULT_BACKGROUND_STATE_POLL_MS, DEFAULT_STATE_POLL_LEASE_MS } from "./rpc-state-poll.js";
+export {
+  DEFAULT_BACKGROUND_STATE_POLL_MS,
+  DEFAULT_HOOK_STATUS_COMPARISON_LOG_INTERVAL_MS,
+  DEFAULT_STATE_POLL_LEASE_MS,
+} from "./rpc-state-poll.js";
 export {
   DEFAULT_MAX_OVERVIEW_BUILD_FAILURES,
   DEFAULT_OVERVIEW_PUSH_COALESCE_MS,
