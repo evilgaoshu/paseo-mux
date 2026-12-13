@@ -488,21 +488,88 @@ if is_claude_lifecycle:
         try:
             if not os.path.islink(path) and os.path.isfile(path):
                 os.unlink(path)
+                return True
         except OSError:
             pass
+        return False
+
+    def norm_str(val):
+        return val.strip() if isinstance(val, str) and val.strip() else ""
+
+    def read_perm_record(path):
+        try:
+            if not os.path.islink(path) and os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as pfh:
+                    prec = json.load(pfh)
+                if isinstance(prec, dict):
+                    return prec
+        except Exception:
+            pass
+        return None
+
+    def perm_record_ts(prec, fallback_ts):
+        raw_ts = prec.get("ts")
+        return raw_ts if (isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0) else fallback_ts
 
     def record_event(events_dir, prefix, id_field, id_val):
+        if os.path.islink(events_dir):
+            return
         filename = f"{prefix}-{ts_ms}-{tag}-{os.getpid()}-{rand_hex}.json"
         rec = dict(base_event)
         rec[id_field] = id_val
+        now_sec = ts_ms / 1000.0
+        cutoff_ms = ts_ms - EVENT_TTL_MS
+        cur_scope = norm_str(base_event.get("agentId"))
+        cur_tool = norm_str(base_event.get("toolName"))
+        cur_sid = base_event["sessionId"]
+        is_main_turn_boundary = (not cur_scope) and event_name in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt")
+        is_subagent_stop = bool(cur_scope) and event_name in ("Stop", "StopFailure", "Interrupt")
+        is_post_tool = event_name in ("PostToolUse", "PostToolUseFailure")
+
+        # For PostToolUse / PostToolUseFailure, prune at most ONE matching perm before writing the event record
+        # so we can mark prunedPerm=True and prevent the server from double-consuming a remaining sibling perm.
+        if is_post_tool:
+            try:
+                pre_entries = os.listdir(events_dir)
+            except OSError:
+                pre_entries = []
+            scoped_perms = []
+            for name in pre_entries:
+                m = EVENT_FILE_RE.match(name)
+                if not m:
+                    continue
+                f_prefix, f_ts_str, f_tag = m.group(1), m.group(2), m.group(3)
+                if f_prefix != prefix or f_tag != "perm":
+                    continue
+                f_ts = int(f_ts_str)
+                if f_ts < cutoff_ms or f_ts > ts_ms:
+                    continue
+                full = os.path.join(events_dir, name)
+                prec = read_perm_record(full)
+                if prec is None:
+                    continue
+                if norm_str(prec.get("agentId")) != cur_scope:
+                    continue
+                p_sid = norm_str(prec.get("sessionId"))
+                if p_sid and p_sid != cur_sid:
+                    continue
+                p_ts = perm_record_ts(prec, f_ts)
+                if p_ts < cutoff_ms or p_ts > ts_ms:
+                    continue
+                scoped_perms.append((p_ts, name, full, norm_str(prec.get("toolName"))))
+            scoped_perms.sort(key=lambda item: (item[0], item[1]))
+            for _, _, full, p_tool in scoped_perms:
+                if (not cur_tool) or (not p_tool) or (p_tool == cur_tool):
+                    if safe_unlink(full):
+                        rec["prunedPerm"] = True
+                        break
+
         write_record(events_dir, filename, rec, tmp_prefix=".ev-")
         # Prune handled PermissionRequest files (deleting toolInput), expired files, and enforce count caps.
         try:
             entries = os.listdir(events_dir)
         except OSError:
             return
-        now_sec = ts_ms / 1000.0
-        cutoff_ms = ts_ms - EVENT_TTL_MS
         pane_files = []
         all_files = []
         for name in entries:
@@ -524,22 +591,16 @@ if is_claude_lifecycle:
                 safe_unlink(full)
                 continue
             if tag != "perm" and f_prefix == prefix and f_tag == "perm" and f_ts <= ts_ms:
-                should_prune_perm = False
-                is_main_turn_boundary = (not base_event.get("agentId")) and event_name in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt")
                 if is_main_turn_boundary:
-                    should_prune_perm = True
-                else:
-                    try:
-                        if not os.path.islink(full) and os.path.isfile(full):
-                            with open(full, "r", encoding="utf-8") as pfh:
-                                prec = json.load(pfh)
-                            if isinstance(prec, dict) and prec.get("agentId") == base_event.get("agentId"):
-                                should_prune_perm = True
-                    except Exception:
-                        pass
-                if should_prune_perm:
                     safe_unlink(full)
                     continue
+                if is_subagent_stop:
+                    prec = read_perm_record(full)
+                    if prec is not None and norm_str(prec.get("agentId")) == cur_scope:
+                        p_sid = norm_str(prec.get("sessionId"))
+                        if (not p_sid or p_sid == cur_sid) and perm_record_ts(prec, f_ts) <= ts_ms:
+                            safe_unlink(full)
+                            continue
             all_files.append((f_ts, name, full))
             if f_prefix == prefix:
                 pane_files.append((f_ts, name, full))

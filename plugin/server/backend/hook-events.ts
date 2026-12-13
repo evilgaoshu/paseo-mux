@@ -63,6 +63,11 @@ export interface HookEventRecord {
   /** True on `PermissionRequest` when `tool_input` exceeded the size cap (never silently truncated). */
   toolInputTruncated?: boolean;
   toolInputBytes?: number;
+  /**
+   * True on `PostToolUse` / `PostToolUseFailure` when the hook script already unlinked one matching
+   * `PermissionRequest` file on disk, so replaying the remaining event files does not double-pop a sibling perm.
+   */
+  prunedPerm?: boolean;
   fileName: string;
 }
 
@@ -332,6 +337,9 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
       if (typeof rec.toolUseId === "string" && rec.toolUseId.trim()) {
         parsed.toolUseId = rec.toolUseId.trim();
       }
+      if ((eventName === "PostToolUse" || eventName === "PostToolUseFailure") && rec.prunedPerm === true) {
+        parsed.prunedPerm = true;
+      }
       if (eventName === "PermissionRequest") {
         if (rec.toolInputTruncated === true) {
           parsed.toolInputTruncated = true;
@@ -369,11 +377,18 @@ export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Prom
   // Best-effort scrub superseded PermissionRequest files (e.g. if an async PermissionRequest finished writing after
   // its resolving PostToolUse/Stop already ran) so sensitive `toolInput` does not linger on disk. Scope-aware:
   // preserves all concurrent unhandled PermissionRequests (same-scope or cross-scope) so ambiguity detection
-  // fails closed, while unlinking every permission actually cleared by a subsequent resolving event.
+  // fails closed, and avoids unlinking a superseded perm while its same scope still has another active perm
+  // (otherwise a subsequent poll would replay the unmarked PostToolUse against the remaining active perm).
   if (prune && valid.length > 0) {
-    const activePermFiles = new Set<string>(listPendingHookPermissions(deduped).map((active) => active.fileName));
+    const pending = listPendingHookPermissions(deduped);
+    const activePermFiles = new Set<string>(pending.map((active) => active.fileName));
+    const activeScopes = new Set<string>(pending.map((active) => active.agentId ?? ""));
     for (const ev of valid) {
-      if (ev.event === "PermissionRequest" && !activePermFiles.has(ev.fileName)) {
+      if (
+        ev.event === "PermissionRequest" &&
+        !activePermFiles.has(ev.fileName) &&
+        !activeScopes.has(ev.agentId ?? "")
+      ) {
         void safeUnlinkRegular(join(opts.eventsDir, ev.fileName));
       }
     }
@@ -406,6 +421,7 @@ export function listPendingHookPermissions(events: readonly HookEventRecord[]): 
       }
       case "PostToolUse":
       case "PostToolUseFailure": {
+        if (ev.prunedPerm) break;
         const queue = pendingByScope.get(scopeKey);
         if (!queue || queue.length === 0) break;
         let removeIdx = -1;
