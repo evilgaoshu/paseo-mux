@@ -16,7 +16,6 @@ import {
   formatRemoteHostOptionLabel,
   normalizeRemoteHostAliases,
   OVERVIEW_QUERY_KEY,
-  usageGuardBanner,
   validateRemoteHostAlias,
   type RemoteHostSummary,
 } from "./helpers.js";
@@ -24,6 +23,7 @@ import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
 import { BackendIcon, Badge, Banner, Button } from "./ui/primitives.js";
 import { paletteFor, SPACE, toneColor, useStyles, type Styles, type Theme } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
+import { useDisableUsagePolling, UsageGuardHealthAction, UsageGuardSettingsAlert, type UsageGuardFixController } from "./ui/usage-guard-banner.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
 
@@ -67,6 +67,7 @@ function HealthCheckResults({
   onConfirmReplace,
   onCancelReplace,
   onCopyHookCommand,
+  usageFix,
 }: {
   report: HealthCheckReport;
   theme: Theme;
@@ -83,6 +84,7 @@ function HealthCheckResults({
   onConfirmReplace(): void;
   onCancelReplace(): void;
   onCopyHookCommand(agentId: string, command: string): void;
+  usageFix: UsageGuardFixController;
 }) {
   const rowPadding = { paddingHorizontal: SPACE.md, paddingVertical: SPACE.sm + 2, gap: SPACE.xs };
   const backendDetailIndent = compact ? 0 : 24 + SPACE.sm;
@@ -340,6 +342,9 @@ function HealthCheckResults({
                   {item.detail}
                 </Text>
               ) : null}
+              {item.id === "paseo-usage-polling" ? (
+                <UsageGuardHealthAction canDisable={item.action === "disable"} fixState={usageFix.state} onFix={() => void usageFix.fix()} styles={styles} dangerStyle={dangerStyle} />
+              ) : null}
             </View>
           ))}
         </View>
@@ -446,30 +451,15 @@ function CopyDiagnostics({ theme, compact }: { theme: PluginSurfaceProps["theme"
   }, []);
 
   const report = useMemo(() => (diagnostics ? buildHealthCheckReport(diagnostics) : null), [diagnostics]);
-  const guardWarning = usageGuardBanner(usageGuard);
+  const usageFix = useDisableUsagePolling({ configPath: usageGuard?.configPath, onUpdated: refreshAfterCompanion });
 
   return (
     <SettingsSection title="Diagnostics">
       <SettingsCard>
-        <SettingsAction
-          label="Health check"
-          hint="Inspect plugin, backend, agent, and Paseo configuration status on demand."
-          actionLabel={checkState.status === "busy" ? "Checking…" : "Run check"}
-          disabled={busy}
-          onPress={runCheck}
-        />
-        <SettingsAction
-          label="Bug report info"
-          actionLabel={state.status === "busy" ? "Collecting…" : "Copy diagnostics"}
-          disabled={busy}
-          onPress={copy}
-        />
+        <SettingsAction label="Health check" hint="Inspect plugin, backend, agent, and Paseo configuration status on demand." actionLabel={checkState.status === "busy" ? "Checking…" : "Run check"} disabled={busy} onPress={runCheck} />
+        <SettingsAction label="Bug report info" actionLabel={state.status === "busy" ? "Collecting…" : "Copy diagnostics"} disabled={busy} onPress={copy} />
       </SettingsCard>
-      {guardWarning ? (
-        <Text accessibilityRole="alert" style={warning}>
-          {guardWarning}
-        </Text>
-      ) : null}
+      <UsageGuardSettingsAlert guard={usageGuard} fixState={usageFix.state} onFix={() => void usageFix.fix()} onDismiss={usageFix.dismiss} styles={styles} theme={theme} warningStyle={warning} />
       {checkState.status === "failed" ? (
         <Text accessibilityRole="alert" style={danger}>
           {checkState.error}
@@ -492,6 +482,7 @@ function CopyDiagnostics({ theme, compact }: { theme: PluginSurfaceProps["theme"
           onConfirmReplace={onConfirmReplace}
           onCancelReplace={() => setConfirmReplaceAgent(null)}
           onCopyHookCommand={onCopyHookCommand}
+          usageFix={usageFix}
         />
       ) : null}
       <Text style={muted}>

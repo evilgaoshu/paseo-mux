@@ -5,7 +5,7 @@
     "client/helpers.ts": 934,
     "client/home.tsx": 935,
     "client/overview.tsx": 1106,
-    "client/settings.tsx": 1147,
+    "client/settings.tsx": 1138,
     "client/ui/pane-sheet.tsx": 905,
     "client/ui/remote-hosts.ts": 1065,
     "client/view.ts": 1152,

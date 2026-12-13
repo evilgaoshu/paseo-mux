@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { USAGE_GUARD_DISABLE_RPC_NAME } from "./persisted-names.js";
 
 /**
  * P3.7 management RPC contracts, shared by server handlers (`server.handle`) and the client (`useRpc`).
@@ -308,6 +309,54 @@ export const paseoUsageGuardSchema = z.object({
   warning: z.string().nullable().default(null),
 });
 export type PaseoUsageGuard = z.infer<typeof paseoUsageGuardSchema>;
+
+export const usageGuardDisableRefusalReasonSchema = z.enum([
+  "invalid_json",
+  "invalid_root",
+  "invalid_daemon",
+  "invalid_usage",
+  "not_a_file",
+]);
+export type UsageGuardDisableRefusalReason = z.infer<typeof usageGuardDisableRefusalReasonSchema>;
+
+export const usageGuardDisableResultSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("updated"),
+    configPath: z.string(),
+    backupPath: z.string().nullable(),
+    created: z.boolean(),
+    restartRequired: z.literal(true),
+    guard: paseoUsageGuardSchema,
+  }),
+  z.object({
+    status: z.literal("already_disabled"),
+    configPath: z.string(),
+    backupPath: z.null(),
+    created: z.literal(false),
+    restartRequired: z.boolean(),
+    guard: paseoUsageGuardSchema,
+  }),
+  z.object({
+    status: z.literal("refused"),
+    configPath: z.string(),
+    backupPath: z.null(),
+    reason: usageGuardDisableRefusalReasonSchema,
+    message: z.string(),
+    guard: paseoUsageGuardSchema,
+  }),
+]);
+export type UsageGuardDisableResult = z.infer<typeof usageGuardDisableResultSchema>;
+
+/**
+ * Explicitly disable Paseo daemon usage polling (`daemon.usage.enabled = false`) in `$PASEO_HOME/config.json`.
+ * Invoked only on an explicit user click; never called automatically. Backs up an existing valid file before
+ * writing atomically, preserves all unrelated keys, and refuses to modify unparseable or non-object configs.
+ */
+export const muxUsageGuardDisableRpc = defineRpc({
+  name: USAGE_GUARD_DISABLE_RPC_NAME,
+  input: z.object({}),
+  output: usageGuardDisableResultSchema,
+});
 
 export const muxOverviewOutputSchema = z.object({
   piEnabled: z.boolean(),

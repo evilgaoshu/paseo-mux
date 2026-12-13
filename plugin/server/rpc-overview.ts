@@ -1,12 +1,13 @@
 import { isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaneCloseIdentity, type SessionHookStatus } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, muxUsageGuardDisableRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaneCloseIdentity, type SessionHookStatus } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { sessionRefOf } from "./binding.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeRexBinaryStatus } from "./cli-versions.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
+import { disablePaseoUsagePolling } from "./paseo-usage-guard.js";
 import { processInstanceId } from "./backend/process-instance.js";
 import { isDefaultBlockingSubprocessReaderDisabled } from "./backend/ps-table-cache.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
@@ -510,6 +511,19 @@ export function registerRexStatusRpc(server: Pick<PluginServerContext, "handle">
       rexBin,
       ...(deps.findRex ? { findRex: deps.findRex } : {}),
     });
+  });
+}
+
+export function registerUsageGuardDisableRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
+  const { deps, hostContext, now, notifyOverviewDirty } = ctx;
+  server.handle(muxUsageGuardDisableRpc, async () => {
+    const result = deps.disablePaseoUsageGuard
+      ? await deps.disablePaseoUsageGuard()
+      : await disablePaseoUsagePolling({ ...hostContext(), now });
+    if (result.status === "updated" || result.status === "already_disabled") {
+      notifyOverviewDirty();
+    }
+    return result;
   });
 }
 
