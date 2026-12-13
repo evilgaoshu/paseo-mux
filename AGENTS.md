@@ -30,7 +30,7 @@ npx vitest run test/turns.test.ts -t "part of a test name"
 
 ## Hard constraints
 
-- **No network requests of its own.** The plugin talks to local backends, CLIs, the Pi companion socket and files on disk. Never call a vendor API, including for models or quota; running an agent CLI that may do so (`agy` quota refresh) needs an explicit user action. No test enforces this.
+- **No network requests of its own.** The plugin talks to local backends, CLIs, the Pi companion socket and files on disk. Never call a vendor API, including for models or quota; running an agent CLI that may do so (`agy` quota refresh) needs an explicit user action. Enforced by `test/no-network.test.ts` (static scan of shipped sources; network modules, `fetch`, TCP `connect`; `node:net` only for Unix sockets in listed files) and, in unit tests, the runtime guard `test/setup-no-network.ts`. Neither sees subprocesses.
 - **The core is agent-neutral.** `index.server.ts`, `server/*.ts` and `server/harness/{types,resolve,jsonl-tail,process-identity,tui-approvals}.ts` never import an adapter or contain an agent name in a string literal (only `server/uninstall-cleanup.ts` may). Agent-specific behaviour goes behind `HarnessAdapter` (`server/harness/types.ts`). Enforced by `test/core-is-neutral.test.ts`.
 - **Backends stay separate.** `server/{backend,herdr-core,rex,tmux}/` never reach `server/harness/`, even transitively, and drivers never import each other. Same test.
 - **Branch on `capabilities()`, not on the backend id or pane-id prefix,** when behaviour depends on what a backend can do (`terminalAttach`, `ansiScreenRead`, `guardedWrite`).
