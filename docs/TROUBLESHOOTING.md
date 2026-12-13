@@ -198,6 +198,30 @@ Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and `Rex` (`
 
 When checking **⋯** details or diagnostics, note that remote workspace/tab IDs include their machine/host prefix (`hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`, `rex:<host>/session:<uuid>`, `rex:<host>/window:<uuid>`). Remote panes cannot be restarted from the local daemon (closing a remote pane via `herdr-core` or `Rex` is supported with live verification).
 
+## Paseo daemon usage polling warning
+
+> Paseo daemon usage polling is active by default and reads local agent OAuth tokens. Set "daemon": { "usage": { "enabled": false } } in your Paseo config.json to disable it.
+
+Paseo enables daemon usage polling unless `daemon.usage.enabled` is explicitly set to `false` in `$PASEO_HOME/config.json` (default `~/.paseo/config.json`). Mux never modifies `config.json` automatically; you can fix it either with the one-click button or by editing the file yourself:
+
+1. **One-click button**: Click **Disable usage polling** next to the warning on the Mux screen or in **Settings → Plugins → Mux → Diagnostics** (after **Run check** or **Copy diagnostics**).
+   - If `config.json` already exists and is valid JSON, Mux saves a backup of the original file to `config.json.paseo-mux-backup-<timestamp>` in the same directory, then atomically sets only `daemon.usage.enabled = false` while preserving every other key.
+   - If `config.json` does not exist yet, Mux creates its parent directory if needed and writes a minimal JSON file setting `daemon.usage.enabled` to `false`.
+   - **Restart the Paseo daemon** afterwards for the setting to take effect.
+2. **Manual edit** (also required if Mux reports `Couldn't update Paseo config automatically` because `config.json` is invalid JSON or root / `daemon` / `daemon.usage` is not a JSON object — in those cases Mux leaves the file untouched with no backup): open `$PASEO_HOME/config.json` (default `~/.paseo/config.json`), merge:
+
+```json
+{
+  "daemon": {
+    "usage": {
+      "enabled": false
+    }
+  }
+}
+```
+
+and then **restart the Paseo daemon** so the change takes effect.
+
 ## Uninstall
 
 ```bash

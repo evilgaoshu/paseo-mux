@@ -30,6 +30,7 @@ let mockCompanionQuery: { data?: Record<string, unknown>; error?: unknown };
 let mockInstallState: { isPending: boolean; error?: unknown; mutate: ReturnType<typeof vi.fn> };
 let mockRpcFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
 let mockRexStatusFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
+let mockDisableUsageGuardFn: ReturnType<typeof vi.fn<(input: unknown) => Promise<unknown>>>;
 let mockCopyText: ReturnType<typeof vi.fn<(text: string) => Promise<void>>>;
 let mockInvalidateQueries: ReturnType<typeof vi.fn<(filters?: unknown) => Promise<void>>>;
 
@@ -71,7 +72,12 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  useRpc: (contract?: { name?: string }) => (contract?.name === "mux.rex.status" ? mockRexStatusFn : mockRpcFn),
+  useRpc: (contract?: { name?: string }) =>
+    contract?.name === "mux.rex.status"
+      ? mockRexStatusFn
+      : contract?.name === "mux.usage-guard.disable"
+        ? mockDisableUsageGuardFn
+        : mockRpcFn,
   useSettings: () => mockSettingsState,
   get useHosts() {
     if (!mockHosts) return undefined;
@@ -214,6 +220,7 @@ beforeEach(() => {
   mockInstallState = { isPending: false, error: undefined, mutate: vi.fn() };
   mockRpcFn = vi.fn<(input: unknown) => Promise<unknown>>();
   mockRexStatusFn = vi.fn<(input: unknown) => Promise<unknown>>(async () => ({ resolvedPath: null, version: null }));
+  mockDisableUsageGuardFn = vi.fn<(input: unknown) => Promise<unknown>>();
   mockCopyText = vi.fn<(text: string) => Promise<void>>(async () => {});
   mockInvalidateQueries = vi.fn<(filters?: unknown) => Promise<void>>(async () => {});
 });
@@ -1199,5 +1206,86 @@ describe("MuxSettings on-demand Health Check", () => {
     const diagText = textContent(diag);
     expect(diagText).toContain("RexExperimental");
     expect(diagText).toContain("GenericExperimental");
+  });
+
+  it("offers one-click Disable usage polling in Diagnostics/Health Check only on click, shows restart notice on success, and manual instructions on refusal", async () => {
+    mockRpcFn.mockResolvedValueOnce(
+      sampleDiagnostics({
+        paseoUsageGuard: {
+          configPath: "~/.paseo/config.json",
+          usageEnabled: "default",
+          safe: false,
+          warning: "Paseo daemon usage polling is active by default.",
+        },
+      }),
+    );
+
+    const initialTree = await renderSettings();
+    expect(mockDisableUsageGuardFn).not.toHaveBeenCalled();
+
+    const runAction = collectElements(initialTree, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
+    await (runAction.props!.onPress as () => Promise<void>)();
+    expect(mockDisableUsageGuardFn).not.toHaveBeenCalled();
+
+    const warnTree = await renderSettings();
+    const diag = collectElements(warnTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const disableBtns = collectElements(
+      diag,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button" && textContent(el) === "Disable usage polling",
+    );
+    expect(disableBtns.length).toBeGreaterThanOrEqual(1);
+
+    // 1) Refused response -> shows manual instructions and keeps button retryable ("Try again").
+    mockDisableUsageGuardFn.mockResolvedValueOnce({
+      status: "refused",
+      configPath: "/home/u/.paseo/config.json",
+      backupPath: null,
+      reason: "invalid_json",
+      message: 'Could not parse /home/u/.paseo/config.json as valid JSON; file was left untouched. Edit it manually to set "daemon": { "usage": { "enabled": false } }, then restart the Paseo daemon.',
+      guard: { configPath: "/home/u/.paseo/config.json", usageEnabled: "default", safe: false, warning: "active" },
+    });
+    await (disableBtns[0]!.props!.onPress as () => Promise<void>)();
+    expect(mockDisableUsageGuardFn).toHaveBeenCalledTimes(1);
+
+    const refusedTree = await renderSettings();
+    const refusedText = textContent(refusedTree);
+    expect(refusedText).toContain("left untouched");
+    expect(refusedText).toContain('"enabled": false');
+    const retryBtns = collectElements(
+      refusedTree,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button" && textContent(el) === "Try again",
+    );
+    expect(retryBtns.length).toBeGreaterThanOrEqual(1);
+
+    // 2) Successful update -> refreshes diagnostics, invalidates overview query, and shows backup + restart notice.
+    mockDisableUsageGuardFn.mockResolvedValueOnce({
+      status: "updated",
+      configPath: "/home/u/.paseo/config.json",
+      backupPath: "/home/u/.paseo/config.json.paseo-mux-backup-2026-12-13T07-00-00-000Z",
+      created: false,
+      restartRequired: true,
+      guard: { configPath: "/home/u/.paseo/config.json", usageEnabled: false, safe: true, warning: null },
+    });
+    mockRpcFn.mockResolvedValueOnce(
+      sampleDiagnostics({
+        paseoUsageGuard: {
+          configPath: "~/.paseo/config.json",
+          usageEnabled: false,
+          safe: true,
+          warning: null,
+        },
+      }),
+    );
+    await (retryBtns[0]!.props!.onPress as () => Promise<void>)();
+    await Promise.resolve();
+    expect(mockDisableUsageGuardFn).toHaveBeenCalledTimes(2);
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+    expect(mockRpcFn).toHaveBeenCalledTimes(2);
+
+    const fixedTree = await renderSettings();
+    const fixedText = textContent(fixedTree);
+    expect(fixedText).toContain("Restart the Paseo daemon");
+    expect(fixedText).toContain("config.json.paseo-mux-backup-");
+    expect(fixedText).toContain("Safe");
   });
 });

@@ -1,7 +1,7 @@
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
-import type { BlockingSubprocess, CliVersions, CompanionStatus, HookStatusComparison, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BlockingSubprocess, CliVersions, CompanionStatus, HookStatusComparison, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
@@ -89,6 +89,8 @@ export interface ManagementDeps {
   companionStatus?(): Promise<CompanionStatus>;
   /** Optional override for the Paseo ToS safety check (`daemon.usage.enabled`); defaults to reading `$PASEO_HOME/config.json`. */
   paseoUsageGuard?(): Promise<PaseoUsageGuard>;
+  /** Optional override for explicitly disabling Paseo daemon usage polling (`mux.usage-guard.disable`). */
+  disablePaseoUsageGuard?(): Promise<UsageGuardDisableResult>;
   /** Optional override for probing installed backend & agent CLI versions in `mux.diagnostics`. */
   cliVersions?(): Promise<CliVersions>;
   /** Optional override for resolving the longest-running descendant subprocess of a local agent PID. */

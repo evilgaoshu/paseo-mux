@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
+import { muxUsageGuardDisableRpc } from "../shared/rpc.js";
 import * as cleanupCore from "../server/uninstall-cleanup-core.mjs";
 import * as tmuxHooks from "../scripts/install-tmux-hooks.mjs";
 import * as piCompanion from "../scripts/install-pi-companion.mjs";
@@ -41,5 +42,11 @@ describe("persisted on-disk names", () => {
       expect(await read(script)).toContain(JSON.stringify(names.PI_COMPANION_MARKER));
     }
     expect((await read("../harness-extension/pi.ts")).startsWith(names.PI_COMPANION_MARKER)).toBe(true);
+  });
+
+  it("usage-guard disable RPC and config backup prefix match persisted-names constants", () => {
+    expect(muxUsageGuardDisableRpc.name).toBe(names.USAGE_GUARD_DISABLE_RPC_NAME);
+    expect(names.USAGE_GUARD_DISABLE_RPC_NAME).toBe("mux.usage-guard.disable");
+    expect(names.PASEO_CONFIG_BACKUP_PREFIX).toBe("config.json.paseo-mux-backup-");
   });
 });

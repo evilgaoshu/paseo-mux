@@ -100,6 +100,7 @@ export interface HealthCheckConfigurationItem {
   readonly statusLabel: "Safe" | "Warning" | "Not checked";
   readonly tone: Extract<StatusTone, "success" | "warning" | "muted">;
   readonly detail: string | null;
+  readonly action: "disable" | null;
 }
 
 export interface HealthCheckReport {
@@ -524,6 +525,7 @@ export function buildHealthCheckReport(diagnostics: Diagnostics): HealthCheckRep
           statusLabel: "Not checked",
           tone: "muted",
           detail: null,
+          action: null,
         }
       : guard.safe
         ? {
@@ -532,6 +534,7 @@ export function buildHealthCheckReport(diagnostics: Diagnostics): HealthCheckRep
             statusLabel: "Safe",
             tone: "success",
             detail: `Usage polling is disabled in ${guard.configPath}.`,
+            action: null,
           }
         : {
             id: "paseo-usage-polling",
@@ -539,6 +542,7 @@ export function buildHealthCheckReport(diagnostics: Diagnostics): HealthCheckRep
             statusLabel: "Warning",
             tone: "warning",
             detail: guard.warning?.trim() || usageGuardBanner(guard),
+            action: "disable",
           },
   ];
 
