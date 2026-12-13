@@ -24,6 +24,10 @@ import {
   type HookWireResponse,
 } from "./hook-decision-protocol.js";
 import { MAX_UNIX_SOCKET_PATH_BYTES, resolveHookSocketPath } from "./hook-socket-path.mjs";
+import { createLogger, extractErrorCode } from "./log.js";
+import { observability } from "./observability.js";
+
+const hookLog = createLogger("hook-decision");
 
 export {
   HOOK_PROTOCOL_VERSION,
@@ -219,6 +223,7 @@ class SocketConnectionHandle implements HookDecisionConnection {
     const line = `${JSON.stringify(formatHookWireResponse(this._nonce, reply))}\n`;
     const byteLength = Buffer.byteLength(line, "utf8");
     if (byteLength > MAX_HOOK_RESPONSE_BYTES) {
+      hookLog.warn("response_too_large", { bytes: byteLength });
       this.writeFallbackBestEffort("response_too_large");
       return Promise.reject(
         new Error(`Hook response exceeds ${MAX_HOOK_RESPONSE_BYTES} UTF-8 bytes (${byteLength} bytes)`),
@@ -363,6 +368,7 @@ export class HookDecisionServer {
       socketPath = path.resolve(this.options.socketPath.trim());
       const pathBytes = Buffer.byteLength(socketPath, "utf8");
       if (pathBytes > MAX_UNIX_SOCKET_PATH_BYTES) {
+        hookLog.warn("server_start_failed", { reason: "path_too_long" });
         return {
           ok: false,
           reason: "path_too_long",
@@ -380,6 +386,7 @@ export class HookDecisionServer {
         ensureStateBase: true,
       });
       if (!resolved.ok) {
+        hookLog.warn("server_start_failed", { reason: resolved.reason });
         return {
           ok: false,
           reason: resolved.reason,
@@ -394,11 +401,15 @@ export class HookDecisionServer {
 
     const dirErr = await ensurePrivateSocketDir(socketDir, currentUid);
     if (dirErr) {
+      hookLog.warn("server_start_failed", { reason: "unsafe_socket_dir" });
       return { ok: false, reason: "unsafe_socket_dir", message: dirErr, socketPath };
     }
 
     const existingErr = await this.prepareSocketPath(socketPath, currentUid);
-    if (existingErr) return existingErr;
+    if (existingErr) {
+      hookLog.warn("server_start_failed", { reason: existingErr.reason });
+      return existingErr;
+    }
 
     const server = net.createServer((socket) => this.handleConnection(socket));
 
@@ -417,6 +428,7 @@ export class HookDecisionServer {
     });
 
     if (listenError) {
+      hookLog.warn("server_start_failed", { reason: "bind_failed", errorCode: extractErrorCode(listenError) });
       try {
         server.close();
       } catch {
@@ -431,11 +443,17 @@ export class HookDecisionServer {
     }
 
     server.on("error", (error) => {
+      hookLog.warn(
+        "socket_error",
+        { errorCode: extractErrorCode(error) },
+        { key: "server_error", windowMs: 60_000, maxInWindow: 5 },
+      );
       this.options.log?.(`hook decision server error: ${error.message}`);
     });
 
     const chmodErr = await this.hardenBoundSocket(socketPath, currentUid);
     if (chmodErr) {
+      hookLog.warn("server_start_failed", { reason: "chmod_failed" });
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await this.unlinkBoundSocketIfSafe(socketPath, currentUid);
       return { ok: false, reason: "chmod_failed", message: chmodErr, socketPath };
@@ -443,6 +461,7 @@ export class HookDecisionServer {
 
     this.server = server;
     this.boundSocketPath = socketPath;
+    hookLog.info("server_started", { source });
     return { ok: true, socketPath, socketDir, source };
   }
 
@@ -608,10 +627,17 @@ export class HookDecisionServer {
     const conn = new SocketConnectionHandle(socket);
 
     if (this.stopping) {
+      hookLog.debug("connection_fallback", { reason: "server_stopping" });
       void conn.sendProtocolFallback("", "server_stopping");
       return;
     }
     if (this.activeConnections.size >= this.maxConcurrentConnections) {
+      hookLog.warn(
+        "connection_fallback",
+        { reason: "capacity_exceeded", active: this.activeConnections.size },
+        { key: "conn_fallback:capacity_exceeded", windowMs: 60_000, maxInWindow: 5 },
+      );
+      observability.recordApprovalHookFallback("capacity_exceeded");
       void conn.sendProtocolFallback("", "capacity_exceeded");
       return;
     }
@@ -627,6 +653,12 @@ export class HookDecisionServer {
       if (requestHandled) return;
       requestHandled = true;
       socket.off("data", onData);
+      hookLog.warn(
+        "connection_fallback",
+        { reason: "read_timeout" },
+        { key: "conn_fallback:read_timeout", windowMs: 60_000, maxInWindow: 5 },
+      );
+      observability.recordApprovalHookFallback("read_timeout");
       void conn.sendProtocolFallback("", "read_timeout");
     }, this.requestReadTimeoutMs);
     readTimer.unref?.();
@@ -645,6 +677,12 @@ export class HookDecisionServer {
           clearTimeout(readTimer);
           socket.off("data", onData);
           chunks.length = 0;
+          hookLog.warn(
+            "connection_fallback",
+            { reason: "request_too_large" },
+            { key: "conn_fallback:request_too_large", windowMs: 60_000, maxInWindow: 5 },
+          );
+          observability.recordApprovalHookFallback("request_too_large");
           void conn.sendProtocolFallback("", "request_too_large");
           return;
         }
@@ -659,6 +697,12 @@ export class HookDecisionServer {
 
       if (totalLineBytes > MAX_HOOK_REQUEST_BYTES) {
         chunks.length = 0;
+        hookLog.warn(
+          "connection_fallback",
+          { reason: "request_too_large" },
+          { key: "conn_fallback:request_too_large", windowMs: 60_000, maxInWindow: 5 },
+        );
+        observability.recordApprovalHookFallback("request_too_large");
         void conn.sendProtocolFallback("", "request_too_large");
         return;
       }
@@ -672,6 +716,12 @@ export class HookDecisionServer {
 
       const parsed = parseHookWireRequest(lineBuf.toString("utf8"));
       if (!parsed.ok) {
+        hookLog.warn(
+          "protocol_error",
+          { reason: parsed.reason },
+          { key: `protocol_error:${parsed.reason}`, windowMs: 60_000, maxInWindow: 5 },
+        );
+        observability.recordApprovalHookFallback("protocol_error");
         void conn.sendProtocolFallback(parsed.nonce, parsed.reason);
         return;
       }
@@ -679,7 +729,13 @@ export class HookDecisionServer {
       conn.setNonce(parsed.request.nonce);
       Promise.resolve()
         .then(() => this.options.onRequest(parsed.request, conn))
-        .catch(() => {
+        .catch((error) => {
+          hookLog.warn(
+            "handler_error",
+            { errorCode: extractErrorCode(error) },
+            { key: "handler_error", windowMs: 60_000, maxInWindow: 5 },
+          );
+          observability.recordApprovalHookFallback("handler_error");
           if (!conn.hasReplied && conn.isOpen) {
             void conn.sendProtocolFallback(parsed.request.nonce, "handler_error");
           }

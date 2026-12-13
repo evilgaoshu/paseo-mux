@@ -29,7 +29,18 @@ import type {
   PendingDecision,
   ResolveResult,
 } from "../types.js";
+import { extractErrorCode } from "../../log.js";
 import { claudeHookApprovalDetailSource, resolveClaudeHookSessionId } from "./hook-approval-detail.js";
+import {
+  findExternallyResolvedHookEntries,
+  logHookConfirmationPending,
+  logHookConfirmationSettled,
+  logHookExternalCancel,
+  logHookInterruptResult,
+  logHookProcessInfoFailed,
+  logHookRequestFallback,
+  logHookRequestReceived,
+} from "./hook-approval-log.js";
 import {
   DEFAULT_DENY_MESSAGE,
   DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
@@ -44,7 +55,6 @@ import {
   buildHookPendingApproval,
   checkClaudeHookToolEligibility,
   evaluateConfirmationTransition,
-  findExternallyResolvedHookIds,
   formatClaudeHookApprovalCard,
   hasResolvingLifecycleEvent,
   isValidHookAncestors,
@@ -338,17 +348,23 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
   };
 
   const handleRequest = async (request: HookWireRequest, connection: HookDecisionConnection): Promise<void> => {
+    const isSubagent = Boolean(request.agentId?.trim());
+    const fallback = (reason: string, paneId?: string, errorCode?: string, wireReason: string = reason) => {
+      logHookRequestFallback(reason, { paneId, toolName: request.toolName, isSubagent, errorCode });
+      return sendFallback(connection, wireReason);
+    };
+    logHookRequestReceived(request);
     try {
       const eligibility = checkClaudeHookToolEligibility(request);
       if (!eligibility.ok) {
-        await sendFallback(connection, eligibility.reason);
+        await fallback(eligibility.reason);
         return;
       }
 
       const agentId = request.agentId?.trim() ?? "";
       const cardResult = formatClaudeHookApprovalCard(eligibility.toolName, request.toolInput, agentId, request.agentType);
       if (!cardResult.ok) {
-        await sendFallback(connection, cardResult.reason);
+        await fallback(cardResult.reason);
         return;
       }
 
@@ -365,18 +381,18 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         env,
       });
       if (waitMs === null) {
-        await sendFallback(connection, "disabled");
+        await fallback("disabled");
         return;
       }
 
       const candidates = resolveCandidateLocalTerminalIds(request.pane, deps.host);
       if (!candidates.ok) {
-        await sendFallback(connection, candidates.reason);
+        await fallback(candidates.reason);
         return;
       }
 
       if (!isValidHookAncestors(request.ancestors)) {
-        await sendFallback(connection, "invalid_ancestors");
+        await fallback("invalid_ancestors", candidates.terminalIds[0]);
         return;
       }
       if (
@@ -385,12 +401,12 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         request.ts <= 0 ||
         Math.abs(now() - request.ts) > HOOK_MAX_CLOCK_SKEW_MS
       ) {
-        await sendFallback(connection, "invalid_timestamp");
+        await fallback("invalid_timestamp", candidates.terminalIds[0]);
         return;
       }
       const requestSessionId = typeof request.sessionId === "string" ? request.sessionId.trim() : "";
       if (!requestSessionId) {
-        await sendFallback(connection, "session_mismatch");
+        await fallback("session_mismatch", candidates.terminalIds[0]);
         return;
       }
 
@@ -401,7 +417,22 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         }
       }
       if (activeMatches.length === 0) {
-        await sendFallback(connection, "no_active_session");
+        const candidateSet = new Set(candidates.terminalIds);
+        const hasDisconnectedSession = deps.openSessions
+          .all()
+          .some(
+            (s) =>
+              s.state.outcome === "active" &&
+              s.adapter.id === "claude" &&
+              !s.state.connected &&
+              candidateSet.has(s.state.binding.terminalId),
+          );
+        await fallback(
+          hasDisconnectedSession ? "session_disconnected" : "session_not_bound",
+          candidates.terminalIds[0],
+          undefined,
+          "no_active_session",
+        );
         return;
       }
 
@@ -409,7 +440,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         ({ session }) => resolveClaudeHookSessionId(session.state.binding.sessionRef) === requestSessionId,
       );
       if (sessionMatches.length === 0) {
-        await sendFallback(connection, "session_mismatch");
+        await fallback("session_mismatch", activeMatches[0]?.terminalId);
         return;
       }
 
@@ -417,7 +448,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         deps.hasActiveViewer(terminalId, session.paseoAgentId),
       );
       if (!viewedMatch) {
-        await sendFallback(connection, "no_active_viewer");
+        await fallback("no_active_viewer", sessionMatches[0]?.terminalId);
         return;
       }
 
@@ -425,7 +456,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       const occupant = session.state.binding.occupant;
       const paneId = session.observation.paneId();
       if (!occupant || !paneId || remoteHostOf(paneId) !== null || remoteHostOf(terminalId) !== null) {
-        await sendFallback(connection, "remote_pane");
+        await fallback("remote_pane", terminalId);
         return;
       }
 
@@ -443,7 +474,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         now,
       });
       if (!identity.ok) {
-        await sendFallback(connection, identity.reason);
+        await fallback(identity.reason, terminalId);
         return;
       }
 
@@ -453,15 +484,15 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         session.state.binding.occupant?.instanceId !== occupant.instanceId ||
         session.state.binding.occupant?.pid !== occupant.pid
       ) {
-        await sendFallback(connection, "no_active_session");
+        await fallback(!session.state.connected ? "session_disconnected" : "no_active_session", terminalId, undefined, "no_active_session");
         return;
       }
       if (resolveClaudeHookSessionId(session.state.binding.sessionRef) !== requestSessionId) {
-        await sendFallback(connection, "session_mismatch");
+        await fallback("session_mismatch", terminalId);
         return;
       }
       if (!deps.hasActiveViewer(terminalId, session.paseoAgentId)) {
-        await sendFallback(connection, "no_active_viewer");
+        await fallback("no_active_viewer", terminalId);
         return;
       }
 
@@ -487,8 +518,8 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         meta,
       });
       if (admitted.admitted) wakeSession(session);
-    } catch {
-      await sendFallback(connection, "internal_error");
+    } catch (error) {
+      await fallback("internal_error", undefined, extractErrorCode(error));
     }
   };
 
@@ -533,6 +564,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         terminalResolvedBeforeWrite,
         leftBlocked: false,
       });
+      logHookConfirmationPending(entry.requestId, ctx.pane.terminalId, action, entry.toolName);
     }
     return outcome;
   };
@@ -585,8 +617,9 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
               }
             }
           }
-        } catch {
+        } catch (error) {
           // Failed process_info read is `unknown`.
+          logHookProcessInfoFailed(terminalId, error);
         }
 
         if (livePids) {
@@ -605,8 +638,10 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
 
         if (lifecycle.readable && lifecycle.events.length > 0) {
           const stillWaiting = listOwned().filter((entry) => entry.state === "waiting");
-          for (const resolvedId of findExternallyResolvedHookIds(stillWaiting, lifecycle.events)) {
-            deps.broker.cancel(resolvedId, "resolved_in_terminal", "cancelled");
+          for (const resolved of findExternallyResolvedHookEntries(stillWaiting, lifecycle.events)) {
+            if (deps.broker.cancel(resolved.requestId, "resolved_in_terminal", "cancelled")) {
+              logHookExternalCancel(resolved.requestId, terminalId, resolved.source);
+            }
           }
         }
 
@@ -622,7 +657,9 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
           }
           for (const entry of remainingMainWaiting) {
             if (advanceMainThreadWatch(state.mainThreadTrackers, entry.requestId, ctx.status, parsedScreenKey)) {
-              deps.broker.cancel(entry.requestId, "resolved_in_terminal", "cancelled");
+              if (deps.broker.cancel(entry.requestId, "resolved_in_terminal", "cancelled")) {
+                logHookExternalCancel(entry.requestId, terminalId, "screen_watch");
+              }
             }
           }
         }
@@ -639,6 +676,9 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
           });
           if (settled !== null) {
             state.confirmations.delete(requestId);
+            if (settled === "confirmed" || settled === "unconfirmed" || settled === "contradicted") {
+              logHookConfirmationSettled(tracker, terminalId, settled, nowMs);
+            }
             pushOutcome(state, {
               seq: ++state.seq,
               id: tracker.requestId,
@@ -826,8 +866,15 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         }
       }
 
-      if (uncertainMessages.length > 0) return { type: "uncertain", message: uncertainMessages[0]! };
-      if (outcomes.length > 0) return { type: "interrupted", outcomes };
+      if (uncertainMessages.length > 0) {
+        logHookInterruptResult(terminalId, "uncertain", outcomes.length);
+        return { type: "uncertain", message: uncertainMessages[0]! };
+      }
+      if (outcomes.length > 0) {
+        logHookInterruptResult(terminalId, "interrupted", outcomes.length);
+        return { type: "interrupted", outcomes };
+      }
+      logHookInterruptResult(terminalId, "rejected", 0);
       return { type: "rejected", message: rejectedMessages[0] ?? "Pending hook approval was rejected before delivery." };
     },
 

@@ -1,6 +1,9 @@
 import { sleep as defaultSleep } from "../backend/async.js";
+import { createLogger, extractErrorCode } from "../log.js";
+import { observability } from "../observability.js";
 import type { ApprovalHarnessId } from "./approval-options.js";
 import {
+  classifyAllowScopeDegradeReason,
   computeAllowScope,
   formatCardDetail,
   formatCardReason,
@@ -33,6 +36,7 @@ import type {
 } from "./types.js";
 
 const MAX_TRACKED_SESSIONS = 64;
+const approvalsLog = createLogger("approvals");
 
 export interface TuiApprovalOptions {
   /** Human-readable harness label shown as the permission card's tool name/title prefix. */
@@ -74,6 +78,7 @@ export function createTuiApprovalSupport(
   const denyKeys = [...(options.denyKeys ?? ["esc"])];
   const sleep = options.sleep ?? defaultSleep;
   const hookWaitDelaysMs = options.hookWaitDelaysMs ?? DEFAULT_HOOK_ARRIVAL_WAIT_DELAYS_MS;
+  const adapterId = options.harness ?? "unknown";
   const resolveConfig: TuiApprovalResolveConfig = {
     label: options.label,
     harness: options.harness,
@@ -136,8 +141,13 @@ export function createTuiApprovalSupport(
       let screenText = "";
       try {
         screenText = await readVisibleScreen(ctx, paneId, signal);
-      } catch {
+      } catch (error) {
         // Screen preview is best-effort; still show a card while the pane is genuinely blocked.
+        approvalsLog.warn(
+          "screen_read_failed",
+          { paneId, adapter: adapterId, phase: "snapshot", errorCode: extractErrorCode(error) },
+          { key: `screen_read:${paneId}`, windowMs: 60_000, maxInWindow: 5 },
+        );
       }
       let dialog = parseDialog(screenText, options.label, options.harness);
       const resolvedInEpisode = state.lastResolvedKey !== null || state.lastResolvedFingerprint !== null;
@@ -199,9 +209,17 @@ export function createTuiApprovalSupport(
       ) {
         // Late hook arrival for a cut-off screen-only card: NEVER mutate under the same `pending.id`;
         // instead check once (no wait) and supersede with a fresh `pending.id` if a verified match arrived.
-        const lateLookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal);
-        if (lateLookup.status === "matched" && matchesHookCommandOnScreen(dialog, lateLookup.detail.command)) {
-          lateHookUpgradeMatch = lateLookup.detail;
+        const lateLookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
+        if (lateLookup.status === "matched") {
+          if (matchesHookCommandOnScreen(dialog, lateLookup.detail.command)) {
+            lateHookUpgradeMatch = lateLookup.detail;
+          } else {
+            approvalsLog.warn(
+              "hook_detail_skipped",
+              { paneId, adapter: adapterId, detailStatus: "unavailable", reason: "command_not_on_screen" },
+              { key: `hook_detail:${paneId}:command_not_on_screen`, windowMs: 60_000, maxInWindow: 3 },
+            );
+          }
         }
       }
 
@@ -259,7 +277,7 @@ export function createTuiApprovalSupport(
 
       let matchedHook: HookApprovalDetailMatch | null = lateHookUpgradeMatch;
       if (!matchedHook && dialog.key !== null && dialog.commandCandidate !== null && options.hookDetailSource) {
-        let lookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal);
+        let lookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
         let waited = false;
         if (lookup.status === "none" && lookup.hooksInstalled && hookWaitDelaysMs.length > 0) {
           for (const delayMs of hookWaitDelaysMs) {
@@ -271,7 +289,7 @@ export function createTuiApprovalSupport(
             }
             if (signal?.aborted) break;
             waited = true;
-            lookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal);
+            lookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
             if (lookup.status !== "none") break;
           }
         }
@@ -290,13 +308,26 @@ export function createTuiApprovalSupport(
               return { ...snapshot(), pending: [] };
             }
             dialog = refreshed;
-          } catch {
+          } catch (error) {
             // If re-read fails after waiting, fail closed and fall back to screen without hook detail.
+            approvalsLog.warn(
+              "screen_read_failed",
+              { paneId, adapter: adapterId, phase: "hook_wait_refresh", errorCode: extractErrorCode(error) },
+              { key: `screen_read_refresh:${paneId}`, windowMs: 60_000, maxInWindow: 5 },
+            );
             lookup = { status: "unavailable" };
           }
         }
-        if (lookup.status === "matched" && matchesHookCommandOnScreen(dialog, lookup.detail.command)) {
-          matchedHook = lookup.detail;
+        if (lookup.status === "matched") {
+          if (matchesHookCommandOnScreen(dialog, lookup.detail.command)) {
+            matchedHook = lookup.detail;
+          } else {
+            approvalsLog.warn(
+              "hook_detail_skipped",
+              { paneId, adapter: adapterId, detailStatus: "unavailable", reason: "command_not_on_screen" },
+              { key: `hook_detail:${paneId}:command_not_on_screen`, windowMs: 60_000, maxInWindow: 3 },
+            );
+          }
         }
       }
 
@@ -320,6 +351,43 @@ export function createTuiApprovalSupport(
         (active.key === null || scopeReissue || screenTruncationDiffers || upgradedFromTruncated || Boolean(lateHookUpgradeMatch))
           ? active.pending.id
           : undefined;
+      const pendingId = `tui-approval:${++state.nextId}:${dialog.fingerprint.slice(0, 8)}`;
+      if (effectiveScope === "none") {
+        const degradeReason =
+          classifyAllowScopeDegradeReason(dialog, {
+            truncated: effectiveTruncated,
+            truncationReason: effectiveTruncationReason,
+          }) ?? "unrecognized_options";
+        observability.recordApprovalDegraded(degradeReason, dialog.key === null);
+        approvalsLog.warn(
+          "card_degraded",
+          {
+            paneId,
+            adapter: adapterId,
+            channel: "screen",
+            requestId: pendingId,
+            allowScope: "none",
+            reason: degradeReason,
+            ...(effectiveTruncationReason ? { truncationReason: effectiveTruncationReason } : {}),
+            optionCount: dialog.options.length,
+            ambiguousCursor: dialog.ambiguousCursor === true,
+          },
+          { key: `degraded:${paneId}:${degradeReason}`, windowMs: 60_000, maxInWindow: 10 },
+        );
+      } else if (dialog.ambiguousCursor === true) {
+        approvalsLog.warn(
+          "card_ambiguous_cursor",
+          {
+            paneId,
+            adapter: adapterId,
+            channel: "screen",
+            requestId: pendingId,
+            allowScope: effectiveScope,
+            optionCount: dialog.options.length,
+          },
+          { key: `ambiguous_cursor:${paneId}`, windowMs: 60_000, maxInWindow: 10 },
+        );
+      }
       state.lastResolvedKey = null;
       state.lastResolvedFingerprint = null;
       state.active = {
@@ -328,7 +396,7 @@ export function createTuiApprovalSupport(
         ...(effectiveTruncationReason ? { truncationReason: effectiveTruncationReason } : {}),
         hookDetail: matchedHook ? { recordId: matchedHook.recordId, command: matchedHook.command } : null,
         pending: {
-          id: `tui-approval:${++state.nextId}:${dialog.fingerprint.slice(0, 8)}`,
+          id: pendingId,
           kind: "tool",
           toolName: options.label,
           title: dialog.title,

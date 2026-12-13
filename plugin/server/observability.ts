@@ -1,4 +1,5 @@
 import type {
+  ApprovalStats,
   DedupStats,
   DeliveryStats,
   ObservabilityDiagnostics,
@@ -36,6 +37,10 @@ export type TranscriptEventKind =
   | "bind_fallback_flush";
 
 export type UnseenTriggerKind = keyof UnseenTriggerCounts;
+
+export type ApprovalHookDecisionOutcome = "allow" | "deny" | "uncertain";
+
+export type ApprovalHookConfirmationOutcome = "confirmed" | "unconfirmed" | "contradicted";
 
 export interface FreezeRecordInput {
   paneId: string;
@@ -139,6 +144,16 @@ export class ObservabilityStore {
     assistantCompleted: 0,
     markTurnCompleted: 0,
   };
+
+  private approvalBlindCards = 0;
+  private approvalDegradedByReason = new Map<string, number>();
+  private approvalScreenRefusals = 0;
+  private approvalScreenRefusalsByCode = new Map<string, number>();
+  private approvalHookRequests = 0;
+  private approvalHookDecisions = { allow: 0, deny: 0, uncertain: 0 };
+  private approvalHookFallbacks = 0;
+  private approvalHookFallbacksByReason = new Map<string, number>();
+  private approvalHookConfirmations = { confirmed: 0, unconfirmed: 0, contradicted: 0 };
 
   recordDelivery(outcome: DeliveryOutcome, reason?: string): void {
     switch (outcome) {
@@ -249,6 +264,33 @@ export class ObservabilityStore {
     this.negativeCacheHits += 1;
   }
 
+  recordApprovalDegraded(reason: string, isBlindCard = false): void {
+    if (isBlindCard) this.approvalBlindCards += 1;
+    incrementBoundedCodeMap(this.approvalDegradedByReason, reason);
+  }
+
+  recordApprovalScreenRefusal(code: string): void {
+    this.approvalScreenRefusals += 1;
+    incrementBoundedCodeMap(this.approvalScreenRefusalsByCode, code);
+  }
+
+  recordApprovalHookRequest(): void {
+    this.approvalHookRequests += 1;
+  }
+
+  recordApprovalHookDecision(outcome: ApprovalHookDecisionOutcome): void {
+    this.approvalHookDecisions[outcome] += 1;
+  }
+
+  recordApprovalHookFallback(reason: string): void {
+    this.approvalHookFallbacks += 1;
+    incrementBoundedCodeMap(this.approvalHookFallbacksByReason, reason);
+  }
+
+  recordApprovalHookConfirmation(outcome: ApprovalHookConfirmationOutcome): void {
+    this.approvalHookConfirmations[outcome] += 1;
+  }
+
   reset(): void {
     this.delivery = {
       accepted: 0,
@@ -293,6 +335,15 @@ export class ObservabilityStore {
       assistantCompleted: 0,
       markTurnCompleted: 0,
     };
+    this.approvalBlindCards = 0;
+    this.approvalDegradedByReason.clear();
+    this.approvalScreenRefusals = 0;
+    this.approvalScreenRefusalsByCode.clear();
+    this.approvalHookRequests = 0;
+    this.approvalHookDecisions = { allow: 0, deny: 0, uncertain: 0 };
+    this.approvalHookFallbacks = 0;
+    this.approvalHookFallbacksByReason.clear();
+    this.approvalHookConfirmations = { confirmed: 0, unconfirmed: 0, contradicted: 0 };
   }
 
   snapshot(live?: ObservabilityLiveInput): ObservabilityDiagnostics | undefined {
@@ -397,6 +448,42 @@ export class ObservabilityStore {
         ...(hasTriggers ? { triggers: { ...this.unseenTriggers } } : {}),
       };
       out.unseen = unseen;
+    }
+
+    const hasApprovals =
+      this.approvalBlindCards > 0 ||
+      this.approvalDegradedByReason.size > 0 ||
+      this.approvalScreenRefusals > 0 ||
+      this.approvalScreenRefusalsByCode.size > 0 ||
+      this.approvalHookRequests > 0 ||
+      this.approvalHookDecisions.allow > 0 ||
+      this.approvalHookDecisions.deny > 0 ||
+      this.approvalHookDecisions.uncertain > 0 ||
+      this.approvalHookFallbacks > 0 ||
+      this.approvalHookFallbacksByReason.size > 0 ||
+      this.approvalHookConfirmations.confirmed > 0 ||
+      this.approvalHookConfirmations.unconfirmed > 0 ||
+      this.approvalHookConfirmations.contradicted > 0;
+    if (hasApprovals) {
+      const degradedByReason = mapToRecord(this.approvalDegradedByReason);
+      const refusalByCode = mapToRecord(this.approvalScreenRefusalsByCode);
+      const fallbackByReason = mapToRecord(this.approvalHookFallbacksByReason);
+      const approvals: ApprovalStats = {
+        blindCards: this.approvalBlindCards,
+        ...(degradedByReason ? { degradedByReason } : {}),
+        screenRefusals: {
+          total: this.approvalScreenRefusals,
+          ...(refusalByCode ? { byCode: refusalByCode } : {}),
+        },
+        hookRequests: this.approvalHookRequests,
+        hookDecisions: { ...this.approvalHookDecisions },
+        hookFallbacks: {
+          total: this.approvalHookFallbacks,
+          ...(fallbackByReason ? { byReason: fallbackByReason } : {}),
+        },
+        hookConfirmations: { ...this.approvalHookConfirmations },
+      };
+      out.approvals = approvals;
     }
 
     return Object.keys(out).length > 0 ? out : undefined;

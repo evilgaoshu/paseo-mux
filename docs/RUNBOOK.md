@@ -18,7 +18,7 @@ Collect these three artefacts first:
    - `paseoUsageGuard`: `{ configPath, usageEnabled, safe, warning }`
    - `cliVersions`, `compatWarnings`
    - `hookStatusComparison` (local tmux + Claude shadow counters only)
-   - `observability` (privacy-safe aggregate counters and bounded summaries, omitted when empty; schema in `plugin/shared/observability.ts`, store in `plugin/server/observability.ts`): `delivery`, `sessions` (including up to 10 `recentFreezes` with allowlisted `{ at, paneId, adapter, reason }`), `dedup`, `sessionRef`, `transcript`, and `unseen`
+   - `observability` (privacy-safe aggregate counters and bounded summaries, omitted when empty; schema in `plugin/shared/observability.ts`, store in `plugin/server/observability.ts`): `delivery`, `sessions` (including up to 10 `recentFreezes` with allowlisted `{ at, paneId, adapter, reason }`), `dedup`, `sessionRef`, `transcript`, `unseen`, and `approvals`
    - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }` plus optional allowlisted metadata fields (`agent`, `status`, `plain`, `pid`, `tty`, `finishedUnseen`, `sessionRefLayer`)
    - `counts`: `{ agents, inputReady, degraded, readOnly, unknown }`
 2. **Plugin logs** (`paseo plugin logs paseo-mux` and `$PASEO_HOME/daemon.log`).
@@ -228,8 +228,30 @@ TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-a
 
 ### Start here
 
-1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions (note: `ApprovalController`, `tui-approvals.ts`, and `hook-approval-detail.ts` emit no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:approvals]` and `[paseo-mux:hook-decision]` lines (all emitted on `stdout`; zero `tool_input`, command content, screen text, prompt text, option labels, or card titles/descriptions are ever logged):
+   - **Synchronous hook decision lifecycle (`[paseo-mux:hook-decision]`, `plugin/server/hook-decision-server.ts`, `hook-decision-broker.ts`, `harness/claude/hook-approval-decision.ts`, `hook-approval-log.ts`):**
+     - `event=server_started` (`info`, `source`), `event=server_start_failed` (`warn`, `reason`, optional `errorCode`), `event=socket_error` (`warn`, rate-limited, `errorCode`), `event=connection_fallback` (`debug`/`warn`, `reason` = `server_stopping` / `capacity_exceeded` / `read_timeout` / `request_too_large`), `event=protocol_error` (`warn`, rate-limited, `reason` = `malformed_json` / `invalid_envelope` / `unsupported_version` / `invalid_nonce`), `event=handler_error` (`warn`, rate-limited, `errorCode`), `event=response_too_large` (`warn`, `bytes`)
+     - `event=request_received` (`info`): `adapter`, `tool` (allowlisted tool name or `other`), `isSubagent`, `inputTruncated`
+     - `event=request_fallback` (`info` for expected fallbacks `no_active_viewer` / `session_not_bound` / `session_disconnected` / `no_active_session` / `unsupported_tool` / `unsupported_agent` / `unsupported_event` / `disabled` / `remote_pane`; `warn` for validation/internal failures `session_mismatch` / `process_changed` / `ancestry_mismatch` / `identity_mismatch` / `stale_timestamp` / `invalid_ancestors` / `invalid_timestamp` / `tool_input_truncated` / `invalid_tool_input` / `invalid_pane` / `process_info_unavailable` / `identity_probe_failed` / `start_time_unavailable` / `internal_error`): `adapter`, `reason`, optional `paneId`, `tool`, `isSubagent`, `errorCode`
+     - `event=wait_started` (`info`): `requestId`, `paneId`, `waitMs`, `allowScope`, `truncated`, `isSubagent`; `event=admit_rejected` (`info`/`warn`): `paneId`, `reason` (`broker_stopped` / `connection_closed` / `capacity_exceeded`)
+     - `event=decision_delivered` (`info`): `requestId`, `paneId`, `action` (`allow` / `deny` / `deny_interrupt`), `durationMs`, `isSubagent`
+     - `event=decision_rejected` (`warn`): `requestId`, optional `paneId`, `action`, `code`, optional `reason`, `errorCode`; `event=decision_uncertain` (`warn`): `requestId`, `paneId`, `action`, `errorCode`, `durationMs`
+     - `event=wait_timeout` / `client_disconnected` / `request_cancelled` (`info`): `requestId`, `paneId`, `durationMs`, plus `action` & `reason` on cancel; `event=cancelled_external` (`info`): `adapter`, `requestId`, `paneId`, `source` (`PostToolUse` / `PostToolUseFailure` / `Stop` / `screen_watch`)
+     - `event=confirmation_pending` (`info`) & `event=confirmation_settled` (`info` for `confirmed`, `warn` for `unconfirmed` / `contradicted`): `adapter`, `requestId`, `paneId`, `action`, `tool`, `confirmation`, optional `durationMs`
+     - `event=hook_interrupt` (`info`/`warn`): `adapter`, `paneId`, `outcome` (`interrupted` / `rejected` / `uncertain`), `count`; `event=process_info_failed` (`warn`, rate-limited): `adapter`, `paneId`, `errorCode`
+   - **Screen approval degradation, polling & hook detail enrichment (`[paseo-mux:approvals]`, `plugin/server/approvals.ts`, `harness/tui-approvals.ts`, `harness/tui-approval-hook.ts`, `harness/claude/hook-approval-detail.ts`):**
+     - `event=card_degraded` (`warn`, logged on new card / state change only, rate-limited): `paneId`, `adapter`, `channel=screen`, `requestId`, `allowScope=none`, `reason` (`anchor_none` / `anchor_superseded` / `anchor_unclear` / `screen_cutoff` / `card_truncated` / `mixed_once_and_trust` / `ambiguous_cursor` / `grants_beyond_once` / `unrecognized_options` / `no_options`), optional `truncationReason`, `optionCount`, `ambiguousCursor`
+     - `event=card_ambiguous_cursor` (`warn`, rate-limited): `paneId`, `adapter`, `channel=screen`, `requestId`, `allowScope`, `optionCount`
+     - `event=screen_read_failed` (`warn`, rate-limited): `paneId`, `adapter`, `phase` (`snapshot` / `hook_wait_refresh`), `errorCode`; `event=snapshot_failed` (`warn`, rate-limited): `paneId`, `adapter`, `errorCode`, `identityTrouble`
+     - `event=hook_detail_skipped` (`debug`/`info` for `none`, `warn` for `ambiguous` / `unavailable`, rate-limited per `paneId + reason`): `paneId`, `adapter`, `detailStatus`, `reason` (`remote_pane` / `unsupported_pane` / `session_mismatch` / `pid_mismatch` / `process_info_failed` / `foreground_unknown` / `no_live_pids` / `lookup_error` / `multiple_pending` / `no_pending_event` / `non_bash` / `tool_input_truncated` / `missing_command` / `command_not_on_screen`), optional `count`, `hooksInstalled`, `errorCode`
+   - **Screen approval resolution & controller refusals (`[paseo-mux:approvals]`, `plugin/server/harness/tui-approval-resolve.ts`, `plugin/server/approvals.ts`):**
+     - `event=screen_resolve_ok` (`info`): `paneId`, `adapter`, `channel=screen`, `requestId`, `action`, optional `optionScope`, `mode`
+     - `event=screen_resolve_refused` (`warn`): `paneId`, `adapter`, `channel=screen`, `requestId`, `action`, `code` (`unsafe_selection` / `truncated_dialog` / `dialog_changed` / `identity_mismatch` / `already_resolved` / `not_pending` / `unavailable` / `invalid_decision`), optional `reason`, `guardedCode` (`screen_changed` / `process_changed` / `unavailable`), `errorCode`, `mode`
+     - `event=screen_resolve_uncertain` (`warn`): `paneId`, `adapter`, `channel=screen`, `requestId`, `action`, `reason` (`malformed_guarded_reply` / `guarded_send_error`), optional `errorCode`
+     - `event=decision_refused` (`warn`), `event=resolve_error` (`warn`), `event=uncertain_reemitted` (`warn`), `event=hook_interrupt_error` (`warn`)
 2. Check `mux.diagnostics`:
+   - `observability.approvals` (omitted when all counters are zero): `{ blindCards, degradedByReason?, screenRefusals: { total, byCode? }, hookRequests, hookDecisions: { allow, deny, uncertain }, hookFallbacks: { total, byReason? }, hookConfirmations: { confirmed, unconfirmed, contradicted } }`
+   - `hookDecisions` (live broker counters: `active`, `admitted`, `allowed`, `denied`, `fallbacks`, `cancelled`, `expired`, `disconnected`, `uncertain`, `capacityRejected`)
    - `sessionHooks.claude.state` (if checking Claude hook detail enrichment)
    - `backends.<name>.{available, error}`
    - `compatWarnings`

@@ -20,7 +20,10 @@ import { tmuxAttachArgs } from "./server/tmux/client.js";
 import { PaseoHost, type PaseoSessionApi } from "./server/host.js";
 import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
+import { createLogger } from "./server/log.js";
 import { observability } from "./server/observability.js";
+
+const hookDecisionLog = createLogger("hook-decision");
 
 /** How often the plugin samples backends to stamp agent state changes. */
 const STATE_POLL_MS = 5000;
@@ -87,6 +90,9 @@ export default function contribute(server: PluginServerContext) {
       const matched = resolver.select(request.agent);
       const runtime = matched ? hookRuntimes.get(matched.id) : undefined;
       if (!runtime) {
+        observability.recordApprovalHookRequest();
+        observability.recordApprovalHookFallback("unsupported_agent");
+        hookDecisionLog.info("request_fallback", { reason: "unsupported_agent" });
         if (connection.isOpen && !connection.hasReplied) {
           await connection.send({ action: "fallback", reason: "unsupported_agent" }).catch(() => {});
         }

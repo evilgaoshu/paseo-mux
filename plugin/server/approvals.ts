@@ -23,6 +23,10 @@ import {
   effectiveApprovalAllowScope,
   parsePermissionDecision,
 } from "./approvals-cards.js";
+import { createLogger, extractErrorCode } from "./log.js";
+import { observability } from "./observability.js";
+
+const approvalsLog = createLogger("approvals");
 
 /** Approvals need both halves of the adapter contract. */
 export function supportsApprovals(adapter: HarnessAdapter): boolean {
@@ -182,6 +186,13 @@ export class ApprovalController {
     try {
       result = await interrupt.call(this.adapter, target, this.session.signal, this.approvalContext());
     } catch (error) {
+      approvalsLog.warn("hook_interrupt_error", {
+        paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
+        adapter: this.adapter.id,
+        channel: "hook",
+        errorCode: extractErrorCode(error),
+        outcome: "uncertain",
+      });
       return { type: "uncertain", message: messageOf(error) };
     }
     if (this.closed || !this.session.current(generation)) return result;
@@ -310,6 +321,17 @@ export class ApprovalController {
       const code = (error as { code?: unknown } | null)?.code;
       const identityTrouble = code === "ref_mismatch" || code === "identity_mismatch" || code === "no_session" ||
         /identity|mismatch/i.test(messageOf(error));
+      const paneId = this.session.observation.paneId() ?? this.session.state.binding.terminalId;
+      approvalsLog.warn(
+        "snapshot_failed",
+        {
+          paneId,
+          adapter: this.adapter.id,
+          errorCode: extractErrorCode(error),
+          identityTrouble,
+        },
+        { key: `snapshot_failed:${this.session.state.binding.terminalId}`, windowMs: 60_000, maxInWindow: 5 },
+      );
       if (identityTrouble && this.active()) void this.session.live.reconcile();
       return;
     }
@@ -339,6 +361,12 @@ export class ApprovalController {
       const card = this.cards.get(entry.id);
       if (card) {
         if (card.state === "open" && !card.visible && card.hold > 0 && --card.hold === 0) {
+          approvalsLog.warn("uncertain_reemitted", {
+            paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
+            adapter: this.adapter.id,
+            channel: card.native.kind === "tool" ? (card.native.transport ?? "screen") : "screen",
+            requestId: card.id,
+          });
           this.reemit(card);
           this.notice("approval-uncertain", "warning", "Your decision may not have reached the agent",
             "The agent still shows the request, so the card is back. Decide again, or decide in the terminal.");
@@ -623,6 +651,17 @@ export class ApprovalController {
       return;
     }
     if (card.native.kind === "tool" && effectiveApprovalAllowScope(card.native) === "none" && decision.type === "allow") {
+      const channel = card.native.transport ?? "screen";
+      approvalsLog.warn("decision_refused", {
+        paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
+        adapter: this.adapter.id,
+        channel,
+        requestId: permissionId,
+        action: "allow",
+        code: "allow_scope_none",
+        ...(card.native.truncationReason ? { truncationReason: card.native.truncationReason } : {}),
+      });
+      if (channel === "screen") observability.recordApprovalScreenRefusal("allow_scope_none");
       const attachHint = this.canAttachTerminal() ? " (use Terminal from the chat input)" : "";
       const description = card.native.truncated
         ? card.native.truncationReason === "card_truncated"
@@ -640,10 +679,35 @@ export class ApprovalController {
     this.syncConfirmingNotice();
     this.notifyChange();
     let result: ResolveResult;
-    if (!target || !resolve) result = { type: "rejected", code: "unavailable", message: "The agent cannot be reached right now." };
-    else {
+    if (!target || !resolve) {
+      const channel = card.native.kind === "tool" ? (card.native.transport ?? "screen") : "screen";
+      approvalsLog.warn("decision_refused", {
+        paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
+        adapter: this.adapter.id,
+        channel,
+        requestId: permissionId,
+        action: decision.type,
+        code: "unavailable",
+        reason: !target ? "no_target" : "no_resolver",
+      });
+      if (channel === "screen") observability.recordApprovalScreenRefusal("unavailable");
+      result = { type: "rejected", code: "unavailable", message: "The agent cannot be reached right now." };
+    } else {
       try { result = await resolve.call(this.adapter, target, permissionId, decision, this.session.signal, this.approvalContext()); }
-      catch (error) { result = { type: "uncertain", message: messageOf(error) }; }
+      catch (error) {
+        const channel = card.native.kind === "tool" ? (card.native.transport ?? "screen") : "screen";
+        approvalsLog.warn("resolve_error", {
+          paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
+          adapter: this.adapter.id,
+          channel,
+          requestId: permissionId,
+          action: decision.type,
+          errorCode: extractErrorCode(error),
+          outcome: "uncertain",
+        });
+        if (channel === "screen") observability.recordApprovalScreenRefusal("uncertain");
+        result = { type: "uncertain", message: messageOf(error) };
+      }
     }
     if (this.closed || this.session.isAborted) return;
     if (card.state !== "resolving") { this.emitResolved(permissionId, card); return; }

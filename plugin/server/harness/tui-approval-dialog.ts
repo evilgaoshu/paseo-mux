@@ -42,6 +42,18 @@ const SPINNER_STATUS_LINE_RE = /^\s*[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s
 const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
 
 export type DialogTruncationReason = "screen_cutoff" | "card_truncated";
+export type DialogAnchorReason = "none" | "superseded" | "unclear";
+export type AllowScopeDegradeReason =
+  | "anchor_none"
+  | "anchor_superseded"
+  | "anchor_unclear"
+  | "screen_cutoff"
+  | "card_truncated"
+  | "mixed_once_and_trust"
+  | "ambiguous_cursor"
+  | "grants_beyond_once"
+  | "unrecognized_options"
+  | "no_options";
 
 export interface ParsedDialog {
   /** Card title: `<label>: <question>` or the generic fallback. */
@@ -62,12 +74,16 @@ export interface ParsedDialog {
    * `null` when no recognisable question is visible, or the visible one is not credibly the live dialog (#215).
    */
   key: string | null;
+  /** Why `key` is `null` when the dialog could not be anchored as live. */
+  anchorReason?: DialogAnchorReason;
   /** Label of the uniquely selected option (numbering stripped), or `null` when none or multiple cursor lines are visible. */
   highlighted: string | null;
   /** Structured TUI options parsed by the harness-specific parser (empty when unrecognized or unknown harness). */
   options: ApprovalOptionDescriptor[];
   /** Uniquely highlighted option descriptor, or `null` when none or ambiguous. */
   highlightedOption: ApprovalOptionDescriptor | null;
+  /** True when more than one selection cursor glyph was detected in the scan region. */
+  ambiguousCursor?: boolean;
   /** True when the dialog is cut off on screen or truncated to fit the card (Allow must be refused with zero keys sent). */
   truncated: boolean;
   /** Why the dialog content is incomplete when `truncated` is true. */
@@ -249,7 +265,7 @@ function buildAnchoredPreview(
 }
 
 /** Generic card for a screen without a credible live question: shows the bottom of the screen, never approvable. */
-function unrecognizedDialog(lines: readonly string[], label: string): ParsedDialog {
+function unrecognizedDialog(lines: readonly string[], label: string, anchorReason: DialogAnchorReason): ParsedDialog {
   const meaningful = lines.filter((line) => line.trim().length > 0 && !isDialogBoundary(line));
   let preview = meaningful.slice(-MAX_DIALOG_LINES).join("\n").trim();
   if (preview.length > MAX_DIALOG_CHARS) {
@@ -266,9 +282,11 @@ function unrecognizedDialog(lines: readonly string[], label: string): ParsedDial
     },
     fingerprint: hashPreview(preview, label),
     key: null,
+    anchorReason,
     highlighted: null,
     options: [],
     highlightedOption: null,
+    ambiguousCursor: false,
     truncated: false,
     screenCutOff: false,
     commandCandidate: null,
@@ -279,7 +297,8 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
 
   const anchor = locateApprovalDialog(lines);
-  if (!anchor || anchor.verdict === "superseded") return unrecognizedDialog(lines, label);
+  if (!anchor) return unrecognizedDialog(lines, label, "none");
+  if (anchor.verdict === "superseded") return unrecognizedDialog(lines, label, "superseded");
   const { titleIdx, lowerEnd, lastOptionOrCursorIdx } = anchor;
 
   const upper = collectUpperDialogContext(lines, titleIdx);
@@ -380,7 +399,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   const previewResult = buildAnchoredPreview(effectiveUpper.upperLines, lowerLines, previewFirstOptionIdx);
   // Too much unexplained text below to be sure this is the live dialog: keep its excerpt in `preview`, but the card
   // (`contextPreview` / `detail`) shows the bottom of the screen and nothing can be approved.
-  if (anchor.verdict === "unclear") return { ...unrecognizedDialog(lines, label), preview: previewResult.text };
+  if (anchor.verdict === "unclear") return { ...unrecognizedDialog(lines, label, "unclear"), preview: previewResult.text };
   const contextPreviewResult =
     parsedOptions.options.length > 0
       ? buildAnchoredPreview(effectiveUpper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
@@ -407,6 +426,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     highlighted,
     options: parsedOptions.options,
     highlightedOption: parsedOptions.highlightedOption,
+    ambiguousCursor: parsedOptions.ambiguousCursor,
     truncated,
     ...(truncationReason ? { truncationReason } : {}),
     screenCutOff,
@@ -454,6 +474,36 @@ export function computeAllowScope(dialog: ParsedDialog): ApprovalAllowScope {
   if (hasTrust) return "trust";
   if (hasOnce) return "once";
   return "none";
+}
+
+/**
+ * Privacy-safe reason explaining why a parsed dialog degraded to `allowScope: "none"` (Deny-only),
+ * or `null` when the dialog is actionable (`"once"` or `"trust"`).
+ */
+export function classifyAllowScopeDegradeReason(
+  dialog: ParsedDialog,
+  effectiveTruncation?: { readonly truncated: boolean; readonly truncationReason?: DialogTruncationReason },
+): AllowScopeDegradeReason | null {
+  const truncated = effectiveTruncation ? effectiveTruncation.truncated : dialog.truncated;
+  const truncationReason = effectiveTruncation ? effectiveTruncation.truncationReason : dialog.truncationReason;
+  if (dialog.key === null) {
+    if (dialog.anchorReason === "superseded") return "anchor_superseded";
+    if (dialog.anchorReason === "unclear") return "anchor_unclear";
+    return "anchor_none";
+  }
+  if (truncated) {
+    return truncationReason === "card_truncated" ? "card_truncated" : "screen_cutoff";
+  }
+  const hasOnce = dialog.options.some((opt) => isConfirmableOnceOption(opt));
+  const hasTrust = dialog.options.some((opt) => isWorkspaceTrustOption(opt));
+  if (hasOnce && hasTrust) return "mixed_once_and_trust";
+  if (hasTrust || hasOnce) return null;
+  if (dialog.options.length === 0) return dialog.ambiguousCursor ? "ambiguous_cursor" : "no_options";
+  if (dialog.options.some((opt) => opt.scope === "session" || opt.scope === "persistent")) {
+    return "grants_beyond_once";
+  }
+  if (dialog.ambiguousCursor) return "ambiguous_cursor";
+  return "unrecognized_options";
 }
 
 /**

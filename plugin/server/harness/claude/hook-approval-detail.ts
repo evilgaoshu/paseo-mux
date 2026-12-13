@@ -14,6 +14,7 @@ import {
 } from "../../backend/hook-events.js";
 import { MAX_HOOK_FILE_BYTES } from "../../backend/hook-store.js";
 import type { AgentSessionRef } from "../../backend/protocol.js";
+import { createLogger } from "../../log.js";
 import type {
   HookApprovalDetailLookupResult,
   HookApprovalDetailQuery,
@@ -24,6 +25,30 @@ import { claudeConfigDir, isValidClaudeSessionId, normalizeClaudeSessionPath } f
 
 /** Tool name currently scoped for hook-backed approval detail enrichment. */
 const ALLOWED_HOOK_TOOL_NAME = "Bash";
+const approvalsLog = createLogger("approvals");
+
+function logDetailSkip(
+  paneId: string,
+  detailStatus: "none" | "ambiguous" | "unavailable",
+  reason: string,
+  extra: { readonly count?: number; readonly hooksInstalled?: boolean } = {},
+): void {
+  const rateLimit = { key: `hook_detail:${paneId}:${reason}`, windowMs: 60_000, maxInWindow: 3 };
+  const fields = {
+    paneId,
+    adapter: "claude",
+    detailStatus,
+    reason,
+    ...(extra.count !== undefined ? { count: extra.count } : {}),
+    ...(extra.hooksInstalled !== undefined ? { hooksInstalled: extra.hooksInstalled } : {}),
+  };
+  if (detailStatus === "none") {
+    if (extra.hooksInstalled) approvalsLog.info("hook_detail_skipped", fields, rateLimit);
+    else approvalsLog.debug("hook_detail_skipped", fields, rateLimit);
+  } else {
+    approvalsLog.warn("hook_detail_skipped", fields, rateLimit);
+  }
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -93,6 +118,7 @@ export function createClaudeHookApprovalDetailSource(
   return {
     async readPendingCommand(query: HookApprovalDetailQuery): Promise<HookApprovalDetailLookupResult> {
       if (remoteHostOf(query.paneId) !== null || remoteHostOf(query.terminalId) !== null) {
+        logDetailSkip(query.paneId, "unavailable", "remote_pane");
         return { status: "unavailable" };
       }
 
@@ -101,15 +127,18 @@ export function createClaudeHookApprovalDetailSource(
         resolveLocalPaneHookEventsTarget(query.paneId, host) ??
         resolveLocalPaneHookEventsTarget(query.terminalId, host);
       if (!paneTarget) {
+        logDetailSkip(query.paneId, "unavailable", "unsupported_pane");
         return { status: "unavailable" };
       }
 
       const expectedSessionId = resolveClaudeHookSessionId(query.target.ref);
       if (!expectedSessionId) {
+        logDetailSkip(query.paneId, "unavailable", "session_mismatch");
         return { status: "unavailable" };
       }
 
       if (query.livePids.size === 0 || !Number.isSafeInteger(query.target.pid) || query.target.pid <= 0) {
+        logDetailSkip(query.paneId, "unavailable", "pid_mismatch");
         return { status: "unavailable" };
       }
 
@@ -129,25 +158,31 @@ export function createClaudeHookApprovalDetailSource(
 
       const pending = listPendingHookPermissions(events);
       if (pending.length > 1) {
+        logDetailSkip(query.paneId, "ambiguous", "multiple_pending", { count: pending.length });
         return { status: "ambiguous" };
       }
       if (pending.length === 0) {
         const hooksInstalled = events.length > 0 || (await checkInstalled(host));
+        logDetailSkip(query.paneId, "none", "no_pending_event", { hooksInstalled });
         return { status: "none", hooksInstalled };
       }
 
       const record = pending[0]!;
       if (record.toolName !== ALLOWED_HOOK_TOOL_NAME) {
+        logDetailSkip(query.paneId, "unavailable", "non_bash");
         return { status: "unavailable" };
       }
       if (record.toolInputTruncated === true) {
+        logDetailSkip(query.paneId, "unavailable", "tool_input_truncated");
         return { status: "unavailable" };
       }
       if (!isPlainObject(record.toolInput)) {
+        logDetailSkip(query.paneId, "unavailable", "missing_command");
         return { status: "unavailable" };
       }
       const command = record.toolInput.command;
       if (typeof command !== "string" || command.trim().length === 0) {
+        logDetailSkip(query.paneId, "unavailable", "missing_command");
         return { status: "unavailable" };
       }
 

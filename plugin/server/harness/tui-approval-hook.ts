@@ -3,6 +3,7 @@ import { remoteHostOf } from "../../shared/remote.js";
 import { liveForegroundPids } from "../backend/hook-store.js";
 import { PaneProcessInfoResultSchema } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
+import { createLogger, extractErrorCode } from "../log.js";
 import {
   formatHeadTailCommand,
   sanitizeHookCommand,
@@ -28,6 +29,7 @@ import type {
 export const DEFAULT_HOOK_ARRIVAL_WAIT_DELAYS_MS = [40, 40, 40] as const;
 /** Minimum non-whitespace visible characters required to accept a contiguous suffix match on a cut-off dialog. */
 const MIN_CUTOFF_SUFFIX_NON_WS_CHARS = 6;
+const approvalsLog = createLogger("approvals");
 
 /** Query passed to an optional agent-neutral hook detail source during approval snapshot and Allow re-verification. */
 export interface HookApprovalDetailQuery {
@@ -165,9 +167,18 @@ export async function queryLocalHookDetail(
   ctx: ApprovalContext,
   paneId: string,
   signal?: AbortSignal,
+  adapter = "unknown",
 ): Promise<HookApprovalDetailLookupResult> {
   if (!hookDetailSource) return { status: "unavailable" };
+  const logSkip = (reason: string, errorCode?: string) => {
+    approvalsLog.warn(
+      "hook_detail_skipped",
+      { paneId, adapter, detailStatus: "unavailable", reason, ...(errorCode ? { errorCode } : {}) },
+      { key: `hook_detail:${paneId}:${reason}`, windowMs: 60_000, maxInWindow: 3 },
+    );
+  };
   if (remoteHostOf(paneId) !== null || remoteHostOf(ctx.pane.terminalId) !== null) {
+    logSkip("remote_pane");
     return { status: "unavailable" };
   }
   let procInfo;
@@ -175,14 +186,23 @@ export async function queryLocalHookDetail(
     procInfo = PaneProcessInfoResultSchema.parse(
       await ctx.pane.request("pane.process_info", { pane_id: paneId }, { signal }),
     ).process_info;
-  } catch {
+  } catch (error) {
+    logSkip("process_info_failed", extractErrorCode(error));
     return { status: "unavailable" };
   }
-  if (procInfo.foreground_unknown || procInfo.foreground_process_group_id !== target.pid) {
+  if (procInfo.foreground_unknown) {
+    logSkip("foreground_unknown");
+    return { status: "unavailable" };
+  }
+  if (procInfo.foreground_process_group_id !== target.pid) {
+    logSkip("pid_mismatch");
     return { status: "unavailable" };
   }
   const livePids = liveForegroundPids(procInfo);
-  if (!livePids) return { status: "unavailable" };
+  if (!livePids) {
+    logSkip("no_live_pids");
+    return { status: "unavailable" };
+  }
   try {
     return await hookDetailSource.readPendingCommand({
       paneId,
@@ -192,7 +212,8 @@ export async function queryLocalHookDetail(
       ...(ctx.host ? { host: ctx.host } : {}),
       signal,
     });
-  } catch {
+  } catch (error) {
+    logSkip("lookup_error", extractErrorCode(error));
     return { status: "unavailable" };
   }
 }

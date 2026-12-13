@@ -13,6 +13,14 @@
 // - Stats expose strictly integer counters (zero payload strings).
 import { randomUUID } from "node:crypto";
 import type { HookDecisionConnection, HookDecisionReply } from "./hook-decision-server.js";
+import { createLogger, extractErrorCode } from "./log.js";
+import { observability } from "./observability.js";
+
+const hookLog = createLogger("hook-decision");
+
+function decisionActionLabel(decision: HookBrokerDecision): "allow" | "deny" | "deny_interrupt" {
+  return decision.type === "deny" && decision.interrupt === true ? "deny_interrupt" : decision.type;
+}
 
 export const HOOK_REQUEST_ID_PREFIX = "hook-approval:";
 export const DEFAULT_MAX_HOOK_REQUESTS_PER_PANE = 8;
@@ -230,16 +238,26 @@ export class HookDecisionBroker<TMeta = unknown> {
   admit(input: HookBrokerAdmitInput<TMeta>): HookBrokerAdmitResult<TMeta> {
     if (this.stopped) {
       this.counters.fallbacks += 1;
+      hookLog.info("admit_rejected", { paneId: input.paneId, reason: "broker_stopped" });
+      observability.recordApprovalHookFallback("broker_stopped");
       void input.connection.send({ action: "fallback", reason: "server_stopping" }).catch(() => {});
       return { admitted: false, reason: "broker_stopped" };
     }
     if (!input.connection.isOpen || input.connection.hasReplied) {
+      hookLog.warn("admit_rejected", { paneId: input.paneId, reason: "connection_closed" });
+      observability.recordApprovalHookFallback("connection_closed");
       return { admitted: false, reason: "connection_closed" };
     }
 
     if (this.active.size >= this.maxGlobal || this.activeCountForPane(input.paneId) >= this.maxPerPane) {
       this.counters.capacityRejected += 1;
       this.counters.fallbacks += 1;
+      hookLog.warn(
+        "admit_rejected",
+        { paneId: input.paneId, reason: "capacity_exceeded", active: this.active.size },
+        { key: `admit_cap:${input.paneId}`, windowMs: 60_000, maxInWindow: 5 },
+      );
+      observability.recordApprovalHookFallback("capacity_exceeded");
       void input.connection.send({ action: "fallback", reason: "capacity_exceeded" }).catch(() => {});
       return { admitted: false, reason: "capacity_exceeded" };
     }
@@ -281,6 +299,14 @@ export class HookDecisionBroker<TMeta = unknown> {
 
     this.active.set(requestId, entry);
     this.counters.admitted += 1;
+    hookLog.info("wait_started", {
+      requestId,
+      paneId: entry.paneId,
+      waitMs,
+      allowScope: entry.allowScope,
+      truncated: entry.truncated,
+      isSubagent: entry.agentId.length > 0,
+    });
     const snap = snapshotOf(entry);
     this.emit({
       type: "admitted",
@@ -299,16 +325,24 @@ export class HookDecisionBroker<TMeta = unknown> {
     options: HookBrokerResolveOptions<TMeta> = {},
   ): Promise<HookBrokerResolveResult> {
     // Synchronous lookup & waiting -> verifying transition BEFORE the first await.
+    const actionLabel = decisionActionLabel(decision);
     const entry = this.active.get(requestId);
     if (!entry) {
       const prior = this.terminal.get(requestId);
       if (prior && (prior.state === "resolved" || prior.state === "uncertain")) {
+        hookLog.warn("decision_rejected", { requestId, action: actionLabel, code: "already_resolved" });
         return {
           type: "rejected",
           code: "already_resolved",
           message: "Approval request was already resolved.",
         };
       }
+      hookLog.warn("decision_rejected", {
+        requestId,
+        action: actionLabel,
+        code: "not_pending",
+        ...(prior ? { reason: prior.state } : {}),
+      });
       return {
         type: "rejected",
         code: "not_pending",
@@ -317,6 +351,13 @@ export class HookDecisionBroker<TMeta = unknown> {
     }
 
     if (entry.state !== "waiting") {
+      hookLog.warn("decision_rejected", {
+        requestId,
+        paneId: entry.paneId,
+        action: actionLabel,
+        code: "already_resolved",
+        reason: entry.state,
+      });
       return {
         type: "rejected",
         code: "already_resolved",
@@ -330,6 +371,14 @@ export class HookDecisionBroker<TMeta = unknown> {
     if (decision.type === "allow" && (entry.truncated || entry.allowScope !== "once")) {
       const snap = this.finalizeActive(entry, "cancelled", "truncated_dialog");
       this.counters.fallbacks += 1;
+      hookLog.warn("decision_rejected", {
+        requestId: entry.requestId,
+        paneId: entry.paneId,
+        action: actionLabel,
+        code: "truncated_dialog",
+        reason: "truncated_dialog",
+      });
+      observability.recordApprovalHookFallback("truncated_dialog");
       await this.sendBestEffort(entry.connection, { action: "fallback", reason: "truncated_dialog" });
       this.emit({
         type: "cancelled",
@@ -350,6 +399,14 @@ export class HookDecisionBroker<TMeta = unknown> {
     if (!entry.connection.isOpen || entry.connection.hasReplied) {
       const snap = this.finalizeActive(entry, "disconnected", "client_disconnected");
       this.counters.disconnected += 1;
+      hookLog.warn("decision_rejected", {
+        requestId: entry.requestId,
+        paneId: entry.paneId,
+        action: actionLabel,
+        code: "not_pending",
+        reason: "client_disconnected",
+      });
+      observability.recordApprovalHookFallback("client_disconnected");
       this.emit({
         type: "disconnected",
         requestId: entry.requestId,
@@ -370,10 +427,19 @@ export class HookDecisionBroker<TMeta = unknown> {
       let verifyResult: HookBrokerVerifyResult;
       try {
         verifyResult = await options.verify(snapshotOf(entry));
-      } catch {
+      } catch (error) {
         if (entry.state === "verifying") {
           const snap = this.finalizeActive(entry, "cancelled", "verification_error");
           this.counters.fallbacks += 1;
+          hookLog.warn("decision_rejected", {
+            requestId: entry.requestId,
+            paneId: entry.paneId,
+            action: actionLabel,
+            code: "verification_failed",
+            reason: "verification_error",
+            errorCode: extractErrorCode(error),
+          });
+          observability.recordApprovalHookFallback("verification_error");
           await this.sendBestEffort(entry.connection, { action: "fallback", reason: "verification_error" });
           this.emit({
             type: "cancelled",
@@ -394,6 +460,13 @@ export class HookDecisionBroker<TMeta = unknown> {
 
       // Guard against disconnect, external cancel, or timeout that occurred while verify() was awaiting.
       if (entry.state !== "verifying") {
+        hookLog.warn("decision_rejected", {
+          requestId: entry.requestId,
+          paneId: entry.paneId,
+          action: actionLabel,
+          code: "not_pending",
+          reason: entry.state,
+        });
         return {
           type: "rejected",
           code: "not_pending",
@@ -405,8 +478,19 @@ export class HookDecisionBroker<TMeta = unknown> {
         const cancelAction = verifyResult.cancelAction ?? "fallback";
         const cancelReason = verifyResult.cancelReason ?? verifyResult.code;
         const snap = this.finalizeActive(entry, "cancelled", cancelReason);
-        if (cancelAction === "fallback") this.counters.fallbacks += 1;
-        else this.counters.cancelled += 1;
+        if (cancelAction === "fallback") {
+          this.counters.fallbacks += 1;
+          observability.recordApprovalHookFallback(cancelReason);
+        } else {
+          this.counters.cancelled += 1;
+        }
+        hookLog.warn("decision_rejected", {
+          requestId: entry.requestId,
+          paneId: entry.paneId,
+          action: actionLabel,
+          code: verifyResult.code,
+          reason: cancelReason,
+        });
         await this.sendBestEffort(entry.connection, { action: cancelAction, reason: cancelReason });
         this.emit({
           type: "cancelled",
@@ -428,6 +512,14 @@ export class HookDecisionBroker<TMeta = unknown> {
     if (!entry.connection.isOpen || entry.connection.hasReplied) {
       const snap = this.finalizeActive(entry, "disconnected", "client_disconnected");
       this.counters.disconnected += 1;
+      hookLog.warn("decision_rejected", {
+        requestId: entry.requestId,
+        paneId: entry.paneId,
+        action: actionLabel,
+        code: "not_pending",
+        reason: "client_disconnected",
+      });
+      observability.recordApprovalHookFallback("client_disconnected");
       this.emit({
         type: "disconnected",
         requestId: entry.requestId,
@@ -460,9 +552,17 @@ export class HookDecisionBroker<TMeta = unknown> {
 
     try {
       await entry.connection.send(reply);
-    } catch {
+    } catch (error) {
       const snap = this.finalizeActive(entry, "uncertain", "delivery_error");
       this.counters.uncertain += 1;
+      hookLog.warn("decision_uncertain", {
+        requestId: entry.requestId,
+        paneId: entry.paneId,
+        action: actionLabel,
+        errorCode: extractErrorCode(error),
+        durationMs: Math.max(0, this.now() - entry.admittedAt),
+      });
+      observability.recordApprovalHookDecision("uncertain");
       this.emit({
         type: "uncertain",
         requestId: entry.requestId,
@@ -482,6 +582,14 @@ export class HookDecisionBroker<TMeta = unknown> {
     const snap = this.finalizeActive(entry, "resolved", decision.type);
     if (decision.type === "allow") this.counters.allowed += 1;
     else this.counters.denied += 1;
+    hookLog.info("decision_delivered", {
+      requestId: entry.requestId,
+      paneId: entry.paneId,
+      action: actionLabel,
+      durationMs: Math.max(0, deliveredAt - entry.admittedAt),
+      isSubagent: entry.agentId.length > 0,
+    });
+    observability.recordApprovalHookDecision(decision.type);
     this.emit({
       type: "resolved",
       requestId: entry.requestId,
@@ -505,8 +613,19 @@ export class HookDecisionBroker<TMeta = unknown> {
       return false;
     }
     const snap = this.finalizeActive(entry, "cancelled", reason);
-    if (action === "fallback") this.counters.fallbacks += 1;
-    else this.counters.cancelled += 1;
+    if (action === "fallback") {
+      this.counters.fallbacks += 1;
+      observability.recordApprovalHookFallback(reason);
+    } else {
+      this.counters.cancelled += 1;
+    }
+    hookLog.info("request_cancelled", {
+      requestId: entry.requestId,
+      paneId: entry.paneId,
+      action,
+      reason,
+      durationMs: Math.max(0, this.now() - entry.admittedAt),
+    });
     void this.sendBestEffort(entry.connection, { action, reason });
     this.emit({
       type: "cancelled",
@@ -600,6 +719,7 @@ export class HookDecisionBroker<TMeta = unknown> {
       }
       const snap = this.finalizeActive(entry, "cancelled", reason);
       this.counters.fallbacks += 1;
+      observability.recordApprovalHookFallback(reason);
       pendingSends.push(this.sendBestEffort(entry.connection, { action: "fallback", reason }));
       this.emit({
         type: "cancelled",
@@ -612,6 +732,7 @@ export class HookDecisionBroker<TMeta = unknown> {
       });
     }
     if (pendingSends.length > 0) {
+      hookLog.info("broker_stopped", { count: pendingSends.length, reason });
       await Promise.allSettled(pendingSends);
     }
   }
@@ -629,6 +750,13 @@ export class HookDecisionBroker<TMeta = unknown> {
     const snap = this.finalizeActive(entry, "expired", "timeout");
     this.counters.expired += 1;
     this.counters.fallbacks += 1;
+    hookLog.info("wait_timeout", {
+      requestId: entry.requestId,
+      paneId: entry.paneId,
+      durationMs: Math.max(0, this.now() - entry.admittedAt),
+      isSubagent: entry.agentId.length > 0,
+    });
+    observability.recordApprovalHookFallback("timeout");
     void this.sendBestEffort(entry.connection, { action: "fallback", reason: "timeout" });
     this.emit({
       type: "expired",
@@ -645,6 +773,12 @@ export class HookDecisionBroker<TMeta = unknown> {
     if (entry.state !== "waiting" && entry.state !== "verifying") return;
     const snap = this.finalizeActive(entry, "disconnected", "client_disconnected");
     this.counters.disconnected += 1;
+    hookLog.info("client_disconnected", {
+      requestId: entry.requestId,
+      paneId: entry.paneId,
+      durationMs: Math.max(0, this.now() - entry.admittedAt),
+    });
+    observability.recordApprovalHookFallback("client_disconnected");
     this.emit({
       type: "disconnected",
       requestId: entry.requestId,
