@@ -3,6 +3,7 @@ import {
   backendHealthReasonSchema,
   diagnosticsSchema,
   sessionHookStateSchema,
+  statePollerModeSchema,
   type BackendHealthReason,
   type BackendsHealth,
   type BlockingSubprocess,
@@ -11,7 +12,9 @@ import {
   type Diagnostics,
   type HookStatusComparison,
   type InputMode,
+  type ObservabilityDiagnostics,
   type PaseoUsageGuard,
+  type RecentFreeze,
   type SessionHookStatus,
 } from "../shared/rpc.js";
 import { stripAnsi } from "./backend/shell-quote.js";
@@ -20,7 +23,13 @@ import { checkCompat } from "./compat.js";
 const MAX_ERROR_CHARS = 300;
 const MAX_SUBPROCESS_CMD_CHARS = 80;
 export const MAX_CLI_VERSION_CHARS = 120;
+const MAX_RECENT_FREEZES = 10;
+const MAX_OBS_MAP_KEYS = 32;
 const SAFE_AGENT_CLI_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const SAFE_DIAG_ID_RE = /^[a-z0-9][a-z0-9_.:-]{0,47}$/i;
+const SAFE_PANE_ID_RE = /^(?:%\d+|[a-z]{2,8}:[a-z0-9_.:/@%-]{1,54}|[a-z0-9][a-z0-9_-]{0,31})$/i;
+const SAFE_TTY_RE = /^\/dev\/[a-zA-Z0-9/_.-]{1,48}$/;
+const SAFE_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
 
 export interface DiagnosticsInput {
   pluginVersion: string;
@@ -38,11 +47,20 @@ export interface DiagnosticsInput {
   agentBaselines?: Readonly<Record<string, string>>;
   /** Optional tmux-only hook-vs-screen shadow comparison counters (strictly allowlisted integers). */
   hookStatusComparison?: HookStatusComparison | null;
+  /** Optional privacy-safe observability counters and bounded summaries (strictly allowlisted). */
+  observability?: ObservabilityDiagnostics | null;
   agents: readonly {
     paneId: string;
     inputReady: boolean | null;
     inputMode?: InputMode | null;
     blockingSubprocess?: BlockingSubprocess | null;
+    agent?: string | null;
+    status?: string;
+    plain?: boolean;
+    pid?: number | null;
+    tty?: string | null;
+    finishedUnseen?: boolean;
+    sessionRefLayer?: string | null;
   }[];
   /** The home directory to abbreviate to `~`; defaults to the real one. Injected by tests. */
   home?: string;
@@ -108,6 +126,22 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
         : null;
     return { command, elapsedSec };
   };
+  const sanitizeOptionalId = (value: unknown): string | undefined =>
+    typeof value === "string" && SAFE_DIAG_ID_RE.test(value) ? value : undefined;
+  const sanitizeNullableId = (value: unknown): string | null | undefined => {
+    if (value === null) return null;
+    return sanitizeOptionalId(value);
+  };
+  const sanitizeNullableTty = (value: unknown): string | null | undefined => {
+    if (value === null) return null;
+    if (typeof value === "string" && SAFE_TTY_RE.test(value) && !value.includes("..")) return value;
+    return undefined;
+  };
+  const sanitizeNullablePid = (value: unknown): number | null | undefined => {
+    if (value === null) return null;
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+    return undefined;
+  };
   const agents = input.agents.map((agent) => {
     const mode: InputMode | null =
       agent.inputMode !== undefined
@@ -118,11 +152,23 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
             ? "readonly"
             : null;
     const blockingSubprocess = sanitizeBlockingSubprocess(agent.blockingSubprocess);
+    const sanitizedAgent = sanitizeNullableId(agent.agent);
+    const sanitizedStatus = sanitizeOptionalId(agent.status);
+    const sanitizedPid = sanitizeNullablePid(agent.pid);
+    const sanitizedTty = sanitizeNullableTty(agent.tty);
+    const sanitizedLayer = sanitizeNullableId(agent.sessionRefLayer);
     return {
       paneId: agent.paneId,
       inputReady: mode === null ? null : mode === "companion",
       inputMode: mode,
       ...(blockingSubprocess ? { blockingSubprocess } : {}),
+      ...(sanitizedAgent !== undefined ? { agent: sanitizedAgent } : {}),
+      ...(sanitizedStatus !== undefined ? { status: sanitizedStatus } : {}),
+      ...(typeof agent.plain === "boolean" ? { plain: agent.plain } : {}),
+      ...(sanitizedPid !== undefined ? { pid: sanitizedPid } : {}),
+      ...(sanitizedTty !== undefined ? { tty: sanitizedTty } : {}),
+      ...(typeof agent.finishedUnseen === "boolean" ? { finishedUnseen: agent.finishedUnseen } : {}),
+      ...(sanitizedLayer !== undefined ? { sessionRefLayer: sanitizedLayer } : {}),
     };
   });
   const nodeVersion = input.nodeVersion !== undefined ? sanitizeCliVersion(input.nodeVersion, home) : undefined;
@@ -285,6 +331,128 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       },
     };
   })();
+  const sanitizeCodeCounts = (raw: unknown): Record<string, number> | undefined => {
+    if (!raw || typeof raw !== "object") return undefined;
+    const out: Record<string, number> = {};
+    let count = 0;
+    for (const [key, value] of Object.entries(raw)) {
+      if (count >= MAX_OBS_MAP_KEYS) break;
+      if (!SAFE_DIAG_ID_RE.test(key)) continue;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) continue;
+      out[key] = value;
+      count += 1;
+    }
+    return count > 0 ? out : undefined;
+  };
+  const observability: ObservabilityDiagnostics | undefined = (() => {
+    const raw = input.observability;
+    if (!raw || typeof raw !== "object") return undefined;
+    const out: ObservabilityDiagnostics = {};
+    if (raw.delivery && typeof raw.delivery === "object") {
+      const byReason = sanitizeCodeCounts(raw.delivery.byReason);
+      out.delivery = {
+        accepted: safeNonNegInt(raw.delivery.accepted),
+        notWritten: safeNonNegInt(raw.delivery.notWritten),
+        writtenNotSubmitted: safeNonNegInt(raw.delivery.writtenNotSubmitted),
+        deliveryUncertain: safeNonNegInt(raw.delivery.deliveryUncertain),
+        ...(byReason ? { byReason } : {}),
+      };
+    }
+    if (raw.sessions && typeof raw.sessions === "object") {
+      let recentFreezes: RecentFreeze[] | undefined;
+      if (Array.isArray(raw.sessions.recentFreezes)) {
+        const cleaned: RecentFreeze[] = [];
+        for (const item of raw.sessions.recentFreezes) {
+          if (cleaned.length >= MAX_RECENT_FREEZES) break;
+          if (!item || typeof item !== "object") continue;
+          if (typeof item.at !== "string" || !SAFE_ISO_TIMESTAMP_RE.test(item.at)) continue;
+          if (typeof item.paneId !== "string" || !SAFE_PANE_ID_RE.test(item.paneId)) continue;
+          if (typeof item.adapter !== "string" || !SAFE_AGENT_CLI_ID_RE.test(item.adapter)) continue;
+          if (typeof item.reason !== "string" || !SAFE_DIAG_ID_RE.test(item.reason)) continue;
+          cleaned.push({
+            at: item.at,
+            paneId: item.paneId,
+            adapter: item.adapter,
+            reason: item.reason,
+          });
+        }
+        if (cleaned.length > 0) recentFreezes = cleaned;
+      }
+      out.sessions = {
+        active: safeNonNegInt(raw.sessions.active),
+        readonly: safeNonNegInt(raw.sessions.readonly),
+        connected: safeNonNegInt(raw.sessions.connected),
+        disconnected: safeNonNegInt(raw.sessions.disconnected),
+        freezes: safeNonNegInt(raw.sessions.freezes),
+        transientDisconnects: safeNonNegInt(raw.sessions.transientDisconnects),
+        ...(recentFreezes ? { recentFreezes } : {}),
+      };
+    }
+    if (raw.dedup && typeof raw.dedup === "object") {
+      out.dedup = {
+        merged: safeNonNegInt(raw.dedup.merged),
+        keptTtyNull: safeNonNegInt(raw.dedup.keptTtyNull),
+        keptProbeTimeout: safeNonNegInt(raw.dedup.keptProbeTimeout),
+        keptProbeError: safeNonNegInt(raw.dedup.keptProbeError),
+        keptIdentityMismatch: safeNonNegInt(raw.dedup.keptIdentityMismatch),
+        partialListFailures: safeNonNegInt(raw.dedup.partialListFailures),
+        rexRemoteEvictions: safeNonNegInt(raw.dedup.rexRemoteEvictions),
+      };
+    }
+    if (raw.sessionRef && typeof raw.sessionRef === "object") {
+      const layers =
+        raw.sessionRef.resolvedByLayer && typeof raw.sessionRef.resolvedByLayer === "object"
+          ? raw.sessionRef.resolvedByLayer
+          : undefined;
+      const misses = sanitizeCodeCounts(raw.sessionRef.misses);
+      out.sessionRef = {
+        resolvedByLayer: {
+          hook: safeNonNegInt(layers?.hook),
+          pidRef: safeNonNegInt(layers?.pidRef),
+          liveResume: safeNonNegInt(layers?.liveResume),
+          argv: safeNonNegInt(layers?.argv),
+          pidId: safeNonNegInt(layers?.pidId),
+          fallback: safeNonNegInt(layers?.fallback),
+        },
+        ...(misses ? { misses } : {}),
+      };
+    }
+    if (raw.transcript && typeof raw.transcript === "object") {
+      out.transcript = {
+        unusableUnsafe: safeNonNegInt(raw.transcript.unusableUnsafe),
+        unusableOversized: safeNonNegInt(raw.transcript.unusableOversized),
+        parseErrors: safeNonNegInt(raw.transcript.parseErrors),
+        scanBudgetHits: safeNonNegInt(raw.transcript.scanBudgetHits),
+        deferredAttachFailures: safeNonNegInt(raw.transcript.deferredAttachFailures),
+        bindFallbackFlushes: safeNonNegInt(raw.transcript.bindFallbackFlushes),
+      };
+    }
+    if (raw.unseen && typeof raw.unseen === "object") {
+      const parsedMode =
+        raw.unseen.pollerMode !== undefined ? statePollerModeSchema.safeParse(raw.unseen.pollerMode) : null;
+      const rawTriggers =
+        raw.unseen.triggers && typeof raw.unseen.triggers === "object" ? raw.unseen.triggers : undefined;
+      out.unseen = {
+        ...(parsedMode?.success ? { pollerMode: parsedMode.data } : {}),
+        activeViewerLeases: safeNonNegInt(raw.unseen.activeViewerLeases),
+        activeSubscriptionLeases: safeNonNegInt(raw.unseen.activeSubscriptionLeases),
+        unseenCount: safeNonNegInt(raw.unseen.unseenCount),
+        negativeCacheHits: safeNonNegInt(raw.unseen.negativeCacheHits),
+        negativeCacheSize: safeNonNegInt(raw.unseen.negativeCacheSize),
+        ...(rawTriggers
+          ? {
+              triggers: {
+                statusCompleted: safeNonNegInt(rawTriggers.statusCompleted),
+                seqCompleted: safeNonNegInt(rawTriggers.seqCompleted),
+                assistantCompleted: safeNonNegInt(rawTriggers.assistantCompleted),
+                markTurnCompleted: safeNonNegInt(rawTriggers.markTurnCompleted),
+              },
+            }
+          : {}),
+      };
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  })();
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
     ...(nodeVersion !== undefined ? { nodeVersion } : {}),
@@ -303,6 +471,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(cliVersions ? { cliVersions } : {}),
     ...(compatWarnings.length > 0 ? { compatWarnings } : {}),
     ...(hookStatusComparison ? { hookStatusComparison } : {}),
+    ...(observability ? { observability } : {}),
     agents,
     counts: {
       agents: agents.length,
