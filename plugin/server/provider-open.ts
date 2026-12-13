@@ -1,0 +1,376 @@
+import { z } from "zod";
+import type {
+  ProviderCapability,
+  ProviderEvent,
+  ProviderInput,
+  ProviderOptionControl,
+} from "@getpaseo/plugin/server/provider";
+import type { HarnessAdapter } from "./harness/types.js";
+import type { AdapterResolver } from "./harness/resolve.js";
+import { isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
+import { bindingOf, parseBinding, type Binding } from "./binding.js";
+import type { MuxHarnessSession } from "./session.js";
+import { pendingBinding, type SessionDeps } from "./session-types.js";
+import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
+import type { PendingSteerStore } from "./pending-steers.js";
+import type { PaseoSessionApi } from "./host.js";
+import {
+  buildResetInPane,
+  resolveEligibleOrigin,
+  wrapLaunchWithOriginReuse,
+  type ConsumedOriginTracker,
+  type ResetInPaneFn,
+} from "./provider-origin.js";
+import { formatBackendChoiceLabel } from "../shared/experimental.js";
+import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { remoteHostOf } from "../shared/remote.js";
+import { availableLaunchBackends, type BackendKind } from "../shared/rpc.js";
+import type { BackendMode, LaunchBackend } from "../shared/settings.js";
+
+const BindOptionSchema = z.object({ terminalId: z.string().min(1), paneId: z.string().optional() });
+
+function buildLaunchBackendControl(
+  available: readonly BackendKind[],
+  defaultLaunchBackend: LaunchBackend,
+): ProviderOptionControl {
+  const choices: Array<{ value: string; label: string }> = [
+    { value: "auto", label: "Auto" },
+    ...available.map((kind) => ({ value: kind, label: formatBackendChoiceLabel(kind) })),
+  ];
+  if (defaultLaunchBackend !== "auto" && !available.includes(defaultLaunchBackend)) {
+    choices.push({ value: defaultLaunchBackend, label: formatBackendChoiceLabel(defaultLaunchBackend, { unavailable: true }) });
+  }
+  return {
+    type: "select",
+    key: MUX_BACKEND_OPTION,
+    label: "Backend",
+    description: "Terminal backend for the new agent pane",
+    defaultValue: defaultLaunchBackend,
+    choices,
+  };
+}
+
+export type PinnedSessionDeps = SessionDeps & { socketPath: string; releasePin: () => void };
+export type SessionOpenInput = Extract<ProviderInput, { type: "session.open" }>;
+
+export interface ProviderOpenContext {
+  adapter: HarnessAdapter;
+  resolver: AdapterResolver;
+  capabilities: readonly ProviderCapability[];
+  client: () => Promise<PaneBackendClient>;
+  sessions: Map<string, MuxHarnessSession>;
+  claims: Map<MuxHarnessSession, () => void>;
+  consumedOrigins: ConsumedOriginTracker;
+  hooks: {
+    createClient?: () => Promise<PaneBackendClient>;
+    launch?: SessionDeps["launch"];
+    resetInPane?: ResetInPaneFn;
+    isAgentArchived?: (agentId: string) => boolean;
+    isEnabled?: () => Promise<boolean>;
+    boundSessions?: BoundSessions;
+    openSessions?: OpenSessions;
+    pendingSteers?: PendingSteerStore;
+    getPaseo?: () => PaseoSessionApi | null;
+    ignoreDraftControlsProbe?: boolean;
+    readLaunchSettings?: () => Promise<{ backendMode: BackendMode; defaultLaunchBackend: LaunchBackend }>;
+  };
+  isClosed: () => boolean;
+  emit: (event: ProviderEvent) => void;
+  sessionDeps: () => Promise<PinnedSessionDeps>;
+  claim: (session: MuxHarnessSession, socketPath: string, terminalId?: string) => void;
+  register: (sessionId: string, binding: Binding, deps: PinnedSessionDeps, claimOnRegister?: boolean) => MuxHarnessSession | null;
+}
+
+async function handleDraftControlsProbe(
+  ctx: ProviderOpenContext,
+  input: SessionOpenInput,
+  reqSignal: AbortSignal,
+  flags: { hasBindOption: boolean; hasWorkspaceOption: boolean },
+): Promise<void> {
+  if (ctx.isClosed() || reqSignal.aborted) return;
+  ctx.emit({
+    type: "session.opened",
+    requestId: input.requestId,
+    sessionId: input.sessionId,
+    restoration: "core",
+    capabilities: ctx.capabilities,
+    cwd: input.config.cwd,
+  });
+  const controls: ProviderOptionControl[] = [];
+  if (ctx.adapter.launch && ctx.hooks.createClient) {
+    try {
+      const backend = await ctx.client();
+      if (ctx.isClosed() || reqSignal.aborted) return;
+      const launchSettings = ctx.hooks.readLaunchSettings
+        ? await ctx.hooks.readLaunchSettings()
+        : {
+            backendMode: (isCompositeBackendClient(backend) ? backend.mode : "auto") as BackendMode,
+            defaultLaunchBackend: "auto" as LaunchBackend,
+          };
+      if (ctx.isClosed() || reqSignal.aborted) return;
+      if (launchSettings.backendMode === "auto" && isCompositeBackendClient(backend)) {
+        const health = await backend.checkHealth();
+        if (ctx.isClosed() || reqSignal.aborted) return;
+        const available = availableLaunchBackends(health);
+        if (available.length >= 2) {
+          controls.push(buildLaunchBackendControl(available, launchSettings.defaultLaunchBackend));
+        }
+      }
+    } catch {
+      // Draft control discovery is best-effort UX and must never fail the probe.
+    }
+  }
+  if (ctx.isClosed() || reqSignal.aborted) return;
+  const clearOptions: Record<string, null> = {};
+  if (flags.hasBindOption) clearOptions[MUX_BIND_OPTION] = null;
+  if (flags.hasWorkspaceOption) clearOptions[MUX_WORKSPACE_OPTION] = null;
+  if (controls.length > 0 || Object.keys(clearOptions).length > 0) {
+    ctx.emit({
+      type: "session.config",
+      sessionId: input.sessionId,
+      config: {
+        models: [],
+        modes: [],
+        thinkingOptions: [],
+        ...(controls.length > 0 ? { controls } : {}),
+        ...(Object.keys(clearOptions).length > 0 ? { providerOptions: clearOptions } : {}),
+      },
+    });
+  }
+  if (ctx.isClosed() || reqSignal.aborted) return;
+  ctx.emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+}
+
+async function handleBindSessionOpen(
+  ctx: ProviderOpenContext,
+  input: SessionOpenInput,
+  reqSignal: AbortSignal,
+  bindOption: unknown,
+): Promise<void> {
+  const parsed = BindOptionSchema.safeParse(bindOption);
+  if (!parsed.success) throw new Error("Invalid muxBind option: expected { terminalId, paneId? }");
+  const requestedRemoteHost = remoteHostOf(parsed.data.terminalId)
+    ?? (parsed.data.paneId ? remoteHostOf(parsed.data.paneId) : null);
+  if (requestedRemoteHost) {
+    throw new Error(`Can't bind remote terminal ${parsed.data.terminalId} on host ${requestedRemoteHost}; run Paseo on ${requestedRemoteHost} to chat with remote panes.`);
+  }
+  const deps = await ctx.sessionDeps();
+  let registered = false;
+  try {
+    if (ctx.isClosed() || reqSignal.aborted) return;
+    const agent = (await deps.listAgents(reqSignal)).find((candidate) => candidate.terminal_id === parsed.data.terminalId);
+    if (ctx.isClosed() || reqSignal.aborted) return;
+    if (!agent) throw new Error(`The agent in terminal ${parsed.data.terminalId} is no longer running`);
+    const agentRemoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);
+    if (agentRemoteHost) {
+      throw new Error(`Can't bind remote terminal ${agent.terminal_id} on host ${agentRemoteHost}; run Paseo on ${agentRemoteHost} to chat with remote panes.`);
+    }
+    // New binding: route by kind, so a specific adapter wins over this one even if it is the fallback.
+    if (ctx.resolver.select(agent.agent) !== ctx.adapter) throw new Error(`The agent in terminal ${parsed.data.terminalId} is not a ${ctx.adapter.label} agent`);
+    const binding = bindingOf(agent, ctx.adapter);
+    if (ctx.sessions.has(input.sessionId)) throw new Error("Session already open");
+    const session = ctx.register(input.sessionId, binding, deps);
+    registered = true;
+    if (!session) return;
+    ctx.hooks.boundSessions?.add(session);
+    const onCancel = () => session.close();
+    reqSignal.addEventListener("abort", onCancel, { once: true });
+    try {
+      if (reqSignal.aborted) {
+        session.close();
+        return;
+      }
+      const config = { ...input.config };
+      if (config.model === NATIVE_DEFAULT_MODEL) delete config.model;
+      await session.bind(config, input.requestId);
+      if (ctx.isClosed() || reqSignal.aborted) session.close();
+    } catch (error) {
+      const closedMeanwhile = session.isAborted;
+      session.close();
+      if (ctx.sessions.get(input.sessionId) === session) ctx.sessions.delete(input.sessionId);
+      if (!closedMeanwhile) throw error;
+    } finally {
+      reqSignal.removeEventListener("abort", onCancel);
+    }
+  } finally {
+    if (!registered) deps.releasePin();
+  }
+}
+
+async function ensureCompanionReadyForLaunch(ctx: ProviderOpenContext, reqSignal: AbortSignal): Promise<boolean> {
+  // A created agent on legacy the backend without the input companion would be read-only at once; refuse before launching.
+  // On herdr-core / tmux, adapters fall back to backend prompt delivery so launching without a companion still works.
+  let companion: { ok: boolean; diagnostic?: string } | undefined;
+  try { companion = await ctx.adapter.inputCompanionStatus?.(); }
+  catch (error) { companion = { ok: false, diagnostic: `Input companion check failed: ${String(error)}` }; }
+  if (ctx.isClosed() || reqSignal.aborted) return false;
+  if (companion && !companion.ok) {
+    let backendAllowsNoCompanion = false;
+    if (ctx.hooks.createClient) {
+      try {
+        const pong = await (await ctx.client()).ping();
+        if (ctx.isClosed() || reqSignal.aborted) return false;
+        const caps = pong.capabilities && typeof pong.capabilities === "object"
+          ? (pong.capabilities as { backend?: unknown; availableBackends?: unknown })
+          : undefined;
+        const available = Array.isArray(caps?.availableBackends) ? caps.availableBackends : [];
+        backendAllowsNoCompanion =
+          caps?.backend === "herdr-core" ||
+          caps?.backend === "tmux" ||
+          caps?.backend === "rex" ||
+          available.includes("herdr-core") ||
+          available.includes("tmux") ||
+          available.includes("rex");
+      } catch {
+        backendAllowsNoCompanion = false;
+      }
+    }
+    if (!backendAllowsNoCompanion) {
+      throw new Error(companion.diagnostic ?? `The ${ctx.adapter.label} input companion is not installed`);
+    }
+  }
+  return !(ctx.isClosed() || reqSignal.aborted);
+}
+
+async function handleCreateSessionOpen(
+  ctx: ProviderOpenContext,
+  input: SessionOpenInput,
+  reqSignal: AbortSignal,
+  hasWorkspaceOption: boolean,
+): Promise<void> {
+  // An adapter without a launch spec is import/bind only; refuse before the companion
+  // check or any backend I/O, so nothing is started on its behalf.
+  if (!ctx.adapter.launch) {
+    throw new Error(`${ctx.adapter.label} agents can't be started from Paseo; start one in a terminal pane and import it instead.`);
+  }
+  if (!(await ensureCompanionReadyForLaunch(ctx, reqSignal))) return;
+  const deps = await ctx.sessionDeps();
+  let registered = false;
+  try {
+    if (ctx.isClosed() || reqSignal.aborted) return;
+    if (ctx.sessions.has(input.sessionId)) throw new Error("Session already open");
+    const resetInPane = buildResetInPane(ctx.adapter, deps, ctx.hooks);
+    const eligibleOrigin = await resolveEligibleOrigin({
+      adapter: ctx.adapter,
+      resolver: ctx.resolver,
+      deps,
+      inputConfig: input.config,
+      hasWorkspaceOption,
+      resetInPane,
+      consumedOrigins: ctx.consumedOrigins,
+      hooks: ctx.hooks,
+      isClosed: ctx.isClosed,
+      reqSignal,
+    });
+    if (ctx.isClosed() || reqSignal.aborted) return;
+    if (ctx.sessions.has(input.sessionId)) throw new Error("Session already open");
+    const session = ctx.register(input.sessionId,
+      pendingBinding(ctx.adapter, input.config.cwd), deps);
+    registered = true;
+    if (!session) return;
+    wrapLaunchWithOriginReuse({
+      adapter: ctx.adapter,
+      session,
+      deps,
+      claims: ctx.claims,
+      claim: ctx.claim,
+      eligibleOrigin,
+      resetInPane,
+      consumedOrigins: ctx.consumedOrigins,
+      pendingSteers: ctx.hooks.pendingSteers,
+      isClosed: ctx.isClosed,
+    });
+    const onCancel = () => session.close();
+    reqSignal.addEventListener("abort", onCancel, { once: true });
+    try {
+      if (reqSignal.aborted) {
+        session.close();
+        return;
+      }
+      // This launch-only selection must never reach a harness as a literal model ID.
+      const config = { ...input.config };
+      if (config.model === NATIVE_DEFAULT_MODEL) delete config.model;
+      await session.create(config, input.history, input.requestId);
+      if (ctx.isClosed() || reqSignal.aborted) session.close();
+    } catch (error) {
+      const closedMeanwhile = session.isAborted;
+      session.close();
+      if (ctx.sessions.get(input.sessionId) === session) ctx.sessions.delete(input.sessionId);
+      // session.close already answered this request's session; nothing more to report.
+      if (!closedMeanwhile) throw error;
+    } finally {
+      reqSignal.removeEventListener("abort", onCancel);
+    }
+  } finally {
+    if (!registered) deps.releasePin();
+  }
+}
+
+async function handleReopenSession(
+  ctx: ProviderOpenContext,
+  input: SessionOpenInput,
+  reqSignal: AbortSignal,
+): Promise<void> {
+  const binding = parseBinding(input.persistence!, ctx.adapter);
+  const deps = await ctx.sessionDeps();
+  let registered = false;
+  try {
+    if (ctx.isClosed() || reqSignal.aborted) return;
+    if (ctx.sessions.has(input.sessionId)) throw new Error("Session already open");
+    const session = ctx.register(input.sessionId, binding, deps, false);
+    registered = true;
+    if (!session) return;
+    const onCancel = () => session.close();
+    reqSignal.addEventListener("abort", onCancel, { once: true });
+    try {
+      if (reqSignal.aborted) {
+        session.close();
+        return;
+      }
+      await session.open(input.config, input.history, input.requestId);
+      if (ctx.isClosed() || reqSignal.aborted) session.close();
+    } catch (error) {
+      const closedMeanwhile = session.isAborted;
+      session.close();
+      if (!closedMeanwhile) throw error;
+    } finally {
+      reqSignal.removeEventListener("abort", onCancel);
+    }
+  } finally {
+    if (!registered) deps.releasePin();
+  }
+}
+
+export async function handleSessionOpen(
+  ctx: ProviderOpenContext,
+  input: SessionOpenInput,
+  reqSignal: AbortSignal,
+): Promise<void> {
+  if (ctx.sessions.has(input.sessionId)) throw new Error("Session already open");
+  if (!input.persistence) {
+    if (ctx.hooks.isEnabled) {
+      const enabled = await ctx.hooks.isEnabled();
+      if (ctx.isClosed() || reqSignal.aborted) return;
+      if (!enabled) throw new Error(`${ctx.adapter.label} is turned off in the Mux plugin settings`);
+    }
+    const bindOption = input.config.providerOptions?.[MUX_BIND_OPTION];
+    const hasBindOption = bindOption !== undefined && bindOption !== null;
+    const workspaceOption = input.config.providerOptions?.[MUX_WORKSPACE_OPTION];
+    const hasWorkspaceOption = workspaceOption !== undefined && workspaceOption !== null;
+    // Paseo 0.19+ `listDraftControls()` / `listDraftCommands()` calls `session.open` with no persistence
+    // and `launchContext = undefined` (so `config.env.PASEO_AGENT_ID` is absent) just to read session
+    // controls/commands before closing immediately. Answer with an empty ready probe session instead of
+    // binding or launching a real terminal — and clear any inherited one-shot options.
+    if (ctx.hooks.ignoreDraftControlsProbe && !input.config.env?.PASEO_AGENT_ID) {
+      await handleDraftControlsProbe(ctx, input, reqSignal, { hasBindOption, hasWorkspaceOption });
+      return;
+    }
+    if (hasBindOption) {
+      await handleBindSessionOpen(ctx, input, reqSignal, bindOption);
+      return;
+    }
+    await handleCreateSessionOpen(ctx, input, reqSignal, hasWorkspaceOption);
+    return;
+  }
+  await handleReopenSession(ctx, input, reqSignal);
+}
