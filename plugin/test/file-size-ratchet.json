@@ -10,7 +10,6 @@
     "client/view.ts": 1152,
     "server/backend/composite.ts": 952,
     "server/harness/pi/adapter.ts": 1173,
-    "server/provider.ts": 922,
     "server/rex/parse.ts": 980
   }
 }
