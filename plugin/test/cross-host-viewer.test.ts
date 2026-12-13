@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createCrossHostViewerParticipant } from "../client/cross-host-viewer.js";
+import type {
+  CrossHostPaneSeenInput,
+  CrossHostPaneViewingSubInput,
+  CrossHostViewerParticipant,
+} from "../client/cross-host-viewer-hub.js";
 import {
-  createCrossHostViewerParticipant,
   CROSS_HOST_VIEWER_RENEW_MS,
   CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS,
-  type CrossHostPaneSeenInput,
-  type CrossHostPaneViewingSubInput,
-  type CrossHostViewerParticipant,
-} from "../client/cross-host-viewer.js";
+} from "../client/cross-host-viewer-subscription.js";
 import { markTerminalViewed, viewedTerminalIds } from "../client/viewed-agents.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "../server/rpc-pane-seen.js";
