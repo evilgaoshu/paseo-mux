@@ -31,6 +31,15 @@ describe("checkBackendStatus", () => {
     expect(result).toEqual({ available: true, diagnostic: "Optional tmux session hook check failed: Error: boom" });
   });
 
+  it("stays available and reports could not be checked when the hook state is unknown", async () => {
+    const result = await checkBackendStatus(client([hook("unknown")], "herdr-core"), "pi");
+    expect(result).toEqual({
+      available: true,
+      diagnostic: 'Optional herdr-core session hook for "pi" could not be checked',
+    });
+    expect(result.diagnostic).not.toContain("not installed");
+  });
+
   it("skips the hook check for an adapter that has none", async () => {
     const probe = client([]);
     await expect(checkBackendStatus(probe, null)).resolves.toEqual({ available: true });

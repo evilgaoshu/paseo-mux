@@ -14,9 +14,10 @@ import {
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { muxDiagnosticsRpc, muxCompanionRpc, muxRexStatusRpc, type PaseoUsageGuard, type RexStatus } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxCompanionRpc, muxRexStatusRpc, type Diagnostics, type PaseoUsageGuard, type RexStatus } from "../shared/rpc.js";
 import { muxSettings, type BackendMode, type HarnessSettingKey, type LaunchBackend } from "../shared/settings.js";
 import { syncRemoteHostAliases } from "./cross-host-viewer.js";
+import { buildHealthCheckReport, type HealthCheckBackendRow, type HealthCheckReport } from "./health-check.js";
 import {
   diagnosticsText,
   errorMessage,
@@ -29,8 +30,8 @@ import {
   type RemoteHostSummary,
 } from "./helpers.js";
 import { PI_COMPANION_QUERY_KEY, useInstallCompanion } from "./ui/hooks.js";
-import { Banner, Button } from "./ui/primitives.js";
-import { paletteFor, useStyles } from "./ui/styles.js";
+import { BackendIcon, Badge, Banner, Button } from "./ui/primitives.js";
+import { paletteFor, SPACE, toneColor, useStyles, type Styles, type Theme } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
 
 type Ready = Extract<SettingsState<typeof muxSettings.schema>, { status: "ready" }>;
@@ -52,23 +53,354 @@ function useSafeSettingsHosts(): { readonly supported: boolean; readonly hosts: 
   return { supported: false, hosts: EMPTY_HOSTS };
 }
 
-/** Bug-report data in one tap: fetched from the daemon on press, never polled. */
-function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
+function healthBackendIconColor(row: HealthCheckBackendRow, theme: Theme): string {
+  if (row.tone === "danger" || row.isError) return toneColor(theme, "danger");
+  if (row.tone === "warning") return toneColor(theme, "warning");
+  if (row.tone === "muted") return theme.colors.foregroundMuted;
+  return theme.colors.foreground;
+}
+
+function HealthCheckResults({
+  report,
+  theme,
+  compact,
+  styles,
+  dangerStyle,
+  installPending,
+  installError,
+  confirmReplaceAgent,
+  copiedHookAgent,
+  hookCopyError,
+  onInstallCompanion,
+  onStartReplace,
+  onConfirmReplace,
+  onCancelReplace,
+  onCopyHookCommand,
+}: {
+  report: HealthCheckReport;
+  theme: Theme;
+  compact: boolean;
+  styles: Styles;
+  dangerStyle: { color: string };
+  installPending: boolean;
+  installError: unknown;
+  confirmReplaceAgent: string | null;
+  copiedHookAgent: string | null;
+  hookCopyError: string | null;
+  onInstallCompanion(): void;
+  onStartReplace(agentId: string): void;
+  onConfirmReplace(): void;
+  onCancelReplace(): void;
+  onCopyHookCommand(agentId: string, command: string): void;
+}) {
+  const rowPadding = { paddingHorizontal: SPACE.md, paddingVertical: SPACE.sm + 2, gap: SPACE.xs };
+  const backendDetailIndent = compact ? 0 : 24 + SPACE.sm;
+
+  return (
+    <View style={{ gap: SPACE.md }}>
+      <View style={styles.stackTight}>
+        <Text style={styles.label} accessibilityRole="header">ENVIRONMENT</Text>
+        <View style={styles.card}>
+          {report.environment.map((row, index) => (
+            <View key={row.id} style={[rowPadding, index > 0 && styles.paneRowDivider]}>
+              <View style={[styles.wrap, { justifyContent: "space-between" }]}>
+                <Text style={[styles.strong, styles.grow]}>{row.label}</Text>
+                <Badge label={row.statusLabel} tone={row.tone} dot size="xs" styles={styles} />
+              </View>
+              {row.warnings.map((warningText) => (
+                <Text key={warningText} style={styles.warning} selectable>
+                  {warningText}
+                </Text>
+              ))}
+            </View>
+          ))}
+        </View>
+      </View>
+
+      <View style={styles.stackTight}>
+        <Text style={styles.label} accessibilityRole="header">TERMINAL BACKENDS</Text>
+        {report.backends.allUnreachable ? (
+          <Banner tone="danger" title="No backend reachable" styles={styles} theme={theme}>
+            {report.backends.unreachableError ?? "No backend reachable"}
+          </Banner>
+        ) : null}
+        {report.backends.modeLabel ? (
+          <Text style={styles.small} selectable>
+            Backend mode: {report.backends.modeLabel}
+          </Text>
+        ) : null}
+        {report.backends.rows.length > 0 ? (
+          <View style={styles.card}>
+            {report.backends.rows.map((row, index) => (
+              <View key={row.backend} style={[rowPadding, index > 0 && styles.paneRowDivider]}>
+                <View style={[styles.wrap, { justifyContent: "space-between" }]}>
+                  <View style={[styles.row, styles.grow, { flexWrap: "wrap" }]}>
+                    <View style={styles.harnessBadge} accessibilityElementsHidden importantForAccessibility="no">
+                      <BackendIcon backend={row.backend} color={healthBackendIconColor(row, theme)} size={14} />
+                    </View>
+                    <Text style={styles.strong} numberOfLines={1}>{row.label}</Text>
+                    {row.version ? <Text style={styles.muted} numberOfLines={1}>{row.version}</Text> : null}
+                  </View>
+                  <Badge label={row.statusLabel} tone={row.tone} dot size="xs" styles={styles} />
+                </View>
+                {row.detail ? (
+                  <Text
+                    style={[
+                      row.tone === "danger" || row.isError
+                        ? styles.danger
+                        : row.tone === "warning"
+                          ? styles.warning
+                          : styles.muted,
+                      { paddingLeft: backendDetailIndent },
+                    ]}
+                    selectable
+                  >
+                    {row.detail}
+                  </Text>
+                ) : null}
+                {row.warnings.map((warningText) => (
+                  <Text
+                    key={warningText}
+                    style={[styles.warning, { paddingLeft: backendDetailIndent }]}
+                    selectable
+                  >
+                    {warningText}
+                  </Text>
+                ))}
+                {row.hint ? (
+                  <Text style={[styles.small, { paddingLeft: backendDetailIndent }]} selectable>
+                    {row.hint}
+                  </Text>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        ) : null}
+      </View>
+
+      {report.agents.length > 0 ? (
+        <View style={styles.stackTight}>
+          <Text style={styles.label} accessibilityRole="header">AGENTS</Text>
+          <View style={styles.card}>
+            {report.agents.map((agent, index) => {
+              const companion = agent.companion;
+              const hook = agent.sessionHook;
+              const confirmingReplace = confirmReplaceAgent === agent.id && companion?.action === "replace";
+              return (
+                <View key={agent.id} style={[rowPadding, { gap: SPACE.sm }, index > 0 && styles.paneRowDivider]}>
+                  <View style={[styles.wrap, { justifyContent: "space-between" }]}>
+                    <Text style={[styles.strong, styles.grow]}>{agent.label}</Text>
+                    <Badge label={agent.statusLabel} tone={agent.tone} dot size="xs" styles={styles} />
+                  </View>
+                  {agent.enabled && agent.cliVersionText ? (
+                    <Text style={styles.muted} selectable>
+                      CLI: {agent.cliVersionText}
+                    </Text>
+                  ) : null}
+                  {agent.compatWarnings.map((warningText) => (
+                    <Text key={warningText} style={styles.warning} selectable>
+                      {warningText}
+                    </Text>
+                  ))}
+                  {companion ? (
+                    <View style={styles.stackTight}>
+                      <View style={[styles.wrap, { justifyContent: "space-between" }]}>
+                        <Text style={styles.small}>Input companion</Text>
+                        <Badge label={companion.label} tone={companion.tone} dot size="xs" styles={styles} />
+                      </View>
+                      {companion.path ? (
+                        <Text style={styles.small} selectable>
+                          {companion.path}
+                        </Text>
+                      ) : null}
+                      {companion.hint ? (
+                        <Text style={styles.small} selectable>
+                          {companion.hint}
+                        </Text>
+                      ) : null}
+                      {companion.action === "install" ? (
+                        <View style={styles.actions}>
+                          <Button
+                            kind="secondary"
+                            label={installPending ? "Installing…" : (companion.actionLabel ?? "Install")}
+                            disabled={installPending}
+                            onPress={onInstallCompanion}
+                            styles={styles}
+                          />
+                        </View>
+                      ) : null}
+                      {companion.action === "replace" && !confirmingReplace ? (
+                        <View style={styles.actions}>
+                          <Button
+                            kind="destructive"
+                            label={installPending ? "Replacing…" : "Replace"}
+                            disabled={installPending}
+                            onPress={() => onStartReplace(agent.id)}
+                            styles={styles}
+                          />
+                        </View>
+                      ) : null}
+                      {confirmingReplace ? (
+                        <Banner
+                          tone="danger"
+                          title="Replace existing file?"
+                          styles={styles}
+                          theme={theme}
+                          action={(
+                            <>
+                              <Button
+                                kind="destructive"
+                                label={installPending ? "Replacing…" : "Replace"}
+                                disabled={installPending}
+                                onPress={onConfirmReplace}
+                                styles={styles}
+                              />
+                              <Button
+                                kind="outline"
+                                label="Cancel"
+                                disabled={installPending}
+                                onPress={onCancelReplace}
+                                styles={styles}
+                              />
+                            </>
+                          )}
+                        >
+                          {`This overwrites the existing file${companion.path ? ` (${companion.path})` : ""} with this plugin's ${agent.label} input companion. Any custom contents in that file will be lost.`}
+                        </Banner>
+                      ) : null}
+                    </View>
+                  ) : null}
+                  {hook ? (
+                    <View style={styles.stackTight}>
+                      <View style={[styles.wrap, { justifyContent: "space-between" }]}>
+                        <Text style={styles.small}>Session hook</Text>
+                        <Badge label={hook.label} tone={hook.tone} dot size="xs" styles={styles} />
+                      </View>
+                      {hook.explanation ? (
+                        <Text style={styles.small} selectable>
+                          {hook.explanation}
+                        </Text>
+                      ) : null}
+                      {hook.hint ? (
+                        <Text style={styles.small} selectable>
+                          {hook.hint}
+                        </Text>
+                      ) : null}
+                      {hook.showCommand && hook.command ? (
+                        <View
+                          style={[
+                            styles.codeBox,
+                            compact
+                              ? { flexDirection: "column", alignItems: "stretch" }
+                              : { flexWrap: "wrap", justifyContent: "space-between" },
+                          ]}
+                        >
+                          <Text style={[styles.mono, styles.grow]} selectable>
+                            {hook.command}
+                          </Text>
+                          <Button
+                            kind="secondary"
+                            label={copiedHookAgent === agent.id ? "Copied" : "Copy command"}
+                            accessibilityLabel={`Copy session hook command for ${agent.label}`}
+                            onPress={() => onCopyHookCommand(agent.id, hook.command!)}
+                            styles={styles}
+                          />
+                        </View>
+                      ) : null}
+                      {hook.restartNote ? (
+                        <Text style={styles.small} selectable>
+                          {hook.restartNote}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+          {hookCopyError ? (
+            <Text accessibilityRole="alert" style={dangerStyle}>
+              {hookCopyError}
+            </Text>
+          ) : null}
+          {installError ? (
+            <Text accessibilityRole="alert" style={dangerStyle}>
+              {errorMessage(installError)}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      <View style={styles.stackTight}>
+        <Text style={styles.label} accessibilityRole="header">CONFIGURATION</Text>
+        <View style={styles.card}>
+          {report.configuration.map((item, index) => (
+            <View key={item.id} style={[rowPadding, index > 0 && styles.paneRowDivider]}>
+              <View style={[styles.wrap, { justifyContent: "space-between" }]}>
+                <Text style={[styles.strong, styles.grow]}>{item.label}</Text>
+                <Badge label={item.statusLabel} tone={item.tone} dot size="xs" styles={styles} />
+              </View>
+              {item.detail ? (
+                <Text style={item.tone === "warning" ? styles.warning : styles.muted} selectable>
+                  {item.detail}
+                </Text>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/** On-demand health check and bug-report data: fetched from the daemon only on press, never auto-run or polled. */
+function CopyDiagnostics({ theme, compact }: { theme: PluginSurfaceProps["theme"]; compact: boolean }) {
   const fetchDiagnostics = useRpc(muxDiagnosticsRpc);
+  const install = useInstallCompanion();
+  const styles = useStyles(theme, compact);
   const [state, setState] = useState<{ status: "idle" | "busy" | "copied" } | { status: "failed"; error: string; text?: string }>({ status: "idle" });
+  const [checkState, setCheckState] = useState<{ status: "idle" | "busy" } | { status: "failed"; error: string }>({ status: "idle" });
+  const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
   const [usageGuard, setUsageGuard] = useState<PaseoUsageGuard | undefined>(undefined);
+  const [confirmReplaceAgent, setConfirmReplaceAgent] = useState<string | null>(null);
+  const [copiedHookAgent, setCopiedHookAgent] = useState<string | null>(null);
+  const [hookCopyError, setHookCopyError] = useState<string | null>(null);
   const palette = paletteFor(theme);
   const muted = useMemo(() => ({ color: theme.colors.foregroundMuted }), [theme]);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
   const warning = useMemo(() => ({ color: palette.statusWarning }), [palette.statusWarning]);
+
+  useEffect(() => {
+    if (!copiedHookAgent) return;
+    const timer = setTimeout(() => setCopiedHookAgent(null), 2000);
+    return () => clearTimeout(timer);
+  }, [copiedHookAgent]);
+
+  const busy = state.status === "busy" || checkState.status === "busy";
+
+  const runCheck = useCallback(async () => {
+    setCheckState({ status: "busy" });
+    setHookCopyError(null);
+    setCopiedHookAgent(null);
+    try {
+      const result = await fetchDiagnostics({});
+      setDiagnostics(result);
+      setUsageGuard(result.paseoUsageGuard);
+      setCheckState({ status: "idle" });
+    } catch (error) {
+      setCheckState({ status: "failed", error: errorMessage(error) });
+    }
+  }, [fetchDiagnostics]);
+
   const copy = useCallback(async () => {
     setState({ status: "busy" });
     let text: string;
     try {
-      const diagnostics = await fetchDiagnostics({});
-      setUsageGuard(diagnostics.paseoUsageGuard);
-      text = diagnosticsText(diagnostics);
+      const result = await fetchDiagnostics({});
+      setDiagnostics(result);
+      setUsageGuard(result.paseoUsageGuard);
+      text = diagnosticsText(result);
     } catch (error) {
       setState({ status: "failed", error: errorMessage(error) });
       return;
@@ -81,14 +413,60 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
       setState({ status: "failed", error: `Couldn't copy (${errorMessage(error)}). Select the text below and copy it.`, text });
     }
   }, [fetchDiagnostics]);
+
+  const refreshAfterCompanion = useCallback(() => {
+    void Promise.resolve(fetchDiagnostics({})).then(
+      (result) => {
+        setDiagnostics(result);
+        setUsageGuard(result.paseoUsageGuard);
+      },
+      () => undefined,
+    );
+  }, [fetchDiagnostics]);
+
+  const onInstallCompanion = useCallback(() => {
+    if (install.isPending) return;
+    install.mutate("install", { onSuccess: refreshAfterCompanion });
+  }, [install, refreshAfterCompanion]);
+
+  const onConfirmReplace = useCallback(() => {
+    if (install.isPending) return;
+    install.mutate("replace", {
+      onSuccess: () => {
+        setConfirmReplaceAgent(null);
+        refreshAfterCompanion();
+      },
+    });
+  }, [install, refreshAfterCompanion]);
+
+  const onCopyHookCommand = useCallback((agentId: string, command: string) => {
+    setHookCopyError(null);
+    void copyText(command).then(
+      () => setCopiedHookAgent(agentId),
+      (error) => {
+        setCopiedHookAgent(null);
+        setHookCopyError(`Couldn't copy command (${errorMessage(error)}). Select the command and copy it manually.`);
+      },
+    );
+  }, []);
+
+  const report = useMemo(() => (diagnostics ? buildHealthCheckReport(diagnostics) : null), [diagnostics]);
   const guardWarning = usageGuardBanner(usageGuard);
+
   return (
     <SettingsSection title="Diagnostics">
       <SettingsCard>
         <SettingsAction
+          label="Health check"
+          hint="Inspect plugin, backend, agent, and Paseo configuration status on demand."
+          actionLabel={checkState.status === "busy" ? "Checking…" : "Run check"}
+          disabled={busy}
+          onPress={runCheck}
+        />
+        <SettingsAction
           label="Bug report info"
           actionLabel={state.status === "busy" ? "Collecting…" : "Copy diagnostics"}
-          disabled={state.status === "busy"}
+          disabled={busy}
           onPress={copy}
         />
       </SettingsCard>
@@ -96,6 +474,30 @@ function CopyDiagnostics({ theme }: { theme: PluginSurfaceProps["theme"] }) {
         <Text accessibilityRole="alert" style={warning}>
           {guardWarning}
         </Text>
+      ) : null}
+      {checkState.status === "failed" ? (
+        <Text accessibilityRole="alert" style={danger}>
+          {checkState.error}
+        </Text>
+      ) : null}
+      {report ? (
+        <HealthCheckResults
+          report={report}
+          theme={theme}
+          compact={compact}
+          styles={styles}
+          dangerStyle={danger}
+          installPending={install.isPending}
+          installError={install.error}
+          confirmReplaceAgent={confirmReplaceAgent}
+          copiedHookAgent={copiedHookAgent}
+          hookCopyError={hookCopyError}
+          onInstallCompanion={onInstallCompanion}
+          onStartReplace={setConfirmReplaceAgent}
+          onConfirmReplace={onConfirmReplace}
+          onCancelReplace={() => setConfirmReplaceAgent(null)}
+          onCopyHookCommand={onCopyHookCommand}
+        />
       ) : null}
       <Text style={muted}>
         Plugin version, backend status (herdr-core / Rex / tmux), input companion state, Paseo usage-guard status and, per agent, its pane and input mode (companion, degraded fallback, or read-only). No prompts, transcripts, working folders or environment values; your home directory shows as ~ in paths.
@@ -717,7 +1119,7 @@ function MuxSettingsForm({
         </SettingsCard>
       </SettingsSection>
       {settings.values.enablePi ? <PiCompanion theme={theme} compact={compact} /> : null}
-      <CopyDiagnostics theme={theme} />
+      <CopyDiagnostics theme={theme} compact={compact} />
     </>
   );
 }

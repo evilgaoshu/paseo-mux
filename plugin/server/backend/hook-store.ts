@@ -6,7 +6,7 @@ import {
   TMUX_HOOK_MARKER,
 } from "../../shared/persisted-names.js";
 import { randomBytes } from "node:crypto";
-import { access, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { AgentSessionInfo, IntegrationInfo, PaneProcessInfo } from "./protocol.js";
@@ -16,9 +16,16 @@ export const MAX_HOOK_FILE_BYTES = 64 * 1024;
 const MAX_HOOK_ANCESTORS = 64;
 export const DEFAULT_HOOK_AGENTS: ReadonlySet<string> = new Set(["claude", "codex", "agy", "pi"]);
 
+export interface HookStoreFsDeps {
+  stat?: (path: string) => Promise<{ isDirectory(): boolean }>;
+  lstat?: (path: string) => Promise<{ isFile(): boolean; size: number }>;
+  readFile?: (path: string, encoding: "utf8") => Promise<string>;
+}
+
 export interface HookStoreHostOptions {
   home?: string;
   env?: Readonly<Record<string, string | undefined>>;
+  fs?: HookStoreFsDeps;
 }
 
 export interface ResolveHookStateDirParams extends HookStoreHostOptions {
@@ -212,25 +219,36 @@ export async function clearHookSessionRecord(filePath: string | null): Promise<v
   await rm(filePath, { force: true }).catch(() => undefined);
 }
 
-/** Our hook at `path`: missing, current, or an older install that does not record its `ancestors`. */
-async function hookFileState(path: string): Promise<IntegrationInfo["state"]> {
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** Our hook at `path`: missing, current, an older install without `ancestors`, or `unknown` on non-ENOENT fs errors. */
+async function hookFileState(
+  path: string,
+  fsDeps: Pick<Required<HookStoreFsDeps>, "lstat" | "readFile">,
+): Promise<IntegrationInfo["state"]> {
   try {
-    const stat = await lstat(path);
-    if (!stat.isFile() || stat.size > MAX_HOOK_FILE_BYTES) return "not_installed";
-    const text = await readFile(path, "utf8");
+    const st = await fsDeps.lstat(path);
+    if (!st.isFile() || st.size > MAX_HOOK_FILE_BYTES) return "not_installed";
+    const text = await fsDeps.readFile(path, "utf8");
     if (!text.includes(TMUX_HOOK_MARKER)) return "not_installed";
     return text.includes(HOOK_PID_ANCESTRY_MARKER) ? "current" : "outdated";
-  } catch {
-    return "not_installed";
+  } catch (error) {
+    return isMissingPathError(error) ? "not_installed" : "unknown";
   }
 }
 
-async function dirExists(path: string): Promise<boolean> {
+async function dirState(
+  path: string,
+  statFn: Required<HookStoreFsDeps>["stat"],
+): Promise<"present" | "missing" | "unknown"> {
   try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
+    const st = await statFn(path);
+    return st.isDirectory() ? "present" : "missing";
+  } catch (error) {
+    return isMissingPathError(error) ? "missing" : "unknown";
   }
 }
 
@@ -286,9 +304,17 @@ export async function listHookIntegrations(
     },
   ];
 
+  const fsDeps: Required<HookStoreFsDeps> = {
+    stat: opts.fs?.stat ?? stat,
+    lstat: opts.fs?.lstat ?? lstat,
+    readFile: opts.fs?.readFile ?? ((p, enc) => readFile(p, enc)),
+  };
+
   const results: IntegrationInfo[] = [];
   for (const spec of specs) {
-    const [available, state] = await Promise.all([dirExists(spec.dir), hookFileState(spec.hookFile)]);
+    const [dir, fileState] = await Promise.all([dirState(spec.dir, fsDeps.stat), hookFileState(spec.hookFile, fsDeps)]);
+    const available = dir !== "missing";
+    const state: IntegrationInfo["state"] = dir === "unknown" ? "unknown" : fileState;
     results.push({
       target: spec.target,
       label: spec.label,

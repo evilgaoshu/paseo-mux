@@ -76,8 +76,28 @@ function isAbortError(error: unknown): boolean {
 }
 
 export function isNoServerError(error: unknown): boolean {
-  const err = error as { stderr?: string; message?: string; code?: unknown } | null;
-  const text = `${err?.stderr ?? ""} ${err?.message ?? ""}`.toLowerCase();
+  if (!error || typeof error !== "object") return false;
+  const err = error as { stderr?: unknown; message?: unknown; code?: unknown; killed?: unknown; cause?: unknown };
+  const causeCode =
+    err.cause && typeof err.cause === "object" ? (err.cause as { code?: unknown }).code : undefined;
+  const code = err.code ?? causeCode;
+  if (
+    err.killed === true ||
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "ETIMEDOUT" ||
+    code === "ENOENT"
+  ) {
+    return false;
+  }
+  const text = `${typeof err.stderr === "string" ? err.stderr : ""} ${typeof err.message === "string" ? err.message : ""}`.toLowerCase();
+  if (
+    text.includes("permission denied") ||
+    text.includes("operation not permitted") ||
+    text.includes("timed out")
+  ) {
+    return false;
+  }
   return (
     text.includes("no server running") ||
     text.includes("failed to connect to server") ||

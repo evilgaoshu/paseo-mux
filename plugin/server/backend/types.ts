@@ -35,13 +35,21 @@ export interface ReconnectOptions {
   onEventsLost?: (info: { message: string }) => void;
 }
 
+/** Structured reason why a backend health/ping probe failed (never inferred by string-matching messages). */
+export type BackendProbeFailureReason = "not_installed" | "not_running" | "failed";
+
 /** A backend refused or failed a request; `code` is a stable machine-readable reason (`agent_blocked`, `aborted`, …). */
 export class BackendError extends Error {
   readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
+  /** Structured health probe classification when thrown by a backend's `ping()` / status probe. */
+  readonly healthReason?: BackendProbeFailureReason;
+  constructor(code: string, message: string, options?: { cause?: unknown; healthReason?: BackendProbeFailureReason }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "BackendError";
     this.code = code;
+    if (options?.healthReason !== undefined) {
+      this.healthReason = options.healthReason;
+    }
   }
 }
 

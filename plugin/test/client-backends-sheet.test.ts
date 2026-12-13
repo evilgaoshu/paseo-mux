@@ -372,4 +372,106 @@ describe("BackendsSheet", () => {
       { backend: "tmux", version: "3.4", detail: "0 sessions" },
     ]);
   });
+
+  it("distinguishes structured not_installed, not_running, and failed states with muted vs warning tones and wasAvailable detail", async () => {
+    const { BackendsSheet, backendStatusRows } = await loadBackendsSheet();
+    const palette = derivePalette(DARK_COLORS);
+
+    const backends: BackendsHealth = {
+      mode: "auto",
+      herdrCore: {
+        enabled: true,
+        available: false,
+        reason: "not_running",
+        configured: false,
+        wasAvailable: true,
+        version: null,
+        terminals: 0,
+        error: "socket closed",
+      },
+      rex: {
+        enabled: true,
+        available: false,
+        reason: "not_installed",
+        configured: false,
+        wasAvailable: false,
+        version: null,
+        sessions: 0,
+        error: "rex not found",
+      },
+      tmux: {
+        enabled: true,
+        available: false,
+        reason: "failed",
+        configured: false,
+        wasAvailable: false,
+        version: null,
+        sessions: 0,
+        error: "tmux exited 1",
+      },
+    };
+
+    const rows = backendStatusRows(backends);
+    expect(rows).toEqual([
+      {
+        backend: "herdr-core",
+        label: "herdr-core",
+        version: null,
+        statusLabel: "Not running",
+        tone: "warning",
+        detail: "Was connected earlier · socket closed",
+        isError: false,
+      },
+      {
+        backend: "rex",
+        label: "Rex",
+        version: null,
+        statusLabel: "Not installed",
+        tone: "muted",
+        detail: "rex not found",
+        isError: false,
+      },
+      {
+        backend: "tmux",
+        label: "tmux",
+        version: null,
+        statusLabel: "Failed",
+        tone: "warning",
+        detail: "tmux exited 1",
+        isError: false,
+      },
+    ]);
+
+    const tree = expand(
+      BackendsSheet({
+        open: true,
+        onClose: vi.fn(),
+        connection: { status: "connected", version: "herdr-core" },
+        backends,
+        styles: { ...styles, warning: { color: "#c09664" } },
+        theme: darkTheme,
+      }),
+    );
+
+    const icons = collectElements(tree, (el) => el.type === "BackendIcon");
+    expect(icons.map((el) => ({ backend: el.props?.backend, color: el.props?.color }))).toEqual([
+      { backend: "herdr-core", color: palette.statusWarning },
+      { backend: "rex", color: DARK_COLORS.foregroundMuted },
+      { backend: "tmux", color: palette.statusWarning },
+    ]);
+
+    const badges = collectElements(tree, (el) => el.type === "Badge");
+    expect(badges.map((el) => ({ label: el.props?.label, tone: el.props?.tone }))).toEqual([
+      { label: "Online", tone: "success" },
+      { label: "Not running", tone: "warning" },
+      { label: "Not installed", tone: "muted" },
+      { label: "Failed", tone: "warning" },
+    ]);
+
+    const warningDetail = collectElements(
+      tree,
+      (el) => el.type === "Text" && textContent(el) === "Was connected earlier · socket closed",
+    )[0];
+    expect(warningDetail?.props?.style).toEqual([{ color: "#c09664" }, { paddingLeft: 32 }]);
+  });
 });

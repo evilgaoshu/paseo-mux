@@ -17,7 +17,7 @@ beforeEach(async () => { fake = await FakeBackend.create(); dir = await mkdtemp(
 afterEach(async () => { await fake.close(); await rm(dir, { recursive: true, force: true }); });
 
 const TOP_KEYS = ["agents", "backend", "companion", "counts", "piEnabled", "pluginVersion"];
-const RPC_TOP_KEYS = ["agents", "backend", "cliVersions", "companion", "companions", "counts", "enabledHarnesses", "paseoUsageGuard", "piEnabled", "pluginVersion"];
+const RPC_TOP_KEYS = ["agents", "backend", "cliVersions", "companion", "companions", "counts", "enabledHarnesses", "nodeVersion", "paseoUsageGuard", "piEnabled", "pluginVersion", "sessionHooks"];
 
 const safeGuard = (configPath: string) => ({ configPath, usageEnabled: false as const, safe: true, warning: null });
 
@@ -55,11 +55,13 @@ it("mux.diagnostics returns the bug-report shape with backend version, companion
   expect(Object.keys(result).sort()).toEqual(RPC_TOP_KEYS);
   expect(result).toEqual({
     pluginVersion: PLUGIN_VERSION,
+    nodeVersion: process.version,
     piEnabled: true,
     enabledHarnesses: { pi: true },
     backend: { connected: true, version: "0.9.3", error: null },
     companion: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") },
     companions: { pi: { state: "missing", path: join(dir, "paseo-mux-pi-input.ts") } },
+    sessionHooks: { pi: { state: "unknown", available: true } },
     paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
     cliVersions: { paseo: null, backends: { herdrCore: null, rex: null, tmux: null }, agents: { pi: null } },
     agents: [{ paneId: "p1", inputReady: null, inputMode: null }, { paneId: "p2", inputReady: null, inputMode: null }],
@@ -351,4 +353,101 @@ it("buildDiagnostics emits non-blocking compatWarnings on drift and omits them w
     ["tmux", "unparsable"],
     ["pi", "older"],
   ]);
+});
+
+it("buildDiagnostics allowlists and sanitizes nodeVersion, sessionHooks, and backends health metadata", () => {
+  const out = buildDiagnostics(homeInput({
+    nodeVersion: "\u001b[32mv22.14.0 (/Users/bob/.nvm/node)\u001b[0m\nsecond-line",
+    sessionHooks: {
+      claude: { state: "current", available: true, ...({ secretHookPath: "/Users/bob/.claude/settings.json" } as object) },
+      codex: { state: "not_installed", available: false },
+      pi: { state: "outdated", available: true },
+      agy: { state: "unknown", available: true },
+      ...({
+        "Bad Key!": { state: "current", available: true },
+        badState: { state: "bogus", available: true },
+        badAvailable: { state: "current", available: "yes" },
+      } as object),
+    } as DiagnosticsInput["sessionHooks"],
+    backends: {
+      mode: "auto",
+      herdrCore: {
+        enabled: true,
+        available: false,
+        reason: "not_running",
+        configured: true,
+        wasAvailable: true,
+        version: null,
+        terminals: 0,
+        error: "socket missing at /Users/bob/.config/herdr/default.sock",
+        ...({ secretSocketEnv: "HC_SOCKET=/Users/bob/secret.sock" } as object),
+      },
+      rex: {
+        enabled: true,
+        available: false,
+        reason: "not_installed",
+        configured: false,
+        wasAvailable: false,
+        version: null,
+        sessions: 0,
+        error: "rex not installed",
+        ...({ rexBinRaw: "/Users/bob/bin/rex" } as object),
+      },
+      tmux: {
+        enabled: true,
+        available: true,
+        reason: "ready",
+        configured: false,
+        wasAvailable: true,
+        version: "3.4",
+        sessions: 2,
+        error: null,
+        ...({ extraTmuxSecret: "tmux-secret" } as object),
+      },
+    },
+  }));
+
+  expect(out.nodeVersion).toBe("v22.14.0 (~/.nvm/node)");
+  expect(out.sessionHooks).toEqual({
+    claude: { state: "current", available: true },
+    codex: { state: "not_installed", available: false },
+    pi: { state: "outdated", available: true },
+    agy: { state: "unknown", available: true },
+  });
+  expect(out.backends).toEqual({
+    mode: "auto",
+    herdrCore: {
+      enabled: true,
+      available: false,
+      reason: "not_running",
+      configured: true,
+      wasAvailable: true,
+      version: null,
+      terminals: 0,
+      error: "socket missing at ~/.config/herdr/default.sock",
+    },
+    rex: {
+      enabled: true,
+      available: false,
+      reason: "not_installed",
+      configured: false,
+      wasAvailable: false,
+      version: null,
+      sessions: 0,
+      error: "rex not installed",
+    },
+    tmux: {
+      enabled: true,
+      available: true,
+      reason: "ready",
+      configured: false,
+      wasAvailable: true,
+      version: "3.4",
+      sessions: 2,
+      error: null,
+    },
+  });
+  expect(JSON.stringify(out)).not.toContain("bob");
+  expect(JSON.stringify(out)).not.toContain("secret");
+  expect(JSON.stringify(out)).not.toContain("second-line");
 });

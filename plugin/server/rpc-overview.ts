@@ -1,13 +1,15 @@
 import { isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace } from "../shared/rpc.js";
+import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type SessionHookStatus } from "../shared/rpc.js";
+import type { BackendMode } from "../shared/settings.js";
 import { sessionRefOf } from "./binding.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeRexBinaryStatus } from "./cli-versions.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
-import { type AgentInfo, type PaneProcessInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
+import { type AgentInfo, type IntegrationInfo, IntegrationListResultSchema, type PaneProcessInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
+import { mergeIntegrations, type PaneBackendClient } from "./backend/composite.js";
 import { bothSucceeded } from "./rpc-backend.js";
 import { livePaneIdentities } from "./finished-unseen.js";
 import { cacheInfo } from "./activity.js";
@@ -16,7 +18,7 @@ import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
 import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
 import { fetchCachedPaneProcess, type AgentFacts } from "./rpc-probes.js";
-import { errorMessage } from "./rpc-support.js";
+import { errorMessage, withDeadline } from "./rpc-support.js";
 
 function isKnownDirectLaunch(proc: PaneProcessInfo | null | undefined): boolean {
   return Boolean(
@@ -48,13 +50,13 @@ export async function buildOverviewSnapshot(
   } = ctx;
 
   await finishedUnseen.load();
-  const { piEnabled, backendMode, defaultLaunchBackend, rexBin, enabled: enabledFor, notificationsEnabled: notificationsSetting } = await deps.readSettings();
+  const { piEnabled, backendMode, defaultLaunchBackend, herdrCoreSocketPath, rexBin, enabled: enabledFor, notificationsEnabled: notificationsSetting } = await deps.readSettings();
   const notificationsEnabled = notificationsSetting ?? true;
   if (renewPollLease) await statePoll.ensure();
   const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
   const [chatResult, backendResult] = await Promise.allSettled([
     muxChats(paseo, deps.harnesses),
-    ctx.backend.resolve(backendMode),
+    ctx.backend.resolve(backendMode, { intent: { defaultLaunchBackend, herdrCoreSocketPath, rexBin } }),
   ]);
   const chats = chatResult.status === "fulfilled" ? chatResult.value : [];
   if (chatResult.status === "fulfilled") {
@@ -433,20 +435,84 @@ export function registerRexStatusRpc(server: Pick<PluginServerContext, "handle">
   });
 }
 
+const SESSION_HOOK_QUERY_TIMEOUT_MS = 2500;
+
+async function resolveOptionalClient(
+  source: PaneBackendClient | (() => Promise<PaneBackendClient | null> | PaneBackendClient | null) | undefined,
+): Promise<PaneBackendClient | null> {
+  if (!source) return null;
+  try {
+    return typeof source === "function" ? await source() : source;
+  } catch {
+    return null;
+  }
+}
+
+async function queryOfflineIntegrations(
+  deps: ManagementContext["deps"],
+  backendMode: BackendMode | undefined,
+): Promise<IntegrationInfo[] | null> {
+  if (deps.backend) return null;
+  const effectiveMode: BackendMode = backendMode ?? "auto";
+  const useHerdrCore = effectiveMode === "auto" || effectiveMode === "herdr-core";
+  const useRex = effectiveMode === "auto" || effectiveMode === "rex";
+  const useTmux = effectiveMode === "auto" || effectiveMode === "tmux";
+  const clients = (
+    await Promise.all([
+      useHerdrCore ? resolveOptionalClient(deps.herdrCoreClient) : Promise.resolve(null),
+      useRex ? resolveOptionalClient(deps.rexClient) : Promise.resolve(null),
+      useTmux ? resolveOptionalClient(deps.tmuxClient) : Promise.resolve(null),
+    ])
+  ).filter((client): client is PaneBackendClient => client !== null);
+  if (clients.length === 0) return null;
+  const settled = await Promise.allSettled(
+    clients.map((client) =>
+      withDeadline(
+        client
+          .integrationList({ signal: AbortSignal.timeout(SESSION_HOOK_QUERY_TIMEOUT_MS) })
+          .then((raw) => IntegrationListResultSchema.parse(raw).integrations)
+          .catch(() => null),
+        SESSION_HOOK_QUERY_TIMEOUT_MS,
+      ),
+    ),
+  );
+  const lists: IntegrationInfo[][] = [];
+  for (const res of settled) {
+    if (res.status === "fulfilled" && res.value !== null) {
+      lists.push(res.value);
+    }
+  }
+  return lists.length > 0 ? mergeIntegrations(lists) : null;
+}
+
 export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
   const { deps, resolver, home, enabledMap, probes } = ctx;
   server.handle(muxDiagnosticsRpc, async (_input, { paseo }) => {
-    const { piEnabled, backendMode, rexBin, enabled: enabledFor } = await deps.readSettings();
+    const { piEnabled, backendMode, defaultLaunchBackend, herdrCoreSocketPath, rexBin, enabled: enabledFor } = await deps.readSettings();
     const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
+    const hookAdapters = deps.harnesses.filter((adapter) => enabled(adapter.id) && adapter.muxIntegration !== null);
     const cliVersionsPromise = probes.readCliVersions(rexBin, enabled);
     const [{ companion, companions }, paseoUsageGuard] = await Promise.all([probes.readCompanions(), probes.readUsageGuard()]);
     let backend: DiagnosticsInput["backend"] = { connected: false, version: null, error: null };
     let backends: BackendsHealth | undefined;
     let agents: DiagnosticsInput["agents"] = [];
+    let integrationsPromise: Promise<IntegrationInfo[] | null> | null = null;
     try {
-      const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
+      const active = await ctx.backend.resolve(backendMode, {
+        recheckUnavailable: true,
+        intent: { defaultLaunchBackend, herdrCoreSocketPath, rexBin },
+      });
       backends = active.backends;
       backend = { connected: true, version: active.version, error: null };
+      if (hookAdapters.length > 0) {
+        integrationsPromise = withDeadline(
+          active
+            .req("integration.list", {}, { signal: AbortSignal.timeout(SESSION_HOOK_QUERY_TIMEOUT_MS) })
+            .then((r) => IntegrationListResultSchema.parse(r).integrations)
+            .catch(() => null),
+          SESSION_HOOK_QUERY_TIMEOUT_MS,
+        );
+      }
       const listed = await listPaneTargets(active.req);
       const chats = await muxChats(paseo, deps.harnesses).catch((): MuxChat[] => []);
       const live = new Map(listed.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
@@ -472,6 +538,19 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       if (err?.backends) backends = err.backends;
       backend = { ...backend, error: errorMessage(error) };
     }
+    let sessionHooks: Record<string, SessionHookStatus> | undefined;
+    if (hookAdapters.length > 0) {
+      const integrations = integrationsPromise
+        ? await integrationsPromise
+        : await queryOfflineIntegrations(deps, backendMode);
+      sessionHooks = {};
+      for (const adapter of hookAdapters) {
+        const entry = integrations?.find((item) => item.target === adapter.muxIntegration);
+        sessionHooks[adapter.id] = entry
+          ? { state: entry.state, available: entry.available }
+          : { state: "unknown", available: true };
+      }
+    }
     const cliVersions = await cliVersionsPromise;
     const agentBaselines: Record<string, string> = {};
     for (const adapter of deps.harnesses) {
@@ -481,11 +560,13 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
     }
     return buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
+      nodeVersion: process.version,
       piEnabled,
       enabledHarnesses: enabledMap(enabled),
       backend,
       companion,
       companions,
+      ...(sessionHooks ? { sessionHooks } : {}),
       paseoUsageGuard,
       ...(backends ? { backends } : {}),
       ...(cliVersions ? { cliVersions } : {}),

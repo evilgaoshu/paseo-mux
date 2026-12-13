@@ -457,6 +457,178 @@ describe("backendSummary", () => {
     expect(backendSummary({ status: "connected" }, undefined)).toEqual({ tone: "success", text: "Connected" });
     expect(backendSummary({ status: "unavailable" }, undefined)).toEqual({ tone: "danger", text: "No backend reachable" });
   });
+
+  it("stays green with no down suffix in Auto mode when only tmux is ready and optional backends are unconfigured", () => {
+    const autoTmuxOnly: BackendsHealth = {
+      mode: "auto",
+      herdrCore: {
+        enabled: true,
+        available: false,
+        reason: "not_running",
+        configured: false,
+        wasAvailable: false,
+        version: null,
+        terminals: 0,
+        error: "socket not found",
+      },
+      rex: {
+        enabled: true,
+        available: false,
+        reason: "not_installed",
+        configured: false,
+        wasAvailable: false,
+        version: null,
+        sessions: 0,
+        error: "rex not found",
+      },
+      tmux: {
+        enabled: true,
+        available: true,
+        reason: "ready",
+        configured: false,
+        wasAvailable: true,
+        version: "3.4",
+        sessions: 1,
+        error: null,
+      },
+    };
+    expect(backendSummary({ status: "connected" }, autoTmuxOnly)).toEqual({ tone: "success", text: "tmux" });
+  });
+
+  it("warns with down count for configured, previously-available, failed, or legacy unavailable backends, and stays red when all unreachable", () => {
+    // Configured backend not running -> warning
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: {
+            enabled: true,
+            available: false,
+            reason: "not_running",
+            configured: true,
+            wasAvailable: false,
+            version: null,
+            terminals: 0,
+            error: "socket missing",
+          },
+          rex: {
+            enabled: true,
+            available: false,
+            reason: "not_installed",
+            configured: false,
+            wasAvailable: false,
+            version: null,
+            sessions: 0,
+            error: null,
+          },
+          tmux: {
+            enabled: true,
+            available: true,
+            reason: "ready",
+            configured: false,
+            wasAvailable: true,
+            version: "3.4",
+            sessions: 1,
+            error: null,
+          },
+        },
+      ),
+    ).toEqual({ tone: "warning", text: "tmux · 1 down" });
+
+    // Previously available backend dropped -> warning
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: {
+            enabled: true,
+            available: false,
+            reason: "not_running",
+            configured: false,
+            wasAvailable: true,
+            version: null,
+            terminals: 0,
+            error: "disconnected",
+          },
+          rex: {
+            enabled: true,
+            available: false,
+            reason: "failed",
+            configured: false,
+            wasAvailable: false,
+            version: null,
+            sessions: 0,
+            error: "timeout",
+          },
+          tmux: {
+            enabled: true,
+            available: true,
+            reason: "ready",
+            configured: false,
+            wasAvailable: true,
+            version: "3.4",
+            sessions: 1,
+            error: null,
+          },
+        },
+      ),
+    ).toEqual({ tone: "warning", text: "tmux · 2 down" });
+
+    // Legacy daemon omitting reason keeps legacy warning behavior unchanged
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: { enabled: true, available: false, version: null, terminals: 0, error: "ENOENT" },
+          rex: { enabled: true, available: false, version: null, sessions: 0, error: "ENOENT" },
+          tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+        },
+      ),
+    ).toEqual({ tone: "warning", text: "tmux · 2 down" });
+
+    // All backends unreachable -> danger
+    expect(
+      backendSummary(
+        { status: "unavailable" },
+        {
+          mode: "auto",
+          herdrCore: {
+            enabled: true,
+            available: false,
+            reason: "not_running",
+            configured: false,
+            wasAvailable: false,
+            version: null,
+            terminals: 0,
+            error: "socket missing",
+          },
+          rex: {
+            enabled: true,
+            available: false,
+            reason: "not_installed",
+            configured: false,
+            wasAvailable: false,
+            version: null,
+            sessions: 0,
+            error: "not found",
+          },
+          tmux: {
+            enabled: true,
+            available: false,
+            reason: "not_installed",
+            configured: false,
+            wasAvailable: false,
+            version: null,
+            sessions: 0,
+            error: "not found",
+          },
+        },
+      ),
+    ).toEqual({ tone: "danger", text: "No backend reachable" });
+  });
 });
 
 describe("remote poll gating", () => {

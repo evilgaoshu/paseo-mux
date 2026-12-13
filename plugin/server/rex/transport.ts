@@ -75,9 +75,33 @@ export function isEnoentBinaryError(error: unknown): boolean {
 /** Exit code 4 is Rex's documented "server unreachable" status (`--autostart=false`). */
 export function isRexServerUnreachable(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const e = error as { code?: unknown; status?: unknown; stderr?: unknown; message?: unknown };
+  const e = error as {
+    code?: unknown;
+    status?: unknown;
+    killed?: unknown;
+    stderr?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  const causeCode = e.cause && typeof e.cause === "object" ? (e.cause as { code?: unknown }).code : undefined;
+  const errCode = e.code ?? causeCode;
+  if (
+    e.killed === true ||
+    errCode === "EACCES" ||
+    errCode === "EPERM" ||
+    errCode === "ETIMEDOUT"
+  ) {
+    return false;
+  }
   if (e.code === 4 || e.status === 4) return true;
   const msg = `${typeof e.stderr === "string" ? e.stderr : ""} ${typeof e.message === "string" ? e.message : ""}`.toLowerCase();
+  if (
+    msg.includes("permission denied") ||
+    msg.includes("operation not permitted") ||
+    msg.includes("timed out")
+  ) {
+    return false;
+  }
   return (
     msg.includes("server unreachable") ||
     msg.includes("not running") ||
