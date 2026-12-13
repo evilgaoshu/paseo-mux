@@ -4,17 +4,21 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { processInstanceId, type ProcessIdentityDeps } from "../server/backend/process-instance.js";
 import {
-  canonicalTtyDevicePath,
+  readLocalBlockingSubprocess,
+  setDefaultBlockingSubprocessReader,
+} from "../server/backend/blocking-subprocess.js";
+import {
   extractAgentRootPid,
   findLongestRunningDescendant,
   formatSubprocessCommand,
+} from "../server/backend/blocking-subprocess-tree.js";
+import {
+  canonicalTtyDevicePath,
   parsePsEtime,
   parsePsTableOutput,
   PS_TABLE_ARGS,
   PsTableCache,
-  readLocalBlockingSubprocess,
   resolveLocalProcessTty,
-  setDefaultBlockingSubprocessReader,
   sharedPsTableCache,
   type PsProcessNode,
   type PsTableCacheLike,

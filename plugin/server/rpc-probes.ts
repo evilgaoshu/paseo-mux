@@ -4,10 +4,10 @@ import { remoteHostOf } from "../shared/remote.js";
 import { probeCliVersions } from "./cli-versions.js";
 import { isShellProcess } from "./shell.js";
 import {
-  extractAgentRootPid,
   isDefaultBlockingSubprocessReaderDisabled,
   readLocalBlockingSubprocess,
-} from "./backend/ps-table-cache.js";
+} from "./backend/blocking-subprocess.js";
+import { extractAgentRootPid } from "./backend/blocking-subprocess-tree.js";
 import { type AgentInfo, type AgentSessionRef, type PaneProcessInfo, PaneProcessInfoResultSchema } from "./backend/protocol.js";
 import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
