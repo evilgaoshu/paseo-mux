@@ -7,6 +7,7 @@ import { FinishedUnseenStore } from "./finished-unseen.js";
 import { createMuxNotifier } from "./notifications.js";
 import { PendingSteerStore } from "./pending-steers.js";
 import { muxPendingSteersRpc, muxPendingSteersSub, type PendingSteersSnapshot } from "../shared/pending-steers.js";
+import { remoteHostOf } from "../shared/remote.js";
 import { createAttachCommands } from "./rpc-attach.js";
 import { createActiveBackendResolver } from "./rpc-backend.js";
 import type { ManagementContext, ManagementDeps } from "./rpc-context.js";
@@ -24,7 +25,7 @@ import { checkDirectory } from "./rpc-support.js";
 export type { ManagementDeps } from "./rpc-context.js";
 export { DEFAULT_FIND_ON_PATH_TTL_MS, clearFindOnPathCache, findOnPath, withDeadline, checkDirectory } from "./rpc-support.js";
 export { FACTS_DEADLINE_MS } from "./rpc-probes.js";
-export { DEFAULT_STATE_POLL_LEASE_MS } from "./rpc-state-poll.js";
+export { DEFAULT_BACKGROUND_STATE_POLL_MS, DEFAULT_STATE_POLL_LEASE_MS } from "./rpc-state-poll.js";
 export {
   DEFAULT_MAX_OVERVIEW_BUILD_FAILURES,
   DEFAULT_OVERVIEW_PUSH_COALESCE_MS,
@@ -58,6 +59,15 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const notifier = createMuxNotifier({
     send: deps.notifications?.send?.bind(deps.notifications),
     isViewing: (terminalId, paseoAgentId) => finishedUnseen.isViewing(terminalId, paseoAgentId),
+    isHandledByHost: (terminalId, kind) => {
+      if (remoteHostOf(terminalId) !== null) return false;
+      const sessions = deps.openSessions?.activeForTerminal(terminalId);
+      if (!sessions || sessions.length === 0) return false;
+      if (kind === "blocked") {
+        return sessions.some((session) => session.approvals.enabled === "on");
+      }
+      return true;
+    },
   });
   const pendingSteers =
     deps.pendingSteers ??
@@ -82,7 +92,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     backend.reset();
     overviewHub?.onBackendInvalidated();
   });
-  const unsubscribeSettingsChange = deps.subscribeSettingsChange?.(notifyOverviewDirty);
   const unsubscribeOverviewDirty = deps.subscribeOverviewDirty?.(notifyOverviewDirty);
 
   const ctx: ManagementContext = {
@@ -119,6 +128,11 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     lastRequiresAttention,
     notifyOverviewDirty,
   };
+
+  const unsubscribeSettingsChange = deps.subscribeSettingsChange?.(() => {
+    notifyOverviewDirty();
+    void ctx.statePoll.syncBackground({ baselineNow: true });
+  });
 
   registerFoldersSuggestRpc(server, ctx);
   registerOverviewRpc(server, ctx);
@@ -168,6 +182,8 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       enqueue(ctx.pendingSteers.get(agentId));
     });
   });
+
+  void ctx.statePoll.syncBackground({ baselineNow: true });
 
   /** Stops the state-change loop and tears down active subscriptions (plugin shutdown). */
   return () => {
