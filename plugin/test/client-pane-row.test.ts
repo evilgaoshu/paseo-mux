@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../client/helpers.js";
+import type { RemoteHostConnectionStatus } from "../client/helpers.js";
+import type { RemoteHostTargetState } from "../client/helpers-row-actions.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 import type { ThemeColors } from "../client/ui/theme-colors.js";
 import type { FlatAgent } from "../client/view.js";

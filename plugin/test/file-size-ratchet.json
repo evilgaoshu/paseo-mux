@@ -1,7 +1,6 @@
 {
   "limit": 900,
   "files": {
-    "client/helpers.ts": 934,
     "client/overview.tsx": 1106,
     "client/ui/pane-sheet.tsx": 905,
     "client/ui/remote-hosts.ts": 1065,

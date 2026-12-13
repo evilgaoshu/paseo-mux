@@ -1,6 +1,11 @@
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import { describe, expect, it } from "vitest";
-import { agentBlockedReason, agentSpeech, archiveDuplicatesLabel, archiveFailureMessage, backendIconSvg, companionNotice, describeBackends, duplicateArchiveSkippedMessage, duplicateChatsToArchive, errorMessage, freshDuplicatesToArchive, folderFieldValue, harnessBadgeSpec, remoteHostOf, isLocalPiAgent, offersPiInputEnable, paneCloseToast, showCompanionBanner, needsHomeExpansion, agentLabel, primaryRowAction, rowActions, paneText, plainState, plainRowTitle, statusFilterIconName, statusFilterIconTone, statusGlyph, statusLabel, statusTone, tabText, validateFolder, workspaceText } from "../client/helpers.js";
+import { agentLabel, agentSpeech, errorMessage, harnessBadgeSpec, remoteHostOf, statusFilterIconName, statusFilterIconTone, statusGlyph, statusLabel, statusTone } from "../client/helpers.js";
+import { backendIconSvg, describeBackends } from "../client/helpers-backend.js";
+import { companionNotice, isLocalPiAgent, offersPiInputEnable, showCompanionBanner } from "../client/helpers-companion.js";
+import { archiveDuplicatesLabel, archiveFailureMessage, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, paneCloseToast } from "../client/helpers-pane-actions.js";
+import { folderFieldValue, needsHomeExpansion, paneText, plainRowTitle, plainState, tabText, validateFolder, workspaceText } from "../client/helpers-place.js";
+import { agentBlockedReason, primaryRowAction, rowActions } from "../client/helpers-row-actions.js";
 
 describe("client helpers", () => {
   it("labels, tones, and text-selector glyphs for statuses", () => {

@@ -8,17 +8,15 @@ import {
   matchRemoteHost,
   normalizeRemoteHostAliases,
   pickRemoteBoundChat,
-  primaryRowAction,
   remoteBoundIndex,
   remoteHostOf,
   remoteMuxProviders,
   resolveRemoteHost,
-  rowActions,
   validateRemoteHostAlias,
   type RemoteAgentListEntry,
   type RemoteHostSummary,
-  type RemoteHostTargetState,
 } from "../client/helpers.js";
+import { primaryRowAction, rowActions, type RemoteHostTargetState } from "../client/helpers-row-actions.js";
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
 import { MUX_PERSISTENCE_VERSION, summarizeRemoteMuxProviders } from "../shared/remote.js";
 import { muxSettings } from "../shared/settings.js";

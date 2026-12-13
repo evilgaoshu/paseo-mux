@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { rowActions, type RemoteHostConnectionStatus, type RemoteHostTargetState } from "../client/helpers.js";
+import type { RemoteHostConnectionStatus } from "../client/helpers.js";
+import { rowActions, type RemoteHostTargetState } from "../client/helpers-row-actions.js";
 import { resetOverviewState } from "../client/overview-state.js";
 import { ACTION_JUMP_NEXT_BLOCKED } from "../client/shortcuts.js";
 import { paneSections } from "../client/view.js";

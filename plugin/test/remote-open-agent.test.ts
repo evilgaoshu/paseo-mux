@@ -3,11 +3,10 @@ import { MutationObserver, QueriesObserver, QueryClient } from "@tanstack/query-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   OVERVIEW_QUERY_KEY,
-  rowActions,
   type RemoteHostConnectionStatus,
   type RemoteHostSummary,
-  type RemoteHostTargetState,
 } from "../client/helpers.js";
+import { rowActions, type RemoteHostTargetState } from "../client/helpers-row-actions.js";
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
 import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import {

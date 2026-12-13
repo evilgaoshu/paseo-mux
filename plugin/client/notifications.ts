@@ -5,7 +5,8 @@ import {
   parseMuxNotificationData,
 } from "../shared/notifications.js";
 import { muxPaneSeenRpc, type BackendsHealth } from "../shared/rpc.js";
-import { agentLabel, backendOf, isFinishedUnseen, type StatusTone } from "./helpers.js";
+import { agentLabel, isFinishedUnseen, type StatusTone } from "./helpers.js";
+import { backendOf } from "./helpers-backend.js";
 import { bucketOf, matchesFilter, type FlatAgent, type OverviewGroupBy, type PaneFilter } from "./view.js";
 
 const VALID_PANE_FILTERS: ReadonlySet<string> = new Set<PaneFilter>([

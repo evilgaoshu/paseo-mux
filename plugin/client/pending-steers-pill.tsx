@@ -21,7 +21,8 @@ import {
   tmuxClientAttachSpec,
   type ResolveHome,
 } from "./actions.js";
-import { backendLabel, backendOf, errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
+import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
+import { backendLabel, backendOf } from "./helpers-backend.js";
 import { focusWorkspaceTerminal } from "./terminal-focus.js";
 import { HIT, monoFontFamily, paletteFor, SPACE, type WebPressableState } from "./ui/styles.js";
 

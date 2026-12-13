@@ -8,7 +8,10 @@ import { availableLaunchBackends, backendSupportsTerminalAttach, muxPaneCreateRp
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { cancelPendingTerminalFocus, openWorkspaceTerminal } from "../terminal-focus.js";
 import { FolderField } from "../folder-field.js";
-import { agentBlockedReason, backendLabel, backendOf, compactHomePath, errorMessage, shortPath, TERMINAL_LAUNCH_ID, validateFolder, workspaceText, type LaunchAgentOption } from "../helpers.js";
+import { errorMessage, TERMINAL_LAUNCH_ID, type LaunchAgentOption } from "../helpers.js";
+import { backendLabel, backendOf } from "../helpers-backend.js";
+import { compactHomePath, shortPath, validateFolder, workspaceText } from "../helpers-place.js";
+import { agentBlockedReason } from "../helpers-row-actions.js";
 import type { FlatAgent, SectionNewTarget } from "../view.js";
 import { useResolveHome } from "./hooks.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";

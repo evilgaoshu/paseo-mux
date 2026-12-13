@@ -14,7 +14,8 @@ import { harnesses } from "../server/harness/registry.js";
 import { createMuxProvider } from "../server/provider.js";
 import { backendModeLabel } from "../client/backend-health.js";
 import { buildHealthCheckReport } from "../client/health-check.js";
-import { agentSpeech, backendLabel, describeBackends, harnessBadgeSpec } from "../client/helpers.js";
+import { agentSpeech, harnessBadgeSpec } from "../client/helpers.js";
+import { backendLabel, describeBackends } from "../client/helpers-backend.js";
 import { classifyCache } from "../client/time.js";
 import { BACKEND_FILTERS, OVERVIEW_GROUP_OPTIONS, backendSummary, type FlatAgent } from "../client/view.js";
 

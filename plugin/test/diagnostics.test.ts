@@ -8,7 +8,7 @@ import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.j
 import { PLUGIN_VERSION } from "../server/plugin-version.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { muxDiagnosticsRpc, diagnosticsSchema, type Diagnostics } from "../shared/rpc.js";
-import { diagnosticsText } from "../client/helpers.js";
+import { diagnosticsText } from "../client/helpers-backend.js";
 import { FakeBackend } from "./fake-backend.js";
 
 let fake: FakeBackend;

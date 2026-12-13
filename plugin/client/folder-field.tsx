@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { muxFoldersSuggestRpc } from "../shared/rpc.js";
-import { FOLDER_SOURCE_LABELS, FOLDER_SUGGEST_DEBOUNCE_MS, folderFieldValue, folderSuggestKey } from "./helpers.js";
+import { FOLDER_SOURCE_LABELS, FOLDER_SUGGEST_DEBOUNCE_MS, folderFieldValue, folderSuggestKey } from "./helpers-place.js";
 import type { WebPressableState } from "./ui/styles.js";
 
 /** Subset of the overview's styles the field needs (kept structural so overview.tsx owns the theme). */
