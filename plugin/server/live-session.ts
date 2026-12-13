@@ -10,6 +10,7 @@ import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
 
 const log = createLogger("session");
+const transcriptLog = createLogger("transcript");
 
 /**
  * Minimum gap between notification-driven reconciles. A burst collapses into one trailing refresh, so a fast-output
@@ -538,7 +539,22 @@ export class LiveSession {
           cwd: state.binding.cwd,
           pane: session.observation,
         });
-      } catch {
+      } catch (err) {
+        if (!session.isAborted) {
+          const backendErrorCode = extractErrorCode(err);
+          observability.recordTranscriptEvent("deferred_attach_failed");
+          transcriptLog.warn(
+            "deferred_reader_attach_failed",
+            {
+              paneId: state.paneId,
+              terminalId: state.binding.terminalId,
+              adapter: session.adapter.id,
+              mode: "pane",
+              backendErrorCode,
+            },
+            { key: `deferred_attach:pane:${state.binding.terminalId}:${backendErrorCode}` },
+          );
+        }
         return;
       }
       if (!session.current(generation) || state.reader || state.outcome !== "active") return;
@@ -563,7 +579,22 @@ export class LiveSession {
     let locator;
     try {
       locator = await session.adapter.resolveTranscript(state.binding.sessionRef, { cwd: state.binding.cwd });
-    } catch {
+    } catch (err) {
+      if (!session.isAborted) {
+        const backendErrorCode = extractErrorCode(err);
+        observability.recordTranscriptEvent("deferred_attach_failed");
+        transcriptLog.warn(
+          "deferred_reader_attach_failed",
+          {
+            paneId: state.paneId,
+            terminalId: state.binding.terminalId,
+            adapter: session.adapter.id,
+            mode: "lazy_ref",
+            backendErrorCode,
+          },
+          { key: `deferred_attach:lazy_ref:${state.binding.terminalId}:${backendErrorCode}` },
+        );
+      }
       return;
     }
     if (!locator || !session.current(generation) || state.reader || state.outcome !== "active") return;

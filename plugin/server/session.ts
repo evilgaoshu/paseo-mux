@@ -32,6 +32,7 @@ import { createLogger } from "./log.js";
 import { observability } from "./observability.js";
 
 const log = createLogger("session");
+const transcriptLog = createLogger("transcript");
 
 export interface FreezeMeta {
   reason?: string;
@@ -509,11 +510,12 @@ export class MuxHarnessSession {
   private replayLive(rows: TimelineRow[]): void {
     this.heldRows = [];
     this.pendingHistory = rows;
-    this.historyTimer = setTimeout(() => this.flushHistory(), this.deps.bindHistoryDelayMs ?? BIND_HISTORY_FALLBACK_MS);
+    const delayMs = this.deps.bindHistoryDelayMs ?? BIND_HISTORY_FALLBACK_MS;
+    this.historyTimer = setTimeout(() => this.flushHistory("fallback_timer"), delayMs);
   }
 
   /** Bind path: send the held history now (the host is subscribed). Idempotent; a no-op for other sessions. */
-  flushHistory(): void {
+  flushHistory(source: "chat_ready" | "fallback_timer" = "chat_ready"): void {
     if (this.historyTimer) clearTimeout(this.historyTimer);
     this.historyTimer = null;
     const rows = this.pendingHistory;
@@ -521,6 +523,15 @@ export class MuxHarnessSession {
     this.pendingHistory = null;
     this.heldRows = null;
     if (!rows || this.isAborted) return;
+    if (source === "fallback_timer") {
+      observability.recordTranscriptEvent("bind_fallback_flush");
+      transcriptLog.warn("bind_history_fallback_flushed", {
+        paneId: this.state.paneId,
+        terminalId: this.state.binding.terminalId,
+        adapter: this.adapter.id,
+        delayMs: this.deps.bindHistoryDelayMs ?? BIND_HISTORY_FALLBACK_MS,
+      });
+    }
     for (const row of rows) this.emit({ type: "timeline.item", sessionId: this.sessionId, item: row.item, timestamp: row.timestamp });
     for (const event of held) this.emit(event);
   }

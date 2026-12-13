@@ -5,6 +5,9 @@ import type { AgentInfo } from "./backend/protocol.js";
 import type { ActiveBackend } from "./rpc-backend.js";
 import { liveChat, muxChats, paneProcesses, reconcileChats } from "./rpc-chats.js";
 import type { ManagementContext, ManagementDeps, PaseoApi } from "./rpc-context.js";
+import { createLogger } from "./log.js";
+
+const transcriptLog = createLogger("transcript");
 
 export interface ReconnectResult {
   reconnected: string[];
@@ -126,7 +129,9 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
 
 export function registerChatReadyRpc(server: Pick<PluginServerContext, "handle">, { deps }: ManagementContext): void {
   server.handle(muxChatReadyRpc, async ({ terminalId }) => {
-    return { flushed: deps.boundSessions?.flushHistory(terminalId) ?? 0 };
+    const flushed = deps.boundSessions?.flushHistory(terminalId) ?? 0;
+    transcriptLog.info("bind_history_ready", { terminalId, flushed });
+    return { flushed };
   });
 }
 

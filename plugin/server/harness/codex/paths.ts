@@ -12,6 +12,7 @@ import type { HarnessHostContext } from "../types.js";
 
 const sessionRefLog = createLogger("session-ref");
 const LSOF_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
+const log = createLogger("transcript");
 
 const execFileAsync = promisify(execFile);
 const LSOF_PATH = "/usr/sbin/lsof";
@@ -99,7 +100,11 @@ function matchesRolloutName(filename: string, sessionId: string): boolean {
 async function safeReaddir(dir: string): Promise<string[]> {
   try {
     return await readdir(dir);
-  } catch {
+  } catch (err) {
+    const errno = extractErrorCode(err);
+    if (errno !== "ENOENT") {
+      log.debug("transcript_scan_error", { adapter: "codex", errno }, { key: `codex:scan_error:${errno}` });
+    }
     return [];
   }
 }
@@ -151,24 +156,44 @@ async function scanCodexRolloutFile(base: string, sessionId: string, effectiveSi
   effectiveSignal?.throwIfAborted();
 
   let scannedDirs = 0;
+  let budgetHit = false;
   const years = topEntries.filter((name) => YEAR_DIR.test(name)).sort((a, b) => b.localeCompare(a));
   for (const year of years) {
-    if (scannedDirs >= MAX_SCANNED_DIRS) break;
+    if (scannedDirs >= MAX_SCANNED_DIRS) {
+      budgetHit = true;
+      break;
+    }
     const yearDir = join(sessionsRoot, year);
     const months = (await safeReaddir(yearDir)).filter((name) => TWO_DIGIT_DIR.test(name)).sort((a, b) => b.localeCompare(a));
     effectiveSignal?.throwIfAborted();
     for (const month of months) {
-      if (scannedDirs >= MAX_SCANNED_DIRS) break;
+      if (scannedDirs >= MAX_SCANNED_DIRS) {
+        budgetHit = true;
+        break;
+      }
       const monthDir = join(yearDir, month);
       const days = (await safeReaddir(monthDir)).filter((name) => TWO_DIGIT_DIR.test(name)).sort((a, b) => b.localeCompare(a));
       effectiveSignal?.throwIfAborted();
       for (const day of days) {
-        if (++scannedDirs > MAX_SCANNED_DIRS) break;
+        if (++scannedDirs > MAX_SCANNED_DIRS) {
+          budgetHit = true;
+          break;
+        }
         const found = await findMatchingFileInDir(join(monthDir, day), sessionId);
         effectiveSignal?.throwIfAborted();
         if (found) return found;
       }
+      if (budgetHit) break;
     }
+    if (budgetHit) break;
+  }
+  if (budgetHit) {
+    observability.recordTranscriptEvent("scan_budget_hit");
+    log.warn(
+      "transcript_scan_budget_hit",
+      { adapter: "codex", limit: MAX_SCANNED_DIRS },
+      { key: "codex:scan_budget_hit" },
+    );
   }
 
   // Flat fallback directly inside `sessions/`

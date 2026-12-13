@@ -1,6 +1,19 @@
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
+import { createLogger, extractErrorCode, hashShort } from "./log.js";
+import { observability } from "./observability.js";
 import { StatWatch, type StatPollResult, type StatWatchOptions } from "./stat-watch.js";
+
+const log = createLogger("transcript");
+
+type UnusableCause = "not_regular_file" | "max_bytes" | "unsafe_open" | "max_line_bytes" | "max_lines";
+
+interface UnusableMeta {
+  cause: UnusableCause;
+  errno?: string;
+  bytes?: number;
+  lines?: number;
+}
 
 /** Default upper bound on file size for callers opting into full-file line buffering (64 MiB). */
 export const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
@@ -110,8 +123,10 @@ export class FileTail {
   private readonly maxLineBytes: number;
   private readonly maxLines?: number;
   private readonly maxBytesPerRead?: number;
+  private readonly fileHash: string;
 
   constructor(private readonly path: string, options: FileTailOptions = {}) {
+    this.fileHash = hashShort(path);
     this.pollMs = options.pollMs ?? 2000;
     this.maxBytes = options.maxBytes;
     this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
@@ -202,6 +217,11 @@ export class FileTail {
     try {
       const st = await lstat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+        log.debug(
+          "transcript_stat_failed",
+          { errno: extractErrorCode(error), fileHash: this.fileHash },
+          { key: `stat:${this.fileHash}` },
+        );
         return undefined;
       });
       if (this.closed || !this.listeners.size || st === undefined) return undefined;
@@ -287,8 +307,35 @@ export class FileTail {
     };
   }
 
+  private logReadError(phase: "stat" | "open" | "read", error: unknown, signal?: AbortSignal): void {
+    if (this.closed || signal?.aborted || (error instanceof Error && error.name === "AbortError")) return;
+    const errno = extractErrorCode(error);
+    log.warn(
+      "transcript_read_failed",
+      { phase, errno, fileHash: this.fileHash },
+      { key: `read_failed:${this.fileHash}:${phase}:${errno}` },
+    );
+  }
+
+  private recordUnusableTransition(reason: "unsafe" | "oversized", meta: UnusableMeta): void {
+    observability.recordTranscriptEvent(reason);
+    log.warn(
+      "transcript_unusable",
+      {
+        reason,
+        cause: meta.cause,
+        errno: meta.errno,
+        bytes: meta.bytes,
+        lines: meta.lines,
+        fileHash: this.fileHash,
+      },
+      { key: `unusable:${this.fileHash}:${reason}:${meta.cause}` },
+    );
+  }
+
   private markUnusable(
     reason: "unsafe" | "oversized",
+    meta: UnusableMeta,
     identity: string,
     size: number,
     modifiedNs: bigint,
@@ -312,6 +359,7 @@ export class FileTail {
       this.observedStatKey = statKey;
       return this.cachedUnchanged;
     }
+    const transitioning = this.unusable !== reason;
     this.resetCursor();
     this.header = header;
     this.exists = true;
@@ -340,6 +388,9 @@ export class FileTail {
       this.invalidateState();
       throw error;
     }
+    if (transitioning) {
+      this.recordUnusableTransition(reason, meta);
+    }
     return {
       exists: true,
       updatedAt,
@@ -358,6 +409,7 @@ export class FileTail {
     if (this.closed) throw new Error("File tail is closed");
     const preStat = await lstat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+      this.logReadError("stat", error, signal);
       throw error;
     });
     signal?.throwIfAborted();
@@ -371,6 +423,7 @@ export class FileTail {
     if (!preStat.isFile()) {
       return this.markUnusable(
         "unsafe",
+        { cause: "not_regular_file", bytes: preSize },
         preIdentity,
         preSize,
         preStat.mtimeNs,
@@ -385,6 +438,7 @@ export class FileTail {
     if (this.maxBytes !== undefined && preStat.size > BigInt(this.maxBytes)) {
       return this.markUnusable(
         "oversized",
+        { cause: "max_bytes", bytes: preSize },
         preIdentity,
         preSize,
         preStat.mtimeNs,
@@ -410,17 +464,21 @@ export class FileTail {
       return this.cachedUnchanged;
     }
     let openUnsafe = false;
+    let openUnsafeErrno: string | undefined;
     const file = await open(this.path, SAFE_OPEN_FLAGS).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
       if (error.code && UNSAFE_OPEN_CODES.has(error.code)) {
         openUnsafe = true;
+        openUnsafeErrno = extractErrorCode(error);
         return null;
       }
+      this.logReadError("open", error, signal);
       throw error;
     });
     if (openUnsafe) {
       signal?.throwIfAborted();
       if (this.closed) throw new Error("File tail is closed");
+      const transitioning = this.unusable !== "unsafe";
       this.resetCursor();
       this.exists = true;
       this.hasObservedMissing = false;
@@ -437,6 +495,9 @@ export class FileTail {
       } catch (error) {
         this.invalidateState();
         throw error;
+      }
+      if (transitioning) {
+        this.recordUnusableTransition("unsafe", { cause: "unsafe_open", errno: openUnsafeErrno });
       }
       return {
         exists: true,
@@ -457,7 +518,10 @@ export class FileTail {
     try {
       signal?.throwIfAborted();
       if (this.closed) throw new Error("File tail is closed");
-      const fileStat = await file.stat({ bigint: true });
+      const fileStat = await file.stat({ bigint: true }).catch((error: unknown) => {
+        this.logReadError("stat", error, signal);
+        throw error;
+      });
       signal?.throwIfAborted();
       if (this.closed) throw new Error("File tail is closed");
       const identity = `${fileStat.dev}:${fileStat.ino}`;
@@ -468,6 +532,7 @@ export class FileTail {
       if (!fileStat.isFile()) {
         return this.markUnusable(
           "unsafe",
+          { cause: "not_regular_file", bytes: size },
           identity,
           size,
           fileStat.mtimeNs,
@@ -482,6 +547,7 @@ export class FileTail {
       if (this.maxBytes !== undefined && fileStat.size > BigInt(this.maxBytes)) {
         return this.markUnusable(
           "oversized",
+          { cause: "max_bytes", bytes: size },
           identity,
           size,
           fileStat.mtimeNs,
@@ -497,12 +563,16 @@ export class FileTail {
       if (this.exists && this.unusable === "oversized" && this.header.length && this.identity === identity && size >= this.fileSize) {
         signal?.throwIfAborted();
         const prefix = Buffer.alloc(this.header.length);
-        const { bytesRead } = await file.read(prefix, 0, prefix.length, 0);
+        const { bytesRead } = await file.read(prefix, 0, prefix.length, 0).catch((error: unknown) => {
+          this.logReadError("read", error, signal);
+          throw error;
+        });
         signal?.throwIfAborted();
         if (bytesRead === prefix.length && prefix.equals(this.header)) {
           if (this.closed) throw new Error("File tail is closed");
           return this.markUnusable(
             "oversized",
+            { cause: "max_line_bytes", bytes: size },
             identity,
             size,
             fileStat.mtimeNs,
@@ -539,7 +609,10 @@ export class FileTail {
       if (!reset && this.header.length) {
         signal?.throwIfAborted();
         const prefix = Buffer.alloc(this.header.length);
-        const { bytesRead } = await file.read(prefix, 0, prefix.length, 0);
+        const { bytesRead } = await file.read(prefix, 0, prefix.length, 0).catch((error: unknown) => {
+          this.logReadError("read", error, signal);
+          throw error;
+        });
         signal?.throwIfAborted();
         reset = bytesRead !== prefix.length || !prefix.equals(this.header);
       }
@@ -559,9 +632,10 @@ export class FileTail {
       let shortRead = false;
       let dirty = false;
 
-      const oversized = () =>
+      const oversized = (cause: "max_line_bytes" | "max_lines", lines: number) =>
         this.markUnusable(
           "oversized",
+          { cause, bytes: size, lines },
           identity,
           size,
           fileStat.mtimeNs,
@@ -585,7 +659,12 @@ export class FileTail {
           while (readOffset < readEnd) {
             signal?.throwIfAborted();
             if (this.closed) throw new Error("File tail is closed");
-            const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, readEnd - readOffset), readOffset);
+            const { bytesRead } = await file
+              .read(buffer, 0, Math.min(buffer.length, readEnd - readOffset), readOffset)
+              .catch((error: unknown) => {
+                this.logReadError("read", error, signal);
+                throw error;
+              });
             signal?.throwIfAborted();
             if (this.closed) throw new Error("File tail is closed");
             if (!bytesRead) {
@@ -597,16 +676,16 @@ export class FileTail {
             const firstNl = chunk.indexOf(10);
             if (firstNl === -1) {
               if (partial.length + chunk.length > this.maxLineBytes) {
-                return oversized();
+                return oversized("max_line_bytes", lineCount);
               }
               partial = partial.length ? Buffer.concat([partial, chunk]) : Buffer.from(chunk);
               continue;
             }
             if (partial.length + firstNl > this.maxLineBytes) {
-              return oversized();
+              return oversized("max_line_bytes", lineCount);
             }
             if (this.maxLines !== undefined && lineCount >= this.maxLines) {
-              return oversized();
+              return oversized("max_lines", lineCount);
             }
             const batch: string[] = [];
             const batchStart = lineCount;
@@ -619,10 +698,10 @@ export class FileTail {
             let start = firstNl + 1;
             for (let end = chunk.indexOf(10, start); end !== -1; end = chunk.indexOf(10, start)) {
               if (end - start > this.maxLineBytes) {
-                return oversized();
+                return oversized("max_line_bytes", lineCount);
               }
               if (this.maxLines !== undefined && lineCount >= this.maxLines) {
-                return oversized();
+                return oversized("max_lines", lineCount);
               }
               batch.push(chunk.subarray(start, end).toString("utf8").replace(/\r$/, ""));
               lineCount++;
@@ -630,7 +709,7 @@ export class FileTail {
             }
             const remainder = chunk.subarray(start);
             if (remainder.length > this.maxLineBytes) {
-              return oversized();
+              return oversized("max_line_bytes", lineCount);
             }
             partial = remainder.length ? Buffer.from(remainder) : Buffer.alloc(0);
 

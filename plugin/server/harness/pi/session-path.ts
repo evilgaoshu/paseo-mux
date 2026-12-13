@@ -5,7 +5,25 @@ import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep }
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import type { AgentSessionRef } from "../../backend/protocol.js";
+import { createLogger, extractErrorCode, hashShort } from "../../log.js";
+import { observability } from "../../observability.js";
 import { parsePiHeader, record, string, type PiSessionHeader } from "./transcript.js";
+
+const log = createLogger("transcript");
+
+class PiScanBudgetError extends Error {
+  constructor(readonly reason: "max_entries" | "max_ms") {
+    super("Pi session scan exceeded its budget");
+    this.name = "PiScanBudgetError";
+  }
+}
+
+class PiUnsafePathError extends Error {
+  constructor() {
+    super("Unsafe Pi session root");
+    this.name = "PiUnsafePathError";
+  }
+}
 
 export const MAX_PI_HEADER_BYTES = 1024 * 1024;
 export const MAX_PI_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
@@ -184,7 +202,8 @@ export function piScanBudget(signal?: AbortSignal) {
   const deadline = performance.now() + MAX_SCAN_MS;
   return () => {
     signal?.throwIfAborted();
-    if (remaining-- <= 0 || performance.now() > deadline) throw new Error("Pi session scan exceeded its budget");
+    if (remaining-- <= 0) throw new PiScanBudgetError("max_entries");
+    if (performance.now() > deadline) throw new PiScanBudgetError("max_ms");
   };
 }
 
@@ -193,7 +212,7 @@ export async function* scanPiFiles(root: string, descend: boolean, check: () => 
   check();
   const state = await safePathState(root, "directory");
   if (state === "missing") return;
-  if (state === "unsafe") throw new Error("Unsafe Pi session root");
+  if (state === "unsafe") throw new PiUnsafePathError();
   const dir = await opendir(root);
   for await (const entry of dir) {
     check();
@@ -221,7 +240,35 @@ export async function resolvePiSession(ref: PiSessionRef | null, context: PiPath
       const path = normalizePiSessionPath(ref.value);
       if (!path) return null;
       const state = await safePathState(path, "file");
-      if (state === "unsafe" || (state === "present" && !await readPiHeader(path))) return null;
+      if (state === "unsafe") {
+        observability.recordTranscriptEvent("unsafe");
+        log.warn(
+          "transcript_path_unsafe",
+          { adapter: "pi", reason: "unsafe_file_path" },
+          { key: `pi:unsafe_path:${hashShort(path)}` },
+        );
+        return null;
+      }
+      if (state === "present") {
+        const candidate = await inspectPiHeader(path, Number.MAX_SAFE_INTEGER);
+        if (!candidate) {
+          log.warn(
+            "transcript_resolve_failed",
+            { adapter: "pi", reason: "bad_header" },
+            { key: `pi:bad_header:${hashShort(path)}` },
+          );
+          return null;
+        }
+        if (candidate.size > MAX_PI_TRANSCRIPT_BYTES) {
+          observability.recordTranscriptEvent("oversized");
+          log.warn(
+            "transcript_oversized",
+            { adapter: "pi" },
+            { key: `pi:oversized:${hashShort(path)}` },
+          );
+          return null;
+        }
+      }
       signal?.throwIfAborted();
       return { path, nativeSessionKey: path };
     }
@@ -241,14 +288,55 @@ export async function resolvePiSession(ref: PiSessionRef | null, context: PiPath
         // match must still prevent us from selecting a different file.
         const candidate = await inspectPiHeader(path, Number.MAX_SAFE_INTEGER);
         if (candidate?.header.id !== ref.value) continue;
-        if (match || candidate.size > MAX_PI_TRANSCRIPT_BYTES) return null;
+        if (match) {
+          log.warn(
+            "transcript_resolve_failed",
+            { adapter: "pi", reason: "duplicate_session_id" },
+            { key: "pi:duplicate_session_id" },
+          );
+          return null;
+        }
+        if (candidate.size > MAX_PI_TRANSCRIPT_BYTES) {
+          observability.recordTranscriptEvent("oversized");
+          log.warn(
+            "transcript_oversized",
+            { adapter: "pi" },
+            { key: `pi:oversized:${hashShort(path)}` },
+          );
+          return null;
+        }
         match = path;
       }
     }
     check();
     return match ? { path: match, nativeSessionKey: ref.value, expectedSessionId: ref.value } : null;
-  } catch {
+  } catch (err) {
     // A partial scan cannot establish uniqueness.
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) return null;
+    if (err instanceof PiScanBudgetError) {
+      observability.recordTranscriptEvent("scan_budget_hit");
+      log.warn(
+        "transcript_scan_budget_hit",
+        { adapter: "pi", reason: err.reason },
+        { key: `pi:scan_budget:${err.reason}` },
+      );
+      return null;
+    }
+    if (err instanceof PiUnsafePathError) {
+      observability.recordTranscriptEvent("unsafe");
+      log.warn(
+        "transcript_path_unsafe",
+        { adapter: "pi", reason: "unsafe_session_root" },
+        { key: "pi:unsafe_session_root" },
+      );
+      return null;
+    }
+    const errno = extractErrorCode(err);
+    log.warn(
+      "transcript_resolve_failed",
+      { adapter: "pi", reason: "unexpected_error", errno },
+      { key: `pi:unexpected:${errno}` },
+    );
     return null;
   }
 }
