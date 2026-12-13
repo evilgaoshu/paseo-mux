@@ -197,9 +197,14 @@ async function handleBindSessionOpen(
   }
 }
 
-async function ensureCompanionReadyForLaunch(ctx: ProviderOpenContext, reqSignal: AbortSignal): Promise<boolean> {
-  // A created agent on legacy the backend without the input companion would be read-only at once; refuse before launching.
-  // On herdr-core / tmux, adapters fall back to backend prompt delivery so launching without a companion still works.
+async function ensureCompanionReadyForLaunch(
+  ctx: ProviderOpenContext,
+  reqSignal: AbortSignal,
+  targetWorkspaceId?: string,
+): Promise<boolean> {
+  // Without the input companion, a created agent is only writable when the target backend declares
+  // pre-write guarded writes (`guardedWrite !== "none"`), allowing degraded backend prompt delivery.
+  // Otherwise it would be read-only at once, so refuse before launching.
   let companion: { ok: boolean; diagnostic?: string } | undefined;
   try { companion = await ctx.adapter.inputCompanionStatus?.(); }
   catch (error) { companion = { ok: false, diagnostic: `Input companion check failed: ${String(error)}` }; }
@@ -208,19 +213,13 @@ async function ensureCompanionReadyForLaunch(ctx: ProviderOpenContext, reqSignal
     let backendAllowsNoCompanion = false;
     if (ctx.hooks.createClient) {
       try {
-        const pong = await (await ctx.client()).ping({ signal: reqSignal });
+        const backend = await ctx.client();
         if (ctx.isClosed() || reqSignal.aborted) return false;
-        const caps = pong.capabilities && typeof pong.capabilities === "object"
-          ? (pong.capabilities as { backend?: unknown; availableBackends?: unknown })
-          : undefined;
-        const available = Array.isArray(caps?.availableBackends) ? caps.availableBackends : [];
-        backendAllowsNoCompanion =
-          caps?.backend === "herdr-core" ||
-          caps?.backend === "tmux" ||
-          caps?.backend === "rex" ||
-          available.includes("herdr-core") ||
-          available.includes("tmux") ||
-          available.includes("rex");
+        const caps =
+          targetWorkspaceId !== undefined
+            ? backend.capabilities?.(targetWorkspaceId)
+            : backend.capabilities?.();
+        backendAllowsNoCompanion = caps !== undefined && caps.guardedWrite !== "none";
       } catch {
         backendAllowsNoCompanion = false;
       }
@@ -243,7 +242,12 @@ async function handleCreateSessionOpen(
   if (!ctx.adapter.launch) {
     throw new Error(`${ctx.adapter.label} agents can't be started from Paseo; start one in a terminal pane and import it instead.`);
   }
-  if (!(await ensureCompanionReadyForLaunch(ctx, reqSignal))) return;
+  const rawWorkspaceOption = input.config.providerOptions?.[MUX_WORKSPACE_OPTION];
+  const targetWorkspaceId =
+    typeof rawWorkspaceOption === "string" && rawWorkspaceOption.trim().length > 0
+      ? rawWorkspaceOption.trim()
+      : undefined;
+  if (!(await ensureCompanionReadyForLaunch(ctx, reqSignal, targetWorkspaceId))) return;
   const deps = await ctx.sessionDeps();
   let registered = false;
   try {

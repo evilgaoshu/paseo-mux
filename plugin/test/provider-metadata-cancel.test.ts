@@ -968,43 +968,42 @@ describe("request.cancel capability and propagation", () => {
     expect(events).toEqual([]);
   });
 
-  it("canceling session.open during companion fallback ping aborts ping signal and emits nothing", async () => {
-    let pingSignal: AbortSignal | undefined;
-    const pingGate = makeDeferred<never>();
+  it("canceling session.open during companion fallback createClient emits nothing, never launches, and never calls ping", async () => {
+    const clientGate = makeDeferred<PaneBackendClient>();
+    let createClientCalled = false;
+    const ping = vi.fn(async () => ({ type: "pong" as const, version: "0.9.3", protocol: 22 }));
+    const launch = vi.fn(async () => { throw new Error("must not launch after cancel"); });
     const backend: PaneBackendClient = {
       ...makeBackend(async () => ({ type: "unknown" })),
-      ping: async (options) => {
-        pingSignal = options?.signal;
-        return pingGate.promise;
-      },
+      capabilities: () => ({
+        closePane: false, processIdentity: { local: false, remote: false },
+        guardedWrite: "best-effort", terminalAttach: false, ansiScreenRead: false,
+      }),
+      ping,
     };
     const provider = createMuxProvider(
       { ...makeFakeAdapter(), inputCompanionStatus: async () => ({ ok: false, diagnostic: "missing" }) },
       async () => "/tmp/unused.sock",
-      { createClient: async () => backend },
+      { createClient: async () => { createClientCalled = true; return clientGate.promise; }, launch },
     );
     const conn = await provider.connect({
-      versions: [1],
-      capabilities: ["request.cancel", "session.list", "session.persistence", "prompt.message"],
+      versions: [1], capabilities: ["request.cancel", "session.list", "session.persistence", "prompt.message"],
     });
     connections.push(conn);
     const events: ProviderEvent[] = [];
     conn.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
 
     await conn.send({
-      type: "session.open",
-      requestId: "open-ping-cancel",
-      sessionId: "s-ping-cancel",
-      config: BASE_CONFIG,
-      history: "skip",
+      type: "session.open", requestId: "open-client-cancel", sessionId: "s-client-cancel",
+      config: BASE_CONFIG, history: "skip",
     });
-    await vi.waitFor(() => expect(pingSignal).toBeDefined());
-    expect(pingSignal!.aborted).toBe(false);
+    await vi.waitFor(() => expect(createClientCalled).toBe(true));
 
-    await conn.send({ type: "request.cancel", requestId: "open-ping-cancel" });
-    expect(pingSignal!.aborted).toBe(true);
-    pingGate.reject(new DOMException("Aborted", "AbortError"));
+    await conn.send({ type: "request.cancel", requestId: "open-client-cancel" });
+    clientGate.resolve(backend);
     await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(ping).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
     expect(events).toEqual([]);
   });
 });
