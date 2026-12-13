@@ -50,4 +50,36 @@ export class OpenSessions {
   all(): MuxHarnessSession[] {
     return [...this.sessions].filter((session) => !session.isAborted);
   }
+  /** Active, connected open sessions bound to `terminalId` that belong to a Paseo agent. */
+  activeForTerminal(terminalId: string): MuxHarnessSession[] {
+    if (!terminalId) return [];
+    const matched: MuxHarnessSession[] = [];
+    for (const session of this.sessions) {
+      if (
+        !session.isAborted &&
+        session.state.outcome === "active" &&
+        session.state.connected &&
+        Boolean(session.paseoAgentId) &&
+        session.state.binding.terminalId === terminalId
+      ) {
+        matched.push(session);
+      }
+    }
+    return matched;
+  }
+  /** First active open session's Paseo agent id bound to `terminalId`, or `null` when none exists. */
+  activeAgentIdForTerminal(terminalId: string): string | null {
+    if (!terminalId) return null;
+    for (const session of this.sessions) {
+      if (
+        !session.isAborted &&
+        session.state.outcome === "active" &&
+        session.paseoAgentId &&
+        session.state.binding.terminalId === terminalId
+      ) {
+        return session.paseoAgentId;
+      }
+    }
+    return null;
+  }
 }

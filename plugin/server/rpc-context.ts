@@ -103,6 +103,12 @@ export interface ManagementDeps {
    * Defaults to `DEFAULT_STATE_POLL_LEASE_MS` (60s).
    */
   statePollLeaseMs?: number;
+  /**
+   * How often (ms) a low-frequency background loop samples backends for notifications when no foreground overview
+   * lease is active, `statePollMs` is configured, and `notifications` is available and enabled. Defaults to
+   * `DEFAULT_BACKGROUND_STATE_POLL_MS` (30s); set `0` to disable background sampling.
+   */
+  backgroundStatePollMs?: number;
   /** TTL (ms) for caching `CompositeBackendClient.checkHealth()` results. Defaults to `DEFAULT_HEALTH_CACHE_TTL_MS` (10s). */
   healthCacheTtlMs?: number;
   /**

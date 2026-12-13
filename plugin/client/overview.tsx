@@ -6,7 +6,12 @@ import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, backendOf, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, PASEO_MUX_INSTALL_COMMAND, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
-import { parseOverviewParams } from "./notifications.js";
+import {
+  focusedBannerState,
+  parseOverviewParams,
+  planNotificationFilterReconcile,
+  type PendingNotificationFilter,
+} from "./notifications.js";
 import { effectiveOverviewSort, getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
 import {
   ACTION_JUMP_NEXT_BLOCKED,
@@ -79,6 +84,12 @@ function useOptionalOpenAgent(
 ) {
   const hook = optionalExport(overviewHooks, "useOpenAgent");
   return typeof hook === "function" ? hook(navigation, onChanged, remoteHosts) : null;
+}
+
+function useOptionalOpenAgentInFlight(terminalId: string | null): boolean {
+  const hook = optionalExport(overviewHooks, "useOpenAgentInFlight");
+  const inFlight = typeof hook === "function" ? hook(terminalId ?? "") : false;
+  return Boolean(terminalId) && inFlight;
 }
 
 function useOptionalMarkPaneSeen() {
@@ -270,6 +281,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const [search, setSearchState] = useState<string>(() => initialPersisted.search);
   const [searchFocused, setSearchFocused] = useState(false);
   const [focusedTerminalId, setFocusedTerminalId] = useState<string | null>(null);
+  const [focusedOriginFilter, setFocusedOriginFilter] = useState<PaneFilter | null>(null);
+  const pendingNotificationFilterRef = useRef<PendingNotificationFilter | null>(null);
   const [sort, setSortState] = useState<OverviewSort>(() => initialPersisted.sort);
   const [sortExplicit, setSortExplicitState] = useState<boolean>(() => Boolean(initialPersisted.sortExplicit));
   const [idleExpanded, setIdleExpandedState] = useState<boolean>(() => Boolean(initialPersisted.idleExpanded));
@@ -287,10 +300,14 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setIdleExpandedState(Boolean(saved.idleExpanded));
   }, [hostId]);
 
-  const setFilter = useCallback((next: PaneFilter) => {
+  const applyFilter = useCallback((next: PaneFilter) => {
     setFilterState(next);
     setOverviewState(hostId, { filter: next });
   }, [hostId]);
+  const setFilter = useCallback((next: PaneFilter) => {
+    pendingNotificationFilterRef.current = null;
+    applyFilter(next);
+  }, [applyFilter]);
   const setHostFilter = useCallback((next: HostFilter) => {
     setHostFilterState(next);
     setOverviewState(hostId, { hostFilter: next });
@@ -313,6 +330,10 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setIdleExpandedState(next);
     setOverviewState(hostId, { idleExpanded: next });
   }, [hostId, idleExpanded]);
+  const expandIdle = useCallback(() => {
+    setIdleExpandedState(true);
+    setOverviewState(hostId, { idleExpanded: true });
+  }, [hostId]);
 
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
@@ -470,13 +491,20 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   }, [replacingCompanion]);
   const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
+  const dismissFocused = useCallback(() => {
+    pendingNotificationFilterRef.current = null;
+    setFocusedTerminalId(null);
+    setFocusedOriginFilter(null);
+  }, []);
   const clear = useCallback(() => {
-    setFilter("all");
+    pendingNotificationFilterRef.current = null;
+    applyFilter("all");
     setHostFilter("all");
     setBackendFilter("all");
     setSearch("");
     setFocusedTerminalId(null);
-  }, [setFilter, setHostFilter, setBackendFilter, setSearch]);
+    setFocusedOriginFilter(null);
+  }, [applyFilter, setHostFilter, setBackendFilter, setSearch]);
   const clearSearch = useCallback(() => setSearch(""), [setSearch]);
   const handleSearchFocus = useCallback(() => setSearchFocused(true), []);
   const handleSearchBlur = useCallback(() => setSearchFocused(false), []);
@@ -500,12 +528,14 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
       openAgentHandle.open(target.agent, agentLabel(target.agent));
       return;
     }
-    setFilter("blocked");
+    pendingNotificationFilterRef.current = null;
+    applyFilter("blocked");
     setHostFilter("all");
     setBackendFilter("all");
     setSearch("");
     setFocusedTerminalId(target.agent.terminalId);
-  }, [remoteHosts, navigation, openAgentHandle, setFilter, setHostFilter, setBackendFilter, setSearch]);
+    setFocusedOriginFilter("blocked");
+  }, [remoteHosts, navigation, openAgentHandle, applyFilter, setHostFilter, setBackendFilter, setSearch]);
 
   const handleJumpNextBlocked = useCallback(() => {
     if (blocked.length === 0) {
@@ -536,6 +566,26 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   }, actionHandlerOptions);
   useOptionalActionHandler(ACTION_JUMP_NEXT_BLOCKED, handleJumpNextBlocked, actionHandlerOptions);
 
+  const reconcilePendingNotificationFilter = useCallback(() => {
+    const pending = pendingNotificationFilterRef.current;
+    if (!pending) return;
+    if (!hasData || !connected || query.error) return;
+    const plan = planNotificationFilterReconcile({
+      pending,
+      items,
+      backends: data?.backends,
+      sortBy: activeSort.by,
+      idleExpanded,
+    });
+    pendingNotificationFilterRef.current = null;
+    if (plan.nextFilter) {
+      applyFilter(plan.nextFilter);
+    }
+    if (plan.expandIdle) {
+      expandIdle();
+    }
+  }, [hasData, connected, query.error, items, data?.backends, activeSort.by, idleExpanded, applyFilter, expandIdle]);
+
   const appliedParamsKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const parsed = parseOverviewParams(params);
@@ -548,13 +598,22 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     appliedParamsKeyRef.current = paramsKey;
 
     if (parsed.filter) {
-      setFilter(parsed.filter);
+      applyFilter(parsed.filter);
     }
     if (parsed.focus) {
       setHostFilter("all");
       setBackendFilter("all");
       setSearch("");
       setFocusedTerminalId(parsed.focus);
+      setFocusedOriginFilter(parsed.filter ?? null);
+      pendingNotificationFilterRef.current = parsed.filter
+        ? { terminalId: parsed.focus, filter: parsed.filter }
+        : null;
+      if (parsed.filter) {
+        reconcilePendingNotificationFilter();
+      }
+    } else if (parsed.filter) {
+      pendingNotificationFilterRef.current = null;
     }
     if (parsed.openAgentId && parsed.jump && navigation && consumeJumpNonce(parsed.jump)) {
       if (parsed.focus && markPaneSeen) {
@@ -566,11 +625,43 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         // Leave the overview focused on the pane if direct navigation fails.
       }
     }
-  }, [params, navigation, markPaneSeen, setFilter, setHostFilter, setBackendFilter, setSearch]);
+  }, [params, navigation, markPaneSeen, applyFilter, setHostFilter, setBackendFilter, setSearch, reconcilePendingNotificationFilter]);
+
+  useEffect(() => {
+    reconcilePendingNotificationFilter();
+  }, [reconcilePendingNotificationFilter]);
 
   const focusedItem = useMemo(
     () => (focusedTerminalId ? items.find((item) => item.agent.terminalId === focusedTerminalId) ?? null : null),
     [focusedTerminalId, items],
+  );
+  const focusedOpenInFlight = useOptionalOpenAgentInFlight(focusedItem?.agent.terminalId ?? null);
+  const focusedBanner = useMemo(
+    () =>
+      focusedBannerState({
+        focusedTerminalId,
+        focusedItem,
+        originFilter: focusedOriginFilter,
+        hasData,
+        connected,
+        hasError: Boolean(query.error),
+        backends: data?.backends,
+      }),
+    [focusedTerminalId, focusedItem, focusedOriginFilter, hasData, connected, query.error, data?.backends],
+  );
+  const focusedRemoteMachine = focusedItem ? remoteHostOf(focusedItem.agent.terminalId) : null;
+  const focusedRemoteStatus = focusedRemoteMachine ? remoteHosts.byMachine.get(focusedRemoteMachine) : undefined;
+  const focusedActions = useMemo(
+    () =>
+      focusedItem
+        ? rowActions(focusedItem.agent, {
+            canNavigate: Boolean(navigation),
+            remoteTarget: focusedRemoteStatus?.kind === "ready" ? focusedRemoteStatus.target : null,
+            remoteLoading: focusedRemoteStatus?.kind === "loading",
+            currentServerId: remoteHosts.currentServerId,
+          })
+        : null,
+    [focusedItem, navigation, focusedRemoteStatus, remoteHosts.currentServerId],
   );
   const Shortcut = optionalExport(PaseoUi, "Shortcut");
 
@@ -703,19 +794,47 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
       ) : null}
       {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}
       {data?.chatError ? <Banner tone="warning" styles={styles} theme={theme}>{`Couldn't check which agents already have a Paseo chat: ${data.chatError}`}</Banner> : null}
-      {focusedItem ? (
+      {focusedBanner ? (
         <Banner
-          tone={focusedItem.agent.status === "blocked" ? "warning" : "accent"}
-          title={`Focused: ${agentLabel(focusedItem.agent)}`}
+          tone={focusedBanner.tone}
+          title={focusedBanner.title}
           styles={styles}
           theme={theme}
-          action={(
-            <>
-              <Button label="Details" onPress={() => openPane(focusedItem)} styles={styles} />
-              <Button kind="outline" label="Dismiss" onPress={() => setFocusedTerminalId(null)} styles={styles} />
-            </>
-          )}
-        />
+          action={
+            focusedBanner.kind === "present" && focusedItem ? (
+              <>
+                {focusedActions?.openAgent && navigation && openAgentHandle ? (
+                  <Button
+                    kind="primary"
+                    label={focusedOpenInFlight ? "Opening…" : "Open chat"}
+                    disabled={focusedOpenInFlight}
+                    onPress={() => openAgentHandle.open(focusedItem.agent, agentLabel(focusedItem.agent))}
+                    styles={styles}
+                  />
+                ) : focusedActions?.remoteLoading ? (
+                  <Button
+                    kind="primary"
+                    label={focusedRemoteStatus?.kind === "loading" ? `Checking ${focusedRemoteStatus.hostLabel}…` : "Checking remote…"}
+                    disabled
+                    onPress={() => {}}
+                    styles={styles}
+                  />
+                ) : null}
+                <Button label="Details" onPress={() => openPane(focusedItem)} styles={styles} />
+                <Button kind="outline" label="Dismiss" onPress={dismissFocused} styles={styles} />
+              </>
+            ) : (
+              <>
+                {filter !== "all" ? (
+                  <Button label="Show all" onPress={() => setFilter("all")} styles={styles} />
+                ) : null}
+                <Button kind="outline" label="Dismiss" onPress={dismissFocused} styles={styles} />
+              </>
+            )
+          }
+        >
+          {focusedBanner.body}
+        </Banner>
       ) : null}
       {blocked.length > 0 && filter !== "blocked" ? (
         <Banner

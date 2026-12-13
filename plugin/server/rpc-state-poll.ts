@@ -6,23 +6,34 @@ import type { MuxNotifier } from "./notifications.js";
 import { type ActiveBackendResolver, bothSucceeded } from "./rpc-backend.js";
 import type { ManagementDeps } from "./rpc-context.js";
 
-/** How long the background state-polling loop stays active after the last `mux.overview` request. */
+/** How long the foreground state-polling loop stays active after the last `mux.overview` request. */
 export const DEFAULT_STATE_POLL_LEASE_MS = 60_000;
+/** How often the low-frequency background loop samples backends for notifications when no client is watching. */
+export const DEFAULT_BACKGROUND_STATE_POLL_MS = 30_000;
 
-/** The lazily started, lease-bound loop that samples the backend to stamp agent status changes. */
+type PollMode = "none" | "foreground" | "background";
+
+/** The lazily started, lease-bound loop that samples the backend to stamp agent status changes and drive notifications. */
 export interface StatePoller {
   /**
-   * Refreshes the overview polling lease; starts the loop lazily when inactive and waits for its first sample
-   * so the overview already has first-sight stamps. Stops automatically once no overview arrives for `statePollLeaseMs`.
+   * Refreshes the overview polling lease; starts the foreground loop lazily when inactive (or upgrades from background)
+   * and waits for a foreground sample so the overview has fresh, ungapped stamps. Downgrades to background (or stops)
+   * automatically once no overview arrives for `statePollLeaseMs`.
    */
   ensure(): Promise<void>;
   /**
    * Acquires a connection-bound polling lease (e.g. for an active `mux.overview.subscribe` stream).
-   * Keeps the sampling loop alive indefinitely until released; releasing the last lease immediately stops
-   * the loop and marks a stamp gap unless an unexpired unary `mux.overview` lease is still active.
+   * Keeps the foreground sampling loop alive indefinitely until released; releasing the last lease immediately stops
+   * foreground polling, marks a stamp gap, and switches to background polling if eligible (unless an unexpired unary
+   * `mux.overview` lease is still active).
    */
   acquireLease(): () => void;
-  /** Whether the loop is currently running. */
+  /**
+   * Reconciles the low-frequency background notification sampler against current settings and foreground lease state.
+   * Safe to call on startup and whenever settings change; out-of-order `readSettings()` calls are discarded via sequence guard.
+   */
+  syncBackground(options?: { baselineNow?: boolean }): Promise<void>;
+  /** Whether the foreground polling loop is currently running (background polling counts as gapped for `StateStamper`). */
   isPolling(): boolean;
   stop(): void;
 }
@@ -50,18 +61,68 @@ export function createStatePoller({
   isStopped: () => boolean;
   onSampled?: () => void;
 }): StatePoller {
+  const statePollLeaseMs = Math.max(0, deps.statePollLeaseMs ?? DEFAULT_STATE_POLL_LEASE_MS);
+  const rawBackgroundMs = deps.backgroundStatePollMs ?? DEFAULT_BACKGROUND_STATE_POLL_MS;
+  const backgroundStatePollMs = Number.isFinite(rawBackgroundMs) ? Math.max(0, rawBackgroundMs) : DEFAULT_BACKGROUND_STATE_POLL_MS;
+
+  let localStopped = false;
+  const stopped = (): boolean => localStopped || isStopped();
+
+  let pollMode: PollMode = "none";
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let lastOverviewAt: number | null = null;
+  let activeLeases = 0;
   let lastSampleSignature: string | null = null;
-  /** One sample of the backend/tmux agent list for the state-change stamps. Never starts the backend; a failed sample changes nothing. */
-  const sampleStates = async (): Promise<void> => {
+  let inFlightSample: Promise<void> | null = null;
+  let inFlightMode: "foreground" | "background" | null = null;
+  let backgroundSyncSeq = 0;
+
+  const canEverBackgroundPoll = (): boolean =>
+    !stopped() &&
+    Boolean(deps.statePollMs) &&
+    Boolean(deps.notifications?.send) &&
+    backgroundStatePollMs > 0;
+
+  const stopPollTimer = (): void => {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = undefined;
+    pollMode = "none";
+    lastSampleSignature = null;
+  };
+
+  const isUnaryLeaseExpired = (): boolean =>
+    lastOverviewAt === null || now() - lastOverviewAt >= statePollLeaseMs;
+  const isPollLeaseExpired = (): boolean =>
+    activeLeases === 0 && isUnaryLeaseExpired();
+  const isForeground = (): boolean => pollMode === "foreground";
+  const isBackground = (): boolean => pollMode === "background";
+
+  /** One sample of the backend/tmux agent list for state-change stamps and notifications. Never starts the backend; a failed sample changes nothing. */
+  const sampleStates = async (mode: "foreground" | "background"): Promise<void> => {
     try {
-      await finishedUnseen.load();
       const { backendMode, notificationsEnabled: notificationsSetting } = await deps.readSettings();
       const notificationsEnabled = notificationsSetting ?? true;
+      if (stopped()) return;
+      if (mode === "background") {
+        if (!notificationsEnabled || !canEverBackgroundPoll()) {
+          if (pollMode === "background") {
+            stopPollTimer();
+            notifier.reset();
+          }
+          return;
+        }
+        if (pollMode !== "background") return;
+      }
+      await finishedUnseen.load();
+      if (stopped() || (mode === "background" && pollMode !== "background")) return;
       const { listAgents, listPanes } = await backend.resolve(backendMode);
+      if (stopped() || (mode === "background" && pollMode !== "background")) return;
       const listedAt = now();
       // `pane.list` tells a pane `agent.list` left out (failed detection) from a closed one; without it nothing is pruned.
       const [{ agents, succeededBackends }, paneListing] = await Promise.all([listAgents(), listPanes().catch(() => null)]);
+      if (stopped() || (mode === "background" && pollMode !== "background")) return;
       const at = now();
+      if (mode === "background") stamper.markGap();
       let anyNewlyFinishedUnseen = false;
       for (const agent of agents) {
         if (!agent.stale) {
@@ -69,7 +130,10 @@ export function createStatePoller({
         }
         if (agent.agent) {
           const sessionRef = sessionRefOf(agent);
-          const paseoAgentId = terminalIdToAgentId.get(agent.terminal_id) ?? null;
+          const paseoAgentId =
+            terminalIdToAgentId.get(agent.terminal_id) ??
+            deps.openSessions?.activeAgentIdForTerminal(agent.terminal_id) ??
+            null;
           const newlyFinishedUnseen = finishedUnseen.observePane({
             terminalId: agent.terminal_id,
             sessionRef,
@@ -104,6 +168,7 @@ export function createStatePoller({
         }
       }
       stamper.retain(new Set(agents.map((agent) => agent.terminal_id)));
+      if (mode === "background") stamper.markGap();
       let pruned = 0;
       if (paneListing) {
         const liveIdentities = livePaneIdentities(agents, paneListing.panes);
@@ -137,7 +202,7 @@ export function createStatePoller({
       const signature = `${agentSig}\u0001${paneSig}`;
       const changed = lastSampleSignature !== null && signature !== lastSampleSignature;
       lastSampleSignature = signature;
-      if (!isStopped() && (changed || pruned > 0 || anyNewlyFinishedUnseen)) {
+      if (!stopped() && (changed || pruned > 0 || anyNewlyFinishedUnseen)) {
         try {
           onSampled?.();
         } catch {
@@ -148,67 +213,133 @@ export function createStatePoller({
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.
     }
   };
-  const statePollLeaseMs = Math.max(0, deps.statePollLeaseMs ?? DEFAULT_STATE_POLL_LEASE_MS);
-  let pollTimer: ReturnType<typeof setInterval> | undefined;
-  let lastOverviewAt: number | null = null;
-  let activeLeases = 0;
-  let sampling = false;
-  const stopStatePoll = (): void => {
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = undefined;
-    lastSampleSignature = null;
+
+  const sampleOnce = async (mode: "foreground" | "background"): Promise<void> => {
+    if (mode === "background") {
+      if (inFlightSample) return;
+    } else {
+      while (inFlightSample) {
+        if (inFlightMode === "foreground") {
+          await inFlightSample;
+          return;
+        }
+        await inFlightSample;
+        if (stopped()) return;
+      }
+    }
+    if (stopped()) return;
+    if (mode === "background" && pollMode !== "background") return;
+    inFlightMode = mode;
+    const run = sampleStates(mode).finally(() => {
+      if (inFlightSample === run) {
+        inFlightSample = null;
+        inFlightMode = null;
+      }
+    });
+    inFlightSample = run;
+    await run;
   };
-  const isUnaryLeaseExpired = (): boolean =>
-    lastOverviewAt === null || now() - lastOverviewAt >= statePollLeaseMs;
-  const isPollLeaseExpired = (): boolean =>
-    activeLeases === 0 && isUnaryLeaseExpired();
-  const sampleOnce = async (): Promise<void> => {
-    if (sampling) return;
-    sampling = true;
-    try { await sampleStates(); } finally { sampling = false; }
-  };
-  const startPollTimer = (): void => {
-    if (!deps.statePollMs || isStopped() || pollTimer) return;
+
+  const startBackgroundTimer = (): void => {
+    if (!canEverBackgroundPoll() || pollMode !== "none") return;
+    pollMode = "background";
     pollTimer = setInterval(() => {
-      if (isStopped() || isPollLeaseExpired()) {
-        stopStatePoll();
-        // Nothing samples until the next overview: a change seen then can't be timed exactly.
-        stamper.markGap();
+      if (stopped() || !canEverBackgroundPoll() || !isPollLeaseExpired()) {
+        if (pollMode === "background") stopPollTimer();
         return;
       }
-      void sampleOnce();
+      void sampleOnce("background");
+    }, backgroundStatePollMs);
+    pollTimer.unref?.();
+  };
+
+  const syncBackground = async (options?: { baselineNow?: boolean }): Promise<void> => {
+    const seq = ++backgroundSyncSeq;
+    if (!canEverBackgroundPoll()) {
+      if (pollMode === "background") stopPollTimer();
+      return;
+    }
+    if (!isPollLeaseExpired() || isForeground()) return;
+    let notificationsEnabled = true;
+    try {
+      const settings = await deps.readSettings();
+      notificationsEnabled = settings.notificationsEnabled ?? true;
+    } catch {
+      return;
+    }
+    if (seq !== backgroundSyncSeq || stopped()) return;
+    if (!isPollLeaseExpired() || isForeground()) return;
+    if (!notificationsEnabled) {
+      if (isBackground()) stopPollTimer();
+      notifier.reset();
+      return;
+    }
+    const wasBackground = isBackground();
+    if (!wasBackground) {
+      startBackgroundTimer();
+    }
+    if (options?.baselineNow && !wasBackground) {
+      await sampleOnce("background");
+    }
+  };
+
+  const startForegroundTimer = (): void => {
+    if (!deps.statePollMs || stopped() || pollMode === "foreground") return;
+    backgroundSyncSeq += 1;
+    if (pollTimer) stopPollTimer();
+    pollMode = "foreground";
+    pollTimer = setInterval(() => {
+      if (stopped()) {
+        stopPollTimer();
+        return;
+      }
+      if (isPollLeaseExpired()) {
+        stopPollTimer();
+        // Nothing samples at foreground cadence until the next overview: a change seen later can't be timed exactly.
+        stamper.markGap();
+        void syncBackground({ baselineNow: false });
+        return;
+      }
+      void sampleOnce("foreground");
     }, deps.statePollMs);
     pollTimer.unref?.();
   };
+
   const ensureStatePoll = async (): Promise<void> => {
-    if (!deps.statePollMs || isStopped()) return;
+    if (!deps.statePollMs || stopped()) return;
     lastOverviewAt = now();
-    if (pollTimer) return;
-    startPollTimer();
-    await sampleOnce();
+    if (pollMode === "foreground") return;
+    startForegroundTimer();
+    await sampleOnce("foreground");
   };
+
   const acquireLease = (): (() => void) => {
-    if (isStopped()) return () => {};
+    if (stopped()) return () => {};
     activeLeases += 1;
-    startPollTimer();
+    startForegroundTimer();
     let released = false;
     return () => {
       if (released) return;
       released = true;
       activeLeases = Math.max(0, activeLeases - 1);
-      if (activeLeases === 0 && pollTimer && isUnaryLeaseExpired()) {
-        stopStatePoll();
+      if (activeLeases === 0 && pollMode === "foreground" && isUnaryLeaseExpired()) {
+        stopPollTimer();
         stamper.markGap();
+        void syncBackground({ baselineNow: false });
       }
     };
   };
+
   return {
     ensure: ensureStatePoll,
     acquireLease,
-    isPolling: () => Boolean(pollTimer),
+    syncBackground,
+    isPolling: () => pollMode === "foreground",
     stop: () => {
+      localStopped = true;
+      backgroundSyncSeq += 1;
       activeLeases = 0;
-      stopStatePoll();
+      stopPollTimer();
     },
   };
 }
