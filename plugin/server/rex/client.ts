@@ -126,7 +126,6 @@ export {
   rexPaneWriteBlockReason,
   rexBlockLabelName,
   sliceTailLines,
-  mapRexProgramStatus,
   mapRexKeyName,
   type RexFormatPayload,
   type RexBlobReadPayload,
@@ -134,6 +133,7 @@ export {
   type RexTerminalModes,
   type RexInputMode,
 } from "./parse.js";
+export { mapRexProgramStatus } from "./parse-inspect.js";
 export type { RexClientOptions } from "./core.js";
 
 export {

@@ -27,20 +27,21 @@ import {
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import { parseRexPaneTarget, toRexPaneId } from "./ids.js";
 import {
-  mapRexProgramStatus,
-  parseProcessPayload,
-  parseProgramStatusPayload,
   parseRexInputModePayload,
   parseRexModesPayload,
   parseRexSizePayload,
-  type ParsedRexEvent,
   type RawRexBlock,
   type RexBlockInspectState,
-  type RexBlockRefreshScope,
   type RexInputMode,
   type RexTerminalModes,
   type RexTerminalSize,
 } from "./parse.js";
+import {
+  mapRexProgramStatus,
+  parseProcessPayload,
+  parseProgramStatusPayload,
+} from "./parse-inspect.js";
+import type { ParsedRexEvent, RexBlockRefreshScope } from "./parse-events.js";
 import type { RexBlockInspectOptions, RexHostSnapshots } from "./snapshot.js";
 
 export type { InspectedRexBlock } from "./block-inspect.js";

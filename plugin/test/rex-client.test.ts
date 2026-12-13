@@ -54,7 +54,7 @@ import {
   toRexWorkspaceId,
   writeRexSessionHook,
 } from "../server/rex/client.js";
-import { extractResumeArgvs, extractResumeRecords, parseProcessPayload } from "../server/rex/parse.js";
+import { extractResumeArgvs, extractResumeRecords, parseProcessPayload } from "../server/rex/parse-inspect.js";
 import { isPlainShellForeground } from "../server/shell.js";
 import { defaultReadProcArgv, defaultReadProcTty } from "../server/rex/transport.js";
 import { createCompositeBackend } from "../server/backend/composite.js";

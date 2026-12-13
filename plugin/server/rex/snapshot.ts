@@ -13,15 +13,13 @@ import { MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
 import {
   emptyHostSnapshot,
   type HostSnapshot,
-  type ParsedRexEvent,
   parseRexHostsJson,
   type RawRexBlock,
   type RawRexSession,
   type RawRexWindow,
   type RexBlockInspectState,
-  type RexBlockRefreshRequest,
-  type RexBlockRefreshScope,
 } from "./parse.js";
+import type { ParsedRexEvent, RexBlockRefreshRequest, RexBlockRefreshScope } from "./parse-events.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { InspectedRexBlock, RexBlockEventPatchResult } from "./session-resolve.js";
 import {

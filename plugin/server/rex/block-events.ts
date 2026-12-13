@@ -15,13 +15,14 @@ import { toRexPaneId } from "./ids.js";
 import {
   asRecord,
   asString,
+  type RexBlockInspectState,
+} from "./parse.js";
+import {
   extractProgramStatusRecordsMap,
   parseProcessPayload,
   parseProgramStatusPayload,
-  type ParsedRexEvent,
-  type RexBlockInspectState,
-  type RexBlockRefreshScope,
-} from "./parse.js";
+} from "./parse-inspect.js";
+import type { ParsedRexEvent, RexBlockRefreshScope } from "./parse-events.js";
 
 export type RexBlockEventPatchResult =
   | { kind: "patched"; inspected: InspectedRexBlock }

@@ -24,7 +24,7 @@ import {
   rexFocusArgs,
 } from "../server/rex/client.js";
 import { isRelevantRexEvent } from "../server/rex/observer.js";
-import { extractResumeArgvs, parseProcessPayload, parseProgramStatusPayload } from "../server/rex/parse.js";
+import { extractResumeArgvs, parseProcessPayload, parseProgramStatusPayload } from "../server/rex/parse-inspect.js";
 import {
   createNormalizationContext,
   main as runRecordRexFixtures,

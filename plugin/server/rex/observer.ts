@@ -9,7 +9,7 @@ import {
   type ParsedRexEvent,
   type RexBlockRefreshRequest,
   type RexBlockRefreshScope,
-} from "./parse.js";
+} from "./parse-events.js";
 
 export const DEFAULT_REX_DEBOUNCE_MS = 80;
 /**
