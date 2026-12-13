@@ -656,7 +656,7 @@ describe("Observability Area 3: cross-backend dedup, partial list failures, and 
     // 1. Warm the remote host cache.
     const warm = (await client.request("pane.list", {})) as { panes: PaneInfo[] };
     expect(warm.panes).toHaveLength(1);
-    expect(observability.snapshot()).toBeUndefined();
+    expect(observability.snapshot()?.dedup).toBeUndefined();
 
     // 2. Fail SSH 3 consecutive times past TTL (using startRemoteHostFetch via stale-while-revalidate).
     remoteLsErr = new BackendError("rex_ssh_failed", `ssh broken pipe ${CANARIES[2]}`);

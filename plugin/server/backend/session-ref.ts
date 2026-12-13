@@ -1,8 +1,70 @@
 import { isAbsolute, normalize } from "node:path";
+import { createLogger } from "../log.js";
+import { observability, type SessionRefLayer } from "../observability.js";
 import { getDefaultAgentProbes, type AgentPidSessionContext, type AgentProbeTable } from "./agent-probes.js";
 import { liveForegroundPids } from "./hook-store.js";
 import type { AgentSessionInfo, AgentSessionRef, PaneProcessInfo } from "./protocol.js";
 import { DISALLOWED_CONTROL_CHAR_RE } from "./shell-quote.js";
+
+const log = createLogger("session-ref");
+const SESSION_REF_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
+const MAX_TRACKED_SESSION_REF_LAYERS = 512;
+
+/** Bounded cache of the most recent resolved layer per paneId (for privacy-safe `mux.diagnostics`). */
+const lastResolvedLayerByPane = new Map<string, SessionRefLayer | null>();
+
+function recordLastSessionRefLayer(paneId: string, layer: SessionRefLayer | null): void {
+  if (lastResolvedLayerByPane.has(paneId)) {
+    lastResolvedLayerByPane.delete(paneId);
+  } else if (lastResolvedLayerByPane.size >= MAX_TRACKED_SESSION_REF_LAYERS) {
+    const oldest = lastResolvedLayerByPane.keys().next().value;
+    if (oldest !== undefined) lastResolvedLayerByPane.delete(oldest);
+  }
+  lastResolvedLayerByPane.set(paneId, layer);
+}
+
+/** Evict stale per-pane attribution if `observability.reset()` cleared all sessionRef counters. */
+function syncSessionRefLayerCacheWithObservability(): void {
+  if (lastResolvedLayerByPane.size > 0 && observability.snapshot()?.sessionRef === undefined) {
+    lastResolvedLayerByPane.clear();
+  }
+}
+
+/** Infer a `SessionRefLayer` from `agent_session.source` when a pane was not resolved locally in-process. */
+export function inferSessionRefLayerFromSource(
+  session: AgentSessionInfo | null | undefined,
+): SessionRefLayer | undefined {
+  if (!session) return undefined;
+  if (session.source.endsWith("-pid")) {
+    return session.kind === "path" ? "pidRef" : "pidId";
+  }
+  if (session.source.includes(":resume:")) {
+    return "liveResume";
+  }
+  return undefined;
+}
+
+/**
+ * Look up the last recorded `SessionRefLayer` for `paneId` (falling back to source inference when unrecorded).
+ * Returns `undefined` when neither a local resolution nor an unambiguous `source` hint exists.
+ */
+export function resolveDiagnosticsSessionRefLayer(
+  paneId: string,
+  session: AgentSessionInfo | null | undefined,
+): SessionRefLayer | null | undefined {
+  syncSessionRefLayerCacheWithObservability();
+  if (lastResolvedLayerByPane.has(paneId)) {
+    if (!session) return null;
+    const tracked = lastResolvedLayerByPane.get(paneId) ?? null;
+    return tracked ?? inferSessionRefLayerFromSource(session) ?? null;
+  }
+  return inferSessionRefLayerFromSource(session);
+}
+
+/** Tests: clear remembered per-pane session-ref layer attribution. */
+export function clearSessionRefLayerCacheForTests(): void {
+  lastResolvedLayerByPane.clear();
+}
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,255}$/;
 const NODE_ARGV0 = new Set(["node", "nodejs", "bun"]);
@@ -283,6 +345,8 @@ export type LiveResumeOutcome =
   | { readonly kind: "absent" };
 
 export interface LayeredSessionRefOptions {
+  /** Optional namespaced pane ID for structured observability logs and diagnostics attribution. */
+  paneId?: string;
   agentKind: string;
   /** Backend prefix for argv-extracted refs (e.g. `"hc"`, `"rex"`, `"tmux"`). */
   argvSourcePrefix: string;
@@ -329,13 +393,35 @@ export interface LayeredSessionRefOptions {
  *  6. Optional legacy backend-specific fallback (`readFallback`)
  */
 export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): Promise<AgentSessionInfo | null> {
+  const paneId = opts.paneId;
+  const rateScope = paneId ?? `${opts.argvSourcePrefix}:${opts.agentKind}`;
+  const recordHit = (layer: SessionRefLayer, info: AgentSessionInfo): AgentSessionInfo => {
+    syncSessionRefLayerCacheWithObservability();
+    observability.recordSessionRefHit(layer);
+    if (paneId) recordLastSessionRefLayer(paneId, layer);
+    log.debug(
+      "session_ref_resolved",
+      {
+        ...(paneId ? { paneId } : {}),
+        agent: opts.agentKind,
+        layer,
+        refKind: info.kind,
+      },
+      {
+        key: `resolved:${rateScope}:${layer}:${info.kind}`,
+        ...SESSION_REF_LOG_RATE_LIMIT,
+      },
+    );
+    return info;
+  };
+
   const livePids =
     liveForegroundPids(opts.proc) ??
     (typeof opts.pid === "number" && Number.isSafeInteger(opts.pid) && opts.pid > 1 ? new Set([opts.pid]) : null);
 
   if (opts.isLocal && opts.readHook) {
     const fromHook = await opts.readHook(livePids);
-    if (fromHook) return fromHook;
+    if (fromHook) return recordHit("hook", fromHook);
   }
 
   const probes = opts.isLocal ? (opts.probes ?? getDefaultAgentProbes()) : null;
@@ -355,27 +441,59 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
     const pidRef = await probes.readPidSessionRef(opts.agentKind, targetPid, opts.pidContext);
     if (pidRef) {
       const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
-      return {
+      return recordHit("pidRef", {
         source: `${pidPrefix}:${opts.agentKind}-pid`,
         agent: opts.agentKind,
         kind: pidRef.kind,
         value: pidRef.value,
-      };
+      });
     }
   }
 
   let suppressArgv = false;
   if (opts.readLiveResume && (opts.isLocal || !opts.liveResumeLocalOnly)) {
     const liveResume = await opts.readLiveResume(livePids);
-    if (liveResume.kind === "ref") return liveResume.info;
-    if (liveResume.kind === "ambiguous") return null;
-    if (liveResume.kind === "cleared") suppressArgv = true;
+    if (liveResume.kind === "ref") return recordHit("liveResume", liveResume.info);
+    if (liveResume.kind === "ambiguous") {
+      syncSessionRefLayerCacheWithObservability();
+      observability.recordSessionRefMiss("osc_ambiguous");
+      if (paneId) recordLastSessionRefLayer(paneId, null);
+      log.info(
+        "session_ref_live_resume_suppressed",
+        {
+          ...(paneId ? { paneId } : {}),
+          agent: opts.agentKind,
+          reason: "osc_ambiguous",
+        },
+        {
+          key: `suppressed:${rateScope}:osc_ambiguous`,
+          ...SESSION_REF_LOG_RATE_LIMIT,
+        },
+      );
+      return null;
+    }
+    if (liveResume.kind === "cleared") {
+      suppressArgv = true;
+      observability.recordSessionRefMiss("osc_cleared");
+      log.info(
+        "session_ref_live_resume_suppressed",
+        {
+          ...(paneId ? { paneId } : {}),
+          agent: opts.agentKind,
+          reason: "osc_cleared",
+        },
+        {
+          key: `suppressed:${rateScope}:osc_cleared`,
+          ...SESSION_REF_LOG_RATE_LIMIT,
+        },
+      );
+    }
   }
 
   if (!suppressArgv) {
     const fromArgv = extractSessionRefFromArgv(opts.agentKind, opts.foregroundArgv);
     if (fromArgv) {
-      return { source: `${opts.argvSourcePrefix}:${opts.agentKind}`, agent: opts.agentKind, ...fromArgv };
+      return recordHit("argv", { source: `${opts.argvSourcePrefix}:${opts.agentKind}`, agent: opts.agentKind, ...fromArgv });
     }
   }
 
@@ -388,17 +506,35 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
     const pidSessionId = await probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext);
     if (pidSessionId) {
       const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
-      return {
+      return recordHit("pidId", {
         source: `${pidPrefix}:${opts.agentKind}-pid`,
         agent: opts.agentKind,
         kind: "id",
         value: pidSessionId,
-      };
+      });
     }
   }
 
   if (opts.readFallback && (opts.isLocal || !opts.fallbackLocalOnly)) {
-    return opts.readFallback();
+    const fromFallback = await opts.readFallback();
+    if (fromFallback) return recordHit("fallback", fromFallback);
   }
+
+  syncSessionRefLayerCacheWithObservability();
+  observability.recordSessionRefMiss("unresolved");
+  if (paneId) recordLastSessionRefLayer(paneId, null);
+  const resolvedPid = targetPid ?? (typeof opts.pid === "number" ? opts.pid : null);
+  log.debug(
+    "session_ref_unresolved",
+    {
+      ...(paneId ? { paneId } : {}),
+      agent: opts.agentKind,
+      ...(resolvedPid !== null ? { pid: resolvedPid } : {}),
+    },
+    {
+      key: `unresolved:${rateScope}`,
+      ...SESSION_REF_LOG_RATE_LIMIT,
+    },
+  );
   return null;
 }

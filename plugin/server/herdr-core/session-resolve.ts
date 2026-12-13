@@ -20,7 +20,12 @@ import {
   sanitizeSessionPath,
   type LiveResumeOutcome,
 } from "../backend/session-ref.js";
-import { parseHcPaneId, sanitizeHcAddrFilename } from "./ids.js";
+import { createLogger, extractErrorCode } from "../log.js";
+import { observability } from "../observability.js";
+import { parseHcPaneId, sanitizeHcAddrFilename, toHcPaneId } from "./ids.js";
+
+const log = createLogger("session-ref");
+const HC_SESSION_REF_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
 
 export { extractSessionRefFromArgv };
 
@@ -149,27 +154,79 @@ async function readPersistedTerminals(
   opts: HcSessionResolveOptions,
 ): Promise<Record<string, Record<string, unknown>> | null> {
   const filePath = join(hcCoreStateDir(opts), "terminals.json");
+  let stat;
   try {
-    const stat = await lstat(filePath);
-    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return null;
-    if (
-      persistedCache &&
-      persistedCache.path === filePath &&
-      persistedCache.mtimeMs === stat.mtimeMs &&
-      persistedCache.size === stat.size &&
-      persistedCache.ino === stat.ino
-    ) {
-      return persistedCache.terminals;
-    }
-    const parsed = JSON.parse(await readFile(filePath, "utf8")) as Record<string, unknown>;
-    const rawTerms = parsed?.terminals;
-    if (!rawTerms || typeof rawTerms !== "object" || Array.isArray(rawTerms)) return null;
-    const terminals = rawTerms as Record<string, Record<string, unknown>>;
-    persistedCache = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, terminals };
-    return terminals;
-  } catch {
+    stat = await lstat(filePath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    const errno = extractErrorCode(err);
+    observability.recordSessionRefMiss("hc_terminals_unreadable");
+    log.warn(
+      "hc_terminals_file_unreadable",
+      { reason: "read_error", errno },
+      { key: `hc_terminals:read_error:${errno}`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
+    );
     return null;
   }
+  if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+    observability.recordSessionRefMiss("hc_terminals_unreadable");
+    log.warn(
+      "hc_terminals_file_unreadable",
+      { reason: "unsafe_or_oversized" },
+      { key: "hc_terminals:unsafe_or_oversized", ...HC_SESSION_REF_LOG_RATE_LIMIT },
+    );
+    return null;
+  }
+  if (
+    persistedCache &&
+    persistedCache.path === filePath &&
+    persistedCache.mtimeMs === stat.mtimeMs &&
+    persistedCache.size === stat.size &&
+    persistedCache.ino === stat.ino
+  ) {
+    return persistedCache.terminals;
+  }
+  let text: string;
+  try {
+    text = await readFile(filePath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    const errno = extractErrorCode(err);
+    observability.recordSessionRefMiss("hc_terminals_unreadable");
+    log.warn(
+      "hc_terminals_file_unreadable",
+      { reason: "read_error", errno },
+      { key: `hc_terminals:read_error:${errno}`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
+    );
+    return null;
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    observability.recordSessionRefMiss("hc_terminals_unreadable");
+    log.warn(
+      "hc_terminals_file_unreadable",
+      { reason: "invalid_json" },
+      { key: "hc_terminals:invalid_json", ...HC_SESSION_REF_LOG_RATE_LIMIT },
+    );
+    return null;
+  }
+  const rawTerms = parsed?.terminals;
+  if (!rawTerms || typeof rawTerms !== "object" || Array.isArray(rawTerms)) {
+    observability.recordSessionRefMiss("hc_terminals_unreadable");
+    log.warn(
+      "hc_terminals_file_unreadable",
+      { reason: "invalid_json" },
+      { key: "hc_terminals:invalid_json", ...HC_SESSION_REF_LOG_RATE_LIMIT },
+    );
+    return null;
+  }
+  const terminals = rawTerms as Record<string, Record<string, unknown>>;
+  persistedCache = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, terminals };
+  return terminals;
 }
 
 type ParsedHcResumeWord =
@@ -241,9 +298,25 @@ export async function readHcPersistedResumeState(
   const words = resume?.words;
   if (!words || typeof words !== "object") return { kind: "absent" };
 
+  const paneId = toHcPaneId(parsedAddr);
   if (Array.isArray(words)) {
     const parsed = parseHcResumeWordEntry(words, foregroundPid);
-    if (parsed.kind === "cleared") return { kind: "cleared" };
+    if (parsed.kind === "cleared") {
+      log.debug(
+        "hc_resume_state",
+        { paneId, agent: agentKind, state: "cleared", stale: false },
+        { key: `hc_resume:${paneId}:cleared`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
+      );
+      return { kind: "cleared" };
+    }
+    if (parsed.kind === "stale") {
+      log.debug(
+        "hc_resume_state",
+        { paneId, agent: agentKind, state: "stale", stale: true },
+        { key: `hc_resume:${paneId}:stale`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
+      );
+      return { kind: "absent" };
+    }
     if (parsed.kind !== "argv") return { kind: "absent" };
     const ref = extractSessionRefFromArgv(agentKind, parsed.argv);
     return ref ? { kind: "ref", info: { source: `hc:${agentKind}`, agent: agentKind, ...ref } } : { kind: "absent" };
@@ -254,7 +327,22 @@ export async function readHcPersistedResumeState(
     const key = String(foregroundPid);
     if (!Object.hasOwn(map, key)) return { kind: "absent" };
     const parsed = parseHcResumeWordEntry(map[key], foregroundPid);
-    if (parsed.kind === "cleared") return { kind: "cleared" };
+    if (parsed.kind === "cleared") {
+      log.debug(
+        "hc_resume_state",
+        { paneId, agent: agentKind, state: "cleared", stale: false },
+        { key: `hc_resume:${paneId}:cleared`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
+      );
+      return { kind: "cleared" };
+    }
+    if (parsed.kind === "stale") {
+      log.debug(
+        "hc_resume_state",
+        { paneId, agent: agentKind, state: "stale", stale: true },
+        { key: `hc_resume:${paneId}:stale`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
+      );
+      return { kind: "absent" };
+    }
     if (parsed.kind !== "argv") return { kind: "absent" };
     const ref = extractSessionRefFromArgv(agentKind, parsed.argv);
     return ref ? { kind: "ref", info: { source: `hc:${agentKind}`, agent: agentKind, ...ref } } : { kind: "absent" };
@@ -262,14 +350,24 @@ export async function readHcPersistedResumeState(
 
   // Without a foreground PID, accept only when live non-gone entries agree on a single session ref; never guess.
   let unique: AgentSessionInfo | null = null;
+  let sawStale = false;
   for (const val of Object.values(map)) {
     const parsed = parseHcResumeWordEntry(val, null);
+    if (parsed.kind === "stale") {
+      sawStale = true;
+      continue;
+    }
     if (parsed.kind !== "argv") continue;
     const ref = extractSessionRefFromArgv(agentKind, parsed.argv);
     if (!ref) continue;
     if (!unique) {
       unique = { source: `hc:${agentKind}`, agent: agentKind, ...ref };
     } else if (unique.kind !== ref.kind || unique.value !== ref.value) {
+      log.debug(
+        "hc_resume_state",
+        { paneId, agent: agentKind, state: "ambiguous", stale: sawStale },
+        { key: `hc_resume:${paneId}:ambiguous`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
+      );
       return { kind: "ambiguous" };
     }
   }
@@ -310,6 +408,7 @@ export async function resolveHcSessionRef(
   const isLocal = parsedAddr !== null && !parsedAddr.includes("/");
 
   return resolveLayeredSessionRef({
+    paneId: parsedAddr ? toHcPaneId(parsedAddr) : undefined,
     agentKind: input.agentKind,
     argvSourcePrefix: "hc",
     pidSourcePrefix: "herdr-core",

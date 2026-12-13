@@ -380,11 +380,20 @@ Overview pane list is wrong
 
 ### Start here
 
-1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions (note: `resolveLayeredSessionRef`, path resolvers, `attachDeferredReader`, and `mux.chat.ready` emit no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:session-ref]` entries (rate-limited per pane/key, 60 s window; enable verbose resolution traces with `PASEO_MUX_DEBUG=session-ref`; note: transcript path resolvers, `attachDeferredReader`, and `mux.chat.ready` are still uninstrumented — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):
+   - `level=info event=session_ref_live_resume_suppressed paneId=... agent=... reason=osc_cleared|osc_ambiguous` — Layer 3 OSC 7577 suppressed stale argv (`osc_cleared`) or refused to guess across conflicting records (`osc_ambiguous`).
+   - `level=warn event=hook_session_rejected reason=hook_unsafe_or_oversized|hook_invalid_json|hook_target_mismatch|hook_ancestors_mismatch|hook_invalid_value|hook_read_error id=... agent=... errno=...` — Layer 1 hook file existed but was rejected (missing `ENOENT` stays quiet).
+   - `level=warn event=hc_terminals_file_unreadable reason=unsafe_or_oversized|invalid_json|read_error errno=...` — `herdr-core` `terminals.json` existed but could not be read safely.
+   - `level=warn event=pi_session_ref_miss pid=... reason=companion_sha_mismatch|pid_mismatch` — Layer 2 Pi companion rejected due to outdated hash or PID replacement (`PASEO_MUX_DEBUG=session-ref` also logs `non_tui_mode`, `process_identity_error`, and `socket_unavailable` with `failureKind`).
+   - `level=warn event=claude_pid_session_rejected reason=unsafe_or_oversized|pid_mismatch|invalid_session_id|read_error pid=... errno=...` — Layer 5 Claude `<pid>.json` existed but was rejected.
+   - `level=warn event=lsof_failed adapter=codex|agy pid=... reason=lsof_timeout|lsof_error errno=...` — Layer 5 macOS `lsof` timed out (2 s) or failed.
+   - With `PASEO_MUX_DEBUG=session-ref`: `session_ref_resolved` (`paneId`, `agent`, `layer`, `refKind`), `session_ref_unresolved` (`paneId`, `agent`, `pid`), `hc_resume_state` (`paneId`, `agent`, `state=cleared|ambiguous|stale`, `stale`), `rex_resume_records` (`paneId`, `agent`, `reason=unsupported|failed|cleared|ambiguous`, `backendErrorCode`), and `proc_fd_unreadable` (`adapter`, `pid`, `errno`).
 2. Check `mux.diagnostics`:
+   - `observability.sessionRef.resolvedByLayer`: `{ hook, pidRef, liveResume, argv, pidId, fallback }` — cumulative resolution hits per layer.
+   - `observability.sessionRef.misses`: bounded reason-code counts (e.g. `osc_cleared`, `osc_ambiguous`, `unresolved`, `hook_ancestors_mismatch`, `hook_invalid_json`, `hook_unsafe_or_oversized`, `hook_target_mismatch`, `hook_invalid_value`, `hook_read_error`, `hc_terminals_unreadable`, `companion_sha_mismatch`, `pid_mismatch`, `non_tui_mode`, `process_identity_error`, `socket_unavailable`, `claude_pid_unsafe_or_oversized`, `claude_pid_pid_mismatch`, `claude_pid_invalid_session_id`, `claude_pid_read_error`, `lsof_timeout`, `lsof_error`).
    - `sessionHooks.<adapter>.state` (`"not_installed" | "current" | "outdated" | "unknown"`)
    - `companions.pi.state` (for Pi)
-   - `agents[]`: `inputMode` (`"companion" | "degraded" | "readonly"`)
+   - `agents[]`: `inputMode` (`"companion" | "degraded" | "readonly"`) and `sessionRefLayer` (`"hook" | "pidRef" | "liveResume" | "argv" | "pidId" | "fallback" | null`)
 3. Check the chat for notices (`id: "unresolved-session-ref"`, `id: "degraded-input"`, or freeze `id: "history-or-agent-unavailable"`).
 
 ### Decision tree
@@ -439,6 +448,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 ### Existing tests to consult
 
 - `plugin/test/codex-daemon-session-ref.test.ts`
+- `plugin/test/observability-session-ref.test.ts`
 - `plugin/test/hook-pid-ancestry.test.ts`
 - `plugin/test/transcript-unreadable.test.ts`
 - `plugin/test/file-tail.test.ts`

@@ -31,6 +31,14 @@ const SAFE_DIAG_ID_RE = /^[a-z0-9][a-z0-9_.:-]{0,47}$/i;
 const SAFE_PANE_ID_RE = /^(?:%\d+|[a-z]{2,8}:[a-z0-9_.:/@%-]{1,54}|[a-z0-9][a-z0-9_-]{0,31})$/i;
 const SAFE_TTY_RE = /^\/dev\/[a-zA-Z0-9/_.-]{1,48}$/;
 const SAFE_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+const ALLOWED_SESSION_REF_LAYERS: ReadonlySet<string> = new Set([
+  "hook",
+  "pidRef",
+  "liveResume",
+  "argv",
+  "pidId",
+  "fallback",
+]);
 
 const HOOK_DISAGREEMENT_CATEGORIES = [
   "hookBlockedScreenIdle",
@@ -260,6 +268,11 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
     return undefined;
   };
+  const sanitizeNullableSessionRefLayer = (value: unknown): string | null | undefined => {
+    if (value === null) return null;
+    if (typeof value === "string" && ALLOWED_SESSION_REF_LAYERS.has(value)) return value;
+    return undefined;
+  };
   const agents = input.agents.map((agent) => {
     const mode: InputMode | null =
       agent.inputMode !== undefined
@@ -274,7 +287,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     const sanitizedStatus = sanitizeOptionalId(agent.status);
     const sanitizedPid = sanitizeNullablePid(agent.pid);
     const sanitizedTty = sanitizeNullableTty(agent.tty);
-    const sanitizedLayer = sanitizeNullableId(agent.sessionRefLayer);
+    const sanitizedLayer = sanitizeNullableSessionRefLayer(agent.sessionRefLayer);
     return {
       paneId: agent.paneId,
       inputReady: mode === null ? null : mode === "companion",

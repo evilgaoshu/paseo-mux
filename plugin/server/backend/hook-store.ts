@@ -10,7 +10,20 @@ import { randomBytes } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { createLogger, extractErrorCode } from "../log.js";
+import { observability } from "../observability.js";
 import type { AgentSessionInfo, IntegrationInfo, PaneProcessInfo } from "./protocol.js";
+
+const log = createLogger("session-ref");
+const HOOK_REJECT_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
+
+type HookRejectionReason =
+  | "hook_unsafe_or_oversized"
+  | "hook_invalid_json"
+  | "hook_target_mismatch"
+  | "hook_ancestors_mismatch"
+  | "hook_invalid_value"
+  | "hook_read_error";
 
 export const MAX_HOOK_FILE_BYTES = 64 * 1024;
 /** Upper bound on a record's `ancestors` list; a hook writes a short parent chain, never more. */
@@ -156,31 +169,83 @@ function defaultValidateHookValue(_kind: "id" | "path", raw: string): string | n
 export async function readHookSessionRecord(opts: ReadHookSessionOptions): Promise<AgentSessionInfo | null> {
   const allowedAgents = opts.allowedAgents ?? DEFAULT_HOOK_AGENTS;
   const validateValue = opts.validateValue ?? defaultValidateHookValue;
-  try {
-    const stat = await lstat(opts.filePath);
-    if (!stat.isFile() || stat.size > MAX_HOOK_FILE_BYTES) return null;
-    const raw = JSON.parse(await readFile(opts.filePath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    const rec = raw as Record<string, unknown>;
-    if (rec[opts.idField] !== opts.expectedId) return null;
-    if (typeof rec.agent !== "string" || !allowedAgents.has(rec.agent)) return null;
-    if (opts.expectedAgent && rec.agent !== opts.expectedAgent) return null;
-    if (rec.kind !== "id" && rec.kind !== "path") return null;
-    if (typeof rec.value !== "string") return null;
-    const ancestors = parseHookAncestors(rec.ancestors);
-    if (ancestors === null) return null;
-    if (!hookRecordMatchesLiveJob(ancestors, opts.livePids)) return null;
-    const value = validateValue(rec.kind, rec.value);
-    if (!value) return null;
-    return {
-      source: `${opts.sourcePrefix}:${rec.agent}`,
-      agent: rec.agent,
-      kind: rec.kind,
-      value,
-    };
-  } catch {
+  const reject = (reason: HookRejectionReason, errno?: string, safeAgent?: string): null => {
+    observability.recordSessionRefMiss(reason);
+    const agent = safeAgent ?? opts.expectedAgent ?? undefined;
+    log.warn(
+      "hook_session_rejected",
+      {
+        reason,
+        id: opts.expectedId,
+        ...(agent ? { agent } : {}),
+        ...(errno ? { errno } : {}),
+      },
+      {
+        key: `hook_reject:${opts.sourcePrefix}:${opts.expectedId}:${reason}:${errno ?? ""}`,
+        ...HOOK_REJECT_RATE_LIMIT,
+      },
+    );
     return null;
+  };
+
+  let fileStat;
+  try {
+    fileStat = await lstat(opts.filePath);
+  } catch (err) {
+    if (isMissingPathError(err)) return null;
+    return reject("hook_read_error", extractErrorCode(err));
   }
+  if (!fileStat.isFile() || fileStat.size > MAX_HOOK_FILE_BYTES) {
+    return reject("hook_unsafe_or_oversized");
+  }
+
+  let text: string;
+  try {
+    text = await readFile(opts.filePath, "utf8");
+  } catch (err) {
+    if (isMissingPathError(err)) return null;
+    return reject("hook_read_error", extractErrorCode(err));
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text) as unknown;
+  } catch {
+    return reject("hook_invalid_json");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return reject("hook_invalid_json");
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec[opts.idField] !== opts.expectedId) {
+    return reject("hook_target_mismatch");
+  }
+  if (typeof rec.agent !== "string") {
+    return reject("hook_invalid_json");
+  }
+  if (!allowedAgents.has(rec.agent)) {
+    return reject("hook_target_mismatch");
+  }
+  if (opts.expectedAgent && rec.agent !== opts.expectedAgent) {
+    return reject("hook_target_mismatch");
+  }
+  if ((rec.kind !== "id" && rec.kind !== "path") || typeof rec.value !== "string") {
+    return reject("hook_invalid_json", undefined, rec.agent);
+  }
+  const ancestors = parseHookAncestors(rec.ancestors);
+  if (ancestors === null || !hookRecordMatchesLiveJob(ancestors, opts.livePids)) {
+    return reject("hook_ancestors_mismatch", undefined, rec.agent);
+  }
+  const value = validateValue(rec.kind, rec.value);
+  if (!value) {
+    return reject("hook_invalid_value", undefined, rec.agent);
+  }
+  return {
+    source: `${opts.sourcePrefix}:${rec.agent}`,
+    agent: rec.agent,
+    kind: rec.kind,
+    value,
+  };
 }
 
 export interface WriteHookSessionOptions {
