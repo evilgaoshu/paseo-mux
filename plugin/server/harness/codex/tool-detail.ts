@@ -56,9 +56,11 @@ function parseOutputText(raw: unknown): { text?: string; exitCode?: number | nul
   if (typeof raw !== "string") {
     const obj = record(raw);
     if (!obj) return { failed: false };
+    const meta = record(obj.metadata);
+    const rawCode = obj.exit_code ?? meta?.exit_code;
     const text = bounded(obj.output ?? obj.text ?? obj.stdout);
-    const exitCode = typeof obj.exit_code === "number" && Number.isSafeInteger(obj.exit_code) ? obj.exit_code : null;
-    return { text, exitCode, failed: exitCode !== null && exitCode !== 0 };
+    const exitCode = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : null;
+    return { text, exitCode, failed: (exitCode !== null && exitCode !== 0) || obj.success === false };
   }
   const trimmed = raw.trim();
   if (!trimmed) return { failed: false };
@@ -67,7 +69,7 @@ function parseOutputText(raw: unknown): { text?: string; exitCode?: number | nul
   if (trimmed.startsWith("{")) {
     try {
       const parsed = record(JSON.parse(trimmed));
-      if (parsed && ("output" in parsed || "metadata" in parsed || "exit_code" in parsed)) {
+      if (parsed && ("output" in parsed || "metadata" in parsed || "exit_code" in parsed || "success" in parsed)) {
         const meta = record(parsed.metadata);
         const rawCode = parsed.exit_code ?? meta?.exit_code;
         const exitCode = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : null;
@@ -106,7 +108,11 @@ export function mapCodexToolDetail(name: string, input: unknown, rawOutput?: unk
           ...(parsedOutput.exitCode !== undefined ? { exitCode: parsedOutput.exitCode } : {}),
         },
         failed: parsedOutput.failed,
-        errorText: parsedOutput.failed ? `Command exited with code ${parsedOutput.exitCode}.` : undefined,
+        errorText: parsedOutput.failed
+          ? typeof parsedOutput.exitCode === "number" && parsedOutput.exitCode !== 0
+            ? `Command exited with code ${parsedOutput.exitCode}.`
+            : "Command failed."
+          : undefined,
       };
     }
   }
