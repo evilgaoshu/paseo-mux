@@ -2,11 +2,11 @@
   "limit": 900,
   "files": {
     "client/cross-host-viewer.ts": 1018,
-    "client/helpers.ts": 937,
+    "client/helpers.ts": 934,
     "client/home.tsx": 935,
     "client/overview.tsx": 1106,
-    "client/settings.tsx": 1152,
-    "client/ui/pane-sheet.tsx": 919,
+    "client/settings.tsx": 1147,
+    "client/ui/pane-sheet.tsx": 905,
     "client/ui/remote-hosts.ts": 1065,
     "client/view.ts": 1152,
     "server/backend/composite.ts": 952,
@@ -17,7 +17,7 @@
     "server/harness/pi/adapter.ts": 1180,
     "server/harness/tui-approvals.ts": 1855,
     "server/prompt.ts": 1143,
-    "server/provider.ts": 933,
+    "server/provider.ts": 930,
     "server/rex/parse.ts": 980,
     "server/rex/session-resolve.ts": 1311,
     "server/rex/snapshot.ts": 1047

@@ -639,7 +639,7 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
 
     const syncedTree = await renderSettings();
     const syncedHcInput = collectElements(syncedTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
-    const syncedRexInput = collectElements(syncedTree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    const syncedRexInput = collectElements(syncedTree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path (Experimental)")[0]!;
 
     expect(syncedHcInput.props?.initialValue).toBe("/newer.sock");
     expect(syncedHcInput.key).toBe("herdr-core-socket:1");
@@ -658,7 +658,7 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     await renderSettings();
     await Promise.resolve();
     const tree = await renderSettings();
-    const rexInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    const rexInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path (Experimental)")[0]!;
     expect(rexInput.props?.hint).toContain("PATH, ~/.local/bin/rex, and macOS Rex Server.app");
     expect(rexInput.props?.hint).toContain("Detected: ~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex (rex 1.0.1)");
   });
@@ -709,7 +709,7 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     const reloadedTree = await renderSettings();
     expect(collectElements(reloadedTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
     const reloadedHcInput = collectElements(reloadedTree, (el) => el.type === "SettingsInput" && el.props?.label === "herdr-core socket path")[0]!;
-    const reloadedRexInput = collectElements(reloadedTree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    const reloadedRexInput = collectElements(reloadedTree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path (Experimental)")[0]!;
     expect(reloadedHcInput.props?.initialValue).toBe("/remote-newer.sock");
     expect(reloadedRexInput.props?.initialValue).toBe("/remote-newer/rex");
 
@@ -833,7 +833,7 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
 
   it("describes both PATH and standard install locations in the Rex binary path hint (QA-25)", async () => {
     const tree = await renderSettings();
-    const rexInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path")[0]!;
+    const rexInput = collectElements(tree, (el) => el.type === "SettingsInput" && el.props?.label === "Rex binary path (Experimental)")[0]!;
     const hint = String(rexInput.props?.hint ?? "");
     expect(hint).toContain("PATH");
     expect(hint).toContain("auto-discovers");
@@ -1164,5 +1164,40 @@ describe("MuxSettings on-demand Health Check", () => {
     );
     expect(codeBoxes.length).toBeGreaterThan(0);
     expect(textContent(codeBoxes[0])).toContain("node plugin/scripts/install-tmux-hooks.mjs --optional");
+  });
+
+  it("labels Rex and Generic as Experimental in Settings selects, Rex binary path, and Health Check without changing option values", async () => {
+    const tree = await renderSettings();
+    const backendModeSelect = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Backend mode")[0]!;
+    expect(backendModeSelect.props?.options).toEqual([
+      { label: "Auto (herdr-core + Rex (Experimental) + tmux)", value: "auto" },
+      { label: "herdr-core only", value: "herdr-core" },
+      { label: "Rex (Experimental) only", value: "rex" },
+      { label: "tmux only", value: "tmux" },
+    ]);
+
+    const launchSelect = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Default launch backend")[0]!;
+    expect(launchSelect.props?.options).toEqual([
+      { label: "Auto (herdr-core → Rex (Experimental) → tmux)", value: "auto" },
+      { label: "herdr-core", value: "herdr-core" },
+      { label: "Rex (Experimental)", value: "rex" },
+      { label: "tmux", value: "tmux" },
+    ]);
+
+    mockRpcFn.mockResolvedValueOnce(
+      sampleDiagnostics({
+        compatWarnings: [
+          { dependency: "generic", baseline: "1.0", detected: "0.9", reason: "older", message: "Generic screen sample warning." },
+        ],
+      }),
+    );
+    const runAction = collectElements(tree, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
+    await (runAction.props!.onPress as () => Promise<void>)();
+
+    const checkedTree = await renderSettings({ compact: true });
+    const diag = collectElements(checkedTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
+    const diagText = textContent(diag);
+    expect(diagText).toContain("RexExperimental");
+    expect(diagText).toContain("GenericExperimental");
   });
 });

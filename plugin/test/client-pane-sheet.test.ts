@@ -843,7 +843,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         name: "no-backend with a reason",
         status: { kind: "no-backend", serverId: "srv_homelab", hostLabel: "homelab-box", reason: "No terminal backend is reachable" },
         expectedSnippet:
-          "paseo-mux on Paseo host homelab-box has no terminal backend available (No terminal backend is reachable). Make tmux, herdr-core or Rex reachable there to open or attach chats here.",
+          "paseo-mux on Paseo host homelab-box has no terminal backend available (No terminal backend is reachable). Make tmux, herdr-core or Rex (Experimental) reachable there to open or attach chats here.",
         expectCopyCommand: false,
         absentSnippet: "not installed",
       },
@@ -952,7 +952,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         name: "no-backend",
         item: rexItem(),
         status: { kind: "no-backend", serverId: "srv_homelab", hostLabel: "homelab-box", reason: null },
-        expected: "paseo-mux on Paseo host homelab-box has no terminal backend available. Make tmux, herdr-core or Rex reachable there to open or attach chats here.",
+        expected: "paseo-mux on Paseo host homelab-box has no terminal backend available. Make tmux, herdr-core or Rex (Experimental) reachable there to open or attach chats here.",
       },
       {
         name: "ambiguous",
@@ -1618,5 +1618,39 @@ describe("PaneSheet close-identity verification UX", () => {
     const staleBanner = collectElements(staleTree, (el) => el.type === Banner && el.props?.title === "Close Details Pi?")[0];
     const disabledCloseAnyway = collectElements(staleBanner!.props?.action, (el) => el.type === Button && el.props?.label === "Close anyway")[0];
     expect(disabledCloseAnyway?.props?.disabled).toBe(true);
+  });
+
+  it("labels Generic and Rex meta badges as Experimental in PaneSheet while keeping stable adapters and backends unlabelled", async () => {
+    const genericRex = flatItem(
+      piAgent("rex:block:exp-1", {
+        paneId: "rex:block:exp-1",
+        backend: "rex",
+        kind: "opencode",
+        harness: "Generic",
+        provider: "mux-generic",
+        attach: null,
+        attachCommand: "rex focus -b exp-1",
+      }),
+    );
+    const tree = await renderPaneSheet({ item: genericRex, compact: true });
+    const badges = collectElements(tree, (el) => el.type === Badge).map((b) => b.props?.label);
+    expect(badges).toContain("Generic (Experimental)");
+    expect(badges).toContain("Rex (Experimental)");
+
+    resetHooks();
+    const stableTmux = flatItem(
+      piAgent("tmux:%9", {
+        paneId: "tmux:%9",
+        backend: "tmux",
+        kind: "claude",
+        harness: "Claude Code",
+        provider: "mux-claude",
+      }),
+    );
+    const stableTree = await renderPaneSheet({ item: stableTmux, compact: true });
+    const stableBadges = collectElements(stableTree, (el) => el.type === Badge).map((b) => b.props?.label);
+    expect(stableBadges).toContain("Claude Code");
+    expect(stableBadges).toContain("tmux");
+    expect(stableBadges.some((label) => String(label).includes("Experimental"))).toBe(false);
   });
 });

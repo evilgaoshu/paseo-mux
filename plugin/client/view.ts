@@ -46,7 +46,7 @@ export const OVERVIEW_GROUP_OPTIONS: readonly OverviewGroupOption[] = [
   { id: "project", label: "Project", description: "Workspace or repo folder", defaultDir: "asc", ascLabel: "A → Z", descLabel: "Z → A" },
   { id: "host", label: "Host", description: "Local machine and remote peers", defaultDir: "asc", ascLabel: "Local first (A → Z)", descLabel: "Remote first (Z → A)" },
   { id: "agent", label: "Agent", description: "Harness or terminal", defaultDir: "asc", ascLabel: "A → Z", descLabel: "Z → A" },
-  { id: "backend", label: "Backend", description: "herdr-core, Rex, tmux", defaultDir: "asc", ascLabel: "Default order", descLabel: "Reverse order" },
+  { id: "backend", label: "Backend", description: "herdr-core, Rex (Experimental), tmux", defaultDir: "asc", ascLabel: "Default order", descLabel: "Reverse order" },
   { id: "activity", label: "Activity", description: "Recency of last activity", defaultDir: "desc", ascLabel: "Oldest first", descLabel: "Newest first" },
 ];
 
@@ -185,7 +185,7 @@ export type BackendFilter = "all" | BackendKind;
 /** Supported backend filter chips in canonical display order (`herdr-core`, `Rex`, `tmux`). */
 export const BACKEND_FILTERS: readonly { id: BackendKind; label: string }[] = [
   { id: "herdr-core", label: "herdr-core" },
-  { id: "rex", label: "Rex" },
+  { id: "rex", label: "Rex (Experimental)" },
   { id: "tmux", label: "tmux" },
 ];
 
@@ -1141,7 +1141,7 @@ export function backendSummary(
     health: NonNullable<BackendsHealth["herdrCore"] | BackendsHealth["rex"] | BackendsHealth["tmux"]>;
   }> = [];
   if (backends.herdrCore?.enabled) enabled.push({ kind: "herdr-core", label: "herdr-core", health: backends.herdrCore });
-  if (backends.rex?.enabled) enabled.push({ kind: "rex", label: "Rex", health: backends.rex });
+  if (backends.rex?.enabled) enabled.push({ kind: "rex", label: "Rex (Experimental)", health: backends.rex });
   if (backends.tmux.enabled) enabled.push({ kind: "tmux", label: "tmux", health: backends.tmux });
   const up = enabled.filter((entry) => entry.health.available).map((entry) => entry.label);
   const down = enabled.filter((entry) => classifyBackendHealth(entry.kind, entry.health).countsAsDown).length;

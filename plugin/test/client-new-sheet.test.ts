@@ -1071,7 +1071,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       ["Auto", false],
       ["herdr-core", false],
       ["tmux", false],
-      ["Rex (unavailable)", true],
+      ["Rex (Experimental, unavailable)", true],
     ]);
 
     // Submitting without changing chips passes defaultLaunchBackend ("rex") so the server fails cleanly without fallback.
@@ -1110,7 +1110,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
 
     const rexChip = collectElements(
       collectElements(withTmux.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
-      (el) => el.type === Chip && el.props?.label === "Rex (unavailable)",
+      (el) => el.type === Chip && el.props?.label === "Rex (Experimental, unavailable)",
     )[0]!;
     (rexChip.props!.onPress as () => void)();
     const backToRex = await renderNewSheet({
@@ -1123,7 +1123,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       collectElements(backToRex.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
       (el) => el.type === Chip,
     );
-    expect(backToRexChips.find((c) => c.props?.label === "Rex (unavailable)")?.props?.selected).toBe(true);
+    expect(backToRexChips.find((c) => c.props?.label === "Rex (Experimental, unavailable)")?.props?.selected).toBe(true);
   });
 
   it("applies styles.inputFocused on the Name TextInput when focused and clears it on blur", async () => {
@@ -1325,7 +1325,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const rexSubmit = collectElements(rexSheet.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
     expect(rexSubmit.props?.disabled).toBe(true);
     const rexAlert = collectElements(rexSheet.tree, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")[0]!;
-    expect(rexAlert.props?.children).toContain("Rex panes cannot attach interactively in Paseo");
+    expect(rexAlert.props?.children).toContain("Rex (Experimental) panes cannot attach interactively in Paseo");
   });
 
   it("omits raw Markdown backticks from the folder hint text (QA-17)", async () => {
@@ -1368,7 +1368,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const remoteRexBtn = collectElements(remoteRex.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
     expect(remoteRexBtn.props?.disabled).toBe(true);
     const remoteRexAlert = collectElements(remoteRex.tree, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")[0]!;
-    expect(remoteRexAlert.props?.children).toContain("Rex panes cannot attach interactively in Paseo");
+    expect(remoteRexAlert.props?.children).toContain("Rex (Experimental) panes cannot attach interactively in Paseo");
 
     // 2. Local Rex workspace + Terminal -> submit disabled with clear alert.
     const localRexInst = createHookInstance();
@@ -1389,7 +1389,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const localRexBtn = collectElements(localRex.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
     expect(localRexBtn.props?.disabled).toBe(true);
     const localRexAlert = collectElements(localRex.tree, (el) => el.type === "Text" && el.props?.accessibilityRole === "alert")[0]!;
-    expect(localRexAlert.props?.children).toContain("Rex panes cannot attach interactively in Paseo");
+    expect(localRexAlert.props?.children).toContain("Rex (Experimental) panes cannot attach interactively in Paseo");
 
     // 3. Remote herdr-core workspace -> untouched: still opens here as a terminal ("Open terminal in remote-hc").
     const remoteHc = await renderNewSheet({

@@ -313,12 +313,12 @@ describe("dynamic Scheme A grouping and sorting", () => {
     const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "backend", dir: "asc" });
     expect(asc.map((s) => [s.title, s.backendKind])).toEqual([
       ["herdr-core", "herdr-core"],
-      ["Rex", "rex"],
+      ["Rex (Experimental)", "rex"],
       ["tmux", "tmux"],
     ]);
 
     const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "backend", dir: "desc" });
-    expect(desc.map((s) => s.title)).toEqual(["tmux", "Rex", "herdr-core"]);
+    expect(desc.map((s) => s.title)).toEqual(["tmux", "Rex (Experimental)", "herdr-core"]);
   });
 
   it("groups by activity recency deterministically without Date.now() (newest first by default, no-activity last)", () => {

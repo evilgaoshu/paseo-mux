@@ -4,6 +4,7 @@ import { usePaseo } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
 import { agentLabel, agentRowSummary, backendLabel, deriveProject, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
+import { EXPERIMENTAL_TAG } from "../../shared/experimental.js";
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
 import { paneBackend, type FlatAgent } from "../view.js";
@@ -18,7 +19,7 @@ import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js
  */
 const META_SEP = "\u00A0·\u00A0";
 
-type RowMetaSlot = "project" | "host" | "harness" | "backend";
+type RowMetaSlot = "project" | "host" | "harness" | "experimental" | "backend";
 
 /**
  * Leaf clock for one visible pane row: owns `useTick` (one timer per active row, none for static/empty/filtered rows)
@@ -156,7 +157,7 @@ export const PaneRowContent = memo(function PaneRowContent({
  * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
  * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
-export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, summaryRow, remoteHosts, compact, theme, styles, navigation, onChanged, onMore }: {
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, hideRowExperimental = false, canEnablePiInput = false, summaryRow, remoteHosts, compact, theme, styles, navigation, onChanged, onMore }: {
   item: FlatAgent;
   skewMs: number;
   first: boolean;
@@ -164,6 +165,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   showRowProject?: boolean;
   showRowBackend?: boolean;
   hideRowHarness?: boolean;
+  hideRowExperimental?: boolean;
   canEnablePiInput?: boolean;
   /** Optional extra summary line rendered under the title (e.g. pending decision or last reply). */
   summaryRow?: ReactNode;
@@ -266,7 +268,8 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   const title = plainTitle ? plainTitle.name ?? plainTitle.state : label;
   // On compact phones `HarnessBadge` already identifies the harness; hide the redundant text label so the title has room,
   // and omit redundant agent label when the cleaned title already names the agent or harness.
-  const harnessLabel = compact || hideRowHarness ? null : (harnessBadgeSpec(agent)?.label ?? null);
+  const badgeSpec = harnessBadgeSpec(agent);
+  const harnessLabel = compact || hideRowHarness ? null : (badgeSpec?.label ?? null);
   const normalizedTitle = title.trim().toLowerCase();
   const normalizedKind = agent.kind?.trim().toLowerCase() ?? "";
   const normalizedHarness = harnessLabel?.trim().toLowerCase() ?? "";
@@ -276,6 +279,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
     normalizedTitle !== normalizedKind
       ? harnessLabel
       : null;
+  const rowExperimental = !agent.plain && !hideRowExperimental && Boolean(badgeSpec?.experimental);
   const rowProject = showRowProject ? deriveProject(item.workspace, agent.cwd).name : null;
   const rowHost = showRowHost && remoteMachine ? remoteMachine : null;
   const rowBackend = showRowBackend ? paneBackend(agent, item.workspace) : null;
@@ -287,6 +291,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
     ...(rowProject ? [{ slot: "project" as const, line2Text: rowProject }] : []),
     ...(rowHost ? [{ slot: "host" as const, line2Text: rowHost }] : []),
     ...(harness ? [{ slot: "harness" as const, line2Text: null }] : []),
+    ...(rowExperimental ? [{ slot: "experimental" as const, line2Text: EXPERIMENTAL_TAG }] : []),
     ...(rowBackend ? [{ slot: "backend" as const, line2Text: backendLabel(rowBackend) }] : []),
   ];
   for (const candidate of metaCandidates) {
@@ -297,6 +302,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
     }
   }
   const line1Harness = line1Slots.has("harness") ? harness : null;
+  const line1Experimental = line1Slots.has("experimental");
   const line1Project = line1Slots.has("project") ? rowProject : null;
   const line1Host = line1Slots.has("host") ? rowHost : null;
   const line1Backend = line1Slots.has("backend") ? rowBackend : null;
@@ -357,6 +363,7 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
     <View style={styles.paneTitleRow}>
       <Text style={styles.paneTitle} numberOfLines={1}>{title}</Text>
       {line1Harness ? <Text style={styles.paneHarness} numberOfLines={1}>{line1Harness}</Text> : null}
+      {line1Experimental ? <Badge label={EXPERIMENTAL_TAG} size="xs" styles={styles} style={styles.paneMetaBadge} /> : null}
       {line1Project ? <Badge label={line1Project} size="xs" styles={styles} style={styles.paneMetaBadge} /> : null}
       {line1Host ? <Badge label={line1Host} tone="accent" size="xs" styles={styles} style={styles.paneHostBadge} /> : null}
       {line1Backend ? (

@@ -1,3 +1,4 @@
+import { isExperimentalBackend, isExperimentalHarness } from "../shared/experimental.js";
 import type {
   BackendHealthReason,
   BackendKind,
@@ -40,6 +41,7 @@ export interface HealthCheckEnvironmentRow {
 export interface HealthCheckBackendRow {
   readonly backend: BackendKind;
   readonly label: string;
+  readonly experimental: boolean;
   readonly version: string | null;
   readonly statusLabel: BackendStatusLabel;
   readonly tone: Extract<StatusTone, "success" | "warning" | "danger" | "muted">;
@@ -82,6 +84,7 @@ export interface HealthCheckSessionHookItem {
 export interface HealthCheckAgentRow {
   readonly id: string;
   readonly label: string;
+  readonly experimental: boolean;
   readonly enabled: boolean;
   readonly statusLabel: string;
   readonly tone: Extract<StatusTone, "success" | "warning" | "danger" | "muted">;
@@ -198,6 +201,7 @@ function buildBackendRows(diagnostics: Diagnostics): HealthCheckBackendRow[] {
     rows.push({
       backend,
       label,
+      experimental: isExperimentalBackend(backend),
       version,
       statusLabel: classification.statusLabel,
       tone,
@@ -384,7 +388,8 @@ function collectAgentIds(diagnostics: Diagnostics): string[] {
 function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
   const agentsVersions = diagnostics.cliVersions?.agents;
   return collectAgentIds(diagnostics).map((id): HealthCheckAgentRow => {
-    const label = KNOWN_AGENT_LABELS[id] ?? id;
+    const label = id === "generic" ? "Generic" : (KNOWN_AGENT_LABELS[id] ?? id);
+    const experimental = isExperimentalHarness(id);
     const enabled =
       diagnostics.enabledHarnesses && Object.hasOwn(diagnostics.enabledHarnesses, id)
         ? Boolean(diagnostics.enabledHarnesses[id])
@@ -396,6 +401,7 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
       return {
         id,
         label,
+        experimental,
         enabled: false,
         statusLabel: "Disabled",
         tone: "muted",
@@ -445,6 +451,7 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
     return {
       id,
       label,
+      experimental,
       enabled: true,
       statusLabel,
       tone,

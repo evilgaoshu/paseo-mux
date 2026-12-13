@@ -28,6 +28,7 @@ const GENERIC_CATALOG_CACHE_KEY = createHash("sha256").update("generic/1").diges
 export const genericAdapter: HarnessAdapter = {
   id: "generic",
   label: "Generic",
+  experimental: true,
   icon: "assets/generic-mux.svg",
   docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
   nativeKinds: "any",
