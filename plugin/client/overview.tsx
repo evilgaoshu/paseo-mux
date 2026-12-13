@@ -1,29 +1,14 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
-import * as pluginClient from "@getpaseo/plugin/client";
+import { Pressable, RefreshControl, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import * as PaseoUi from "@getpaseo/plugin/client/ui";
-import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
+import { FlatList, Loading } from "@getpaseo/plugin/client/ui";
 import type { BackendsHealth, OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone } from "./helpers.js";
-import {
-  focusedBannerState,
-  parseOverviewParams,
-  planNotificationFilterReconcile,
-  type PendingNotificationFilter,
-} from "./notifications.js";
+import { availableLaunchAgents, companionNotice, isLocalPiAgent, offersPiInputEnable, showCompanionBanner } from "./helpers.js";
+import { renderOverviewBanners } from "./overview-banners.js";
+import { renderOverviewControls } from "./overview-controls.js";
+import { useOptionalTick, useOverviewFocus } from "./overview-focus.js";
 import { effectiveOverviewSort, getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
-import {
-  ACTION_JUMP_NEXT_BLOCKED,
-  ACTION_REFRESH_OVERVIEW,
-  consumeJumpNonce,
-  lastJumpedBlockedTerminalId,
-  OVERVIEW_ACTION_SCOPE,
-  pickNextBlocked,
-  recordJumpedBlockedTerminalId,
-} from "./shortcuts.js";
 import { TICK_FAST_MS, TICK_SLOW_MS } from "./time.js";
-import { viewedAgentIds, viewedTerminalIds } from "./viewed-agents.js";
 import {
   availableBackends,
   availableHosts,
@@ -31,13 +16,10 @@ import {
   blockedAgents,
   chipCounts,
   DEFAULT_OVERVIEW_SORT,
-  defaultOverviewSort,
   filterCountsOf,
   groupedSectionsOf,
   indexOverview,
   LOCAL_HOST,
-  overviewGroupOption,
-  PANE_FILTERS,
   parseTimestampMs,
   workspaceMachines,
   type BackendFilter,
@@ -49,20 +31,16 @@ import {
   type SectionNewTarget,
 } from "./view.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
-import { BlockedBannerRow, BlockedBannerSingleBody } from "./ui/blocked-banner.js";
 import { FilterSheet } from "./ui/filter-sheet.js";
 import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./ui/focus-visible.js";
-import * as overviewHooks from "./ui/hooks.js";
 import { useInstallCompanion, useOverview, useRemoteHosts } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
 import { PaneSheet } from "./ui/pane-sheet.js";
-import { Badge, Banner, Button, Chip, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { Badge, Button } from "./ui/primitives.js";
 import { RefreshButton } from "./ui/refresh-button.js";
 import { SortSheet } from "./ui/sort-sheet.js";
-import { SPACE, toneColor, useStyles, type Styles, type WebPressableState } from "./ui/styles.js";
-import { useRegisterToast } from "./ui/toast-hook.js";
-import { UsageGuardBanner } from "./ui/usage-guard-banner.js";
+import { SPACE, useStyles, type Styles, type WebPressableState } from "./ui/styles.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet =
@@ -73,49 +51,6 @@ type Sheet =
   | { kind: "sort" };
 
 const NO_WORKSPACES: readonly OverviewWorkspace[] = [];
-
-function optionalExport<M extends object, K extends keyof M>(mod: M, key: K): M[K] | undefined {
-  return key in mod ? mod[key] : undefined;
-}
-
-function useOptionalOpenAgent(
-  navigation: PluginScreenProps["navigation"],
-  onChanged: () => void,
-  remoteHosts: ReturnType<typeof useRemoteHosts>,
-) {
-  const hook = optionalExport(overviewHooks, "useOpenAgent");
-  return typeof hook === "function" ? hook(navigation, onChanged, remoteHosts) : null;
-}
-
-function useOptionalOpenAgentInFlight(terminalId: string | null): boolean {
-  const hook = optionalExport(overviewHooks, "useOpenAgentInFlight");
-  const inFlight = typeof hook === "function" ? hook(terminalId ?? "") : false;
-  return Boolean(terminalId) && inFlight;
-}
-
-function useOptionalMarkPaneSeen() {
-  const hook = optionalExport(overviewHooks, "useMarkPaneSeen");
-  return typeof hook === "function" ? hook() : null;
-}
-
-function useOptionalActionScope(name: string) {
-  const hook = optionalExport(pluginClient, "useActionScope");
-  return typeof hook === "function" ? hook(name) : undefined;
-}
-
-function useOptionalActionHandler(
-  action: string,
-  handler: pluginClient.PluginActionHandler,
-  options?: pluginClient.PluginActionHandlerOptions,
-) {
-  const hook = optionalExport(pluginClient, "useActionHandler");
-  if (typeof hook === "function") hook(action, handler, options);
-}
-
-function useOptionalTick(intervalMs: number | null): number {
-  const hook = optionalExport(overviewHooks, "useTick");
-  return typeof hook === "function" ? hook(intervalMs) : 0;
-}
 
 /**
  * Foreground-gated 1-minute clock mounted ONLY when `sort.by === "activity"` so recency buckets
@@ -220,9 +155,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const [backendFilter, setBackendFilterState] = useState<BackendFilter>(() => initialPersisted.backendFilter);
   const [search, setSearchState] = useState<string>(() => initialPersisted.search);
   const [searchFocused, setSearchFocused] = useState(false);
-  const [focusedTerminalId, setFocusedTerminalId] = useState<string | null>(null);
-  const [focusedOriginFilter, setFocusedOriginFilter] = useState<PaneFilter | null>(null);
-  const pendingNotificationFilterRef = useRef<PendingNotificationFilter | null>(null);
   const [sort, setSortState] = useState<OverviewSort>(() => initialPersisted.sort);
   const [sortExplicit, setSortExplicitState] = useState<boolean>(() => Boolean(initialPersisted.sortExplicit));
   const [idleExpanded, setIdleExpandedState] = useState<boolean>(() => Boolean(initialPersisted.idleExpanded));
@@ -244,10 +176,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     setFilterState(next);
     setOverviewState(hostId, { filter: next });
   }, [hostId]);
-  const setFilter = useCallback((next: PaneFilter) => {
-    pendingNotificationFilterRef.current = null;
-    applyFilter(next);
-  }, [applyFilter]);
   const setHostFilter = useCallback((next: HostFilter) => {
     setHostFilterState(next);
     setOverviewState(hostId, { hostFilter: next });
@@ -379,13 +307,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     prevSectionsRef.current = stabilized;
     return stabilized;
   }, [index, filter, search, activeHost, activeBackend, activeSort, referenceNowMs, unmatchedHosts]);
-  const activeSortOption = overviewGroupOption(activeSort.by);
-  const activeSortDirectionLabel = activeSort.dir === "asc" ? activeSortOption.ascLabel : activeSortOption.descLabel;
-  const defaultSort = defaultOverviewSort(compact);
-  const isCustomSort = activeSort.by !== defaultSort.by || activeSort.dir !== defaultSort.dir;
-  const sortIconColor = compact && isCustomSort ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
-  const activeFilterCount = (activeHost !== "all" ? 1 : 0) + (activeBackend !== "all" ? 1 : 0);
-  const filterIconColor = activeFilterCount > 0 ? toneColor(theme, "accent") : theme.colors.foregroundMuted;
   const blocked = useMemo(() => blockedAgents(items), [items]);
   const workspaceList = useMemo(
     () => workspaces.map((workspace) => ({
@@ -418,180 +339,38 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   useEffect(() => {
     if (!replacingCompanion) setConfirmReplaceCompanion(false);
   }, [replacingCompanion]);
-  const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
-  const dismissFocused = useCallback(() => {
-    pendingNotificationFilterRef.current = null;
-    setFocusedTerminalId(null);
-    setFocusedOriginFilter(null);
-  }, []);
+
+  const focus = useOverviewFocus({
+    params,
+    navigation,
+    hasData,
+    connected,
+    hasError: Boolean(query.error),
+    backends: data?.backends,
+    items,
+    blocked,
+    activeSortBy: activeSort.by,
+    idleExpanded,
+    remoteHosts,
+    refresh,
+    refreshAll,
+    applyFilter,
+    setHostFilter,
+    setBackendFilter,
+    setSearch,
+    expandIdle,
+  });
+  const { dismissFocused } = focus;
   const clear = useCallback(() => {
-    pendingNotificationFilterRef.current = null;
+    dismissFocused();
     applyFilter("all");
     setHostFilter("all");
     setBackendFilter("all");
     setSearch("");
-    setFocusedTerminalId(null);
-    setFocusedOriginFilter(null);
-  }, [applyFilter, setHostFilter, setBackendFilter, setSearch]);
+  }, [dismissFocused, applyFilter, setHostFilter, setBackendFilter, setSearch]);
   const clearSearch = useCallback(() => setSearch(""), [setSearch]);
   const handleSearchFocus = useCallback(() => setSearchFocused(true), []);
   const handleSearchBlur = useCallback(() => setSearchFocused(false), []);
-
-  // Guard optional 0.20+ hooks so older hosts and lightweight unit-test mocks stay compatible.
-  const toast = useRegisterToast();
-  const openAgentHandle = useOptionalOpenAgent(navigation, refresh, remoteHosts);
-  const markPaneSeen = useOptionalMarkPaneSeen();
-
-  const openBlockedItem = useCallback((target: FlatAgent) => {
-    recordJumpedBlockedTerminalId(target.agent.terminalId);
-    const remoteMachine = remoteHostOf(target.agent.terminalId);
-    const remoteStatus = remoteMachine ? remoteHosts.byMachine.get(remoteMachine) : undefined;
-    const actions = rowActions(target.agent, {
-      canNavigate: Boolean(navigation),
-      remoteTarget: remoteStatus?.kind === "ready" ? remoteStatus.target : null,
-      remoteLoading: remoteStatus?.kind === "loading",
-      currentServerId: remoteHosts.currentServerId,
-    });
-    if (actions.openAgent && navigation && openAgentHandle) {
-      openAgentHandle.open(target.agent, agentLabel(target.agent));
-      return;
-    }
-    pendingNotificationFilterRef.current = null;
-    applyFilter("blocked");
-    setHostFilter("all");
-    setBackendFilter("all");
-    setSearch("");
-    setFocusedTerminalId(target.agent.terminalId);
-    setFocusedOriginFilter("blocked");
-  }, [remoteHosts, navigation, openAgentHandle, applyFilter, setHostFilter, setBackendFilter, setSearch]);
-
-  const handleJumpNextBlocked = useCallback(() => {
-    if (blocked.length === 0) {
-      toast?.show("No blocked Mux panes", { variant: "info" });
-      return;
-    }
-    const target = pickNextBlocked(
-      blocked,
-      lastJumpedBlockedTerminalId(),
-      viewedAgentIds(),
-      viewedTerminalIds(),
-    );
-    if (!target) return;
-    openBlockedItem(target);
-  }, [blocked, toast, openBlockedItem]);
-
-  const showAllBlocked = useCallback(() => {
-    setFilter("blocked");
-    setHostFilter("all");
-    setBackendFilter("all");
-    setSearch("");
-  }, [setFilter, setHostFilter, setBackendFilter, setSearch]);
-
-  const actionScope = useOptionalActionScope(OVERVIEW_ACTION_SCOPE);
-  const actionHandlerOptions = actionScope !== undefined ? { scope: actionScope } : undefined;
-  useOptionalActionHandler(ACTION_REFRESH_OVERVIEW, () => {
-    refreshAll();
-  }, actionHandlerOptions);
-  useOptionalActionHandler(ACTION_JUMP_NEXT_BLOCKED, handleJumpNextBlocked, actionHandlerOptions);
-
-  const reconcilePendingNotificationFilter = useCallback(() => {
-    const pending = pendingNotificationFilterRef.current;
-    if (!pending) return;
-    if (!hasData || !connected || query.error) return;
-    const plan = planNotificationFilterReconcile({
-      pending,
-      items,
-      backends: data?.backends,
-      sortBy: activeSort.by,
-      idleExpanded,
-    });
-    pendingNotificationFilterRef.current = null;
-    if (plan.nextFilter) {
-      applyFilter(plan.nextFilter);
-    }
-    if (plan.expandIdle) {
-      expandIdle();
-    }
-  }, [hasData, connected, query.error, items, data?.backends, activeSort.by, idleExpanded, applyFilter, expandIdle]);
-
-  const appliedParamsKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    const parsed = parseOverviewParams(params);
-    if (!parsed.filter && !parsed.focus && !parsed.openAgentId && !parsed.jump) {
-      appliedParamsKeyRef.current = null;
-      return;
-    }
-    const paramsKey = JSON.stringify([parsed.filter ?? "", parsed.focus ?? "", parsed.openAgentId ?? "", parsed.jump ?? ""]);
-    if (appliedParamsKeyRef.current === paramsKey) return;
-    appliedParamsKeyRef.current = paramsKey;
-
-    if (parsed.filter) {
-      applyFilter(parsed.filter);
-    }
-    if (parsed.focus) {
-      setHostFilter("all");
-      setBackendFilter("all");
-      setSearch("");
-      setFocusedTerminalId(parsed.focus);
-      setFocusedOriginFilter(parsed.filter ?? null);
-      pendingNotificationFilterRef.current = parsed.filter
-        ? { terminalId: parsed.focus, filter: parsed.filter }
-        : null;
-      if (parsed.filter) {
-        reconcilePendingNotificationFilter();
-      }
-    } else if (parsed.filter) {
-      pendingNotificationFilterRef.current = null;
-    }
-    if (parsed.openAgentId && parsed.jump && navigation && consumeJumpNonce(parsed.jump)) {
-      if (parsed.focus && markPaneSeen) {
-        markPaneSeen({ terminalId: parsed.focus });
-      }
-      try {
-        navigation.openAgent({ agentId: parsed.openAgentId });
-      } catch {
-        // Leave the overview focused on the pane if direct navigation fails.
-      }
-    }
-  }, [params, navigation, markPaneSeen, applyFilter, setHostFilter, setBackendFilter, setSearch, reconcilePendingNotificationFilter]);
-
-  useEffect(() => {
-    reconcilePendingNotificationFilter();
-  }, [reconcilePendingNotificationFilter]);
-
-  const focusedItem = useMemo(
-    () => (focusedTerminalId ? items.find((item) => item.agent.terminalId === focusedTerminalId) ?? null : null),
-    [focusedTerminalId, items],
-  );
-  const focusedOpenInFlight = useOptionalOpenAgentInFlight(focusedItem?.agent.terminalId ?? null);
-  const focusedBanner = useMemo(
-    () =>
-      focusedBannerState({
-        focusedTerminalId,
-        focusedItem,
-        originFilter: focusedOriginFilter,
-        hasData,
-        connected,
-        hasError: Boolean(query.error),
-        backends: data?.backends,
-      }),
-    [focusedTerminalId, focusedItem, focusedOriginFilter, hasData, connected, query.error, data?.backends],
-  );
-  const focusedRemoteMachine = focusedItem ? remoteHostOf(focusedItem.agent.terminalId) : null;
-  const focusedRemoteStatus = focusedRemoteMachine ? remoteHosts.byMachine.get(focusedRemoteMachine) : undefined;
-  const focusedActions = useMemo(
-    () =>
-      focusedItem
-        ? rowActions(focusedItem.agent, {
-            canNavigate: Boolean(navigation),
-            remoteTarget: focusedRemoteStatus?.kind === "ready" ? focusedRemoteStatus.target : null,
-            remoteLoading: focusedRemoteStatus?.kind === "loading",
-            currentServerId: remoteHosts.currentServerId,
-          })
-        : null,
-    [focusedItem, navigation, focusedRemoteStatus, remoteHosts.currentServerId],
-  );
-  const Shortcut = optionalExport(PaseoUi, "Shortcut");
 
   // Under status grouping, Idle starts collapsed unless the user expanded it for this session, explicitly filtered to
   // Idle, or typed a search query. When filter === "idle" or search is active, Idle is forced open and non-collapsible
@@ -649,349 +428,52 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
       </View>
 
-      {query.error ? (
-        <Banner
-          tone="danger"
-          title="Couldn't load Mux"
-          styles={styles}
-          theme={theme}
-          action={<Button label={refreshing ? "Retrying…" : "Retry"} disabled={refreshing} onPress={refreshAll} styles={styles} />}
-        >
-          {errorMessage(query.error)}
-        </Banner>
-      ) : null}
-      {data && !connected && data.connection.status === "unavailable" ? (
-        <Banner tone="danger" title="No terminal backend is reachable" styles={styles} theme={theme}
-          action={<Button label="Backends" onPress={() => setSheet({ kind: "backends" })} styles={styles} />}>
-          {data.connection.error}
-        </Banner>
-      ) : null}
-      {companionBanner ? (
-        <Banner tone="warning" title={companionBanner.title} styles={styles} theme={theme}
-          action={companionBanner.action && companionBanner.actionLabel && !confirmingReplaceCompanion ? (
-            <Button
-              kind={replacingCompanion ? "destructive" : "primary"}
-              label={installCompanion.isPending ? (replacingCompanion ? "Replacing…" : "Installing…") : companionBanner.actionLabel}
-              disabled={installCompanion.isPending}
-              onPress={replacingCompanion ? () => setConfirmReplaceCompanion(true) : () => installCompanion.mutate(companionBanner.action!)}
-              styles={styles}
-            />
-          ) : undefined}>
-          {companionBanner.text}
-        </Banner>
-      ) : null}
-      {confirmingReplaceCompanion ? (
-        <Banner
-          tone="danger"
-          title="Replace existing file?"
-          styles={styles}
-          theme={theme}
-          action={(
-            <>
-              <Button
-                kind="destructive"
-                label={installCompanion.isPending ? "Replacing…" : "Replace"}
-                disabled={installCompanion.isPending}
-                onPress={() => {
-                  if (installCompanion.isPending) return;
-                  installCompanion.mutate("replace", { onSuccess: () => setConfirmReplaceCompanion(false) });
-                }}
-                styles={styles}
-              />
-              <Button
-                kind="outline"
-                label="Cancel"
-                disabled={installCompanion.isPending}
-                onPress={() => setConfirmReplaceCompanion(false)}
-                styles={styles}
-              />
-            </>
-          )}
-        >
-          {`This overwrites the existing file${data?.companion?.path ? ` at ${data.companion.path}` : ""} with this plugin's Pi input companion. Any custom contents in that file will be lost.`}
-        </Banner>
-      ) : null}
-      <UsageGuardBanner guard={data?.paseoUsageGuard} styles={styles} theme={theme} />
-      {data?.chatError ? <Banner tone="warning" styles={styles} theme={theme}>{`Couldn't check which agents already have a Paseo chat: ${data.chatError}`}</Banner> : null}
-      {focusedBanner ? (
-        <Banner
-          tone={focusedBanner.tone}
-          title={focusedBanner.title}
-          styles={styles}
-          theme={theme}
-          action={
-            focusedBanner.kind === "present" && focusedItem ? (
-              <>
-                {focusedActions?.openAgent && navigation && openAgentHandle ? (
-                  <Button
-                    kind="primary"
-                    label={focusedOpenInFlight ? "Opening…" : "Open chat"}
-                    disabled={focusedOpenInFlight}
-                    onPress={() => openAgentHandle.open(focusedItem.agent, agentLabel(focusedItem.agent))}
-                    styles={styles}
-                  />
-                ) : focusedActions?.remoteLoading ? (
-                  <Button
-                    kind="primary"
-                    label={focusedRemoteStatus?.kind === "loading" ? `Checking ${focusedRemoteStatus.hostLabel}…` : "Checking remote…"}
-                    disabled
-                    onPress={() => {}}
-                    styles={styles}
-                  />
-                ) : null}
-                <Button label="Details" onPress={() => openPane(focusedItem)} styles={styles} />
-                <Button kind="outline" label="Dismiss" onPress={dismissFocused} styles={styles} />
-              </>
-            ) : (
-              <>
-                {filter !== "all" ? (
-                  <Button label="Show all" onPress={() => setFilter("all")} styles={styles} />
-                ) : null}
-                <Button kind="outline" label="Dismiss" onPress={dismissFocused} styles={styles} />
-              </>
-            )
-          }
-        >
-          {focusedBanner.body}
-        </Banner>
-      ) : null}
-      {blocked.length > 0 && filter !== "blocked" ? (
-        <Banner
-          tone="warning"
-          title={blocked.length === 1 ? "1 agent needs you" : `${blocked.length} agents need you`}
-          styles={styles}
-          theme={theme}
-          action={
-            blocked.length === 1 ? (
-              <>
-                <Button kind="primary" label="Open" onPress={() => openBlockedItem(blocked[0]!)} styles={styles} />
-                {!compact && Shortcut ? <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} /> : null}
-              </>
-            ) : blocked.length > 3 ? (
-              <>
-                <Button label={`Show all ${blocked.length}`} onPress={showAllBlocked} styles={styles} />
-                {!compact && Shortcut ? <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} /> : null}
-              </>
-            ) : !compact && Shortcut ? (
-              <Shortcut action={ACTION_JUMP_NEXT_BLOCKED} />
-            ) : undefined
-          }
-        >
-          {blocked.length === 1 ? (
-            <BlockedBannerSingleBody item={blocked[0]!} skewMs={skew} styles={styles} />
-          ) : (
-            <View style={styles.bannerList}>
-              {blocked.slice(0, 3).map((item) => (
-                <BlockedBannerRow
-                  key={item.agent.terminalId}
-                  item={item}
-                  skewMs={skew}
-                  onPress={openBlockedItem}
-                  theme={theme}
-                  styles={styles}
-                />
-              ))}
-            </View>
-          )}
-        </Banner>
-      ) : null}
+      {renderOverviewBanners({
+        data,
+        connected,
+        queryError: query.error,
+        refreshing,
+        refreshAll,
+        openBackends,
+        companionBanner,
+        replacingCompanion,
+        confirmingReplaceCompanion,
+        setConfirmReplaceCompanion,
+        installCompanion,
+        focus,
+        filter,
+        blocked,
+        skew,
+        compact,
+        theme,
+        styles,
+        navigation,
+        openPane,
+      })}
 
-      {connected && items.length > 0 ? (
-        <View style={styles.stack}>
-          <View style={styles.searchRow}>
-            <View style={[styles.searchBox, styles.grow, searchFocused && styles.searchBoxFocused]}>
-              <View style={styles.searchIcon} accessibilityElementsHidden importantForAccessibility="no">
-                <SearchIcon color={searchFocused ? theme.colors.foreground : theme.colors.foregroundMuted} size={14} />
-              </View>
-              <TextInput
-                accessibilityLabel="Search panes"
-                placeholder="Search agents, terminals, hosts, folders"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                value={search}
-                onChangeText={setSearch}
-                onFocus={handleSearchFocus}
-                onBlur={handleSearchBlur}
-                autoCapitalize="none"
-                autoCorrect={false}
-                returnKeyType="search"
-                clearButtonMode="never"
-                style={styles.search}
-              />
-              {search.length > 0 ? (
-                <IconButton icon="X" label="Clear search" onPress={clearSearch} styles={styles} />
-              ) : null}
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={activeFilterCount > 0 ? `Filter panes (${activeFilterCount} active)` : "Filter panes"}
-              accessibilityHint="Opens Host and Backend filters"
-              onPress={openFilter}
-              onFocus={recordFocusEvent}
-              onBlur={recordBlurEvent}
-              style={({ pressed, hovered, focused }: WebPressableState) => [
-                styles.sortTrigger,
-                activeFilterCount > 0 && styles.filterTriggerActive,
-                hovered && styles.controlHovered,
-                focused && !isFocusOutlineSuppressed() && styles.focused,
-                pressed && styles.pressed,
-              ]}
-            >
-              <View accessibilityElementsHidden importantForAccessibility="no">
-                <Icon name="SlidersHorizontal" size={14} color={filterIconColor} />
-              </View>
-              {compact ? (
-                activeFilterCount > 0 ? (
-                  <Text style={styles.filterTriggerTextActive} numberOfLines={1}>{activeFilterCount}</Text>
-                ) : null
-              ) : (
-                <Text
-                  style={activeFilterCount > 0 ? styles.filterTriggerTextActive : styles.sortTriggerText}
-                  numberOfLines={1}
-                >
-                  {activeFilterCount > 0 ? `Filter · ${activeFilterCount}` : "Filter"}
-                </Text>
-              )}
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Sort and group: ${activeSortOption.label}, ${activeSortDirectionLabel}`}
-              accessibilityHint="Opens grouping and sort options"
-              onPress={openSort}
-              onFocus={recordFocusEvent}
-              onBlur={recordBlurEvent}
-              style={({ pressed, hovered, focused }: WebPressableState) => [
-                styles.sortTrigger,
-                hovered && styles.controlHovered,
-                focused && !isFocusOutlineSuppressed() && styles.focused,
-                pressed && styles.pressed,
-              ]}
-            >
-              <View accessibilityElementsHidden importantForAccessibility="no">
-                <SortIcon color={sortIconColor} size={14} />
-              </View>
-              {compact ? null : <Text style={styles.sortTriggerText} numberOfLines={1}>{activeSortOption.label}</Text>}
-              <View style={styles.sortTriggerDir} accessibilityElementsHidden importantForAccessibility="no">
-                <SortDirectionIcon dir={activeSort.dir} color={sortIconColor} size={12} />
-              </View>
-            </Pressable>
-          </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.filterRowSingle}
-          >
-            <View style={styles.filterRowSingle} accessibilityRole="tablist" accessibilityLabel="Status">
-              {visibleFilters.map(({ id, label }) => {
-                const selected = filter === id;
-                const iconTone = statusFilterIconTone(id);
-                const iconColor = selected
-                  ? toneColor(theme, "accent")
-                  : iconTone && iconTone !== "muted"
-                    ? toneColor(theme, iconTone)
-                    : theme.colors.foregroundMuted;
-                return (
-                  <Chip
-                    key={id}
-                    label={label}
-                    count={counts[id]}
-                    selected={selected}
-                    tone={id === "blocked" ? "warning" : id === "finished" ? "success" : undefined}
-                    icon={id === "all" ? undefined : <StatusIcon filter={id} color={iconColor} size={12} />}
-                    onPress={() => setFilter(id)}
-                    accessibilityRole="tab"
-                    styles={styles}
-                    theme={theme}
-                  />
-                );
-              })}
-            </View>
-            {!compact && activeHost !== "all" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Clear host filter: ${activeHost}`}
-                onPress={() => setHostFilter("all")}
-                onFocus={recordFocusEvent}
-                onBlur={recordBlurEvent}
-                style={({ pressed, hovered, focused }: WebPressableState) => [
-                  styles.chipOn,
-                  hovered && styles.hovered,
-                  focused && !isFocusOutlineSuppressed() && styles.focused,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Text style={styles.chipTextOn} numberOfLines={1}>{`Host: ${activeHost}`}</Text>
-                <View accessibilityElementsHidden importantForAccessibility="no">
-                  <Icon name="X" size={12} color={toneColor(theme, "accent")} />
-                </View>
-              </Pressable>
-            ) : null}
-            {!compact && activeBackend !== "all" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Clear backend filter: ${backendLabel(activeBackend)}`}
-                onPress={() => setBackendFilter("all")}
-                onFocus={recordFocusEvent}
-                onBlur={recordBlurEvent}
-                style={({ pressed, hovered, focused }: WebPressableState) => [
-                  styles.chipOn,
-                  hovered && styles.hovered,
-                  focused && !isFocusOutlineSuppressed() && styles.focused,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Text style={styles.chipTextOn} numberOfLines={1}>{`Backend: ${backendLabel(activeBackend)}`}</Text>
-                <View accessibilityElementsHidden importantForAccessibility="no">
-                  <Icon name="X" size={12} color={toneColor(theme, "accent")} />
-                </View>
-              </Pressable>
-            ) : null}
-          </ScrollView>
-          {compact && activeFilterCount > 0 ? (
-            <View style={styles.wrap}>
-              {activeHost !== "all" ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Clear host filter: ${activeHost}`}
-                  onPress={() => setHostFilter("all")}
-                  onFocus={recordFocusEvent}
-                  onBlur={recordBlurEvent}
-                  style={({ pressed, hovered, focused }: WebPressableState) => [
-                    styles.chipOn,
-                    hovered && styles.hovered,
-                    focused && !isFocusOutlineSuppressed() && styles.focused,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={styles.chipTextOn} numberOfLines={1}>{`Host: ${activeHost}`}</Text>
-                  <View accessibilityElementsHidden importantForAccessibility="no">
-                    <Icon name="X" size={12} color={toneColor(theme, "accent")} />
-                  </View>
-                </Pressable>
-              ) : null}
-              {activeBackend !== "all" ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Clear backend filter: ${backendLabel(activeBackend)}`}
-                  onPress={() => setBackendFilter("all")}
-                  onFocus={recordFocusEvent}
-                  onBlur={recordBlurEvent}
-                  style={({ pressed, hovered, focused }: WebPressableState) => [
-                    styles.chipOn,
-                    hovered && styles.hovered,
-                    focused && !isFocusOutlineSuppressed() && styles.focused,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={styles.chipTextOn} numberOfLines={1}>{`Backend: ${backendLabel(activeBackend)}`}</Text>
-                  <View accessibilityElementsHidden importantForAccessibility="no">
-                    <Icon name="X" size={12} color={toneColor(theme, "accent")} />
-                  </View>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
-      ) : null}
+      {connected && items.length > 0
+        ? renderOverviewControls({
+            search,
+            searchFocused,
+            setSearch,
+            clearSearch,
+            handleSearchFocus,
+            handleSearchBlur,
+            filter,
+            setFilter: focus.setFilter,
+            counts,
+            activeHost,
+            setHostFilter,
+            activeBackend,
+            setBackendFilter,
+            activeSort,
+            openFilter,
+            openSort,
+            compact,
+            theme,
+            styles,
+          })
+        : null}
     </View>
   );
 
