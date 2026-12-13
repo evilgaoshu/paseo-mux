@@ -22,8 +22,9 @@ import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, Pan
  * new data arrives or the user changes the sort/group mode, never on a timer tick.
  */
 
-export type OverviewGroupBy = "project" | "host" | "agent" | "backend" | "activity";
+export type OverviewGroupBy = "status" | "project" | "host" | "agent" | "backend" | "activity";
 export type SortDirection = "asc" | "desc";
+export type StatusSectionBucket = "blocked" | "finished" | "working" | "idle" | "unknown" | "terminals";
 
 export interface OverviewSort {
   by: OverviewGroupBy;
@@ -40,6 +41,7 @@ export interface OverviewGroupOption {
 }
 
 export const OVERVIEW_GROUP_OPTIONS: readonly OverviewGroupOption[] = [
+  { id: "status", label: "Status", description: "Needs you, finished, working, idle", defaultDir: "asc", ascLabel: "Needs you first", descLabel: "Reverse order" },
   { id: "project", label: "Project", description: "Workspace or repo folder", defaultDir: "asc", ascLabel: "A → Z", descLabel: "Z → A" },
   { id: "host", label: "Host", description: "Local machine and remote peers", defaultDir: "asc", ascLabel: "Local first (A → Z)", descLabel: "Remote first (Z → A)" },
   { id: "agent", label: "Agent", description: "Harness or terminal", defaultDir: "asc", ascLabel: "A → Z", descLabel: "Z → A" },
@@ -48,6 +50,11 @@ export const OVERVIEW_GROUP_OPTIONS: readonly OverviewGroupOption[] = [
 ];
 
 export const DEFAULT_OVERVIEW_SORT: OverviewSort = { by: "project", dir: "asc" };
+export const COMPACT_DEFAULT_OVERVIEW_SORT: OverviewSort = { by: "status", dir: "asc" };
+
+export function defaultOverviewSort(compact: boolean): OverviewSort {
+  return compact ? COMPACT_DEFAULT_OVERVIEW_SORT : DEFAULT_OVERVIEW_SORT;
+}
 
 export function overviewGroupOption(by: OverviewGroupBy): OverviewGroupOption {
   return OVERVIEW_GROUP_OPTIONS.find((option) => option.id === by) ?? OVERVIEW_GROUP_OPTIONS[0]!;
@@ -251,6 +258,8 @@ export interface PaneSection {
   agentBadge?: HarnessBadgeSpec | null;
   /** Backend represented by this section when `groupBy === "backend"` (null if unknown). */
   backendKind?: BackendKind | null;
+  /** Status bucket represented by this section when `groupBy === "status"`. */
+  statusBucket?: StatusSectionBucket | null;
   items: FlatAgent[];
   /** Machines that this section's remote `herdr-core` / `rex` panes run on, including panes the filter hides. */
   remoteMachines: string[];
@@ -341,6 +350,7 @@ export interface IndexedPane {
   bucket: PaneFilter | null;
   project: DerivedProject;
   activityMs: number | null;
+  stateChangedMs: number | null;
   agentBadge: HarnessBadgeSpec | null;
 }
 
@@ -394,6 +404,7 @@ export function indexOverview(workspaces: readonly OverviewWorkspace[]): Overvie
       bucket: bucketOf(item.agent),
       project: deriveProject(item.workspace, item.agent.cwd),
       activityMs: parseTimestampMs(item.agent.lastActivityAt),
+      stateChangedMs: parseTimestampMs(item.agent.stateChangedAt),
       agentBadge: harnessBadgeSpec(item.agent),
     }));
     return {
@@ -524,6 +535,16 @@ function compareActivityMs(aMs: number | null, bMs: number | null, dir: SortDire
 }
 
 function compareGroupPanes(a: IndexedPane, b: IndexedPane, by: OverviewGroupBy, dir: SortDirection): number {
+  if (by === "status") {
+    const aRecency = a.stateChangedMs ?? a.activityMs;
+    const bRecency = b.stateChangedMs ?? b.activityMs;
+    return (
+      compareActivityMs(aRecency, bRecency, "desc") ||
+      compareActivityMs(a.activityMs, b.activityMs, "desc") ||
+      compareText(agentLabel(a.item.agent), agentLabel(b.item.agent)) ||
+      compareMuxOrder(a.item, b.item)
+    );
+  }
   if (by === "activity") {
     return (
       compareActivityMs(a.activityMs, b.activityMs, dir) ||
@@ -550,14 +571,34 @@ interface GroupDescriptor {
   unmatchedTier?: number;
   /** Secondary sort string (for alphabetical dimensions). */
   sortText: string;
-  /** Numeric rank within tier (for canonical backend/activity dimensions). */
+  /** Numeric rank within tier (for canonical backend/activity/status dimensions). */
   sortRank: number;
   agentBadge?: HarnessBadgeSpec | null;
   backendKind?: BackendKind | null;
+  statusBucket?: StatusSectionBucket | null;
 }
 
 function groupDescriptorForPane(pane: IndexedPane, by: OverviewGroupBy, referenceNowMs: number): GroupDescriptor {
   switch (by) {
+    case "status": {
+      const { agent } = pane.item;
+      if (agent.plain) {
+        return { key: "terminals", title: "Terminals", tier: 0, alwaysLast: false, sortText: "Terminals", sortRank: 5, statusBucket: "terminals" };
+      }
+      if (agent.status === "blocked") {
+        return { key: "blocked", title: "Needs you", tier: 0, alwaysLast: false, sortText: "Needs you", sortRank: 0, statusBucket: "blocked" };
+      }
+      if (isFinishedUnseen(agent)) {
+        return { key: "finished", title: "Finished", tier: 0, alwaysLast: false, sortText: "Finished", sortRank: 1, statusBucket: "finished" };
+      }
+      if (agent.status === "working") {
+        return { key: "working", title: "Working", tier: 0, alwaysLast: false, sortText: "Working", sortRank: 2, statusBucket: "working" };
+      }
+      if (agent.status === "idle" || agent.status === "done") {
+        return { key: "idle", title: "Idle", tier: 0, alwaysLast: false, sortText: "Idle", sortRank: 3, statusBucket: "idle" };
+      }
+      return { key: "unknown", title: "Status unknown", tier: 0, alwaysLast: false, sortText: "Status unknown", sortRank: 4, statusBucket: "unknown" };
+    }
     case "project":
       return {
         key: pane.project.key,
@@ -671,6 +712,8 @@ function compareGroupDescriptors(a: GroupDescriptor, b: GroupDescriptor, by: Ove
   }
   const factor = dir === "asc" ? 1 : -1;
   switch (by) {
+    case "status":
+      return factor * (a.sortRank - b.sortRank);
     case "project":
       return factor * compareText(a.sortText, b.sortText);
     case "host":
@@ -908,6 +951,7 @@ export function groupedSectionsOf(
       backends,
       ...(by === "agent" ? { agentBadge: descriptor.agentBadge ?? null } : {}),
       ...(by === "backend" ? { backendKind: descriptor.backendKind ?? null } : {}),
+      ...(by === "status" ? { statusBucket: descriptor.statusBucket ?? null } : {}),
       items: shown.map((pane) => pane.item),
       remoteMachines,
       hosts,

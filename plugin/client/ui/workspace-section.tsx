@@ -1,12 +1,25 @@
 import { memo, useCallback } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText } from "../helpers.js";
-import { LOCAL_HOST, type FlatAgent, type PaneSection, type SectionNewTarget } from "../view.js";
+import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText, type StatusTone } from "../helpers.js";
+import { LOCAL_HOST, type FlatAgent, type PaneSection, type SectionNewTarget, type StatusSectionBucket } from "../view.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
-import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton } from "./primitives.js";
-import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
+import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, StatusSectionIcon } from "./primitives.js";
+import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
+
+function statusBucketTone(bucket: StatusSectionBucket | null | undefined): StatusTone {
+  switch (bucket) {
+    case "blocked":
+      return "warning";
+    case "finished":
+      return "success";
+    case "working":
+      return "accent";
+    default:
+      return "muted";
+  }
+}
 
 function remoteWorkspaceFootnote(
   remoteMachines: readonly string[],
@@ -140,13 +153,16 @@ function remoteWorkspaceFootnote(
  * host badge, harness icon + name, backend badge, or activity bucket label), its panes as rows with non-redundant
  * row badges, remote host footnote, and "+" when grouped by project.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, hideRemoteFootnote = false, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onMapHost }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, hideRemoteFootnote = false, collapsible = false, collapsed = false, onToggleCollapse, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onMapHost }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
   multiBackend?: boolean;
   canEnablePiInput?: boolean;
   hideRemoteFootnote?: boolean;
+  collapsible?: boolean;
+  collapsed?: boolean;
+  onToggleCollapse?(): void;
   remoteHosts?: RemoteHostsState | null;
   compact: boolean;
   theme: Theme;
@@ -197,8 +213,17 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
     if (mapMachine) onMapHost?.(mapMachine);
   }, [mapMachine, onMapHost]);
 
+  const statusTone = statusBucketTone(section.statusBucket);
   const headerLeading =
-    groupBy === "host" ? (
+    groupBy === "status" ? (
+      <View accessibilityElementsHidden importantForAccessibility="no">
+        {section.statusBucket ? (
+          <StatusSectionIcon bucket={section.statusBucket} color={toneColor(theme, statusTone)} size={14} />
+        ) : (
+          <GroupByIcon groupBy="status" color={theme.colors.foregroundMuted} size={14} />
+        )}
+      </View>
+    ) : groupBy === "host" ? (
       <View accessibilityElementsHidden importantForAccessibility="no">
         <HostIcon remote={isRemote} color={isRemote ? toneColor(theme, "accent") : theme.colors.foregroundMuted} size={14} />
       </View>
@@ -225,24 +250,30 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
       </>
     ) : null;
 
+  const isCollapsible = Boolean(collapsible && onToggleCollapse);
+  const isCollapsed = isCollapsible && collapsed;
+  const itemNoun = section.statusBucket === "terminals"
+    ? items.length === 1 ? "terminal" : "terminals"
+    : items.length === 1 ? "agent" : "agents";
+  const countLabel = `${items.length} ${itemNoun}`;
   const headerAccessibilityLabel =
     groupBy === "project"
       ? [
           showProjectHost ? `${hosts.join(", ")} / ${title}` : title,
           ...sectionBackends.map(backendLabel),
         ].join(", ")
-      : title;
+      : groupBy === "status"
+        ? `${title}, ${countLabel}`
+        : title;
 
-  const headerTitle = (
-    <View
-      style={styles.headerTitleRow}
-      accessible
-      accessibilityRole="header"
-      accessibilityLabel={headerAccessibilityLabel}
-    >
+  const headerInner = (
+    <>
       <View style={styles.headerTitleLead}>
         {headerLeading}
         <Text style={[styles.h2, styles.headerTitleText]} numberOfLines={1}>{title}</Text>
+        {groupBy === "status" ? (
+          <Badge label={String(items.length)} tone={statusTone} size="xs" styles={styles} />
+        ) : null}
       </View>
       {groupBy === "project" && sectionBackends.length > 0 ? (
         <View style={styles.headerBadges}>
@@ -257,6 +288,37 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
           ))}
         </View>
       ) : null}
+    </>
+  );
+
+  const headerTitle = isCollapsible ? (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={headerAccessibilityLabel}
+      accessibilityHint={isCollapsed ? "Expands section" : "Collapses section"}
+      accessibilityState={{ expanded: !isCollapsed }}
+      aria-expanded={!isCollapsed}
+      onPress={onToggleCollapse}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        styles.sectionToggle,
+        hovered && styles.surfaceHovered,
+        focused && styles.focused,
+        pressed && styles.pressed,
+      ]}
+    >
+      <View style={styles.headerTitleRow}>{headerInner}</View>
+      <View accessibilityElementsHidden importantForAccessibility="no">
+        <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={14} color={theme.colors.foregroundMuted} />
+      </View>
+    </Pressable>
+  ) : (
+    <View
+      style={styles.headerTitleRow}
+      accessible
+      accessibilityRole="header"
+      accessibilityLabel={headerAccessibilityLabel}
+    >
+      {headerInner}
     </View>
   );
 
@@ -266,54 +328,56 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
         {headerTitle}
         {showNew ? <IconButton icon="Plus" label={`New in ${title}`} onPress={handleNew} styles={styles} /> : null}
       </View>
-      <View style={styles.card}>
-        {items.length === 0 ? (
-          <View style={[styles.footnote, styles.row, { borderTopWidth: 0 }]}>
-            <Text style={[styles.muted, styles.grow]}>No agents running here.</Text>
-            {showNew ? (
-              <RowButton
-                icon={<Icon name="Terminal" size={12} color={theme.colors.foregroundMuted} />}
-                label="Terminal"
-                accessibilityLabel={`Terminal in ${title}`}
-                onPress={handleNew}
-                styles={styles}
-              />
-            ) : null}
-          </View>
-        ) : null}
-        {items.map((item, index) => (
-          <PaneRow
-            key={item.agent.terminalId}
-            item={item}
-            skewMs={skewMs}
-            first={index === 0}
-            showRowHost={showRowHost}
-            showRowProject={showRowProject}
-            showRowBackend={showRowBackend}
-            hideRowHarness={hideRowHarness}
-            canEnablePiInput={canEnablePiInput}
-            remoteHosts={remoteHosts}
-            compact={compact}
-            theme={theme}
-            styles={styles}
-            navigation={navigation}
-            onChanged={onChanged}
-            onMore={onMore}
-            onClosePane={onClosePane}
-          />
-        ))}
-        {footnote ? (
-          <View style={[styles.footnote, styles.wrap, items.length > 0 ? null : { borderTopWidth: 0 }]}>
-            <Text style={[styles.small, styles.grow]}>{footnote.text}</Text>
-            {mapMachine && onMapHost ? (
-              <RowButton label="Map host" accessibilityLabel={`Map ${mapMachine} to a Paseo host`} onPress={handleMapHost} styles={styles} />
-            ) : null}
-            {footnote.showCopySetup ? (
-              <RowButton label="Copy setup command" accessibilityLabel="Copy the Paseo setup command" onPress={handleCopySetup} styles={styles} />
-            ) : null}
-          </View>
-        ) : null}
-      </View>
+      {isCollapsed ? null : (
+        <View style={styles.card}>
+          {items.length === 0 ? (
+            <View style={[styles.footnote, styles.row, { borderTopWidth: 0 }]}>
+              <Text style={[styles.muted, styles.grow]}>No agents running here.</Text>
+              {showNew ? (
+                <RowButton
+                  icon={<Icon name="Terminal" size={12} color={theme.colors.foregroundMuted} />}
+                  label="Terminal"
+                  accessibilityLabel={`Terminal in ${title}`}
+                  onPress={handleNew}
+                  styles={styles}
+                />
+              ) : null}
+            </View>
+          ) : null}
+          {items.map((item, index) => (
+            <PaneRow
+              key={item.agent.terminalId}
+              item={item}
+              skewMs={skewMs}
+              first={index === 0}
+              showRowHost={showRowHost}
+              showRowProject={showRowProject}
+              showRowBackend={showRowBackend}
+              hideRowHarness={hideRowHarness}
+              canEnablePiInput={canEnablePiInput}
+              remoteHosts={remoteHosts}
+              compact={compact}
+              theme={theme}
+              styles={styles}
+              navigation={navigation}
+              onChanged={onChanged}
+              onMore={onMore}
+              onClosePane={onClosePane}
+            />
+          ))}
+          {footnote ? (
+            <View style={[styles.footnote, styles.wrap, items.length > 0 ? null : { borderTopWidth: 0 }]}>
+              <Text style={[styles.small, styles.grow]}>{footnote.text}</Text>
+              {mapMachine && onMapHost ? (
+                <RowButton label="Map host" accessibilityLabel={`Map ${mapMachine} to a Paseo host`} onPress={handleMapHost} styles={styles} />
+              ) : null}
+              {footnote.showCopySetup ? (
+                <RowButton label="Copy setup command" accessibilityLabel="Copy the Paseo setup command" onPress={handleCopySetup} styles={styles} />
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      )}
     </View>
   );
 });

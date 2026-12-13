@@ -384,6 +384,58 @@ describe("dynamic Scheme A grouping and sorting", () => {
       "unknown-1",
     ]);
   });
+
+  it("groups by status in priority order, keeps unknown separate from Idle, and sorts within each section by newest stateChangedAt/activity without Date.now()", () => {
+    expect(defaultSortDirection("status")).toBe("asc");
+
+    const workspaces: OverviewWorkspace[] = [
+      ws("hc:ws:1", 1, "repo", [
+        tab(1, "t", [
+          plain("p-shell", { lastActivityAt: ago(1) }),
+          agent("unknown-older", { status: "unknown", title: "Unknown Old", stateChangedAt: ago(30), lastActivityAt: ago(5) }),
+          agent("unknown-newer", { status: "unknown", title: "Unknown New", stateChangedAt: ago(10), lastActivityAt: ago(10) }),
+          agent("idle-fallback-activity", { status: "idle", title: "Idle Activity Only", stateChangedAt: null, lastActivityAt: ago(15) }),
+          agent("idle-newest-change", { status: "done", title: "Done Newest", stateChangedAt: ago(5), lastActivityAt: ago(20) }),
+          agent("idle-notime", { status: "idle", title: "Idle No Time", stateChangedAt: null, lastActivityAt: null }),
+          agent("working-old", { status: "working", title: "Work Old", stateChangedAt: ago(40), lastActivityAt: ago(2) }),
+          agent("working-new", { status: "working", title: "Work New", stateChangedAt: ago(4), lastActivityAt: ago(4) }),
+          agent("finished-1", { status: "done", finishedUnseen: true, title: "Finished", stateChangedAt: ago(12) }),
+          agent("blocked-old", { status: "blocked", title: "Blocked Old", stateChangedAt: ago(25), lastActivityAt: ago(1) }),
+          agent("blocked-new", { status: "blocked", title: "Blocked New", stateChangedAt: ago(3), lastActivityAt: ago(3) }),
+        ]),
+      ], { backend: "herdr-core" }),
+    ];
+
+    // System clock jumps 5 years ahead: status grouping and intra-section ordering stay 100% deterministic.
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2031-06-01T00:00:00Z"));
+
+    const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "status", dir: "asc" });
+    expect(asc.map((s) => [s.key, s.title, s.statusBucket, ids(s.items)])).toEqual([
+      ["status:blocked", "Needs you", "blocked", ["blocked-new", "blocked-old"]],
+      ["status:finished", "Finished", "finished", ["finished-1"]],
+      ["status:working", "Working", "working", ["working-new", "working-old"]],
+      ["status:idle", "Idle", "idle", ["idle-newest-change", "idle-fallback-activity", "idle-notime"]],
+      ["status:unknown", "Status unknown", "unknown", ["unknown-newer", "unknown-older"]],
+      ["status:terminals", "Terminals", "terminals", ["p-shell"]],
+    ]);
+
+    // Unknown agents must never be merged into Idle.
+    const idleSection = asc.find((s) => s.statusBucket === "idle")!;
+    expect(idleSection.items.some((item) => item.agent.status === "unknown")).toBe(false);
+
+    // Reverse order flips section order cleanly while keeping newest-first inside each section.
+    const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "status", dir: "desc" });
+    expect(desc.map((s) => s.title)).toEqual([
+      "Terminals",
+      "Status unknown",
+      "Idle",
+      "Working",
+      "Finished",
+      "Needs you",
+    ]);
+    expect(ids(desc.find((s) => s.statusBucket === "blocked")!.items)).toEqual(["blocked-new", "blocked-old"]);
+  });
 });
 
 interface ElementNode {
@@ -435,36 +487,48 @@ describe("SortSheet Paseo-native picker", () => {
     return { tree, onChange, onClose };
   }
 
-  it("lists all 5 dimensions, updates grouping without auto-closing, and does not flip direction on re-tap", async () => {
+  it("lists all 6 dimensions (including Status), updates grouping without auto-closing, and does not flip direction on re-tap", async () => {
     const { tree, onChange, onClose } = await renderSortSheet({ by: "project", dir: "asc" });
     const radios = collectElements(tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
     expect(radios).toHaveLength(OVERVIEW_GROUP_OPTIONS.length);
-    expect(radios[0]!.props?.accessibilityState).toEqual({ checked: true });
-    expect(radios[0]!.props?.["aria-checked"]).toBe(true);
-    expect(radios[4]!.props?.accessibilityState).toEqual({ checked: false });
-    expect(radios[4]!.props?.["aria-checked"]).toBe(false);
+    const radioByPrefix = (prefix: string) =>
+      radios.find((r) => typeof r.props?.accessibilityLabel === "string" && r.props.accessibilityLabel.startsWith(prefix))!;
+    const statusRadio = radioByPrefix("Status");
+    const projectRadio = radioByPrefix("Project");
+    const activityRadio = radioByPrefix("Activity");
+    expect(statusRadio).toBeDefined();
+    expect(projectRadio.props?.accessibilityState).toEqual({ checked: true });
+    expect(projectRadio.props?.["aria-checked"]).toBe(true);
+    expect(activityRadio.props?.accessibilityState).toEqual({ checked: false });
+    expect(activityRadio.props?.["aria-checked"]).toBe(false);
     // Selected option renders a Lucide Check icon (not raw Unicode "✓"); unselected options omit it.
-    const selectedChecks = collectElements(radios[0], (el) => el.type === "Icon" && el.props?.name === "Check");
+    const selectedChecks = collectElements(projectRadio, (el) => el.type === "Icon" && el.props?.name === "Check");
     expect(selectedChecks).toHaveLength(1);
     expect(selectedChecks[0]!.props?.size).toBe(15);
-    expect(collectElements(radios[4], (el) => el.type === "Icon" && el.props?.name === "Check")).toEqual([]);
+    expect(collectElements(activityRadio, (el) => el.type === "Icon" && el.props?.name === "Check")).toEqual([]);
     expect(collectElements(tree, (el) => el.type === "Text" && el.props?.children === "✓")).toEqual([]);
 
     // Radio Pressables apply hover and inset focus styles cleanly.
     type StyleFn = (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
-    const selectedStyle = (radios[0]!.props!.style as StyleFn)({ pressed: false, hovered: true, focused: true });
-    const unselectedStyle = (radios[4]!.props!.style as StyleFn)({ pressed: false, hovered: true, focused: true });
+    const selectedStyle = (projectRadio.props!.style as StyleFn)({ pressed: false, hovered: true, focused: true });
+    const unselectedStyle = (activityRadio.props!.style as StyleFn)({ pressed: false, hovered: true, focused: true });
     expect(selectedStyle).toEqual(expect.arrayContaining([expect.objectContaining({ opacity: 0.92 }), expect.objectContaining({ outlineWidth: 2, outlineOffset: -2 })]));
     expect(unselectedStyle).toEqual(expect.arrayContaining([expect.objectContaining({ backgroundColor: expect.any(String) }), expect.objectContaining({ outlineWidth: 2, outlineOffset: -2 })]));
 
     // Tapping Activity switches to activity with its default direction ("desc" = newest first) WITHOUT closing the sheet.
-    (radios[4]!.props!.onPress as () => void)();
+    (activityRadio.props!.onPress as () => void)();
     expect(onChange).toHaveBeenCalledWith({ by: "activity", dir: "desc" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Tapping Status switches to status with its default direction ("asc" = Needs you first) WITHOUT closing.
+    onChange.mockClear();
+    (statusRadio.props!.onPress as () => void)();
+    expect(onChange).toHaveBeenCalledWith({ by: "status", dir: "asc" });
     expect(onClose).not.toHaveBeenCalled();
 
     // Re-tapping the already-selected Project radio neither flips direction nor closes the sheet.
     onChange.mockClear();
-    (radios[0]!.props!.onPress as () => void)();
+    (projectRadio.props!.onPress as () => void)();
     expect(onChange).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -498,6 +562,7 @@ describe("SortSheet Paseo-native picker", () => {
       expect(onClose).not.toHaveBeenCalled();
     };
 
+    await checkDimension("status", ["Needs you first", "Reverse order"], ["asc", "desc"], 1);
     await checkDimension("project", ["A → Z", "Z → A"], ["asc", "desc"], 1);
     await checkDimension("host", ["Local first (A → Z)", "Remote first (Z → A)"], ["asc", "desc"], 1);
     await checkDimension("activity", ["Newest first", "Oldest first"], ["desc", "asc"], 1);
@@ -510,7 +575,10 @@ describe("SortSheet Paseo-native picker", () => {
     const onClose = vi.fn();
 
     const step1 = await renderSortSheet(currentSort, onChange, onClose);
-    const hostRadio = collectElements(step1.tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio")[1]!;
+    const hostRadio = collectElements(
+      step1.tree,
+      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && typeof el.props?.accessibilityLabel === "string" && el.props.accessibilityLabel.startsWith("Host"),
+    )[0]!;
     (hostRadio.props!.onPress as () => void)();
     expect(currentSort).toEqual({ by: "host", dir: "asc" });
     expect(onClose).not.toHaveBeenCalled();

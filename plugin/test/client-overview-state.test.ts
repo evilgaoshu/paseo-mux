@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_OVERVIEW_STATE,
+  effectiveOverviewSort,
   getOverviewState,
   reconcileOverviewState,
   resetOverviewState,
@@ -10,7 +11,9 @@ import {
 } from "../client/overview-state.js";
 import {
   BACKEND_FILTERS,
+  COMPACT_DEFAULT_OVERVIEW_SORT,
   DEFAULT_OVERVIEW_SORT,
+  defaultOverviewSort,
   defaultSortDirection,
   LOCAL_HOST,
   OVERVIEW_GROUP_OPTIONS,
@@ -38,6 +41,7 @@ describe("overview session persistence store", () => {
       backendFilter: "all",
       search: "deploy",
       sort: { by: "activity", dir: "desc" },
+      sortExplicit: true,
     });
     // `undefined` and `null` share the `__default__` bucket.
     expect(getOverviewState(null)).toBe(updatedDefault);
@@ -151,7 +155,41 @@ describe("sanitizeOverviewState", () => {
       backendFilter: "all",
       search: "",
       sort: { by: "activity", dir: "desc" },
+      sortExplicit: true,
     });
+  });
+
+  it("uses status default on compact, project default on wide, and preserves explicit user choice across layout switches", () => {
+    expect(defaultOverviewSort(true)).toEqual(COMPACT_DEFAULT_OVERVIEW_SORT);
+    expect(defaultOverviewSort(false)).toEqual(DEFAULT_OVERVIEW_SORT);
+
+    // Unset state adapts to layout: status on compact, project on wide.
+    expect(effectiveOverviewSort(getOverviewState("srv_a"), true)).toEqual({ by: "status", dir: "asc" });
+    expect(effectiveOverviewSort(getOverviewState("srv_a"), false)).toEqual({ by: "project", dir: "asc" });
+
+    // Non-sort mutations (filter/search/idleExpanded) do not lock sortExplicit.
+    setOverviewState("srv_a", { filter: "working", search: "api", idleExpanded: true });
+    expect(getOverviewState("srv_a").sortExplicit).toBeUndefined();
+    expect(getOverviewState("srv_a").idleExpanded).toBe(true);
+    expect(effectiveOverviewSort(getOverviewState("srv_a"), true)).toEqual({ by: "status", dir: "asc" });
+    expect(effectiveOverviewSort(getOverviewState("srv_a"), false)).toEqual({ by: "project", dir: "asc" });
+
+    // Explicitly selecting Project (even though it equals DEFAULT_OVERVIEW_SORT) wins on compact and wide.
+    const explicitProject = setOverviewState("srv_a", { sort: { by: "project", dir: "asc" } });
+    expect(explicitProject.sortExplicit).toBe(true);
+    expect(effectiveOverviewSort(explicitProject, true)).toEqual({ by: "project", dir: "asc" });
+    expect(effectiveOverviewSort(explicitProject, false)).toEqual({ by: "project", dir: "asc" });
+
+    // Explicitly selecting Status wins on wide too.
+    const explicitStatus = setOverviewState("srv_b", { sort: { by: "status", dir: "asc" } });
+    expect(explicitStatus.sortExplicit).toBe(true);
+    expect(effectiveOverviewSort(explicitStatus, false)).toEqual({ by: "status", dir: "asc" });
+    expect(effectiveOverviewSort(explicitStatus, true)).toEqual({ by: "status", dir: "asc" });
+
+    // Invalid sort patch never locks sortExplicit.
+    const invalid = setOverviewState("srv_c", { sort: { by: "bogus" as unknown as "status", dir: "asc" } });
+    expect(invalid.sortExplicit).toBeUndefined();
+    expect(effectiveOverviewSort(invalid, true)).toEqual({ by: "status", dir: "asc" });
   });
 });
 
