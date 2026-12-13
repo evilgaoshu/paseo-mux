@@ -264,19 +264,19 @@ export async function refreshRexBlockState(
   }
 
   const nowMs = config.now();
-  const { canPreserve, nextFailures, origin } = stalePreservationCheck(config, state);
+  const { canPreserve, withinAge, nextFailures, origin } = stalePreservationCheck(config, state);
 
   const nextPwd = needPwd
     ? pwdRes?.status === "ok"
       ? pwdRes.value
-      : pwdRes?.status === "failed"
+      : pwdRes?.status === "failed" && withinAge
         ? state.pwd
         : null
     : state.pwd;
   const nextTitle = needTitle
     ? titleRes?.status === "ok"
       ? titleRes.value
-      : titleRes?.status === "failed"
+      : titleRes?.status === "failed" && withinAge
         ? state.titleRaw
         : null
     : state.titleRaw;
@@ -321,8 +321,9 @@ export async function refreshRexBlockState(
   }
 
   let nextProc = state.proc;
+  let procRaw: unknown = null;
   if (needProcess) {
-    const procRaw = procRes?.status === "ok" ? procRes.value : null;
+    procRaw = procRes?.status === "ok" ? procRes.value : null;
     nextProc = parseProcessPayload(paneId, procRaw, nextPwd);
     if (!block.host) {
       await enrichLocalProcess(config, nextProc, procRaw);
@@ -339,19 +340,27 @@ export async function refreshRexBlockState(
 
   const probes = config.getProbes();
   let stale = Boolean(state.stale);
-  let lastFreshAt = state.lastFreshAt ?? nowMs;
+  let lastFreshAt = origin;
   let consecutiveFailures = state.consecutiveFailures ?? 0;
+
+  const confirmedChildExited =
+    needProcess &&
+    procRes?.status === "ok" &&
+    nextProc.foreground_processes.length === 0 &&
+    asRecord(procRaw)?.last_exit != null;
+  const detectedFromProc = needProcess ? probes.detectFromProcess(nextProc) : null;
+  const kindConflict = Boolean(detectedFromProc && state.agentKind && detectedFromProc !== state.agentKind);
 
   let nextProgStatusRecords: Map<string, Record<string, unknown>>;
   let nextProgStatus: RexBlockInspectState["progStatus"];
-  if (needProcess && isPlainShellForeground(nextProc)) {
+  if (needProcess && (isPlainShellForeground(nextProc) || confirmedChildExited)) {
     nextProgStatusRecords = new Map();
     nextProgStatus = null;
     stale = false;
     lastFreshAt = nowMs;
     consecutiveFailures = 0;
   } else if (progStatusFailed) {
-    if (canPreserve) {
+    if (canPreserve && !kindConflict) {
       nextProgStatusRecords = new Map(state.progStatusRecords);
       nextProgStatus = state.progStatus;
       stale = true;
@@ -361,8 +370,8 @@ export async function refreshRexBlockState(
       nextProgStatusRecords = new Map();
       nextProgStatus = null;
       stale = false;
-      lastFreshAt = 0;
-      consecutiveFailures = nextFailures;
+      lastFreshAt = kindConflict ? nowMs : 0;
+      consecutiveFailures = kindConflict ? 0 : nextFailures;
     }
   } else if (needProgStatus) {
     nextProgStatusRecords = extractProgramStatusRecordsMap(progStatusRes?.status === "ok" ? progStatusRes.value : null);
@@ -371,8 +380,13 @@ export async function refreshRexBlockState(
     lastFreshAt = nowMs;
     consecutiveFailures = 0;
   } else {
-    nextProgStatusRecords = new Map(state.progStatusRecords);
-    nextProgStatus = state.progStatus;
+    if (kindConflict) {
+      nextProgStatusRecords = new Map();
+      nextProgStatus = null;
+    } else {
+      nextProgStatusRecords = new Map(state.progStatusRecords);
+      nextProgStatus = state.progStatus;
+    }
     if (needProcess) {
       stale = false;
       lastFreshAt = nowMs;
@@ -391,9 +405,17 @@ export async function refreshRexBlockState(
   if (!nextAgentKind) {
     nextAgentSession = null;
   } else if (needResume || nextAgentKind !== state.agentKind || (needProcess && nextFgPid !== prevFgPid)) {
-    nextAgentSession = await resolveBlockSessionRef(deps, block, nextAgentKind, nextProc, options, state, {
-      explicitResumeEvent: needResume,
-    });
+    nextAgentSession = await resolveBlockSessionRef(
+      deps,
+      block,
+      nextAgentKind,
+      nextProc,
+      options,
+      withinAge ? state : undefined,
+      {
+        explicitResumeEvent: needResume,
+      },
+    );
   }
 
   const nextState: RexBlockInspectState = {

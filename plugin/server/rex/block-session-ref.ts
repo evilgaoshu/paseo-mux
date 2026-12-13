@@ -70,7 +70,7 @@ export async function resolveBlockSessionRef(
       if (resumeRes.status === "failed") {
         const prevFgPid = prevState?.proc.foreground_processes[0]?.pid ?? null;
         const nextFgPid = fgProc?.pid ?? null;
-        if (prevState?.agentSession && prevState.agentKind === agentKind && nextFgPid === prevFgPid) {
+        if (prevState?.agentSession && prevState.agentKind === agentKind && prevFgPid !== null && nextFgPid === prevFgPid) {
           return { kind: "ref", info: prevState.agentSession };
         }
         return { kind: "absent" };

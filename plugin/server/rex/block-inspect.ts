@@ -385,7 +385,7 @@ export async function inspectRexBlock(
     const agentKind = detectRexAgentKind(proc, null, probes);
     let agentSession: AgentSessionInfo | null = null;
     if (agentKind) {
-      agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, prevState);
+      agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, withinAge ? prevState : undefined);
     }
     return buildInspectedBlock(
       deps,
@@ -414,7 +414,7 @@ export async function inspectRexBlock(
 
   let agentSession: AgentSessionInfo | null = null;
   if (agentKind) {
-    agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, prevState);
+    agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, withinAge ? prevState : undefined);
   }
 
   return buildInspectedBlock(
