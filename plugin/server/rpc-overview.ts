@@ -5,7 +5,7 @@ import type { BackendMode } from "../shared/settings.js";
 import { sessionRefOf } from "./binding.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeRexBinaryStatus } from "./cli-versions.js";
-import { buildDiagnostics, formatHookStatusComparisonSummary, type DiagnosticsInput } from "./diagnostics.js";
+import { buildDiagnostics, formatHookStatusComparisonSummary, formatHookStatusResolutionSummary, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { disablePaseoUsagePolling } from "./paseo-usage-guard.js";
 import { processInstanceId } from "./backend/process-instance.js";
@@ -673,6 +673,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       }
     }
     const hookStatusComparison = deps.readHookStatusComparison?.() ?? undefined;
+    const hookStatusResolution = deps.readHookStatusResolution?.() ?? undefined;
     const hookDecisions = deps.readHookDecisionStats?.() ?? undefined;
     const observability = deps.readObservabilityDiagnostics?.() ?? undefined;
     const diagnostics = buildDiagnostics({
@@ -689,6 +690,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       ...(cliVersions ? { cliVersions } : {}),
       ...(Object.keys(agentBaselines).length > 0 ? { agentBaselines } : {}),
       ...(hookStatusComparison ? { hookStatusComparison } : {}),
+      ...(hookStatusResolution ? { hookStatusResolution } : {}),
       ...(hookDecisions ? { hookDecisions } : {}),
       ...(observability ? { observability } : {}),
       agents,
@@ -697,6 +699,13 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
     if (diagnostics.hookStatusComparison) {
       try {
         deps.log?.(formatHookStatusComparisonSummary(diagnostics.hookStatusComparison));
+      } catch {
+        // Never allow a logger failure to break `mux.diagnostics`.
+      }
+    }
+    if (diagnostics.hookStatusResolution) {
+      try {
+        deps.log?.(formatHookStatusResolutionSummary(diagnostics.hookStatusResolution));
       } catch {
         // Never allow a logger failure to break `mux.diagnostics`.
       }

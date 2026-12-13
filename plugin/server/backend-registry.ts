@@ -1,8 +1,10 @@
 import type { z } from "zod";
+import type { HookStatusResolution } from "../shared/observability.js";
 import type { HookStatusComparison } from "../shared/rpc.js";
 import type { BackendMode, muxSettings } from "../shared/settings.js";
 import type { AgentProbeTable } from "./backend/agent-probes.js";
 import { createCompositeBackend, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
+import { mergeHookStatusResolutionStats } from "./backend/hook-status.js";
 import { BackendError, ClientRetiredError } from "./backend/types.js";
 import { createHerdrCoreClient } from "./herdr-core/client.js";
 import { createRexClient } from "./rex/client.js";
@@ -27,6 +29,7 @@ export type DisposableBackendClient = PaneBackendClient & {
   retireOverviewResources?(): void;
   invalidateSnapshots?(): void;
   getHookStatusComparison?(): HookStatusComparison | null;
+  getHookStatusResolution?(): HookStatusResolution | null;
 };
 
 export interface BackendClientRuntimeOptions {
@@ -70,6 +73,8 @@ export interface BackendRegistry {
   onSettingsChange(listener: () => void): () => void;
   /** Read privacy-safe tmux hook-vs-screen shadow comparison counters from an already-active tmux client without starting one. */
   getHookStatusComparison(): HookStatusComparison | null;
+  /** Read privacy-safe opt-in hook-first status resolution counters across already-active backends without starting any inactive backend. */
+  getHookStatusResolution(): HookStatusResolution | null;
   /** Idempotent shutdown: clears timers, unsubscribes settings, and disposes all active & retired clients. */
   stop(): void;
 }
@@ -583,6 +588,13 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
   const getHookStatusComparison = (): HookStatusComparison | null =>
     activeTmux?.client.getHookStatusComparison?.() ?? null;
 
+  const getHookStatusResolution = (): HookStatusResolution | null =>
+    mergeHookStatusResolutionStats({
+      tmux: activeTmux?.client.getHookStatusResolution?.(),
+      herdrCore: activeHc?.client.getHookStatusResolution?.(),
+      rex: activeRex?.client.getHookStatusResolution?.(),
+    });
+
   return {
     readSettings,
     getHerdrCoreClient,
@@ -593,6 +605,7 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     onInvalidate,
     onSettingsChange,
     getHookStatusComparison,
+    getHookStatusResolution,
     stop,
   };
 }

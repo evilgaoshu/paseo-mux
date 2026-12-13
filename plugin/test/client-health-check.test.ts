@@ -756,4 +756,142 @@ describe("buildHealthCheckReport", () => {
       action: null,
     });
   });
+
+  it("appends hook-status-resolution configuration row when present with tone threshold (>=95% success, <95% warning), non-zero fallback reasons, and per-backend counts, and omits it when absent", () => {
+    const zeroReasons = () => ({
+      noEvents: 0,
+      expired: 0,
+      sessionMismatch: 0,
+      ancestorsMismatch: 0,
+      processStartMismatch: 0,
+      idOrAgentMismatch: 0,
+      parseOrReadError: 0,
+      timeout: 0,
+      missingSessionId: 0,
+      foregroundUnknown: 0,
+      stalePane: 0,
+      remotePane: 0,
+      fallbackBlockedGuard: 0,
+      derivedUnknown: 0,
+    });
+
+    // Absent -> omitted cleanly
+    const absent = buildHealthCheckReport(baseDiagnostics());
+    expect(absent.configuration.map((item) => item.id)).toEqual(["paseo-usage-polling"]);
+
+    // Exact 95% boundary (19/20) -> success tone, non-zero reasons and per-backend counts
+    const boundary95 = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusResolution: {
+          total: 20,
+          hookHit: 19,
+          fallback: 1,
+          fallbackReasons: { ...zeroReasons(), noEvents: 1 },
+          byBackend: {
+            tmux: { hookHit: 10, fallback: 0 },
+            herdrCore: { hookHit: 9, fallback: 1 },
+            rex: { hookHit: 0, fallback: 0 },
+          },
+        },
+      }),
+    );
+    expect(boundary95.configuration).toHaveLength(2);
+    expect(boundary95.configuration[1]).toEqual({
+      id: "hook-status-resolution",
+      label: "Hook-first status",
+      statusLabel: "95% hit (19/20)",
+      tone: "success",
+      detail: "19 hits, 1 fallback · fallbacks: noEvents=1 · backends: tmux=10/10, herdrCore=9/10",
+      action: null,
+    });
+
+    // 999/1000 floors to 99.9% hit (never rounds up to 100%) -> success tone
+    const nearPerfect = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusResolution: {
+          total: 1000,
+          hookHit: 999,
+          fallback: 1,
+          fallbackReasons: { ...zeroReasons(), timeout: 1 },
+        },
+      }),
+    );
+    expect(nearPerfect.configuration[1]).toEqual({
+      id: "hook-status-resolution",
+      label: "Hook-first status",
+      statusLabel: "99.9% hit (999/1000)",
+      tone: "success",
+      detail: "999 hits, 1 fallback · fallbacks: timeout=1",
+      action: null,
+    });
+
+    // 100% hit (10/10) -> success tone, omits "fallbacks:" segment
+    const perfect = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusResolution: {
+          total: 10,
+          hookHit: 10,
+          fallback: 0,
+          fallbackReasons: zeroReasons(),
+          byBackend: {
+            tmux: { hookHit: 6, fallback: 0 },
+            rex: { hookHit: 4, fallback: 0 },
+          },
+        },
+      }),
+    );
+    expect(perfect.configuration[1]).toEqual({
+      id: "hook-status-resolution",
+      label: "Hook-first status",
+      statusLabel: "100% hit (10/10)",
+      tone: "success",
+      detail: "10 hits, 0 fallbacks · backends: tmux=6/6, rex=4/4",
+      action: null,
+    });
+    expect(perfect.configuration[1]?.detail).not.toContain("fallbacks:");
+
+    // Just below 95% (949/1000 -> 94.9%) -> warning tone
+    const below95 = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusResolution: {
+          total: 1000,
+          hookHit: 949,
+          fallback: 51,
+          fallbackReasons: { ...zeroReasons(), expired: 30, remotePane: 21 },
+          byBackend: {
+            tmux: { hookHit: 900, fallback: 30 },
+            herdrCore: { hookHit: 49, fallback: 21 },
+          },
+        },
+      }),
+    );
+    expect(below95.configuration[1]).toEqual({
+      id: "hook-status-resolution",
+      label: "Hook-first status",
+      statusLabel: "94.9% hit (949/1000)",
+      tone: "warning",
+      detail: "949 hits, 51 fallbacks · fallbacks: expired=30, remotePane=21 · backends: tmux=900/930, herdrCore=49/70",
+      action: null,
+    });
+
+    // Singular grammar (1 hit, 1 fallback -> 50% hit (1/2), warning tone)
+    const singular = buildHealthCheckReport(
+      baseDiagnostics({
+        hookStatusResolution: {
+          total: 2,
+          hookHit: 1,
+          fallback: 1,
+          fallbackReasons: { ...zeroReasons(), fallbackBlockedGuard: 1 },
+        },
+      }),
+    );
+    expect(singular.configuration[1]).toEqual({
+      id: "hook-status-resolution",
+      label: "Hook-first status",
+      statusLabel: "50% hit (1/2)",
+      tone: "warning",
+      detail: "1 hit, 1 fallback · fallbacks: fallbackBlockedGuard=1",
+      action: null,
+    });
+  });
 });

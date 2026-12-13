@@ -10,12 +10,22 @@ import {
   type SettingsState,
 } from "../server/backend-registry.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
-import { HOOK_EVENT_TTL_MS } from "../server/backend/hook-events.js";
+import {
+  HOOK_EVENT_MAX_FUTURE_SKEW_MS,
+  HOOK_EVENT_TTL_MS,
+  MAX_HOOK_EVENT_FILE_BYTES,
+  listHookEventFilesDetailed,
+  readValidatedHookEventsDetailed,
+} from "../server/backend/hook-events.js";
 import {
   DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS,
+  emptyHookStatusFallbackReasons,
   listHookEventFilesBounded,
+  listHookEventFilesBoundedDetailed,
   readLocalPaneHookStatus,
+  readLocalPaneHookStatusDetailed,
   resolveHookFirstStatus,
+  resolveHookFirstStatusWithOutcome,
   UNKNOWN_HOOK_STATUS,
 } from "../server/backend/hook-status.js";
 import type { PaneProcessInfo } from "../server/backend/protocol.js";
@@ -398,6 +408,561 @@ describe("server/backend/hook-status.ts", () => {
     });
     expect(errored).toEqual(UNKNOWN_HOOK_STATUS);
   });
+
+  it("listHookEventFilesDetailed and listHookEventFilesBoundedDetailed distinguish ok, ENOENT -> noEvents, non-ENOENT -> parseOrReadError, and timeout", async () => {
+    const populatedDir = join(dir, "list-populated");
+    await writeEventFile(populatedDir, `pane-7-${BASE_NOW_MS - 50}-ev-500-11111111.json`, "{}");
+
+    const okListed = await listHookEventFilesDetailed(populatedDir);
+    expect(okListed).toEqual({
+      ok: true,
+      entries: [`pane-7-${BASE_NOW_MS - 50}-ev-500-11111111.json`],
+    });
+
+    const missingListed = await listHookEventFilesDetailed(join(dir, "does-not-exist"));
+    expect(missingListed).toEqual({ ok: false, reason: "noEvents" });
+
+    // Passing a regular file path triggers ENOTDIR (non-ENOENT I/O error -> parseOrReadError)
+    const fileAsDir = join(dir, "not-a-directory");
+    await writeFile(fileAsDir, "x", { mode: 0o600 });
+    const ioErrListed = await listHookEventFilesDetailed(fileAsDir);
+    expect(ioErrListed).toEqual({ ok: false, reason: "parseOrReadError" });
+
+    // Bounded detailed wrapper preserves ok, noEvents, parseOrReadError, and classifies hangs as timeout
+    expect(await listHookEventFilesBoundedDetailed(populatedDir, 100)).toEqual(okListed);
+    expect(await listHookEventFilesBoundedDetailed(join(dir, "does-not-exist"), 100)).toEqual({
+      ok: false,
+      reason: "noEvents",
+    });
+    expect(await listHookEventFilesBoundedDetailed(fileAsDir, 100)).toEqual({
+      ok: false,
+      reason: "parseOrReadError",
+    });
+    expect(
+      await listHookEventFilesBoundedDetailed(populatedDir, 50, async () => {
+        throw new Error("EACCES");
+      }),
+    ).toEqual({ ok: false, reason: "parseOrReadError" });
+    expect(
+      await listHookEventFilesBoundedDetailed(populatedDir, 50, () => {
+        throw new Error("sync failure");
+      }),
+    ).toEqual({ ok: false, reason: "parseOrReadError" });
+
+    const t0 = Date.now();
+    const timedOut = await listHookEventFilesBoundedDetailed(populatedDir, 25, () => new Promise(() => {}));
+    expect(timedOut).toEqual({ ok: false, reason: "timeout" });
+    expect(Date.now() - t0).toBeLessThan(400);
+  });
+
+  it("readValidatedHookEventsDetailed and readLocalPaneHookStatusDetailed classify every fallback reason accurately", async () => {
+    const startSpy = vi.fn(async () => PROC_START_MS);
+    const baseDetailed = (eventsDir: string) => ({
+      eventsDir,
+      filePrefix: "pane-7",
+      idField: "paneId",
+      expectedId: "%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      livePids: new Set([4000]),
+      agentRootPid: 4000,
+      isLocal: true,
+      readProcessStartTimeMs: startSpy,
+      now: () => BASE_NOW_MS,
+      pruneStaleFiles: false,
+    });
+    const baseLocal = (eventsDir: string) => ({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc: makeClaudeProc("tmux:%7", 4000),
+      eventsDir,
+      readProcessStartTimeMs: startSpy,
+      now: () => BASE_NOW_MS,
+      pruneStaleFiles: false,
+    });
+
+    // 1. noEvents (missing dir, empty dir, other-pane file only)
+    const missingDir = join(dir, "r-missing");
+    expect(await readValidatedHookEventsDetailed(baseDetailed(missingDir))).toEqual({
+      events: [],
+      emptyReason: "noEvents",
+    });
+    expect(await readLocalPaneHookStatusDetailed(baseLocal(missingDir))).toEqual({
+      hook: UNKNOWN_HOOK_STATUS,
+      fallbackReason: "noEvents",
+    });
+    const emptyDir = join(dir, "r-empty");
+    await mkdir(emptyDir, { recursive: true, mode: 0o700 });
+    await writeEventFile(emptyDir, `pane-99-${BASE_NOW_MS - 100}-ev-500-11111111.json`, {
+      v: 1,
+      paneId: "%99",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect(await readValidatedHookEventsDetailed(baseDetailed(emptyDir))).toEqual({
+      events: [],
+      emptyReason: "noEvents",
+    });
+
+    // 2. expired: filename TTL, JSON ts TTL, and future skew
+    const expFilenameDir = join(dir, "r-exp-file");
+    const oldFileTs = BASE_NOW_MS - HOOK_EVENT_TTL_MS - 1_000;
+    await writeEventFile(expFilenameDir, `pane-7-${oldFileTs}-ev-500-11111111.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: oldFileTs,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(expFilenameDir))).emptyReason).toBe("expired");
+    expect((await readLocalPaneHookStatusDetailed(baseLocal(expFilenameDir))).fallbackReason).toBe("expired");
+
+    const expJsonDir = join(dir, "r-exp-json");
+    await writeEventFile(expJsonDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-11111112.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - HOOK_EVENT_TTL_MS - 1_000,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(expJsonDir))).emptyReason).toBe("expired");
+
+    const futureSkewDir = join(dir, "r-future-skew");
+    await writeEventFile(futureSkewDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-11111113.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS + HOOK_EVENT_MAX_FUTURE_SKEW_MS + 1_000,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(futureSkewDir))).emptyReason).toBe("expired");
+
+    // 3. sessionMismatch
+    const sessDir = join(dir, "r-sess");
+    await writeEventFile(sessDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-11111114.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_B,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(sessDir))).emptyReason).toBe("sessionMismatch");
+    expect((await readLocalPaneHookStatusDetailed(baseLocal(sessDir))).fallbackReason).toBe("sessionMismatch");
+
+    // 4. ancestorsMismatch: missing ancestors AND PID mismatch
+    const missingAncDir = join(dir, "r-anc-missing");
+    await writeEventFile(missingAncDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-11111115.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(missingAncDir))).emptyReason).toBe("ancestorsMismatch");
+
+    const wrongAncDir = join(dir, "r-anc-wrong");
+    await writeEventFile(wrongAncDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-11111116.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 9999],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(wrongAncDir))).emptyReason).toBe("ancestorsMismatch");
+    expect((await readLocalPaneHookStatusDetailed(baseLocal(wrongAncDir))).fallbackReason).toBe("ancestorsMismatch");
+
+    // 5. processStartMismatch: ts <= startMs AND startMs === null
+    const startDir = join(dir, "r-start");
+    await writeEventFile(startDir, `pane-7-${PROC_START_MS}-ev-500-11111117.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: PROC_START_MS,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(startDir))).emptyReason).toBe("processStartMismatch");
+    expect((await readLocalPaneHookStatusDetailed(baseLocal(startDir))).fallbackReason).toBe("processStartMismatch");
+
+    const nullStartDir = join(dir, "r-start-null");
+    await writeEventFile(nullStartDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-11111118.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect(
+      (
+        await readValidatedHookEventsDetailed({
+          ...baseDetailed(nullStartDir),
+          readProcessStartTimeMs: async () => null,
+        })
+      ).emptyReason,
+    ).toBe("processStartMismatch");
+
+    // 6. idOrAgentMismatch: paneId mismatch, agent mismatch, unrecognized paneId
+    const idMismatchDir = join(dir, "r-id-mismatch");
+    await writeEventFile(idMismatchDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-11111119.json`, {
+      v: 1,
+      paneId: "%8",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(idMismatchDir))).emptyReason).toBe("idOrAgentMismatch");
+
+    const agentMismatchDir = join(dir, "r-agent-mismatch");
+    await writeEventFile(agentMismatchDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-1111111a.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "codex",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(agentMismatchDir))).emptyReason).toBe("idOrAgentMismatch");
+    expect(
+      (await readLocalPaneHookStatusDetailed({ ...baseLocal(agentMismatchDir), paneId: "invalid-pane" })).fallbackReason,
+    ).toBe("idOrAgentMismatch");
+    expect(
+      (await readLocalPaneHookStatusDetailed({ ...baseLocal(agentMismatchDir), expectedAgent: "" })).fallbackReason,
+    ).toBe("idOrAgentMismatch");
+
+    // 7. parseOrReadError: corrupt JSON, invalid schema (bad v / bad event), oversized file
+    const corruptDir = join(dir, "r-corrupt");
+    await writeEventFile(corruptDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-1111111b.json`, "{corrupt");
+    expect((await readValidatedHookEventsDetailed(baseDetailed(corruptDir))).emptyReason).toBe("parseOrReadError");
+
+    const badSchemaDir = join(dir, "r-bad-schema");
+    await writeEventFile(badSchemaDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-1111111c.json`, {
+      v: 2,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(badSchemaDir))).emptyReason).toBe("parseOrReadError");
+
+    const badEventDir = join(dir, "r-bad-event");
+    await writeEventFile(badEventDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-1111111d.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "NotARealEvent",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    expect((await readValidatedHookEventsDetailed(baseDetailed(badEventDir))).emptyReason).toBe("parseOrReadError");
+
+    const oversizedDir = join(dir, "r-oversized");
+    await writeEventFile(
+      oversizedDir,
+      `pane-7-${BASE_NOW_MS - 100}-ev-500-1111111e.json`,
+      " ".repeat(MAX_HOOK_EVENT_FILE_BYTES + 128),
+    );
+    expect((await readValidatedHookEventsDetailed(baseDetailed(oversizedDir))).emptyReason).toBe("parseOrReadError");
+    expect(
+      (
+        await readLocalPaneHookStatusDetailed({
+          ...baseLocal(oversizedDir),
+          dirListing: { ok: false, reason: "parseOrReadError" },
+        })
+      ).fallbackReason,
+    ).toBe("parseOrReadError");
+
+    // 8. timeout (via read timeout and via dirListing timeout)
+    expect(
+      (
+        await readLocalPaneHookStatusDetailed({
+          ...baseLocal(nullStartDir),
+          readProcessStartTimeMs: () => new Promise<number | null>(() => {}),
+          timeoutMs: 25,
+        })
+      ).fallbackReason,
+    ).toBe("timeout");
+    expect(
+      (
+        await readLocalPaneHookStatusDetailed({
+          ...baseLocal(nullStartDir),
+          dirListing: { ok: false, reason: "timeout" },
+        })
+      ).fallbackReason,
+    ).toBe("timeout");
+
+    // 9. missingSessionId
+    expect(
+      (await readValidatedHookEventsDetailed({ ...baseDetailed(nullStartDir), expectedSessionId: "   " })).emptyReason,
+    ).toBe("missingSessionId");
+    expect(
+      (await readLocalPaneHookStatusDetailed({ ...baseLocal(nullStartDir), expectedSessionId: null })).fallbackReason,
+    ).toBe("missingSessionId");
+
+    // 10. foregroundUnknown
+    expect(
+      (await readValidatedHookEventsDetailed({ ...baseDetailed(nullStartDir), livePids: new Set() })).emptyReason,
+    ).toBe("foregroundUnknown");
+    expect(
+      (
+        await readLocalPaneHookStatusDetailed({
+          ...baseLocal(nullStartDir),
+          proc: { ...makeClaudeProc("tmux:%7", 4000), foreground_unknown: true },
+        })
+      ).fallbackReason,
+    ).toBe("foregroundUnknown");
+    expect(
+      (await readLocalPaneHookStatusDetailed({ ...baseLocal(nullStartDir), proc: null })).fallbackReason,
+    ).toBe("foregroundUnknown");
+
+    // 11. remotePane (never touches local disk or PIDs)
+    const remoteStartSpy = vi.fn(async () => PROC_START_MS);
+    expect(
+      (
+        await readValidatedHookEventsDetailed({
+          ...baseDetailed(nullStartDir),
+          isLocal: false,
+          readProcessStartTimeMs: remoteStartSpy,
+        })
+      ).emptyReason,
+    ).toBe("remotePane");
+    expect(
+      (
+        await readLocalPaneHookStatusDetailed({
+          ...baseLocal(nullStartDir),
+          paneId: "hc:mac/t1",
+          readProcessStartTimeMs: remoteStartSpy,
+        })
+      ).fallbackReason,
+    ).toBe("remotePane");
+    expect(remoteStartSpy).not.toHaveBeenCalled();
+
+    // 12. derivedUnknown (valid subagent-only event yields main status "unknown")
+    const subagentDir = join(dir, "r-subagent");
+    await writeEventFile(subagentDir, `pane-7-${BASE_NOW_MS - 100}-ev-500-1111111f.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      agentId: "subagent-1",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    const subRes = await readLocalPaneHookStatusDetailed(baseLocal(subagentDir));
+    expect(subRes.hook.status).toBe("unknown");
+    expect(subRes.hook.hasData).toBe(false);
+    expect(subRes.fallbackReason).toBe("derivedUnknown");
+  });
+
+  it("readValidatedHookEventsDetailed breaks multi-candidate rejection ties by newest fileTs, then furthest validation stage", async () => {
+    const baseOpts = (eventsDir: string) => ({
+      eventsDir,
+      filePrefix: "pane-7",
+      idField: "paneId",
+      expectedId: "%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      livePids: new Set([4000]),
+      agentRootPid: 4000,
+      isLocal: true,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => BASE_NOW_MS,
+      pruneStaleFiles: false,
+    });
+
+    // Newer fileTs wins even when older file reached a deeper validation stage (processStartMismatch vs parseOrReadError)
+    const newerWinsDir = join(dir, "tie-newer");
+    await writeEventFile(newerWinsDir, `pane-7-${PROC_START_MS}-ev-500-aaaa0001.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: PROC_START_MS,
+      pid: 500,
+      ancestors: [500, 4000],
+    });
+    await writeEventFile(newerWinsDir, `pane-7-${BASE_NOW_MS - 100}-ev-501-aaaa0002.json`, "{corrupt");
+    expect((await readValidatedHookEventsDetailed(baseOpts(newerWinsDir))).emptyReason).toBe("parseOrReadError");
+
+    // Equal fileTs picks the furthest validation stage regardless of order:
+    // parseOrReadError (1) < idOrAgentMismatch (2) < sessionMismatch (3) < expired (4) < ancestorsMismatch (5) < processStartMismatch (6)
+    const equalTsDir = join(dir, "tie-stage");
+    const ts = BASE_NOW_MS - 100;
+    const fParse = `pane-7-${ts}-ev-500-00000001.json`;
+    const fId = `pane-7-${ts}-ev-501-00000002.json`;
+    const fSession = `pane-7-${ts}-ev-502-00000003.json`;
+    const fAncestors = `pane-7-${ts}-ev-503-00000004.json`;
+    const fStart = `pane-7-${ts}-ev-504-00000005.json`;
+
+    await writeEventFile(equalTsDir, fParse, "{bad");
+    await writeEventFile(equalTsDir, fId, {
+      v: 1,
+      paneId: "%9",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts,
+      pid: 501,
+      ancestors: [501, 4000],
+    });
+    await writeEventFile(equalTsDir, fSession, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_B,
+      ts,
+      pid: 502,
+      ancestors: [502, 4000],
+    });
+    await writeEventFile(equalTsDir, fAncestors, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts,
+      pid: 503,
+      ancestors: [503, 9999],
+    });
+    await writeEventFile(equalTsDir, fStart, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: PROC_START_MS,
+      pid: 504,
+      ancestors: [504, 4000],
+    });
+
+    // Forward & reverse listing order both select processStartMismatch (stage 6)
+    expect(
+      (await readValidatedHookEventsDetailed({ ...baseOpts(equalTsDir), dirEntries: [fParse, fId, fSession, fAncestors, fStart] }))
+        .emptyReason,
+    ).toBe("processStartMismatch");
+    expect(
+      (await readValidatedHookEventsDetailed({ ...baseOpts(equalTsDir), dirEntries: [fStart, fAncestors, fSession, fId, fParse] }))
+        .emptyReason,
+    ).toBe("processStartMismatch");
+    // Without fStart, ancestorsMismatch (stage 5) beats sessionMismatch (3), idOrAgentMismatch (2), parseOrReadError (1)
+    expect(
+      (await readValidatedHookEventsDetailed({ ...baseOpts(equalTsDir), dirEntries: [fParse, fId, fSession, fAncestors] }))
+        .emptyReason,
+    ).toBe("ancestorsMismatch");
+    // Without fAncestors, sessionMismatch (3) beats idOrAgentMismatch (2) and parseOrReadError (1)
+    expect(
+      (await readValidatedHookEventsDetailed({ ...baseOpts(equalTsDir), dirEntries: [fSession, fId, fParse] })).emptyReason,
+    ).toBe("sessionMismatch");
+  });
+
+  it("resolveHookFirstStatusWithOutcome classifies fallbackBlockedGuard, blocked hook hit, and preserved fallback reasons", () => {
+    const hookIdle = {
+      hook: { status: "idle" as const, latestEvent: "Stop" as const, latestEventTs: BASE_NOW_MS, hasData: true, activePermission: null },
+      fallbackReason: null,
+    };
+    const hookWorking = {
+      hook: { status: "working" as const, latestEvent: "UserPromptSubmit" as const, latestEventTs: BASE_NOW_MS, hasData: true, activePermission: null },
+      fallbackReason: null,
+    };
+    const hookBlocked = {
+      hook: { status: "blocked" as const, latestEvent: "PermissionRequest" as const, latestEventTs: BASE_NOW_MS, hasData: true, activePermission: null },
+      fallbackReason: null,
+    };
+
+    // Fallback blocked + hook idle/working -> fallbackBlockedGuard
+    expect(resolveHookFirstStatusWithOutcome("blocked", hookIdle)).toEqual({
+      status: "blocked",
+      source: "fallback",
+      fallbackReason: "fallbackBlockedGuard",
+    });
+    expect(resolveHookFirstStatusWithOutcome("blocked", hookWorking)).toEqual({
+      status: "blocked",
+      source: "fallback",
+      fallbackReason: "fallbackBlockedGuard",
+    });
+
+    // Fallback blocked + hook ALSO blocked -> hook hit
+    expect(resolveHookFirstStatusWithOutcome("blocked", hookBlocked)).toEqual({
+      status: "blocked",
+      source: "hook",
+      fallbackReason: null,
+    });
+
+    // Fallback blocked + hook unavailable -> preserves exact fallbackReason
+    expect(
+      resolveHookFirstStatusWithOutcome("blocked", { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "expired" }),
+    ).toEqual({
+      status: "blocked",
+      source: "fallback",
+      fallbackReason: "expired",
+    });
+    expect(
+      resolveHookFirstStatusWithOutcome("blocked", { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "noEvents" }),
+    ).toEqual({
+      status: "blocked",
+      source: "fallback",
+      fallbackReason: "noEvents",
+    });
+    expect(resolveHookFirstStatusWithOutcome("blocked", undefined)).toEqual({
+      status: "blocked",
+      source: "fallback",
+      fallbackReason: "noEvents",
+    });
+
+    // Non-blocked fallback: hook hit vs preserved fallback reason
+    expect(resolveHookFirstStatusWithOutcome("idle", hookWorking)).toEqual({
+      status: "working",
+      source: "hook",
+      fallbackReason: null,
+    });
+    expect(
+      resolveHookFirstStatusWithOutcome("working", { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "timeout" }),
+    ).toEqual({
+      status: "working",
+      source: "fallback",
+      fallbackReason: "timeout",
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -504,6 +1069,7 @@ describe("tmux hook-first status (Phase 2b)", () => {
     expect(got.agent.agent_status).toBe("idle");
     const paneOnly = await h.client.agentList({}, "tmux:%7", true);
     expect(paneOnly.agents[0]?.agent_status).toBe("idle");
+    expect(h.client.getHookStatusResolution()).toBeNull();
   });
 
   it("overrides screen status across snapshotState/agentGet/getPaneAgent, advances monotonic seqs, and preserves accurate shadow comparison when preferHookStatus is true", async () => {
@@ -813,6 +1379,477 @@ describe("tmux hook-first status (Phase 2b)", () => {
     expect(guarded).toMatchObject({ type: "rejected", code: "screen_changed" });
     expect(h.sendCalls).toHaveLength(0);
   });
+
+  it("records hookHit and every fallbackReason (including fallbackBlockedGuard and stalePane) in tmux getHookStatusResolution() only when preferHookStatus is true", async () => {
+    // 1. Flag off -> null (0 counts)
+    const off = makeTmuxHarness({ preferHookStatus: false });
+    await off.client.snapshotState({}, true);
+    expect(off.client.getHookStatusResolution()).toBeNull();
+
+    // 2. Flag on -> hookHit + fallbackBlockedGuard + stalePane (preservedUnknown)
+    const h = makeTmuxHarness({ preferHookStatus: true });
+    await writeTmuxSessionHook(
+      { paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4200 },
+      { stateDir: h.stateDir },
+    );
+    await writeEventFile(h.eventsDir, `pane-7-${BASE_NOW_MS - 100}-ev-600-f1110001.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 600,
+      ancestors: [600, 4200],
+    });
+    // Poll 1: screen idle + valid hook Stop -> hookHit
+    await h.client.snapshotState({}, true);
+    // Poll 2: screen blocked + valid hook Stop -> fallbackBlockedGuard
+    h.setScreen("Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n");
+    await h.client.snapshotState({}, true);
+    // Poll 3: transient foreground_unknown with non-shell non-agent wrapper ("node") -> preservedUnknown -> stalePane
+    h.setPaneCommand("node");
+    h.setProc({
+      pane_id: "tmux:%7",
+      shell_pid: 100,
+      foreground_process_group_id: null,
+      tty: "/dev/ttys001",
+      foreground_processes: [],
+      foreground_unknown: true,
+      foreground_command_hint: "node",
+    });
+    await h.client.snapshotState({}, true);
+
+    expect(h.client.getHookStatusResolution()).toEqual({
+      total: 3,
+      hookHit: 1,
+      fallback: 2,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        fallbackBlockedGuard: 1,
+        stalePane: 1,
+      },
+    });
+
+    // 3. Each disk/validation fallback reason recorded distinctly
+    const reasonCases: Array<{
+      reason:
+        | "noEvents"
+        | "expired"
+        | "sessionMismatch"
+        | "ancestorsMismatch"
+        | "processStartMismatch"
+        | "parseOrReadError"
+        | "timeout";
+      setup: (evDir: string) => Promise<void>;
+      readStart?: (pid: number) => Promise<number | null>;
+      timeoutMs?: number;
+    }> = [
+      { reason: "noEvents", setup: async () => {} },
+      {
+        reason: "expired",
+        setup: async (evDir) => {
+          const oldTs = BASE_NOW_MS - HOOK_EVENT_TTL_MS - 2_000;
+          await writeEventFile(evDir, `pane-7-${oldTs}-ev-600-f2220001.json`, {
+            v: 1,
+            paneId: "%7",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: oldTs,
+            pid: 600,
+            ancestors: [600, 4200],
+          });
+        },
+      },
+      {
+        reason: "sessionMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `pane-7-${BASE_NOW_MS - 100}-ev-600-f2220002.json`, {
+            v: 1,
+            paneId: "%7",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_B,
+            ts: BASE_NOW_MS - 100,
+            pid: 600,
+            ancestors: [600, 4200],
+          });
+        },
+      },
+      {
+        reason: "ancestorsMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `pane-7-${BASE_NOW_MS - 100}-ev-600-f2220003.json`, {
+            v: 1,
+            paneId: "%7",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: BASE_NOW_MS - 100,
+            pid: 600,
+            ancestors: [600, 9999],
+          });
+        },
+      },
+      {
+        reason: "processStartMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `pane-7-${PROC_START_MS}-ev-600-f2220004.json`, {
+            v: 1,
+            paneId: "%7",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: PROC_START_MS,
+            pid: 600,
+            ancestors: [600, 4200],
+          });
+        },
+      },
+      {
+        reason: "parseOrReadError",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `pane-7-${BASE_NOW_MS - 100}-ev-600-f2220005.json`, "{corrupt");
+        },
+      },
+      {
+        reason: "timeout",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `pane-7-${BASE_NOW_MS - 100}-ev-600-f2220006.json`, {
+            v: 1,
+            paneId: "%7",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: BASE_NOW_MS - 100,
+            pid: 600,
+            ancestors: [600, 4200],
+          });
+        },
+        readStart: () => new Promise<number | null>(() => {}),
+        timeoutMs: 25,
+      },
+    ];
+
+    for (const tc of reasonCases) {
+      const subDir = await mkdtemp(join(dir, `tmux-res-${tc.reason}-`));
+      const stateDir = join(subDir, "sessions");
+      const eventsDir = join(subDir, "events");
+      await writeTmuxSessionHook(
+        { paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4200 },
+        { stateDir },
+      );
+      await tc.setup(eventsDir);
+      const client = createTmuxClient({
+        execTmux: async (args) => {
+          if (args[0] === "list-panes") {
+            return {
+              stdout:
+                ["%7", "$1", "dev", "@1", "code", "0", "1", "/work", "100", "/dev/ttys001", "claude", "0", "0", "0", "120", "40", "claude-dev"].join(
+                  TMUX_FIELD_SEP,
+                ) + "\n",
+              stderr: "",
+            };
+          }
+          return { stdout: "⠋ Working...\nesc to interrupt\n", stderr: "" };
+        },
+        inspectProcess: async () => makeClaudeProc("tmux:%7", 4200),
+        hookStore: { stateDir, eventsDir, home: subDir, env: {} },
+        readProcessStartTimeMs: tc.readStart ?? (async () => PROC_START_MS),
+        preferHookStatus: true,
+        hookStatusTimeoutMs: tc.timeoutMs,
+        snapshotCacheTtlMs: 0,
+        now: () => BASE_NOW_MS,
+      });
+      try {
+        await client.snapshotState({}, true);
+        expect(client.getHookStatusResolution(), `tmux reason: ${tc.reason}`).toEqual({
+          total: 1,
+          hookHit: 0,
+          fallback: 1,
+          fallbackReasons: {
+            ...emptyHookStatusFallbackReasons(),
+            [tc.reason]: 1,
+          },
+        });
+      } finally {
+        client.dispose();
+      }
+    }
+  });
+
+  it("tmux/detect.ts regression: capture-pane failure after hook-blocked unlatches to hook working/idle, while screen-blocked still holds blocked", async () => {
+    // Part A: Poll 1 screen is idle, hook is PermissionRequest -> blocked.
+    // Poll 2 & 3: capture-pane fails (screenText === null), hook moves to PostToolUse (working) then Stop (idle).
+    // Effective status MUST unlatch to working/idle and record hookHit (NOT fallbackBlockedGuard).
+    let clock = BASE_NOW_MS;
+    const stateDirA = join(dir, "detect-a-sessions");
+    const eventsDirA = join(dir, "detect-a-events");
+    let failCaptureA = false;
+    await writeTmuxSessionHook(
+      { paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4200 },
+      { stateDir: stateDirA },
+    );
+    await writeEventFile(eventsDirA, `pane-7-${clock - 200}-perm-600-d1110001.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "PermissionRequest",
+      sessionId: SESSION_A,
+      ts: clock - 200,
+      pid: 600,
+      ancestors: [600, 4200],
+      toolName: "Bash",
+    });
+
+    const clientA = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout:
+              ["%7", "$1", "dev", "@1", "code", "0", "1", "/work", "100", "/dev/ttys001", "claude", "0", "0", "0", "120", "40", "claude-dev"].join(
+                TMUX_FIELD_SEP,
+              ) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") {
+          if (failCaptureA) throw new Error("transient capture-pane failure");
+          return { stdout: "❯ \n? for shortcuts\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async () => makeClaudeProc("tmux:%7", 4200),
+      hookStore: { stateDir: stateDirA, eventsDir: eventsDirA, home: dir, env: {} },
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      preferHookStatus: true,
+      snapshotCacheTtlMs: 0,
+      now: () => clock,
+    });
+    cleanups.push(() => clientA.dispose());
+
+    const snap1 = await clientA.snapshotState({}, true);
+    expect(snap1.agents[0]?.agent_status).toBe("blocked");
+
+    // Poll 2: capture-pane fails + hook moves to PostToolUse -> working
+    failCaptureA = true;
+    clock += 500;
+    await writeEventFile(eventsDirA, `pane-7-${clock - 50}-ev-601-d1110002.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "PostToolUse",
+      sessionId: SESSION_A,
+      ts: clock - 50,
+      pid: 601,
+      ancestors: [601, 4200],
+      toolName: "Bash",
+    });
+    const snap2 = await clientA.snapshotState({}, true);
+    expect(snap2.agents[0]?.agent_status).toBe("working");
+
+    // Poll 3: capture-pane still fails + hook moves to Stop -> idle
+    clock += 500;
+    await writeEventFile(eventsDirA, `pane-7-${clock - 50}-ev-602-d1110003.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: clock - 50,
+      pid: 602,
+      ancestors: [602, 4200],
+    });
+    const snap3 = await clientA.snapshotState({}, true);
+    expect(snap3.agents[0]?.agent_status).toBe("idle");
+    expect(clientA.getHookStatusResolution()).toEqual({
+      total: 3,
+      hookHit: 3,
+      fallback: 0,
+      fallbackReasons: emptyHookStatusFallbackReasons(),
+    });
+
+    // Part B: Poll 1 screen itself WAS blocked (approval dialog visible), hook says idle -> blocked (fallbackBlockedGuard).
+    // Poll 2: capture-pane fails while hook says idle -> safety invariant MUST still hold blocked via prev.screenStatus!
+    const stateDirB = join(dir, "detect-b-sessions");
+    const eventsDirB = join(dir, "detect-b-events");
+    let failCaptureB = false;
+    await writeTmuxSessionHook(
+      { paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4200 },
+      { stateDir: stateDirB },
+    );
+    await writeEventFile(eventsDirB, `pane-7-${BASE_NOW_MS - 100}-ev-603-d2220001.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 603,
+      ancestors: [603, 4200],
+    });
+
+    const clientB = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout:
+              ["%7", "$1", "dev", "@1", "code", "0", "1", "/work", "100", "/dev/ttys001", "claude", "0", "0", "0", "120", "40", "claude-dev"].join(
+                TMUX_FIELD_SEP,
+              ) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") {
+          if (failCaptureB) throw new Error("transient capture-pane failure");
+          return { stdout: "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async () => makeClaudeProc("tmux:%7", 4200),
+      hookStore: { stateDir: stateDirB, eventsDir: eventsDirB, home: dir, env: {} },
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      preferHookStatus: true,
+      snapshotCacheTtlMs: 0,
+      now: () => BASE_NOW_MS,
+    });
+    cleanups.push(() => clientB.dispose());
+
+    const b1 = await clientB.snapshotState({}, true);
+    expect(b1.agents[0]?.agent_status).toBe("blocked");
+    failCaptureB = true;
+    const b2 = await clientB.snapshotState({}, true);
+    expect(b2.agents[0]?.agent_status).toBe("blocked");
+    expect(clientB.getHookStatusResolution()).toEqual({
+      total: 2,
+      hookHit: 0,
+      fallback: 2,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        fallbackBlockedGuard: 2,
+      },
+    });
+
+    // Case C: Double read failure (`capture-pane` fails AND hook times out) after hook-`blocked` on an idle screen
+    // MUST preserve `blocked` (never downgrade to stale `prev.screenStatus === "idle"` or advance `completion_seq`),
+    // while accurately attributing the fallback reason to `timeout`.
+    const stateDirC = join(dir, "tmux-latch-c-state");
+    const eventsDirC = join(dir, "tmux-latch-c-events");
+    await writeTmuxSessionHook(
+      { paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4200 },
+      { stateDir: stateDirC },
+    );
+    await writeEventFile(eventsDirC, `pane-7-${BASE_NOW_MS - 300}-perm-612-eeee0003.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "PermissionRequest",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 300,
+      pid: 612,
+      ancestors: [612, 4200],
+      toolName: "Bash",
+    });
+
+    const listPanesRowC =
+      ["%7", "$1", "dev", "@1", "code", "0", "1", "/work", "100", "/dev/ttys001", "claude", "0", "0", "0", "120", "40", "claude-dev"].join(
+        TMUX_FIELD_SEP,
+      ) + "\n";
+
+    let failCaptureC = false;
+    let hangStartTimeC = false;
+    const clientC = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return { stdout: listPanesRowC, stderr: "" };
+        }
+        if (args[0] === "capture-pane") {
+          if (failCaptureC) throw new Error("transient capture-pane failure");
+          return { stdout: "❯ \n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async () => makeClaudeProc("tmux:%7", 4200),
+      hookStore: { stateDir: stateDirC, eventsDir: eventsDirC, home: dir, env: {} },
+      readProcessStartTimeMs: async () => (hangStartTimeC ? new Promise<number | null>(() => {}) : PROC_START_MS),
+      preferHookStatus: true,
+      hookStatusTimeoutMs: 25,
+      snapshotCacheTtlMs: 0,
+      now: () => BASE_NOW_MS,
+    });
+    cleanups.push(() => clientC.dispose());
+
+    const c1 = await clientC.snapshotState({}, true);
+    expect(c1.agents[0]?.agent_status).toBe("blocked");
+    expect(c1.agents[0]?.completion_seq).toBeNull();
+    failCaptureC = true;
+    hangStartTimeC = true;
+    const c2 = await clientC.snapshotState({}, true);
+    expect(c2.agents[0]?.agent_status).toBe("blocked");
+    expect(c2.agents[0]?.completion_seq).toBeNull();
+    expect(clientC.getHookStatusResolution()).toEqual({
+      total: 2,
+      hookHit: 1,
+      fallback: 1,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        timeout: 1,
+      },
+    });
+
+    // Case D: `preferHookStatus: false`, `markPromptSubmitted()` followed by transient `capture-pane` failure
+    // MUST preserve `working` and NOT flip back to stale `prev.screenStatus === "idle"` or advance `completion_seq`.
+    let failCaptureD = false;
+    const clientD = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return { stdout: listPanesRowC, stderr: "" };
+        }
+        if (args[0] === "capture-pane") {
+          if (failCaptureD) throw new Error("transient capture-pane failure");
+          return { stdout: "❯ \n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async () => makeClaudeProc("tmux:%7", 4200),
+      preferHookStatus: false,
+      snapshotCacheTtlMs: 0,
+      now: () => BASE_NOW_MS,
+    });
+    cleanups.push(() => clientD.dispose());
+
+    const d1 = await clientD.snapshotState({}, true);
+    expect(d1.agents[0]?.agent_status).toBe("idle");
+    await clientD.agentPrompt({ target: "tmux:%7", text: "hi", expectedPid: 4200 });
+    failCaptureD = true;
+    const d2 = await clientD.snapshotState({}, true);
+    expect(d2.agents[0]?.agent_status).toBe("working");
+    expect(d2.agents[0]?.completion_seq).toBeNull();
+    expect(clientD.getHookStatusResolution()).toBeNull();
+  });
+
+  it("classifies foreground_unknown with null sessionId consistently as foregroundUnknown", async () => {
+    const res = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: null,
+      proc: {
+        pane_id: "tmux:%7",
+        shell_pid: 100,
+        foreground_process_group_id: null,
+        foreground_unknown: true,
+        foreground_processes: [],
+      },
+      eventsDir: join(dir, "tmux-fg-unknown-events"),
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => BASE_NOW_MS,
+    });
+    expect(res).toEqual({
+      hook: UNKNOWN_HOOK_STATUS,
+      fallbackReason: "foregroundUnknown",
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -919,6 +1956,7 @@ describe("herdr-core hook-first status (Phase 2b)", () => {
       state_change_seq: 0,
       completion_seq: null,
     });
+    expect(h.client.getHookStatusResolution()).toBeNull();
   });
 
   it("applies hook-first status, advances monotonic state_change_seq/completion_seq, and fires observer status events when preferHookStatus is true", async () => {
@@ -1290,6 +2328,197 @@ describe("herdr-core hook-first status (Phase 2b)", () => {
     expect(guarded).toMatchObject({ type: "rejected", code: "screen_changed" });
     expect(writeCalls()).toHaveLength(0);
   });
+
+  it("records hookHit, local fallbackReasons (including foregroundUnknown and fallbackBlockedGuard), and remotePane (0 local PID lookups) in herdr-core getHookStatusResolution()", async () => {
+    // 1. Remote terminal -> remotePane with ZERO local PID/start-time lookups
+    const remoteStartSpy = vi.fn(async () => PROC_START_MS);
+    const remoteH = await makeHcHarness({ preferHookStatus: true, readProcessStartTimeMs: remoteStartSpy });
+    remoteH.fake.on("terminal.list", () => ({
+      terminals: [
+        {
+          address: "mac/t1",
+          pid: 100,
+          cwd: "/work",
+          state: "running",
+          title: "claude",
+          turn: 1,
+          status: { state: "working" },
+          foreground: { pid: 5200, name: "claude", argv: ["claude", "--resume", SESSION_A], cwd: "/work" },
+        },
+      ],
+    }));
+    await remoteH.client.agentList();
+    expect(remoteStartSpy).not.toHaveBeenCalled();
+    expect(remoteH.client.getHookStatusResolution()).toEqual({
+      total: 1,
+      hookHit: 0,
+      fallback: 1,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        remotePane: 1,
+      },
+    });
+
+    // 2. Local terminal: hookHit + fallbackBlockedGuard + foregroundUnknown
+    const localH = await makeHcHarness({ preferHookStatus: true });
+    await writeHcSessionHook(
+      { address: "t1", agent: "claude", kind: "id", value: SESSION_A, pid: 5200 },
+      { hookStateDir: localH.hookStateDir },
+    );
+    await writeEventFile(localH.hookEventsDir, `addr-t1-${BASE_NOW_MS - 100}-ev-700-c1110001.json`, {
+      v: 1,
+      address: "t1",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 700,
+      ancestors: [700, 5200],
+    });
+    // Poll 1: fallback idle + hook Stop -> hookHit
+    await localH.client.agentList();
+    // Poll 2: fallback blocked + hook Stop -> fallbackBlockedGuard
+    localH.setLocalTerm({ status: { state: "blocked" } });
+    await localH.client.agentList();
+    // Poll 3: foreground absent with app hint "claude" -> foreground_unknown -> foregroundUnknown
+    localH.setLocalTerm({ status: { app: "claude", state: "working" }, foreground: undefined });
+    await localH.client.agentList();
+
+    expect(localH.client.getHookStatusResolution()).toEqual({
+      total: 3,
+      hookHit: 1,
+      fallback: 2,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        fallbackBlockedGuard: 1,
+        foregroundUnknown: 1,
+      },
+    });
+
+    // 3. Local validation/read fallback reasons: noEvents, expired, sessionMismatch, ancestorsMismatch, processStartMismatch, parseOrReadError, timeout
+    const hcFallbackCases: Array<{
+      reason:
+        | "noEvents"
+        | "expired"
+        | "sessionMismatch"
+        | "ancestorsMismatch"
+        | "processStartMismatch"
+        | "parseOrReadError"
+        | "timeout";
+      setup: (evDir: string) => Promise<void>;
+      readStart?: (pid: number) => Promise<number | null>;
+      timeoutMs?: number;
+    }> = [
+      { reason: "noEvents", setup: async () => {} },
+      {
+        reason: "expired",
+        setup: async (evDir) => {
+          const oldTs = BASE_NOW_MS - HOOK_EVENT_TTL_MS - 2_000;
+          await writeEventFile(evDir, `addr-t1-${oldTs}-ev-700-c2220001.json`, {
+            v: 1,
+            address: "t1",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: oldTs,
+            pid: 700,
+            ancestors: [700, 5200],
+          });
+        },
+      },
+      {
+        reason: "sessionMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `addr-t1-${BASE_NOW_MS - 100}-ev-700-c2220002.json`, {
+            v: 1,
+            address: "t1",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_B,
+            ts: BASE_NOW_MS - 100,
+            pid: 700,
+            ancestors: [700, 5200],
+          });
+        },
+      },
+      {
+        reason: "ancestorsMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `addr-t1-${BASE_NOW_MS - 100}-ev-700-c2220003.json`, {
+            v: 1,
+            address: "t1",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: BASE_NOW_MS - 100,
+            pid: 700,
+            ancestors: [700, 8888],
+          });
+        },
+      },
+      {
+        reason: "processStartMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `addr-t1-${PROC_START_MS}-ev-700-c2220004.json`, {
+            v: 1,
+            address: "t1",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: PROC_START_MS,
+            pid: 700,
+            ancestors: [700, 5200],
+          });
+        },
+      },
+      {
+        reason: "parseOrReadError",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `addr-t1-${BASE_NOW_MS - 100}-ev-700-c2220005.json`, "{bad");
+        },
+      },
+      {
+        reason: "timeout",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `addr-t1-${BASE_NOW_MS - 100}-ev-700-c2220006.json`, {
+            v: 1,
+            address: "t1",
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: BASE_NOW_MS - 100,
+            pid: 700,
+            ancestors: [700, 5200],
+          });
+        },
+        readStart: () => new Promise<number | null>(() => {}),
+        timeoutMs: 25,
+      },
+    ];
+
+    for (const tc of hcFallbackCases) {
+      const h = await makeHcHarness({
+        preferHookStatus: true,
+        readProcessStartTimeMs: tc.readStart,
+        hookStatusTimeoutMs: tc.timeoutMs,
+      });
+      await writeHcSessionHook(
+        { address: "t1", agent: "claude", kind: "id", value: SESSION_A, pid: 5200 },
+        { hookStateDir: h.hookStateDir },
+      );
+      await tc.setup(h.hookEventsDir);
+      await h.client.agentList();
+      expect(h.client.getHookStatusResolution(), `herdr-core reason: ${tc.reason}`).toEqual({
+        total: 1,
+        hookHit: 0,
+        fallback: 1,
+        fallbackReasons: {
+          ...emptyHookStatusFallbackReasons(),
+          [tc.reason]: 1,
+        },
+      });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1465,6 +2694,7 @@ describe("rex hook-first status (Phase 2b)", () => {
 
     const snap = await h.client.snapshotState({}, true);
     expect(snap.agents[0]).toMatchObject({ agent_status: "idle", interactive_ready: true });
+    expect(h.client.getHookStatusResolution()).toBeNull();
   });
 
   it("applies hook-first status across snapshotState, agentGet, applyRexBlockEvent, and refreshRexBlockState with monotonic seqs", async () => {
@@ -1776,6 +3006,237 @@ describe("rex hook-first status (Phase 2b)", () => {
     expect(guarded).toMatchObject({ type: "rejected", code: "screen_changed" });
     expect(h.writeCalls).toHaveLength(0);
   });
+
+  it("records hookHit, local fallbackReasons, remotePane (0 local PID lookups), and stalePane in rex getHookStatusResolution()", async () => {
+    // 1. Remote host block -> remotePane with ZERO local PID lookups
+    const remoteStartSpy = vi.fn(async () => PROC_START_MS);
+    const remoteH = makeRexHarness({
+      preferHookStatus: true,
+      includeRemoteHosts: true,
+      readProcessStartTimeMs: remoteStartSpy,
+    });
+    remoteH.setRemoteHost("mac");
+    await remoteH.client.agentGet(`rex:mac/${BLOCK_ID}`);
+    expect(remoteStartSpy).not.toHaveBeenCalled();
+    expect(remoteH.client.getHookStatusResolution()).toEqual({
+      total: 1,
+      hookHit: 0,
+      fallback: 1,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        remotePane: 1,
+      },
+    });
+
+    // 2. Local block: hookHit + fallbackBlockedGuard + stalePane (preserved on transient process failure)
+    let failLocalProcess = false;
+    const staleStateDir = join(dir, "rex-stale-sessions");
+    const staleEventsDir = join(dir, "rex-stale-events");
+    await writeRexSessionHook(
+      { blockId: BLOCK_ID, agent: "claude", kind: "id", value: SESSION_A, pid: 6200 },
+      { hookStateDir: staleStateDir },
+    );
+    await writeEventFile(staleEventsDir, `block-${BLOCK_UUID}-${BASE_NOW_MS - 100}-ev-800-e1110001.json`, {
+      v: 1,
+      blockId: BLOCK_ID,
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 800,
+      ancestors: [800, 6200],
+    });
+
+    let localState = "idle";
+    const staleClient = createRexClient({
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : [...args];
+        if (rest[0] === "ls") return { stdout: JSON.stringify([{ id: SESSION_ID, name: "work" }]), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify([
+              { id: WINDOW_ID, name: "main", focused: true, layers: [{ blocks: [{ id: BLOCK_ID, label: "claude-rex", focused: true }] }] },
+            ]),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[6];
+          if (method === "process") {
+            if (failLocalProcess) throw new Error("transient rex process failure");
+            return {
+              stdout: JSON.stringify({ shell: { pid: 100, name: "zsh" }, foreground: { pid: 6200, name: "claude", argv: ["claude"] }, tty: "/dev/ttys003" }),
+              stderr: "",
+            };
+          }
+          if (method === "pwd") return { stdout: JSON.stringify({ pwd: "/work" }), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+          if (method === "program_status") {
+            return { stdout: JSON.stringify({ records: [{ id: "1", app: "claude", state: localState }] }), stderr: "" };
+          }
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+      hookStateDir: staleStateDir,
+      hookEventsDir: staleEventsDir,
+      home: dir,
+      env: {},
+      includeRemoteHosts: false,
+      localCacheTtlMs: 0,
+      readProcArgv: async () => ["claude"],
+      readProcTty: async () => "/dev/ttys003",
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      preferHookStatus: true,
+      now: () => BASE_NOW_MS,
+    });
+    cleanups.push(() => staleClient.dispose());
+
+    // Poll 1 (non-live): fresh local block with hook Stop -> hookHit
+    await staleClient.snapshotState({}, false);
+    // Poll 2 (non-live): program_status blocked + hook Stop -> fallbackBlockedGuard
+    localState = "blocked";
+    await staleClient.snapshotState({}, false);
+    // Poll 3 (non-live): transient process failure preserves previous block as stale -> stalePane
+    failLocalProcess = true;
+    const staleSnap = await staleClient.snapshotState({}, false);
+    expect(staleSnap.agents[0]?.stale).toBe(true);
+
+    expect(staleClient.getHookStatusResolution()).toEqual({
+      total: 3,
+      hookHit: 1,
+      fallback: 2,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        fallbackBlockedGuard: 1,
+        stalePane: 1,
+      },
+    });
+
+    // 3. Local validation/read fallback reasons: noEvents, expired, sessionMismatch, ancestorsMismatch, processStartMismatch, parseOrReadError, timeout
+    const rexFallbackCases: Array<{
+      reason:
+        | "noEvents"
+        | "expired"
+        | "sessionMismatch"
+        | "ancestorsMismatch"
+        | "processStartMismatch"
+        | "parseOrReadError"
+        | "timeout";
+      setup: (evDir: string) => Promise<void>;
+      readStart?: (pid: number) => Promise<number | null>;
+      timeoutMs?: number;
+    }> = [
+      { reason: "noEvents", setup: async () => {} },
+      {
+        reason: "expired",
+        setup: async (evDir) => {
+          const oldTs = BASE_NOW_MS - HOOK_EVENT_TTL_MS - 1_000;
+          await writeEventFile(evDir, `block-${BLOCK_UUID}-${oldTs}-ev-800-e2220001.json`, {
+            v: 1,
+            blockId: BLOCK_ID,
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: oldTs,
+            pid: 800,
+            ancestors: [800, 6200],
+          });
+        },
+      },
+      {
+        reason: "sessionMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `block-${BLOCK_UUID}-${BASE_NOW_MS - 100}-ev-800-e2220002.json`, {
+            v: 1,
+            blockId: BLOCK_ID,
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_B,
+            ts: BASE_NOW_MS - 100,
+            pid: 800,
+            ancestors: [800, 6200],
+          });
+        },
+      },
+      {
+        reason: "ancestorsMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `block-${BLOCK_UUID}-${BASE_NOW_MS - 100}-ev-800-e2220003.json`, {
+            v: 1,
+            blockId: BLOCK_ID,
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: BASE_NOW_MS - 100,
+            pid: 800,
+            ancestors: [800, 7777],
+          });
+        },
+      },
+      {
+        reason: "processStartMismatch",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `block-${BLOCK_UUID}-${PROC_START_MS}-ev-800-e2220004.json`, {
+            v: 1,
+            blockId: BLOCK_ID,
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: PROC_START_MS,
+            pid: 800,
+            ancestors: [800, 6200],
+          });
+        },
+      },
+      {
+        reason: "parseOrReadError",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `block-${BLOCK_UUID}-${BASE_NOW_MS - 100}-ev-800-e2220005.json`, "not-json");
+        },
+      },
+      {
+        reason: "timeout",
+        setup: async (evDir) => {
+          await writeEventFile(evDir, `block-${BLOCK_UUID}-${BASE_NOW_MS - 100}-ev-800-e2220006.json`, {
+            v: 1,
+            blockId: BLOCK_ID,
+            agent: "claude",
+            event: "Stop",
+            sessionId: SESSION_A,
+            ts: BASE_NOW_MS - 100,
+            pid: 800,
+            ancestors: [800, 6200],
+          });
+        },
+        readStart: () => new Promise<number | null>(() => {}),
+        timeoutMs: 25,
+      },
+    ];
+
+    for (const tc of rexFallbackCases) {
+      const h = makeRexHarness({
+        preferHookStatus: true,
+        readProcessStartTimeMs: tc.readStart,
+        hookStatusTimeoutMs: tc.timeoutMs,
+      });
+      await writeRexSessionHook(
+        { blockId: BLOCK_ID, agent: "claude", kind: "id", value: SESSION_A, pid: 6200 },
+        { hookStateDir: h.hookStateDir },
+      );
+      await tc.setup(h.hookEventsDir);
+      await h.client.snapshotState({}, true);
+      expect(h.client.getHookStatusResolution(), `rex reason: ${tc.reason}`).toEqual({
+        total: 1,
+        hookHit: 0,
+        fallback: 1,
+        fallbackReasons: {
+          ...emptyHookStatusFallbackReasons(),
+          [tc.reason]: 1,
+        },
+      });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1976,5 +3437,192 @@ describe("createBackendRegistry live preferHookStatus toggle", () => {
     expect((await tmux1.agentList()).agents[0]?.agent_status).toBe("idle");
     expect((await hc1.agentList()).agents[0]?.agent_status).toBe("idle");
     expect((await rex1.agentList()).agents[0]?.agent_status).toBe("idle");
+  });
+
+  it("BackendRegistry.getHookStatusResolution() merges active backends with byBackend, never starts inactive backends, and returns null when flag is off", async () => {
+    const settings = makeSubscribableSettings(muxSettings.schema.parse({ backendMode: "auto", preferHookStatus: false }));
+
+    const tmuxStateDir = join(dir, "agg-tmux-sessions");
+    const tmuxEventsDir = join(dir, "agg-tmux-events");
+    await writeTmuxSessionHook({ paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4200 }, { stateDir: tmuxStateDir });
+    await writeEventFile(tmuxEventsDir, `pane-7-${BASE_NOW_MS - 100}-ev-600-66660001.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "UserPromptSubmit",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 600,
+      ancestors: [600, 4200],
+    });
+
+    // herdr-core has NO hook event file -> will record noEvents fallback when preferHookStatus is on
+    const hcFake = await FakeHcServer.create(dir, "agg-hc.sock");
+    cleanups.push(() => hcFake.close());
+    const hcStateDir = join(dir, "agg-hc-sessions");
+    const hcEventsDir = join(dir, "agg-hc-events");
+    await writeHcSessionHook({ address: "t1", agent: "claude", kind: "id", value: SESSION_A, pid: 5200 }, { hookStateDir: hcStateDir });
+    hcFake.on("terminal.list", () => ({
+      terminals: [
+        {
+          address: "t1",
+          pid: 100,
+          cwd: "/work",
+          state: "running",
+          title: "claude",
+          turn: 0,
+          status: { state: "idle" },
+          foreground: { pid: 5200, name: "claude", argv: ["claude"], cwd: "/work" },
+        },
+      ],
+    }));
+
+    // rex has a valid hook event -> will record hookHit when preferHookStatus is on
+    const rexBlockId = "block:88888888-8888-4888-8888-888888888888";
+    const rexBlockUuid = "88888888-8888-4888-8888-888888888888";
+    const rexStateDir = join(dir, "agg-rex-sessions");
+    const rexEventsDir = join(dir, "agg-rex-events");
+    await writeRexSessionHook({ blockId: rexBlockId, agent: "claude", kind: "id", value: SESSION_A, pid: 6200 }, { hookStateDir: rexStateDir });
+    await writeEventFile(rexEventsDir, `block-${rexBlockUuid}-${BASE_NOW_MS - 100}-ev-800-66660002.json`, {
+      v: 1,
+      blockId: rexBlockId,
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 800,
+      ancestors: [800, 6200],
+    });
+
+    let tmuxCreated = 0;
+    let hcCreated = 0;
+    let rexCreated = 0;
+
+    const registry = createBackendRegistry({
+      settings: settings.source,
+      debounceMs: 0,
+      createTmux: (runtime) => {
+        tmuxCreated += 1;
+        return createTmuxClient({
+          execTmux: async (args) => {
+            if (args[0] === "list-panes") {
+              return {
+                stdout:
+                  ["%7", "$1", "dev", "@1", "code", "0", "1", "/work", "100", "/dev/ttys001", "claude", "0", "0", "0", "120", "40", "claude-dev"].join(
+                    TMUX_FIELD_SEP,
+                  ) + "\n",
+                stderr: "",
+              };
+            }
+            return { stdout: "❯ \n? for shortcuts\n", stderr: "" };
+          },
+          inspectProcess: async () => makeClaudeProc("tmux:%7", 4200),
+          hookStore: { stateDir: tmuxStateDir, eventsDir: tmuxEventsDir, home: dir, env: {} },
+          readProcessStartTimeMs: async () => PROC_START_MS,
+          preferHookStatus: runtime.preferHookStatus,
+          snapshotCacheTtlMs: 0,
+          now: () => BASE_NOW_MS,
+        });
+      },
+      createHerdrCore: (_socketPath, runtime) => {
+        hcCreated += 1;
+        return createHerdrCoreClient({
+          socketPath: hcFake.socketPath,
+          hookStateDir: hcStateDir,
+          hookEventsDir: hcEventsDir,
+          home: dir,
+          env: {},
+          resolveTty: async () => "/dev/ttys002",
+          readProcessStartTimeMs: async () => PROC_START_MS,
+          preferHookStatus: runtime.preferHookStatus,
+          snapshotCacheTtlMs: 0,
+          now: () => BASE_NOW_MS,
+        });
+      },
+      createRex: (_rexBin, runtime) => {
+        rexCreated += 1;
+        return createRexClient({
+          execRex: async (args) => {
+            const rest = args[0] === "--autostart=false" ? args.slice(1) : [...args];
+            if (rest[0] === "ls") return { stdout: JSON.stringify([{ id: "session:s1", name: "w" }]), stderr: "" };
+            if (rest[0] === "window" && rest[1] === "ls") {
+              return {
+                stdout: JSON.stringify([
+                  { id: "window:w1", name: "m", focused: true, layers: [{ blocks: [{ id: rexBlockId, label: "c", focused: true }] }] },
+                ]),
+                stderr: "",
+              };
+            }
+            if (rest[0] === "block" && rest[1] === "call") {
+              const method = rest[6];
+              if (method === "process") {
+                return { stdout: JSON.stringify({ shell: { pid: 100, name: "zsh" }, foreground: { pid: 6200, name: "claude", argv: ["claude"] }, tty: "/dev/ttys003" }), stderr: "" };
+              }
+              if (method === "pwd") return { stdout: JSON.stringify({ pwd: "/work" }), stderr: "" };
+              if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+              if (method === "program_status") return { stdout: JSON.stringify({ records: [{ id: "1", app: "claude", state: "idle" }] }), stderr: "" };
+              if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+            }
+            return { stdout: "{}", stderr: "" };
+          },
+          hookStateDir: rexStateDir,
+          hookEventsDir: rexEventsDir,
+          home: dir,
+          env: {},
+          includeRemoteHosts: false,
+          localCacheTtlMs: 0,
+          readProcArgv: async () => ["claude"],
+          readProcTty: async () => "/dev/ttys003",
+          readProcessStartTimeMs: async () => PROC_START_MS,
+          preferHookStatus: runtime.preferHookStatus,
+          now: () => BASE_NOW_MS,
+        });
+      },
+    });
+    cleanups.push(() => registry.stop());
+
+    // 1. Before any client is created: returns null AND creates ZERO backends
+    expect(registry.getHookStatusResolution()).toBeNull();
+    expect([tmuxCreated, hcCreated, rexCreated]).toEqual([0, 0, 0]);
+
+    // 2. Activate only tmux with flag OFF -> returns null and still does NOT create herdr-core or rex
+    const tmuxClient = (await registry.getTmuxClient()) as TmuxClient;
+    await tmuxClient.agentList();
+    expect(registry.getHookStatusResolution()).toBeNull();
+    expect([tmuxCreated, hcCreated, rexCreated]).toEqual([1, 0, 0]);
+
+    // 3. Flip flag ON, poll tmux only -> aggregates tmux alone without starting herdr-core or rex
+    settings.push(muxSettings.schema.parse({ backendMode: "auto", preferHookStatus: true }), "2");
+    await tmuxClient.agentList();
+    expect(registry.getHookStatusResolution()).toEqual({
+      total: 1,
+      hookHit: 1,
+      fallback: 0,
+      fallbackReasons: emptyHookStatusFallbackReasons(),
+      byBackend: {
+        tmux: { hookHit: 1, fallback: 0 },
+      },
+    });
+    expect([tmuxCreated, hcCreated, rexCreated]).toEqual([1, 0, 0]);
+
+    // 4. Now activate herdr-core (noEvents fallback) and rex (hookHit) -> merges all 3 with byBackend
+    const hcClient = (await registry.getHerdrCoreClient()) as HerdrCoreClient;
+    const rexClient = (await registry.getRexClient()) as RexClient;
+    await hcClient.agentList();
+    await rexClient.agentList();
+    expect(registry.getHookStatusResolution()).toEqual({
+      total: 3,
+      hookHit: 2,
+      fallback: 1,
+      fallbackReasons: {
+        ...emptyHookStatusFallbackReasons(),
+        noEvents: 1,
+      },
+      byBackend: {
+        tmux: { hookHit: 1, fallback: 0 },
+        herdrCore: { hookHit: 0, fallback: 1 },
+        rex: { hookHit: 1, fallback: 0 },
+      },
+    });
   });
 });

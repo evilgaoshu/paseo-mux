@@ -4,11 +4,24 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { buildDiagnostics, formatHookStatusComparisonSummary, type DiagnosticsInput } from "../server/diagnostics.js";
+import {
+  buildDiagnostics,
+  formatHookStatusComparisonSummary,
+  formatHookStatusResolutionSummary,
+  sanitizeHookStatusResolution,
+  type DiagnosticsInput,
+} from "../server/diagnostics.js";
 import { ObservabilityStore } from "../server/observability.js";
 import { PLUGIN_VERSION } from "../server/plugin-version.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { muxDiagnosticsRpc, muxOverviewRpc, diagnosticsSchema, type Diagnostics, type HookStatusComparison } from "../shared/rpc.js";
+import {
+  muxDiagnosticsRpc,
+  muxOverviewRpc,
+  diagnosticsSchema,
+  type Diagnostics,
+  type HookStatusComparison,
+  type HookStatusResolution,
+} from "../shared/rpc.js";
 import { diagnosticsText } from "../client/helpers-backend.js";
 import { FakeBackend } from "./fake-backend.js";
 
@@ -891,4 +904,324 @@ it("mux.diagnostics omits observability when reader returns undefined and surfac
   expect(Object.keys(capped.observability?.sessionRef?.misses ?? {})).toHaveLength(32);
   store.reset();
   expect(store.snapshot()).toBeUndefined();
+});
+
+const zeroResolutionReasons = (): HookStatusResolution["fallbackReasons"] => ({
+  noEvents: 0,
+  expired: 0,
+  sessionMismatch: 0,
+  ancestorsMismatch: 0,
+  processStartMismatch: 0,
+  idOrAgentMismatch: 0,
+  parseOrReadError: 0,
+  timeout: 0,
+  missingSessionId: 0,
+  foregroundUnknown: 0,
+  stalePane: 0,
+  remotePane: 0,
+  fallbackBlockedGuard: 0,
+  derivedUnknown: 0,
+});
+
+it("sanitizeHookStatusResolution enforces strict integer-only allowlist, recomputes totals, sanitizes byBackend, and returns undefined on zero", () => {
+  expect(sanitizeHookStatusResolution(null)).toBeUndefined();
+  expect(sanitizeHookStatusResolution(undefined)).toBeUndefined();
+
+  // All zero counters (even with spoofed non-zero total/fallback) -> undefined
+  expect(
+    sanitizeHookStatusResolution({
+      total: 42,
+      hookHit: 0,
+      fallback: 42,
+      fallbackReasons: zeroResolutionReasons(),
+      byBackend: { tmux: { hookHit: 0, fallback: 0 } },
+    }),
+  ).toBeUndefined();
+
+  // Inject secrets, paths, paneIds, sessionIds, unknown keys, floats, negatives, and spoofed total/fallback
+  const dirty = {
+    total: 99999,
+    hookHit: 18,
+    fallback: 77777,
+    secretPrompt: "deploy /Users/alice/secret",
+    paneId: "tmux:%7",
+    sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    fallbackReasons: {
+      ...zeroResolutionReasons(),
+      noEvents: 2,
+      expired: 1.5, // float -> 0
+      sessionMismatch: -3, // negative -> 0
+      timeout: "4", // string -> 0
+      remotePane: 1,
+      fallbackBlockedGuard: Number.NaN, // NaN -> 0
+      derivedUnknown: Number.POSITIVE_INFINITY, // Infinity -> 0
+      injectedReason: 99,
+      secretPath: "/Users/alice/.claude/settings.json",
+    },
+    byBackend: {
+      tmux: { hookHit: 10, fallback: 2, leakedPane: "tmux:%1" },
+      herdrCore: { hookHit: 8, fallback: 1, leakedAddr: "hc:mac/t1" },
+      rex: { hookHit: 0, fallback: 0 }, // zero-count backend -> omitted
+      unknownBackend: { hookHit: 5, fallback: 5 }, // unknown backend -> stripped
+    },
+  } as unknown as HookStatusResolution;
+
+  const clean = sanitizeHookStatusResolution(dirty);
+  expect(clean).toEqual({
+    total: 21,
+    hookHit: 18,
+    fallback: 3,
+    fallbackReasons: {
+      ...zeroResolutionReasons(),
+      noEvents: 2,
+      remotePane: 1,
+    },
+    byBackend: {
+      tmux: { hookHit: 10, fallback: 2 },
+      herdrCore: { hookHit: 8, fallback: 1 },
+    },
+  });
+  const serialized = JSON.stringify(clean);
+  for (const secret of ["alice", "secret", "tmux:%7", "aaaaaaaa", "injectedReason", "unknownBackend", "leakedPane", "hc:mac/t1"]) {
+    expect(serialized).not.toContain(secret);
+  }
+
+  // byBackend omitted entirely when all backend entries are zero/invalid
+  const noBackends = sanitizeHookStatusResolution({
+    total: 5,
+    hookHit: 5,
+    fallback: 0,
+    fallbackReasons: zeroResolutionReasons(),
+    byBackend: {
+      tmux: { hookHit: 0, fallback: 0 },
+      rex: { hookHit: -1, fallback: 1.2 },
+    },
+  });
+  expect(noBackends).toEqual({
+    total: 5,
+    hookHit: 5,
+    fallback: 0,
+    fallbackReasons: zeroResolutionReasons(),
+  });
+  expect(noBackends?.byBackend).toBeUndefined();
+});
+
+it("formatHookStatusResolutionSummary formats floored basis-point hit rates, non-zero reasons and backends only, with zero sensitive strings", () => {
+  // 999/1000 floors to 99.90%, never rounding up to 100.00%
+  expect(
+    formatHookStatusResolutionSummary({
+      total: 1000,
+      hookHit: 999,
+      fallback: 1,
+      fallbackReasons: { ...zeroResolutionReasons(), noEvents: 1 },
+    }),
+  ).toBe("[paseo-mux] hookStatusResolution: hit=999/1000 (99.90%) fallback=1 (noEvents=1)");
+
+  // 99999/100000 floors to 99.99%
+  expect(
+    formatHookStatusResolutionSummary({
+      total: 100000,
+      hookHit: 99999,
+      fallback: 1,
+      fallbackReasons: { ...zeroResolutionReasons(), timeout: 1 },
+    }),
+  ).toBe("[paseo-mux] hookStatusResolution: hit=99999/100000 (99.99%) fallback=1 (timeout=1)");
+
+  // Lists only non-zero fallback reasons and non-zero byBackend entries, strips any injected secrets
+  const mixed = formatHookStatusResolutionSummary({
+    total: 99999, // spoofed
+    hookHit: 27,
+    fallback: 0, // spoofed
+    fallbackReasons: {
+      ...zeroResolutionReasons(),
+      noEvents: 2,
+      remotePane: 1,
+    },
+    byBackend: {
+      tmux: { hookHit: 18, fallback: 2 },
+      herdrCore: { hookHit: 9, fallback: 1 },
+      rex: { hookHit: 0, fallback: 0 },
+    },
+    ...({ secretCmd: "rm -rf /secret", paneId: "tmux:%7" } as object),
+  });
+  expect(mixed).toBe(
+    "[paseo-mux] hookStatusResolution: hit=27/30 (90.00%) fallback=3 (noEvents=2, remotePane=1) byBackend=[tmux=18/20, herdrCore=9/10]",
+  );
+  expect(mixed).not.toContain("\n");
+  expect(mixed).not.toContain("secret");
+  expect(mixed).not.toContain("tmux:%7");
+  expect(mixed).not.toContain("rex=");
+
+  // 100% hit -> no parenthesized fallback reason list
+  expect(
+    formatHookStatusResolutionSummary({
+      total: 10,
+      hookHit: 10,
+      fallback: 0,
+      fallbackReasons: zeroResolutionReasons(),
+    }),
+  ).toBe("[paseo-mux] hookStatusResolution: hit=10/10 (100.00%) fallback=0");
+
+  // All-zero -> n/a
+  expect(
+    formatHookStatusResolutionSummary({
+      total: 0,
+      hookHit: 0,
+      fallback: 0,
+      fallbackReasons: zeroResolutionReasons(),
+    }),
+  ).toBe("[paseo-mux] hookStatusResolution: hit=0/0 (n/a) fallback=0");
+});
+
+it("buildDiagnostics and mux.diagnostics include hookStatusResolution when present, omit when absent/zero, log summary, and tolerate logger throws", async () => {
+  // buildDiagnostics omits when absent or zero
+  expect(buildDiagnostics(homeInput({ hookStatusResolution: null })).hookStatusResolution).toBeUndefined();
+  expect(
+    buildDiagnostics(
+      homeInput({
+        hookStatusResolution: {
+          total: 0,
+          hookHit: 0,
+          fallback: 0,
+          fallbackReasons: zeroResolutionReasons(),
+        },
+      }),
+    ).hookStatusResolution,
+  ).toBeUndefined();
+
+  const sample: HookStatusResolution = {
+    total: 20,
+    hookHit: 18,
+    fallback: 2,
+    fallbackReasons: { ...zeroResolutionReasons(), noEvents: 1, remotePane: 1 },
+    byBackend: {
+      tmux: { hookHit: 10, fallback: 1 },
+      herdrCore: { hookHit: 8, fallback: 1 },
+    },
+  };
+  const built = buildDiagnostics(homeInput({ hookStatusResolution: sample }));
+  expect(diagnosticsSchema.parse(built).hookStatusResolution).toEqual(sample);
+
+  // mux.diagnostics includes hookStatusResolution and logs summary
+  fake.reply("agent.list", { type: "agent_list", agents: [] });
+  const logs: string[] = [];
+  const withData = diagnosticsSchema.parse(
+    await setup({
+      readHookStatusResolution: () => sample,
+      log: (msg) => logs.push(msg),
+    })(),
+  );
+  expect(withData.hookStatusResolution).toEqual(sample);
+  expect(logs).toEqual([
+    "[paseo-mux] hookStatusResolution: hit=18/20 (90.00%) fallback=2 (noEvents=1, remotePane=1) byBackend=[tmux=10/11, herdrCore=8/9]",
+  ]);
+
+  // Absent resolution -> omitted and no log emitted
+  logs.length = 0;
+  const withoutData = diagnosticsSchema.parse(
+    await setup({
+      readHookStatusResolution: () => null,
+      log: (msg) => logs.push(msg),
+    })(),
+  );
+  expect(withoutData.hookStatusResolution).toBeUndefined();
+  expect(logs).toEqual([]);
+
+  // Logger throw must never break mux.diagnostics
+  const resilient = diagnosticsSchema.parse(
+    await setup({
+      readHookStatusResolution: () => sample,
+      log: () => {
+        throw new Error("logger broken");
+      },
+    })(),
+  );
+  expect(resilient.hookStatusResolution).toEqual(sample);
+});
+
+it("StatePoller logs hookStatusResolution throttled by interval only when data exists and counters changed", async () => {
+  vi.useFakeTimers();
+  let stop: (() => void) | undefined;
+  try {
+    let clock = 2_000_000;
+    const logs: string[] = [];
+    let currentResolution: HookStatusResolution | null = null;
+
+    const handlers = new Map<string, Handler>();
+    const request = vi.fn(async (method: string) => {
+      if (method === "workspace.list") return { type: "workspace_list", workspaces: [] };
+      if (method === "tab.list") return { type: "tab_list", tabs: [] };
+      if (method === "pane.list") return { type: "pane_list", panes: [] };
+      if (method === "agent.list") return { type: "agent_list", agents: [] };
+      throw new Error(`unexpected ${method}`);
+    });
+
+    stop = registerSocketRpcs(
+      { handle: ((c: { name: string }, h: Handler) => { handlers.set(c.name, h); }) as never },
+      {
+        socketPath: fake.socketPath,
+        request: request as never,
+        readSettings: async () => ({ piEnabled: true }),
+        connect: async () => ({ version: "0.9.3" }),
+        harnesses: [piAdapter],
+        companionStatus: async () => ({ state: "current" }),
+        paseoUsageGuard: async () => safeGuard(join(dir, ".paseo", "config.json")),
+        statePollMs: 1000,
+        statePollLeaseMs: 60_000,
+        hookStatusComparisonLogIntervalMs: 10_000,
+        now: () => clock,
+        readHookStatusResolution: () => currentResolution,
+        log: (msg) => logs.push(msg),
+      },
+    );
+
+    const paseo = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
+    const callOverview = () => handlers.get(muxOverviewRpc.name)!({}, { paseo });
+
+    // Poll 1: null resolution -> no log
+    await callOverview();
+    expect(logs).toEqual([]);
+
+    // Poll 2: non-empty data appears -> logs immediately on first non-empty sample
+    currentResolution = {
+      total: 10,
+      hookHit: 10,
+      fallback: 0,
+      fallbackReasons: zeroResolutionReasons(),
+      byBackend: { tmux: { hookHit: 10, fallback: 0 } },
+    };
+    clock += 1000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toEqual([
+      "[paseo-mux] hookStatusResolution: hit=10/10 (100.00%) fallback=0 byBackend=[tmux=10/10]",
+    ]);
+
+    // Poll 3 (+2s, within 10s throttle): counters changed, but throttled -> no new log
+    currentResolution = {
+      total: 12,
+      hookHit: 11,
+      fallback: 1,
+      fallbackReasons: { ...zeroResolutionReasons(), noEvents: 1 },
+      byBackend: { tmux: { hookHit: 11, fallback: 1 } },
+    };
+    clock += 2000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toHaveLength(1);
+
+    // Poll 4 (+10s from last log): interval elapsed AND counters changed -> emits updated summary
+    clock += 8000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toEqual([
+      "[paseo-mux] hookStatusResolution: hit=10/10 (100.00%) fallback=0 byBackend=[tmux=10/10]",
+      "[paseo-mux] hookStatusResolution: hit=11/12 (91.66%) fallback=1 (noEvents=1) byBackend=[tmux=11/12]",
+    ]);
+
+    // Poll 5 (+15s from last log): interval elapsed, BUT counters unchanged -> must NOT log again
+    clock += 15_000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(logs).toHaveLength(2);
+  } finally {
+    stop?.();
+    vi.useRealTimers();
+  }
 });

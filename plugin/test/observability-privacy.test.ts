@@ -205,6 +205,35 @@ describe("observability privacy guarantees (#304)", () => {
           leakedTool: SENTINELS.toolInput,
         },
       },
+      hookStatusResolution: {
+        total: 999,
+        hookHit: 3,
+        fallback: 999,
+        leakedPrompt: SENTINELS.prompt,
+        leakedToken: SENTINELS.secretToken,
+        fallbackReasons: {
+          noEvents: 1,
+          expired: 0,
+          sessionMismatch: 0,
+          ancestorsMismatch: 0,
+          processStartMismatch: 0,
+          idOrAgentMismatch: 0,
+          parseOrReadError: 0,
+          timeout: 0,
+          missingSessionId: 0,
+          foregroundUnknown: 0,
+          stalePane: 0,
+          remotePane: 0,
+          fallbackBlockedGuard: 0,
+          derivedUnknown: 0,
+          [SENTINELS.command]: 5,
+          leakedScreen: SENTINELS.screen,
+        },
+        byBackend: {
+          tmux: { hookHit: 3, fallback: 1, leakedTranscript: SENTINELS.transcript },
+          [SENTINELS.toolInput]: { hookHit: 9, fallback: 9 },
+        },
+      },
     } as unknown as DiagnosticsInput;
 
     const out = buildDiagnostics(malicious);
@@ -221,6 +250,30 @@ describe("observability privacy guarantees (#304)", () => {
       },
     ]);
     expect(out.observability?.sessionRef?.misses).toEqual({ no_match: 1 });
+    expect(out.hookStatusResolution).toEqual({
+      total: 4,
+      hookHit: 3,
+      fallback: 1,
+      fallbackReasons: {
+        noEvents: 1,
+        expired: 0,
+        sessionMismatch: 0,
+        ancestorsMismatch: 0,
+        processStartMismatch: 0,
+        idOrAgentMismatch: 0,
+        parseOrReadError: 0,
+        timeout: 0,
+        missingSessionId: 0,
+        foregroundUnknown: 0,
+        stalePane: 0,
+        remotePane: 0,
+        fallbackBlockedGuard: 0,
+        derivedUnknown: 0,
+      },
+      byBackend: {
+        tmux: { hookHit: 3, fallback: 1 },
+      },
+    });
   });
 
   it("emits zero sentinels to console.* or buildDiagnostics during a live MuxHarnessSession open, prompt, transcript, and freeze flow", async () => {

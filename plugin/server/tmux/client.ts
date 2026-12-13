@@ -42,6 +42,7 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
+import type { HookStatusResolution } from "../../shared/observability.js";
 import type { HookStatusComparison } from "../../shared/rpc.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import { TmuxStateTracker } from "./detect.js";
@@ -583,6 +584,11 @@ export class TmuxClient implements PaneBackend {
   /** Privacy-safe tmux hook-vs-screen shadow comparison counters, or `null` before any observation. */
   getHookStatusComparison(): HookStatusComparison | null {
     return this.snapshots.getHookStatusComparison();
+  }
+
+  /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
+  getHookStatusResolution(): HookStatusResolution | null {
+    return this.snapshots.getHookStatusResolution();
   }
 }
 

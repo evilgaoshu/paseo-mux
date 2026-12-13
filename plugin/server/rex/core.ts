@@ -4,7 +4,11 @@ import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError } from "../backend/types.js";
 import type { AgentStatus } from "../backend/protocol.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
-import { isPreferHookStatusEnabled, type PreferHookStatusSetting } from "../backend/hook-status.js";
+import {
+  HookStatusResolutionTracker,
+  isPreferHookStatusEnabled,
+  type PreferHookStatusSetting,
+} from "../backend/hook-status.js";
 import type { RexHookStoreOptions } from "./hooks.js";
 import { parseRexPaneTarget } from "./ids.js";
 import {
@@ -239,6 +243,7 @@ export interface RexCoreConfig {
   readonly readProcessInstanceId?: LocalProcessIdentityReader;
   readonly readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
   readonly hookStatusTimeoutMs?: number;
+  readonly hookResolution: HookStatusResolutionTracker;
   /** Whether opt-in hook-first status detection is currently enabled. */
   preferHookStatus(): boolean;
   /** The injected probe table, else the registered default (resolved on every call). */
@@ -284,6 +289,7 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     readProcessInstanceId: options.readProcessInstanceId,
     readProcessStartTimeMs: options.readProcessStartTimeMs,
     hookStatusTimeoutMs: options.hookStatusTimeoutMs,
+    hookResolution: new HookStatusResolutionTracker(),
     preferHookStatus: () => isPreferHookStatusEnabled(preferHookStatusSetting),
     getProbes: () => explicitProbes ?? getDefaultAgentProbes(),
   };

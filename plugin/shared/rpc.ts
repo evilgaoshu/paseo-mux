@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { observabilityDiagnosticsSchema } from "./observability.js";
+import { hookStatusResolutionSchema, observabilityDiagnosticsSchema } from "./observability.js";
 import { USAGE_GUARD_DISABLE_RPC_NAME } from "./persisted-names.js";
 
 export * from "./observability.js";
@@ -545,6 +545,8 @@ export const diagnosticsSchema = z.object({
   compatWarnings: z.array(compatWarningSchema).optional(),
   /** Optional tmux-only hook-vs-screen shadow comparison counters (omitted when zero samples recorded). */
   hookStatusComparison: hookStatusComparisonSchema.optional(),
+  /** Optional opt-in hook-first status path & fallback-reason counters (omitted when zero evaluations recorded). */
+  hookStatusResolution: hookStatusResolutionSchema.optional(),
   /** Optional synchronous hook approval decision counters (omitted when all counters are zero). */
   hookDecisions: hookDecisionStatsSchema.optional(),
   /** Optional privacy-safe observability counters and bounded summaries (omitted when empty). */

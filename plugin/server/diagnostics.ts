@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import {
   backendHealthReasonSchema,
   diagnosticsSchema,
+  HOOK_STATUS_FALLBACK_REASONS,
   sessionHookStateSchema,
   statePollerModeSchema,
   type BackendHealthReason,
@@ -11,7 +12,10 @@ import {
   type CompanionStatus,
   type Diagnostics,
   type HookDecisionStats,
+  type HookStatusBackendCounts,
   type HookStatusComparison,
+  type HookStatusFallbackReasons,
+  type HookStatusResolution,
   type InputMode,
   type ObservabilityDiagnostics,
   type PaseoUsageGuard,
@@ -40,6 +44,8 @@ const HOOK_DISAGREEMENT_CATEGORIES = [
   "hookIdleScreenBlocked",
   "other",
 ] as const;
+
+const HOOK_STATUS_BACKENDS = ["tmux", "herdrCore", "rex"] as const;
 
 const safeNonNegInt = (value: unknown): number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
@@ -147,6 +153,101 @@ export function formatHookStatusComparisonSummary(comparison: HookStatusComparis
   return `[paseo-mux] hookStatusComparison: agreement=${agreementText} total=${totalObservations} noData=${noData} transientSkew=${transientSkew} postApprovalRunning=${postApprovalRunning} disagreements=${disagreementText}`;
 }
 
+/**
+ * Strict integer-only privacy allowlist for `hookStatusResolution`.
+ * Recomputes `fallback = sum(fallbackReasons)` and `total = hookHit + fallback` from sanitized
+ * non-negative integers (never trusting spoofed totals, floats, or stray fields), omits zero-count
+ * backends from `byBackend`, and returns `undefined` when `total === 0`.
+ */
+export function sanitizeHookStatusResolution(
+  raw: HookStatusResolution | null | undefined,
+): HookStatusResolution | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const hookHit = safeNonNegInt(raw.hookHit);
+  const rawReasons =
+    raw.fallbackReasons && typeof raw.fallbackReasons === "object"
+      ? (raw.fallbackReasons as Record<string, unknown>)
+      : undefined;
+  const fallbackReasons = {} as Record<keyof HookStatusFallbackReasons, number>;
+  let fallback = 0;
+  for (const reason of HOOK_STATUS_FALLBACK_REASONS) {
+    const count = safeNonNegInt(rawReasons?.[reason]);
+    fallbackReasons[reason] = count;
+    fallback += count;
+  }
+  const total = hookHit + fallback;
+  if (total === 0) return undefined;
+
+  let byBackend: HookStatusResolution["byBackend"];
+  if (raw.byBackend && typeof raw.byBackend === "object") {
+    const rawByBackend = raw.byBackend as Record<string, unknown>;
+    const cleaned: NonNullable<HookStatusResolution["byBackend"]> = {};
+    let hasBackend = false;
+    for (const backend of HOOK_STATUS_BACKENDS) {
+      const entry = rawByBackend[backend];
+      if (!entry || typeof entry !== "object") continue;
+      const entryObj = entry as Partial<HookStatusBackendCounts>;
+      const backendHookHit = safeNonNegInt(entryObj.hookHit);
+      const backendFallback = safeNonNegInt(entryObj.fallback);
+      if (backendHookHit + backendFallback === 0) continue;
+      cleaned[backend] = { hookHit: backendHookHit, fallback: backendFallback };
+      hasBackend = true;
+    }
+    if (hasBackend) byBackend = cleaned;
+  }
+
+  return {
+    total,
+    hookHit,
+    fallback,
+    fallbackReasons,
+    ...(byBackend ? { byBackend } : {}),
+  };
+}
+
+/**
+ * Formats a compact, single-line privacy-safe summary of `hookStatusResolution` suitable for
+ * `paseo plugin logs paseo-mux`. Sanitizes every field through the integer allowlist first.
+ */
+export function formatHookStatusResolutionSummary(resolution: HookStatusResolution): string {
+  const sanitized = sanitizeHookStatusResolution(resolution);
+  if (!sanitized) {
+    return "[paseo-mux] hookStatusResolution: hit=0/0 (n/a) fallback=0";
+  }
+  const hitRateBps = Number((BigInt(sanitized.hookHit) * 10_000n) / BigInt(sanitized.total));
+  const whole = Math.floor(hitRateBps / 100);
+  const frac = String(hitRateBps % 100).padStart(2, "0");
+  const hitPctText = `${whole}.${frac}%`;
+
+  let fallbackText = String(sanitized.fallback);
+  if (sanitized.fallback > 0) {
+    const nonZero = HOOK_STATUS_FALLBACK_REASONS
+      .filter((reason) => sanitized.fallbackReasons[reason] > 0)
+      .map((reason) => `${reason}=${sanitized.fallbackReasons[reason]}`);
+    if (nonZero.length > 0) {
+      fallbackText = `${sanitized.fallback} (${nonZero.join(", ")})`;
+    }
+  }
+
+  let backendsText = "";
+  if (sanitized.byBackend) {
+    const parts: string[] = [];
+    for (const backend of HOOK_STATUS_BACKENDS) {
+      const counts = sanitized.byBackend[backend];
+      if (!counts) continue;
+      const backendTotal = counts.hookHit + counts.fallback;
+      if (backendTotal > 0) {
+        parts.push(`${backend}=${counts.hookHit}/${backendTotal}`);
+      }
+    }
+    if (parts.length > 0) {
+      backendsText = ` byBackend=[${parts.join(", ")}]`;
+    }
+  }
+
+  return `[paseo-mux] hookStatusResolution: hit=${sanitized.hookHit}/${sanitized.total} (${hitPctText}) fallback=${fallbackText}${backendsText}`;
+}
+
 export interface DiagnosticsInput {
   pluginVersion: string;
   nodeVersion?: string | null;
@@ -163,6 +264,8 @@ export interface DiagnosticsInput {
   agentBaselines?: Readonly<Record<string, string>>;
   /** Optional tmux-only hook-vs-screen shadow comparison counters (strictly allowlisted integers). */
   hookStatusComparison?: HookStatusComparison | null;
+  /** Optional opt-in hook-first status path & fallback-reason counters (strictly allowlisted integers). */
+  hookStatusResolution?: HookStatusResolution | null;
   /** Optional synchronous hook approval decision counters (strictly allowlisted integers). */
   hookDecisions?: HookDecisionStats | null;
   /** Optional privacy-safe observability counters and bounded summaries (strictly allowlisted). */
@@ -411,6 +514,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(input.agentBaselines ? { agentBaselines: input.agentBaselines } : {}),
   });
   const hookStatusComparison = sanitizeHookStatusComparison(input.hookStatusComparison);
+  const hookStatusResolution = sanitizeHookStatusResolution(input.hookStatusResolution);
   const hookDecisions: HookDecisionStats | undefined = (() => {
     const raw = input.hookDecisions;
     if (!raw || typeof raw !== "object") return undefined;
@@ -579,6 +683,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(cliVersions ? { cliVersions } : {}),
     ...(compatWarnings.length > 0 ? { compatWarnings } : {}),
     ...(hookStatusComparison ? { hookStatusComparison } : {}),
+    ...(hookStatusResolution ? { hookStatusResolution } : {}),
     ...(hookDecisions ? { hookDecisions } : {}),
     ...(observability ? { observability } : {}),
     agents,
