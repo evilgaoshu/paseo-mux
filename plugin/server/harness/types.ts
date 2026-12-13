@@ -1,11 +1,22 @@
 import type { ProviderSessionConfig, ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import type { AgentPidSessionContext, AgentProcessProbe } from "../backend/agent-probes.js";
 import type { AgentSessionRef, AgentStatus, GuardedWriteMode, PaneProcessIdentityResult, PaneProcessInfo } from "../backend/protocol.js";
-import type { ApprovalOptionDescriptor, ApprovalOptionScope } from "../../shared/decision.js";
+import type {
+  ApprovalOptionDescriptor,
+  ApprovalOptionScope,
+  ApprovalTransport,
+  DecisionConfirmation,
+} from "../../shared/decision.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 
-export type { ApprovalOptionDescriptor, ApprovalOptionScope, InputMode };
+export type {
+  ApprovalOptionDescriptor,
+  ApprovalOptionScope,
+  ApprovalTransport,
+  DecisionConfirmation,
+  InputMode,
+};
 export { InputValidationFreezeError, type InputValidationFreezeReason } from "../backend/types.js";
 
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
@@ -266,6 +277,8 @@ export interface PendingApproval {
   truncationReason?: "screen_cutoff" | "card_truncated";
   /** Earlier placeholder/unrecognised approval card id replaced by this fuller card. */
   supersedes?: string;
+  /** Agent-neutral delivery channel for this approval card. */
+  transport?: ApprovalTransport;
   createdAt: string;
 }
 export interface PendingQuestionItem {
@@ -297,6 +310,8 @@ export interface DecisionRecord {
   answer?: QuestionAnswer[];
   optionLabel?: string;
   optionScope?: ApprovalOptionScope;
+  transport?: ApprovalTransport;
+  confirmation?: DecisionConfirmation;
   note?: string;
   at: string;
 }

@@ -8,6 +8,12 @@ export const DECISION_ROW_VERSION = 1;
 export const ApprovalOptionScopeSchema = z.enum(["once", "session", "persistent", "deny"]);
 export type ApprovalOptionScope = z.infer<typeof ApprovalOptionScopeSchema>;
 
+export const ApprovalTransportSchema = z.enum(["hook", "screen", "companion"]);
+export type ApprovalTransport = z.infer<typeof ApprovalTransportSchema>;
+
+export const DecisionConfirmationSchema = z.enum(["pending", "confirmed", "unconfirmed", "contradicted"]);
+export type DecisionConfirmation = z.infer<typeof DecisionConfirmationSchema>;
+
 export interface ApprovalOptionDescriptor {
   /** 1-based option index as shown in the TUI (or sequential 1-based order for unnumbered lists). */
   index: number;
@@ -43,6 +49,8 @@ export const DecisionRowSchema = z.object({
   })).optional(),
   optionLabel: z.string().optional(),
   optionScope: ApprovalOptionScopeSchema.optional(),
+  transport: ApprovalTransportSchema.optional(),
+  confirmation: DecisionConfirmationSchema.optional(),
   note: z.string().optional(),
   at: z.string(),
 });
