@@ -1,6 +1,7 @@
+import { homedir } from "node:os";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { QuotaSnapshot, TranscriptSnapshot } from "../server/harness/types.js";
+import type { HarnessHostContext, QuotaSnapshot, TranscriptSnapshot } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { PASSIVE_QUOTA_READ_INTERVAL_MS } from "../server/session-telemetry.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -32,7 +33,10 @@ function snap(usedTokens: number): TranscriptSnapshot {
   };
 }
 
-function harness(readQuota: () => Promise<QuotaSnapshot | null>) {
+function harness(
+  readQuota: (ctx: { snapshot: TranscriptSnapshot | null; host?: HarnessHostContext }) => Promise<QuotaSnapshot | null>,
+  options?: { host?: HarnessHostContext },
+) {
   let clock = NOW;
   const events: ProviderEvent[] = [];
   const adapter = { ...makeFakeAdapter(), readQuota: vi.fn(readQuota) };
@@ -47,6 +51,7 @@ function harness(readQuota: () => Promise<QuotaSnapshot | null>) {
       emit: (event) => events.push(event),
       negotiatedCapabilities: ["session.metrics"],
       now: () => clock,
+      ...(options?.host ? { host: options.host } : {}),
     },
   );
   sessions.push(session);
@@ -147,5 +152,50 @@ describe("session.metrics quota throttle", () => {
     resolveRead(quota(70));
     await flush();
     expect(h.metrics()).toHaveLength(before);
+  });
+
+  it("forwards injected deps.host to adapter.readQuota instead of os.homedir()/process.env", async () => {
+    const customHost: HarnessHostContext = {
+      home: "/sandbox/custom-quota-home",
+      env: { XDG_STATE_HOME: "/sandbox/custom-state", PASEO_TEST_HOST: "quota-injected" },
+    };
+    const seenHosts: Array<HarnessHostContext | undefined> = [];
+    const h = harness(
+      async ({ host }) => {
+        seenHosts.push(host);
+        return quota(25);
+      },
+      { host: customHost },
+    );
+
+    const snapshot = snap(12_000);
+    h.session.state.snapshot = snapshot;
+    h.session.publishSnapshotTelemetry(snapshot);
+    await flush();
+
+    expect(seenHosts).toHaveLength(1);
+    expect(seenHosts[0]).toBe(customHost);
+    expect(seenHosts[0]?.home).not.toBe(homedir());
+    expect(seenHosts[0]?.env).not.toBe(process.env);
+
+    // Forced manual refresh also forwards the injected host.
+    h.session.refreshQuotaMetrics();
+    await flush();
+    expect(seenHosts).toHaveLength(2);
+    expect(seenHosts[1]).toBe(customHost);
+  });
+
+  it("falls back to os.homedir() and process.env for adapter.readQuota when deps.host is omitted", async () => {
+    const seenHosts: Array<HarnessHostContext | undefined> = [];
+    const h = harness(async ({ host }) => {
+      seenHosts.push(host);
+      return quota(15);
+    });
+
+    h.session.publishSnapshotTelemetry(snap(8_000));
+    await flush();
+
+    expect(seenHosts).toHaveLength(1);
+    expect(seenHosts[0]).toEqual({ home: homedir(), env: process.env });
   });
 });

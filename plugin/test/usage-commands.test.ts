@@ -1,6 +1,6 @@
 import { createSocketProvider } from "./support/socket-backend.js";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -9,7 +9,7 @@ import { MuxHarnessSession } from "../server/session.js";
 import { capabilitiesFor } from "../server/session-types.js";
 import { ModelCache } from "../server/config.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
-import type { HarnessAdapter, TranscriptUsage } from "../server/harness/types.js";
+import type { HarnessAdapter, HarnessHostContext, TranscriptUsage } from "../server/harness/types.js";
 import { observePiBranch, parsePiTranscript, piModelContextWindow } from "../server/harness/pi/transcript.js";
 import { listPiCommands } from "../server/harness/pi/commands.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
@@ -255,6 +255,85 @@ describe("session.usage, session.metrics, read-only session.config, and prompt.c
         usage: { inputTokens: 1000, outputTokens: 200, contextWindowUsedTokens: 50_000, contextWindowMaxTokens: 256_000 },
       });
       expect(events.some((e) => (e as { type: string }).type === "session.metrics")).toBe(false);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("forwards injected deps.host to adapter.listCommands instead of os.homedir()/process.env", async () => {
+    const customHost: HarnessHostContext = {
+      home: "/sandbox/custom-commands-home",
+      env: { CLAUDE_CONFIG_DIR: "/sandbox/custom-claude", PASEO_TEST_HOST: "commands-injected" },
+    };
+    const listCommands = vi.fn(async ({ cwd, host }: { cwd: string; host?: HarnessHostContext }) => [
+      { name: "deploy", description: `Deploy from ${host?.home ?? "missing"} (${cwd})`, kind: "command" as const },
+    ]);
+    const transcript = new FakeTranscript();
+    const adapter: HarnessAdapter = { ...makeFakeAdapter(transcript), listCommands };
+    const agent = makeAgent();
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("s-cmd-host", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: "pane-1", foreground_process_group_id: 77, tty: "/dev/pts/fake", foreground_processes: [{ pid: 77, name: "fake" }] },
+          };
+        }
+        return {};
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (e) => events.push(e),
+      host: customHost,
+    });
+    try {
+      await session.open(baseConfig, "skip");
+      expect(listCommands).toHaveBeenCalledTimes(1);
+      const callArg = listCommands.mock.calls[0]?.[0];
+      expect(callArg?.cwd).toBe("/work");
+      expect(callArg?.host).toBe(customHost);
+      expect(callArg?.host?.home).not.toBe(homedir());
+      expect(callArg?.host?.env).not.toBe(process.env);
+      expect(events.find((e) => e.type === "session.commands")).toMatchObject({
+        type: "session.commands",
+        commands: [{ name: "deploy", description: "Deploy from /sandbox/custom-commands-home (/work)", kind: "command" }],
+      });
+    } finally {
+      session.close();
+    }
+  });
+
+  it("falls back to os.homedir() and process.env for adapter.listCommands when deps.host is omitted", async () => {
+    const listCommands = vi.fn(async (_ctx: { cwd: string; host?: HarnessHostContext }) => [
+      { name: "compact", description: "Compact context", kind: "command" as const },
+    ]);
+    const transcript = new FakeTranscript();
+    const adapter: HarnessAdapter = { ...makeFakeAdapter(transcript), listCommands };
+    const agent = makeAgent();
+    const session = new MuxHarnessSession("s-cmd-default-host", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: "pane-1", foreground_process_group_id: 77, tty: "/dev/pts/fake", foreground_processes: [{ pid: 77, name: "fake" }] },
+          };
+        }
+        return {};
+      }),
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: () => {},
+    });
+    try {
+      await session.open(baseConfig, "skip");
+      expect(listCommands).toHaveBeenCalledTimes(1);
+      expect(listCommands.mock.calls[0]?.[0]).toEqual({
+        cwd: "/work",
+        host: { home: homedir(), env: process.env },
+      });
     } finally {
       session.close();
     }
