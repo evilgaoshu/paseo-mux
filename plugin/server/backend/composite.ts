@@ -7,7 +7,7 @@ import type {
   GuardedSendKeysOptions,
   GuardedWriteCapability,
 } from "./pane-backend.js";
-import type { BackendSubscription, ReconnectOptions, RequestOptions, SubscriptionDescriptor } from "./types.js";
+import { BackendError, type BackendSubscription, type ReconnectOptions, type RequestOptions, type SubscriptionDescriptor } from "./types.js";
 import {
   AgentListResultSchema,
   GuardedSendKeysResultSchema,
@@ -28,7 +28,7 @@ import {
   type PingResult,
 } from "./protocol.js";
 import type { BackendMode } from "../../shared/settings.js";
-import type { BackendKind, BackendsHealth } from "../../shared/rpc.js";
+import type { BackendHealthReason, BackendKind, BackendsHealth } from "../../shared/rpc.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import { mergeSubscriptions } from "./observer.js";
 
@@ -111,14 +111,19 @@ const INTEGRATION_RANK: Record<IntegrationInfo["state"], number> = {
   current: 3,
   outdated: 2,
   not_installed: 1,
+  unknown: 0,
 };
 
-function mergeIntegrations(lists: readonly IntegrationInfo[][]): IntegrationInfo[] {
+export function mergeIntegrations(lists: readonly IntegrationInfo[][]): IntegrationInfo[] {
   const byTarget = new Map<string, IntegrationInfo>();
   for (const list of lists) {
     for (const item of list) {
       const existing = byTarget.get(item.target);
-      if (!existing || INTEGRATION_RANK[item.state] > INTEGRATION_RANK[existing.state]) {
+      if (
+        !existing ||
+        INTEGRATION_RANK[item.state] > INTEGRATION_RANK[existing.state] ||
+        (INTEGRATION_RANK[item.state] === INTEGRATION_RANK[existing.state] && item.available && !existing.available)
+      ) {
         byTarget.set(item.target, item);
       }
     }
@@ -228,6 +233,10 @@ export interface CompositeBackendOptions {
   herdrCore?: PaneBackendClient | null;
   rex?: PaneBackendClient | null;
   tmux?: PaneBackendClient | null;
+  /** Per-backend explicit configuration hints surfaced on health probes (`configured`). */
+  configured?: Partial<Record<BackendKind, boolean>>;
+  /** Shared set tracking backends reachable at least once during the current plugin run (`wasAvailable`). */
+  everAvailable?: Set<BackendKind>;
   /** TTL in ms for caching `checkHealth()` results. Defaults to 10s; `0` disables caching. */
   healthCacheTtlMs?: number;
   /** Clock in ms (for tests). Defaults to `Date.now`. */
@@ -320,6 +329,10 @@ function defaultCapabilitiesForSlot(slot: BackendSlot, paneId?: string): Backend
  */
 export function createCompositeBackend(options: CompositeBackendOptions): CompositeBackendClient {
   const mode = options.mode;
+  const everAvailable = options.everAvailable ?? new Set<BackendKind>();
+  const isConfigured = (kind: BackendKind): boolean => mode === kind || Boolean(options.configured?.[kind]);
+  const probeFailureReason = (error: unknown): BackendHealthReason =>
+    error instanceof BackendError && error.healthReason ? error.healthReason : "failed";
   const herdrCore = mode === "auto" || mode === "herdr-core" ? (options.herdrCore ?? null) : null;
   const rex = mode === "auto" || mode === "rex" ? (options.rex ?? null) : null;
   const tmux = mode === "auto" || mode === "tmux" ? (options.tmux ?? null) : null;
@@ -446,6 +459,9 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         const kind = enabled[i]!.kind;
         successes[kind] = result.value;
         succeededBackends.add(kind);
+        if (method !== "integration.list") {
+          everAvailable.add(kind);
+        }
       } else {
         errors.push(result.reason);
       }
@@ -528,7 +544,10 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
     const fulfilled: Array<{ kind: BackendSlot; value: PingResult }> = [];
     for (let i = 0; i < enabled.length; i++) {
       const res = settled[i]!;
-      if (res.status === "fulfilled") fulfilled.push({ kind: enabled[i]!.kind, value: res.value });
+      if (res.status === "fulfilled") {
+        everAvailable.add(enabled[i]!.kind);
+        fulfilled.push({ kind: enabled[i]!.kind, value: res.value });
+      }
     }
     if (fulfilled.length > 0) {
       const primary = fulfilled[0]!;
@@ -721,6 +740,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       if (!herdrCore) return { enabled: false, available: false, version: null, terminals: 0, error: null };
       try {
         const pong = await herdrCore.ping(reqOptions);
+        everAvailable.add("herdr-core");
         const caps = pong.capabilities as Record<string, unknown> | undefined;
         const version = (typeof caps?.herdrCoreVersion === "string" && caps.herdrCoreVersion.trim())
           ? caps.herdrCoreVersion.trim()
@@ -754,13 +774,25 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         return {
           enabled: true,
           available: true,
+          reason: "ready",
+          configured: isConfigured("herdr-core"),
+          wasAvailable: true,
           version,
           terminals,
           ...(remoteTerminals !== undefined ? { remoteTerminals } : {}),
           error: null,
         };
       } catch (error) {
-        return { enabled: true, available: false, version: null, terminals: 0, error: errorMessage(error) };
+        return {
+          enabled: true,
+          available: false,
+          reason: probeFailureReason(error),
+          configured: isConfigured("herdr-core"),
+          wasAvailable: everAvailable.has("herdr-core"),
+          version: null,
+          terminals: 0,
+          error: errorMessage(error),
+        };
       }
     };
 
@@ -768,6 +800,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       if (!rex) return { enabled: false, available: false, version: null, sessions: 0, error: null };
       try {
         const pong = await rex.ping(reqOptions);
+        everAvailable.add("rex");
         const caps = pong.capabilities as Record<string, unknown> | undefined;
         const version = typeof caps?.rexVersion === "string" && caps.rexVersion.trim()
           ? caps.rexVersion.trim()
@@ -797,13 +830,25 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
         return {
           enabled: true,
           available: true,
+          reason: "ready",
+          configured: isConfigured("rex"),
+          wasAvailable: true,
           version,
           sessions,
           ...(remoteSessions !== undefined ? { remoteSessions } : {}),
           error: null,
         };
       } catch (error) {
-        return { enabled: true, available: false, version: null, sessions: 0, error: errorMessage(error) };
+        return {
+          enabled: true,
+          available: false,
+          reason: probeFailureReason(error),
+          configured: isConfigured("rex"),
+          wasAvailable: everAvailable.has("rex"),
+          version: null,
+          sessions: 0,
+          error: errorMessage(error),
+        };
       }
     };
 
@@ -811,6 +856,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       if (!tmux) return { enabled: false, available: false, version: null, sessions: 0, error: null };
       try {
         const pong = await tmux.ping(reqOptions);
+        everAvailable.add("tmux");
         const caps = pong.capabilities as Record<string, unknown> | undefined;
         const version = typeof caps?.tmuxVersion === "string" && caps.tmuxVersion.trim()
           ? caps.tmuxVersion.trim()
@@ -826,9 +872,27 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
             sessions = 0;
           }
         }
-        return { enabled: true, available: true, version, sessions, error: null };
+        return {
+          enabled: true,
+          available: true,
+          reason: "ready",
+          configured: isConfigured("tmux"),
+          wasAvailable: true,
+          version,
+          sessions,
+          error: null,
+        };
       } catch (error) {
-        return { enabled: true, available: false, version: null, sessions: 0, error: errorMessage(error) };
+        return {
+          enabled: true,
+          available: false,
+          reason: probeFailureReason(error),
+          configured: isConfigured("tmux"),
+          wasAvailable: everAvailable.has("tmux"),
+          version: null,
+          sessions: 0,
+          error: errorMessage(error),
+        };
       }
     };
 

@@ -40,11 +40,20 @@ export type BackendModeWire = z.infer<typeof backendModeSchema>;
 export const launchBackendSchema = z.enum(["auto", "herdr-core", "rex", "tmux"]);
 export type LaunchBackendWire = z.infer<typeof launchBackendSchema>;
 
+export const backendHealthReasonSchema = z.enum(["ready", "not_installed", "not_running", "failed"]);
+export type BackendHealthReason = z.infer<typeof backendHealthReasonSchema>;
+
 export const backendsHealthSchema = z.object({
   mode: backendModeSchema,
   herdrCore: z.object({
     enabled: z.boolean(),
     available: z.boolean(),
+    /** Structured probe outcome from the driver; omitted by older daemons. */
+    reason: backendHealthReasonSchema.optional(),
+    /** True when the user explicitly configured this backend (single-backend mode, path, default launch, or HC_SOCKET). */
+    configured: z.boolean().optional(),
+    /** True when this backend was reachable at least once during the current plugin run. */
+    wasAvailable: z.boolean().optional(),
     version: z.string().nullable().default(null),
     terminals: z.number().int().nonnegative().default(0),
     /** Cached remote live terminal count when known; omitted when unknown. */
@@ -54,6 +63,12 @@ export const backendsHealthSchema = z.object({
   tmux: z.object({
     enabled: z.boolean(),
     available: z.boolean(),
+    /** Structured probe outcome from the driver; omitted by older daemons. */
+    reason: backendHealthReasonSchema.optional(),
+    /** True when the user explicitly configured this backend (single-backend mode or default launch backend). */
+    configured: z.boolean().optional(),
+    /** True when this backend was reachable at least once during the current plugin run. */
+    wasAvailable: z.boolean().optional(),
     version: z.string().nullable().default(null),
     sessions: z.number().int().nonnegative().default(0),
     error: z.string().nullable().default(null),
@@ -61,6 +76,12 @@ export const backendsHealthSchema = z.object({
   rex: z.object({
     enabled: z.boolean(),
     available: z.boolean(),
+    /** Structured probe outcome from the driver; omitted by older daemons. */
+    reason: backendHealthReasonSchema.optional(),
+    /** True when the user explicitly configured this backend (single-backend mode, binary path, or default launch backend). */
+    configured: z.boolean().optional(),
+    /** True when this backend was reachable at least once during the current plugin run. */
+    wasAvailable: z.boolean().optional(),
     version: z.string().nullable().default(null),
     sessions: z.number().int().nonnegative().default(0),
     /** Cached remote session count when known; omitted when unknown. */
@@ -380,6 +401,17 @@ export const compatWarningSchema = z.object({
 });
 export type CompatWarning = z.infer<typeof compatWarningSchema>;
 
+export const sessionHookStateSchema = z.enum(["not_installed", "current", "outdated", "unknown"]);
+export type SessionHookState = z.infer<typeof sessionHookStateSchema>;
+
+/** Per-adapter optional session hook inspection status surfaced in `mux.diagnostics`. */
+export const sessionHookStatusSchema = z.object({
+  state: sessionHookStateSchema,
+  /** False when the agent's config directory does not exist (no install prompt should be shown). */
+  available: z.boolean(),
+});
+export type SessionHookStatus = z.infer<typeof sessionHookStatusSchema>;
+
 /**
  * Everything a bug report needs from the daemon side, and nothing else: no prompts, titles, folders,
  * transcript text, environment values or file contents. The server builds it from an allowlist
@@ -388,6 +420,8 @@ export type CompatWarning = z.infer<typeof compatWarningSchema>;
 export const diagnosticsSchema = z.object({
   /** `version` in the plugin's package.json. */
   pluginVersion: z.string(),
+  /** Daemon Node.js runtime version (`process.version`), omitted by older daemons. */
+  nodeVersion: z.string().nullable().optional(),
   piEnabled: z.boolean(),
   /** Per-adapter enable flags keyed by adapter id. */
   enabledHarnesses: z.record(z.string(), z.boolean()).optional(),
@@ -401,6 +435,8 @@ export const diagnosticsSchema = z.object({
   companion: companionStatusSchema,
   /** Per-adapter companion install states, keyed by adapter id. */
   companions: z.record(z.string(), companionStatusSchema).optional(),
+  /** Per-adapter optional session hook states, keyed by adapter id (deduplicated across backends). */
+  sessionHooks: z.record(z.string(), sessionHookStatusSchema).optional(),
   /** Paseo ToS safety check for `daemon.usage.enabled` in `$PASEO_HOME/config.json`. */
   paseoUsageGuard: paseoUsageGuardSchema.optional(),
   /** Per-backend health (herdr-core, Rex, tmux). */

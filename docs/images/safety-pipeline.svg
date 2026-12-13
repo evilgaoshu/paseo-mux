@@ -76,12 +76,12 @@
     <text x="30" y="34.5" text-anchor="middle" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="800">4</text>
     <text x="54" y="35" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Safe Approvals</text>
     <line x1="16" y1="56" x2="242" y2="56" stroke="#2B3130" stroke-width="1"/>
-    <text x="16" y="80" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Tapping [Allow] re-reads the</text>
-    <text x="16" y="98" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">live terminal dialog before</text>
-    <text x="16" y="116" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">pressing any key.</text>
+    <text x="16" y="80" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Re-reads the live dialog before</text>
+    <text x="16" y="98" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">sending any key; omits Allow if</text>
+    <text x="16" y="116" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">unreadable or no safe option.</text>
     <rect x="16" y="140" width="226" height="66" rx="8" fill="#2D251B" stroke="#6B5434" stroke-width="1"/>
-    <text x="28" y="161" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">One-time Yes only</text>
-    <text x="28" y="179" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Refuses if the dialog changed</text>
-    <text x="28" y="194" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">or cursor left one-time Yes.</text>
+    <text x="28" y="161" fill="#D4A36A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Allow once · Trust folder</text>
+    <text x="28" y="179" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">Refuses if dialog, scope, or</text>
+    <text x="28" y="194" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">cursor changed before confirm.</text>
   </g>
 </svg>

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { RemoteHostConnectionStatus, RemoteHostTargetState } from "../client/helpers.js";
+import { rowActions, type RemoteHostConnectionStatus, type RemoteHostTargetState } from "../client/helpers.js";
 import { resetOverviewState } from "../client/overview-state.js";
 import { ACTION_JUMP_NEXT_BLOCKED } from "../client/shortcuts.js";
 import { paneSections } from "../client/view.js";
@@ -121,11 +121,16 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 
 const useTickSpy = vi.fn(() => 0);
 const openAgentSpy = vi.fn();
+const useOpenAgentSpy = vi.fn((_navigation?: unknown, _onChanged?: unknown, _remoteHosts?: unknown) => ({
+  open: openAgentSpy,
+  link: { isPending: false, error: null },
+}));
 
 vi.mock("../client/ui/hooks.js", () => ({
   useCopyText: () => mockCopyText,
   useInstallCompanion: () => mockInstallCompanion,
-  useOpenAgent: () => ({ open: openAgentSpy, link: { isPending: false, error: null } }),
+  useOpenAgent: (navigation?: unknown, onChanged?: unknown, remoteHosts?: unknown) =>
+    useOpenAgentSpy(navigation, onChanged, remoteHosts),
   useOverview: () => mockOverviewState,
   useRemoteHosts: (workspaces: unknown, currentServerId?: string | null, hostFilter?: string, backendFilter?: string) =>
     useRemoteHostsSpy(workspaces, currentServerId, hostFilter, backendFilter),
@@ -273,7 +278,15 @@ const theme = {
 async function renderOverview(
   data: Record<string, unknown> | undefined,
   error?: unknown,
-  opts: { dataUpdatedAt?: number; refresh?: () => void; refreshing?: boolean; compact?: boolean; host?: { id: string; label: string } } = {},
+  opts: {
+    dataUpdatedAt?: number;
+    refresh?: () => void;
+    refreshing?: boolean;
+    compact?: boolean;
+    host?: { id: string; label: string };
+    params?: Record<string, string>;
+    navigation?: Record<string, unknown> | null;
+  } = {},
 ) {
   stateCursor = 0;
   refCursor = 0;
@@ -291,9 +304,10 @@ async function renderOverview(
   };
   const tree = MuxOverviewScreen({
     ...("host" in opts ? { host: opts.host } : {}),
+    ...("params" in opts ? { params: opts.params } : {}),
     theme,
     layout: { compact: opts.compact ?? false },
-    navigation: {},
+    navigation: "navigation" in opts ? opts.navigation : {},
   });
   for (const idx of pendingEffects) effectSlots[idx]!.effect();
   return tree;
@@ -2517,5 +2531,395 @@ describe("MuxOverviewScreen virtualized list", () => {
       (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Clear backend filter: tmux",
     );
     expect(clearPill).toHaveLength(1);
+  });
+
+  it("notification landing (Case A): keeps blocked filter, shows Waiting for approval, opens chat without sending keys, and omits no-op buttons", async () => {
+    const blocked = piAgent("hc:b1", { status: "blocked", title: "Blocked Alpha", paseoAgentId: "ag_1" });
+    const working = piAgent("hc:w1", { status: "working", title: "Working Beta", paneNumber: 2 });
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([blocked, working]),
+    };
+    const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const params = { filter: "blocked", focus: "hc:b1" };
+
+    // First render applies params + runs one-shot reconciliation; second render reflects settled state.
+    await renderOverview(data, undefined, { compact: true, params, navigation });
+    const tree = await renderOverview(data, undefined, { compact: true, params, navigation });
+
+    // Keeps filter="blocked": "Needs you" chip selected and only the blocked pane is listed.
+    const needsYouChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "Needs you")[0]!;
+    expect(needsYouChip.props?.selected).toBe(true);
+    const sections = collectElements(tree, (el) => el.type === WorkspaceSection);
+    expect(sections).toHaveLength(1);
+    expect((sections[0]!.props!.section as { items: Array<{ agent: OverviewAgent }> }).items.map((i) => i.agent.terminalId)).toEqual(["hc:b1"]);
+
+    // Focused banner shows Case A copy + primary Open chat, secondary Details, outline Dismiss.
+    const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Blocked Alpha")[0]!;
+    expect(focused.props?.tone).toBe("warning");
+    expect(focused.props?.children).toBe("Waiting for approval");
+    const buttons = collectElements(focused.props?.action, (el) => el.type === Button);
+    expect(buttons.map((b) => ({ label: b.props?.label, kind: b.props?.kind }))).toEqual([
+      { label: "Open chat", kind: "primary" },
+      { label: "Details", kind: undefined },
+      { label: "Dismiss", kind: "outline" },
+    ]);
+
+    // Pressing Open chat delegates to openAgentHandle.open (never sends keys/approvals or mutates filter).
+    (buttons[0]!.props!.onPress as () => void)();
+    expect(openAgentSpy).toHaveBeenCalledTimes(1);
+    expect(openAgentSpy).toHaveBeenCalledWith(expect.objectContaining({ terminalId: "hc:b1" }), "Blocked Alpha");
+    expect(navigation.openAgent).not.toHaveBeenCalled();
+
+    // Pressing Details opens PaneSheet for the focused pane.
+    (buttons[1]!.props!.onPress as () => void)();
+    const withSheet = await renderOverview(data, undefined, { compact: true, params, navigation });
+    const sheet = collectElements(withSheet, (el) => el.type === PaneSheet)[0]!;
+    expect((sheet.props?.item as { agent: OverviewAgent } | null)?.agent.terminalId).toBe("hc:b1");
+
+    // Pressing Dismiss hides the focused banner.
+    (buttons[2]!.props!.onPress as () => void)();
+    const afterDismiss = await renderOverview(data, undefined, { compact: true, params, navigation });
+    expect(collectElements(afterDismiss, (el) => el.type === Banner && el.props?.title === "Focused: Blocked Alpha")).toEqual([]);
+
+    // Without navigation, omits the primary Open chat button instead of rendering a no-op button.
+    resetOverviewState();
+    resetHooks();
+    await renderOverview(data, undefined, { compact: true, params, navigation: null });
+    const noNavTree = await renderOverview(data, undefined, { compact: true, params, navigation: null });
+    const noNavBanner = collectElements(noNavTree, (el) => el.type === Banner && el.props?.title === "Focused: Blocked Alpha")[0]!;
+    expect(collectElements(noNavBanner.props?.action, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+      "Details",
+      "Dismiss",
+    ]);
+
+    // While a remote host is still loading, shows disabled "Checking <host>…" primary button.
+    resetOverviewState();
+    resetHooks();
+    mockRemoteHostsState = {
+      ...mockRemoteHostsState,
+      supported: true,
+      byMachine: new Map([["homelab", { kind: "loading", serverId: "srv_homelab", hostLabel: "Homelab" }]]),
+    };
+    const remoteLoadingPane = piAgent("hc:homelab/b2", { status: "blocked", title: "Remote Loading", paseoAgentId: null });
+    const remoteLoadingData = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([remoteLoadingPane]),
+    };
+    const remoteParams = { filter: "blocked", focus: "hc:homelab/b2" };
+    await renderOverview(remoteLoadingData, undefined, { compact: true, params: remoteParams, navigation });
+    const loadingTree = await renderOverview(remoteLoadingData, undefined, { compact: true, params: remoteParams, navigation });
+    const loadingBanner = collectElements(loadingTree, (el) => el.type === Banner && el.props?.title === "Focused: Remote Loading")[0]!;
+    const loadingBtns = collectElements(loadingBanner.props?.action, (el) => el.type === Button);
+    expect(loadingBtns.map((b) => ({ label: b.props?.label, disabled: Boolean(b.props?.disabled) }))).toEqual([
+      { label: "Checking Homelab…", disabled: true },
+      { label: "Details", disabled: false },
+      { label: "Dismiss", disabled: false },
+    ]);
+  });
+
+  it("notification landing (remote Case A): primary Open chat uses matched ready remote host path with serverId", async () => {
+    const remoteTarget: RemoteHostTargetState & { readonly serverId: string } = {
+      serverId: "srv_homelab",
+      muxCapable: true,
+      muxProviders: new Set(["mux-pi"]),
+      boundAgents: boundChats([["hc:b9", "rem_agent_9"]], "pi"),
+    };
+    mockRemoteHostsState = {
+      ...mockRemoteHostsState,
+      supported: true,
+      currentServerId: "srv_local",
+      byMachine: new Map([["homelab", { kind: "ready", serverId: "srv_homelab", hostLabel: "Homelab", target: remoteTarget }]]),
+    };
+    const remoteBlocked = piAgent("hc:homelab/b9", {
+      status: "blocked",
+      title: "Remote Blocked",
+      paseoAgentId: null,
+    });
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([remoteBlocked]),
+    };
+    const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+    const params = { filter: "blocked", focus: "hc:homelab/b9" };
+
+    // Confirm rowActions resolves the remote target's serverId and remoteAgentId.
+    expect(
+      rowActions(remoteBlocked, {
+        canNavigate: true,
+        remoteTarget,
+        currentServerId: "srv_local",
+      }),
+    ).toMatchObject({
+      openAgent: "open",
+      serverId: "srv_homelab",
+      remoteAgentId: "rem_agent_9",
+    });
+
+    await renderOverview(data, undefined, { compact: true, params, navigation });
+    const tree = await renderOverview(data, undefined, { compact: true, params, navigation });
+
+    expect(useOpenAgentSpy).toHaveBeenCalledWith(navigation, expect.any(Function), mockRemoteHostsState);
+    const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Remote Blocked")[0]!;
+    expect(focused.props?.tone).toBe("warning");
+    expect(focused.props?.children).toBe("Waiting for approval");
+    const openBtn = collectElements(focused.props?.action, (el) => el.type === Button && el.props?.label === "Open chat")[0]!;
+    expect(openBtn.props?.kind).toBe("primary");
+    (openBtn.props!.onPress as () => void)();
+    expect(openAgentSpy).toHaveBeenCalledTimes(1);
+    expect(openAgentSpy).toHaveBeenCalledWith(expect.objectContaining({ terminalId: "hc:homelab/b9" }), "Remote Blocked");
+  });
+
+  it("notification landing (Case B): reconciles filter to all when pane is already working, idle (expanding Idle in compact status grouping), finished, or plain", async () => {
+    const navigation = { openAgent: vi.fn(), openWorkspace: vi.fn() };
+
+    // B1: blocked notification -> pane is now working
+    {
+      const working = piAgent("hc:t1", { status: "working", title: "Now Working" });
+      const data = {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([working]),
+      };
+      const params = { filter: "blocked", focus: "hc:t1" };
+      await renderOverview(data, undefined, { compact: true, params, navigation });
+      const tree = await renderOverview(data, undefined, { compact: true, params, navigation });
+
+      const allChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "All")[0]!;
+      expect(allChip.props?.selected).toBe(true);
+      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Now Working")[0]!;
+      expect(banner.props?.tone).toBe("accent");
+      expect(banner.props?.children).toBe("No longer waiting · Working");
+      expect(collectElements(banner.props?.action, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+        "Open chat",
+        "Details",
+        "Dismiss",
+      ]);
+    }
+
+    // B2: blocked notification -> pane is now idle under compact status grouping (Idle starts collapsed, must auto-expand!)
+    {
+      resetOverviewState();
+      resetHooks();
+      const idle = piAgent("hc:t2", { status: "idle", title: "Now Idle" });
+      const data = {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([idle]),
+      };
+      const params = { filter: "blocked", focus: "hc:t2" };
+      await renderOverview(data, undefined, { compact: true, params, navigation });
+      const tree = await renderOverview(data, undefined, { compact: true, params, navigation });
+
+      const allChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "All")[0]!;
+      expect(allChip.props?.selected).toBe(true);
+      const idleSection = collectElements(tree, (el) => el.type === WorkspaceSection)[0]!;
+      expect((idleSection.props!.section as { title?: string; statusBucket?: string }).statusBucket).toBe("idle");
+      expect(idleSection.props?.collapsed).toBe(false);
+      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Now Idle")[0]!;
+      expect(banner.props?.tone).toBe("accent");
+      expect(banner.props?.children).toBe("No longer waiting · Idle");
+    }
+
+    // B3: blocked notification -> pane is now finishedUnseen
+    {
+      resetOverviewState();
+      resetHooks();
+      const finished = piAgent("hc:t3", { status: "idle", finishedUnseen: true, title: "Now Finished" });
+      const data = {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([finished]),
+      };
+      const params = { filter: "blocked", focus: "hc:t3" };
+      await renderOverview(data, undefined, { compact: true, params, navigation });
+      const tree = await renderOverview(data, undefined, { compact: true, params, navigation });
+
+      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Now Finished")[0]!;
+      expect(banner.props?.tone).toBe("accent");
+      expect(banner.props?.children).toBe("No longer waiting · Finished");
+      expect(collectElements(banner.props?.action, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+        "Open chat",
+        "Details",
+        "Dismiss",
+      ]);
+    }
+
+    // B4: blocked notification -> pane is now a plain terminal (no Open chat button)
+    {
+      resetOverviewState();
+      resetHooks();
+      const plain = piAgent("hc:t4", { plain: true, status: "unknown", title: "zsh", kind: null, harness: null, provider: null, isShell: true, program: "zsh" });
+      const data = {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([plain]),
+      };
+      const params = { filter: "blocked", focus: "hc:t4" };
+      await renderOverview(data, undefined, { compact: true, params, navigation });
+      const tree = await renderOverview(data, undefined, { compact: true, params, navigation });
+
+      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: zsh")[0]!;
+      expect(banner.props?.tone).toBe("accent");
+      expect(banner.props?.children).toBe("No longer waiting · Terminal");
+      expect(collectElements(banner.props?.action, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+        "Details",
+        "Dismiss",
+      ]);
+    }
+
+    // B5: finished notification -> pane resumed working
+    {
+      resetOverviewState();
+      resetHooks();
+      const working = piAgent("hc:t5", { status: "working", title: "Resumed Agent" });
+      const data = {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([working]),
+      };
+      const params = { filter: "finished", focus: "hc:t5" };
+      await renderOverview(data, undefined, { compact: true, params, navigation });
+      const tree = await renderOverview(data, undefined, { compact: true, params, navigation });
+
+      const allChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "All")[0]!;
+      expect(allChip.props?.selected).toBe(true);
+      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Resumed Agent")[0]!;
+      expect(banner.props?.children).toBe("Working");
+    }
+  });
+
+  it("notification landing (Case C): switches filter to all and explicitly shows Status unknown without claiming handled", async () => {
+    const unknownAgent = piAgent("hc:u1", { status: "unknown", title: "Unknown Agent" });
+    const data = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([unknownAgent]),
+    };
+    const params = { filter: "blocked", focus: "hc:u1" };
+
+    await renderOverview(data, undefined, { compact: true, params });
+    const tree = await renderOverview(data, undefined, { compact: true, params });
+
+    const allChip = collectElements(tree, (el) => el.type === Chip && el.props?.label === "All")[0]!;
+    expect(allChip.props?.selected).toBe(true);
+    const sections = collectElements(tree, (el) => el.type === WorkspaceSection);
+    expect(sections).toHaveLength(1);
+    expect((sections[0]!.props!.section as { title?: string }).title).toBe("Status unknown");
+
+    const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Unknown Agent")[0]!;
+    expect(banner.props?.tone).toBe("accent");
+    expect(banner.props?.children).toBe("Status unknown");
+    expect(String(banner.props?.children).toLowerCase()).not.toContain("no longer waiting");
+    expect(String(banner.props?.children).toLowerCase()).not.toContain("handled");
+  });
+
+  it("notification landing (Case D): never claims vanished while loading, shows unavailable when backend is down, and switches to all when genuinely vanished", async () => {
+    const params = { filter: "blocked", focus: "hc:gone" };
+
+    // 1. While initial overview data is loading (data === undefined), never prematurely show a vanished banner.
+    await renderOverview(undefined, undefined, { compact: true, params });
+    const loadingTree = await renderOverview(undefined, undefined, { compact: true, params });
+    expect(collectElements(loadingTree, (el) => el.type === Banner && (el.props?.title === "Pane no longer running" || el.props?.title === "Focused pane unavailable"))).toEqual([]);
+
+    // 2. Once a healthy snapshot loads without hc:gone, switch filter to "all" (not empty blocked list) and show vanished banner.
+    const healthyData = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      backends: {
+        mode: "auto",
+        herdrCore: { enabled: true, available: true, terminals: 1 },
+        tmux: { enabled: true, available: true, sessions: 0 },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([piAgent("hc:other", { status: "working", title: "Other Working" })]),
+    };
+    await renderOverview(healthyData, undefined, { compact: true, params });
+    const vanishedTree = await renderOverview(healthyData, undefined, { compact: true, params });
+
+    const allChip = collectElements(vanishedTree, (el) => el.type === Chip && el.props?.label === "All")[0]!;
+    expect(allChip.props?.selected).toBe(true);
+    expect(collectElements(vanishedTree, (el) => el.type === WorkspaceSection)).toHaveLength(1);
+    const vanishedBanner = collectElements(vanishedTree, (el) => el.type === Banner && el.props?.title === "Pane no longer running")[0]!;
+    expect(vanishedBanner.props?.tone).toBe("accent");
+    expect(vanishedBanner.props?.children).toBe("This pane is no longer in the overview. The agent or terminal may have closed.");
+    const dismissBtn = collectElements(vanishedBanner.props?.action, (el) => el.type === Button && el.props?.label === "Dismiss")[0]!;
+    (dismissBtn.props!.onPress as () => void)();
+    const afterDismiss = await renderOverview(healthyData, undefined, { compact: true, params });
+    expect(collectElements(afterDismiss, (el) => el.type === Banner && el.props?.title === "Pane no longer running")).toEqual([]);
+
+    // 3. When target backend (herdr-core) is enabled & unavailable while tmux is connected, show neutral unavailable notice instead of claiming closed.
+    resetOverviewState();
+    resetHooks();
+    const backendDownData = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      backends: {
+        mode: "auto",
+        herdrCore: { enabled: true, available: false, terminals: 0, error: "socket unreachable" },
+        tmux: { enabled: true, available: true, sessions: 1 },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([piAgent("tmux:%1", { backend: "tmux", status: "blocked", title: "Tmux Blocked" })]),
+    };
+    await renderOverview(backendDownData, undefined, { compact: true, params });
+    const unavailableTree = await renderOverview(backendDownData, undefined, { compact: true, params });
+
+    expect(collectElements(unavailableTree, (el) => el.type === Banner && el.props?.title === "Pane no longer running")).toEqual([]);
+    const unavailableBanner = collectElements(unavailableTree, (el) => el.type === Banner && el.props?.title === "Focused pane unavailable")[0]!;
+    expect(unavailableBanner.props?.tone).toBe("warning");
+    expect(unavailableBanner.props?.children).toBe("Couldn't verify this pane because its backend is unavailable.");
+    expect(collectElements(unavailableBanner.props?.action, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+      "Show all",
+      "Dismiss",
+    ]);
+  });
+
+  it("notification landing reconciliation is one-shot and never overrides a user clicking another filter chip", async () => {
+    const blocked = piAgent("hc:b1", { status: "blocked", title: "Blocked Alpha" });
+    const working = piAgent("hc:w1", { status: "working", title: "Working Beta", paneNumber: 2 });
+    const initialData = {
+      connection: { status: "connected", version: "0.1.0", autoStarted: false },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([blocked, working]),
+    };
+    const params = { filter: "blocked", focus: "hc:b1" };
+
+    // Land with hc:b1 still blocked -> keeps filter="blocked" and completes one-shot reconciliation.
+    await renderOverview(initialData, undefined, { compact: true, params });
+    const landedTree = await renderOverview(initialData, undefined, { compact: true, params });
+    expect(collectElements(landedTree, (el) => el.type === Chip && el.props?.label === "Needs you")[0]!.props?.selected).toBe(true);
+
+    // User manually selects the "Working" filter chip.
+    const workingChip = collectElements(landedTree, (el) => el.type === Chip && el.props?.label === "Working")[0]!;
+    (workingChip.props!.onPress as () => void)();
+    const afterClick = await renderOverview(initialData, undefined, { compact: true, params });
+    expect(collectElements(afterClick, (el) => el.type === Chip && el.props?.label === "Working")[0]!.props?.selected).toBe(true);
+
+    // Later poll updates hc:b1 to idle — must NOT override the user's "Working" filter back to "all".
+    const laterData = {
+      ...initialData,
+      workspaces: workspaceWith([
+        piAgent("hc:b1", { status: "idle", title: "Blocked Alpha" }),
+        working,
+      ]),
+    };
+    await renderOverview(laterData, undefined, { compact: true, params });
+    const afterPoll = await renderOverview(laterData, undefined, { compact: true, params });
+    expect(collectElements(afterPoll, (el) => el.type === Chip && el.props?.label === "Working")[0]!.props?.selected).toBe(true);
+    expect(collectElements(afterPoll, (el) => el.type === Chip && el.props?.label === "All")[0]!.props?.selected).toBe(false);
   });
 });

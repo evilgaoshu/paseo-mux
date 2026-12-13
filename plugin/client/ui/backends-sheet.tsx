@@ -2,16 +2,24 @@ import { useCallback, useState } from "react";
 import { Text, View } from "react-native";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import type { BackendKind, BackendsHealth, MuxConnection, OverviewWorkspace } from "../../shared/rpc.js";
+import {
+  backendModeLabel,
+  classifyBackendHealth,
+  formatUnavailableBackendDetail,
+  type BackendStatusLabel,
+} from "../backend-health.js";
 import { remoteHostOf, type StatusTone } from "../helpers.js";
 import { dedupedPanesOf, indexOverview, paneBackend } from "../view.js";
 import { BackendIcon, Badge, Button, ErrorText, SheetSection } from "./primitives.js";
 import { SPACE, toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
+export { backendModeLabel };
+
 export interface BackendStatusRow {
   readonly backend: BackendKind;
   readonly label: string;
   readonly version: string | null;
-  readonly statusLabel: "Connected" | "Available" | "Unavailable" | "Disabled";
+  readonly statusLabel: BackendStatusLabel;
   readonly tone: StatusTone;
   readonly detail: string | null;
   readonly isError: boolean;
@@ -54,20 +62,6 @@ function formatLocalityCount(counts: BackendLocalityCounts): string {
   return `${counts.total} ${noun} · local`;
 }
 
-/** Human-readable description of the configured backend discovery mode. */
-export function backendModeLabel(mode: BackendsHealth["mode"]): string {
-  switch (mode) {
-    case "auto":
-      return "Auto (herdr-core + Rex + tmux)";
-    case "herdr-core":
-      return "herdr-core only";
-    case "rex":
-      return "Rex only";
-    case "tmux":
-      return "tmux only";
-  }
-}
-
 /** Structured status rows for each backend reported by `mux.overview` (reconciled with live Overview pane counts when supplied). */
 export function backendStatusRows(
   backends: BackendsHealth | undefined,
@@ -91,115 +85,54 @@ export function backendStatusRows(
     return `${fallbackCount} ${unit}${remoteSuffix}`;
   };
 
+  const pushRow = (
+    backend: BackendKind,
+    label: string,
+    entry: NonNullable<BackendsHealth["herdrCore"] | BackendsHealth["rex"] | BackendsHealth["tmux"]>,
+    availableDetail: () => string,
+  ) => {
+    const classification = classifyBackendHealth(backend, entry);
+    rows.push({
+      backend,
+      label,
+      version: entry.enabled && entry.available ? entry.version?.trim() || null : null,
+      statusLabel: classification.statusLabel,
+      tone: classification.tone,
+      detail: !entry.enabled
+        ? null
+        : entry.available
+          ? availableDetail()
+          : formatUnavailableBackendDetail(entry),
+      isError: classification.isError,
+    });
+  };
+
   if (backends.herdrCore) {
     const hc = backends.herdrCore;
-    if (!hc.enabled) {
-      rows.push({
-        backend: "herdr-core",
-        label: "herdr-core",
-        version: null,
-        statusLabel: "Disabled",
-        tone: "muted",
-        detail: null,
-        isError: false,
-      });
-    } else if (hc.available) {
-      rows.push({
-        backend: "herdr-core",
-        label: "herdr-core",
-        version: hc.version?.trim() || null,
-        statusLabel: "Connected",
-        tone: "success",
-        detail: detailFor("herdr-core", hc.terminals, "terminal", hc.remoteTerminals),
-        isError: false,
-      });
-    } else {
-      rows.push({
-        backend: "herdr-core",
-        label: "herdr-core",
-        version: null,
-        statusLabel: "Unavailable",
-        tone: "danger",
-        detail: hc.error?.trim() || null,
-        isError: true,
-      });
-    }
+    pushRow("herdr-core", "herdr-core", hc, () =>
+      detailFor("herdr-core", hc.terminals, "terminal", hc.remoteTerminals),
+    );
   }
 
   if (backends.rex) {
     const rex = backends.rex;
-    if (!rex.enabled) {
-      rows.push({
-        backend: "rex",
-        label: "Rex",
-        version: null,
-        statusLabel: "Disabled",
-        tone: "muted",
-        detail: null,
-        isError: false,
-      });
-    } else if (rex.available) {
-      rows.push({
-        backend: "rex",
-        label: "Rex",
-        version: rex.version?.trim() || null,
-        statusLabel: "Connected",
-        tone: "success",
-        detail: detailFor("rex", rex.sessions, "session", rex.remoteSessions),
-        isError: false,
-      });
-    } else {
-      rows.push({
-        backend: "rex",
-        label: "Rex",
-        version: null,
-        statusLabel: "Unavailable",
-        tone: "danger",
-        detail: rex.error?.trim() || null,
-        isError: true,
-      });
-    }
+    pushRow("rex", "Rex", rex, () =>
+      detailFor("rex", rex.sessions, "session", rex.remoteSessions),
+    );
   }
 
   const tmux = backends.tmux;
-  if (!tmux.enabled) {
-    rows.push({
-      backend: "tmux",
-      label: "tmux",
-      version: null,
-      statusLabel: "Disabled",
-      tone: "muted",
-      detail: null,
-      isError: false,
-    });
-  } else if (tmux.available) {
-    rows.push({
-      backend: "tmux",
-      label: "tmux",
-      version: tmux.version?.trim() || null,
-      statusLabel: "Available",
-      tone: "success",
-      detail: detailFor("tmux", tmux.sessions, "session"),
-      isError: false,
-    });
-  } else {
-    rows.push({
-      backend: "tmux",
-      label: "tmux",
-      version: null,
-      statusLabel: "Unavailable",
-      tone: "danger",
-      detail: tmux.error?.trim() || null,
-      isError: true,
-    });
-  }
+  pushRow("tmux", "tmux", tmux, () => detailFor("tmux", tmux.sessions, "session"));
 
   return rows;
 }
 
 function backendRowIconColor(row: BackendStatusRow, styles: Styles, theme?: Theme): string {
-  if (row.isError) {
+  if (row.tone === "danger" || row.isError) {
     return theme ? toneColor(theme, "danger") : (styles.danger?.color ?? styles.iconText?.color ?? "currentColor");
+  }
+  if (row.tone === "warning") {
+    return theme ? toneColor(theme, "warning") : (styles.warning?.color ?? styles.iconText?.color ?? "currentColor");
   }
   if (row.tone === "muted") {
     return theme ? theme.colors.foregroundMuted : (styles.muted?.color ?? styles.iconText?.color ?? "currentColor");
@@ -279,7 +212,14 @@ export function BackendsSheet({ open, onClose, connection, backends, workspaces,
                   </View>
                   {row.detail ? (
                     <Text
-                      style={[row.isError ? styles.danger : styles.muted, { paddingLeft: 24 + SPACE.sm }]}
+                      style={[
+                        row.tone === "danger" || row.isError
+                          ? styles.danger
+                          : row.tone === "warning"
+                            ? styles.warning
+                            : styles.muted,
+                        { paddingLeft: 24 + SPACE.sm },
+                      ]}
                       selectable
                     >
                       {row.detail}

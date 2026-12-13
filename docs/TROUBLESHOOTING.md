@@ -4,7 +4,7 @@ Find the message or symptom below. Normal behaviour is described in [USAGE.md](U
 
 ## No terminal backend is reachable
 
-The Mux screen or a provider status lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`. With **Backend mode** `Auto`, one answering backend is enough.
+The Mux screen or a provider status lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`. With **Backend mode** `Auto`, one answering backend is enough — unconfigured optional backends that are simply **Not installed** or **Not running** stay muted in **Backends** and **Diagnostics** without turning the header yellow. A backend shows a warning if it **Failed** (timeout, permission error, connection refused, or unparsable output), if you explicitly configured it (single-backend mode, socket/binary path, default launch backend, or `HC_SOCKET`), or if it was previously connected during the current plugin run and later dropped. If no backend is reachable at all, the header shows **No backend reachable** in red.
 
 | Backend | Check, as the daemon's user |
 |---|---|
@@ -62,13 +62,22 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 ## Allow or Deny was refused
 
-`dialog_changed`: the terminal dialog no longer matches the card (it redrew or moved on). `unsafe_selection`: the highlighted option is not a one-time yes (for example "always allow"). Mux won't press it; answer in the terminal. A generic `<Agent> needs approval` card (shown only if a blocked screen stays unrecognised) never accepts Allow and is replaced by a fresh card (`Replaced by a card with full dialog details`) once the dialog becomes recognisable.
+Approval cards label the exact scope of Allow: **`Allow once`** (one-time confirmation), **`Trust folder`** (persistent workspace trust, prefaced with `This choice is saved for this folder and is not a one-time approval.`), or **`Deny`** only when the blocked screen is unrecognised or the dialog offers no one-time allow or workspace-trust option (for example only session/persistent/deny options). A Deny-only card is prefaced with `Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below.` (or `Answer this prompt in the terminal, or tap Deny below.` on backends without terminal attach such as Rex). Once an unrecognised or Deny-only dialog becomes confirmable — or changes between one-time and workspace trust — Mux withdraws the old card (`Replaced by a card with full dialog details`) and shows a fresh card with **`Allow once`** or **`Trust folder`**.
+
+| Code / Notice | Meaning and fix |
+|---|---|
+| `Your decision was not sent` — `This prompt cannot be allowed from Paseo. Answer in the terminal (use Terminal from the chat input) or tap Deny.` *(or `This prompt cannot be allowed from Paseo. Answer in the terminal or tap Deny.` without terminal attach)* | An Allow action was submitted for a Deny-only card. Zero keys were sent; answer in the terminal or tap **Deny**. |
+| `unsafe_selection` (`Your decision was not sent`) | The highlighted option in the terminal is not a confirmable one-time yes (for example "always allow") or, on a **Trust folder** card, not a workspace-trust option. Zero keys were sent; move the selection or answer in the terminal. |
+| `dialog_changed` (`The request changed` / `Card withdrawn: the terminal now shows a different request`) | The live terminal dialog or confirmable scope no longer matches the card (it redrew, changed scope, or moved on). Zero keys were sent; answer the new card or in the terminal. |
+| `already_resolved` / `not_pending` (`No longer waiting for approval` — `The agent is no longer waiting for approval.` / `This approval request is no longer active.`; timeline: `Card withdrawn: this request is no longer waiting for approval`) | The terminal is no longer waiting on this approval request (for example it was already answered or dismissed in the terminal). The card is withdrawn without reporting `The agent changed` or re-reconciling the session. |
+| `identity_mismatch` / `ref_mismatch` / `no_session` / `unknown_request` (`The agent changed` — `The agent changed; decide in the terminal.`; timeline: `Card withdrawn: the agent changed; decide in the terminal`) | The pane's foreground process or native session changed before any key was sent. Mux withdraws the card and reconciles the session; decide in the terminal. |
 
 ## Session hook missing or outdated
 
 > Optional tmux session hook for "claude" is not installed …
+> Optional tmux session hook for "claude" could not be checked
 
-Hooks are optional; without them Mux matches transcripts by process and folder. Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it also updates outdated hooks), then restart the agent.
+Hooks are optional; without them Mux matches transcripts by process and folder (when multiple agents share one folder, the hook lets Mux match each pane to the right transcript). Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it also updates outdated hooks), then restart the agent. If Diagnostics or provider status reports **Couldn't check**, verify read permissions on the agent's config directory and hook script.
 
 ## Codex replies are hidden in this chat
 
@@ -201,7 +210,7 @@ Then `/reload` or restart Pi. Agents keep running; they only lose the Paseo side
 
 Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues> with:
 
-1. **Settings → Plugins → Mux → Diagnostics → Copy diagnostics**. It holds versions, backend and companion state and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
+1. **Settings → Plugins → Mux → Diagnostics → Run check** (to inspect Environment, Terminal backends, Agents, and Configuration directly) and **Copy diagnostics** (to attach the redacted JSON report). It holds plugin/Node/CLI versions, backend health reasons, companion and optional session hook states, Paseo usage-guard status, and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
 2. What you did, what you expected, and the exact message.
 3. `paseo plugin logs paseo-mux` and the relevant part of `$PASEO_HOME/daemon.log`.
 4. Paseo, backend and agent versions, and your **Backend mode**.

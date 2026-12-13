@@ -128,7 +128,7 @@ export const PingResultSchema = z.object({
 });
 export type PingResult = z.infer<typeof PingResultSchema>;
 
-export const integrationStateSchema = z.enum(["not_installed", "current", "outdated"]);
+export const integrationStateSchema = z.enum(["not_installed", "current", "outdated", "unknown"]);
 export type IntegrationState = z.infer<typeof integrationStateSchema>;
 
 export const IntegrationInfoSchema = z.object({

@@ -931,7 +931,8 @@ esac
       async () => {
         const text = await readPageText(desktopPage);
         const hasPrompt = text.includes("Yes, I trust this folder") || text.includes("Quick safety check") || text.includes("trust this folder");
-        return hasPrompt ? true : undefined;
+        const hasPreface = text.includes("This choice is saved for this folder and is not a one-time approval.");
+        return hasPrompt && hasPreface ? true : undefined;
       },
       20_000,
     ).catch(async (error) => {
@@ -944,6 +945,8 @@ esac
           `\n--- page ---\n${await readPageText(desktopPage).catch(String)}`,
       );
     });
+    await desktopPage.getByRole("button", { name: "Trust folder", exact: true }).last().waitFor({ state: "visible", timeout: 10_000 });
+    await desktopPage.getByRole("button", { name: "Deny", exact: true }).last().waitFor({ state: "visible", timeout: 10_000 });
     await desktopPage.screenshot({ path: shot("02-tui-approval-card-1280.png") });
 
     // Verify declarative `mux-home`, `mux-terminal`, and `mux-model` pills on the Mux Claude chat (#194/#195/#263):

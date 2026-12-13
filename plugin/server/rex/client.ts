@@ -18,6 +18,7 @@ import {
   BackendError,
   isAbortedOrRetiredError,
   type AgentPromptParams,
+  type BackendProbeFailureReason,
   type BackendSubscription,
   type RequestOptions,
   type SubscriptionDescriptor,
@@ -178,6 +179,7 @@ export interface RexStatusInfo {
   remoteSessions?: number;
   /** Cached remote Rex block count across already-cached remote hosts; omitted when unknown. */
   remoteBlocks?: number;
+  reason?: BackendProbeFailureReason;
   diagnostic?: string;
 }
 
@@ -288,19 +290,22 @@ export class RexClient implements PaneBackend {
           version: null,
           sessions: 0,
           blocks: 0,
+          reason: "failed",
           diagnostic: "Found non-Superlogical rex binary (expected JSON from 'rex version --json')",
         };
       }
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
       this.blocks.localRestoreDisabled = null;
+      const notInstalled = isEnoentBinaryError(error);
       return {
         installed: false,
         running: false,
         version: null,
         sessions: 0,
         blocks: 0,
-        diagnostic: isEnoentBinaryError(error)
+        reason: notInstalled ? "not_installed" : "failed",
+        diagnostic: notInstalled
           ? "rex binary not found on PATH or standard install locations"
           : `rex version check failed: ${error instanceof Error ? error.message : String(error)}`,
       };
@@ -309,6 +314,18 @@ export class RexClient implements PaneBackend {
     try {
       const { stdout } = await this.transport.runServerFor(null, ["server", "status", "--json"], { signal: options.signal });
       const statusObj = asRecord(parseJsonSafe(stdout));
+      if (stdout.trim().length > 0 && statusObj === null) {
+        this.blocks.localRestoreDisabled = null;
+        return {
+          installed: true,
+          running: false,
+          version,
+          sessions: 0,
+          blocks: 0,
+          reason: "failed",
+          diagnostic: "rex server status returned invalid JSON",
+        };
+      }
       const apiRevision = asNumber(statusObj?.api_revision);
       if (apiRevision !== undefined) {
         if (apiRevision < 24) this.blocks.hostResumeUnsupported.add("");
@@ -364,6 +381,7 @@ export class RexClient implements PaneBackend {
           version,
           sessions: 0,
           blocks: 0,
+          reason: "not_running",
           diagnostic: "Rex installed (no active Rex server running)",
         };
       }
@@ -373,6 +391,7 @@ export class RexClient implements PaneBackend {
         version,
         sessions: 0,
         blocks: 0,
+        reason: "failed",
         diagnostic: error instanceof Error ? error.message : String(error),
       };
     }
@@ -382,7 +401,9 @@ export class RexClient implements PaneBackend {
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.rexStatus(options);
     if (!status.installed || !status.running) {
-      throw new BackendError("rex_unavailable", status.diagnostic ?? "Rex server is unavailable");
+      throw new BackendError("rex_unavailable", status.diagnostic ?? "Rex server is unavailable", {
+        healthReason: status.reason ?? "failed",
+      });
     }
     const cleanVer = (status.version ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "");
     return {

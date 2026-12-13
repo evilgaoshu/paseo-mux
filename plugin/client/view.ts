@@ -1,3 +1,4 @@
+import { classifyBackendHealth } from "./backend-health.js";
 import {
   agentLabel,
   backendLabel,
@@ -1134,13 +1135,18 @@ export function backendSummary(
   }
   if (connection.status !== "connected") return { tone: "danger", text: "No backend reachable" };
   if (!backends) return { tone: "success", text: "Connected" };
-  const all = [
-    { label: "herdr-core", health: backends.herdrCore },
-    { label: "Rex", health: backends.rex },
-    { label: "tmux", health: backends.tmux },
-  ].filter((entry) => entry.health?.enabled);
-  const up = all.filter((entry) => entry.health?.available).map((entry) => entry.label);
-  const down = all.length - up.length;
-  const text = [up.join(" · ") || "Connected", down ? `${down} down` : null].filter(Boolean).join(" · ");
-  return { tone: down ? "warning" : "success", text };
+  const enabled: Array<{
+    kind: BackendKind;
+    label: string;
+    health: NonNullable<BackendsHealth["herdrCore"] | BackendsHealth["rex"] | BackendsHealth["tmux"]>;
+  }> = [];
+  if (backends.herdrCore?.enabled) enabled.push({ kind: "herdr-core", label: "herdr-core", health: backends.herdrCore });
+  if (backends.rex?.enabled) enabled.push({ kind: "rex", label: "Rex", health: backends.rex });
+  if (backends.tmux.enabled) enabled.push({ kind: "tmux", label: "tmux", health: backends.tmux });
+  const up = enabled.filter((entry) => entry.health.available).map((entry) => entry.label);
+  const down = enabled.filter((entry) => classifyBackendHealth(entry.kind, entry.health).countsAsDown).length;
+  if (down === 0) {
+    return { tone: "success", text: up.join(" · ") || "Connected" };
+  }
+  return { tone: "warning", text: [up.join(" · ") || "Connected", `${down} down`].join(" · ") };
 }

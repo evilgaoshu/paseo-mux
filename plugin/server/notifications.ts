@@ -45,6 +45,8 @@ export interface MuxNotifierOptions {
   send?: (input: PluginNotificationSendInput) => Promise<PluginNotificationSendResult> | PluginNotificationSendResult | undefined;
   /** Active-viewer check wired to `FinishedUnseenStore.isViewing(terminalId, paseoAgentId)`. */
   isViewing?: (terminalId: string, paseoAgentId?: string | null) => boolean;
+  /** Optional host-dedup check: return `true` when Paseo's native agent notification already covers this transition. */
+  isHandledByHost?: (terminalId: string, kind: MuxNotificationKind, paseoAgentId?: string | null) => boolean;
 }
 
 export interface MuxNotifier {
@@ -59,6 +61,8 @@ export interface MuxNotifier {
    * mirroring `FinishedUnseenStore.prune` so backend outages do not wipe baselines.
    */
   prune(liveAgents: Iterable<LivePaneIdentity>, healthyBackends: ReadonlySet<BackendKind> | "all"): void;
+  /** Clear all per-pane baselines so re-enabling background notifications establishes fresh baselines without retroactive firing. */
+  reset(): void;
 }
 
 interface NotifierBaseline {
@@ -176,6 +180,7 @@ function buildNotificationPayload(
 export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier {
   const send = options.send;
   const isViewing = options.isViewing;
+  const isHandledByHost = options.isHandledByHost;
   const baselines = new Map<string, NotifierBaseline>();
 
   const observePane = (input: NotifyPaneInput): boolean => {
@@ -234,13 +239,14 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
       kind = "finished";
     }
 
-    // Always advance baseline before checking suppression flags so re-enabling notifications or leaving
-    // a chat never triggers a retroactive notification storm.
+    // Always advance baseline before checking suppression flags so re-enabling notifications, leaving
+    // a chat, or closing a live session never triggers a retroactive notification storm.
     baselines.set(terminalId, next);
 
     if (!kind) return false;
     if (!input.notificationsEnabled) return false;
     if (isViewing?.(terminalId, effectiveAgentId)) return false;
+    if (isHandledByHost?.(terminalId, kind, effectiveAgentId)) return false;
     if (!send) return false;
 
     const payload = buildNotificationPayload(input, kind, effectiveAgentId);
@@ -279,5 +285,9 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
     }
   };
 
-  return { observePane, prune };
+  const reset = (): void => {
+    baselines.clear();
+  };
+
+  return { observePane, prune, reset };
 }

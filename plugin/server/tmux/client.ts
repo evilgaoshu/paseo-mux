@@ -19,6 +19,7 @@ import {
   BackendError,
   isAbortedOrRetiredError,
   type AgentPromptParams,
+  type BackendProbeFailureReason,
   type BackendSubscription,
   type RequestOptions,
   type SubscriptionDescriptor,
@@ -124,6 +125,7 @@ export interface TmuxStatusInfo {
   running: boolean;
   version: string | null;
   sessions: number;
+  reason?: BackendProbeFailureReason;
   diagnostic?: string;
 }
 
@@ -232,19 +234,32 @@ export class TmuxClient implements PaneBackend {
       versionText = stdout.trim();
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
+      const notInstalled = isEnoentBinaryError(error);
       return {
         installed: false,
         running: false,
         version: null,
         sessions: 0,
-        diagnostic: isEnoentBinaryError(error)
+        reason: notInstalled ? "not_installed" : "failed",
+        diagnostic: notInstalled
           ? "tmux binary not found on PATH"
           : `tmux probe failed: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
 
+    const headerMatch = /^tmux\s+(\S+)/i.exec(versionText);
+    if (!headerMatch) {
+      return {
+        installed: false,
+        running: false,
+        version: null,
+        sessions: 0,
+        reason: "failed",
+        diagnostic: `tmux -V returned unexpected output${versionText ? `: ${versionText.slice(0, 120)}` : ""}`,
+      };
+    }
     const versionMatch = /tmux\s+([0-9][^\s]*)/i.exec(versionText);
-    const version = versionMatch ? versionMatch[1]! : versionText || "unknown";
+    const version = versionMatch ? versionMatch[1]! : headerMatch[1]!;
 
     try {
       const sessions = await rawListSessions(this.execTmux, options);
@@ -265,16 +280,26 @@ export class TmuxClient implements PaneBackend {
         running: false,
         version,
         sessions: 0,
+        reason: "failed",
         diagnostic: error instanceof Error ? error.message : String(error),
       };
     }
   }
 
-  /** Version/protocol probe. Throws if `tmux` is not installed. */
+  /** Version/protocol probe. Throws if `tmux` is not installed or probe failed. */
   async ping(options: RequestOptions = {}): Promise<PingResult> {
     const status = await this.tmuxStatus(options);
     if (!status.installed) {
-      throw new BackendError("tmux_not_installed", status.diagnostic ?? "tmux is not installed");
+      throw new BackendError(
+        status.reason === "not_installed" ? "tmux_not_installed" : "tmux_unavailable",
+        status.diagnostic ?? "tmux is not installed",
+        { healthReason: status.reason ?? "failed" },
+      );
+    }
+    if (status.reason === "failed") {
+      throw new BackendError("tmux_unavailable", status.diagnostic ?? "tmux probe failed", {
+        healthReason: "failed",
+      });
     }
     const cleanVer = (status.version ?? "unknown").replace(/[^A-Za-z0-9._-]/g, "");
     return {

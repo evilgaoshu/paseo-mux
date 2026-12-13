@@ -35,7 +35,7 @@ Every backend implements `PaneBackend` (`server/backend/pane-backend.ts`); `requ
 | `live-session.ts` | Reconcile loop: backend events, 2 s poll, transcript tail |
 | `turns.ts` | `TurnTracker`, a pure turn state machine |
 | `prompt.ts` | Admission, delivery, steer, Stop |
-| `approvals.ts`, `harness/tui-approvals.ts` | Permission cards; TUI dialog parsing and safe Allow/Deny |
+| `approvals.ts`, `harness/tui-approvals.ts` | Permission cards; TUI dialog parsing and scoped Allow/Deny |
 | `config.ts`, `quota.ts` | Model/thinking selection; context and quota telemetry |
 | `submitted-prompt.ts` | Matches a delivered prompt or steer to its transcript user row: exact text first, then with the CLI's own additions undone by `HarnessAdapter.unwrapRecordedPrompt` |
 | `binding.ts` | What a chat is attached to, and its persistence |
@@ -139,4 +139,4 @@ The Rex sandboxes start their own `rex server run` and set `REX_RUNTIME_DIR`: Re
 - User-facing strings say what happened and what to do. TROUBLESHOOTING quotes them; change both together.
 - Uncertain outcomes are reported as uncertain and never retried.
 - Names written to users' machines live in `shared/persisted-names.ts`. Renaming one, a provider id (`mux-*`), an RPC name or a settings id orphans installed state and needs a migration.
-- Approvals never press Enter blindly: the screen is re-read, and Allow is refused unless the dialog matches the card and the cursor is on a one-time yes.
+- Approvals never press Enter blindly: cards label Allow with its scope (`Allow once` or `Trust folder`) and omit Allow when the screen is unrecognised or offers no one-time allow or workspace-trust option; before sending any key, the screen is re-read and Allow is refused unless the live dialog and card scope still match and the cursor is on a one-time yes (or the workspace-trust answer on a `Trust folder` card).

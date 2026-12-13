@@ -27,7 +27,7 @@ export interface ManagementDeps {
    * `enabled` gates each adapter's overview presence (defaults to true). `piEnabled` is preserved for
    * backward-compatible clients. `backendMode` selects `"auto"` (herdr-core + Rex + tmux) or one of `"herdr-core"`, `"rex"`, `"tmux"`.
    */
-  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; defaultLaunchBackend?: LaunchBackend; rexBin?: string; notificationsEnabled?: boolean; enabled?(adapterId: string): boolean }>;
+  readSettings(): Promise<{ piEnabled: boolean; backendMode?: BackendMode; defaultLaunchBackend?: LaunchBackend; herdrCoreSocketPath?: string; rexBin?: string; notificationsEnabled?: boolean; enabled?(adapterId: string): boolean }>;
   /**
    * One backend used as-is instead of composing the configured ones (tests). `connect` resolves its version, or
    * throws when it is unreachable. Production leaves it out and supplies the clients below.
@@ -106,6 +106,12 @@ export interface ManagementDeps {
    * Defaults to `DEFAULT_STATE_POLL_LEASE_MS` (60s).
    */
   statePollLeaseMs?: number;
+  /**
+   * How often (ms) a low-frequency background loop samples backends for notifications when no foreground overview
+   * lease is active, `statePollMs` is configured, and `notifications` is available and enabled. Defaults to
+   * `DEFAULT_BACKGROUND_STATE_POLL_MS` (30s); set `0` to disable background sampling.
+   */
+  backgroundStatePollMs?: number;
   /** TTL (ms) for caching `CompositeBackendClient.checkHealth()` results. Defaults to `DEFAULT_HEALTH_CACHE_TTL_MS` (10s). */
   healthCacheTtlMs?: number;
   /**

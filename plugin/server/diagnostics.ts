@@ -1,6 +1,9 @@
 import { homedir } from "node:os";
 import {
+  backendHealthReasonSchema,
   diagnosticsSchema,
+  sessionHookStateSchema,
+  type BackendHealthReason,
   type BackendsHealth,
   type BlockingSubprocess,
   type CliVersions,
@@ -8,6 +11,7 @@ import {
   type Diagnostics,
   type InputMode,
   type PaseoUsageGuard,
+  type SessionHookStatus,
 } from "../shared/rpc.js";
 import { stripAnsi } from "./backend/shell-quote.js";
 import { checkCompat } from "./compat.js";
@@ -19,11 +23,13 @@ const SAFE_AGENT_CLI_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export interface DiagnosticsInput {
   pluginVersion: string;
+  nodeVersion?: string | null;
   piEnabled: boolean;
   enabledHarnesses?: Readonly<Record<string, boolean>>;
   backend: { connected: boolean; version: string | null; error: string | null };
   companion: CompanionStatus;
   companions?: Readonly<Record<string, CompanionStatus>>;
+  sessionHooks?: Readonly<Record<string, SessionHookStatus>>;
   paseoUsageGuard?: PaseoUsageGuard;
   backends?: BackendsHealth;
   cliVersions?: CliVersions;
@@ -116,11 +122,26 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       ...(blockingSubprocess ? { blockingSubprocess } : {}),
     };
   });
+  const nodeVersion = input.nodeVersion !== undefined ? sanitizeCliVersion(input.nodeVersion, home) : undefined;
   const shortCompanion = (entry: CompanionStatus): CompanionStatus =>
     entry.path === undefined ? { state: entry.state } : { state: entry.state, path: short(entry.path) };
   const companions = input.companions
     ? Object.fromEntries(Object.entries(input.companions).map(([id, entry]) => [id, shortCompanion(entry)]))
     : undefined;
+  const sessionHooks: Record<string, SessionHookStatus> | undefined =
+    input.sessionHooks && typeof input.sessionHooks === "object"
+      ? (() => {
+          const out: Record<string, SessionHookStatus> = {};
+          for (const [id, entry] of Object.entries(input.sessionHooks)) {
+            if (!SAFE_AGENT_CLI_ID_RE.test(id)) continue;
+            if (!entry || typeof entry !== "object") continue;
+            const state = sessionHookStateSchema.safeParse(entry.state);
+            if (!state.success || typeof entry.available !== "boolean") continue;
+            out[id] = { state: state.data, available: entry.available };
+          }
+          return out;
+        })()
+      : undefined;
   const enabledHarnesses = input.enabledHarnesses
     ? Object.fromEntries(Object.entries(input.enabledHarnesses).filter(([, v]) => typeof v === "boolean"))
     : undefined;
@@ -132,6 +153,18 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
         warning: input.paseoUsageGuard.warning,
       }
     : undefined;
+  const copyHealthMeta = (entry: {
+    reason?: BackendHealthReason;
+    configured?: boolean;
+    wasAvailable?: boolean;
+  }) => {
+    const parsedReason = entry.reason !== undefined ? backendHealthReasonSchema.safeParse(entry.reason) : null;
+    return {
+      ...(parsedReason?.success ? { reason: parsedReason.data } : {}),
+      ...(typeof entry.configured === "boolean" ? { configured: entry.configured } : {}),
+      ...(typeof entry.wasAvailable === "boolean" ? { wasAvailable: entry.wasAvailable } : {}),
+    };
+  };
   const backends = input.backends
     ? {
         mode: input.backends.mode,
@@ -140,6 +173,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
               herdrCore: {
                 enabled: input.backends.herdrCore.enabled,
                 available: input.backends.herdrCore.available,
+                ...copyHealthMeta(input.backends.herdrCore),
                 version: input.backends.herdrCore.version,
                 terminals: input.backends.herdrCore.terminals,
                 ...(input.backends.herdrCore.remoteTerminals !== undefined
@@ -152,6 +186,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
         tmux: {
           enabled: input.backends.tmux.enabled,
           available: input.backends.tmux.available,
+          ...copyHealthMeta(input.backends.tmux),
           version: input.backends.tmux.version,
           sessions: input.backends.tmux.sessions,
           error: input.backends.tmux.error === null ? null : short(input.backends.tmux.error).slice(0, MAX_ERROR_CHARS),
@@ -161,6 +196,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
               rex: {
                 enabled: input.backends.rex.enabled,
                 available: input.backends.rex.available,
+                ...copyHealthMeta(input.backends.rex),
                 version: input.backends.rex.version,
                 sessions: input.backends.rex.sessions,
                 ...(input.backends.rex.remoteSessions !== undefined
@@ -209,6 +245,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
   });
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
+    ...(nodeVersion !== undefined ? { nodeVersion } : {}),
     piEnabled: input.piEnabled,
     ...(enabledHarnesses ? { enabledHarnesses } : {}),
     backend: {
@@ -218,6 +255,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     },
     companion: shortCompanion(input.companion),
     ...(companions ? { companions } : {}),
+    ...(sessionHooks ? { sessionHooks } : {}),
     ...(paseoUsageGuard ? { paseoUsageGuard } : {}),
     ...(backends ? { backends } : {}),
     ...(cliVersions ? { cliVersions } : {}),

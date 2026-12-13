@@ -189,8 +189,8 @@ describe("CompositeBackendClient", () => {
     const health = await composite.checkHealth();
     expect(health).toEqual({
       mode: "auto",
-      herdrCore: { enabled: true, available: true, version: "0.1.23", terminals: 1, error: null },
-      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+      herdrCore: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "0.1.23", terminals: 1, error: null },
+      tmux: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "3.4", sessions: 1, error: null },
     });
   });
 
@@ -521,9 +521,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const health = await composite.checkHealth();
     expect(health).toEqual({
       mode: "auto",
-      herdrCore: { enabled: true, available: true, version: "0.1.23", terminals: 1, error: null },
-      rex: { enabled: true, available: true, version: "0.4.0", sessions: 1, error: null },
-      tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+      herdrCore: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "0.1.23", terminals: 1, error: null },
+      rex: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "0.4.0", sessions: 1, error: null },
+      tmux: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "3.4", sessions: 1, error: null },
     });
 
     // Overview RPC + openMuxTerminal with herdr-core
@@ -543,7 +543,16 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const noChats = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }) } };
     const hcDiag = diagnosticsSchema.parse(await handlers.get("mux.diagnostics")!({}, { paseo: noChats }));
-    expect(hcDiag.backends?.herdrCore).toEqual({ enabled: true, available: true, version: "0.1.23", terminals: 1, error: null });
+    expect(hcDiag.backends?.herdrCore).toEqual({
+      enabled: true,
+      available: true,
+      reason: "ready",
+      configured: true,
+      wasAvailable: true,
+      version: "0.1.23",
+      terminals: 1,
+      error: null,
+    });
 
     const createTerminal = vi.fn(async () => ({}));
     const paseo = { workspaces: { open: async () => ({ id: "ws-hc", terminals: { create: createTerminal } }) } } as never;
@@ -697,9 +706,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       const health = await composite.checkHealth();
       expect(health).toEqual({
         mode: "auto",
-        herdrCore: { enabled: true, available: true, version: "0.1.23", terminals: 1, error: null },
-        rex: { enabled: true, available: true, version: "0.5.2", sessions: 1, error: null },
-        tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
+        herdrCore: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "0.1.23", terminals: 1, error: null },
+        rex: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "0.5.2", sessions: 1, error: null },
+        tmux: { enabled: true, available: true, reason: "ready", configured: false, wasAvailable: true, version: "3.4", sessions: 1, error: null },
       });
 
       const agents = (await composite.request("agent.list")) as { agents: Array<{ pane_id: string; agent: string | null }> };
@@ -1470,6 +1479,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(health.herdrCore).toEqual({
       enabled: true,
       available: true,
+      reason: "ready",
+      configured: false,
+      wasAvailable: true,
       version: "0.2.0",
       terminals: 7,
       remoteTerminals: 17,
@@ -1478,6 +1490,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(health.rex).toEqual({
       enabled: true,
       available: true,
+      reason: "ready",
+      configured: false,
+      wasAvailable: true,
       version: "1.0.1",
       sessions: 2,
       remoteSessions: 4,
@@ -1486,6 +1501,9 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(health.tmux).toEqual({
       enabled: true,
       available: true,
+      reason: "ready",
+      configured: false,
+      wasAvailable: true,
       version: "3.4",
       sessions: 1,
       error: null,
@@ -1522,5 +1540,31 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     const coldHealth = await coldComposite.checkHealth({ force: true });
     expect(coldHealth.herdrCore?.remoteTerminals).toBeUndefined();
     expect(coldHealth.rex?.remoteSessions).toBeUndefined();
+  });
+
+  it("checkHealth preserves wasAvailable: true after a previously reachable backend drops", async () => {
+    let hcOnline = true;
+    const composite = createCompositeBackend({
+      mode: "auto",
+      healthCacheTtlMs: 0,
+      herdrCore: mockBackend({
+        ping: async () => {
+          if (!hcOnline) {
+            throw new BackendError("hc_unavailable", "connect ENOENT /tmp/hc.sock", { healthReason: "not_running" });
+          }
+          return { type: "pong", version: "0.2.0", protocol: 1, capabilities: { backend: "herdr-core", liveTerminals: 1 } };
+        },
+      }),
+      tmux: mockBackend({
+        ping: async () => ({ type: "pong", version: "3.4", protocol: 1, capabilities: { backend: "tmux", sessions: 1 } }),
+      }),
+    });
+
+    const before = await composite.checkHealth({ force: true });
+    expect(before.herdrCore).toMatchObject({ available: true, reason: "ready", wasAvailable: true });
+
+    hcOnline = false;
+    const after = await composite.checkHealth({ force: true });
+    expect(after.herdrCore).toMatchObject({ available: false, reason: "not_running", wasAvailable: true });
   });
 });

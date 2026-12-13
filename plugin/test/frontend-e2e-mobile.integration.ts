@@ -503,11 +503,15 @@ interface HitTestBox {
   readonly width: number;
   readonly height: number;
   readonly hittable: boolean;
+  readonly scrollWidth: number;
+  readonly clientWidth: number;
+  readonly textScrollWidth: number;
+  readonly textClientWidth: number;
 }
 
 /**
  * Scrolls the nearest scrollable ancestor (or element itself) so a button matching `textPattern` is brought into view,
- * then returns its viewport bounding box and whether `document.elementFromPoint(cx, cy)` hits the button.
+ * then returns its viewport bounding box, overflow metrics, and whether `document.elementFromPoint(cx, cy)` hits the button.
  */
 async function scrollAndMeasureButton(page: Page, exactOrSubstringText: string): Promise<HitTestBox | null> {
   return await page.evaluate<HitTestBox | null>(`(() => {
@@ -526,6 +530,13 @@ async function scrollAndMeasureButton(page: Page, exactOrSubstringText: string):
     const cy = Math.round(r.top + r.height / 2);
     const hit = document.elementFromPoint(cx, cy);
     const hittable = Boolean(hit && (hit === target || target.contains(hit) || hit.contains(target)));
+    const labelLeaf =
+      [...target.querySelectorAll("*")].find(
+        (el) =>
+          el.childElementCount === 0 &&
+          el.clientWidth > 0 &&
+          (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim().includes(needle),
+      ) || target;
     return {
       left: Math.round(r.left),
       right: Math.round(r.right),
@@ -534,6 +545,10 @@ async function scrollAndMeasureButton(page: Page, exactOrSubstringText: string):
       width: Math.round(r.width),
       height: Math.round(r.height),
       hittable,
+      scrollWidth: Math.round(target.scrollWidth),
+      clientWidth: Math.round(target.clientWidth),
+      textScrollWidth: Math.round(labelLeaf.scrollWidth),
+      textClientWidth: Math.round(labelLeaf.clientWidth),
     };
   })()`);
 }
@@ -871,7 +886,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await page.getByText("This terminates the terminal process", { exact: false }).first().waitFor({ state: "detached", timeout: 10_000 });
       await dismissMobileSheet(page, "Open in terminal");
 
-      // 6. Chat page approval card (`[Allow]` / `[Deny]`) + Composer `Mux` pill on narrow viewport.
+      // 6. Chat page approval card (`[Trust folder]` / `[Deny]`) + Composer `Mux` pill on narrow viewport.
       // 1-blocked banner renders a single "Open" button (no Show/Next) for one-tap navigation to the blocked agent.
       expect(
         await page.locator("button, [role='button']").filter({ hasText: /^(Show|Next)$/ }).count(),
@@ -884,19 +899,21 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         `${profile.name} approval card rendered in chat`,
         async () => {
           const text = await readPageText(page);
-          return text.includes("Yes, I trust this folder") || text.includes("Quick safety check") ? true : undefined;
+          const hasPrompt = text.includes("Yes, I trust this folder") || text.includes("Quick safety check");
+          const hasPreface = text.includes("This choice is saved for this folder and is not a one-time approval.");
+          return hasPrompt && hasPreface ? true : undefined;
         },
         20_000,
       );
       await page.waitForTimeout(250);
       expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
 
-      const allowBox = await scrollAndMeasureButton(page, "Allow");
+      const trustBox = await scrollAndMeasureButton(page, "Trust folder");
       const denyBox = await scrollAndMeasureButton(page, "Deny");
-      expect(allowBox, `${profile.name} chat approval [Allow] button`).not.toBeNull();
+      expect(trustBox, `${profile.name} chat approval [Trust folder] button`).not.toBeNull();
       expect(denyBox, `${profile.name} chat approval [Deny] button`).not.toBeNull();
       for (const [label, box] of [
-        ["Allow", allowBox!],
+        ["Trust folder", trustBox!],
         ["Deny", denyBox!],
       ] as const) {
         expect(box.left, `${profile.name} [${label}] left`).toBeGreaterThanOrEqual(0);
@@ -904,6 +921,8 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         expect(box.top, `${profile.name} [${label}] top`).toBeGreaterThanOrEqual(0);
         expect(box.bottom, `${profile.name} [${label}] bottom`).toBeLessThanOrEqual(height);
         expect(box.hittable, `${profile.name} [${label}] clickable`).toBe(true);
+        expect(box.scrollWidth, `${profile.name} [${label}] button scrollWidth`).toBeLessThanOrEqual(box.clientWidth + 1);
+        expect(box.textScrollWidth, `${profile.name} [${label}] text scrollWidth`).toBeLessThanOrEqual(box.textClientWidth + 1);
       }
 
       const muxHomePill = page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first();
@@ -914,6 +933,38 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(muxHomeBox!.x + muxHomeBox!.width).toBeLessThanOrEqual(width + 1);
       expect(muxHomeBox!.y + muxHomeBox!.height).toBeLessThanOrEqual(height);
       await page.screenshot({ path: shot(opts.approvalShot) });
+
+      if (opts.checkTouchAndRefresh) {
+        // Verify narrow 360px phone width: scoped `[Trust folder]` and `[Deny]` labels stay untruncated with zero horizontal overflow.
+        const narrowWidth = 360;
+        try {
+          await page.setViewportSize({ width: narrowWidth, height });
+          await page.waitForTimeout(250);
+          expect(
+            await page.evaluate<number>("document.documentElement.scrollWidth"),
+            "360px approval card horizontal overflow",
+          ).toBeLessThanOrEqual(narrowWidth);
+          const narrowTrustBox = await scrollAndMeasureButton(page, "Trust folder");
+          const narrowDenyBox = await scrollAndMeasureButton(page, "Deny");
+          expect(narrowTrustBox, "360px chat approval [Trust folder] button").not.toBeNull();
+          expect(narrowDenyBox, "360px chat approval [Deny] button").not.toBeNull();
+          for (const [label, box] of [
+            ["Trust folder", narrowTrustBox!],
+            ["Deny", narrowDenyBox!],
+          ] as const) {
+            expect(box.left, `360px [${label}] left`).toBeGreaterThanOrEqual(0);
+            expect(box.right, `360px [${label}] right`).toBeLessThanOrEqual(narrowWidth + 1);
+            expect(box.top, `360px [${label}] top`).toBeGreaterThanOrEqual(0);
+            expect(box.bottom, `360px [${label}] bottom`).toBeLessThanOrEqual(height);
+            expect(box.hittable, `360px [${label}] clickable`).toBe(true);
+            expect(box.scrollWidth, `360px [${label}] button scrollWidth`).toBeLessThanOrEqual(box.clientWidth + 1);
+            expect(box.textScrollWidth, `360px [${label}] text scrollWidth`).toBeLessThanOrEqual(box.textClientWidth + 1);
+          }
+        } finally {
+          await page.setViewportSize({ width, height });
+          await page.waitForTimeout(200);
+        }
+      }
 
       // 7. Composer `Queued (1)` pill & popover on narrow viewport using zero-token held turn + steer in fake-claude.
       const gateName = `mob-q-${profile.id}`;
@@ -1585,7 +1636,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(await desktopPage.evaluate<boolean>("document.hasFocus()")).toBe(true);
       expect(await mobilePage.evaluate<boolean>("document.hasFocus()")).toBe(true);
 
-      // --- Part A: Live Approval Sync (Mobile taps [Allow] -> Desktop UI & terminal pane both advance/clear) ---
+      // --- Part A: Live Approval Sync (Mobile taps [Trust folder] -> Desktop UI & terminal pane both advance/clear) ---
       // Desktop opens the live approval chat and sees BOTH the approval card AND sidebar blocked badge (`1`).
       const desktopWsRow = desktopPage.getByTestId("sidebar-project-workspace-list-scroll").getByText("work", { exact: true }).last();
       await desktopWsRow.waitFor({ state: "visible", timeout: 15_000 });
@@ -1603,7 +1654,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       );
       await desktopPage.getByTestId("mux-sidebar-badge-blocked").waitFor({ state: "visible", timeout: 15_000 });
 
-      // Mobile opens Overview -> sees `1 agent needs you` -> taps `Open` (one tap) to jump to the approval chat -> taps `[Allow]`.
+      // Mobile opens Overview -> sees `1 agent needs you` -> taps `Open` (one tap) to jump to the approval chat -> taps `[Trust folder]`.
       await openMuxOverview(mobilePage, "mob-ws");
       await mobilePage.getByText("1 agent needs you", { exact: false }).first().waitFor({ state: "visible", timeout: 20_000 });
       await mobilePage.locator("button, [role='button']").filter({ hasText: /^Open$/ }).first().tap();
@@ -1616,7 +1667,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         20_000,
       );
 
-      const mobileAllowBtn = mobilePage.getByRole("button", { name: "Allow", exact: true }).last();
+      const mobileAllowBtn = mobilePage.getByRole("button", { name: "Trust folder", exact: true }).last();
       await mobileAllowBtn.waitFor({ state: "visible", timeout: 10_000 });
       await mobileAllowBtn.tap();
 
@@ -1634,11 +1685,11 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(sentKeys).toContain("down");
       expect(sentKeys).toContain("enter");
 
-      // 2. Mobile live approval action card clears (Allow/Deny buttons and action prompt detach; resolved history may remain).
+      // 2. Mobile live approval action card clears (Trust folder/Deny buttons and action prompt detach; resolved history may remain).
       await waitFor(
         "Mobile approval action card cleared",
         async () => {
-          const allowCount = await mobilePage.getByRole("button", { name: "Allow", exact: true }).count();
+          const allowCount = await mobilePage.getByRole("button", { name: "Trust folder", exact: true }).count();
           const text = await readPageText(mobilePage);
           return allowCount === 0 && !text.includes("How would you like to proceed?") ? true : undefined;
         },
@@ -1649,7 +1700,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       await waitFor(
         "Desktop approval action card cleared in real time",
         async () => {
-          const allowCount = await desktopPage.getByRole("button", { name: "Allow", exact: true }).count();
+          const allowCount = await desktopPage.getByRole("button", { name: "Trust folder", exact: true }).count();
           const text = await readPageText(desktopPage);
           return allowCount === 0 && !text.includes("How would you like to proceed?") ? true : undefined;
         },

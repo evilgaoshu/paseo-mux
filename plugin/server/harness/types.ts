@@ -232,6 +232,8 @@ export type ConfigureResult =
   | { type: "uncertain"; message: string };
 export interface ConfigTarget { pid: number; ref: AgentSessionRef; instanceId: string; }
 
+export type ApprovalAllowScope = "once" | "trust" | "none";
+
 /** P3.6 approvals and questions (contract frozen 2026-10-14). Ids are opaque, harness-issued and never reused. */
 export interface PendingApproval {
   id: string;
@@ -247,6 +249,8 @@ export interface PendingApproval {
   approvalMode?: string;
   /** Structured TUI options observed for this approval, when available. */
   options?: readonly ApprovalOptionDescriptor[];
+  /** What the Allow button on this card may confirm (`"none"` = Deny-only; absent = non-TUI approval). */
+  allowScope?: ApprovalAllowScope;
   /** Earlier placeholder/unrecognised approval card id replaced by this fuller card. */
   supersedes?: string;
   createdAt: string;
