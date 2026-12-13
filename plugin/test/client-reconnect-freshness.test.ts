@@ -1041,19 +1041,18 @@ describe("OverviewStatusBadge leaf clock isolation", () => {
   });
 });
 
-describe("Stale UI gating on PaneRow, PaneSheet, and ClosePaneSheet", () => {
+describe("Stale UI gating on PaneRow and PaneSheet", () => {
   beforeEach(() => {
     mockRpcSpy.mockClear();
     mockNavigation.openAgent.mockClear();
     mockNavigation.openWorkspace.mockClear();
   });
 
-  it("disables PaneRow inline close when stale while keeping Open chat, Open terminal, and Details enabled", async () => {
+  it("omits inline close on PaneRow and keeps Open chat, Open terminal, and Details enabled", async () => {
     const { PaneRow } = await import(paneRowModPath);
     const { useStyles } = await import(stylesModPath);
     const item = makeFlatAgent();
     const onMore = vi.fn();
-    const onClosePane = vi.fn();
     const onChanged = vi.fn();
 
     const tree = renderTree(
@@ -1064,28 +1063,22 @@ describe("Stale UI gating on PaneRow, PaneSheet, and ClosePaneSheet", () => {
             item,
             skewMs: 0,
             first: true,
-            stale: true,
             compact: false,
             theme: theme as never,
             styles: styles as never,
             navigation: mockNavigation as never,
             onChanged,
             onMore,
-            onClosePane,
           }),
       }),
     );
 
     try {
-      const closeBtn = tree.root.find(
-        (node) => (node.type as unknown) === "Pressable" && String(node.props?.accessibilityLabel ?? "").startsWith("Close Claude work"),
-      );
-      expect(closeBtn.props.disabled).toBe(true);
-      expect(String(closeBtn.props.accessibilityLabel)).toContain("unavailable while reconnecting");
-      act(() => {
-        (closeBtn.props.onPress as () => void)();
-      });
-      expect(onClosePane).not.toHaveBeenCalled();
+      expect(
+        tree.root.findAll(
+          (node) => (node.type as unknown) === "Pressable" && String(node.props?.accessibilityLabel ?? "").startsWith("Close Claude work"),
+        ),
+      ).toHaveLength(0);
 
       // Details ("More for …") stays enabled!
       const moreBtn = tree.root.find(
@@ -1299,54 +1292,6 @@ describe("Stale UI gating on PaneRow, PaneSheet, and ClosePaneSheet", () => {
       expect(
         tree.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Restart"),
       ).toHaveLength(0);
-    } finally {
-      tree.unmount();
-    }
-  });
-
-  it("disables Close in ClosePaneSheet when stale with explanation text while keeping Cancel enabled", async () => {
-    const { ClosePaneSheet } = await import(paneSheetModPath);
-    const { useStyles } = await import(stylesModPath);
-    const item = makeFlatAgent();
-    const onClose = vi.fn();
-    const onChanged = vi.fn();
-
-    const tree = renderTree(
-      React.createElement(StyledHarness, {
-        useStylesHook: useStyles,
-        render: (styles) =>
-          React.createElement(ClosePaneSheet, {
-            item,
-            onClose,
-            stale: true,
-            staleReason: RECONNECTING_STALE_REASON,
-            styles: styles as never,
-            onChanged,
-          }),
-      }),
-    );
-
-    try {
-      expect(collectText(tree.root).join(" ")).toContain(RECONNECTING_STALE_REASON);
-
-      const closeBtn = tree.root.find(
-        (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Close",
-      );
-      const cancelBtn = tree.root.find(
-        (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Cancel",
-      );
-      expect(closeBtn.props.disabled).toBe(true);
-      expect(cancelBtn.props.disabled).toBeFalsy();
-
-      act(() => {
-        (closeBtn.props.onPress as () => void)();
-      });
-      expect(mockRpcSpy).not.toHaveBeenCalled();
-
-      act(() => {
-        (cancelBtn.props.onPress as () => void)();
-      });
-      expect(onClose).toHaveBeenCalledTimes(1);
     } finally {
       tree.unmount();
     }

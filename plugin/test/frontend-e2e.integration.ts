@@ -1839,42 +1839,23 @@ esac
     await desktopPage.keyboard.press("Escape");
     await sortDialog.waitFor({ state: "detached", timeout: 10_000 });
 
-    // 3. ClosePaneSheet checkbox: open on a pane bound to a Paseo chat so the archive checkbox renders,
-    // verify real DOM role='checkbox' + aria-checked='true' initially and toggles to 'false' / 'true'.
+    // 3. PaneSheet inline close confirmation checkbox (no inline × button on the row; Close lives under ··· -> Danger zone):
+    // open on a pane bound to a Paseo chat so the archive checkbox renders, verify real DOM role='checkbox' + aria-checked toggling,
+    // and verify Cancel + Escape dismissal.
     const ov = await call(muxOverviewRpc, {});
     const linkedAgent = ov.workspaces
       .flatMap((w) => w.tabs.flatMap((t) => t.agents))
       .find((a) => Boolean(a.paseoAgentId));
     expect(linkedAgent).toBeDefined();
     const linkedLabel = agentLabel(linkedAgent!);
-    const closeLinkedBtn = desktopPage
-      .locator(
-        `button[aria-label=${JSON.stringify(`Close ${linkedLabel}`)}]:visible, [role='button'][aria-label=${JSON.stringify(`Close ${linkedLabel}`)}]:visible`,
-      )
-      .first();
-    await closeLinkedBtn.waitFor({ state: "visible", timeout: 10_000 });
-    await closeLinkedBtn.click();
-    const closeDialog = desktopPage.locator("[role='dialog']:visible").first();
-    await closeDialog.waitFor({ state: "visible", timeout: 10_000 });
+    expect(
+      await desktopPage
+        .locator(
+          `button[aria-label=${JSON.stringify(`Close ${linkedLabel}`)}]:visible, [role='button'][aria-label=${JSON.stringify(`Close ${linkedLabel}`)}]:visible`,
+        )
+        .count(),
+    ).toBe(0);
 
-    const checkbox = closeDialog.locator("[role='checkbox']").first();
-    await checkbox.waitFor({ state: "visible", timeout: 10_000 });
-    expect(await checkbox.getAttribute("aria-checked")).toBe("true");
-    await checkbox.click();
-    expect(await checkbox.getAttribute("aria-checked")).toBe("false");
-    await checkbox.click();
-    expect(await checkbox.getAttribute("aria-checked")).toBe("true");
-
-    // Close via Cancel button click, then reopen and close via Escape.
-    await closeDialog.locator("button, [role='button']").filter({ hasText: /^Cancel$/ }).first().click();
-    await closeDialog.waitFor({ state: "detached", timeout: 10_000 });
-
-    await closeLinkedBtn.click();
-    await closeDialog.waitFor({ state: "visible", timeout: 10_000 });
-    await desktopPage.keyboard.press("Escape");
-    await closeDialog.waitFor({ state: "detached", timeout: 10_000 });
-
-    // 4. PaneSheet inline close confirmation checkbox + open/close via click and Escape.
     const moreLinkedBtn = desktopPage
       .locator(
         `button[aria-label=${JSON.stringify(`More for ${linkedLabel}`)}]:visible, [role='button'][aria-label=${JSON.stringify(`More for ${linkedLabel}`)}]:visible`,
@@ -1890,6 +1871,10 @@ esac
     expect(await inlineCheckbox.getAttribute("aria-checked")).toBe("true");
     await inlineCheckbox.click();
     expect(await inlineCheckbox.getAttribute("aria-checked")).toBe("false");
+    await inlineCheckbox.click();
+    expect(await inlineCheckbox.getAttribute("aria-checked")).toBe("true");
+    await paneDialog.locator("button, [role='button']").filter({ hasText: /^Cancel$/ }).first().click();
+    await paneDialog.locator("button, [role='button']").filter({ hasText: /^Close pane$/ }).first().waitFor({ state: "visible", timeout: 10_000 });
     const paneCloseBtn = paneDialog.locator("button[aria-label='Close'], [role='button'][aria-label='Close']").first();
     if (await paneCloseBtn.isVisible().catch(() => false)) {
       await paneCloseBtn.click();

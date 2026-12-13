@@ -228,7 +228,6 @@ async function renderPaneRow(opts: {
   compact?: boolean;
   navigation?: TestNavigation;
   onMore?: ReturnType<typeof vi.fn>;
-  onClosePane?: ReturnType<typeof vi.fn> | undefined;
 } = {}) {
   const item = opts.item ?? makeItem();
   const compact = opts.compact ?? true;
@@ -243,7 +242,6 @@ async function renderPaneRow(opts: {
   };
   stateCursor = 0;
   const onMore = opts.onMore ?? vi.fn();
-  const onClosePane = "onClosePane" in opts ? opts.onClosePane : vi.fn();
   const tree = PaneRow.type({
     item,
     skewMs: opts.skewMs ?? 0,
@@ -261,11 +259,10 @@ async function renderPaneRow(opts: {
     navigation: "navigation" in opts ? opts.navigation : NAVIGATION,
     onChanged: vi.fn(),
     onMore,
-    onClosePane,
   });
   const contentNode = collectElements(tree, (el) => el.type === PaneRowContent)[0];
   const metaTree = contentNode?.props ? PaneRowContent.type(contentNode.props) : null;
-  return { tree, metaTree, contentNode, PaneRowContent, styles, toneColor, onMore, onClosePane };
+  return { tree, metaTree, contentNode, PaneRowContent, styles, toneColor, onMore };
 }
 
 function findMetaRow(metaTree: unknown, styles: TestStyles): ElementNode | undefined {
@@ -669,24 +666,29 @@ describe("PaneRow narrow-screen (375pt) layout & action decluttering", () => {
 });
 
 describe("PaneRow Pressable pressed state and live accessibilityLabel", () => {
-  it("applies styles.pressed when pressed on an actionable row and not when unpressed", async () => {
-    const { metaTree, styles } = await renderPaneRow({ compact: true });
-    const pressables = collectElements(metaTree, (el) => el.type === "Pressable");
+  it("applies styles.pressed on the full outer paneRow when pressed on an actionable row and not when unpressed", async () => {
+    const initial = await renderPaneRow({ compact: true });
+    const pressables = collectElements(initial.metaTree, (el) => el.type === "Pressable");
     expect(pressables).toHaveLength(1);
 
     const pressable = pressables[0]!;
     expect(pressable.props?.disabled).toBe(false);
     expect(pressable.props?.accessibilityRole).toBe("button");
     expect(pressable.props?.accessibilityState).toEqual({ busy: false, disabled: false });
-    expect(typeof pressable.props?.style).toBe("function");
+    const getOuterRow = (tree: unknown) =>
+      collectElements(tree, (el) => el.type === "View" && typeof el.props?.onPointerEnter === "function")[0]!;
 
-    const styleFn = pressable.props?.style as (state: { pressed: boolean }) => unknown;
-    const unpressed = flattenStyle(styleFn({ pressed: false }));
-    const pressed = flattenStyle(styleFn({ pressed: true }));
+    const unpressedInner = flattenStyle(pressable.props?.style);
+    expect(unpressedInner).toMatchObject({ flexDirection: "row", flex: 1, minWidth: 0, gap: 10 });
+    expect(flattenStyle(getOuterRow(initial.tree).props?.style).opacity).toBeUndefined();
 
-    expect(unpressed).toMatchObject({ flexDirection: "row", flex: 1, minWidth: 0, gap: 10 });
-    expect(unpressed.opacity).toBeUndefined();
-    expect(pressed).toMatchObject({ flexDirection: "row", flex: 1, minWidth: 0, gap: 10, opacity: styles.pressed.opacity });
+    (pressable.props!.onPressIn as () => void)();
+    const pressedRender = await renderPaneRow({ compact: true });
+    expect(flattenStyle(getOuterRow(pressedRender.tree).props?.style).opacity).toBe(pressedRender.styles.pressed.opacity);
+
+    (pressable.props!.onPressOut as () => void)();
+    const releasedRender = await renderPaneRow({ compact: true });
+    expect(flattenStyle(getOuterRow(releasedRender.tree).props?.style).opacity).toBeUndefined();
   });
 
   it("updates Pressable accessibilityLabel inside the ticking leaf as time advances without re-rendering PaneRow", async () => {
@@ -709,22 +711,28 @@ describe("PaneRow Pressable pressed state and live accessibilityLabel", () => {
   });
 
   it("suppresses pressed state when busy or when the row has no primary action", async () => {
+    const getOuterRow = (tree: unknown) =>
+      collectElements(tree, (el) => el.type === "View" && typeof el.props?.onPointerEnter === "function")[0]!;
+
     mockOpenAgentState.link.isPending = true;
-    const busyRender = await renderPaneRow({ compact: true });
-    const busyPressable = collectElements(busyRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    const busyInitial = await renderPaneRow({ compact: true });
+    const busyPressable = collectElements(busyInitial.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(busyPressable.props?.disabled).toBe(true);
     expect(busyPressable.props?.accessibilityState).toEqual({ busy: true, disabled: true });
-    const busyStyleFn = busyPressable.props?.style as (state: { pressed: boolean }) => unknown;
-    expect(flattenStyle(busyStyleFn({ pressed: true })).opacity).toBeUndefined();
+    (busyPressable.props!.onPressIn as () => void)();
+    const busyRender = await renderPaneRow({ compact: true });
+    expect(flattenStyle(getOuterRow(busyRender.tree).props?.style).opacity).toBeUndefined();
 
     mockOpenAgentState.link.isPending = false;
-    const nonNavRender = await renderPaneRow({ compact: true, navigation: undefined });
-    const nonNavPressable = collectElements(nonNavRender.metaTree, (el) => el.type === "Pressable")[0]!;
+    stateSlots = [];
+    const nonNavInitial = await renderPaneRow({ compact: true, navigation: undefined });
+    const nonNavPressable = collectElements(nonNavInitial.metaTree, (el) => el.type === "Pressable")[0]!;
     expect(nonNavPressable.props?.disabled).toBe(true);
     expect(nonNavPressable.props?.accessibilityRole).toBe("text");
     expect(nonNavPressable.props?.accessibilityState).toBeUndefined();
-    const nonNavStyleFn = nonNavPressable.props?.style as (state: { pressed: boolean }) => unknown;
-    expect(flattenStyle(nonNavStyleFn({ pressed: true })).opacity).toBeUndefined();
+    (nonNavPressable.props!.onPressIn as () => void)();
+    const nonNavRender = await renderPaneRow({ compact: true, navigation: undefined });
+    expect(flattenStyle(getOuterRow(nonNavRender.tree).props?.style).opacity).toBeUndefined();
   });
 
   it("shows an open started elsewhere (the pane's sheet) as Opening… on the row, busy, without its own mutation pending", async () => {
@@ -1005,38 +1013,19 @@ describe("PaneRow cross-host herdr-core actions, accessibilityHint, and link err
   });
 });
 
-describe("PaneRow inline close button (Scheme B)", () => {
-  it("renders inline × beside ⋯ on wide local rows and invokes onClosePane(item) for confirmation", async () => {
-    const item = makeItem({ terminalId: "hc:t1", paneId: "hc:p1", title: "Build worker" });
-    const onClosePane = vi.fn();
+describe("PaneRow full-row highlight and overflow actions", () => {
+  it("omits inline × on wide, compact, and remote rows, keeping ⋯ as the overflow entry", async () => {
+    const localItem = makeItem({ terminalId: "hc:t1", paneId: "hc:p1", title: "Build worker" });
     const onMore = vi.fn();
-    const { tree } = await renderPaneRow({ item, compact: false, onClosePane, onMore });
-
-    const iconButtons = collectElements(tree, (el) => el.type === IconButton);
-    expect(iconButtons.map((b) => [b.props?.icon, b.props?.label, b.props?.disabled, b.props?.dimmed])).toEqual([
-      ["X", "Close Build worker", false, true],
-      ["Ellipsis", "More for Build worker", undefined, undefined],
+    const wideRender = await renderPaneRow({ item: localItem, compact: false, onMore });
+    const wideIcons = collectElements(wideRender.tree, (el) => el.type === IconButton);
+    expect(wideIcons.map((b) => [b.props?.icon, b.props?.label])).toEqual([
+      ["Ellipsis", "More for Build worker"],
     ]);
+    (wideIcons[0]!.props!.onPress as () => void)();
+    expect(onMore).toHaveBeenCalledOnce();
+    expect(onMore).toHaveBeenCalledWith(localItem);
 
-    // Hovering or focusing × reveals it (`dimmed: false`); leaving dims it back (`dimmed: true`).
-    const rowView = collectElements(tree, (el) => el.type === "View" && typeof el.props?.onPointerEnter === "function")[0]!;
-    (rowView.props!.onPointerEnter as () => void)();
-    const hoveredRender = await renderPaneRow({ item, compact: false, onClosePane, onMore });
-    expect(collectElements(hoveredRender.tree, (el) => el.type === IconButton)[0]!.props?.dimmed).toBe(false);
-    (rowView.props!.onPointerLeave as () => void)();
-    (iconButtons[0]!.props!.onFocusChange as (focused: boolean) => void)(true);
-    const focusedRender = await renderPaneRow({ item, compact: false, onClosePane, onMore });
-    expect(collectElements(focusedRender.tree, (el) => el.type === IconButton)[0]!.props?.dimmed).toBe(false);
-    (iconButtons[0]!.props!.onFocusChange as (focused: boolean) => void)(false);
-
-    (iconButtons[0]!.props!.onPress as () => void)();
-    expect(onClosePane).toHaveBeenCalledOnce();
-    expect(onClosePane).toHaveBeenCalledWith(item);
-    expect(onMore).not.toHaveBeenCalled();
-  });
-
-  it("hides inline × on compact rows and remote rows", async () => {
-    const localItem = makeItem({ terminalId: "hc:t1", paneId: "hc:p1", title: "Local shell" });
     const compactRender = await renderPaneRow({ item: localItem, compact: true });
     expect(collectElements(compactRender.tree, (el) => el.type === IconButton).map((b) => b.props?.icon)).toEqual(["Ellipsis"]);
 
@@ -1045,29 +1034,54 @@ describe("PaneRow inline close button (Scheme B)", () => {
     expect(collectElements(remoteWideRender.tree, (el) => el.type === IconButton).map((b) => b.props?.icon)).toEqual(["Ellipsis"]);
   });
 
-  it("disables inline × while the row is busy", async () => {
-    mockOpenAgentState.link.isPending = true;
-    const { tree } = await renderPaneRow({ item: makeItem({ title: "Busy agent" }), compact: false });
-    const closeBtn = collectElements(tree, (el) => el.type === IconButton && el.props?.icon === "X")[0];
-    expect(closeBtn?.props?.disabled).toBe(true);
-  });
+  it("applies full-row surfaceHovered, focusedInset, and pressed on the outer paneRow container and suppresses them when pressDisabled", async () => {
+    const item = makeItem({ title: "Hoverable row" });
+    const initial = await renderPaneRow({ item, compact: false });
+    const getOuterRow = (tree: unknown) =>
+      collectElements(tree, (el) => el.type === "View" && typeof el.props?.onPointerEnter === "function")[0]!;
 
-  it("applies surfaceHovered and focusedInset on pressable rows and suppresses them when pressDisabled", async () => {
-    const { metaTree, styles } = await renderPaneRow({ item: makeItem({ title: "Hoverable row" }), compact: false });
-    const rowPressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
-    const rowStyle = rowPressable.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
-    expect(rowStyle({ pressed: false, hovered: true, focused: true })).toEqual(
-      expect.arrayContaining([styles.surfaceHovered, styles.focusedInset]),
-    );
-    expect(rowStyle({ pressed: false, hovered: false, focused: false })).not.toContain(styles.surfaceHovered);
-    expect(rowStyle({ pressed: false, hovered: false, focused: false })).not.toContain(styles.focusedInset);
+    // Idle: no hover/focus/pressed style on the outer row; inner Pressable has no partial-row hover/focus box.
+    const outerIdle = getOuterRow(initial.tree);
+    expect(outerIdle.props?.style).toContain(initial.styles.paneRow);
+    expect(outerIdle.props?.style).not.toContain(initial.styles.surfaceHovered);
+    expect(outerIdle.props?.style).not.toContain(initial.styles.focusedInset);
+    const innerPressable = collectElements(initial.metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(Array.isArray(innerPressable.props?.style)).toBe(true);
+    expect(innerPressable.props?.style).not.toContain(initial.styles.surfaceHovered);
+    expect(innerPressable.props?.style).not.toContain(initial.styles.focusedInset);
 
+    // Pointer hover highlights the entire outer paneRow edge-to-edge.
+    (outerIdle.props!.onPointerEnter as () => void)();
+    const hovered = await renderPaneRow({ item, compact: false });
+    const outerHovered = getOuterRow(hovered.tree);
+    expect(outerHovered.props?.style).toContain(hovered.styles.surfaceHovered);
+    expect(outerHovered.props?.style).not.toContain(hovered.styles.focusedInset);
+    (outerHovered.props!.onPointerLeave as () => void)();
+
+    // Keyboard focus on the row highlights and outlines the entire outer paneRow edge-to-edge.
+    (innerPressable.props!.onFocus as () => void)();
+    const focused = await renderPaneRow({ item, compact: false });
+    const outerFocused = getOuterRow(focused.tree);
+    expect(outerFocused.props?.style).toContain(focused.styles.surfaceHovered);
+    expect(outerFocused.props?.style).toContain(focused.styles.focusedInset);
+    (innerPressable.props!.onBlur as () => void)();
+
+    // Press feedback applies across the full outer row.
+    (innerPressable.props!.onPressIn as () => void)();
+    const pressed = await renderPaneRow({ item, compact: false });
+    expect(getOuterRow(pressed.tree).props?.style).toContain(pressed.styles.pressed);
+    (innerPressable.props!.onPressOut as () => void)();
+
+    // When pressDisabled (e.g. busy), hover/focus/press visual states are suppressed on the outer row.
+    (outerIdle.props!.onPointerEnter as () => void)();
+    (innerPressable.props!.onFocus as () => void)();
+    (innerPressable.props!.onPressIn as () => void)();
     mockOpenAgentState.link.isPending = true;
     const busyRender = await renderPaneRow({ item: makeItem({ title: "Disabled row" }), compact: false });
-    const busyPressable = collectElements(busyRender.metaTree, (el) => el.type === "Pressable")[0]!;
-    const busyStyle = busyPressable.props!.style as (state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown[];
-    expect(busyStyle({ pressed: true, hovered: true, focused: true })).not.toContain(busyRender.styles.surfaceHovered);
-    expect(busyStyle({ pressed: true, hovered: true, focused: true })).not.toContain(busyRender.styles.focusedInset);
+    const outerBusy = getOuterRow(busyRender.tree);
+    expect(outerBusy.props?.style).not.toContain(busyRender.styles.surfaceHovered);
+    expect(outerBusy.props?.style).not.toContain(busyRender.styles.focusedInset);
+    expect(outerBusy.props?.style).not.toContain(busyRender.styles.pressed);
   });
 
   it("renders an optional summaryRow slot directly under titleRow when provided", async () => {

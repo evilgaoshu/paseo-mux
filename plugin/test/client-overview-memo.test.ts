@@ -116,7 +116,6 @@ vi.mock("../client/ui/hooks.js", () => ({
 }));
 
 const PaneSheetStub = vi.fn((_props: Record<string, unknown>) => null);
-const ClosePaneSheetStub = vi.fn(() => null);
 const NewSheetStub = vi.fn(() => null);
 const BackendsSheetStub = vi.fn(() => null);
 const FilterSheetStub = vi.fn((_props: Record<string, unknown>) => null);
@@ -125,7 +124,6 @@ const RemoteHostAliasSheetStub = vi.fn((_props: Record<string, unknown>) => null
 
 vi.mock("../client/ui/pane-sheet.js", () => ({
   PaneSheet: (props: Record<string, unknown>) => PaneSheetStub(props),
-  ClosePaneSheet: () => ClosePaneSheetStub(),
 }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet: () => NewSheetStub() }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet: () => BackendsSheetStub() }));

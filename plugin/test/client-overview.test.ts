@@ -167,17 +167,18 @@ const StatusSectionIcon = () => null;
 const PaneRow = () => null;
 const WorkspaceSection = () => null;
 const PaneSheet = () => null;
-const ClosePaneSheet = () => null;
 const NewSheet = () => null;
 const BackendsSheet = () => null;
 const FilterSheet = () => null;
 const SortSheet = () => null;
 const RemoteHostAliasSheet = () => null;
+const RefreshButton = () => null;
 
 vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon, StatusSectionIcon }));
+vi.mock("../client/ui/refresh-button.js", () => ({ RefreshButton }));
 vi.mock("../client/ui/pane-row.js", () => ({ PaneRow }));
 vi.mock("../client/ui/workspace-section.js", () => ({ WorkspaceSection }));
-vi.mock("../client/ui/pane-sheet.js", () => ({ ClosePaneSheet, PaneSheet }));
+vi.mock("../client/ui/pane-sheet.js", () => ({ PaneSheet }));
 vi.mock("../client/ui/new-sheet.js", () => ({ NewSheet }));
 vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
 vi.mock("../client/ui/filter-sheet.js", () => ({ FilterSheet }));
@@ -967,7 +968,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
     const sheet = collectElements(tree, (el) => el.type === PaneSheet)[0];
     expect(sheet?.props?.remoteHosts).toBe(mockRemoteHostsState);
 
-    const refreshBtn = collectElements(tree, (el) => el.type === IconButton && el.props?.label === "Refresh")[0];
+    const refreshBtn = collectElements(tree, (el) => el.type === RefreshButton)[0];
     (refreshBtn?.props?.onPress as (() => void) | undefined)?.();
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(refreshRemote).toHaveBeenCalledTimes(1);
@@ -1046,7 +1047,7 @@ describe("MuxOverviewScreen and WorkspaceSection cross-host herdr-core threading
       "tmux:ws:2",
     ]);
     // The refresh button still goes through refreshRemote, which re-probes only the hosts in scope (none here).
-    (collectElements(tree, (el) => el.type === IconButton && el.props?.label === "Refresh")[0]!.props!.onPress as () => void)();
+    (collectElements(tree, (el) => el.type === RefreshButton)[0]!.props!.onPress as () => void)();
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(refreshRemote).toHaveBeenCalledTimes(1);
 
@@ -1312,9 +1313,8 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(props.ListEmptyComponent).toBeNull();
 
     // The sheets stay outside the list, so they are mounted wherever it is scrolled.
-    expect(collectElements(flatListContent(props), (el) => el.type === PaneSheet || el.type === ClosePaneSheet || el.type === NewSheet || el.type === BackendsSheet)).toEqual([]);
+    expect(collectElements(flatListContent(props), (el) => el.type === PaneSheet || el.type === NewSheet || el.type === BackendsSheet)).toEqual([]);
     expect(collectElements(tree, (el) => el.type === PaneSheet)).toHaveLength(1);
-    expect(collectElements(tree, (el) => el.type === ClosePaneSheet)).toHaveLength(1);
   });
 
   it("omits a duplicate Mux h1 header and keeps backends status, refresh, and + New in one toolbar row", async () => {
@@ -1328,22 +1328,27 @@ describe("MuxOverviewScreen virtualized list", () => {
     const muxTexts = collectElements(header, (el) => el.type === "Text" && textContent(el) === "Mux");
     expect(muxTexts).toEqual([]);
 
-    // The top toolbar row holds the Backends status pill on the left and Refresh / + New on the right.
+    // The top toolbar row holds the Backends status pill on the left and animated Refresh / + New on the right (no detached R shortcut badge).
     const headerChildren = (Array.isArray(header.props?.children) ? header.props.children : [header.props?.children]).filter(Boolean) as ElementNode[];
     const toolbar = headerChildren[0]!;
     expect(toolbar.type).toBe("View");
     const backendsBtn = collectElements(toolbar, (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"));
     expect(backendsBtn).toHaveLength(1);
-    const refreshBtn = collectElements(toolbar, (el) => el.type === IconButton && el.props?.label === "Refresh");
+    const refreshBtn = collectElements(toolbar, (el) => el.type === RefreshButton);
     expect(refreshBtn).toHaveLength(1);
-    expect(refreshBtn[0]!.props?.icon).toBe("RefreshCw");
+    expect(refreshBtn[0]!.props).toMatchObject({ refreshing: false, failed: false, compact: false });
+    expect(collectElements(toolbar, (el) => el.type === "Shortcut")).toEqual([]);
     expect(collectElements(toolbar, (el) => el.type === Button && el.props?.label === "+ New" && el.props?.kind === "primary")).toHaveLength(1);
 
-    // Refreshing state switches Refresh icon to LoaderCircle while preserving the spoken label.
+    // Refreshing state forwards refreshing: true to RefreshButton; query errors forward failed: true.
     const refreshingTree = await renderOverview(data, undefined, { refreshing: true });
-    const refreshingBtn = collectElements(refreshingTree, (el) => el.type === IconButton && el.props?.label === "Refreshing");
+    const refreshingBtn = collectElements(refreshingTree, (el) => el.type === RefreshButton);
     expect(refreshingBtn).toHaveLength(1);
-    expect(refreshingBtn[0]!.props?.icon).toBe("LoaderCircle");
+    expect(refreshingBtn[0]!.props).toMatchObject({ refreshing: true, failed: false });
+
+    const errorTree = await renderOverview(data, new Error("down"), { refreshing: false });
+    const failedBtn = collectElements(errorTree, (el) => el.type === RefreshButton);
+    expect(failedBtn[0]!.props).toMatchObject({ refreshing: false, failed: true });
 
     // Sort trigger uses Lucide SortDirectionIcon instead of raw ↑ / ↓ text.
     const sortDirIcons = collectElements(header, (el) => el.type === SortDirectionIcon);
@@ -1468,7 +1473,7 @@ describe("MuxOverviewScreen virtualized list", () => {
     ]);
   });
 
-  it("opens ClosePaneSheet (not PaneSheet) when WorkspaceSection invokes onClosePane, and PaneSheet on onMore", async () => {
+  it("opens PaneSheet when WorkspaceSection invokes onMore and does not pass onClosePane", async () => {
     const data = {
       connection,
       piEnabled: true,
@@ -1478,21 +1483,12 @@ describe("MuxOverviewScreen virtualized list", () => {
     const tree = await renderOverview(data);
     const section = collectElements(tree, (el) => el.type === WorkspaceSection)[0]!;
     const flatItem = (section.props!.section as { items: unknown[] }).items[0];
-    expect(typeof section.props?.onClosePane).toBe("function");
-
-    (section.props!.onClosePane as (item: unknown) => void)(flatItem);
-    const closeConfirmTree = await renderOverview(data);
-    const closeSheet = collectElements(closeConfirmTree, (el) => el.type === ClosePaneSheet)[0]!;
-    const paneSheetDuringClose = collectElements(closeConfirmTree, (el) => el.type === PaneSheet)[0]!;
-    expect(closeSheet.props?.item).toEqual(flatItem);
-    expect(paneSheetDuringClose.props?.item).toBeNull();
+    expect(section.props?.onClosePane).toBeUndefined();
 
     (section.props!.onMore as (item: unknown) => void)(flatItem);
     const normalTree = await renderOverview(data);
     const normalSheet = collectElements(normalTree, (el) => el.type === PaneSheet)[0]!;
-    const closeSheetDuringMore = collectElements(normalTree, (el) => el.type === ClosePaneSheet)[0]!;
     expect(normalSheet.props?.item).toEqual(flatItem);
-    expect(closeSheetDuringMore.props?.item).toBeNull();
   });
 
   it("renders WorkspaceSection header backend badge with matching BackendIcon", async () => {

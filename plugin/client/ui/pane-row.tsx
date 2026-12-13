@@ -9,12 +9,7 @@ import { rowTexts, rowTickIntervalMs } from "../row.js";
 import { paneBackend, type FlatAgent } from "../view.js";
 import { useOpenAgent, useOpenAgentInFlight, useOpenTerminal, useTick, type RemoteHostsState } from "./hooks.js";
 import { BackendIcon, Badge, Button, ErrorText, HarnessBadge, IconButton, RowButton } from "./primitives.js";
-import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
-
-function prefersVisibleRowActions(): boolean {
-  const g = globalThis as { matchMedia?: (query: string) => { matches?: boolean } };
-  return typeof g.matchMedia === "function" && Boolean(g.matchMedia("(hover: none)")?.matches);
-}
+import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
 
 /**
  * Non-breaking spaces keep `·` surrounded by whitespace inside flex-row `<Text numberOfLines={1}>` items on RN-Web,
@@ -44,6 +39,8 @@ export const PaneRowContent = memo(function PaneRowContent({
   pressDisabled,
   actionHint,
   onPress,
+  onFocusChange,
+  onPressChange,
   leading,
   titleRow,
   summaryRow,
@@ -63,6 +60,8 @@ export const PaneRowContent = memo(function PaneRowContent({
   pressDisabled: boolean;
   actionHint: string | undefined;
   onPress(): void;
+  onFocusChange?(focused: boolean): void;
+  onPressChange?(pressed: boolean): void;
   leading: ReactNode;
   titleRow: ReactNode;
   /** Optional extra summary line directly below the title (slot for decision/reply summaries). */
@@ -93,13 +92,14 @@ export const PaneRowContent = memo(function PaneRowContent({
       accessibilityHint={actionHint}
       disabled={pressDisabled}
       onPress={onPress}
-      style={({ pressed, hovered, focused }: WebPressableState) => [
+      onFocus={onFocusChange ? () => onFocusChange(true) : undefined}
+      onBlur={onFocusChange ? () => onFocusChange(false) : undefined}
+      onPressIn={onPressChange ? () => onPressChange(true) : undefined}
+      onPressOut={onPressChange ? () => onPressChange(false) : undefined}
+      style={[
         styles.row,
         styles.grow,
-        { gap: 10 },
-        hovered && !pressDisabled && styles.surfaceHovered,
-        focused && !pressDisabled && styles.focusedInset,
-        pressed && !pressDisabled && styles.pressed,
+        { gap: 10, alignSelf: "stretch" as const, outlineWidth: 0, outlineColor: "transparent" },
       ]}
     >
       {leading}
@@ -155,7 +155,7 @@ export const PaneRowContent = memo(function PaneRowContent({
  * secondary buttons to the pane sheet so narrow screens keep room for the title. Live time/cache and screen-reader
  * updates run inside the memoised `PaneRowContent` leaf so clock ticks do not re-render the row or its section.
  */
-export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, stale = false, summaryRow, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane }: {
+export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost = false, showRowProject = false, showRowBackend = false, hideRowHarness = false, canEnablePiInput = false, summaryRow, remoteHosts, compact, theme, styles, navigation, onChanged, onMore }: {
   item: FlatAgent;
   skewMs: number;
   first: boolean;
@@ -164,7 +164,6 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   showRowBackend?: boolean;
   hideRowHarness?: boolean;
   canEnablePiInput?: boolean;
-  stale?: boolean;
   /** Optional extra summary line rendered under the title (e.g. pending decision or last reply). */
   summaryRow?: ReactNode;
   remoteHosts?: RemoteHostsState | null;
@@ -174,7 +173,6 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   navigation: Navigation;
   onChanged(): void;
   onMore(item: FlatAgent): void;
-  onClosePane?(item: FlatAgent): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
@@ -210,10 +208,15 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   });
   const busy = opening || terminal.isPending || importInstead.isPending;
   const [rowHovered, setRowHovered] = useState(false);
-  const [closeFocused, setCloseFocused] = useState(false);
-  const rowCloseDimmed = !rowHovered && !closeFocused && !prefersVisibleRowActions();
+  const [rowFocused, setRowFocused] = useState(false);
+  const [rowPressed, setRowPressed] = useState(false);
   const handleRowPointerEnter = useCallback(() => setRowHovered(true), []);
-  const handleRowPointerLeave = useCallback(() => setRowHovered(false), []);
+  const handleRowPointerLeave = useCallback(() => {
+    setRowHovered(false);
+    setRowPressed(false);
+  }, []);
+  const handleRowFocusChange = useCallback((focused: boolean) => setRowFocused(focused), []);
+  const handleRowPressChange = useCallback((pressed: boolean) => setRowPressed(pressed), []);
   const openTerminal = terminal.mutate;
   const press = useCallback(() => {
     if (busy) return;
@@ -370,7 +373,12 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
   return (
     <View style={first ? undefined : styles.paneRowDivider}>
       <View
-        style={styles.paneRow}
+        style={[
+          styles.paneRow,
+          !pressDisabled && (rowHovered || rowFocused) && styles.surfaceHovered,
+          !pressDisabled && rowFocused && styles.focusedInset,
+          !pressDisabled && rowPressed && styles.pressed,
+        ]}
         onPointerEnter={handleRowPointerEnter}
         onPointerLeave={handleRowPointerLeave}
       >
@@ -388,6 +396,8 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
           pressDisabled={pressDisabled}
           actionHint={actionHint}
           onPress={press}
+          onFocusChange={handleRowFocusChange}
+          onPressChange={handleRowPressChange}
           leading={leading}
           titleRow={titleRow}
           summaryRow={summaryRow}
@@ -395,20 +405,6 @@ export const PaneRow = memo(function PaneRow({ item, skewMs, first, showRowHost 
           styles={styles}
         />
         {inline.some(Boolean) ? <View style={styles.row}>{inline}</View> : null}
-        {!compact && actions.closePane && onClosePane ? (
-          <IconButton
-            icon="X"
-            label={stale ? `Close ${label} (unavailable while reconnecting)` : `Close ${label}`}
-            disabled={busy || stale}
-            dimmed={rowCloseDimmed}
-            onFocusChange={setCloseFocused}
-            onPress={() => {
-              if (busy || stale) return;
-              onClosePane(item);
-            }}
-            styles={styles}
-          />
-        ) : null}
         <IconButton icon="Ellipsis" label={`More for ${label}`} onPress={() => onMore(item)} styles={styles} />
       </View>
       {linkError || terminal.error || importInstead.error ? (
