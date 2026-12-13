@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { settingsRpc } from "@getpaseo/plugin";
 import { muxSettings } from "../shared/settings.js";
+import { reconcilePathsDraft } from "../client/settings-paths-draft.js";
 import { contrastRatio, derivePalette, type ThemeColors } from "../client/ui/theme-colors.js";
 
 type EffectEntry = { deps: readonly unknown[] | undefined; effect: () => void };
@@ -525,32 +526,6 @@ describe("MuxSettings Notifications toggle (Issue #194)", () => {
 });
 
 describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
-  async function loadSettingsModule() {
-    const modPath = "../client/settings.js";
-    return (await import(modPath)) as {
-      reconcilePathsDraft: (
-        draft: {
-          revision: string;
-          baseHerdrCoreSocket: string;
-          baseRexBin: string;
-          herdrCoreSocket: string;
-          rexBin: string;
-          syncKey: number;
-          rebaseFromRevision: string | null;
-        },
-        settings: { revision: string; values: { herdrCoreSocketPath: string; rexBin: string } },
-      ) => {
-        revision: string;
-        baseHerdrCoreSocket: string;
-        baseRexBin: string;
-        herdrCoreSocket: string;
-        rexBin: string;
-        syncKey: number;
-        rebaseFromRevision: string | null;
-      };
-    };
-  }
-
   it("uses Paseo's revision-checked settings write RPC contract (requires revision and models conflict responses)", () => {
     const rpc = settingsRpc(muxSettings.id);
     expect(rpc.write.name).toBe("settings.mux-connection.write");
@@ -560,8 +535,7 @@ describe("MuxSettings draft revision conflict handling (Issue #154)", () => {
     expect(rpc.write.output.safeParse({ status: "saved", revision: "rev-2", values: { backendMode: "auto" } }).success).toBe(true);
   });
 
-  it("reconcilePathsDraft auto-syncs clean drafts, preserves dirty conflicts, and rebases same-form non-path saves", async () => {
-    const { reconcilePathsDraft } = await loadSettingsModule();
+  it("reconcilePathsDraft auto-syncs clean drafts, preserves dirty conflicts, and rebases same-form non-path saves", () => {
     const base = {
       revision: "rev-1",
       baseHerdrCoreSocket: "/v1.sock",
