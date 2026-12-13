@@ -313,17 +313,24 @@ export class ObservabilityStore {
       out.delivery = delivery;
     }
 
+    const liveActive = safeNonNegInt(live?.sessions?.active);
+    const liveReadonly = safeNonNegInt(live?.sessions?.readonly);
+    const liveConnected = safeNonNegInt(live?.sessions?.connected);
+    const liveDisconnected = safeNonNegInt(live?.sessions?.disconnected);
     const hasSessions =
       this.freezes > 0 ||
       this.transientDisconnects > 0 ||
       this.recentFreezes.length > 0 ||
-      live?.sessions !== undefined;
+      liveActive > 0 ||
+      liveReadonly > 0 ||
+      liveConnected > 0 ||
+      liveDisconnected > 0;
     if (hasSessions) {
       const sessions: SessionStats = {
-        active: safeNonNegInt(live?.sessions?.active),
-        readonly: safeNonNegInt(live?.sessions?.readonly),
-        connected: safeNonNegInt(live?.sessions?.connected),
-        disconnected: safeNonNegInt(live?.sessions?.disconnected),
+        active: liveActive,
+        readonly: liveReadonly,
+        connected: liveConnected,
+        disconnected: liveDisconnected,
         freezes: this.freezes,
         transientDisconnects: this.transientDisconnects,
         ...(this.recentFreezes.length > 0

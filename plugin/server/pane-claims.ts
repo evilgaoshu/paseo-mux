@@ -34,6 +34,7 @@ class PaneClaims {
       owner.freeze(
         "The bound agent was restarted",
         "This conversation is read-only; open or attach to the restarted agent from the Mux screen.",
+        { reason: "agent_restarted", nextPid: newPid },
       );
     }
   }

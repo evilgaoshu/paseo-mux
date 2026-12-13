@@ -6,6 +6,10 @@ import { diffTimeline, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
 import { findSubmittedRow, matchSubmittedText, userRowsSince, type RecordedUserRow, type SubmittedPrompt } from "./submitted-prompt.js";
+import { createLogger, extractErrorCode } from "./log.js";
+import { observability } from "./observability.js";
+
+const log = createLogger("session");
 
 /**
  * Minimum gap between notification-driven reconciles. A burst collapses into one trailing refresh, so a fast-output
@@ -101,7 +105,7 @@ export class LiveSession {
       void this.reconcile();
     }, delayMs);
   }
-  start(options?: { initialDisconnectReason?: string }): void {
+  start(options?: { initialDisconnectReason?: string; initialDisconnectReasonCode?: string }): void {
     if (this.running || this.session.isAborted) return;
     this.running = true;
     this.readerUnsubscribe = this.session.state.reader?.subscribe(() => { this.notify(); }) ?? null;
@@ -109,6 +113,22 @@ export class LiveSession {
     this.armFallbackTimer();
     this.forks.start();
     if (!this.session.state.connected) {
+      if (options?.initialDisconnectReasonCode) {
+        const terminalId = this.session.state.binding.terminalId || "unknown";
+        const paneId = this.session.state.paneId ?? terminalId;
+        const reasonCode = options.initialDisconnectReasonCode;
+        log.warn(
+          "session_disconnected",
+          {
+            paneId,
+            terminalId,
+            adapter: this.session.adapter.id,
+            reasonCode,
+          },
+          { key: `session_disconnected:${terminalId}:${reasonCode}` },
+        );
+      }
+      observability.recordTransientDisconnect();
       this.session.state.tracker.observeConnectivityLost(options?.initialDisconnectReason);
       this.scheduleConnectivityNotice();
       return;
@@ -172,7 +192,10 @@ export class LiveSession {
         }
       } catch (error) {
         if (!controller.signal.aborted && epoch === this.streamEpoch) {
-          this.disconnected(error instanceof Error ? error.message : String(error));
+          this.disconnected(
+            error instanceof Error ? error.message : String(error),
+            extractErrorCode(error),
+          );
         }
       } finally {
         handle?.close();
@@ -198,10 +221,30 @@ export class LiveSession {
     this.connectivityNoticeTimer.unref?.();
   }
 
-  private disconnected(reason?: string): void {
+  /** Record a transient disconnect from validation (e.g. repeated pane move) without freezing. */
+  noteDisconnected(reason?: string, reasonCode = "unknown_error"): void {
+    this.disconnected(reason, reasonCode);
+  }
+
+  private disconnected(reason?: string, reasonCode = "unknown_error"): void {
     if (this.session.isAborted || this.session.state.outcome !== "active") return;
     const wasConnected = this.session.state.connected;
     this.session.state.connected = false;
+    const terminalId = this.session.state.binding.terminalId || "unknown";
+    const paneId = this.session.state.paneId ?? terminalId;
+    log.warn(
+      "session_disconnected",
+      {
+        paneId,
+        terminalId,
+        adapter: this.session.adapter.id,
+        reasonCode,
+      },
+      { key: `session_disconnected:${terminalId}:${reasonCode}` },
+    );
+    if (wasConnected) {
+      observability.recordTransientDisconnect();
+    }
     this.session.state.tracker.observeConnectivityLost(reason);
     this.scheduleConnectivityNotice();
     if (wasConnected && this.running) this.armFallbackTimer();
@@ -210,12 +253,14 @@ export class LiveSession {
   private async onEvent(event: SubscriptionEventEnvelope, subscribedPane: string): Promise<void> {
     if (event.event === "observer.disconnected" || event.eventsLost || event.event === "events_lost") {
       const data = event.data && typeof event.data === "object" ? (event.data as Record<string, unknown>) : undefined;
+      const isEventsLost = Boolean(event.eventsLost || event.event === "events_lost");
       const reason = typeof data?.reason === "string"
         ? data.reason
-        : (event.eventsLost || event.event === "events_lost")
+        : isEventsLost
           ? "event stream fell behind"
           : undefined;
-      this.disconnected(reason);
+      const reasonCode = isEventsLost ? "events_lost" : "observer_disconnected";
+      this.disconnected(reason, reasonCode);
       return;
     }
     // Even a valid socket acknowledgement is not a validated native session. A resync marker means notifications were
@@ -350,7 +395,15 @@ export class LiveSession {
           state.tracker.setEvidenceMode(session.adapter.turnEvidence);
         }
         state.connected = true;
-        if (!wasConnected && this.running) this.armFallbackTimer();
+        if (!wasConnected) {
+          const terminalId = state.binding.terminalId || "unknown";
+          log.info("session_reconnected", {
+            paneId: state.paneId ?? terminalId,
+            terminalId,
+            adapter: session.adapter.id,
+          });
+          if (this.running) this.armFallbackTimer();
+        }
         clearTimeout(this.connectivityNoticeTimer);
         this.connectivityNoticeTimer = undefined;
         state.tracker.observeConnectivityRestored();
@@ -362,9 +415,12 @@ export class LiveSession {
       } catch (error) {
         if (session.current(generation) && session.state.outcome === "active") {
           if (error instanceof InputValidationFreezeError) {
-            session.freeze(error.title, error.message);
+            session.freeze(error.title, error.message, { reason: error.reason });
           } else {
-            this.disconnected(error instanceof Error ? error.message : String(error));
+            this.disconnected(
+              error instanceof Error ? error.message : String(error),
+              extractErrorCode(error),
+            );
           }
         }
       }
@@ -490,6 +546,7 @@ export class LiveSession {
         session.freeze(
           "History unavailable",
           "This agent has no readable native history; the conversation is read-only.",
+          { reason: "transcript_unresolvable" },
         );
         return;
       }
@@ -699,10 +756,16 @@ export class LiveSession {
       if (snapshot.unreadable) {
         // An oversized or unsafe file reads as an empty snapshot: that is not a branch, so name the real reason.
         const notice = unreadableTranscriptNotice(snapshot.unreadable, session.adapter.label);
-        session.freeze(notice.title, notice.description);
+        session.freeze(notice.title, notice.description, {
+          reason: snapshot.unreadable === "oversized" ? "transcript_oversized" : "transcript_unsafe",
+        });
         return;
       }
-      session.freeze("The native conversation branched", "The old timeline and identity are frozen. Use Import session with the Mux provider to import the current conversation separately; do not use the native provider on the same file.");
+      session.freeze(
+        "The native conversation branched",
+        "The old timeline and identity are frozen. Use Import session with the Mux provider to import the current conversation separately; do not use the native provider on the same file.",
+        { reason: "conversation_branched" },
+      );
       return;
     }
     const oldUserIds = new Set(previous?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);

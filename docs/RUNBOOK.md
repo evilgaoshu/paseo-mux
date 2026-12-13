@@ -140,12 +140,19 @@ Prompt failed
 
 ## 2. Chat unexpectedly frozen read-only (`freeze`)
 
-`MuxHarnessSession.freeze(title, description)` (`plugin/server/session.ts`) is **irreversible**: it sets `state.outcome = "readonly"`, sets `state.connected = false`, stops `LiveSession`, withdraws open approval cards, mirrors `outcome: "readonly"` into `agent.metadata.mux`, and emits a single warning `session.notice` (`id: "history-or-agent-unavailable"`).
+`MuxHarnessSession.freeze(title, description, meta?)` (`plugin/server/session.ts`) is **irreversible**: it logs `[paseo-mux:session] level=warn event=session_frozen`, records the freeze in `observability.sessions`, sets `state.outcome = "readonly"`, sets `state.connected = false`, stops `LiveSession`, withdraws open approval cards, mirrors `outcome: "readonly"` into `agent.metadata.mux`, and emits a single warning `session.notice` (`id: "history-or-agent-unavailable"`).
 
 ### Start here
 
-1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions or `[paseo-mux] failed to mirror agent metadata` (note: `freeze()` and `disconnected()` emit no server log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:session]` lines (plus uncaught exceptions or `[paseo-mux] failed to mirror agent metadata`):
+   - `level=warn event=session_frozen` — fields: `paneId`, `terminalId`, `adapter`, `reason` (`remote_unsupported`, `session_changed`, `agent_kind_changed`, `wrong_provider`, `agent_unavailable`, `missing_session_ref`, `transcript_unresolvable`, `occupant_replaced`, `pid_or_tty_changed`, `input_identity_changed`, `already_claimed`, `transcript_oversized`, `transcript_unsafe`, `conversation_branched`, `agent_restarted`, or an `InputValidationFreezeError` code), `prevPid`, `nextPid`, `ttyChanged`, `instanceChanged`, `refChanged`, `hasRef`
+   - `level=warn event=session_disconnected` (rate-limited per terminal + reason) — fields: `paneId`, `terminalId`, `adapter`, `reasonCode` (`extractErrorCode(err)`, `observer_disconnected`, `events_lost`, `pane_moved`)
+   - `level=info event=session_reconnected` — fields: `paneId`, `terminalId`, `adapter`
+   - `level=warn event=foreground_unknown` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`
+   - `level=warn event=pid_session_ref_error` / `event=predict_unresolvable_error` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`, `pid`, `backendErrorCode`
+   - `level=info event=input_degraded` — fields: `paneId`, `terminalId`, `adapter`, `pid`
 2. Check `mux.diagnostics`:
+   - `observability.sessions`: live counts `active`, `readonly`, `connected`, `disconnected`, cumulative `freezes` and `transientDisconnects`, and bounded `recentFreezes` (up to 10 `{ at, paneId, adapter, reason }` entries)
    - `backends.<name>.{available, reason, error}`
    - `agents[]` for the `paneId` (`inputMode: "readonly"` vs missing pane)
    - `companions.pi.state` (for Pi)

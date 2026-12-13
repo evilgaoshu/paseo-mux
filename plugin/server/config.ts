@@ -456,7 +456,7 @@ export class ConfigController {
       }
     } catch (error) {
       if (error instanceof InputValidationFreezeError && !session.isAborted && state.outcome === "active") {
-        session.freeze(error.title, error.message);
+        session.freeze(error.title, error.message, { reason: error.reason });
         fail(error.message, "read_only");
         return;
       }

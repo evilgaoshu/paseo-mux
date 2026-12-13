@@ -679,7 +679,7 @@ export class PromptController {
       if (session.isAborted) return;
       const errCode = extractErrorCode(error);
       if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
-        session.freeze(error.title, error.message);
+        session.freeze(error.title, error.message, { reason: error.reason });
       }
       const message = error instanceof Error ? error.message : String(error);
       if (reserved) {
