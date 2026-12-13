@@ -25,20 +25,48 @@ import {
   plainState,
   rowActions,
   statusLabel,
+  statusTone,
   type CompanionNotice,
 } from "../helpers.js";
-import { detailLines } from "../row.js";
+import { detailLines, type DetailLine } from "../row.js";
 import type { FlatAgent } from "../view.js";
+import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./focus-visible.js";
 import { useCopyText, useInstallCompanion, useMarkPaneSeen, useOpenAgent, useOpenAgentInFlight, useOpenTerminal, type RemoteHostsState, type RemoteMachineStatus } from "./hooks.js";
-import { Banner, Button, ErrorText, SheetSection } from "./primitives.js";
+import { BackendIcon, Badge, Banner, Button, ErrorText, HarnessBadge, HostBadge, SheetSection } from "./primitives.js";
 import { RemoteHostAliasPicker } from "./remote-host-alias-picker.js";
-import { paletteFor, SPACE, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
+import { paletteFor, SPACE, toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 interface RemotePaneBannerSpec {
   readonly tone: "accent" | "warning";
   readonly title: string;
   readonly text: string;
   readonly showInstallCommand: boolean;
+}
+
+const DETAIL_PRIORITY: Readonly<Record<string, number>> = {
+  Running: 0,
+  Model: 1,
+  Input: 2,
+  Folder: 3,
+  Process: 4,
+  "Pane ID": 5,
+  Terminal: 6,
+  "Last activity": 7,
+  "State changed": 8,
+  "Session started": 9,
+  "Cache cold": 10,
+};
+
+const MONO_DETAIL_LABELS = new Set(["Model", "Folder", "Process", "Pane ID", "Terminal"]);
+
+function orderDetailLines(lines: readonly DetailLine[]): DetailLine[] {
+  return [...lines].sort((a, b) => (DETAIL_PRIORITY[a.label] ?? 99) - (DETAIL_PRIORITY[b.label] ?? 99));
+}
+
+function splitDetailNote(value: string): { primary: string; note: string | null } {
+  const match = value.match(/^(.+?)\s+(\([^()]+\))$/);
+  if (!match) return { primary: value, note: null };
+  return { primary: match[1]!, note: match[2]! };
 }
 
 function muxProvidersIncludes(providers: ReadonlySet<string> | readonly string[], provider: string): boolean {
@@ -49,31 +77,23 @@ function muxProvidersIncludes(providers: ReadonlySet<string> | readonly string[]
 }
 
 /**
- * The "Runs on <machine>" banner for a remote pane. `canOpenTerminal` is `actions.openTerminal`: Rex panes (and any
- * pane without an attach command) can't be opened as a terminal, so the banner must not promise one.
+ * The remote-host setup/status card for a remote agent pane.
+ * Plain remote shells (`agent.plain`) never attach Paseo chats, so they stay free of pairing prompts.
  */
 function remotePaneBanner(
   agent: { plain: boolean; provider: string | null; cwd: string | null },
   remoteMachine: string | null,
   canNavigate: boolean,
   hasOpenAgent: boolean,
-  canOpenTerminal: boolean,
   remoteHosts: RemoteHostsState | null | undefined,
   remoteStatus: RemoteMachineStatus | undefined,
 ): RemotePaneBannerSpec | null {
-  if (!remoteMachine) return null;
+  if (!remoteMachine || agent.plain) return null;
   const title = `Runs on ${remoteMachine}`;
-  /** Ends a clause: "…here; you can already open its terminal." when the terminal is on offer, else "…here." */
-  const andTerminal = (text: string, when: "already" | "still") =>
-    canOpenTerminal ? `${text}; you can ${when} open its terminal.` : `${text}.`;
-  /** Appends "You can still open its terminal." as its own sentence when the terminal is on offer. */
-  const plusTerminal = (text: string, when: "already" | "still") =>
-    canOpenTerminal ? `${text} You can ${when} open its terminal.` : text;
-  const openHere = [canOpenTerminal ? "its terminal" : null, hasOpenAgent ? "its chat" : null].filter(Boolean).join(" and ");
-  const defaultSetupText = `${openHere ? `Here you can open ${openHere}. ` : ""}Attaching a new chat or restarting the agent needs ${remoteMachine}'s own Paseo daemon: run this on ${remoteMachine}, then connect Paseo to it.`;
+  const defaultSetupText = `Attaching a new chat needs ${remoteMachine}'s own Paseo daemon. Run this on ${remoteMachine}, then connect Paseo to it.`;
   switch (remoteStatus?.kind) {
     case "ready": {
-      if (hasOpenAgent || agent.plain || !canNavigate || !agent.provider) {
+      if (hasOpenAgent || !canNavigate || !agent.provider) {
         return null;
       }
       const { muxProviders } = remoteStatus.target;
@@ -81,7 +101,7 @@ function remotePaneBanner(
         return {
           tone: "accent",
           title,
-          text: andTerminal(`Paseo host ${remoteStatus.hostLabel} does not register ${agent.provider} yet. Update paseo-mux on ${remoteMachine} to attach a chat here`, "already"),
+          text: `Paseo host ${remoteStatus.hostLabel} does not register ${agent.provider} yet. Update paseo-mux on ${remoteMachine} to attach a chat here.`,
           showInstallCommand: true,
         };
       }
@@ -91,7 +111,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: plusTerminal(`Can't attach a chat on Paseo host ${remoteStatus.hostLabel} because ${reason}.`, "still"),
+        text: `Can't attach a chat on Paseo host ${remoteStatus.hostLabel} because ${reason}.`,
         showInstallCommand: false,
       };
     }
@@ -99,7 +119,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: plusTerminal(`Checking Paseo host ${remoteStatus.hostLabel}…`, "already"),
+        text: `Checking Paseo host ${remoteStatus.hostLabel}…`,
         showInstallCommand: false,
       };
     case "offline": {
@@ -112,7 +132,7 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: andTerminal(`Paseo host ${remoteStatus.hostLabel} is offline${detail}. Bring it online in Paseo to open or attach chats here`, "still"),
+        text: `Paseo host ${remoteStatus.hostLabel} is offline${detail}. Bring it online in Paseo to open or attach chats here.`,
         showInstallCommand: false,
       };
     }
@@ -120,29 +140,28 @@ function remotePaneBanner(
       return {
         tone: "accent",
         title,
-        text: andTerminal(`Paseo host ${remoteStatus.hostLabel} is online, but paseo-mux is not installed on it yet. Run this on ${remoteMachine} to open or attach chats here`, "already"),
+        text: `Paseo host ${remoteStatus.hostLabel} is online, but paseo-mux is not installed there yet. Run this on ${remoteMachine} to open or attach chats here.`,
         showInstallCommand: true,
       };
     case "no-backend":
-      // paseo-mux is installed there: the install command wouldn't help, a terminal backend on that host would.
       return {
         tone: "accent",
         title,
-        text: andTerminal(`paseo-mux on Paseo host ${remoteStatus.hostLabel} has no terminal backend available${remoteStatus.reason ? ` (${remoteStatus.reason})` : ""}. Make tmux, herdr-core or Rex reachable there to open or attach chats here`, "already"),
+        text: `paseo-mux on Paseo host ${remoteStatus.hostLabel} has no terminal backend available${remoteStatus.reason ? ` (${remoteStatus.reason})` : ""}. Make tmux, herdr-core or Rex reachable there to open or attach chats here.`,
         showInstallCommand: false,
       };
     case "ambiguous":
       return {
         tone: "warning",
         title,
-        text: andTerminal(`Multiple Paseo hosts match ${remoteMachine}, so Mux won't guess which host to use. Give the host a unique name in Paseo or switch to it directly`, "still"),
+        text: `Multiple Paseo hosts match ${remoteMachine}. Map ${remoteMachine} to one host or give it a unique name in Paseo.`,
         showInstallCommand: false,
       };
     case "query-error":
       return {
         tone: "warning",
         title,
-        text: plusTerminal(`Couldn't load chats from Paseo host ${remoteStatus.hostLabel} (${remoteStatus.error}).`, "still"),
+        text: `Couldn't load chats from Paseo host ${remoteStatus.hostLabel} (${remoteStatus.error}).`,
         showInstallCommand: false,
       };
     case "unmatched":
@@ -153,7 +172,7 @@ function remotePaneBanner(
           return {
             tone: "warning",
             title,
-            text: andTerminal(`Saved alias for ${remoteMachine} points to this host (${configuredAlias}), which isn't allowed. Map ${remoteMachine} to another Paseo host or remove the alias`, "already"),
+            text: `Saved alias for ${remoteMachine} points to this host (${configuredAlias}), which isn't allowed. Map ${remoteMachine} to another Paseo host or remove the alias.`,
             showInstallCommand: false,
           };
         }
@@ -161,20 +180,18 @@ function remotePaneBanner(
           return {
             tone: "warning",
             title,
-            text: andTerminal(`${remoteMachine} is aliased to Paseo host ${configuredAlias}, which is not configured here. Pick another Paseo host or remove the alias to open or attach chats here`, "already"),
+            text: `${remoteMachine} is aliased to Paseo host ${configuredAlias}, which is not configured here. Pick another Paseo host or remove the alias.`,
             showInstallCommand: false,
           };
         }
-        // Hosts match on explicit alias or exact label (or server ID): a host added as e.g. `user@10.0.0.5` never
-        // matches `homelab` without an alias or matching label, so point at label/alias before setup.
         return {
           tone: "accent",
-          title,
-          text: andTerminal(`No online Paseo host named ${remoteMachine} matched. If ${remoteMachine} is already connected to Paseo, set that host's label to exactly "${remoteMachine}". Otherwise run this on ${remoteMachine} and connect Paseo to it to open or attach chats here`, "already"),
+          title: `Connect ${remoteMachine} to open chats`,
+          text: `No online Paseo host matched ${remoteMachine}. Map it to a connected host, or install Paseo and paseo-mux on ${remoteMachine}.`,
           showInstallCommand: true,
         };
       }
-      return { tone: "accent", title, text: defaultSetupText, showInstallCommand: true };
+      return { tone: "accent", title: `Connect ${remoteMachine} to open chats`, text: defaultSetupText, showInstallCommand: true };
   }
 }
 
@@ -184,6 +201,18 @@ const CLOSE_PANE_UNVERIFIED_FOLLOWUP =
   "Confirm again only if you are sure you still want to terminate this pane.";
 const DEFAULT_STALE_ACTION_REASON =
   "Overview is reconnecting — wait for fresh data before restarting or closing this pane.";
+
+function closePaneWarningText(
+  agent: FlatAgent["agent"],
+  remoteMachine: string | null,
+  hasRemoteChat: boolean,
+): string {
+  if (!remoteMachine) return CLOSE_PANE_WARNING;
+  const backend = backendLabel(backendOf(agent));
+  const pidText = agent.pid ? ` (PID ${agent.pid})` : "";
+  const base = `This terminates the process${pidText} on remote host ${remoteMachine} via ${backend} (verified live before closing) and closes the tab if it is the last pane.`;
+  return hasRemoteChat ? `${base} Linked chats on ${remoteMachine}'s Paseo host are not archived.` : base;
+}
 
 type ClosePaneInput = boolean | { archiveChat: boolean; confirmUnverified?: boolean };
 
@@ -239,11 +268,13 @@ function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }
       accessibilityLabel={label}
       disabled={disabled}
       onPress={onToggle}
+      onFocus={recordFocusEvent}
+      onBlur={recordBlurEvent}
       hitSlop={{ top: 6, bottom: 6, left: 0, right: 0 }}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         styles.checkboxRow,
         hovered && !disabled && styles.surfaceHovered,
-        focused && !disabled && styles.focused,
+        focused && !disabled && !isFocusOutlineSuppressed() && styles.focused,
         pressed && !disabled && styles.pressed,
         disabled && styles.disabled,
       ]}
@@ -261,15 +292,17 @@ function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }
 }
 
 /**
- * Everything about one pane that the row doesn't show: its facts, the attach command, and the less common actions
- * (open in terminal, restart, close pane, archive duplicate chats). Destructive steps ask first, in place.
+ * Everything about one pane that the row doesn't show: its structured facts, attach command, remote host pairing
+ * (for remote agents), and destructive actions (restart, close pane). Desktop rows already display inline Chat and
+ * Terminal actions; compact mobile sheets keep quick launch buttons here because mobile rows hide inline pills.
  */
-export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, stale = false, staleReason, theme, styles, navigation, onChanged }: {
+export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, compact = false, stale = false, staleReason, theme, styles, navigation, onChanged }: {
   item: FlatAgent | null;
   onClose(): void;
   skewMs: number;
   companion?: CompanionNotice | null;
   remoteHosts?: RemoteHostsState | null;
+  compact?: boolean;
   stale?: boolean;
   staleReason?: string | null;
   theme: Theme;
@@ -278,8 +311,17 @@ export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, stale
   onChanged(): void;
 }) {
   const onOpenChange = useCallback((next: boolean) => { if (!next) onClose(); }, [onClose]);
+  const headerIcon = item ? (
+    item.agent.plain ? (
+      <View style={styles.harnessBadge} accessibilityElementsHidden importantForAccessibility="no">
+        <Icon name="Terminal" size={14} color={theme.colors.foregroundMuted} />
+      </View>
+    ) : (
+      <HarnessBadge agent={item.agent} styles={styles} theme={theme} />
+    )
+  ) : undefined;
   return (
-    <Modal title={item ? agentLabel(item.agent) : ""} open={item !== null} onOpenChange={onOpenChange}>
+    <Modal title={item ? agentLabel(item.agent) : ""} icon={headerIcon} open={item !== null} onOpenChange={onOpenChange}>
       <Modal.Content>
         {item ? (
           <PaneSheetBody
@@ -288,6 +330,7 @@ export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, stale
             skewMs={skewMs}
             companion={companion ?? null}
             remoteHosts={remoteHosts ?? null}
+            compact={compact}
             stale={stale}
             staleReason={staleReason ?? null}
             theme={theme}
@@ -302,8 +345,8 @@ export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, stale
   );
 }
 
-function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReason, theme, styles, navigation, onChanged, onClose }: {
-  item: FlatAgent; skewMs: number; companion: CompanionNotice | null; remoteHosts: RemoteHostsState | null; stale: boolean; staleReason: string | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
+function PaneSheetBody({ item, skewMs, companion, remoteHosts, compact, stale, staleReason, theme, styles, navigation, onChanged, onClose }: {
+  item: FlatAgent; skewMs: number; companion: CompanionNotice | null; remoteHosts: RemoteHostsState | null; compact: boolean; stale: boolean; staleReason: string | null; theme: Theme; styles: Styles; navigation: Navigation; onChanged(): void; onClose(): void;
 }) {
   const { agent } = item;
   const paseo = usePaseo();
@@ -324,11 +367,12 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
   const openInFlight = useOpenAgentInFlight(agent.terminalId);
   const opening = link.isPending || openInFlight;
   const terminal = useOpenTerminal(navigation);
-  const details = useMemo(() => detailLines(item, Date.now() + skewMs), [item, skewMs]);
+  const details = useMemo(() => orderDetailLines(detailLines(item, Date.now() + skewMs)), [item, skewMs]);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [archiveChat, setArchiveChat] = useState(true);
   const [confirmReplaceCompanion, setConfirmReplaceCompanion] = useState(false);
+  const [showInstallCmd, setShowInstallCmd] = useState(false);
 
   const ready = useRpc(muxChatReadyRpc);
   const restartRpc = useRpc(muxAgentRestartRpc);
@@ -367,7 +411,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
   const awaitingUnverifiedConfirm = unverifiedReason !== null;
 
   const duplicates = duplicateChatsToArchive(agent);
-  const hasLinkedChats = Boolean(agent.paseoAgentId) || duplicates.length > 0;
+  const hasLinkedChats = !remoteMachine && (Boolean(agent.paseoAgentId) || duplicates.length > 0);
   const linkedChatCount = (agent.paseoAgentId ? 1 : 0) + duplicates.length;
   const archiveLinkedLabel = linkedChatCount > 1 ? "Also archive linked Paseo chats" : "Also archive linked Paseo chat";
   const fetchOverview = useRpc(muxOverviewRpc);
@@ -395,7 +439,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
   const copyText = useCopyText();
   const installCompanion = useInstallCompanion();
 
-  const remoteBanner = remotePaneBanner(agent, remoteMachine, Boolean(navigation), Boolean(actions.openAgent), actions.openTerminal, remoteHosts, remoteStatus);
+  const remoteBanner = remotePaneBanner(agent, remoteMachine, Boolean(navigation), Boolean(actions.openAgent), remoteHosts, remoteStatus);
   const configuredAlias = remoteMachine ? configuredRemoteHostAlias(remoteMachine, remoteHosts?.aliases) : null;
   const availableAliasHosts = remoteHosts?.availableHosts ?? [];
   const canMapHost = Boolean(
@@ -451,16 +495,17 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
   const busy = opening || terminal.isPending || restarting || closing || archive.isPending || installCompanion.isPending;
   const effectiveStaleReason = stale ? (staleReason || DEFAULT_STALE_ACTION_REASON) : null;
   const confirmingClose = actions.closePane && confirmClose;
-  const summary = [
-    agent.plain ? plainState(agent) : isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status),
-    agent.harness,
-    backendLabel(backendOf(agent)),
-    remoteMachine ? `on ${remoteMachine}` : null,
-    agent.model,
-  ].filter(Boolean).join(" · ");
+  const finishedUnseen = isFinishedUnseen(agent);
+  const statusBadgeLabel = agent.plain ? plainState(agent) : finishedUnseen ? "Finished" : statusLabel(agent.status);
+  const statusBadgeTone = agent.plain ? "muted" : finishedUnseen ? "success" : statusTone(agent.status);
+  const backend = backendOf(agent);
   const openChatLabel = opening ? "Opening…" : actions.openAgent === "bind" ? "Attach a chat" : "Open chat";
   const canRestart = actions.restart && ((!readOnly && !degraded) || idle);
-  const hasPrimaryActions = Boolean(actions.openAgent || actions.openTerminal || duplicates.length > 0);
+  // Desktop rows already show inline Chat and Terminal pills; keep them in PaneSheet only on compact viewports.
+  const showQuickOpenActions = compact;
+  const showOpenAgentButton = showQuickOpenActions && Boolean(actions.openAgent);
+  const showOpenTerminalButton = showQuickOpenActions && actions.openTerminal;
+  const hasPrimaryActions = Boolean(showOpenAgentButton || showOpenTerminalButton || duplicates.length > 0);
   const showRestartTrigger = canRestart && !confirmRestart;
   const showCloseTrigger = actions.closePane && !confirmingClose;
   const hasDangerActions = showRestartTrigger || showCloseTrigger;
@@ -529,13 +574,54 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
       ? (installCompanion.isPending ? "Updating…" : "Update")
       : (installCompanion.isPending ? "Installing…" : "Install");
 
+  const remoteInstallCollapsible = Boolean(remoteBanner?.showInstallCommand && canMapHost);
+  const remoteInstallVisible = Boolean(
+    remoteBanner?.showInstallCommand && !mappingHost && (!remoteInstallCollapsible || showInstallCmd),
+  );
+  const remoteIconName = remoteBanner?.tone === "warning" ? "TriangleAlert" : "Info";
+  const remoteIconTone = remoteBanner?.tone === "warning" ? styles.bannerIconWarning : styles.bannerIconAccent;
+  const remoteIconColor = remoteBanner ? toneColor(theme, remoteBanner.tone) : theme.colors.foregroundMuted;
+  const closeConfirmTitle = remoteMachine ? `Close ${label} on ${remoteMachine}?` : `Close ${label}?`;
+  const closeConfirmWarning = closePaneWarningText(agent, remoteMachine, Boolean(actions.remoteAgentId));
+
   return (
     <>
-      <Text style={styles.muted}>{summary}</Text>
+      <View style={styles.sheetMetaRow}>
+        <Badge label={statusBadgeLabel} tone={statusBadgeTone} dot={!agent.plain} styles={styles} />
+        {!agent.plain && agent.harness ? <Badge label={agent.harness} styles={styles} /> : null}
+        {backend ? (
+          <Badge
+            label={backendLabel(backend)}
+            icon={<BackendIcon backend={backend} color={theme.colors.foregroundMuted} size={12} />}
+            styles={styles}
+          />
+        ) : null}
+        {remoteMachine ? <HostBadge host={remoteMachine} remote styles={styles} theme={theme} /> : null}
+      </View>
+
+      {hasPrimaryActions ? (
+        <View style={styles.actions}>
+          {showOpenAgentButton ? <Button kind="primary" label={openChatLabel} disabled={busy} onPress={() => open(agent, label)} styles={styles} /> : null}
+          {showOpenTerminalButton ? (
+            <Button kind={showOpenAgentButton ? "secondary" : "primary"} label={terminal.isPending ? "Opening…" : "Open in terminal"} disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id }, { onSuccess: onClose })} styles={styles} />
+          ) : null}
+          {duplicates.length > 0 ? (
+            <Button label={archive.isPending ? "Archiving…" : archiveDuplicatesLabel(duplicates.length)} disabled={busy} onPress={() => archive.mutate()} styles={styles} />
+          ) : null}
+        </View>
+      ) : null}
 
       {remoteBanner ? (
-        <Banner tone={remoteBanner.tone} title={remoteBanner.title} styles={styles} theme={theme}>
-          <Text style={styles.muted}>{remoteBanner.text}</Text>
+        <View accessibilityRole="alert" style={styles.remoteCard}>
+          <View style={styles.remoteCardHeader}>
+            <View style={[styles.bannerIcon, remoteIconTone]} accessibilityElementsHidden importantForAccessibility="no">
+              <Icon name={remoteIconName} size={14} color={remoteIconColor} />
+            </View>
+            <View style={styles.remoteCardBody}>
+              <Text style={styles.bannerTitle}>{remoteBanner.title}</Text>
+              <Text style={styles.bannerText}>{remoteBanner.text}</Text>
+            </View>
+          </View>
           {canMapHost && mappingHost && remoteMachine ? (
             <RemoteHostAliasPicker
               machine={remoteMachine}
@@ -570,27 +656,23 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
                     styles={styles}
                   />
                 ) : null}
+                {remoteInstallCollapsible ? (
+                  <Button
+                    kind="outline"
+                    label={showInstallCmd ? "Hide install command" : "Show install command"}
+                    onPress={() => setShowInstallCmd((prev) => !prev)}
+                    styles={styles}
+                  />
+                ) : null}
               </View>
               <ErrorText error={remoteHosts?.aliasSaveError} styles={styles} />
             </>
           ) : null}
-          {remoteBanner.showInstallCommand && !mappingHost ? (
+          {remoteInstallVisible ? (
             <View style={styles.codeBox}>
-              <Text style={[styles.mono, styles.grow]} selectable numberOfLines={2}>{PASEO_MUX_INSTALL_COMMAND}</Text>
+              <Text style={[styles.mono, styles.grow]} selectable>{PASEO_MUX_INSTALL_COMMAND}</Text>
               <Button label="Copy" accessibilityLabel="Copy setup command" onPress={() => copyText(PASEO_MUX_INSTALL_COMMAND)} styles={styles} />
             </View>
-          ) : null}
-        </Banner>
-      ) : null}
-
-      {hasPrimaryActions ? (
-        <View style={styles.actions}>
-          {actions.openAgent ? <Button kind="primary" label={openChatLabel} disabled={busy} onPress={() => open(agent, label)} styles={styles} /> : null}
-          {actions.openTerminal ? (
-            <Button kind={actions.openAgent ? "secondary" : "primary"} label={terminal.isPending ? "Opening…" : "Open in terminal"} disabled={busy} onPress={() => terminal.mutate({ agent, label, workspaceId: item.workspace.id }, { onSuccess: onClose })} styles={styles} />
-          ) : null}
-          {duplicates.length > 0 ? (
-            <Button label={archive.isPending ? "Archiving…" : archiveDuplicatesLabel(duplicates.length)} disabled={busy} onPress={() => archive.mutate()} styles={styles} />
           ) : null}
         </View>
       ) : null}
@@ -698,12 +780,21 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
       ) : null}
 
       <SheetSection label="Details" styles={styles}>
-        {details.map((line) => (
-          <View key={line.label} style={styles.detail}>
-            <Text style={styles.detailLabel}>{line.label}</Text>
-            <Text style={styles.detailValue} selectable>{line.value}</Text>
-          </View>
-        ))}
+        <View style={styles.detailCard}>
+          {details.map((line, index) => {
+            const isMono = MONO_DETAIL_LABELS.has(line.label);
+            const { primary, note } = splitDetailNote(line.value);
+            return (
+              <View key={line.label} style={[styles.detail, index > 0 && styles.detailDivider]}>
+                <Text style={styles.detailLabel}>{line.label}</Text>
+                <Text style={isMono ? styles.detailValueMono : styles.detailValue} selectable>
+                  {primary}
+                  {note ? <Text style={styles.detailValueNote}>{` ${note}`}</Text> : null}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
       </SheetSection>
 
       {hasDangerZone ? (
@@ -769,7 +860,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
           {confirmingClose ? (
             <Banner
               tone="danger"
-              title={`Close ${label}?`}
+              title={closeConfirmTitle}
               styles={styles}
               theme={theme}
               action={(
@@ -803,7 +894,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, stale, staleReaso
               )}
             >
               <Text style={styles.muted} selectable>
-                {CLOSE_PANE_WARNING}
+                {closeConfirmWarning}
               </Text>
               {awaitingUnverifiedConfirm ? (
                 <Text style={styles.muted} selectable>

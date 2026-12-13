@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { backendLabel, backendOf, PASEO_MUX_INSTALL_COMMAND, workspaceText, type StatusTone } from "../helpers.js";
 import { LOCAL_HOST, type FlatAgent, type PaneSection, type SectionNewTarget, type StatusSectionBucket } from "../view.js";
+import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./focus-visible.js";
 import { useCopyText, type RemoteHostsState } from "./hooks.js";
 import { PaneRow } from "./pane-row.js";
 import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, StatusSectionIcon } from "./primitives.js";
@@ -298,10 +299,12 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
       accessibilityState={{ expanded: !isCollapsed }}
       aria-expanded={!isCollapsed}
       onPress={onToggleCollapse}
+      onFocus={recordFocusEvent}
+      onBlur={recordBlurEvent}
       style={({ pressed, hovered, focused }: WebPressableState) => [
         styles.sectionToggle,
         hovered && styles.surfaceHovered,
-        focused && styles.focused,
+        focused && !isFocusOutlineSuppressed() && styles.focused,
         pressed && styles.pressed,
       ]}
     >

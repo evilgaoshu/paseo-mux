@@ -2080,13 +2080,8 @@ describe("MuxOverviewScreen virtualized list", () => {
       expect(sectionEl.props?.hideRemoteFootnote).toBe(true);
     }
 
-    const footerBanners = collectElements(overviewList(tree).props?.ListFooterComponent, (el) => el.type === Banner);
-    expect(footerBanners).toHaveLength(1);
-    expect(footerBanners[0]!.props?.title).toBe("homelab · 2 unmatched panes");
-    expect(footerBanners[0]!.props?.tone).toBe("warning");
-    expect(footerBanners[0]!.props?.children).toBe("Set up Paseo and paseo-mux on this machine to attach chats.");
-    expect(collectElements(footerBanners[0]!.props?.action, (el) => el.type === Button && el.props?.label === "Map to Paseo host")).toHaveLength(1);
-    expect(collectElements(footerBanners[0]!.props?.action, (el) => el.type === Button && el.props?.label === "Copy setup command")).toHaveLength(1);
+    // Option A: Overview keeps the footer clean without stacked per-host unmatched banners; remote agent pairing lives in PaneSheet and Settings.
+    expect(overviewList(tree).props?.ListFooterComponent).toBeUndefined();
   });
 
   it("wraps WorkspaceSection project header with 3 backends and never hardcodes flexShrink: 0 on backend badges (#251)", async () => {

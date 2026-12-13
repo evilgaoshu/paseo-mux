@@ -513,7 +513,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: null,
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
   });
 
@@ -576,7 +576,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: "open",
       openTerminal: false,
       restart: false,
-      closePane: false,
+      closePane: true,
       serverId: "srv_rex",
       remoteAgentId: "rex-chat",
     });
@@ -592,7 +592,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: "bind",
       openTerminal: false,
       restart: false,
-      closePane: false,
+      closePane: true,
       serverId: "srv_rex",
       remoteAgentId: null,
     });
@@ -603,37 +603,37 @@ describe("rowActions with cross-host herdr-core targets", () => {
         makePane({ backend: "rex", terminalId: "rex:yue@100.112.26.64/session:s-1", paneId: "rex:yue@100.112.26.64/session:s-1", attach: null }),
         opts,
       ),
-    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true });
     expect(
       rowActions(
         makePane({ backend: "rex", terminalId: "rex:yue@100.112.26.64/block:..bad", paneId: "rex:yue@100.112.26.64/block:..bad", attach: null }),
         opts,
       ),
-    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true });
     expect(
       rowActions(
         makePane({ backend: "rex", terminalId: "rex:yue@100.112.26.64/block:b-1", paneId: "rex:homelab/block:b-1", attach: null }),
         opts,
       ),
-    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true });
     expect(
       rowActions(
         makePane({ backend: "rex", terminalId: "rex:yue@100.112.26.64/block:b-1", paneId: "rex:block:b-1", attach: null }),
         opts,
       ),
-    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true });
     expect(
       rowActions(
         makePane({ backend: "rex", terminalId: "rex:homelab/block:b-1", paneId: "hc:homelab/t3", attach: null }),
         opts,
       ),
-    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true });
     expect(
       rowActions(
         makePane({ backend: "herdr-core", terminalId: "hc:homelab/t3", paneId: "rex:homelab/block:b-1" }),
         opts,
       ),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
   });
 
   it("offers openAgent: 'open' with target serverId and remoteAgentId when bound on target host", () => {
@@ -658,7 +658,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: "open",
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
       serverId: "srv_B",
       remoteAgentId: "c7b11adc-ab88-4a84-a3ec-921df8038c1c",
     });
@@ -677,14 +677,14 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: "bind",
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
       serverId: "srv_B",
       remoteAgentId: null,
     });
     // The pane is a plain shell now: no chat at all.
     expect(
       rowActions(makePane({ plain: true, kind: null, harness: null, provider: null }), opts(boundChats([["hc:t3", "agy-chat"]], "agy"))),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
     // Same harness, but the pane reports a different native session than the chat was bound to -> attach.
     const stale = new Map([["hc:t3", [{ agentId: "agy-old", harness: "agy", sessionRef: { kind: "id", value: "old" }, outcome: "active" as const, activityMs: 0 }]]]);
     expect(rowActions(makePane({ sessionRef: { kind: "id", value: "new" } }), opts(stale)).openAgent).toBe("bind");
@@ -708,7 +708,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: "bind",
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
       serverId: "srv_B",
       remoteAgentId: null,
     });
@@ -733,7 +733,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: null,
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
 
     const muxCapableOpts = {
@@ -748,7 +748,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: null,
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
 
     // Missing provider or cwd
@@ -756,13 +756,13 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: null,
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
     expect(rowActions(makePane({ cwd: null }), muxCapableOpts)).toEqual({
       openAgent: null,
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
 
     // Malformed / mismatched remote hc IDs fail local ID restoration
@@ -772,7 +772,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: null,
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
     expect(
       rowActions(makePane({ terminalId: "hc:homelab/t3", paneId: "hc:sgcc/t3" }), muxCapableOpts),
@@ -780,7 +780,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: null,
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
 
     // Local paseoAgentId present while unbound on target host opens local chat without misrouting to srv_B
@@ -788,7 +788,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       openAgent: "open",
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
     });
   });
 
@@ -808,7 +808,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: muxTargets,
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
 
     // 2. Ambiguous (>1 non-self hosts match "homelab")
     expect(
@@ -818,7 +818,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: muxTargets,
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
 
     // 3. Unmatched
     expect(
@@ -828,7 +828,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: muxTargets,
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
 
     // 4. Self-excluded (via hosts and via pre-resolved remoteTarget)
     expect(
@@ -838,14 +838,14 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: muxTargets,
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
     expect(
       rowActions(pane, {
         canNavigate: true,
         currentServerId: "srv_A",
         remoteTarget: { serverId: "srv_A", muxCapable: true, boundAgents: boundChats([["hc:t3", "self-chat"]], "agy") },
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
 
     // 5. Missing mux plugin on target host (muxCapable: false, empty muxProviders, or unprobed target)
     expect(
@@ -855,7 +855,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: { srv_B: { muxCapable: false, boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") } },
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
     expect(
       rowActions(pane, {
         canNavigate: true,
@@ -863,7 +863,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: { srv_B: { muxProviders: new Set(), boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") } },
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
     expect(
       rowActions(pane, {
         canNavigate: true,
@@ -871,7 +871,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: {},
       }),
-    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
 
     // 6. Navigation unavailable
     expect(
@@ -881,7 +881,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
         currentServerId: "srv_A",
         remoteTargets: muxTargets,
       }),
-    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false });
+    ).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true });
   });
 
   it("waits instead of falling back to Open terminal while the remote target host is still loading (#109)", () => {
@@ -889,7 +889,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
 
     // Bindable and plain remote panes: no chat known yet, so the row waits rather than opening the terminal.
     const unbound = rowActions(makePane(), loading);
-    expect(unbound).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false, remoteLoading: true });
+    expect(unbound).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true, remoteLoading: true });
     expect(primaryRowAction(unbound)).toBe("remoteLoading");
     const plain = rowActions(makePane({ plain: true, kind: null, harness: null, provider: null }), loading);
     expect(primaryRowAction(plain)).toBe("remoteLoading");
@@ -897,14 +897,14 @@ describe("rowActions with cross-host herdr-core targets", () => {
     expect(primaryRowAction(rowActions(makePane({ attach: null }), loading))).toBe("remoteLoading");
 
     // A pane that already has a chat on this host still opens it.
-    expect(rowActions(makePane({ paseoAgentId: "local-chat" }), loading)).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: false });
+    expect(rowActions(makePane({ paseoAgentId: "local-chat" }), loading)).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: true });
 
     // Once the host is resolved, its target wins over a stale loading flag.
     const ready = rowActions(makePane(), {
       ...loading,
       remoteTarget: { serverId: "srv_B", muxCapable: true, boundAgents: boundChats([["hc:t3", "remote-chat"]], "agy") },
     });
-    expect(ready).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: false, serverId: "srv_B", remoteAgentId: "remote-chat" });
+    expect(ready).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: true, serverId: "srv_B", remoteAgentId: "remote-chat" });
     const readyNoPlugin = rowActions(makePane(), { ...loading, remoteTarget: { serverId: "srv_B", muxCapable: false } });
     expect(primaryRowAction(readyNoPlugin)).toBe("openTerminal");
 
@@ -914,7 +914,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
 
     // Remote Rex panes also wait while their target host loads (and reject unmappable session/malformed ids).
     const rex = makePane({ backend: "rex", terminalId: "rex:homelab/block:b-1", paneId: "rex:homelab/block:b-1", attach: null });
-    expect(rowActions(rex, loading)).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false, remoteLoading: true });
+    expect(rowActions(rex, loading)).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true, remoteLoading: true });
     expect(primaryRowAction(rowActions(rex, loading))).toBe("remoteLoading");
     const rexSessionId = makePane({ backend: "rex", terminalId: "rex:homelab/session:s-1", paneId: "rex:homelab/session:s-1", attach: null });
     expect(primaryRowAction(rowActions(rexSessionId, loading))).toBeNull();
@@ -927,7 +927,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
       restart: false,
       closePane: true,
     });
-    expect(rowActions(makePane(), { ...loading, canNavigate: false })).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: false });
+    expect(rowActions(makePane(), { ...loading, canNavigate: false })).toEqual({ openAgent: null, openTerminal: false, restart: false, closePane: true });
     expect(primaryRowAction(rowActions(makePane(), { ...loading, canNavigate: false }))).toBeNull();
   });
 
@@ -1019,7 +1019,7 @@ describe("remoteHostAliases matching, validation, and settings persistence (#248
       openAgent: "open",
       openTerminal: true,
       restart: false,
-      closePane: false,
+      closePane: true,
       serverId: "srv_box",
       remoteAgentId: "remote-hc-chat",
     });
@@ -1036,7 +1036,7 @@ describe("remoteHostAliases matching, validation, and settings persistence (#248
       openAgent: "bind",
       openTerminal: false,
       restart: false,
-      closePane: false,
+      closePane: true,
       serverId: "srv_box",
       remoteAgentId: null,
     });

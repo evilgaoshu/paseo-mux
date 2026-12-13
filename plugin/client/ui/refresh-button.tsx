@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
+import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./focus-visible.js";
 import { HIT, paletteFor, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 export type RefreshPhase = "idle" | "refreshing" | "closing" | "done";
@@ -63,16 +64,6 @@ function nowMs(): number {
   return typeof perf?.now === "function" ? perf.now() : Date.now();
 }
 
-function isPointerOnlyFocus(event: unknown): boolean {
-  const target = (event as { target?: { matches?: (selector: string) => boolean } } | undefined)?.target;
-  if (typeof target?.matches !== "function") return false;
-  try {
-    return !target.matches(":focus-visible");
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Circular refresh button with an animated closing progress ring:
  * - While `refreshing`: rotates `RefreshCw` and advances an accent arc clockwise around the perimeter.
@@ -101,7 +92,6 @@ export function RefreshButton({
   const [phase, setPhase] = useState<RefreshPhase>(refreshing ? "refreshing" : "idle");
   const [progress, setProgress] = useState<number>(refreshing ? IN_FLIGHT_START : 0);
   const [spinDeg, setSpinDeg] = useState<number>(0);
-  const [pointerFocused, setPointerFocused] = useState(false);
 
   const prevRefreshingRef = useRef(refreshing);
   const progressRef = useRef(progress);
@@ -212,13 +202,6 @@ export function RefreshButton({
     };
   }, [phase]);
 
-  const handleFocus = useCallback((event: unknown) => {
-    setPointerFocused(isPointerOnlyFocus(event));
-  }, []);
-  const handleBlur = useCallback(() => {
-    setPointerFocused(false);
-  }, []);
-
   const palette = paletteFor(theme);
   const ringVisible = phase !== "idle";
   const ringSize = compact ? HIT : 32;
@@ -237,15 +220,15 @@ export function RefreshButton({
       aria-busy={refreshing}
       disabled={refreshing}
       onPress={onPress}
-      onFocus={handleFocus}
-      onBlur={handleBlur}
+      onFocus={recordFocusEvent}
+      onBlur={recordBlurEvent}
       hitSlop={6}
       testID="mux-refresh-button"
       style={({ pressed, hovered, focused }: WebPressableState) => [
         styles.iconButton,
         { position: "relative" as const },
         hovered && !refreshing && styles.surfaceHovered,
-        focused && !pointerFocused && !refreshing && !ringVisible && styles.focused,
+        focused && !refreshing && !ringVisible && !isFocusOutlineSuppressed() && styles.focused,
         pressed && !refreshing && styles.iconButtonPressed,
       ]}
     >

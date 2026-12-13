@@ -114,7 +114,11 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 
 const ModalContent = ({ children }: { children?: unknown }) => children;
-const Modal = Object.assign(({ children }: { children?: unknown }) => children, { Content: ModalContent });
+let lastModalProps: Record<string, unknown> | null = null;
+const Modal = Object.assign((props: Record<string, unknown>) => {
+  lastModalProps = props;
+  return props.children;
+}, { Content: ModalContent });
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: "Icon",
@@ -151,12 +155,25 @@ vi.mock("../client/ui/hooks.js", () => ({
   useOpenTerminal: () => ({ isPending: false, error: null, mutate: vi.fn() }),
 }));
 
+const BackendIcon = () => null;
+const Badge = () => null;
 const Banner = () => null;
 const Button = () => null;
 const ErrorText = () => null;
+const HarnessBadge = () => null;
+const HostBadge = () => null;
 const SheetSection = () => null;
 
-vi.mock("../client/ui/primitives.js", () => ({ Banner, Button, ErrorText, SheetSection }));
+vi.mock("../client/ui/primitives.js", () => ({
+  BackendIcon,
+  Badge,
+  Banner,
+  Button,
+  ErrorText,
+  HarnessBadge,
+  HostBadge,
+  SheetSection,
+}));
 
 interface ElementNode {
   type: unknown;
@@ -169,7 +186,16 @@ function expandSheet(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(expandSheet);
   const el = node as ElementNode;
   if (!("type" in el)) return node;
-  if (el.type === Banner || el.type === Button || el.type === ErrorText || el.type === SheetSection) {
+  if (
+    el.type === BackendIcon ||
+    el.type === Badge ||
+    el.type === Banner ||
+    el.type === Button ||
+    el.type === ErrorText ||
+    el.type === HarnessBadge ||
+    el.type === HostBadge ||
+    el.type === SheetSection
+  ) {
     return el.props && "children" in el.props
       ? { ...el, props: { ...el.props, children: expandSheet(el.props.children) } }
       : el;
@@ -258,6 +284,7 @@ async function renderPaneSheet(props: {
   item: ReturnType<typeof flatItem> | null;
   companion?: ReturnType<typeof companionNotice>;
   remoteHosts?: TestRemoteHostsState | null;
+  compact?: boolean;
   stale?: boolean;
   staleReason?: string | null;
   navigation?: Record<string, unknown>;
@@ -269,6 +296,7 @@ async function renderPaneSheet(props: {
   effectCursor = 0;
   pendingEffects = [];
   capturedMutations = [];
+  lastModalProps = null;
   // Computed specifier: tsconfig.json checks tests without JSX; Vitest resolves pane-sheet.tsx at runtime.
   const modPath = "../client/ui/pane-sheet.js";
   const { PaneSheet } = (await import(modPath)) as {
@@ -279,6 +307,7 @@ async function renderPaneSheet(props: {
       item: props.item,
       companion: props.companion ?? null,
       ...("remoteHosts" in props ? { remoteHosts: props.remoteHosts } : {}),
+      ...(props.compact !== undefined ? { compact: props.compact } : {}),
       ...(props.stale !== undefined ? { stale: props.stale } : {}),
       ...(props.staleReason !== undefined ? { staleReason: props.staleReason } : {}),
       skewMs: 0,
@@ -448,7 +477,7 @@ describe("PaneSheet open-chat re-entry guard and error surface", () => {
 
   it("shows Opening… and disables the actions while an attach for this pane runs in another instance", async () => {
     const item = flatItem(piAgent("hc:t7"));
-    const idleTree = await renderPaneSheet({ item, navigation });
+    const idleTree = await renderPaneSheet({ item, navigation, compact: true });
     expect(useOpenAgentInFlightSpy).toHaveBeenCalledWith("hc:t7");
     const idleOpen = collectElements(idleTree, (el) => el.type === Button && el.props?.kind === "primary")[0];
     expect(idleOpen?.props).toMatchObject({ label: "Attach a chat", disabled: false });
@@ -456,7 +485,7 @@ describe("PaneSheet open-chat re-entry guard and error surface", () => {
     // Reopened sheet: this instance's link.isPending is false, but the row (or the closed sheet) is still attaching.
     resetHooks();
     mockOpenAgentInFlight = true;
-    const reopenedTree = await renderPaneSheet({ item, navigation });
+    const reopenedTree = await renderPaneSheet({ item, navigation, compact: true });
     const opening = collectElements(reopenedTree, (el) => el.type === Button && el.props?.kind === "primary")[0];
     expect(opening?.props).toMatchObject({ label: "Opening…", disabled: true });
     const restartBtn = collectElements(reopenedTree, (el) => el.type === Button && el.props?.label === "Restart agent")[0];
@@ -610,7 +639,7 @@ function makeRemoteHosts(
 describe("PaneSheet cross-host herdr-core banners and degradation hints", () => {
   const nav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
 
-  it("hides the remote setup banner and install command when a remote herdr-core host is cross-host ready", async () => {
+  it("hides the remote setup card for ready hosts and for all plain remote shells, omits desktop redundant launch buttons, and keeps compact launch buttons + remote Close pane", async () => {
     const remoteItem = flatItem(
       piAgent("hc:homelab/t3", {
         attach: { command: "hc", args: ["attach", "homelab/t3"] },
@@ -637,14 +666,24 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         ],
       ]),
     );
-    const boundTree = await renderPaneSheet({ item: remoteItem, remoteHosts: boundHosts, navigation: nav });
+    // Desktop hides Open chat / Open in terminal (already inline on the row) and keeps Close pane.
+    const desktopBoundTree = await renderPaneSheet({ item: remoteItem, remoteHosts: boundHosts, navigation: nav, compact: false });
     expect(useOpenAgentSpy).toHaveBeenCalledWith(nav, expect.any(Function), boundHosts);
-    expect(collectElements(boundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
-    expect(textContent(boundTree)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
-    const boundButtons = collectElements(boundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind]);
-    expect(boundButtons).toEqual([
+    expect(collectElements(desktopBoundTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    expect(textContent(desktopBoundTree)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+    expect(collectElements(desktopBoundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
+      ["Close pane", "outline"],
+    ]);
+    // Modal receives real HarnessBadge icon for agents.
+    expect((lastModalProps?.icon as ElementNode | undefined)?.type).toBe(HarnessBadge);
+
+    // Compact mobile viewports keep Open chat & Open in terminal inside PaneSheet.
+    resetHooks();
+    const compactBoundTree = await renderPaneSheet({ item: remoteItem, remoteHosts: boundHosts, navigation: nav, compact: true });
+    expect(collectElements(compactBoundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
       ["Open chat", "primary"],
       ["Open in terminal", "secondary"],
+      ["Close pane", "outline"],
     ]);
 
     const unboundHosts = makeRemoteHosts(
@@ -665,15 +704,16 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         ],
       ]),
     );
-    const unboundTree = await renderPaneSheet({ item: remoteItem, remoteHosts: unboundHosts, navigation: nav });
-    expect(collectElements(unboundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
-    const unboundButtons = collectElements(unboundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind]);
-    expect(unboundButtons).toEqual([
+    resetHooks();
+    const unboundTree = await renderPaneSheet({ item: remoteItem, remoteHosts: unboundHosts, navigation: nav, compact: true });
+    expect(collectElements(unboundTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    expect(collectElements(unboundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
       ["Attach a chat", "primary"],
       ["Open in terminal", "secondary"],
+      ["Close pane", "outline"],
     ]);
 
-    // Plain shell on a cross-host ready machine also stays banner-free and offers Open in terminal.
+    // Plain shell on an UNMATCHED remote machine NEVER shows the remote pairing card (shells never attach chats).
     const plainShellItem = flatItem(
       piAgent("hc:homelab/t5", {
         plain: true,
@@ -686,10 +726,23 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         attachCommand: "",
       }),
     );
-    const plainTree = await renderPaneSheet({ item: plainShellItem, remoteHosts: unboundHosts, navigation: nav });
-    expect(collectElements(plainTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
-    expect(collectElements(plainTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
+    const unmatchedHosts = makeRemoteHosts(new Map([["homelab", { kind: "unmatched" }]]));
+    resetHooks();
+    const plainDesktopTree = await renderPaneSheet({ item: plainShellItem, remoteHosts: unmatchedHosts, navigation: nav, compact: false });
+    expect(collectElements(plainDesktopTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    expect(textContent(plainDesktopTree)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+    expect(collectElements(plainDesktopTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
+      ["Close pane", "outline"],
+    ]);
+    // Modal header icon for plain shell is the framed Terminal icon.
+    expect(collectElements(lastModalProps?.icon, (el) => el.type === "Icon" && el.props?.name === "Terminal")).toHaveLength(1);
+
+    resetHooks();
+    const plainCompactTree = await renderPaneSheet({ item: plainShellItem, remoteHosts: unmatchedHosts, navigation: nav, compact: true });
+    expect(collectElements(plainCompactTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
+    expect(collectElements(plainCompactTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
       ["Open in terminal", "primary"],
+      ["Close pane", "outline"],
     ]);
   });
 
@@ -724,21 +777,21 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         cwd: "/home/yue/repo/quipu",
       }),
     );
-    const unsupportedTree = await renderPaneSheet({ item: unsupportedProviderItem, remoteHosts: olderTargetHosts, navigation: nav });
-    const unsupportedBanner = collectElements(unsupportedTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(unsupportedBanner).toBeDefined();
-    expect(unsupportedBanner?.props?.tone).toBe("accent");
-    expect(textContent(unsupportedBanner)).toContain("Paseo host homelab-box does not register mux-generic yet");
-    expect(textContent(unsupportedBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
-    expect(collectElements(unsupportedBanner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command")).toHaveLength(1);
+    const unsupportedTree = await renderPaneSheet({ item: unsupportedProviderItem, remoteHosts: olderTargetHosts, navigation: nav, compact: true });
+    const unsupportedCard = collectElements(unsupportedTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(unsupportedCard).toBeDefined();
+    expect(textContent(unsupportedCard)).toContain("Paseo host homelab-box does not register mux-generic yet");
+    expect(textContent(unsupportedCard)).toContain(PASEO_MUX_INSTALL_COMMAND);
+    expect(collectElements(unsupportedCard, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command")).toHaveLength(1);
     expect(
       collectElements(unsupportedTree, (el) => el.type === Button && el.props?.accessibilityLabel !== "Copy setup command").map((b) => [
         b.props?.label,
         b.props?.kind,
       ]),
-    ).toEqual([["Open in terminal", "primary"]]);
+    ).toEqual([["Open in terminal", "primary"], ["Close pane", "outline"]]);
 
     // 2. Target host registers the provider, but the remote pane has cwd: null -> explain missing working folder without install command.
+    resetHooks();
     const noCwdItem = flatItem(
       piAgent("hc:homelab/t9", {
         cwd: null,
@@ -746,19 +799,19 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         attachCommand: "",
       }),
     );
-    const noCwdTree = await renderPaneSheet({ item: noCwdItem, remoteHosts: olderTargetHosts, navigation: nav });
-    const noCwdBanner = collectElements(noCwdTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(noCwdBanner).toBeDefined();
-    expect(noCwdBanner?.props?.tone).toBe("accent");
-    expect(textContent(noCwdBanner)).toContain("no working folder path");
-    expect(textContent(noCwdBanner)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
-    expect(collectElements(noCwdBanner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command")).toEqual([]);
+    const noCwdTree = await renderPaneSheet({ item: noCwdItem, remoteHosts: olderTargetHosts, navigation: nav, compact: true });
+    const noCwdCard = collectElements(noCwdTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(noCwdCard).toBeDefined();
+    expect(textContent(noCwdCard)).toContain("no working folder path");
+    expect(textContent(noCwdCard)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+    expect(collectElements(noCwdCard, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command")).toEqual([]);
     expect(collectElements(noCwdTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
       ["Open in terminal", "primary"],
+      ["Close pane", "outline"],
     ]);
   });
 
-  it("renders distinct hints for offline, missing-plugin, no-backend, ambiguous, query-error, loading, and unmatched while keeping Open in terminal", async () => {
+  it("renders distinct hints for offline, missing-plugin, no-backend, ambiguous, query-error, loading, and unmatched remote agents", async () => {
     const remoteItem = flatItem(
       piAgent("hc:homelab/t3", {
         attach: { command: "hc", args: ["attach", "homelab/t3"] },
@@ -790,7 +843,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         name: "no-backend with a reason",
         status: { kind: "no-backend", serverId: "srv_homelab", hostLabel: "homelab-box", reason: "No terminal backend is reachable" },
         expectedSnippet:
-          "paseo-mux on Paseo host homelab-box has no terminal backend available (No terminal backend is reachable). Make tmux, herdr-core or Rex reachable there to open or attach chats here; you can already open its terminal.",
+          "paseo-mux on Paseo host homelab-box has no terminal backend available (No terminal backend is reachable). Make tmux, herdr-core or Rex reachable there to open or attach chats here.",
         expectCopyCommand: false,
         absentSnippet: "not installed",
       },
@@ -822,26 +875,24 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       {
         name: "unmatched",
         status: { kind: "unmatched" },
-        expectedSnippet:
-          'No online Paseo host named homelab matched. If homelab is already connected to Paseo, set that host\'s label to exactly "homelab". Otherwise run this on homelab and connect Paseo to it to open or attach chats here; you can already open its terminal.',
+        expectedSnippet: "No online Paseo host matched homelab. Map it to a connected host, or install Paseo and paseo-mux on homelab.",
         expectCopyCommand: true,
       },
     ];
 
     for (const c of cases) {
+      resetHooks();
       mockCopyText.mockClear();
       const hosts = makeRemoteHosts(new Map([["homelab", c.status]]));
-      const tree = await renderPaneSheet({ item: remoteItem, remoteHosts: hosts, navigation: nav });
-      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-      expect(banner, c.name).toBeDefined();
-      const bannerText = textContent(banner);
-      expect(bannerText, c.name).toContain(c.expectedSnippet);
-      expect(bannerText.includes(PASEO_MUX_INSTALL_COMMAND), c.name).toBe(c.expectCopyCommand);
-      if (c.absentSnippet) expect(bannerText, c.name).not.toContain(c.absentSnippet);
-      // A herdr-core pane has an attach command, so every hint still points at the terminal.
-      expect(bannerText, c.name).toMatch(/[Yy]ou can (already|still) open its terminal\./);
+      const tree = await renderPaneSheet({ item: remoteItem, remoteHosts: hosts, navigation: nav, compact: true });
+      const card = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+      expect(card, c.name).toBeDefined();
+      const cardText = textContent(card);
+      expect(cardText, c.name).toContain(c.expectedSnippet);
+      expect(cardText.includes(PASEO_MUX_INSTALL_COMMAND), c.name).toBe(c.expectCopyCommand);
+      if (c.absentSnippet) expect(cardText, c.name).not.toContain(c.absentSnippet);
 
-      const copyBtns = collectElements(banner, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command");
+      const copyBtns = collectElements(card, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command");
       expect(copyBtns.length, c.name).toBe(c.expectCopyCommand ? 1 : 0);
       if (c.expectCopyCommand) {
         (copyBtns[0]!.props!.onPress as () => void)();
@@ -849,11 +900,14 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       }
 
       const actionButtons = collectElements(tree, (el) => el.type === Button && el.props?.accessibilityLabel !== "Copy setup command");
-      expect(actionButtons.map((b) => [b.props?.label, b.props?.kind]), c.name).toEqual([["Open in terminal", "primary"]]);
+      expect(actionButtons.map((b) => [b.props?.label, b.props?.kind]), c.name).toEqual([
+        ["Open in terminal", "primary"],
+        ["Close pane", "outline"],
+      ]);
     }
   });
 
-  it("never promises a terminal for remote Rex panes (no attach) and keeps the label hint when unmatched", async () => {
+  it("never promises a terminal for remote Rex panes (no attach) across all remote host states", async () => {
     const rexItem = (cwd: string | null = "/home/yue/repo/quipu", provider = "mux-pi") =>
       flatItem(piAgent("rex:homelab/block:b-9", { backend: "rex", attach: null, attachCommand: "", cwd, provider }));
     const readyTarget: TestRemoteMachineStatus = {
@@ -892,7 +946,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         name: "missing-plugin",
         item: rexItem(),
         status: { kind: "missing-plugin", serverId: "srv_homelab", hostLabel: "homelab-box" },
-        expected: "Paseo host homelab-box is online, but paseo-mux is not installed on it yet. Run this on homelab to open or attach chats here.",
+        expected: "Paseo host homelab-box is online, but paseo-mux is not installed there yet. Run this on homelab to open or attach chats here.",
       },
       {
         name: "no-backend",
@@ -904,7 +958,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         name: "ambiguous",
         item: rexItem(),
         status: { kind: "ambiguous" },
-        expected: "Multiple Paseo hosts match homelab, so Mux won't guess which host to use. Give the host a unique name in Paseo or switch to it directly.",
+        expected: "Multiple Paseo hosts match homelab. Map homelab to one host or give it a unique name in Paseo.",
       },
       {
         name: "query-error",
@@ -916,47 +970,28 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         name: "unmatched",
         item: rexItem(),
         status: { kind: "unmatched" },
-        expected:
-          'No online Paseo host named homelab matched. If homelab is already connected to Paseo, set that host\'s label to exactly "homelab". Otherwise run this on homelab and connect Paseo to it to open or attach chats here.',
+        expected: "No online Paseo host matched homelab. Map it to a connected host, or install Paseo and paseo-mux on homelab.",
       },
     ];
 
     for (const c of cases) {
+      resetHooks();
       const hosts = makeRemoteHosts(new Map([["homelab", c.status]]));
-      const tree = await renderPaneSheet({ item: c.item, remoteHosts: hosts, navigation: nav });
-      const banner = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-      expect(banner, c.name).toBeDefined();
-      const bannerText = textContent(banner);
-      expect(bannerText, c.name).toContain(c.expected);
-      expect(bannerText, c.name).not.toContain("terminal.");
-      expect(bannerText, c.name).not.toContain("open its terminal");
+      const tree = await renderPaneSheet({ item: c.item, remoteHosts: hosts, navigation: nav, compact: true });
+      const card = collectElements(tree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+      expect(card, c.name).toBeDefined();
+      const cardText = textContent(card);
+      expect(cardText, c.name).toContain(c.expected);
+      expect(cardText, c.name).not.toContain("open its terminal");
       expect(collectElements(tree, (el) => el.type === Button && el.props?.label === "Open in terminal"), c.name).toEqual([]);
     }
 
-    // Legacy client (no remoteHosts): the setup text drops "Here you can open its terminal" for Rex.
-    const legacyTree = await renderPaneSheet({ item: rexItem(), navigation: nav });
-    const legacyBanner = collectElements(legacyTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(textContent(legacyBanner)).toContain(
-      "Attaching a new chat or restarting the agent needs homelab's own Paseo daemon: run this on homelab, then connect Paseo to it.",
-    );
-    expect(textContent(legacyBanner)).not.toContain("open its terminal");
-    expect(textContent(legacyBanner)).not.toContain("Here you can open");
-
-    // A legacy Rex pane with a bound chat keeps the chat half of that sentence.
-    const boundLegacyTree = await renderPaneSheet({
-      item: flatItem(piAgent("rex:homelab/block:b-9", { backend: "rex", attach: null, attachCommand: "", paseoAgentId: "agent-1" })),
-      navigation: nav,
-    });
-    const boundLegacyBanner = collectElements(boundLegacyTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(textContent(boundLegacyBanner)).toContain("Here you can open its chat. Attaching a new chat");
-
-    // The same legacy banner on a herdr-core pane (it has an attach command) still offers both.
-    const hcLegacyTree = await renderPaneSheet({
-      item: flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "", paseoAgentId: "agent-1" })),
-      navigation: nav,
-    });
-    const hcLegacyBanner = collectElements(hcLegacyTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(textContent(hcLegacyBanner)).toContain("Here you can open its terminal and its chat. Attaching a new chat");
+    // Legacy client (no remoteHosts): concise setup hint without terminal promise.
+    resetHooks();
+    const legacyTree = await renderPaneSheet({ item: rexItem(), navigation: nav, compact: true });
+    const legacyCard = collectElements(legacyTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(textContent(legacyCard)).toContain("needs homelab's own Paseo daemon");
+    expect(textContent(legacyCard)).not.toContain("open its terminal");
   });
 
   it("supports cross-host Rex remote panes (ready, offline, and legacy omitted remoteHosts), and keeps local panes banner-free", async () => {
@@ -986,12 +1021,14 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         attachCommand: "",
       }),
     );
-    const rexBoundTree = await renderPaneSheet({ item: rexBoundItem, remoteHosts: readyHosts, navigation: nav });
-    expect(collectElements(rexBoundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
+    const rexBoundTree = await renderPaneSheet({ item: rexBoundItem, remoteHosts: readyHosts, navigation: nav, compact: true });
+    expect(collectElements(rexBoundTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
     expect(collectElements(rexBoundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
       ["Open chat", "primary"],
+      ["Close pane", "outline"],
     ]);
 
+    resetHooks();
     const rexUnboundItem = flatItem(
       piAgent("rex:homelab/block:b-2", {
         backend: "rex",
@@ -999,43 +1036,64 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
         attachCommand: "",
       }),
     );
-    const rexUnboundTree = await renderPaneSheet({ item: rexUnboundItem, remoteHosts: readyHosts, navigation: nav });
-    expect(collectElements(rexUnboundTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")).toEqual([]);
+    const rexUnboundTree = await renderPaneSheet({ item: rexUnboundItem, remoteHosts: readyHosts, navigation: nav, compact: true });
+    expect(collectElements(rexUnboundTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")).toEqual([]);
     expect(collectElements(rexUnboundTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
       ["Attach a chat", "primary"],
+      ["Close pane", "outline"],
     ]);
 
     // Offline remote Rex host shows the offline hint without the install command.
+    resetHooks();
     const offlineHosts = makeRemoteHosts(
       new Map([["homelab", { kind: "offline", serverId: "srv_homelab", hostLabel: "homelab", connectionStatus: "offline" }]]),
     );
-    const rexOfflineTree = await renderPaneSheet({ item: rexUnboundItem, remoteHosts: offlineHosts, navigation: nav });
-    const rexOfflineBanner = collectElements(rexOfflineTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(rexOfflineBanner).toBeDefined();
-    expect(textContent(rexOfflineBanner)).toContain("Paseo host homelab is offline");
-    expect(textContent(rexOfflineBanner)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+    const rexOfflineTree = await renderPaneSheet({ item: rexUnboundItem, remoteHosts: offlineHosts, navigation: nav, compact: true });
+    const rexOfflineCard = collectElements(rexOfflineTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(rexOfflineCard).toBeDefined();
+    expect(textContent(rexOfflineCard)).toContain("Paseo host homelab is offline");
+    expect(textContent(rexOfflineCard)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
 
-    // Omitted remoteHosts (legacy client) preserves default setup banner for both Rex and herdr-core.
-    const rexWithoutHostsTree = await renderPaneSheet({ item: rexBoundItem, navigation: nav });
-    const rexLegacyBanner = collectElements(rexWithoutHostsTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(textContent(rexLegacyBanner)).toContain("needs homelab's own Paseo daemon");
-    expect(textContent(rexLegacyBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
+    // Omitted remoteHosts (legacy client) preserves default setup card for both Rex and herdr-core.
+    resetHooks();
+    const rexWithoutHostsTree = await renderPaneSheet({ item: rexBoundItem, navigation: nav, compact: true });
+    const rexLegacyCard = collectElements(rexWithoutHostsTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(textContent(rexLegacyCard)).toContain("needs homelab's own Paseo daemon");
+    expect(textContent(rexLegacyCard)).toContain(PASEO_MUX_INSTALL_COMMAND);
 
+    resetHooks();
     const hcWithoutHostsTree = await renderPaneSheet({
       item: flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "" })),
       navigation: nav,
+      compact: true,
     });
-    const legacyBanner = collectElements(hcWithoutHostsTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0];
-    expect(textContent(legacyBanner)).toContain("needs homelab's own Paseo daemon");
-    expect(textContent(legacyBanner)).toContain(PASEO_MUX_INSTALL_COMMAND);
+    const legacyCard = collectElements(hcWithoutHostsTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
+    expect(textContent(legacyCard)).toContain("needs homelab's own Paseo daemon");
+    expect(textContent(legacyCard)).toContain(PASEO_MUX_INSTALL_COMMAND);
 
-    const localTree = await renderPaneSheet({
+    // Local pane on desktop omits Open chat / Open in terminal (inline on row) and keeps Restart + Close pane.
+    resetHooks();
+    const localDesktopTree = await renderPaneSheet({
       item: flatItem(piAgent("hc:t1", { attach: { command: "hc", args: ["attach", "t1"] }, attachCommand: "" })),
       remoteHosts: readyHosts,
       navigation: nav,
+      compact: false,
     });
-    expect(collectElements(localTree, (el) => el.type === Banner)).toEqual([]);
-    expect(collectElements(localTree, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+    expect(collectElements(localDesktopTree, (el) => el.type === Banner)).toEqual([]);
+    expect(collectElements(localDesktopTree, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
+      "Restart agent",
+      "Close pane",
+    ]);
+
+    // Local pane on compact mobile keeps Attach a chat & Open in terminal.
+    resetHooks();
+    const localCompactTree = await renderPaneSheet({
+      item: flatItem(piAgent("hc:t1", { attach: { command: "hc", args: ["attach", "t1"] }, attachCommand: "" })),
+      remoteHosts: readyHosts,
+      navigation: nav,
+      compact: true,
+    });
+    expect(collectElements(localCompactTree, (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
       "Attach a chat",
       "Open in terminal",
       "Restart agent",
@@ -1252,12 +1310,10 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
     expect(closeStyles.outline).toMatchObject({ borderColor: palette.statusDanger });
     expect(closeStyles.secondaryText).toMatchObject({ color: palette.statusDanger });
 
-    // Primary action container stays separate from the danger zone and uses standard styles.
+    // Primary action container on desktop only shows Archive duplicate (Chat / Terminal live inline on the row).
     const actionContainers = collectElements(tree, (el) => el.type === "View" && el.props?.style === wideStyles.actions);
     expect(actionContainers).toHaveLength(2);
     expect(collectElements(actionContainers[0], (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
-      "Open chat",
-      "Open in terminal",
       "Archive 1 duplicate chat",
     ]);
     expect(collectElements(actionContainers[1], (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
@@ -1280,11 +1336,23 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
       collectElements(confirmDangerZone, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close Pi session?"),
     ).toHaveLength(1);
 
-    // Remote panes (no restart, no close) omit the Danger zone completely.
+    // Remote panes show Close pane inside DANGER ZONE (with remote host confirmation copy) and omit Restart agent.
     resetHooks();
-    const remoteItem = flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "" }));
+    const remoteItem = flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "", pid: 982 }));
     const remoteTree = await renderPaneSheet({ item: remoteItem, navigation: nav, styles: wideStyles });
-    expect(textContent(remoteTree)).not.toContain("DANGER ZONE");
+    expect(textContent(remoteTree)).toContain("DANGER ZONE");
+    const remoteCloseTrigger = collectElements(remoteTree, (el) => el.type === Button && el.props?.label === "Close pane")[0]!;
+    expect(remoteCloseTrigger).toBeDefined();
+    expect(collectElements(remoteTree, (el) => el.type === Button && el.props?.label === "Restart agent")).toEqual([]);
+    (remoteCloseTrigger.props!.onPress as () => void)();
+    const remoteConfirmTree = await renderPaneSheet({ item: remoteItem, navigation: nav, styles: wideStyles });
+    const remoteConfirmBanner = collectElements(
+      remoteConfirmTree,
+      (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close Pi session on homelab?",
+    )[0]!;
+    expect(remoteConfirmBanner).toBeDefined();
+    expect(textContent(remoteConfirmBanner)).toContain("remote host homelab via herdr-core");
+    expect(textContent(remoteConfirmBanner)).toContain("PID 982");
   });
 
   it("preserves full-width mobile button geometry (no horizontal danger-zone inset) and >= 44pt touch targets in compact mode", async () => {
@@ -1302,7 +1370,7 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
         paseoAgentId: "chat-mobile",
       }),
     );
-    const tree = await renderPaneSheet({ item, navigation: nav, styles: compactStyles });
+    const tree = await renderPaneSheet({ item, navigation: nav, styles: compactStyles, compact: true });
 
     // Danger zone container must not add horizontal padding/margin that would shrink 390px compact buttons below 390 - 64.
     const dangerContainer = collectElements(
@@ -1372,32 +1440,40 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
       removeAlias,
     };
 
-    // 1. Unmatched banner offers "Map to Paseo host"; nothing is auto-saved.
+    // 1. Unmatched remote card offers "Map to Paseo host" + collapsible "Show install command"; nothing is auto-saved.
     const tree1 = await renderPaneSheet({ item: remoteItem, remoteHosts: baseHosts, navigation: nav });
-    const banner1 = collectElements(tree1, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
-    const mapBtn = collectElements(banner1, (el) => el.type === Button && el.props?.label === "Map to Paseo host")[0];
+    const card1 = collectElements(tree1, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0]!;
+    const mapBtn = collectElements(card1, (el) => el.type === Button && el.props?.label === "Map to Paseo host")[0];
     expect(mapBtn).toBeDefined();
     expect(setAlias).not.toHaveBeenCalled();
+    // Install command starts collapsed beside "Map to Paseo host" and expands on demand.
+    expect(textContent(card1)).not.toContain(PASEO_MUX_INSTALL_COMMAND);
+    const toggleInstallBtn = collectElements(card1, (el) => el.type === Button && el.props?.label === "Show install command")[0]!;
+    expect(toggleInstallBtn).toBeDefined();
+    (toggleInstallBtn.props!.onPress as () => void)();
+    const expandedTree = await renderPaneSheet({ item: remoteItem, remoteHosts: baseHosts, navigation: nav });
+    const expandedCard = collectElements(expandedTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0]!;
+    expect(textContent(expandedCard)).toContain(PASEO_MUX_INSTALL_COMMAND);
 
     // 2. Clicking "Map to Paseo host" opens inline radio picker with Save alias disabled until a host is chosen.
     (mapBtn!.props!.onPress as () => void)();
     const tree2 = await renderPaneSheet({ item: remoteItem, remoteHosts: baseHosts, navigation: nav });
-    const banner2 = collectElements(tree2, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
-    const radios = collectElements(banner2, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
+    const card2 = collectElements(tree2, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0]!;
+    const radios = collectElements(card2, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio");
     expect(radios).toHaveLength(2);
     expect(radios.map((r) => r.props?.accessibilityLabel)).toEqual([
       "My Home Server (srv_box)",
       "Sleeping Lab (srv_off) · offline",
     ]);
-    const disabledSave = collectElements(banner2, (el) => el.type === Button && el.props?.label === "Save alias")[0]!;
+    const disabledSave = collectElements(card2, (el) => el.type === Button && el.props?.label === "Save alias")[0]!;
     expect(disabledSave.props?.disabled).toBe(true);
 
     // 3. Selecting a host highlights it WITHOUT auto-saving.
     (radios[0]!.props!.onPress as () => void)();
     expect(setAlias).not.toHaveBeenCalled();
     const tree3 = await renderPaneSheet({ item: remoteItem, remoteHosts: baseHosts, navigation: nav });
-    const banner3 = collectElements(tree3, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
-    const saveBtn = collectElements(banner3, (el) => el.type === Button && el.props?.label === "Save alias")[0]!;
+    const card3 = collectElements(tree3, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0]!;
+    const saveBtn = collectElements(card3, (el) => el.type === Button && el.props?.label === "Save alias")[0]!;
     expect(saveBtn.props?.disabled).toBe(false);
 
     // 4. Confirming "Save alias" saves `machine -> serverId` and shows success toast.
@@ -1405,18 +1481,17 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
     expect(setAlias).toHaveBeenCalledExactlyOnceWith("homelab", "srv_box");
     expect(mockToast.show).toHaveBeenCalledWith("Mapped homelab to My Home Server", { variant: "success" });
 
-    // 5. Stale alias pointing to a missing host shows warning banner + "Change Paseo host" & "Remove alias".
+    // 5. Stale alias pointing to a missing host shows warning card + "Change Paseo host" & "Remove alias".
     resetHooks();
     const staleTree = await renderPaneSheet({
       item: remoteItem,
       remoteHosts: { ...baseHosts, aliases: { homelab: "srv_deleted" } },
       navigation: nav,
     });
-    const staleBanner = collectElements(staleTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
-    expect(staleBanner.props?.tone).toBe("warning");
-    expect(textContent(staleBanner)).toContain("homelab is aliased to Paseo host srv_deleted, which is not configured here");
-    expect(collectElements(staleBanner, (el) => el.type === Button && el.props?.label === "Change Paseo host")).toHaveLength(1);
-    const removeBtn = collectElements(staleBanner, (el) => el.type === Button && el.props?.label === "Remove alias")[0]!;
+    const staleCard = collectElements(staleTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0]!;
+    expect(textContent(staleCard)).toContain("homelab is aliased to Paseo host srv_deleted, which is not configured here");
+    expect(collectElements(staleCard, (el) => el.type === Button && el.props?.label === "Change Paseo host")).toHaveLength(1);
+    const removeBtn = collectElements(staleCard, (el) => el.type === Button && el.props?.label === "Remove alias")[0]!;
     await (removeBtn.props!.onPress as () => Promise<void>)();
     expect(removeAlias).toHaveBeenCalledExactlyOnceWith("homelab");
 
@@ -1427,9 +1502,8 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
       remoteHosts: { ...baseHosts, aliases: { homelab: "srv_local" } },
       navigation: nav,
     });
-    const selfBanner = collectElements(selfAliasTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
-    expect(selfBanner.props?.tone).toBe("warning");
-    expect(textContent(selfBanner)).toContain("Saved alias for homelab points to this host (srv_local)");
+    const selfCard = collectElements(selfAliasTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0]!;
+    expect(textContent(selfCard)).toContain("Saved alias for homelab points to this host (srv_local)");
   });
 });
 

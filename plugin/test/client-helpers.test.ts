@@ -278,7 +278,7 @@ describe("rowActions", () => {
     expect(rowActions(flat({ attach: null }).agent, go).openTerminal).toBe(false);
     expect(rowActions(flat({ canRestart: true }).agent, go).restart).toBe(true);
   });
-  it("disables chat, restart, and closePane for remote herdr-core panes while keeping terminal attach available", () => {
+  it("disables chat and restart for unmatched remote herdr-core panes while keeping terminal attach and closePane available", () => {
     expect(remoteHostOf("hc:homelab/t3")).toBe("homelab");
     expect(remoteHostOf("hc:homelab/ws:default")).toBe("homelab");
     expect(remoteHostOf("hc:homelab/tab:default:main")).toBe("homelab");
@@ -288,11 +288,11 @@ describe("rowActions", () => {
     expect(workspaceText({ number: 2, label: "hc:homelab/ws:sp0123456789abcdef" })).toBe("workspace 2");
     expect(tabText({ number: 3, label: "hc:homelab/tab:0123456789abcdef" })).toBe("tab 3");
     const remote = flat({ terminalId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu", canRestart: true }).agent;
-    expect(rowActions(remote, go)).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: false });
+    expect(rowActions(remote, go)).toEqual({ openAgent: null, openTerminal: true, restart: false, closePane: true });
     expect(primaryRowAction(rowActions(remote, go))).toBe("openTerminal");
     // A remote pane that already has a chat still opens it: nothing needs binding on this machine.
     const bound = flat({ terminalId: "hc:homelab/t3", cwd: "/home/yue/repo/quipu", paseoAgentId: "chat" }).agent;
-    expect(rowActions(bound, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: false });
+    expect(rowActions(bound, go)).toEqual({ openAgent: "open", openTerminal: true, restart: false, closePane: true });
     expect(primaryRowAction(rowActions(bound, go))).toBe("openAgent");
   });
 });

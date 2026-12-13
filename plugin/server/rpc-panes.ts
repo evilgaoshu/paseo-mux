@@ -203,11 +203,20 @@ export function registerPaneCreateRpc(server: Pick<PluginServerContext, "handle"
 export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
   const { deps, finishedUnseen } = ctx;
   server.handle(muxPaneCloseRpc, async ({ terminalId, paneId, archiveChat, expected, confirmUnverified }, { paseo }) => {
-    // Step 0: Reject remote terminal/pane IDs immediately before touching any backend or local OS process table.
-    const remoteHost = remoteHostOf(terminalId) ?? remoteHostOf(paneId);
-    if (remoteHost) {
-      throw new Error(`Panes on remote host ${remoteHost} can't be closed from this Paseo daemon.`);
+    // Step 0: Reject mismatched local/remote terminal & pane IDs immediately before touching any backend or local OS.
+    const terminalRemoteHost = remoteHostOf(terminalId);
+    const paneRemoteHost = remoteHostOf(paneId);
+    if (terminalRemoteHost !== paneRemoteHost) {
+      ctx.notifyOverviewDirty();
+      return {
+        closed: false,
+        status: "changed" as const,
+        reason: "This pane no longer matches the selected terminal; nothing was closed.",
+        archived: [],
+        archiveFailures: [],
+      };
     }
+    const remoteHost = terminalRemoteHost;
 
     const paneBackend = backendKindOfBackendId(paneId);
     const terminalBackend = backendKindOfBackendId(terminalId);
@@ -280,8 +289,18 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
         liveIdentityError = errorMessage(error);
       }
     }
-    if (liveIdentity && (liveIdentity.remote || liveIdentity.host !== null)) {
+    if (!remoteHost && liveIdentity && (liveIdentity.remote || liveIdentity.host !== null)) {
       throw new Error(`Panes on remote host ${liveIdentity.host ?? "unknown"} can't be closed from this Paseo daemon.`);
+    }
+    if (remoteHost && liveIdentity && (!liveIdentity.remote || (liveIdentity.host !== null && liveIdentity.host !== remoteHost))) {
+      ctx.notifyOverviewDirty();
+      return {
+        closed: false,
+        status: "changed" as const,
+        reason: "This pane no longer matches the expected remote host; nothing was closed.",
+        archived: [],
+        archiveFailures: [],
+      };
     }
 
     // Step 3: When `expected` identity was supplied, verify live agent, process, and shell identity.
@@ -309,8 +328,18 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
       }
 
       const liveAgentRemoteHost = liveAgent ? (remoteHostOf(liveAgent.terminal_id) ?? remoteHostOf(liveAgent.pane_id)) : null;
-      if (liveAgentRemoteHost) {
-        throw new Error(`Panes on remote host ${liveAgentRemoteHost} can't be closed from this Paseo daemon.`);
+      if (liveAgent && liveAgentRemoteHost !== remoteHost) {
+        if (!remoteHost && liveAgentRemoteHost) {
+          throw new Error(`Panes on remote host ${liveAgentRemoteHost} can't be closed from this Paseo daemon.`);
+        }
+        ctx.notifyOverviewDirty();
+        return {
+          closed: false,
+          status: "changed" as const,
+          reason: "This pane no longer matches the expected remote host; nothing was closed.",
+          archived: [],
+          archiveFailures: [],
+        };
       }
 
       const rawProc = procResult.status === "fulfilled" ? procResult.value : null;
@@ -330,7 +359,7 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
         liveProcess.shell_pid > 0
           ? liveProcess.shell_pid
           : null;
-      if (liveShellPid !== null) {
+      if (!remoteHost && liveShellPid !== null) {
         if (liveIdentity && !liveIdentity.remote && liveIdentity.pid === liveShellPid && liveIdentity.instanceId) {
           liveShellInstanceId = liveIdentity.instanceId;
         } else {
@@ -356,6 +385,7 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
         liveIdentity,
         liveIdentityError,
         liveShellInstanceId,
+        remoteHost,
       });
 
       if (verified.outcome === "changed") {
