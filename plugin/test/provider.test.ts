@@ -4,9 +4,14 @@ import { mkdtemp, realpath, writeFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import type { PaneBackendClient } from "../server/backend/composite.js";
+import type { BackendCapabilities, GuardedWriteCapability } from "../server/backend/pane-backend.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
+import { createMuxProvider } from "../server/provider.js";
 import { LaunchError, type LaunchResult } from "../server/launch.js";
+import { MUX_WORKSPACE_OPTION } from "../shared/model.js";
+import { mockBackendRequest } from "./fake-backend.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
@@ -383,4 +388,188 @@ it("dispatches session.configure: config first then completion, and fails an unk
   const configs = tail.filter((event) => event.type === "session.config");
   expect(configs.at(-1)).toMatchObject({ config: { model: "fake/reasoner", thinkingOption: "high" } });
   expect(tail.map((event) => event.type).lastIndexOf("session.config")).toBeLessThan(tail.findIndex((event) => event.type === "request.completed"));
+});
+
+// --- Companion fallback capability gate (issue #354) -----------------------------------------
+function makeCapabilities(guardedWrite: GuardedWriteCapability): BackendCapabilities {
+  return {
+    closePane: false,
+    processIdentity: { local: false, remote: false },
+    guardedWrite,
+    terminalAttach: false,
+    ansiScreenRead: false,
+  };
+}
+
+function makeFakeBackendClient(options: {
+  capabilities?: PaneBackendClient["capabilities"];
+  ping?: PaneBackendClient["ping"];
+}): PaneBackendClient {
+  const agent = {
+    terminal_id: "term-new", pane_id: "pane-new", agent: "fake", name: "paseo-abc123", cwd: "/work",
+    agent_status: "idle", screen_detection_skipped: false, state_labels: {}, tokens: {},
+    agent_session: { source: "fake:fake", agent: "fake", kind: "id", value: "fake-session-1" },
+    workspace_id: "w1", tab_id: "t1", focused: true, launch_pending: false, interactive_ready: true,
+    state_change_seq: 0, completion_seq: null, revision: 0,
+  };
+  return {
+    ...(options.capabilities ? { capabilities: options.capabilities } : {}),
+    request: mockBackendRequest(async (method) => {
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "pane-new",
+            foreground_process_group_id: 77,
+            tty: "/dev/pts/fake",
+            foreground_processes: [{ pid: 77, name: "fake" }],
+          },
+        };
+      }
+      if (method === "agent.list") return { type: "agent_list", agents: [agent] };
+      if (method === "agent.prompt") return { type: "agent_prompted", agent };
+      return { type: "unknown" };
+    }),
+    ping: options.ping ?? (async () => ({ type: "pong", version: "1.0.0", protocol: 1 })),
+    integrationList: async () => ({ type: "integration_list", integrations: [] }),
+    subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+  };
+}
+
+async function createCapabilityRig(options: {
+  createClient?: () => Promise<PaneBackendClient>;
+  companion?: { ok: boolean; diagnostic?: string };
+}) {
+  const launches: unknown[] = [];
+  const adapter = makeFakeAdapter(new FakeTranscript());
+  const provider = createMuxProvider(
+    { ...adapter, inputCompanionStatus: async () => options.companion ?? { ok: false, diagnostic: "companion missing" } },
+    async () => "/tmp/unused.sock",
+    {
+      ...(options.createClient ? { createClient: options.createClient } : {}),
+      launch: async (launchConfig) => {
+        launches.push(launchConfig);
+        return launchedAgent();
+      },
+    },
+  );
+  const connection = await provider.connect({
+    versions: [1],
+    capabilities: ["session.list", "session.persistence", "prompt.message"],
+  });
+  connections.push(connection);
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+  return { connection, events, launches };
+}
+
+it.each(["best-effort", "atomic"] as const)(
+  "allows launching without companion when backend capabilities declare guardedWrite=%s without calling ping",
+  async (guardedWrite) => {
+    const ping = vi.fn(async () => {
+      if (guardedWrite === "atomic") throw new Error("ping must not be called");
+      return { type: "pong" as const, version: "1.0.0", protocol: 1, capabilities: { backend: "custom-unknown" } };
+    });
+    const backend = makeFakeBackendClient({
+      capabilities: () => makeCapabilities(guardedWrite),
+      ping,
+    });
+    const { connection, events, launches } = await createCapabilityRig({ createClient: async () => backend });
+    await connection.send(openNew);
+    await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready")).toBe(true));
+    expect(launches).toHaveLength(1);
+    expect(ping).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["none", "omitted"] as const)(
+  "refuses launching without companion when backend capabilities are %s even if ping advertises known backends",
+  async (mode) => {
+    const ping = vi.fn(async () => ({
+      type: "pong" as const,
+      version: "1.0.0",
+      protocol: 1,
+      capabilities: { backend: "tmux", availableBackends: ["herdr-core", "tmux", "rex"] },
+    }));
+    const backend = makeFakeBackendClient({
+      capabilities: mode === "none" ? () => makeCapabilities("none") : undefined,
+      ping,
+    });
+    const { connection, events, launches } = await createCapabilityRig({ createClient: async () => backend });
+    await connection.send(openNew);
+    await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed")).toBe(true));
+    expect(events.find((event) => event.type === "request.failed")).toMatchObject({
+      requestId: "open",
+      error: { message: "companion missing" },
+    });
+    expect(launches).toEqual([]);
+    expect(events.some((event) => event.type === "session.opened")).toBe(false);
+    expect(ping).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["rejected", "omitted"] as const)(
+  "refuses launching without companion when createClient is %s",
+  async (mode) => {
+    const { connection, events, launches } = await createCapabilityRig({
+      createClient: mode === "rejected" ? async () => { throw new Error("backend unavailable"); } : undefined,
+    });
+    await connection.send(openNew);
+    await vi.waitFor(() => expect(events.some((event) => event.type === "request.failed")).toBe(true));
+    expect(events.find((event) => event.type === "request.failed")).toMatchObject({
+      requestId: "open",
+      error: { message: "companion missing" },
+    });
+    expect(launches).toEqual([]);
+    expect(events.some((event) => event.type === "session.opened")).toBe(false);
+  },
+);
+
+it("scopes companion fallback capability check to trimmed muxWorkspaceId when provided", async () => {
+  const ping = vi.fn(async () => { throw new Error("ping must not be called"); });
+  const capabilities = vi.fn((paneId?: string) =>
+    makeCapabilities(paneId === "custom:ws-guarded" ? "best-effort" : "none"),
+  );
+  const backend = makeFakeBackendClient({ capabilities, ping });
+  const { connection, events, launches } = await createCapabilityRig({ createClient: async () => backend });
+
+  await connection.send({
+    ...openNew,
+    requestId: "open-guarded",
+    sessionId: "s-guarded",
+    config: { ...config, providerOptions: { [MUX_WORKSPACE_OPTION]: "  custom:ws-guarded  " } },
+  });
+  await vi.waitFor(() =>
+    expect(events.some((event) => event.type === "session.ready" && event.requestId === "open-guarded")).toBe(true),
+  );
+  expect(launches).toHaveLength(1);
+  expect(capabilities).toHaveBeenCalledWith("custom:ws-guarded");
+
+  await connection.send({
+    ...openNew,
+    requestId: "open-unguarded",
+    sessionId: "s-unguarded",
+    config: { ...config, providerOptions: { [MUX_WORKSPACE_OPTION]: "  custom:ws-unguarded  " } },
+  });
+  await vi.waitFor(() =>
+    expect(events.some((event) => event.type === "request.failed" && event.requestId === "open-unguarded")).toBe(true),
+  );
+  expect(events.find((event) => event.type === "request.failed" && event.requestId === "open-unguarded")).toMatchObject({
+    error: { message: "companion missing" },
+  });
+  expect(launches).toHaveLength(1);
+  expect(capabilities).toHaveBeenCalledWith("custom:ws-unguarded");
+
+  capabilities.mockClear();
+  await connection.send({
+    ...openNew,
+    requestId: "open-blank",
+    sessionId: "s-blank",
+    config: { ...config, providerOptions: { [MUX_WORKSPACE_OPTION]: "   " } },
+  });
+  await vi.waitFor(() =>
+    expect(events.some((event) => event.type === "request.failed" && event.requestId === "open-blank")).toBe(true),
+  );
+  expect(capabilities).toHaveBeenCalledWith();
+  expect(ping).not.toHaveBeenCalled();
 });
