@@ -16,6 +16,19 @@ export type BackendMode = (typeof BACKEND_MODES)[number];
 export const LAUNCH_BACKENDS = ["auto", "herdr-core", "rex", "tmux"] as const;
 export type LaunchBackend = (typeof LAUNCH_BACKENDS)[number];
 
+export const DEFAULT_HOOK_APPROVAL_WAIT_SECONDS = 30;
+export const MIN_HOOK_APPROVAL_WAIT_SECONDS = 5;
+export const MAX_HOOK_APPROVAL_WAIT_SECONDS = 120;
+
+const HOOK_APPROVAL_WAIT_SCHEMA_ERROR = "Must be 0 (disabled) or between 5 and 120 seconds";
+
+export function isValidHookApprovalWaitSeconds(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    (value === 0 || (value >= MIN_HOOK_APPROVAL_WAIT_SECONDS && value <= MAX_HOOK_APPROVAL_WAIT_SECONDS))
+  );
+}
+
 export const muxSettings = defineSettings({
   id: "mux-connection",
   scope: "host",
@@ -43,6 +56,12 @@ export const muxSettings = defineSettings({
     compactTimeline: z.boolean().default(true),
     /** On: send Paseo native notifications when a Mux agent becomes blocked or finishes a turn while unseen. */
     notificationsEnabled: z.boolean().default(true),
+    /** Seconds Claude Code's synchronous PermissionRequest hook waits for a Paseo decision before falling back to the terminal dialog (0 disables hook decisions; otherwise 5..120). */
+    hookApprovalWaitSeconds: z
+      .number()
+      .int(HOOK_APPROVAL_WAIT_SCHEMA_ERROR)
+      .refine(isValidHookApprovalWaitSeconds, HOOK_APPROVAL_WAIT_SCHEMA_ERROR)
+      .default(DEFAULT_HOOK_APPROVAL_WAIT_SECONDS),
     /** Explicit remote machine name -> Paseo host `serverId` aliases (case-sensitive keys; never stores mutable labels). */
     remoteHostAliases: z.record(z.string(), z.string()).default({}),
   }).transform(({ enablePi, enableOmp, remoteHostAliases, ...values }) => ({
