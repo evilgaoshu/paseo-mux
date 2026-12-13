@@ -96,10 +96,6 @@ export async function buildOverviewSnapshot(
   }
   const active = backendResult.value;
   try {
-    const [hcPath, tmuxPath] = await Promise.all([
-      deps.herdrCoreClient ? attach.findHerdrCoreBinary() : Promise.resolve(null),
-      deps.tmuxClient ? attach.findTmuxBinary() : Promise.resolve(null),
-    ]);
     // When the listings were requested: orders this overview's observations against the poll loop's (see `observePane`).
     const listedAt = now();
     const [workspaces, tabs, paneListing, agentListing] = await Promise.all([
@@ -145,7 +141,8 @@ export async function buildOverviewSnapshot(
       return Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session);
     };
     const restartCandidates = agents.filter(isRestartEligible);
-    const [inputReady, blockingSubprocesses, restartProcesses] = await Promise.all([
+    const resolveAttach = attach.createAttachResolver();
+    const [inputReady, blockingSubprocesses, restartProcesses, attachSpecs] = await Promise.all([
       probes.readInputReady(active.req, agents, reconciled, enabled, processCache, active.capabilities),
       probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
       Promise.all(
@@ -155,6 +152,16 @@ export async function buildOverviewSnapshot(
             : await fetchCachedPaneProcess(active.req, agent.pane_id, processCache);
           return [agent.terminal_id, proc];
         }),
+      ).then((entries) => new Map(entries)),
+      Promise.all(
+        agents.map(async (agent): Promise<[AgentInfo, { command: string; args: string[] } | null]> => [
+          agent,
+          await resolveAttach(
+            agent.terminal_id,
+            { workspaceId: agent.workspace_id, tabId: agent.tab_id },
+            active.capabilities?.(agent.pane_id),
+          ),
+        ]),
       ).then((entries) => new Map(entries)),
       Promise.all(
         agents.map((agent) =>
@@ -324,14 +331,6 @@ export async function buildOverviewSnapshot(
             const stampCurrent = stamp !== null && stamp.status === agent.agent_status && stamp.seq === agent.state_change_seq;
             const model = fact.summary.model;
             const backendKind = backendKindOfId(agent.terminal_id);
-            const isHc = backendKind === "herdr-core";
-            const isRex = backendKind === "rex";
-            const isTmux = backendKind === "tmux";
-            const hcArgs = isHc ? attach.safeHcArgsFor(agent.terminal_id) : null;
-            const rexArgs = isRex ? attach.safeRexArgsFor(agent.terminal_id, agent.workspace_id) : null;
-            const tmuxArgs = isTmux
-              ? attach.tmuxArgsFor(agent.terminal_id, { workspaceId: agent.workspace_id, tabId: agent.tab_id })
-              : null;
             const processInfo = fetchedProcesses.get(agent.terminal_id) ?? cachedProcesses.get(agent.pane_id) ?? null;
             const isRemote = (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null;
             const isLocal = !isRemote;
@@ -398,18 +397,12 @@ export async function buildOverviewSnapshot(
               paseoAgentId: bound?.owner.agentId ?? null,
               duplicateChatIds: bound?.duplicates.map((chat) => chat.agentId) ?? [],
               // Empty when the pane's backend has no command to reach it from another terminal.
-              attachCommand: isHc && hcArgs
-                ? ["herdr-core", ...hcArgs.map(shellQuoteArg)].join(" ")
-                : isRex && rexArgs
-                  ? [rexBinCommand, ...rexArgs.map(shellQuoteArg)].join(" ")
-                  : isTmux && tmuxArgs
-                    ? ["tmux", ...tmuxArgs.map(shellQuoteArg)].join(" ")
-                    : "",
-              attach: isHc
-                ? (hcPath && hcArgs ? { command: hcPath, args: hcArgs } : null)
-                : isTmux
-                  ? (tmuxPath && tmuxArgs ? { command: tmuxPath, args: tmuxArgs } : null)
-                  : null,
+              attachCommand: attach.attachCommandFor(
+                agent.terminal_id,
+                { workspaceId: agent.workspace_id, tabId: agent.tab_id },
+                { rexBinCommand },
+              ),
+              attach: attachSpecs.get(agent) ?? null,
               inputReady: (() => {
                 const mode = inputReady.get(agent.terminal_id) ?? null;
                 return mode === null ? null : mode === "companion";

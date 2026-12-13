@@ -54,7 +54,16 @@ export interface AttachCommands {
   findRexBinary(rexBin?: string): Promise<string | null>;
   safeHcArgsFor(terminalId: string): string[] | null;
   safeRexArgsFor(terminalId: string, sessionId?: string): string[] | null;
-  tmuxArgsFor(terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[];
+  safeTmuxArgsFor(terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[] | null;
+  /**
+   * Copyable shell command string for reaching a pane from another terminal (including Rex's one-shot GUI
+   * focus command). Empty when the pane's backend has no copyable command or the id is malformed.
+   */
+  attachCommandFor(
+    terminalId: string,
+    pane?: { workspaceId?: string; tabId?: string },
+    options?: { rexBinCommand?: string },
+  ): string;
   /**
    * Runs `herdr-core attach <addr>` or `tmux attach-session ...` without a shell, for a Paseo terminal. Rex blocks
    * have no attach command (`BackendCapabilities.terminalAttach === false`).
@@ -64,6 +73,15 @@ export interface AttachCommands {
     pane?: { workspaceId?: string; tabId?: string },
     capabilities?: BackendCapabilities,
   ): Promise<{ command: string; args: string[] } | null>;
+  /**
+   * Per-snapshot attach resolver sharing the exact capability gating and command resolution of
+   * `terminalAttachFor`, while coalescing binary lookups across all panes in one overview pass.
+   */
+  createAttachResolver(): (
+    terminalId: string,
+    pane?: { workspaceId?: string; tabId?: string },
+    capabilities?: BackendCapabilities,
+  ) => Promise<{ command: string; args: string[] } | null>;
 }
 
 export function createAttachCommands(deps: ManagementDeps, now: () => number, home?: () => string): AttachCommands {
@@ -95,33 +113,89 @@ export function createAttachCommands(deps: ManagementDeps, now: () => number, ho
       return null;
     }
   };
-  const tmuxArgsFor = (terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[] =>
-    (deps.tmuxAttachArgs ?? defaultTmuxAttachArgs)(terminalId, pane);
-  const hcAttachSpec = async (terminalId: string): Promise<{ command: string; args: string[] } | null> => {
-    const hcPath = await findHerdrCoreBinary();
-    const args = safeHcArgsFor(terminalId);
-    if (!hcPath || !args) return null;
-    return { command: hcPath, args };
+  const safeTmuxArgsFor = (terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[] | null => {
+    try {
+      return (deps.tmuxAttachArgs ?? defaultTmuxAttachArgs)(terminalId, pane);
+    } catch {
+      return null;
+    }
   };
-  const tmuxAttachSpec = async (
+  const attachCommandFor = (
     terminalId: string,
     pane?: { workspaceId?: string; tabId?: string },
-  ): Promise<{ command: string; args: string[] } | null> => {
-    const tmuxPath = await findTmuxBinary();
-    if (!tmuxPath) return null;
-    const args = tmuxArgsFor(terminalId, pane);
-    return { command: tmuxPath, args };
+    options?: { rexBinCommand?: string },
+  ): string => {
+    if (isHerdrCoreBackendId(terminalId)) {
+      const args = safeHcArgsFor(terminalId);
+      return args ? ["herdr-core", ...args.map(shellQuoteArg)].join(" ") : "";
+    }
+    if (isRexBackendId(terminalId)) {
+      const args = safeRexArgsFor(terminalId, pane?.workspaceId);
+      return args ? [options?.rexBinCommand ?? "rex", ...args.map(shellQuoteArg)].join(" ") : "";
+    }
+    if (isTmuxBackendId(terminalId)) {
+      const args = safeTmuxArgsFor(terminalId, pane);
+      return args ? ["tmux", ...args.map(shellQuoteArg)].join(" ") : "";
+    }
+    return "";
   };
-  const terminalAttachFor = async (
+  const resolveTerminalAttach = async (
+    terminalId: string,
+    pane: { workspaceId?: string; tabId?: string } | undefined,
+    capabilities: BackendCapabilities | undefined,
+    finders: {
+      findHerdrCore: () => Promise<string | null>;
+      findTmux: () => Promise<string | null>;
+    },
+  ): Promise<{ command: string; args: string[] } | null> => {
+    if (capabilities && !capabilities.terminalAttach) return null;
+    if (isHerdrCoreBackendId(terminalId)) {
+      const args = safeHcArgsFor(terminalId);
+      if (!args) return null;
+      const hcPath = await finders.findHerdrCore();
+      return hcPath ? { command: hcPath, args } : null;
+    }
+    if (isTmuxBackendId(terminalId)) {
+      const args = safeTmuxArgsFor(terminalId, pane);
+      if (!args) return null;
+      const tmuxPath = await finders.findTmux();
+      return tmuxPath ? { command: tmuxPath, args } : null;
+    }
+    return null;
+  };
+  const terminalAttachFor = (
     terminalId: string,
     pane?: { workspaceId?: string; tabId?: string },
     capabilities?: BackendCapabilities,
-  ): Promise<{ command: string; args: string[] } | null> => {
-    if (capabilities && !capabilities.terminalAttach) return null;
-    if (isHerdrCoreBackendId(terminalId)) return hcAttachSpec(terminalId);
-    if (isRexBackendId(terminalId)) return null;
-    if (isTmuxBackendId(terminalId)) return tmuxAttachSpec(terminalId, pane);
-    return null;
+  ): Promise<{ command: string; args: string[] } | null> =>
+    resolveTerminalAttach(terminalId, pane, capabilities, {
+      findHerdrCore: findHerdrCoreBinary,
+      findTmux: findTmuxBinary,
+    });
+  const createAttachResolver = (): AttachCommands["terminalAttachFor"] => {
+    let hcPromise: Promise<string | null> | undefined;
+    let tmuxPromise: Promise<string | null> | undefined;
+    const finders = {
+      findHerdrCore: () => {
+        if (!hcPromise) hcPromise = findHerdrCoreBinary();
+        return hcPromise;
+      },
+      findTmux: () => {
+        if (!tmuxPromise) tmuxPromise = findTmuxBinary();
+        return tmuxPromise;
+      },
+    };
+    return (terminalId, pane, capabilities) => resolveTerminalAttach(terminalId, pane, capabilities, finders);
   };
-  return { findTmuxBinary, findHerdrCoreBinary, findRexBinary, safeHcArgsFor, safeRexArgsFor, tmuxArgsFor, terminalAttachFor };
+  return {
+    findTmuxBinary,
+    findHerdrCoreBinary,
+    findRexBinary,
+    safeHcArgsFor,
+    safeRexArgsFor,
+    safeTmuxArgsFor,
+    attachCommandFor,
+    terminalAttachFor,
+    createAttachResolver,
+  };
 }

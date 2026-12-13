@@ -165,7 +165,7 @@ export function registerWorkspaceCreateRpc(server: Pick<PluginServerContext, "ha
     const attachSpec = await attach.terminalAttachFor(
       created.root_pane.terminal_id,
       { workspaceId: created.workspace.workspace_id, tabId: created.tab.tab_id },
-      active.capabilities?.(created.root_pane.terminal_id),
+      active.capabilities?.(created.root_pane.pane_id),
     );
     ctx.notifyOverviewDirty();
     return {
@@ -186,7 +186,7 @@ export function registerPaneCreateRpc(server: Pick<PluginServerContext, "handle"
     const attachSpec = await attach.terminalAttachFor(
       created.root_pane.terminal_id,
       { workspaceId: created.tab.workspace_id, tabId: created.tab.tab_id },
-      active.capabilities?.(created.root_pane.terminal_id),
+      active.capabilities?.(created.root_pane.pane_id),
     );
     ctx.notifyOverviewDirty();
     return {
