@@ -10,7 +10,8 @@ import { errorMessage, localTerminalIdOnRemote, remoteHostOf } from "../helpers.
 import { rowActions, type RemoteHostTargetState, type RowActions } from "../helpers-row-actions.js";
 import type { Navigation } from "./styles.js";
 import { useMarkPaneSeen } from "./base-hooks.js";
-import { getPaseoClientFn, type RemoteHostsState } from "./remote-hosts.js";
+import type { RemoteHostsState } from "./remote-hosts.js";
+import { getPaseoClientFn } from "./remote-hosts-probe.js";
 
 const { usePaseo, useRpc } = pluginClient;
 const { useMutation, useQueryClient } = reactQuery;

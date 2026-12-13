@@ -1,96 +1,58 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import * as pluginClient from "@getpaseo/plugin/client";
 import * as reactQuery from "@tanstack/react-query";
-import type { UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
-import { MUX_METADATA_KEY } from "../../shared/contracts.js";
+import type { UseQueryResult } from "@tanstack/react-query";
 import {
-  agentActivityMs,
   filterAliasTargetHosts,
   normalizeRemoteHostAliases,
-  summarizeRemoteMuxProviders,
-  unwrapAgentEntry,
   validateRemoteHostAlias,
   type RemoteHostAliases,
-  type RemoteMuxProviderSummary,
-  type RemoteProviderEntry,
 } from "../../shared/remote.js";
 import type { BackendKind, OverviewWorkspace } from "../../shared/rpc.js";
-import { muxSettings } from "../../shared/settings.js";
 import { remotePollServerIds, type BackendFilter, type HostFilter } from "../view.js";
 import {
   errorMessage,
   localTerminalIdOnRemote,
-  OVERVIEW_STALE_MS,
   pickRemoteBoundChat,
-  remoteBoundIndex,
   remoteHostOf,
   resolveRemoteHost,
-  type RemoteAgentListEntry,
-  type RemoteAgentSnapshot,
   type RemoteBoundChat,
-  type RemoteBoundChats,
-  type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
-  type RemoteHostTargetState,
 } from "../helpers.js";
 import { setLocalHostId, syncRemoteHostAliases, syncRemoteHostMappings } from "../cross-host-viewer.js";
-import {
-  OVERVIEW_RETRY_COUNT,
-  overviewRefetchInterval,
-  overviewRetryDelay,
-  useAppForeground,
-  type OverviewRefetchQuery,
-} from "./base-hooks.js";
+import { useAppForeground } from "./base-hooks.js";
 import { useWindowAttention } from "./window-focus.js";
-
-// Derived from the SDK: Paseo's compiler can't resolve @getpaseo/client in an install without node_modules (#152).
-type PaseoApi = ReturnType<typeof pluginClient.getPaseoClient>;
+import {
+  EMPTY_HOSTS,
+  hasUseQueriesFn,
+  OPTIMISTIC_BIND_TTL_MS,
+  providersKeyOf,
+  REMOTE_HOST_QUERY_KEY_PREFIX,
+  remoteHostQueryKey,
+  remoteHostQueryOptions,
+  useSafeQueries,
+  useSafeSdkHosts,
+  useSafeSettings,
+  type MuxSettingsState,
+  type RemoteHostProbeData,
+} from "./remote-hosts-probe.js";
+import {
+  collectRemoteMachines,
+  EMPTY_BY_MACHINE,
+  mergeOptimisticBinds,
+  sameAliasesMap,
+  sameHostSummaryArray,
+  sameMachineBackends,
+  sameRemoteHostResolution,
+  sameStringArray,
+  stabilizeByMachine,
+  type CollectedRemoteMachines,
+  type MissingPluginMark,
+  type OptimisticBindEntry,
+  type RemoteMachineStatus,
+} from "./remote-hosts-stability.js";
 
 const { useQueryClient } = reactQuery;
-
-export type RemoteMachineStatus =
-  | {
-      readonly kind: "ready";
-      readonly serverId: string;
-      readonly hostLabel: string;
-      readonly target: RemoteHostTargetState & { readonly serverId: string };
-    }
-  | {
-      readonly kind: "loading";
-      readonly serverId: string;
-      readonly hostLabel: string;
-    }
-  | {
-      readonly kind: "offline";
-      readonly serverId: string;
-      readonly hostLabel: string;
-      readonly connectionStatus: RemoteHostConnectionStatus;
-    }
-  | {
-      readonly kind: "missing-plugin";
-      readonly serverId: string;
-      readonly hostLabel: string;
-    }
-  | {
-      /**
-       * paseo-mux is installed on the host (it lists `mux-*` providers), but reports every one of them unavailable,
-       * e.g. no terminal backend (tmux, herdr-core, Rex) is reachable there. No bind is offered, as for `missing-plugin`.
-       */
-      readonly kind: "no-backend";
-      readonly serverId: string;
-      readonly hostLabel: string;
-      /** The reason the host gave for its mux providers being unavailable, if any. */
-      readonly reason: string | null;
-    }
-  | { readonly kind: "ambiguous" }
-  | { readonly kind: "unmatched" }
-  | {
-      readonly kind: "query-error";
-      readonly serverId: string;
-      readonly hostLabel: string;
-      readonly error: string;
-    };
 
 export interface RemoteHostsState {
   readonly supported: boolean;
@@ -121,481 +83,9 @@ export interface RemoteHostsState {
   readonly removeAlias?: (machine: string) => Promise<boolean>;
 }
 
-export const REMOTE_HOST_QUERY_KEY_PREFIX = ["mux", "remote-host"] as const;
-export const remoteHostQueryKey = (serverId: string) => ["mux", "remote-host", serverId] as const;
-export const OPTIMISTIC_BIND_TTL_MS = 30_000;
-/**
- * Remote hosts are polled less often than the local overview: each probe pages through every chat on that host, over
- * the network, just to rebuild the pane-to-chat index. Explicit refreshes and cross-host binds still refetch at once.
- */
-export const REMOTE_HOST_REFETCH_MS = 30_000;
-const REMOTE_HOST_PAGE_LIMIT = 200;
-const REMOTE_HOST_MAX_PAGES = 50;
-
 const EMPTY_STRINGS: readonly string[] = [];
 const EMPTY_MACHINE_BACKENDS: ReadonlyMap<string, ReadonlySet<BackendKind>> = new Map();
-const EMPTY_HOSTS: readonly RemoteHostSummary[] = [];
 const EMPTY_ALIASES: RemoteHostAliases = {};
-const EMPTY_BY_MACHINE: ReadonlyMap<string, RemoteMachineStatus> = new Map();
-const EMPTY_QUERY_RESULTS: readonly UseQueryResult<RemoteHostProbeData>[] = [];
-
-interface RemoteHostProbeData {
-  readonly muxCapable: boolean;
-  readonly muxProviders: ReadonlySet<string> | undefined;
-  /**
-   * Set when the host lists `mux-*` providers but none is available (paseo-mux installed, no usable backend), with the
-   * reason the host gave; null otherwise (usable providers, none listed, or the listing is unknown).
-   */
-  readonly noBackend: { readonly reason: string | null } | null;
-  readonly boundAgents: RemoteBoundChats;
-  readonly inactiveAgentIds: ReadonlySet<string>;
-}
-
-interface OptimisticBindEntry {
-  readonly remoteAgentId: string;
-  /** Harness adapter id of the bound pane (`claude`), so the row's harness check accepts the optimistic chat. */
-  readonly harness: string;
-  /** The native session the pane ran when bound, if known, so the row's session check still applies before the listing. */
-  readonly sessionRef: RemoteBoundChat["sessionRef"];
-  readonly recordedAt: number;
-}
-
-/** A host marked as lacking paseo-mux after a failed bind, and the probe data it was marked against. */
-interface MissingPluginMark {
-  readonly dataUpdatedAt: number;
-  /** Sorted `mux-*` providers the host listed when marked; the mark clears only once that list changes. */
-  readonly providersKey: string | null;
-}
-
-function providersKeyOf(providers: ReadonlySet<string> | undefined): string | null {
-  return providers === undefined ? null : [...providers].sort().join(",");
-}
-
-export function getPaseoClientFn(): ((serverId: string) => PaseoApi) | null {
-  try {
-    const fn = (pluginClient as Record<string, unknown>).getPaseoClient;
-    return typeof fn === "function" ? (fn as (serverId: string) => PaseoApi) : null;
-  } catch {
-    return null;
-  }
-}
-
-function hasUseQueriesFn(): boolean {
-  try {
-    return typeof (reactQuery as Record<string, unknown>).useQueries === "function";
-  } catch {
-    return false;
-  }
-}
-
-function createSafeSdkHostsHook() {
-  return (): { readonly supported: boolean; readonly hosts: readonly RemoteHostSummary[] } => {
-    try {
-      const hostsFn = (pluginClient as Record<string, unknown>).useHosts;
-      const clientFn = (pluginClient as Record<string, unknown>).getPaseoClient;
-      if (typeof hostsFn === "function" && typeof clientFn === "function") {
-        return {
-          supported: true,
-          hosts: (hostsFn as () => readonly RemoteHostSummary[])(),
-        };
-      }
-    } catch {
-      // Older Paseo client or unit-test mock without `useHosts` / `getPaseoClient`.
-    }
-    return { supported: false, hosts: EMPTY_HOSTS };
-  };
-}
-
-function createSafeQueriesHook() {
-  return (
-    queries: readonly UseQueryOptions<RemoteHostProbeData>[],
-  ): readonly UseQueryResult<RemoteHostProbeData>[] => {
-    let fn: unknown;
-    try {
-      fn = (reactQuery as Record<string, unknown>).useQueries;
-    } catch {
-      return EMPTY_QUERY_RESULTS;
-    }
-    if (typeof fn !== "function") return EMPTY_QUERY_RESULTS;
-    return (
-      fn as (opts: {
-        queries: readonly UseQueryOptions<RemoteHostProbeData>[];
-      }) => readonly UseQueryResult<RemoteHostProbeData>[]
-    )({ queries });
-  };
-}
-
-type MuxSettingsState = pluginClient.SettingsState<typeof muxSettings.schema>;
-
-function createSafeSettingsHook() {
-  return (): MuxSettingsState | null => {
-    try {
-      const settingsFn = (pluginClient as Record<string, unknown>).useSettings;
-      if (typeof settingsFn === "function") {
-        return (settingsFn as typeof pluginClient.useSettings)(muxSettings);
-      }
-    } catch {
-      // Older Paseo client or unit-test mock without `useSettings`.
-    }
-    return null;
-  };
-}
-
-const useSafeSdkHosts = createSafeSdkHostsHook();
-const useSafeQueries = createSafeQueriesHook();
-const useSafeSettings = createSafeSettingsHook();
-
-function isFrozenMuxMetadata(metadata: RemoteAgentSnapshot["metadata"]): boolean {
-  if (!metadata || typeof metadata !== "object") return false;
-  const mux = metadata[MUX_METADATA_KEY];
-  if (!mux || typeof mux !== "object" || Array.isArray(mux)) return false;
-  return (mux as Record<string, unknown>).outcome === "readonly";
-}
-
-function collectInactiveRemoteAgentIds(entries: readonly RemoteAgentListEntry[]): ReadonlySet<string> {
-  const newestById = new Map<string, { agent: RemoteAgentSnapshot; activityMs: number }>();
-  for (const entry of entries) {
-    const agent = unwrapAgentEntry(entry);
-    if (!agent || typeof agent.id !== "string" || !agent.id) continue;
-    const activityMs = agentActivityMs(agent);
-    const prev = newestById.get(agent.id);
-    if (
-      !prev ||
-      activityMs > prev.activityMs ||
-      (activityMs === prev.activityMs && (Boolean(agent.archivedAt) || !prev.agent.archivedAt))
-    ) {
-      newestById.set(agent.id, { agent, activityMs });
-    }
-  }
-  const inactive = new Set<string>();
-  for (const { agent } of newestById.values()) {
-    if (agent.archivedAt || isFrozenMuxMetadata(agent.metadata)) {
-      inactive.add(agent.id);
-    }
-  }
-  return inactive;
-}
-
-async function probeRemoteHost(serverId: string): Promise<RemoteHostProbeData> {
-  const getClient = getPaseoClientFn();
-  if (!getClient) {
-    throw new Error("Cross-host Paseo client is unavailable");
-  }
-  const client = getClient(serverId);
-  const providersPromise = (async (): Promise<RemoteMuxProviderSummary | undefined> => {
-    try {
-      const providersApi = (client as { providers?: { listAvailable?: () => Promise<{ providers?: readonly RemoteProviderEntry[] }> } }).providers;
-      const listAvailable = providersApi?.listAvailable;
-      if (typeof listAvailable !== "function") return undefined;
-      const res = await listAvailable.call(providersApi);
-      if (!res || !Array.isArray(res.providers)) return undefined;
-      return summarizeRemoteMuxProviders(res.providers);
-    } catch {
-      return undefined;
-    }
-  })();
-
-  const entries: RemoteAgentListEntry[] = [];
-  let cursor: string | undefined;
-  for (let page = 0; page < REMOTE_HOST_MAX_PAGES; page++) {
-    const result = await client.agents.list({
-      page: { limit: REMOTE_HOST_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
-    });
-    if (Array.isArray(result.entries)) {
-      entries.push(...(result.entries as unknown as RemoteAgentListEntry[]));
-    }
-    if (!result.pageInfo?.hasMore || !result.pageInfo?.nextCursor) break;
-    cursor = result.pageInfo.nextCursor;
-  }
-
-  const boundAgents = remoteBoundIndex(entries);
-  const inactiveAgentIds = collectInactiveRemoteAgentIds(entries);
-  const summary = await providersPromise;
-  if (summary !== undefined) {
-    const muxCapable = summary.available.size > 0;
-    return {
-      muxCapable,
-      muxProviders: summary.available,
-      // Listed but all unavailable: paseo-mux is there, its backend isn't. Nothing listed: paseo-mux is missing.
-      noBackend: !muxCapable && summary.listed ? { reason: summary.unavailableReason } : null,
-      boundAgents,
-      inactiveAgentIds,
-    };
-  }
-  return {
-    muxCapable: true,
-    muxProviders: undefined,
-    noBackend: null,
-    boundAgents,
-    inactiveAgentIds,
-  };
-}
-
-/**
- * `enabled` is false for a host out of the Host or Backend filter's scope or while the app is in the background (see
- * {@link remotePollServerIds}): the query stays observed under the same key, so its cached probe still renders, but it
- * neither polls nor refetches on invalidation until it is back in scope. `polling` additionally pauses periodic
- * refetching while a visible desktop window is blurred or idle without blocking initial load or manual refreshes.
- */
-export function remoteHostQueryOptions(
-  serverId: string,
-  enabled: boolean,
-  polling = enabled,
-): UseQueryOptions<RemoteHostProbeData> {
-  return {
-    queryKey: remoteHostQueryKey(serverId),
-    queryFn: () => probeRemoteHost(serverId),
-    enabled,
-    retry: OVERVIEW_RETRY_COUNT,
-    retryDelay: overviewRetryDelay,
-    refetchInterval: enabled && polling ? remoteHostRefetchInterval : false,
-    refetchIntervalInBackground: false,
-    staleTime: OVERVIEW_STALE_MS,
-  };
-}
-
-/** The overview's error backoff, but never more often than {@link REMOTE_HOST_REFETCH_MS}. */
-const remoteHostRefetchInterval = (query: OverviewRefetchQuery): number | false => {
-  const interval = overviewRefetchInterval(query);
-  return interval === false ? false : Math.max(interval, REMOTE_HOST_REFETCH_MS);
-};
-
-interface CollectedRemoteMachines {
-  readonly machines: readonly string[];
-  readonly backendsByMachine: ReadonlyMap<string, ReadonlySet<BackendKind>>;
-}
-
-function collectRemoteMachines(workspaces: readonly OverviewWorkspace[]): CollectedRemoteMachines {
-  const machines: string[] = [];
-  const backendsByMachine = new Map<string, Set<BackendKind>>();
-  for (const workspace of workspaces) {
-    for (const tab of workspace.tabs) {
-      for (const agent of tab.agents) {
-        const machine = remoteHostOf(agent.terminalId);
-        if (!machine) continue;
-        let backends = backendsByMachine.get(machine);
-        if (!backends) {
-          backends = new Set();
-          backendsByMachine.set(machine, backends);
-          machines.push(machine);
-        }
-        const backend: BackendKind | null = agent.terminalId.startsWith("hc:")
-          ? "herdr-core"
-          : agent.terminalId.startsWith("rex:")
-            ? "rex"
-            : null;
-        if (backend) backends.add(backend);
-      }
-    }
-  }
-  return { machines, backendsByMachine };
-}
-
-function sameMachineBackends(
-  a: ReadonlyMap<string, ReadonlySet<BackendKind>>,
-  b: ReadonlyMap<string, ReadonlySet<BackendKind>>,
-): boolean {
-  if (a === b) return true;
-  if (a.size !== b.size) return false;
-  for (const [machine, backendsA] of a) {
-    const backendsB = b.get(machine);
-    if (!backendsB || !sameStringIterableSet(backendsA, backendsB)) return false;
-  }
-  return true;
-}
-
-/**
- * Puts a just-bound chat first for its pane until the remote host lists it (or the TTL runs out), so the row doesn't fall
- * back to "Attach chat" while the new chat is not yet in `agents.list`. Another chat already listed for the pane (an
- * older or frozen one) doesn't hide the new chat. The chat keeps the session the pane ran when bound, so a pane that has
- * since moved on to another session (`/new`) doesn't pick it up.
- */
-function mergeOptimisticBinds(
-  base: RemoteBoundChats,
-  inactiveAgentIds: ReadonlySet<string>,
-  optimistic: ReadonlyMap<string, OptimisticBindEntry> | undefined,
-  nowMs: number,
-): RemoteBoundChats {
-  if (!optimistic || optimistic.size === 0) return base;
-  let merged: Map<string, readonly RemoteBoundChat[]> | null = null;
-  for (const [localTerminalId, entry] of optimistic) {
-    if (nowMs - entry.recordedAt > OPTIMISTIC_BIND_TTL_MS) continue;
-    if (inactiveAgentIds.has(entry.remoteAgentId)) continue;
-    const listed = base.get(localTerminalId) ?? [];
-    if (listed.some((chat) => chat.agentId === entry.remoteAgentId)) continue;
-    if (!merged) merged = new Map(base);
-    const optimisticChat: RemoteBoundChat = {
-      agentId: entry.remoteAgentId,
-      harness: entry.harness,
-      sessionRef: entry.sessionRef,
-      outcome: "active",
-      activityMs: entry.recordedAt,
-    };
-    merged.set(localTerminalId, [optimisticChat, ...listed]);
-  }
-  return merged ?? base;
-}
-
-function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function sameHostSummaryArray(a: readonly RemoteHostSummary[], b: readonly RemoteHostSummary[]): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const ha = a[i]!;
-    const hb = b[i]!;
-    if (ha.serverId !== hb.serverId || ha.label !== hb.label || ha.status !== hb.status) return false;
-  }
-  return true;
-}
-
-function sameAliasesMap(a: RemoteHostAliases, b: RemoteHostAliases): boolean {
-  if (a === b) return true;
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i++) {
-    const key = keysA[i]!;
-    if (key !== keysB[i] || a[key] !== b[key]) return false;
-  }
-  return true;
-}
-
-function sameRemoteHostResolution(a: RemoteHostResolution | undefined, b: RemoteHostResolution | undefined): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.status !== b.status) return false;
-  if (a.status === "matched" || a.status === "offline") {
-    const bh = (b as typeof a).host;
-    return a.host.serverId === bh.serverId && a.host.label === bh.label && a.host.status === bh.status;
-  }
-  return true;
-}
-
-function sameStringIterableSet(
-  a: ReadonlySet<string> | readonly string[] | undefined,
-  b: ReadonlySet<string> | readonly string[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined) return false;
-  const setA = a instanceof Set ? a : new Set(a);
-  const setB = b instanceof Set ? b : new Set(b);
-  if (setA.size !== setB.size) return false;
-  for (const value of setA) {
-    if (!setB.has(value)) return false;
-  }
-  return true;
-}
-
-function sameBoundChat(a: RemoteBoundChat, b: RemoteBoundChat): boolean {
-  return (
-    a.agentId === b.agentId &&
-    a.harness === b.harness &&
-    a.outcome === b.outcome &&
-    a.activityMs === b.activityMs &&
-    a.sessionRef?.kind === b.sessionRef?.kind &&
-    a.sessionRef?.value === b.sessionRef?.value
-  );
-}
-
-function sameBoundChats(a: RemoteBoundChats | undefined, b: RemoteBoundChats | undefined): boolean {
-  if (a === b) return true;
-  const sizeA = a?.size ?? 0;
-  const sizeB = b?.size ?? 0;
-  if (sizeA !== sizeB) return false;
-  if (a && b) {
-    for (const [key, chats] of a) {
-      const other = b.get(key);
-      if (!other || other.length !== chats.length) return false;
-      for (let i = 0; i < chats.length; i++) {
-        if (!sameBoundChat(chats[i]!, other[i]!)) return false;
-      }
-    }
-  }
-  return true;
-}
-
-function sameRemoteTarget(
-  a: RemoteHostTargetState & { readonly serverId: string },
-  b: RemoteHostTargetState & { readonly serverId: string },
-): boolean {
-  if (a === b) return true;
-  return (
-    a.serverId === b.serverId &&
-    a.muxCapable === b.muxCapable &&
-    sameStringIterableSet(a.muxProviders, b.muxProviders) &&
-    sameBoundChats(a.boundAgents, b.boundAgents)
-  );
-}
-
-function sameRemoteMachineStatus(a: RemoteMachineStatus, b: RemoteMachineStatus): boolean {
-  if (a === b) return true;
-  if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case "ambiguous":
-    case "unmatched":
-      return true;
-    case "loading":
-    case "missing-plugin": {
-      const other = b as typeof a;
-      return a.serverId === other.serverId && a.hostLabel === other.hostLabel;
-    }
-    case "offline": {
-      const other = b as typeof a;
-      return (
-        a.serverId === other.serverId &&
-        a.hostLabel === other.hostLabel &&
-        a.connectionStatus === other.connectionStatus
-      );
-    }
-    case "no-backend": {
-      const other = b as typeof a;
-      return a.serverId === other.serverId && a.hostLabel === other.hostLabel && a.reason === other.reason;
-    }
-    case "query-error": {
-      const other = b as typeof a;
-      return a.serverId === other.serverId && a.hostLabel === other.hostLabel && a.error === other.error;
-    }
-    case "ready": {
-      const other = b as typeof a;
-      return (
-        a.serverId === other.serverId &&
-        a.hostLabel === other.hostLabel &&
-        sameRemoteTarget(a.target, other.target)
-      );
-    }
-  }
-}
-
-function stabilizeByMachine(
-  prev: ReadonlyMap<string, RemoteMachineStatus>,
-  next: Map<string, RemoteMachineStatus>,
-): ReadonlyMap<string, RemoteMachineStatus> {
-  if (next.size === 0) {
-    return prev.size === 0 ? prev : EMPTY_BY_MACHINE;
-  }
-  for (const [machine, status] of next) {
-    const prevStatus = prev.get(machine);
-    if (prevStatus && sameRemoteMachineStatus(prevStatus, status)) {
-      next.set(machine, prevStatus);
-    }
-  }
-  if (prev.size !== next.size) return next;
-  const prevIter = prev.entries();
-  for (const [machine, status] of next) {
-    const step = prevIter.next();
-    if (step.done || step.value[0] !== machine || step.value[1] !== status) {
-      return next;
-    }
-  }
-  return prev;
-}
 
 /**
  * Resolves remote `herdr-core` and `Rex` machines appearing in `workspaces` against configured Paseo hosts (`useHosts`)
@@ -797,7 +287,6 @@ export function useRemoteHosts(
         });
         continue;
       }
-
       if (resolved.status !== "matched") {
         out.set(machine, { kind: "unmatched" });
         continue;

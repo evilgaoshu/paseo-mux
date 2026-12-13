@@ -61,16 +61,15 @@ export {
   type OverviewRefetchQuery,
 } from "./base-hooks.js";
 export type { CurrentHostStatus, OverviewFreshness } from "../overview-freshness.js";
+export { useRemoteHosts, type RemoteHostsState } from "./remote-hosts.js";
 export {
   OPTIMISTIC_BIND_TTL_MS,
   REMOTE_HOST_QUERY_KEY_PREFIX,
   REMOTE_HOST_REFETCH_MS,
   remoteHostQueryKey,
   remoteHostQueryOptions,
-  useRemoteHosts,
-  type RemoteHostsState,
-  type RemoteMachineStatus,
-} from "./remote-hosts.js";
+} from "./remote-hosts-probe.js";
+export type { RemoteMachineStatus } from "./remote-hosts-stability.js";
 export {
   CROSS_HOST_HISTORY_HINT,
   isOpenAgentVariablesFor,
