@@ -5,7 +5,11 @@ import {
   FileTail,
   type FileTailReadResult,
 } from "../file-tail.js";
+import { createLogger, extractErrorCode } from "../log.js";
+import { observability } from "../observability.js";
 import type { TranscriptReader, TranscriptSnapshot, TranscriptUnreadableReason } from "./types.js";
+
+const log = createLogger("transcript");
 
 /** Maximum lines buffered from a single JSONL transcript in legacy `parseSnapshot` mode before treating it as unknown. */
 export const DEFAULT_MAX_JSONL_LINES = 50_000;
@@ -22,6 +26,7 @@ export interface JsonlRecord {
  */
 export function parseJsonlRecords(lines: readonly string[], startLineIndex = 0): JsonlRecord[] {
   const out: JsonlRecord[] = [];
+  let malformedCount = 0;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     if (!raw?.trim()) continue;
@@ -32,7 +37,12 @@ export function parseJsonlRecords(lines: readonly string[], startLineIndex = 0):
       }
     } catch {
       // Partial or malformed line: ignore until complete.
+      malformedCount++;
     }
+  }
+  if (malformedCount > 0) {
+    observability.recordTranscriptEvent("parse_error", malformedCount);
+    log.warn("transcript_jsonl_parse_errors", { count: malformedCount }, { key: "jsonl_parse_errors" });
   }
   return out;
 }
@@ -518,7 +528,12 @@ export function openJsonlTranscript<S = unknown>(options: OpenJsonlTranscriptOpt
             .then((found) => {
               if (found && !closed && listeners.size) notify();
             })
-            .catch(() => {})
+            .catch((err: unknown) => {
+              if (closed) return;
+              const errno = extractErrorCode(err);
+              if (errno === "ENOENT") return;
+              log.warn("transcript_discover_failed", { errno }, { key: `discover:${errno}` });
+            })
             .finally(() => {
               discovering = false;
             });

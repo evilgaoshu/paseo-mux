@@ -402,7 +402,7 @@ Overview pane list is wrong
 
 ### Start here
 
-1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:session-ref]` entries (rate-limited per pane/key, 60 s window; enable verbose resolution traces with `PASEO_MUX_DEBUG=session-ref`; note: transcript path resolvers, `attachDeferredReader`, and `mux.chat.ready` are still uninstrumented — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):
+1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:session-ref]` entries (rate-limited per pane/key, 60 s window; enable verbose resolution traces with `PASEO_MUX_DEBUG=session-ref`) and `[paseo-mux:transcript]` entries (documented under *Transcript & bind-history logs and diagnostics* below; enable `PASEO_MUX_DEBUG=transcript` for debug stat/scan errors):
    - `level=info event=session_ref_live_resume_suppressed paneId=... agent=... reason=osc_cleared|osc_ambiguous` — Layer 3 OSC 7577 suppressed stale argv (`osc_cleared`) or refused to guess across conflicting records (`osc_ambiguous`).
    - `level=warn event=hook_session_rejected reason=hook_unsafe_or_oversized|hook_invalid_json|hook_target_mismatch|hook_ancestors_mismatch|hook_invalid_value|hook_read_error id=... agent=... errno=...` — Layer 1 hook file existed but was rejected (missing `ENOENT` stays quiet).
    - `level=warn event=hc_terminals_file_unreadable reason=unsafe_or_oversized|invalid_json|read_error errno=...` — `herdr-core` `terminals.json` existed but could not be read safely.
@@ -413,6 +413,7 @@ Overview pane list is wrong
 2. Check `mux.diagnostics`:
    - `observability.sessionRef.resolvedByLayer`: `{ hook, pidRef, liveResume, argv, pidId, fallback }` — cumulative resolution hits per layer.
    - `observability.sessionRef.misses`: bounded reason-code counts (e.g. `osc_cleared`, `osc_ambiguous`, `unresolved`, `hook_ancestors_mismatch`, `hook_invalid_json`, `hook_unsafe_or_oversized`, `hook_target_mismatch`, `hook_invalid_value`, `hook_read_error`, `hc_terminals_unreadable`, `companion_sha_mismatch`, `pid_mismatch`, `non_tui_mode`, `process_identity_error`, `socket_unavailable`, `claude_pid_unsafe_or_oversized`, `claude_pid_pid_mismatch`, `claude_pid_invalid_session_id`, `claude_pid_read_error`, `lsof_timeout`, `lsof_error`).
+   - `observability.transcript`: `{ unusableUnsafe, unusableOversized, parseErrors, scanBudgetHits, deferredAttachFailures, bindFallbackFlushes }` (omitted when all counters are zero).
    - `sessionHooks.<adapter>.state` (`"not_installed" | "current" | "outdated" | "unknown"`)
    - `companions.pi.state` (for Pi)
    - `agents[]`: `inputMode` (`"companion" | "degraded" | "readonly"`) and `sessionRefLayer` (`"hook" | "pidRef" | "liveResume" | "argv" | "pidId" | "fallback" | null`)
@@ -427,7 +428,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │     In daemon mode the foreground Codex PID does not hold the rollout/lock FDs, so `/proc/<pid>/fd` and `lsof` cannot find it (`plugin/server/harness/codex/session-prediction.ts`, `plugin/server/harness/codex/paths.ts`, `plugin/server/session.ts`).
 │
 ├─ Bound chat stayed empty for ~5 s, then suddenly loaded
-│  └─ `bind()` holds `pendingHistory` until the client sends `mux.chat.ready({ terminalId })` (`plugin/server/session.ts`, `plugin/server/rpc-reconnect.ts`) or `BIND_HISTORY_FALLBACK_MS = 5000` ms fires (always hits the 5 s fallback for cross-host binds; `plugin/client/ui/remote-open.ts`).
+│  └─ `bind()` holds `pendingHistory` until the client sends `mux.chat.ready({ terminalId })` (`plugin/server/session.ts`, `plugin/server/rpc-reconnect.ts`; logs `[paseo-mux:transcript] level=info event=bind_history_ready terminalId=... flushed=...`) or `BIND_HISTORY_FALLBACK_MS = 5000` ms fires (logs `[paseo-mux:transcript] level=warn event=bind_history_fallback_flushed paneId=... terminalId=... adapter=... delayMs=...` and increments `observability.transcript.bindFallbackFlushes`; always hits the 5 s fallback for cross-host binds; `plugin/client/ui/remote-open.ts`).
 │
 ├─ `sessionRef` was NEVER resolved (`agent_session` null) — walk the 6-layer chain (`resolveLayeredSessionRef`, `plugin/server/backend/session-ref.ts`):
 │  ├─ Layer 1 — Local hook file (`~/.local/state/paseo-mux/{tmux,hc,rex}-sessions/{pane,addr,block}-*.json`, `plugin/server/backend/hook-store.ts`)
@@ -446,19 +447,38 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │
 ├─ `sessionRef` IS resolved, but transcript file could not be found or read
 │  ├─ Freeze notice: "History unavailable" / "The <label> transcript is too large..." / "The <label> transcript cannot be read safely"
-│  │  ├─ Symlink or non-regular file: `FileTail` opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (`plugin/server/file-tail.ts`); Pi `safePathState()` (`plugin/server/harness/pi/session-path.ts`) additionally rejects ANY symlinked ancestor directory (`realpath(current) !== current`).
-│  │  ├─ Size / line cap hit: `DEFAULT_MAX_LINE_BYTES = 4 MiB` (`file-tail.ts`); legacy `parseSnapshot` caps at 64 MiB / 50 000 lines; Pi caps at `MAX_PI_TRANSCRIPT_BYTES = 64 MiB`, `MAX_PI_HEADER_BYTES = 1 MiB`, `MAX_PI_ENTRIES = 50_000`.
-│  │  └─ Env / scan budget miss:
+│  │  ├─ Symlink or non-regular file: `FileTail` opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (`plugin/server/file-tail.ts`; logs `transcript_unusable` `reason=unsafe` and increments `observability.transcript.unusableUnsafe`); Pi `safePathState()` (`plugin/server/harness/pi/session-path.ts`; logs `transcript_path_unsafe`) additionally rejects ANY symlinked ancestor directory (`realpath(current) !== current`).
+│  │  ├─ Size / line cap hit: `DEFAULT_MAX_LINE_BYTES = 4 MiB` (`file-tail.ts`; logs `transcript_unusable` `reason=oversized` and increments `observability.transcript.unusableOversized`); legacy `parseSnapshot` caps at 64 MiB / 50 000 lines; Pi caps at `MAX_PI_TRANSCRIPT_BYTES = 64 MiB` (logs `transcript_oversized`), `MAX_PI_HEADER_BYTES = 1 MiB`, `MAX_PI_ENTRIES = 50_000`.
+│  │  └─ Env / scan budget miss (logs `transcript_scan_budget_hit` / `transcript_scan_error` / `transcript_resolve_failed` and increments `observability.transcript.scanBudgetHits`):
 │  │     - Claude: wrong `CLAUDE_CONFIG_DIR` or >`MAX_PROJECT_SCAN = 2048` project dirs (`plugin/server/harness/claude/paths.ts`)
 │  │     - Codex: wrong `CODEX_HOME` or >`MAX_SCANNED_DIRS = 400` date dirs (`plugin/server/harness/codex/paths.ts`)
-│  │     - Antigravity: wrong `AGY_DATA_DIR` (`plugin/server/harness/agy/paths.ts`)
-│  │     - Pi: >`MAX_SCAN_ENTRIES = 4096`, >`MAX_SCAN_MS = 1500` ms, or duplicate session ID (`plugin/server/harness/pi/session-path.ts`)
+│  │     - Antigravity: wrong `AGY_DATA_DIR` (`plugin/server/harness/agy/paths.ts`; deterministic path, no directory scan)
+│  │     - Pi: >`MAX_SCAN_ENTRIES = 4096`, >`MAX_SCAN_MS = 1500` ms, bad header, or duplicate session ID (`plugin/server/harness/pi/session-path.ts`)
 │  └─ Partial/missing tail rows without freeze
-│     └─ Incomplete trailing JSONL line is held in `partial` until `\n`; malformed JSON lines are silently skipped (`plugin/server/harness/jsonl-tail.ts`).
+│     └─ Incomplete trailing JSONL line is held in `partial` until `\n`; malformed JSON lines are skipped (`plugin/server/harness/jsonl-tail.ts`; logs rate-limited `transcript_jsonl_parse_errors` `count=<N>` without raw line text and increments `observability.transcript.parseErrors`).
 │
 └─ Generic adapter (`plugin/server/harness/generic/adapter.ts`)
    └─ Uses `binding: "pane"` and `openScreenReader` (screen sample only — never loads native transcript history).
 ```
+
+#### Transcript & bind-history logs and diagnostics (`[paseo-mux:transcript]`)
+
+- **Structured logs** (`paseo plugin logs paseo-mux`, privacy-safe — never logs raw JSONL lines, raw file paths, or `err.message`):
+  - `transcript_unusable` (`warn`, rate-limited, once per unusable transition): `{ reason: "unsafe" | "oversized", cause: "not_regular_file" | "max_bytes" | "unsafe_open" | "max_line_bytes" | "max_lines", errno?, bytes?, lines?, fileHash }` (`plugin/server/file-tail.ts`) or `{ adapter: "pi", reason: "unsafe" | "oversized", cause: "unsafe_path" | "max_bytes" | "header_too_large" | "too_many_lines", fileHash }` (`plugin/server/harness/pi/transcript-reader.ts`)
+  - `transcript_read_failed` (`warn`, rate-limited, non-`ENOENT`/non-abort): `{ phase: "stat" | "open" | "read", errno, fileHash }` (`plugin/server/file-tail.ts`)
+  - `transcript_stat_failed` (`debug`, rate-limited, requires `PASEO_MUX_DEBUG=transcript` or `*`): `{ errno, fileHash }` (`plugin/server/file-tail.ts`) or `{ adapter: "pi", errno, fileHash }` (`plugin/server/harness/pi/transcript-reader.ts`)
+  - `transcript_jsonl_parse_errors` (`warn`, rate-limited): `{ count }` (`plugin/server/harness/jsonl-tail.ts`)
+  - `transcript_discover_failed` (`warn`, rate-limited, non-`ENOENT`): `{ errno }` (`plugin/server/harness/jsonl-tail.ts`)
+  - `transcript_scan_budget_hit` (`warn`, rate-limited): `{ adapter: "claude" | "codex", limit }` or `{ adapter: "pi", reason: "max_entries" | "max_ms" }` (`claude/paths.ts`, `codex/paths.ts`, `pi/session-path.ts`)
+  - `transcript_scan_error` (`warn` for `claude`, `debug` for `codex`, rate-limited, non-`ENOENT`): `{ adapter, errno }`
+  - `transcript_path_unsafe` (`warn`, rate-limited): `{ adapter: "pi", reason: "unsafe_file_path" | "unsafe_session_root" }` (`pi/session-path.ts`)
+  - `transcript_oversized` (`warn`, rate-limited): `{ adapter: "pi" }` (`pi/session-path.ts`)
+  - `transcript_resolve_failed` (`warn`, rate-limited): `{ adapter: "pi", reason: "bad_header" | "duplicate_session_id" | "unexpected_error", errno? }` (`pi/session-path.ts`)
+  - `deferred_reader_attach_failed` (`warn`, rate-limited): `{ paneId, terminalId, adapter, mode: "pane" | "lazy_ref", backendErrorCode }` (`plugin/server/live-session.ts`)
+  - `bind_history_ready` (`info`): `{ terminalId, flushed }` (`plugin/server/rpc-reconnect.ts`)
+  - `bind_history_fallback_flushed` (`warn`): `{ paneId, terminalId, adapter, delayMs }` (`plugin/server/session.ts`)
+- **Diagnostics counters (`mux.diagnostics` → `observability.transcript`):**
+  - `unusableUnsafe`, `unusableOversized`, `parseErrors`, `scanBudgetHits`, `deferredAttachFailures`, `bindFallbackFlushes`
 
 ### How to reproduce
 
@@ -480,6 +500,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 - `plugin/test/agy-paths.test.ts`
 - `plugin/test/pi-transcript.test.ts`
 - `plugin/test/provider-bind.test.ts`
+- `plugin/test/observability-transcript.test.ts`
 
 ---
 

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstat, type FileHandle } from "node:fs/promises";
 import type { AgentSessionRef } from "../../backend/protocol.js";
+import { createLogger, extractErrorCode, hashShort } from "../../log.js";
+import { observability } from "../../observability.js";
 import { StatWatch, type StatPollResult, type StatWatchOptions } from "../../stat-watch.js";
 import type {
   TranscriptLocator,
@@ -28,6 +30,8 @@ import {
   type PiSessionHeader,
   type PiUsageEstimate,
 } from "./transcript.js";
+
+const log = createLogger("transcript");
 
 export interface PiTranscriptLocator extends TranscriptLocator {
   /** The bound native ref, for the live-leaf handshake. */
@@ -242,12 +246,28 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
   watch?: Pick<StatWatchOptions, "fastMs" | "idleMs" | "hotMs" | "warmupMs" | "deps">;
 } = {}): PiTranscriptReader {
   const path = normalizePiSessionPath(locator.path);
+  const fileHash = path ? hashShort(path) : "unknown";
   const listeners = new Set<() => void>();
   let closed = false;
   let observedStatKey: string | null = null;
   let polling = false;
+  let lastUnusable: TranscriptUnreadableReason | null = null;
   let cached: { fileRevision: string; leaf: string | null | undefined; snapshot: PiTranscriptSnapshot; racy: boolean } | undefined;
   let readState: PiIncrementalReadState | undefined;
+
+  function recordUnusable(
+    reason: TranscriptUnreadableReason,
+    cause: "unsafe_path" | "max_bytes" | "header_too_large" | "too_many_lines",
+  ): void {
+    if (lastUnusable === reason) return;
+    lastUnusable = reason;
+    observability.recordTranscriptEvent(reason);
+    log.warn(
+      "transcript_unusable",
+      { adapter: "pi", reason, cause, fileHash },
+      { key: `pi:unusable:${fileHash}:${reason}:${cause}` },
+    );
+  }
 
   function notify() {
     for (const listener of listeners) listener();
@@ -259,6 +279,11 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
     try {
       const st = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
+        log.debug(
+          "transcript_stat_failed",
+          { adapter: "pi", errno: extractErrorCode(error), fileHash },
+          { key: `pi:stat:${fileHash}` },
+        );
         return undefined;
       });
       if (closed || !listeners.size || st === undefined) return undefined;
@@ -307,10 +332,16 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       const state = await safePathState(path, "file");
       // An unusable file that still exists (oversized, symlinked ancestor) keeps the poll's own stat key; marking it
       // "missing" would make every poll tick look like a change and re-notify forever.
-      if (state === "missing") observedStatKey = "missing";
-      if (state === "missing") return EMPTY_IDLE_SNAPSHOT;
+      if (state === "missing") {
+        observedStatKey = "missing";
+        lastUnusable = null;
+        return EMPTY_IDLE_SNAPSHOT;
+      }
       const reason = await unopenableReason(path, state);
       signal?.throwIfAborted();
+      if (reason) {
+        recordUnusable(reason, reason === "unsafe" ? "unsafe_path" : "max_bytes");
+      }
       return emptySnapshot("unknown", undefined, reason);
     }
     const { file, size, identity, updatedAt, revision: fileRevision } = opened;
@@ -371,6 +402,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
             if (appended.status === "too_many_lines") {
               readState.invalid = true;
               readState.invalidReason = "oversized";
+              recordUnusable("oversized", "too_many_lines");
               return emptySnapshot("unknown", updatedAt, "oversized");
             }
             if (appended.status !== "ok") {
@@ -425,7 +457,11 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
           }
           if (full.status !== "ok" || !full.headerBytes || full.headerLine === undefined) {
             readState = undefined;
-            return emptySnapshot("unknown", updatedAt, oversizedStatus(full.status));
+            const reason = oversizedStatus(full.status);
+            if (reason) {
+              recordUnusable(reason, full.status === "header_too_large" ? "header_too_large" : "too_many_lines");
+            }
+            return emptySnapshot("unknown", updatedAt, reason);
           }
           const header = parsePiHeader(full.headerLine);
           if (!header || (locator.expectedSessionId && header.id !== locator.expectedSessionId)) {
@@ -471,6 +507,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
         }
       }
 
+      lastUnusable = null;
       const activeState = readState!;
       const persisted = typeof leaf === "string" && !activeState.byId.has(leaf) ? undefined : leaf;
       const effectiveLeaf = persisted === undefined ? (activeState.entries.at(-1)?.id ?? null) : persisted;
@@ -575,6 +612,7 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       cached = undefined;
       readState = undefined;
       observedStatKey = null;
+      lastUnusable = null;
       listeners.clear();
       statWatch?.stop();
     },

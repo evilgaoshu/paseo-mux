@@ -9,6 +9,7 @@ import { observability } from "../../observability.js";
 
 const sessionRefLog = createLogger("session-ref");
 const CLAUDE_PID_LOG_RATE_LIMIT = { windowMs: 60_000, maxInWindow: 3 } as const;
+const log = createLogger("transcript");
 
 const MAX_PROJECT_SCAN = 2048;
 /** Bound on remembered `(projects dir, session id) -> transcript path` scan hits. */
@@ -245,7 +246,11 @@ export async function resolveClaudeSessionFile(
   let dir;
   try {
     dir = await opendir(projectsDir);
-  } catch {
+  } catch (err) {
+    const errno = extractErrorCode(err);
+    if (errno !== "ENOENT") {
+      log.warn("transcript_scan_error", { adapter: "claude", errno }, { key: `claude:scan_error:${errno}` });
+    }
     return null;
   }
 
@@ -253,7 +258,15 @@ export async function resolveClaudeSessionFile(
   try {
     for await (const entry of dir) {
       if (ctx.signal?.aborted) return null;
-      if (++scanned > MAX_PROJECT_SCAN) break;
+      if (++scanned > MAX_PROJECT_SCAN) {
+        observability.recordTranscriptEvent("scan_budget_hit");
+        log.warn(
+          "transcript_scan_budget_hit",
+          { adapter: "claude", limit: MAX_PROJECT_SCAN },
+          { key: "claude:scan_budget_hit" },
+        );
+        break;
+      }
       if (!entry.isDirectory() || checkedDirs.has(entry.name)) continue;
       const candidate = join(projectsDir, entry.name, fileName);
       if (await isRegularFile(candidate)) {
@@ -261,7 +274,13 @@ export async function resolveClaudeSessionFile(
         return candidate;
       }
     }
-  } catch {
+  } catch (err) {
+    if (!ctx.signal?.aborted) {
+      const errno = extractErrorCode(err);
+      if (errno !== "ENOENT") {
+        log.warn("transcript_scan_error", { adapter: "claude", errno }, { key: `claude:scan_error:${errno}` });
+      }
+    }
     return null;
   }
   return null;
