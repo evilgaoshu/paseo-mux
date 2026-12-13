@@ -5,7 +5,7 @@ import { BackendError } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
 import { ModelCache } from "../server/config.js";
 import { createClaudeIncrementalParser, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
-import { claudeContextWindowMax } from "../server/harness/claude/transcript.js";
+import { claudeContextWindowMax } from "../server/harness/claude/transcript-observation.js";
 import type { HarnessAdapter, TranscriptUsage } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";

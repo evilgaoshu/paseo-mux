@@ -1,14 +1,10 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { count, record, string, type ClaudeEntry, type Row } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
-  count,
   extractUserPromptText,
   isRejectedOrInterruptedToolResult,
-  record,
-  string,
-  type ClaudeEntry,
-  type Row,
-} from "./transcript.js";
+} from "./transcript-entry.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
