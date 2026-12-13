@@ -1036,5 +1036,107 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       expect(refused).toMatchObject({ type: "rejected", code: "dialog_changed", mode: "best-effort" });
       expect(tmux.commands.filter((c) => c[0] === "send-keys")).toHaveLength(1);
     });
+
+    it("hashes cut-off approval dialogs distinctly, preserves visible lines above unmatched closing borders, and keeps Codex wrapped-Reason anchored", () => {
+      const cutOff = (opts: { tailLine?: string; moreCount?: number; footerSpinner?: string } = {}) =>
+        [
+          " │ echo line-078 >> out.txt",
+          ` │ ${opts.tailLine ?? "rm -rf build-tail"}`,
+          "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+          " Do you want to proceed?",
+          " ❯ 1. Yes",
+          "   2. No",
+          ` ↑ ${opts.moreCount ?? 55} more lines`,
+          " Esc to cancel · Tab to amend",
+          ` ${opts.footerSpinner ?? "⠋ status"}`,
+        ].join("\n");
+
+      const baseNorm = normalizeGuardedApprovalScreen(cutOff());
+      expect(baseNorm.startsWith("dialog-cutoff:\n")).toBe(true);
+      expect(baseNorm).toContain("rm -rf build-tail");
+      expect(baseNorm).toContain("↑ 55 more lines");
+
+      const baseHash = hashGuardedScreen(cutOff(), "approval_dialog");
+      // Footer spinner ticks keep the hash stable so Deny (Esc) is not livelocked.
+      expect(hashGuardedScreen(cutOff({ footerSpinner: "⠸ status" }), "approval_dialog")).toBe(baseHash);
+      // Changing the visible command tail or overflow count changes the hash.
+      expect(hashGuardedScreen(cutOff({ tailLine: "rm -rf /" }), "approval_dialog")).not.toBe(baseHash);
+      expect(hashGuardedScreen(cutOff({ moreCount: 54 }), "approval_dialog")).not.toBe(baseHash);
+
+      // Unmatched closing box border (`╰──╯` whose `╭──╮` scrolled off) must still hash visible lines above it.
+      const cutOffBox = (line: string) =>
+        [
+          `│ 50 - ${line} │`,
+          "╰──────────────────────────────────╯",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+      expect(normalizeGuardedApprovalScreen(cutOffBox("const safe = true;")).startsWith("dialog-cutoff:\n")).toBe(true);
+      expect(hashGuardedScreen(cutOffBox("const safe = true;"), "approval_dialog")).not.toBe(
+        hashGuardedScreen(cutOffBox("const evil = true;"), "approval_dialog"),
+      );
+
+      // Codex wrapped `Reason:` and heredoc `?` anchor cleanly on `Would you like to run the following command?`,
+      // ignoring unrelated spinners/scrollback above the dialog.
+      const codexWrapped = (topSpinner: string) =>
+        [
+          `${topSpinner} Running background task`,
+          "  Would you like to run the following command?",
+          "",
+          "  Reason: Tests need network access.",
+          "  Do you want to allow it? Because the registry is remote.",
+          "",
+          "  $ npm install",
+          "› 1. Yes, proceed (y)",
+          "  2. No (esc)",
+        ].join("\n");
+      expect(normalizeGuardedApprovalScreen(codexWrapped("⠋")).startsWith("dialog:\n")).toBe(true);
+      expect(hashGuardedScreen(codexWrapped("⠋"), "approval_dialog")).toBe(
+        hashGuardedScreen(codexWrapped("⠹"), "approval_dialog"),
+      );
+
+      // Complete unframed below-body dialogs ignore prior scrollback (including `… +40 lines` and non-command edits).
+      const codexScrollbackCollapsed = [
+        "• Ran git log",
+        "  … +40 lines",
+        "",
+        "  Would you like to run the following command?",
+        "  $ cargo test",
+        "› 1. Yes, proceed (y)",
+        "  2. No (esc)",
+      ].join("\n");
+      const codexScrollbackNorm = normalizeGuardedApprovalScreen(codexScrollbackCollapsed);
+      expect(codexScrollbackNorm.startsWith("dialog:\n")).toBe(true);
+      expect(codexScrollbackNorm).not.toContain("… +40 lines");
+
+      const codexEditsDialog = (topLog: string) =>
+        [
+          topLog,
+          "  Would you like to make the following edits?",
+          "  src/app.ts (+2 -1)",
+          "› 1. Yes, proceed (y)",
+          "  2. No (esc)",
+        ].join("\n");
+      expect(normalizeGuardedApprovalScreen(codexEditsDialog("• Read src/app.ts")).startsWith("dialog:\n")).toBe(true);
+      expect(hashGuardedScreen(codexEditsDialog("• Read src/app.ts"), "approval_dialog")).toBe(
+        hashGuardedScreen(codexEditsDialog("⠋ Checking files..."), "approval_dialog"),
+      );
+
+      // Lower scroll indicator drawn after a footer (with no closing border) still triggers `dialog-cutoff:` and hashes the count.
+      const footerBeforeScroll = (count: number) =>
+        [
+          "  Would you like to run the following command?",
+          "  $ echo hello",
+          "› 1. Yes, proceed (y)",
+          "  2. No (esc)",
+          "  Press enter to confirm or esc to cancel",
+          `  ↓ ${count} more lines`,
+        ].join("\n");
+      expect(normalizeGuardedApprovalScreen(footerBeforeScroll(12)).startsWith("dialog-cutoff:\n")).toBe(true);
+      expect(hashGuardedScreen(footerBeforeScroll(12), "approval_dialog")).not.toBe(
+        hashGuardedScreen(footerBeforeScroll(11), "approval_dialog"),
+      );
+    });
   });
 });

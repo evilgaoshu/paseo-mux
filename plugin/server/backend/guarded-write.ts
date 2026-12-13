@@ -2,16 +2,17 @@ import { createHash } from "node:crypto";
 import {
   APPROVAL_SPINNER_GLYPHS_RE,
   BOX_BOTTOM_BORDER_RE,
-  BOX_INNER_SEPARATOR_RE,
   BOX_TOP_BORDER_RE,
-  COMMAND_QUESTION_RE,
   CURSOR_MARKER_RE,
   FOOTER_OR_STATUS_LINE_RE,
-  HORIZONTAL_RULE_RE,
   NUMBERED_OPTION_RE,
+  SCROLL_OVERFLOW_INDICATOR_RE,
   SPINNER_STATUS_LINE_RE,
+  collectUpperDialogContext,
   hasMatchingBoxBottom,
+  isApprovalDialogScreenCutOff,
   isDialogFrameBoundary,
+  isSelfContainedBelowBodyDialog,
   locateApprovalDialog,
 } from "./approval-anchor.js";
 import type { GuardedSendKeysResult, PaneProcessInfoResult, PaneReadResult } from "./protocol.js";
@@ -32,25 +33,7 @@ export function isGuardedScreenHashMode(value: unknown): value is GuardedScreenH
   return value === "raw" || value === "approval_dialog";
 }
 
-const UPPER_DIALOG_HEADER_RE =
-  /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file|folder access|accessing workspace:?)$/i;
 const SPINNER_GLYPH_WITH_OPT_SPACE_RE = /[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s?/g;
-
-function hasMatchingBoxTop(lines: readonly string[], bottomIdx: number): boolean {
-  let depth = 1;
-  for (let j = bottomIdx - 1; j >= 0; j--) {
-    const candidate = lines[j]!;
-    if (BOX_BOTTOM_BORDER_RE.test(candidate)) {
-      depth += 1;
-    } else if (BOX_TOP_BORDER_RE.test(candidate)) {
-      depth -= 1;
-      if (depth === 0) return true;
-    } else if (isDialogFrameBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
-      return false;
-    }
-  }
-  return false;
-}
 
 function stripSpinnerGlyphsPreservingCursor(line: string): string {
   const trimmedEnd = line.trimEnd();
@@ -68,8 +51,9 @@ function stripSpinnerGlyphsPreservingCursor(line: string): string {
  * - Strips animated spinner glyphs (`APPROVAL_SPINNER_GLYPHS_RE`) and excludes scrollback/status
  *   bars outside the dialog frame so background spinner ticks or log scroll never livelock approval.
  * - Preserves all dialog text, command/diff lines (including ASCII `---`/`===`/`___`), options,
- *   option order, and selection cursor markers (`❯`, `›`, `>`, `▶`, `➤`, `→`) verbatim so any
- *   change to the question, command, options, or highlighted option changes the hash.
+ *   option order, selection cursor markers (`❯`, `›`, `>`, `▶`, `➤`, `→`), and cut-off state
+ *   verbatim so any change to the question, command, options, highlighted option, or completeness
+ *   changes the hash.
  */
 export function normalizeGuardedApprovalScreen(screen: string): string {
   const lines = screen.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
@@ -85,13 +69,15 @@ export function normalizeGuardedApprovalScreen(screen: string): string {
 
   const { titleIdx, lowerEnd, lastOptionOrCursorIdx } = anchor;
 
-  // 1. Collect the prompt question and everything below it (body, options, cursor markers) up to
-  //    the closing outer frame border or post-options navigation/status footer.
+  // 1. Collect the prompt question and everything below it (body, options, cursor markers, scroll
+  //    indicators) up to the closing outer frame border or post-options navigation/status footer.
   const titleLine = lines[titleIdx]!;
   const lowerLines: string[] = [stripSpinnerGlyphsPreservingCursor(titleLine)];
   let inOptions = false;
   let hasBelowContext = false;
+  let hasLowerScrollIndicator = false;
   let lowerNestedBoxDepth = 0;
+  let scanResumeIdx = lowerEnd;
 
   for (let i = titleIdx + 1; i < lowerEnd; i++) {
     const line = lines[i]!;
@@ -107,14 +93,21 @@ export function normalizeGuardedApprovalScreen(screen: string): string {
       if (lowerNestedBoxDepth > 0) {
         continue;
       }
+      scanResumeIdx = i + 1;
       break;
     }
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (lowerNestedBoxDepth === 0) {
+      if (SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
+        hasLowerScrollIndicator = true;
+      }
       if (i > lastOptionOrCursorIdx) {
         if (FOOTER_OR_STATUS_LINE_RE.test(trimmed)) {
-          if (inOptions) break;
+          if (inOptions) {
+            scanResumeIdx = i + 1;
+            break;
+          }
           continue;
         }
       } else if (SPINNER_STATUS_LINE_RE.test(line)) {
@@ -123,7 +116,7 @@ export function normalizeGuardedApprovalScreen(screen: string): string {
     }
     if (lowerNestedBoxDepth === 0 && (CURSOR_MARKER_RE.test(line) || NUMBERED_OPTION_RE.test(line))) {
       inOptions = true;
-    } else if (!inOptions) {
+    } else if (!inOptions && !SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
       hasBelowContext = true;
     }
     const normalized = stripSpinnerGlyphsPreservingCursor(line);
@@ -132,63 +125,39 @@ export function normalizeGuardedApprovalScreen(screen: string): string {
     }
   }
 
-  // 2. Collect dialog context above the prompt question up to the outer top frame border, known
-  //    dialog header, or spinner status line. For self-contained below-body command dialogs (e.g.
-  //    Codex `Would you like to run the following command?` with `$ cmd` below and no top border
-  //    or header above), drop unframed scrollback above `titleIdx`.
-  const upperLines: string[] = [];
-  let upperNestedBoxDepth = 0;
-  let anchoredUpper = false;
-  const titleIsReasonLine = /^\s*reason:/i.test(titleLine);
-
-  for (let i = titleIdx - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
+  // Also detect any scroll-overflow indicator drawn after an early footer break or closing outer border.
+  for (let i = scanResumeIdx; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
     if (!trimmed) continue;
-    if (isDialogFrameBoundary(line)) {
-      if (BOX_BOTTOM_BORDER_RE.test(line) && hasMatchingBoxTop(lines, i)) {
-        upperNestedBoxDepth += 1;
-        continue;
-      }
-      if (BOX_TOP_BORDER_RE.test(line) && upperNestedBoxDepth > 0) {
-        upperNestedBoxDepth -= 1;
-        continue;
-      }
-      if (upperNestedBoxDepth > 0) {
-        continue;
-      }
-      if (HORIZONTAL_RULE_RE.test(line) || BOX_TOP_BORDER_RE.test(line)) {
-        anchoredUpper = true;
-        if (HORIZONTAL_RULE_RE.test(line) && i > 0) {
-          const headerCandidate = lines[i - 1]!.trim();
-          if (UPPER_DIALOG_HEADER_RE.test(headerCandidate)) {
-            upperLines.unshift(stripSpinnerGlyphsPreservingCursor(lines[i - 1]!));
-          }
-        }
-      }
-      break;
-    }
-    if (upperNestedBoxDepth === 0 && SPINNER_STATUS_LINE_RE.test(line)) {
-      break;
-    }
-    const normalized = stripSpinnerGlyphsPreservingCursor(line);
-    if (normalized.trim().length > 0) {
-      upperLines.unshift(normalized);
-    }
-    if (
-      upperNestedBoxDepth === 0 &&
-      (UPPER_DIALOG_HEADER_RE.test(trimmed) ||
-        (titleIsReasonLine && COMMAND_QUESTION_RE.test(trimmed) && !/^reason:/i.test(trimmed)))
-    ) {
-      anchoredUpper = true;
-      break;
+    if (SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
+      hasLowerScrollIndicator = true;
+      lowerLines.push(stripSpinnerGlyphsPreservingCursor(lines[i]!));
     }
   }
 
-  const effectiveUpper =
-    hasBelowContext && COMMAND_QUESTION_RE.test(titleLine) && !anchoredUpper ? [] : upperLines;
+  // 2. Collect dialog context above the prompt question using the shared anchor helper so
+  //    dialog bounds and cut-off detection stay identical to `parseDialog`.
+  const upper = collectUpperDialogContext(lines, titleIdx);
+  const screenCutOff = isApprovalDialogScreenCutOff(titleLine, upper, {
+    hasBelowContext,
+    hasLowerScrollIndicator,
+  });
 
-  return `dialog:\n${[...effectiveUpper, ...lowerLines].join("\n")}`;
+  const isBelowBodyDialog = isSelfContainedBelowBodyDialog(titleLine, upper, hasBelowContext);
+  const rawUpperSource =
+    screenCutOff && upper.stopReason === "unmatched_bottom_border"
+      ? lines.slice(0, titleIdx)
+      : upper.rawHeaderAboveDivider
+        ? [upper.rawHeaderAboveDivider, ...upper.upperRawLines]
+        : upper.upperRawLines;
+  const upperLines = rawUpperSource
+    .map(stripSpinnerGlyphsPreservingCursor)
+    .filter((line) => line.trim().length > 0);
+
+  const effectiveUpper = isBelowBodyDialog ? [] : upperLines;
+
+  const prefix = screenCutOff ? "dialog-cutoff" : "dialog";
+  return `${prefix}:\n${[...effectiveUpper, ...lowerLines].join("\n")}`;
 }
 
 /**

@@ -9,7 +9,14 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import { MuxHarnessSession, capabilitiesFor } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
-import { formatApprovalOptions, MAX_SETTLED_CARDS, supportsApprovals, parseAnswer, uniqueHeaders } from "../server/approvals.js";
+import {
+  formatApprovalOptions,
+  MAX_SETTLED_CARDS,
+  supportsApprovals,
+  parseAnswer,
+  summarizePendingDecision,
+  uniqueHeaders,
+} from "../server/approvals.js";
 import { createTuiApprovalSupport, UNRECOGNIZED_BLIND_CARD_POLLS } from "../server/harness/tui-approvals.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
 import { loadStaticTuiFixture } from "./support/tui-replay.js";
@@ -1869,4 +1876,183 @@ it("reports truthful no-longer-pending notice and withdrawn row without reconcil
       "Card withdrawn: the agent changed; decide in the terminal",
     );
   }
+});
+
+it("hides Allow via allowScope='none', shows backend-aware incomplete guidance on cut-off/truncated TUI cards, refuses forced Allow with zero keys, and lets Deny send Esc", async () => {
+  const cutOffClaude = loadStaticTuiFixture("claude", "approval-bash-cutoff").screen;
+
+  for (const [label, caps, expectedPreface, expectedNotice] of [
+    [
+      "terminalAttach=true",
+      () => CAPS_ATTACH,
+      "Incomplete dialog: part of this request is cut off in the terminal. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.",
+      "Part of this approval dialog is cut off in the terminal. Inspect and decide in the terminal (use Terminal from the chat input) or tap Deny.",
+    ],
+    [
+      "terminalAttach=false",
+      () => CAPS_NO_ATTACH,
+      "Incomplete dialog: part of this request is cut off in the terminal. Inspect and decide in the terminal, or tap Deny below.",
+      "Part of this approval dialog is cut off in the terminal. Inspect and decide in the terminal or tap Deny.",
+    ],
+  ] as const) {
+    const rig = await setupTuiController({
+      harness: "claude",
+      label: "Claude Code",
+      initialScreen: cutOffClaude,
+      capabilities: caps,
+    });
+
+    rig.agent.agent_status = "blocked";
+    await rig.session.live.reconcile();
+    await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(1));
+
+    const card = permissions(rig.events)[0]!;
+    expect(card.actions, label).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+    expect(card.metadata, label).toMatchObject({
+      mux: {
+        kind: "tool",
+        allowScope: "none",
+        truncated: true,
+        truncationReason: "screen_cutoff",
+      },
+    });
+    expect(card.description!.startsWith(expectedPreface), label).toBe(true);
+    expect(card.description!.length, label).toBeLessThanOrEqual(2048);
+    expect(card.description, label).not.toContain("Answer this prompt in the terminal");
+    expect(card.description, label).not.toContain("Select non-once options in the terminal");
+
+    // Forced Allow is refused server-side before any key is written, re-emitting the card and showing a clean warning notice.
+    await rig.session.approvals.respond(card.id, { behavior: "allow", selectedActionId: "allow" });
+    expect(rig.sentKeys, label).toEqual([]);
+    expect(permissions(rig.events), label).toHaveLength(2);
+    expect(notices(rig.events), label).toContainEqual({
+      id: "approval-not-sent",
+      severity: "warning",
+      title: "Your decision was not sent",
+      description: expectedNotice,
+    });
+
+    // Deny (Esc) succeeds on the re-emitted card.
+    await rig.session.approvals.respond(card.id, { behavior: "deny", selectedActionId: "deny" });
+    expect(rig.sentKeys, label).toEqual([["esc"]]);
+    expect(rows(rig.events).find((row) => row.id === card.id)?.data.outcome, label).toBe("denied");
+  }
+
+  // Defense-in-depth: even if an adapter sets `truncated: true` with `allowScope: "once"`, ApprovalController
+  // forces Deny-only actions, card-truncated preface, and server-side refusal without invoking resolveApproval.
+  const rigCardTrunc = await setup({ capabilities: () => CAPS_ATTACH });
+  rigCardTrunc.approvals.add(
+    tool("t-card-trunc", {
+      allowScope: "once",
+      truncated: true,
+      truncationReason: "card_truncated",
+      reason: "Bash command\n  echo huge…",
+    }),
+  );
+  await block(rigCardTrunc);
+  await vi.waitFor(() => expect(permissions(rigCardTrunc.events)).toHaveLength(1));
+  const truncCard = permissions(rigCardTrunc.events)[0]!;
+  expect(truncCard.actions).toEqual([{ id: "deny", label: "Deny", behavior: "deny", variant: "danger" }]);
+  expect(truncCard.metadata).toMatchObject({
+    mux: { kind: "tool", allowScope: "none", truncated: true, truncationReason: "card_truncated" },
+  });
+  expect(truncCard.description!.startsWith(
+    "Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.",
+  )).toBe(true);
+  await rigCardTrunc.session.approvals.respond("t-card-trunc", { behavior: "allow", selectedActionId: "allow" });
+  expect(rigCardTrunc.approvals.resolveCalls).toEqual([]);
+  expect(notices(rigCardTrunc.events)).toContainEqual({
+    id: "approval-not-sent",
+    severity: "warning",
+    title: "Your decision was not sent",
+    description:
+      "This approval request was truncated on the card. Inspect and decide in the terminal (use Terminal from the chat input) or tap Deny.",
+  });
+});
+
+it("adds a clear truncation note in ApprovalController when buildToolDescription truncates reason or args", async () => {
+  const rig = await setup();
+  rig.approvals.add(tool("t-args-trunc", { reason: "Run bash", args: { truncated: true } }));
+  rig.approvals.add(tool("t-reason-trunc", { reason: "z".repeat(2500), args: undefined }));
+  await block(rig);
+  await vi.waitFor(() => expect(permissions(rig.events)).toHaveLength(2));
+
+  const argsCard = permissions(rig.events).find((p) => p.id === "t-args-trunc")!;
+  expect(argsCard.input).toBeUndefined();
+  expect(argsCard.description).toMatch(/Preview truncated/i);
+
+  const reasonCard = permissions(rig.events).find((p) => p.id === "t-reason-trunc")!;
+  expect(reasonCard.description).toMatch(/Preview truncated/i);
+
+  // When optionsBlock is present and rawArgs is truncated or dropped for budget, still append TRUNCATED_DESCRIPTION_NOTE within 2048 chars.
+  const opts: ApprovalOptionDescriptor[] = [
+    { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
+    { index: 2, scope: "deny", label: "No", keySequence: ["2"], highlighted: false, readOnly: false },
+  ];
+  const rigOpts = await setup();
+  rigOpts.approvals.add(tool("t-opts-args-trunc", { reason: "Short reason", args: { payload: "a".repeat(2200) }, options: opts }));
+  rigOpts.approvals.add(tool("t-opts-args-drop", { reason: "r".repeat(1976), args: { command: "echo hi" }, options: opts }));
+  await block(rigOpts);
+  await vi.waitFor(() => expect(permissions(rigOpts.events)).toHaveLength(2));
+
+  const optsArgsTrunc = permissions(rigOpts.events).find((p) => p.id === "t-opts-args-trunc")!;
+  expect(optsArgsTrunc.description!.length).toBeLessThanOrEqual(2048);
+  expect(optsArgsTrunc.description).toMatch(/Preview truncated/i);
+
+  const optsArgsDrop = permissions(rigOpts.events).find((p) => p.id === "t-opts-args-drop")!;
+  expect(optsArgsDrop.description!.length).toBeLessThanOrEqual(2048);
+  expect(optsArgsDrop.description).toMatch(/Preview truncated/i);
+});
+
+it("summarizePendingDecision strips generic Approval details (incomplete|truncated) and surfaces truncation clearly on overview summaries", () => {
+  // 1. Cut-off Claude Bash approval with generic `Approval details (incomplete)` keeps the agent name + `(incomplete)`.
+  const cutOffSummary = summarizePendingDecision({
+    id: "tui-1",
+    kind: "tool",
+    toolName: "Claude Code",
+    title: "Claude Code: Do you want to proceed?",
+    detail: { type: "plain_text", label: "Approval details (incomplete)", text: "│ echo line-050 >> out.txt\n│ rm -rf build-tail" },
+    truncated: true,
+    truncationReason: "screen_cutoff",
+    createdAt: AT,
+  });
+  expect(cutOffSummary).toEqual({
+    kind: "approval",
+    summary: "Claude Code (incomplete): │ echo line-050 >> out.txt",
+    observedAt: AT,
+  });
+
+  // 2. Card-truncated shell detail surfaces `(truncated)` alongside the agent name.
+  const shellTruncSummary = summarizePendingDecision({
+    id: "tui-2",
+    kind: "tool",
+    toolName: "Claude Code",
+    title: "Claude Code: Do you want to proceed?",
+    detail: { type: "shell", command: "rm -rf /important && echo xxx…" },
+    truncated: true,
+    truncationReason: "card_truncated",
+    createdAt: AT,
+  });
+  expect(shellTruncSummary).toEqual({
+    kind: "approval",
+    summary: "Claude Code (truncated): rm -rf /important && echo xxx…",
+    observedAt: AT,
+  });
+
+  // 3. Named plain_text label already carrying `(truncated)` does not double the suffix.
+  const namedTruncSummary = summarizePendingDecision({
+    id: "tui-3",
+    kind: "tool",
+    toolName: "Claude Code",
+    title: "Claude Code: Do you want to create fixture.txt?",
+    detail: { type: "plain_text", label: "Create file (truncated)", text: "fixture.txt\n1 hi" },
+    truncated: true,
+    truncationReason: "card_truncated",
+    createdAt: AT,
+  });
+  expect(namedTruncSummary).toEqual({
+    kind: "approval",
+    summary: "Create file (truncated): fixture.txt",
+    observedAt: AT,
+  });
 });

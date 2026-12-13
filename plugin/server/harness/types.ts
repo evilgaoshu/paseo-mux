@@ -251,6 +251,10 @@ export interface PendingApproval {
   options?: readonly ApprovalOptionDescriptor[];
   /** What the Allow button on this card may confirm (`"none"` = Deny-only; absent = non-TUI approval). */
   allowScope?: ApprovalAllowScope;
+  /** True when the dialog or command shown on this card is cut off on screen or truncated to fit the card (Allow must be refused). */
+  truncated?: boolean;
+  /** Why this approval card's content is incomplete (`"screen_cutoff"` or `"card_truncated"`). */
+  truncationReason?: "screen_cutoff" | "card_truncated";
   /** Earlier placeholder/unrecognised approval card id replaced by this fuller card. */
   supersedes?: string;
   createdAt: string;

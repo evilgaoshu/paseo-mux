@@ -4,6 +4,7 @@ import {
   BOX_INNER_SEPARATOR_RE,
   BOX_TOP_BORDER_RE,
   HORIZONTAL_RULE_RE,
+  SCROLL_OVERFLOW_INDICATOR_RE,
   hasMatchingBoxBottom,
   isDialogFrameBoundary,
 } from "../backend/approval-anchor.js";
@@ -241,7 +242,7 @@ function collectNumberedOptions(
   for (let i = 0; i < entries.length; i++) {
     const { line, afterBlank } = entries[i]!;
     const trimmed = line.trim();
-    if (FOOTER_OR_STATUS_LINE_RE.test(trimmed)) {
+    if (FOOTER_OR_STATUS_LINE_RE.test(trimmed) || SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
       open = null;
       continue;
     }
@@ -339,7 +340,7 @@ function collectUnnumberedSiblingCandidates(
     for (let i = firstCursorIdx - 1; i >= 0; i--) {
       const { line } = entries[i]!;
       const trimmed = line.trim();
-      if (!trimmed || FOOTER_OR_STATUS_LINE_RE.test(trimmed)) break;
+      if (!trimmed || FOOTER_OR_STATUS_LINE_RE.test(trimmed) || SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) break;
       if (ANY_CURSOR_MARKER_RE.test(line)) break;
       const scope = classify(trimmed).scope;
       if (scope === null && COMMAND_BODY_LINE_RE.test(trimmed)) break;
@@ -352,7 +353,7 @@ function collectUnnumberedSiblingCandidates(
     for (let i = firstCursorIdx; i < entries.length; i++) {
       const { line, afterBlank } = entries[i]!;
       const trimmed = line.trim();
-      if (!trimmed || FOOTER_OR_STATUS_LINE_RE.test(trimmed)) break;
+      if (!trimmed || FOOTER_OR_STATUS_LINE_RE.test(trimmed) || SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) break;
       const cursorMatch = line.match(cursorRe);
       if (cursorMatch) {
         const label = cursorMatch[2]!.trim();
@@ -372,7 +373,7 @@ function collectUnnumberedSiblingCandidates(
   const knownCandidates: Array<{ label: string; hasCursor: boolean }> = [];
   for (const { line } of entries) {
     const trimmed = line.trim();
-    if (!trimmed || FOOTER_OR_STATUS_LINE_RE.test(trimmed)) {
+    if (!trimmed || FOOTER_OR_STATUS_LINE_RE.test(trimmed) || SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
       if (knownCandidates.length > 0) break;
       continue;
     }

@@ -2732,6 +2732,488 @@ describe("createTuiApprovalSupport", () => {
         });
       });
     });
+
+    describe("cut-off and card-truncated approval dialogs", () => {
+      it("refuses Allow (truncated_dialog, zero keys) when dialog top boundary is missing across Claude, Codex, and Antigravity — even without scroll indicator text — while keeping Deny working", async () => {
+        const cases: Array<{ name: string; harness: ApprovalHarnessId; label: string; screen: string }> = [
+          {
+            name: "claude: unframed command tail above question (no scroll indicator, no dashed divider)",
+            harness: "claude",
+            label: "Claude Code",
+            screen: [
+              " │ echo line-051 >> out.txt",
+              " │ echo line-052 >> out.txt",
+              " │ rm -rf build-tail",
+              " Do you want to proceed?",
+              " ❯ 1. Yes",
+              "   2. No",
+              " Esc to cancel · Tab to amend",
+            ].join("\n"),
+          },
+          {
+            name: "claude: cut-off Edit file nested box (unmatched closing border above question)",
+            harness: "claude",
+            label: "Claude Code",
+            screen: [
+              "│  50 - const safe = true;         │",
+              "│  51 + const safe = false;        │",
+              "╰──────────────────────────────────╯",
+              "Do you want to proceed?",
+              "❯ 1. Yes",
+              "  2. No",
+            ].join("\n"),
+          },
+          {
+            name: "claude: cut-off command containing a fake horizontal rule with only one dashed divider",
+            harness: "claude",
+            label: "Claude Code",
+            screen: [
+              " │ ────────────────────────────────",
+              " │ echo line-079 >> out.txt",
+              " │ rm -rf build-tail",
+              "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+              " Do you want to proceed?",
+              " ❯ 1. Yes",
+              "   2. No",
+            ].join("\n"),
+          },
+          {
+            name: "codex: command question scrolled off above Reason: line",
+            harness: "codex",
+            label: "Codex",
+            screen: [
+              "  Environment: local",
+              "",
+              "  Reason: Do you want to allow this command to run outside the sandbox?",
+              "",
+              "  $ rm -rf build-tail",
+              "",
+              "› 1. Yes, proceed (y)",
+              "  2. No (esc)",
+              "  Press enter to confirm or esc to cancel",
+            ].join("\n"),
+          },
+          {
+            name: "codex: Reason: at row 0 after command header scrolled off",
+            harness: "codex",
+            label: "Codex",
+            screen: [
+              "  Reason: Do you want to allow this command to run outside the sandbox?",
+              "  $ rm -rf build-tail",
+              "› 1. Yes, proceed (y)",
+              "  2. No (esc)",
+            ].join("\n"),
+          },
+          {
+            name: "codex: Folder access header scrolled off above Trust this folder?",
+            harness: "codex",
+            label: "Codex",
+            screen: [
+              "  /tmp/pmx-workspace",
+              "",
+              "  Trust this folder? Codex can read, edit, and run files here.",
+              "› 1. Trust and continue",
+              "  2. Back to Agent Command Center",
+            ].join("\n"),
+          },
+          {
+            name: "agy: Command + divider scrolled off above Requesting permission for:",
+            harness: "agy",
+            label: "Antigravity",
+            screen: [
+              "…continued reason explaining destructive host mutation.",
+              "Requesting permission for:",
+              "  rm -rf build-tail",
+              "",
+              "Run this command?",
+              "> 1. Yes, run command",
+              "  2. No, cancel",
+            ].join("\n"),
+          },
+        ];
+
+        for (const tc of cases) {
+          const parsed = parseDialog(tc.screen, tc.label, tc.harness);
+          expect(parsed.truncated, tc.name).toBe(true);
+          expect(parsed.truncationReason, tc.name).toBe("screen_cutoff");
+          expect(computeAllowScope(parsed), tc.name).toBe("none");
+
+          const driver = createDeterministicTuiReplayDriver({
+            agent: tc.harness,
+            label: tc.label,
+            steps: [{ label: "cutoff", screen: tc.screen, status: "blocked" }],
+          });
+          const snap = await driver.snap();
+          expect(snap.pending, tc.name).toHaveLength(1);
+          const card = snap.pending[0]!;
+          expect(card, tc.name).toMatchObject({
+            kind: "tool",
+            allowScope: "none",
+            truncated: true,
+            truncationReason: "screen_cutoff",
+          });
+
+          // Allow MUST refuse with zero keys sent.
+          expect(await driver.resolve(card.id, "allow"), tc.name).toMatchObject({
+            type: "rejected",
+            code: "truncated_dialog",
+          });
+          expect(driver.sentKeys, tc.name).toEqual([]);
+
+          // Deny (Esc) MUST still succeed on the same card.
+          expect(await driver.resolve(card.id, "deny"), tc.name).toMatchObject({
+            type: "resolved",
+            outcome: { outcome: "denied" },
+          });
+          expect(driver.sentKeys, tc.name).toEqual([["esc"]]);
+        }
+      });
+
+      it("allows complete Codex commands longer than 12 lines when they fit within MAX_DIALOG_CHARS without silent truncation", async () => {
+        const bodyLines = Array.from({ length: 16 }, (_, i) => `  echo step-${String(i + 1).padStart(2, "0")}`);
+        const screen = [
+          "  Would you like to run the following command?",
+          "",
+          "  $ set -e",
+          ...bodyLines,
+          "",
+          "› 1. Yes, proceed (y)",
+          "  2. No (esc)",
+          "  Press enter to confirm or esc to cancel",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Codex", "codex");
+        expect(parsed.truncated).toBe(false);
+        expect(parsed.truncationReason).toBeUndefined();
+        expect(parsed.detail).toEqual({
+          type: "shell",
+          command: ["set -e", ...bodyLines.map((l) => l.trim())].join("\n"),
+        });
+        expect(parsed.key).toContain("echo step-16");
+
+        const driver = createDeterministicTuiReplayDriver({
+          agent: "codex",
+          label: "Codex",
+          steps: [
+            { label: "complete-16-lines", screen, status: "blocked" },
+            { label: "after-enter", expectKeys: ["enter"], screen: CODEX_TRUST_ALLOW_SEQ.steps[1]!.screen, status: "idle" },
+          ],
+        });
+        const snap = await driver.snap();
+        expect(await driver.resolve(snap.pending[0]!.id, "allow")).toMatchObject({
+          type: "resolved",
+          outcome: { outcome: "approved", optionScope: "once" },
+        });
+        expect(driver.sentKeys).toEqual([["enter"]]);
+      });
+
+      it("flags card-level truncation (MAX_DIALOG_CHARS) on otherwise complete screens, warns the user, refuses Allow with zero keys, and keeps Deny working", async () => {
+        const longTail = `rm -rf /important && echo ${"x".repeat(1400)}`;
+        const cases: Array<{ name: string; harness: ApprovalHarnessId; label: string; screen: string }> = [
+          {
+            name: "claude complete screen > MAX_DIALOG_CHARS",
+            harness: "claude",
+            label: "Claude Code",
+            screen: [
+              "────────────────────────────────────────",
+              "Bash command",
+              `  ${longTail}`,
+              "Do you want to proceed?",
+              "❯ 1. Yes",
+              "  2. No",
+              "Esc to cancel",
+            ].join("\n"),
+          },
+          {
+            name: "codex complete screen > MAX_DIALOG_CHARS",
+            harness: "codex",
+            label: "Codex",
+            screen: [
+              "  Would you like to run the following command?",
+              `  $ ${longTail}`,
+              "› 1. Yes, proceed (y)",
+              "  2. No (esc)",
+            ].join("\n"),
+          },
+          {
+            name: "agy complete screen > MAX_DIALOG_CHARS",
+            harness: "agy",
+            label: "Antigravity",
+            screen: [
+              "Command",
+              "────────────────────────────────────────",
+              "Requesting permission for:",
+              `  ${longTail}`,
+              "Run this command?",
+              "> 1. Yes, run command",
+              "  2. No, cancel",
+            ].join("\n"),
+          },
+        ];
+
+        for (const tc of cases) {
+          const parsed = parseDialog(tc.screen, tc.label, tc.harness);
+          expect(parsed.truncated, tc.name).toBe(true);
+          expect(parsed.truncationReason, tc.name).toBe("card_truncated");
+          expect(computeAllowScope(parsed), tc.name).toBe("none");
+
+          const driver = createDeterministicTuiReplayDriver({
+            agent: tc.harness,
+            label: tc.label,
+            steps: [{ label: "card-truncated", screen: tc.screen, status: "blocked" }],
+          });
+          const snap = await driver.snap();
+          const card = snap.pending[0]!;
+          expect(card, tc.name).toMatchObject({
+            kind: "tool",
+            allowScope: "none",
+            truncated: true,
+            truncationReason: "card_truncated",
+          });
+
+          expect(await driver.resolve(card.id, "allow"), tc.name).toMatchObject({
+            type: "rejected",
+            code: "truncated_dialog",
+          });
+          expect(driver.sentKeys, tc.name).toEqual([]);
+
+          expect(await driver.resolve(card.id, "deny"), tc.name).toMatchObject({
+            type: "resolved",
+            outcome: { outcome: "denied" },
+          });
+          expect(driver.sentKeys, tc.name).toEqual([["esc"]]);
+        }
+      });
+
+      it("issues a fresh superseding card id when a cut-off dialog becomes fully visible or a complete dialog becomes truncated", async () => {
+        const cutOffScreen = [
+          " │ echo step-2",
+          "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+          " Do you want to proceed?",
+          " ❯ 1. Yes",
+          "   2. No",
+          " ↑ 1 more lines",
+          " Esc to cancel",
+        ].join("\n");
+        const fullScreen = [
+          "────────────────────────",
+          " Bash command",
+          "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+          " │ echo step-1",
+          " │ echo step-2",
+          "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+          " Do you want to proceed?",
+          " ❯ 1. Yes",
+          "   2. No",
+          " Esc to cancel",
+        ].join("\n");
+
+        const driver = createDeterministicTuiReplayDriver({
+          agent: "claude",
+          label: "Claude Code",
+          steps: [{ label: "initial-cutoff", screen: cutOffScreen, status: "blocked" }],
+        });
+        const [cutCard] = (await driver.snap()).pending;
+        expect(cutCard).toMatchObject({ kind: "tool", allowScope: "none", truncated: true, truncationReason: "screen_cutoff" });
+
+        // Terminal resized taller so full dialog is now visible -> new card id supersedes old cut-off card with allowScope: "once".
+        driver.setScreen(fullScreen);
+        const [fullCard] = (await driver.snap()).pending;
+        expect(fullCard!.id).not.toBe(cutCard!.id);
+        expect(fullCard).toMatchObject({ kind: "tool", allowScope: "once", supersedes: cutCard!.id });
+        if (fullCard?.kind === "tool") expect(fullCard.truncated).toBeUndefined();
+
+        // Stale click on old cut-off card id sends zero keys.
+        expect(await driver.resolve(cutCard!.id, "allow")).toMatchObject({ type: "rejected", code: "not_pending", superseded: true });
+        expect(driver.sentKeys).toEqual([]);
+
+        // Complete dialog transitioning to truncated (same key + scroll indicator) reissues a Deny-only truncated card.
+        const fullWithScrollIndicator = [...fullScreen.split("\n").slice(0, -1), " ↑ 1 more lines", " Esc to cancel"].join("\n");
+        driver.setScreen(fullWithScrollIndicator);
+        const [reTruncated] = (await driver.snap()).pending;
+        expect(reTruncated!.id).not.toBe(fullCard!.id);
+        expect(reTruncated).toMatchObject({
+          kind: "tool",
+          allowScope: "none",
+          truncated: true,
+          truncationReason: "screen_cutoff",
+          supersedes: fullCard!.id,
+        });
+        expect(await driver.resolve(reTruncated!.id, "allow")).toMatchObject({ type: "rejected", code: "truncated_dialog" });
+        expect(driver.sentKeys).toEqual([]);
+
+        // Back to full screen -> new complete card allows cleanly.
+        driver.setScreen(fullScreen);
+        const [restoredFull] = (await driver.snap()).pending;
+        expect(restoredFull!.id).not.toBe(reTruncated!.id);
+        expect(restoredFull).toMatchObject({ kind: "tool", allowScope: "once", supersedes: reTruncated!.id });
+        expect(await driver.resolve(restoredFull!.id, "allow")).toMatchObject({
+          type: "resolved",
+          outcome: { outcome: "approved", optionScope: "once" },
+        });
+        expect(driver.sentKeys).toEqual([["enter"]]);
+      });
+
+      it("does not falsely mark complete unframed below-body dialogs as cut off when scrollback has collapsed output or non-command questions", async () => {
+        const cases: Array<{ name: string; harness: ApprovalHarnessId; label: string; screen: string; expectedDetailSubstr: string }> = [
+          {
+            name: "codex command dialog with prior collapsed scrollback `… +40 lines` above",
+            harness: "codex",
+            label: "Codex",
+            screen: [
+              "• Ran git log",
+              "  … +40 lines",
+              "",
+              "  Would you like to run the following command?",
+              "",
+              "  $ cargo test",
+              "",
+              "› 1. Yes, proceed (y)",
+              "  2. No (esc)",
+              "  Press enter to confirm or esc to cancel",
+            ].join("\n"),
+            expectedDetailSubstr: "cargo test",
+          },
+          {
+            name: "codex unframed non-command below-body dialog (`make the following edits?`) with scrollback above",
+            harness: "codex",
+            label: "Codex",
+            screen: [
+              "• Read src/app.ts",
+              "  … +18 lines",
+              "",
+              "  Would you like to make the following edits?",
+              "  src/app.ts (+2 -1)",
+              "  - const a = 1;",
+              "  + const a = 2;",
+              "",
+              "› 1. Yes, proceed (y)",
+              "  2. No (esc)",
+              "  Press enter to confirm or esc to cancel",
+            ].join("\n"),
+            expectedDetailSubstr: "src/app.ts (+2 -1)",
+          },
+          {
+            name: "codex unframed non-command below-body dialog (`apply these changes?`) with scrollback above",
+            harness: "codex",
+            label: "Codex",
+            screen: [
+              "• Checked diff",
+              "",
+              "  Would you like to apply these changes?",
+              "  README.md (+3 -0)",
+              "",
+              "› 1. Yes, proceed (y)",
+              "  2. No (esc)",
+              "  Press enter to confirm or esc to cancel",
+            ].join("\n"),
+            expectedDetailSubstr: "README.md (+3 -0)",
+          },
+        ];
+
+        for (const tc of cases) {
+          const parsed = parseDialog(tc.screen, tc.label, tc.harness);
+          expect(parsed.truncated, tc.name).toBe(false);
+          expect(parsed.truncationReason, tc.name).toBeUndefined();
+          expect(parsed.preview, tc.name).not.toContain("… +40 lines");
+          expect(parsed.preview, tc.name).not.toContain("• Ran git log");
+          expect(parsed.preview, tc.name).not.toContain("• Read src/app.ts");
+          expect(parsed.preview, tc.name).not.toContain("• Checked diff");
+          expect(parsed.contextPreview, tc.name).toContain(tc.expectedDetailSubstr);
+
+          const driver = createDeterministicTuiReplayDriver({
+            agent: tc.harness,
+            label: tc.label,
+            steps: [
+              { label: "complete", screen: tc.screen, status: "blocked" },
+              { label: "after-enter", expectKeys: ["enter"], screen: CODEX_TRUST_ALLOW_SEQ.steps[1]!.screen, status: "idle" },
+            ],
+          });
+          const [card] = (await driver.snap()).pending;
+          expect(card?.kind === "tool" && card.truncated, tc.name).toBeUndefined();
+          expect(await driver.resolve(card!.id, "allow"), tc.name).toMatchObject({
+            type: "resolved",
+            outcome: { outcome: "approved", optionScope: "once" },
+          });
+          expect(driver.sentKeys, tc.name).toEqual([["enter"]]);
+        }
+      });
+
+      it("recovers visible diff lines above an unmatched closing box border so consecutive cut-off Edit boxes keep distinct keys and card previews", async () => {
+        const box1 = [
+          "│  50 - const first = true;        │",
+          "│  51 + const first = false;       │",
+          "╰──────────────────────────────────╯",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+        const box2 = [
+          "│  90 - const second = 1;          │",
+          "│  91 + const second = 2;          │",
+          "╰──────────────────────────────────╯",
+          "Do you want to proceed?",
+          "❯ 1. Yes",
+          "  2. No",
+        ].join("\n");
+
+        const p1 = parseDialog(box1, "Claude Code", "claude");
+        const p2 = parseDialog(box2, "Claude Code", "claude");
+        expect(p1.truncated).toBe(true);
+        expect(p1.truncationReason).toBe("screen_cutoff");
+        expect(p1.contextPreview).toContain("const first = false;");
+        expect(p1.key).toContain("const first = false;");
+        expect(p2.truncated).toBe(true);
+        expect(p2.truncationReason).toBe("screen_cutoff");
+        expect(p2.contextPreview).toContain("const second = 2;");
+        expect(p2.key).not.toBe(p1.key);
+
+        const driver = createDeterministicTuiReplayDriver({
+          agent: "claude",
+          label: "Claude Code",
+          steps: [{ label: "box1", screen: box1, status: "blocked" }],
+        });
+        const [card1] = (await driver.snap()).pending;
+        expect(card1?.kind === "tool" && card1.reason).toContain("const first = false;");
+        expect(await driver.resolve(card1!.id, "allow")).toMatchObject({ type: "rejected", code: "truncated_dialog" });
+        expect(driver.sentKeys).toEqual([]);
+        expect(await driver.resolve(card1!.id, "deny")).toMatchObject({ type: "resolved", outcome: { outcome: "denied" } });
+        expect(driver.sentKeys).toEqual([["esc"]]);
+
+        // Second consecutive cut-off Edit box must NOT be suppressed by lastResolvedKey from box1.
+        driver.setScreen(box2);
+        const [card2] = (await driver.snap(1)).pending;
+        expect(card2).toBeDefined();
+        expect(card2!.id).not.toBe(card1!.id);
+        expect(card2?.kind === "tool" && card2.reason).toContain("const second = 2;");
+      });
+
+      it("detects lower scroll-overflow indicators even when a footer line precedes them without a closing outer border", async () => {
+        const screen = [
+          "  Would you like to run the following command?",
+          "  $ echo hello",
+          "› 1. Yes, proceed (y)",
+          "  2. No (esc)",
+          "  Press enter to confirm or esc to cancel",
+          "  ↓ 12 more lines",
+        ].join("\n");
+
+        const parsed = parseDialog(screen, "Codex", "codex");
+        expect(parsed.truncated).toBe(true);
+        expect(parsed.truncationReason).toBe("screen_cutoff");
+
+        const driver = createDeterministicTuiReplayDriver({
+          agent: "codex",
+          label: "Codex",
+          steps: [{ label: "footer-before-scroll", screen, status: "blocked" }],
+        });
+        const [card] = (await driver.snap()).pending;
+        expect(await driver.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "truncated_dialog" });
+        expect(driver.sentKeys).toEqual([]);
+        expect(await driver.resolve(card!.id, "deny")).toMatchObject({ type: "resolved", outcome: { outcome: "denied" } });
+        expect(driver.sentKeys).toEqual([["esc"]]);
+      });
+    });
   });
 
   it("formats backend-aware attach command in fallback blocked notice for herdr-core and tmux panes", async () => {

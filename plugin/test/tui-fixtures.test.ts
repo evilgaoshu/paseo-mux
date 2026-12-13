@@ -22,7 +22,7 @@ import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/gu
 import { stripAnsi } from "../server/backend/shell-quote.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
 import { parseInputBox, verifyPastedInput } from "../server/harness/prompt-guards.js";
-import { createTuiApprovalSupport, parseDialog } from "../server/harness/tui-approvals.js";
+import { computeAllowScope, createTuiApprovalSupport, parseDialog } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { detectTmuxScreenStatus } from "../server/tmux/detect.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -404,6 +404,97 @@ describe("real captured TUI screen fixtures", () => {
       expect(fixture!.meta.expectedDialog).toBe(true);
       return fixture!;
     };
+
+    it("refuses Allow (truncated_dialog, zero keys) on real captured cut-off 81-line Claude Bash approval while keeping Deny (Esc) working", async () => {
+      const fixture = items.find((item) => item.meta.agent === "claude" && item.meta.scenario === "approval-bash-cutoff");
+      expect(fixture).toBeDefined();
+      expect(fixture!.meta.captureMode).toBe("safe");
+      expect(fixture!.meta.expectedStatus).toBe("blocked");
+      expect(fixture!.meta.expectedDialog).toBe(true);
+      const { screen } = fixture!;
+
+      expect(detectTmuxScreenStatus("claude", screen)).toBe("blocked");
+      expect(parseInputBox("claude", screen).kind).toBe("unknown");
+
+      const parsed = parseDialog(screen, "Claude Code", "claude");
+      expect(parsed.title).toBe("Claude Code: Do you want to proceed?");
+      expect(parsed.key).not.toBeNull();
+      expect(parsed.highlighted).toBe("Yes");
+      expect(parsed.truncated).toBe(true);
+      expect(parsed.truncationReason).toBe("screen_cutoff");
+      expect(computeAllowScope(parsed)).toBe("none");
+      // Scroll indicator `↑ 55 more lines` must not pollute option 4's label.
+      expect(parsed.options.map((opt) => [opt.index, opt.scope, opt.label])).toEqual([
+        [1, "once", "Yes"],
+        [
+          2,
+          "persistent",
+          "Yes, and don't ask again for echo line-000, echo line-001, echo line-002, echo line-003, and echo line-004 commands in /tmp/pmx-workspace",
+        ],
+        [3, "persistent", "Yes, and switch to auto mode · auto mode handles these prompts for you"],
+        [4, "deny", "No"],
+      ]);
+
+      // Snapshot emits immediately with allowScope: "none", truncated metadata, and `(incomplete)` detail label.
+      const h = makeApprovalHarness(screen, "claude");
+      const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+      expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
+      const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(pending).toMatchObject({
+        kind: "tool",
+        title: "Claude Code: Do you want to proceed?",
+        allowScope: "none",
+        truncated: true,
+        truncationReason: "screen_cutoff",
+        detail: { type: "plain_text", label: "Approval details (incomplete)" },
+      });
+      if (pending?.kind === "tool") {
+        expect(pending.reason).toContain("rm -rf build-tail");
+      }
+
+      // Allow MUST refuse with zero keys sent.
+      const allowRes = await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx);
+      expect(allowRes).toMatchObject({ type: "rejected", code: "truncated_dialog" });
+      expect(h.sentKeys).toEqual([]);
+
+      // Deny (Esc) MUST still work on the same card.
+      const denyRes = await h.support.resolveApproval!(h.target, pending!.id, { type: "deny" }, h.signal, h.ctx);
+      expect(denyRes).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "denied", optionLabel: "No", optionScope: "deny" },
+      });
+      expect(h.sentKeys).toEqual([["esc"]]);
+
+      // Primary criterion check: stripping `↑ 55 more lines` MUST still detect the missing top boundary and refuse Allow!
+      const withoutScrollHint = screen.replace(/^\s*↑\s*\d+\s+more lines\s*\n/m, "");
+      expect(withoutScrollHint).not.toBe(screen);
+      const parsedNoHint = parseDialog(withoutScrollHint, "Claude Code", "claude");
+      expect(parsedNoHint.truncated).toBe(true);
+      expect(parsedNoHint.truncationReason).toBe("screen_cutoff");
+      const h2 = makeApprovalHarness(withoutScrollHint, "claude");
+      const snap2 = await h2.support.snapshotApprovals!(h2.target, null, h2.signal, h2.ctx);
+      const pending2 = snap2 !== "unsupported" ? snap2.pending[0]! : null;
+      expect(await h2.support.resolveApproval!(h2.target, pending2!.id, { type: "allow" }, h2.signal, h2.ctx)).toMatchObject({
+        type: "rejected",
+        code: "truncated_dialog",
+      });
+      expect(h2.sentKeys).toEqual([]);
+
+      // All normal checked-in approval/trust fixtures remain non-truncated so Allow still works.
+      for (const [agent, scenario] of [
+        ["claude", "trust-prompt"],
+        ["claude", "approval-bash"],
+        ["claude", "approval-write"],
+        ["codex", "trust-prompt"],
+        ["codex", "approval-command"],
+        ["pi", "trust-prompt"],
+        ["agy", "trust-prompt"],
+      ] as const) {
+        const normal = items.find((item) => item.meta.agent === agent && item.meta.scenario === scenario);
+        expect(normal, `${agent}/${scenario}`).toBeDefined();
+        expect(parseDialog(normal!.screen, HARNESS_LABELS[agent], agent).truncated, `${agent}/${scenario}`).toBe(false);
+      }
+    });
 
     it("parses the real Claude Code Bash approval (4 options: once / always-allow / switch to auto mode / no)", async () => {
       const { screen, meta } = find("claude", "approval-bash");
@@ -1002,12 +1093,20 @@ describe("capture-tui-fixtures script helpers", () => {
     expect(withPrompts.some((spec) => spec.captureMode === "prompts")).toBe(true);
     expect(withPrompts.length).toBeGreaterThan(safeSpecs.length);
 
-    // Approval captures run in isolated config dirs (host auth is passed in, never the host config) and expect a dialog.
-    const approvals = withPrompts.filter((spec) => spec.scenario.startsWith("approval-"));
-    expect(approvals.map((spec) => `${spec.agent}/${spec.scenario}`)).toEqual(
+    // Safe-mode zero-token cut-off approval capture uses a local loopback fake API (never real LLM calls).
+    expect(safeSpecs.find((spec) => spec.agent === "claude" && spec.scenario === "approval-bash-cutoff")).toMatchObject({
+      captureMode: "safe",
+      isolatedConfig: true,
+      expectedStatus: "blocked",
+      expectedDialog: true,
+    });
+
+    // Opt-in LLM approval captures run in isolated config dirs (host auth is passed in, never the host config) and expect a dialog.
+    const promptApprovals = withPrompts.filter((spec) => spec.captureMode === "prompts" && spec.scenario.startsWith("approval-"));
+    expect(promptApprovals.map((spec) => `${spec.agent}/${spec.scenario}`)).toEqual(
       expect.arrayContaining(["claude/approval-bash", "claude/approval-write", "codex/approval-command"]),
     );
-    for (const spec of approvals.filter((s) => s.agent === "claude" || s.agent === "codex")) {
+    for (const spec of promptApprovals.filter((s) => s.agent === "claude" || s.agent === "codex")) {
       expect(spec, spec.scenario).toMatchObject({ captureMode: "prompts", isolatedConfig: true, expectedStatus: "blocked", expectedDialog: true });
       expect(typeof spec.interact).toBe("function");
     }

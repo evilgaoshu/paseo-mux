@@ -12,6 +12,7 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs` on `darwin` using `
 | --- | --- | --- | --- | --- | --- |
 | `claude` | `2.1.332 (Claude Code)` | `trust-prompt` | `blocked` | Workspace trust (`❯ No, exit`, `Yes, I trust this folder`) | Isolated `CLAUDE_CONFIG_DIR` + dummy key |
 | `claude` | `2.1.332 (Claude Code)` | `idle` | `idle` | — | Isolated `CLAUDE_CONFIG_DIR` + pre-trusted temp cwd |
+| `claude` | `2.1.332 (Claude Code)` | `approval-bash-cutoff` | `blocked` | Cut-off 81-line Bash approval (`│ echo line-050 …`, `↑ 55 more lines`, `Do you want to proceed?`, `❯ 1. Yes`, …, `4. No`) — top boundary scrolled off `120x40` screen; Allow refused (`truncated_dialog`) with zero keys, Deny (`Esc`) allowed | Isolated `CLAUDE_CONFIG_DIR` + local loopback fake Anthropic Messages API (`127.0.0.1:0`, zero tokens) + placeholder key; dismissed with `Esc` |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
 | `pi` | `1.8.0` | `trust-prompt` | `blocked` | Workspace trust (`→ Trust`, `Trust parent folder`, `Trust (this session only)`, `Do not trust`, …) | Isolated `--agent-dir` + `.pi/settings.json` |
