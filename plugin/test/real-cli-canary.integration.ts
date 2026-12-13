@@ -57,6 +57,7 @@ const hasCodex = hasBinary("codex", ["--version"]);
 const hasPi = hasBinary("pi", ["--version"]);
 const hasAgy = hasBinary("agy", ["--version"]);
 const required = process.env.PASEO_MUX_E2E_REQUIRED === "1";
+const skipTextDiff = process.env.PASEO_MUX_REAL_CLI_SKIP_TEXT_DIFF === "1";
 const runnable = hasPaseo && hasTmux;
 
 if (!runnable && required) {
@@ -504,7 +505,14 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
         terminalId = live.terminalId;
         expect(live.status).toBe("idle");
 
-        const screen = await captureTmuxPane(terminalId);
+        const screen = await waitFor(
+          "Codex prompt glyph render",
+          async () => {
+            const captured = await captureTmuxPane(terminalId);
+            return /^›/m.test(captured) ? captured : undefined;
+          },
+          15_000,
+        );
         expect(screen).toMatch(/^›/m);
 
         // Zero-token control plane: cancelAgent (Esc) succeeds without calling any model.
@@ -601,7 +609,14 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
         expect(live.kind).toBe("agy");
         expect(live.provider).toBe("mux-agy");
 
-        const screen = await captureTmuxPane(terminalId);
+        const screen = await waitFor(
+          "Antigravity startup screen render",
+          async () => {
+            const captured = await captureTmuxPane(terminalId);
+            return /Select login method|Antigravity/i.test(captured) ? captured : undefined;
+          },
+          15_000,
+        );
         expect(screen).toMatch(/Select login method|Antigravity/i);
 
         // Zero-token interrupt succeeds cleanly.
@@ -616,7 +631,9 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
     90_000,
   );
 
-  it("TUI fixture drift check: capture-tui-fixtures.mjs --diff passes on checked-in fixtures and exits non-zero with diff on simulated drift", async () => {
+  it.skipIf(skipTextDiff)(
+    "TUI fixture drift check: capture-tui-fixtures.mjs --diff passes on checked-in fixtures and exits non-zero with diff on simulated drift",
+    async () => {
     const installedAgents = [
       ...(hasClaude ? ["claude"] : []),
       ...(hasCodex ? ["codex"] : []),

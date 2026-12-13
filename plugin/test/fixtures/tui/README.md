@@ -141,6 +141,26 @@ npm run test:e2e:real-cli
   5. **Drift check**: runs `capture-tui-fixtures.mjs --diff` against checked-in fixtures (must exit `0`) and against a perturbed fixture copy (must exit `1` with unified diff).
 - **Drift troubleshooting**: if `capture-tui-fixtures.mjs --diff` exits non-zero, inspect the printed unified diff to check whether an upstream CLI changed its prompt wording, cursor glyph, or layout; update parser logic in `plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` (or `plugin/server/tmux/detect.ts`) if needed, then refresh fixtures with `node scripts/capture-tui-fixtures.mjs --scenarios <name>` and re-run `npm test && npm run test:tmux-smoke && npm run test:e2e:real-cli`.
 
+## Nightly Real-CLI TUI Drift Check (CI)
+
+`.github/workflows/ci-nightly-compat.yml` runs an independent, non-blocking `real-cli` job (`ubuntu-latest`, `permissions: contents: read`, zero secrets, zero LLM calls) that installs the latest `claude`, `codex`, `pi`, and `agy` CLIs and evaluates fresh captures with `plugin/scripts/nightly-real-cli-check.mjs`:
+
+- **What is tested nightly**:
+  - `test:e2e:real-cli` canary checks (`PASEO_MUX_REAL_CLI_SKIP_TEXT_DIFF=1`, `PASEO_MUX_E2E_REQUIRED=1`) against an isolated `paseo` daemon and isolated `tmux` server.
+  - Safe-mode, self-contained (`--isolated-only`) static fixtures, interactive sequences, and ANSI prompt-guard screens for `claude`, `codex`, `pi`, and pre-login `agy` (`login-prompt`), evaluated directly by the plugin's real parsers (`detectTmuxScreenStatus`, `parseDialog`, `createTuiApprovalSupport`, `parseInputBox`, `verifyPastedInput`).
+  - Redacted fresh screens are uploaded as the `real-cli-captured-screens` workflow artifact (`retention-days: 14`), and results reconcile into the same single rolling tracking issue managed by `.github/scripts/nightly-compat-issue.mjs`.
+- **What is NOT tested nightly**:
+  - `agy` workspace-trust and ANSI composer scenarios that require a real logged-in Antigravity profile.
+  - Mid-turn `working` screens and live tool-approval dialogs (`--include-prompts`), which require real model turns and API credentials.
+- **How results are classified**:
+  - `PASS`: canary passed and every plugin parser check recognized the freshly captured screens — even if upstream wording or layout changed (`Text Diffs` are reported as informational only and never fail the check).
+  - `FAIL`: a canary assertion failed or a plugin parser could not recognize a captured screen / approval transition (UI compatibility regression).
+  - `UNTESTED`: a CLI failed to install, was missing, failed to launch/capture, or `real-cli-report.json` was missing. `UNTESTED` fails closed (opens/updates the tracking issue) so silent coverage loss is visible, and is explicitly labeled as **not tested — not UI drift**.
+- **Handling a nightly failure**:
+  1. Download the `real-cli-captured-screens` artifact from the failing workflow run and inspect the failing scenario/canary message in the tracking issue.
+  2. Distinguish a real upstream TUI change from an `UNTESTED` install/capture issue.
+  3. If an upstream CLI changed its UI, update the relevant parser (`plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` or `plugin/server/tmux/detect.ts`) without weakening safety invariants, then manually re-capture and review the updated checked-in fixtures before committing.
+
 ## Privacy & Redaction
 
 `plugin/scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname (unless it is just an agent/product name such as `claude`), email addresses, API key/token patterns, and (for prompt captures) every credential string passed to the agent before writing any fixture — evaluating redactions over visible text mapped back onto raw ANSI output so tokens adjacent to or split across escape sequences are scrubbed without corrupting SGR codes. The isolated tmux server starts with `-f /dev/null`, so the user's `tmux.conf` never applies, and the host agent's own `CLAUDE*` / `CODEX_*` environment is not inherited. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures (both raw and ANSI-stripped) contain no personal paths, emails, or secret patterns.

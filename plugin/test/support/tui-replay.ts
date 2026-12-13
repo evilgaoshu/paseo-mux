@@ -91,20 +91,28 @@ export interface LoadedRecordedSequence {
   steps: LoadedRecordedSequenceStep[];
 }
 
-export function loadStaticTuiFixture(agent: ApprovalHarnessId, scenario: string): { meta: StaticFixtureMeta; screen: string } {
-  const metaPath = path.join(TUI_FIXTURES_DIR, agent, `${scenario}.meta.json`);
-  const screenPath = path.join(TUI_FIXTURES_DIR, agent, `${scenario}.screen.txt`);
+export function loadStaticTuiFixture(
+  agent: ApprovalHarnessId,
+  scenario: string,
+  fixturesDir: string = TUI_FIXTURES_DIR,
+): { meta: StaticFixtureMeta; screen: string } {
+  const metaPath = path.join(fixturesDir, agent, `${scenario}.meta.json`);
+  const screenPath = path.join(fixturesDir, agent, `${scenario}.screen.txt`);
   const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as StaticFixtureMeta;
   const screen = fs.readFileSync(screenPath, "utf8");
   return { meta, screen };
 }
 
-export function loadRecordedTuiSequence(agent: ApprovalHarnessId, scenario: string): LoadedRecordedSequence {
-  const metaPath = path.join(TUI_FIXTURES_DIR, agent, `${scenario}.meta.json`);
+export function loadRecordedTuiSequence(
+  agent: ApprovalHarnessId,
+  scenario: string,
+  fixturesDir: string = TUI_FIXTURES_DIR,
+): LoadedRecordedSequence {
+  const metaPath = path.join(fixturesDir, agent, `${scenario}.meta.json`);
   const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as RecordedSequenceMeta;
   const steps: LoadedRecordedSequenceStep[] = meta.steps.map((step) => ({
     ...step,
-    screen: fs.readFileSync(path.join(TUI_FIXTURES_DIR, step.screenFile), "utf8"),
+    screen: fs.readFileSync(path.join(fixturesDir, step.screenFile), "utf8"),
   }));
   return { meta, steps };
 }

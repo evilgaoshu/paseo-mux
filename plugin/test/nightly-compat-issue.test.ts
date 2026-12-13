@@ -4,14 +4,21 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  EXPECTED_REAL_CLI_AGENTS,
   EXPECTED_SUITES,
   findTrackingIssue,
   formatIssueBody,
+  formatRecoveryComment,
   ISSUE_MARKER,
   ISSUE_TITLE,
+  isRealCliReportPassing,
   isReportPassing,
   loadMatrixReports,
+  loadRealCliReport,
   type MatrixCompatReport,
+  normalizeRealCliReport,
+  type RealCliAgentReport,
+  type RealCliNightlyReport,
   reconcileCompatIssue,
 } from "../../.github/scripts/nightly-compat-issue.mjs";
 
@@ -45,6 +52,64 @@ function makeFailingReport(
       ...(overrides.steps ?? {}),
     },
     ok: false,
+    ...overrides,
+  };
+}
+
+function makePassingRealCliAgent(
+  agent: string,
+  version: string,
+  overrides: Partial<RealCliAgentReport> = {},
+): RealCliAgentReport {
+  const scenarios = overrides.scenarios ?? [
+    {
+      scenario: "trust-prompt",
+      kind: "static",
+      status: "pass",
+      failures: [],
+    },
+    {
+      scenario: "idle",
+      kind: "static",
+      status: "pass",
+      failures: [],
+    },
+  ];
+  return {
+    agent,
+    version,
+    installStatus: "installed",
+    status: "pass",
+    canary: { status: "pass" },
+    scenarios,
+    summary: {
+      passed: scenarios.filter((s) => s.status === "pass").length,
+      failed: scenarios.filter((s) => s.status === "fail").length,
+      untested: scenarios.filter((s) => s.status === "untested").length,
+      textDriftCount: scenarios.filter((s) => s.textDrift?.changed === true).length,
+    },
+    ...overrides,
+  };
+}
+
+function makePassingRealCliReport(overrides: Partial<RealCliNightlyReport> = {}): RealCliNightlyReport {
+  return {
+    schemaVersion: 1,
+    generatedAt: "2026-12-13T04:30:00.000Z",
+    platform: "linux",
+    nodeVersion: "v24.11.0",
+    tmuxVersion: "tmux 3.4",
+    paseoVersion: "0.22.2",
+    artifactName: "real-cli-captured-screens",
+    isolatedOnly: true,
+    pluginLogs: { status: "pass" },
+    agents: [
+      makePassingRealCliAgent("claude", "2.1.350 (Claude Code)"),
+      makePassingRealCliAgent("codex", "codex-cli 0.180.0"),
+      makePassingRealCliAgent("pi", "1.10.0"),
+      makePassingRealCliAgent("agy", "1.6.0"),
+    ],
+    ok: true,
     ...overrides,
   };
 }
@@ -431,5 +496,415 @@ describe("nightly-compat-issue", () => {
         new RegExp(`(?:"${suite}"|${suite})\\s*:`),
       );
     }
+  });
+
+  it("treats real-CLI report with informational text diffs only as passing (noop when no issue, closes existing with CLI versions)", async () => {
+    const realCliReport = makePassingRealCliReport({
+      agents: [
+        makePassingRealCliAgent("claude", "2.1.351 (Claude Code)", {
+          scenarios: [
+            {
+              scenario: "trust-prompt",
+              kind: "static",
+              status: "pass",
+              failures: [],
+              textDrift: {
+                changed: true,
+                changedLines: 2,
+                summary: "- old banner\n+ new banner",
+              },
+            },
+          ],
+          summary: { passed: 1, failed: 0, untested: 0, textDriftCount: 1 },
+        }),
+        makePassingRealCliAgent("codex", "codex-cli 0.181.0"),
+        makePassingRealCliAgent("pi", "1.10.1"),
+        makePassingRealCliAgent("agy", "1.6.1"),
+      ],
+    });
+
+    expect(isRealCliReportPassing(realCliReport)).toBe(true);
+
+    const matrixReports = [
+      makePassingReport("24", "v24.11.0", "0.22.2"),
+      makePassingReport("26", "v26.15.0", "0.22.2"),
+    ];
+
+    // No open issue -> noop (never opens an issue on informational text diffs).
+    const noopMock = createMockFetch((call) => {
+      if (call.method === "GET") return { body: [] };
+      throw new Error(`Unexpected call: ${call.method} ${call.url}`);
+    });
+    const noopResult = await reconcileCompatIssue({
+      owner: "evilgaoshu",
+      repo: "paseo-mux",
+      token: "test-token",
+      reports: matrixReports,
+      realCliReport,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3001",
+      runId: "3001",
+      sha: "1111222233334444",
+      timestamp: "2026-12-16T04:23:00.000Z",
+      fetchImpl: noopMock.fetchImpl,
+    });
+    expect(noopResult).toEqual({ action: "noop", issueNumber: null, allPassed: true });
+    expect(noopMock.calls).toHaveLength(1);
+
+    // Existing open issue -> closes with CLI versions + tmux version in recovery comment.
+    const closeMock = createMockFetch((call) => {
+      if (call.method === "GET") {
+        return { body: [{ number: 77, title: ISSUE_TITLE, body: `${ISSUE_MARKER}\nold` }] };
+      }
+      if (call.method === "POST" && call.url.endsWith("/issues/77/comments")) {
+        return { status: 201, body: { id: 900 } };
+      }
+      if (call.method === "PATCH" && call.url.endsWith("/issues/77")) {
+        return { body: { number: 77, state: "closed" } };
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.url}`);
+    });
+    const closeResult = await reconcileCompatIssue({
+      owner: "evilgaoshu",
+      repo: "paseo-mux",
+      token: "test-token",
+      reports: matrixReports,
+      realCliReport,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3002",
+      runId: "3002",
+      sha: "1111222233334444",
+      timestamp: "2026-12-16T04:23:00.000Z",
+      fetchImpl: closeMock.fetchImpl,
+    });
+    expect(closeResult).toEqual({ action: "closed", issueNumber: 77, allPassed: true });
+    const commentPayload = closeMock.calls[1]!.body as { body: string };
+    expect(commentPayload.body).toContain("tmux 3.4");
+    expect(commentPayload.body).toContain("2.1.351 (Claude Code)");
+    expect(commentPayload.body).toContain("codex-cli 0.181.0");
+    expect(commentPayload.body).toContain("1.10.1");
+    expect(commentPayload.body).toContain("1.6.1");
+    expect(commentPayload.body).toContain("1 informational text diff(s)");
+
+    // formatRecoveryComment without realCliReport stays backwards compatible.
+    const legacyComment = formatRecoveryComment({
+      reports: matrixReports,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3002",
+      timestamp: "2026-12-16T04:23:00.000Z",
+    });
+    expect(legacyComment).not.toContain("Real Agent CLIs");
+  });
+
+  it("opens one tracking issue on real-CLI parser failure and updates it in-place on repeat failure", async () => {
+    const failingRealCli = makePassingRealCliReport({
+      ok: false,
+      agents: [
+        makePassingRealCliAgent("claude", "2.2.0 (Claude Code)", {
+          status: "fail",
+          scenarios: [
+            {
+              scenario: "trust-prompt",
+              kind: "static",
+              status: "fail",
+              failures: ["parseDialog returned null on trust prompt"],
+            },
+          ],
+          summary: { passed: 0, failed: 1, untested: 0, textDriftCount: 0 },
+        }),
+        makePassingRealCliAgent("codex", "codex-cli 0.180.0"),
+        makePassingRealCliAgent("pi", "1.10.0"),
+        makePassingRealCliAgent("agy", "1.6.0"),
+      ],
+    });
+    expect(isRealCliReportPassing(failingRealCli)).toBe(false);
+
+    const matrixReports = [
+      makePassingReport("24", "v24.11.0", "0.22.2"),
+      makePassingReport("26", "v26.15.0", "0.22.2"),
+    ];
+
+    // First failure -> creates single tracking issue.
+    const createMock = createMockFetch((call) => {
+      if (call.method === "GET") return { body: [] };
+      if (call.method === "POST" && call.url.endsWith("/issues")) {
+        return { status: 201, body: { number: 601, title: ISSUE_TITLE } };
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.url}`);
+    });
+    const createRes = await reconcileCompatIssue({
+      owner: "evilgaoshu",
+      repo: "paseo-mux",
+      token: "test-token",
+      reports: matrixReports,
+      realCliReport: failingRealCli,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3010",
+      runId: "3010",
+      sha: "aaaa1111bbbb2222",
+      timestamp: "2026-12-17T04:23:00.000Z",
+      fetchImpl: createMock.fetchImpl,
+    });
+    expect(createRes).toEqual({ action: "created", issueNumber: 601, allPassed: false });
+    const createdBody = (createMock.calls[1]!.body as { body: string }).body;
+    expect(createdBody).toContain(ISSUE_MARKER);
+    expect(createdBody).toContain("### Real Agent CLI TUI Drift Check");
+    expect(createdBody).toContain("real-cli-captured-screens");
+    expect(createdBody).toContain("2.2.0 (Claude Code)");
+    expect(createdBody).toContain("#### Parser / Canary Failures");
+    expect(createdBody).toContain("`trust-prompt` (static): parseDialog returned null on trust prompt");
+    expect(createdBody).toContain("None (all Node / `@getpaseo/cli` matrix legs passed).");
+    expect(createdBody).not.toContain("Unknown failure (no passing matrix reports found)");
+
+    // Second failure -> updates #601 in-place without duplicating.
+    const updateMock = createMockFetch((call) => {
+      if (call.method === "GET") {
+        return { body: [{ number: 601, title: ISSUE_TITLE, body: createdBody }] };
+      }
+      if (call.method === "PATCH" && call.url.endsWith("/issues/601")) {
+        return { body: { number: 601, title: ISSUE_TITLE } };
+      }
+      throw new Error(`Unexpected call: ${call.method} ${call.url}`);
+    });
+    const updateRes = await reconcileCompatIssue({
+      owner: "evilgaoshu",
+      repo: "paseo-mux",
+      token: "test-token",
+      reports: matrixReports,
+      realCliReport: failingRealCli,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3011",
+      runId: "3011",
+      sha: "cccc3333dddd4444",
+      timestamp: "2026-12-18T04:23:00.000Z",
+      fetchImpl: updateMock.fetchImpl,
+    });
+    expect(updateRes).toEqual({ action: "updated", issueNumber: 601, allPassed: false });
+    expect(updateMock.calls).toHaveLength(2);
+    expect(updateMock.calls[1]!.method).toBe("PATCH");
+
+    // Failed or untested pluginLogs also fail closed.
+    const failedLogs = makePassingRealCliReport({
+      pluginLogs: { status: "fail", message: "Uncaught TypeError in plugin log" },
+    });
+    expect(isRealCliReportPassing(failedLogs)).toBe(false);
+    const untestedLogs = makePassingRealCliReport({
+      pluginLogs: { status: "untested", message: "Daemon did not start" },
+    });
+    expect(isRealCliReportPassing(untestedLogs)).toBe(false);
+  });
+
+  it("fails closed on untested agents, missing report JSON, malformed JSON, and omitted expected agents — labeled UNTESTED (not UI drift)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nightly-real-cli-test-"));
+    tempDirs.push(dir);
+
+    // 1. Missing report file -> synthetic fail-closed report with all expected agents UNTESTED.
+    const missingReport = await loadRealCliReport(join(dir, "does-not-exist.json"));
+    expect(missingReport.ok).toBe(false);
+    expect(missingReport.missing).toBe(true);
+    expect(isRealCliReportPassing(missingReport)).toBe(false);
+    expect(missingReport.agents.map((a) => a.agent)).toEqual([...EXPECTED_REAL_CLI_AGENTS]);
+    expect(missingReport.agents.every((a) => a.status === "untested")).toBe(true);
+
+    const missingBody = formatIssueBody({
+      reports: [makePassingReport("24", "v24.11.0"), makePassingReport("26", "v26.15.0")],
+      realCliReport: missingReport,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3020",
+      timestamp: "2026-12-19T04:23:00.000Z",
+    });
+    expect(missingBody).toContain("UNTESTED");
+    expect(missingBody).toContain("#### Untested (Not Captured / CLI Unavailable)");
+    expect(missingBody).toContain("**NOT** confirmed UI drift");
+    expect(missingBody).not.toContain("#### Parser / Canary Failures");
+
+    // 2. Malformed JSON -> fail-closed with parse error.
+    const malformedPath = join(dir, "malformed.json");
+    await writeFile(malformedPath, "{ invalid json", "utf8");
+    const malformedReport = await loadRealCliReport(malformedPath);
+    expect(malformedReport.ok).toBe(false);
+    expect(malformedReport.error).toContain("Failed to parse real-CLI report JSON");
+    expect(isRealCliReportPassing(malformedReport)).toBe(false);
+
+    // 3. Omitted expected agent (`agy`) -> synthesized as UNTESTED even if raw `ok: true`.
+    const partialPath = join(dir, "partial.json");
+    await writeFile(
+      partialPath,
+      JSON.stringify({
+        ...makePassingRealCliReport(),
+        agents: [
+          makePassingRealCliAgent("claude", "2.1.350"),
+          makePassingRealCliAgent("codex", "0.180.0"),
+          makePassingRealCliAgent("pi", "1.10.0"),
+        ],
+        ok: true,
+      }),
+      "utf8",
+    );
+    const partialReport = await loadRealCliReport(partialPath);
+    expect(partialReport.ok).toBe(false);
+    expect(isRealCliReportPassing(partialReport)).toBe(false);
+    const agyRow = partialReport.agents.find((a) => a.agent === "agy");
+    expect(agyRow?.status).toBe("untested");
+    expect(agyRow?.installError).toContain("omitted");
+
+    // 4. CLI install failed / scenario capture failed -> normalized as UNTESTED.
+    const installFailed = normalizeRealCliReport({
+      ...makePassingRealCliReport(),
+      agents: [
+        makePassingRealCliAgent("claude", "2.1.350"),
+        makePassingRealCliAgent("codex", "0.180.0", {
+          status: "untested",
+          scenarios: [
+            {
+              scenario: "trust-prompt",
+              kind: "static",
+              status: "untested",
+              failures: [],
+              untestedReason: "Capture timed out after 30s",
+            },
+          ],
+        }),
+        makePassingRealCliAgent("pi", "1.10.0"),
+        {
+          agent: "agy",
+          version: null,
+          installStatus: "install_failed",
+          installError: "curl: (22) 503 Service Unavailable",
+          status: "untested",
+          canary: { status: "untested", message: "CLI install failed" },
+          scenarios: [],
+          summary: { passed: 0, failed: 0, untested: 1, textDriftCount: 0 },
+        },
+      ],
+    });
+    expect(installFailed.ok).toBe(false);
+    expect(isRealCliReportPassing(installFailed)).toBe(false);
+    const untestedBody = formatIssueBody({
+      reports: [makePassingReport("24", "v24.11.0"), makePassingReport("26", "v26.15.0")],
+      realCliReport: installFailed,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3021",
+      timestamp: "2026-12-19T04:23:00.000Z",
+    });
+    expect(untestedBody).toContain("install failed");
+    expect(untestedBody).toContain("curl: (22) 503 Service Unavailable");
+    expect(untestedBody).toContain("Capture timed out after 30s");
+    expect(untestedBody).toContain("#### Untested (Not Captured / CLI Unavailable)");
+    expect(untestedBody).not.toContain("#### Parser / Canary Failures");
+  });
+
+  it("renders mixed multi-agent real-CLI results (pass+drift, fail, pass, untested) accurately and caps body size", () => {
+    const hugeDiff = Array.from({ length: 200 }, (_, i) => `+ line ${i} ${"x".repeat(400)}`).join("\n");
+    const mixedReport = makePassingRealCliReport({
+      ok: false,
+      agents: [
+        makePassingRealCliAgent("claude", "2.1.352 (Claude Code)", {
+          scenarios: [
+            {
+              scenario: "input-placeholder",
+              kind: "static",
+              status: "pass",
+              failures: [],
+              textDrift: {
+                changed: true,
+                changedLines: 3,
+                summary: "- Try \"fix tests\"\n+ Try \"review PR\"",
+              },
+            },
+            {
+              scenario: "input-slash-popup",
+              kind: "static",
+              status: "pass",
+              failures: [],
+              textDrift: {
+                changed: true,
+                changedLines: 200,
+                summary: hugeDiff,
+              },
+            },
+          ],
+          summary: { passed: 2, failed: 0, untested: 0, textDriftCount: 2 },
+        }),
+        makePassingRealCliAgent("codex", "codex-cli 0.190.0", {
+          status: "fail",
+          canary: { status: "fail", message: "Expected idle prompt within 15s" },
+          scenarios: [
+            {
+              scenario: "trust-prompt-allow",
+              kind: "sequence",
+              status: "fail",
+              failures: ["Expected final status idle, got blocked"],
+            },
+          ],
+          summary: { passed: 0, failed: 1, untested: 0, textDriftCount: 0 },
+        }),
+        makePassingRealCliAgent("pi", "1.10.2"),
+        {
+          agent: "agy",
+          version: null,
+          installStatus: "install_failed",
+          installError: "Installer download timed out",
+          status: "untested",
+          canary: { status: "untested", message: "CLI unavailable" },
+          scenarios: [],
+          summary: { passed: 0, failed: 0, untested: 1, textDriftCount: 0 },
+        },
+      ],
+    });
+
+    const body = formatIssueBody({
+      reports: [makePassingReport("24", "v24.11.0"), makePassingReport("26", "v26.15.0")],
+      realCliReport: mixedReport,
+      runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/3030",
+      runId: "3030",
+      sha: "deadbeef1234567",
+      timestamp: "2026-12-20T04:23:00.000Z",
+    });
+
+    expect(body).toContain("| `claude` | 2.1.352 (Claude Code) | PASS | pass | 2/0/0 | 2 changed |");
+    expect(body).toContain("| `codex` | codex-cli 0.190.0 | FAIL | fail | 0/1/0 | none |");
+    expect(body).toContain("| `pi` | 1.10.2 | PASS | pass | 2/0/0 | none |");
+    expect(body).toContain("| `agy` | install failed | UNTESTED | untested | 0/0/1 | none |");
+    expect(body).toContain("#### Parser / Canary Failures");
+    expect(body).toContain("Expected idle prompt within 15s");
+    expect(body).toContain("Expected final status idle, got blocked");
+    expect(body).toContain("#### Untested (Not Captured / CLI Unavailable)");
+    expect(body).toContain("Installer download timed out");
+    expect(body).toContain("#### Text / Layout Diffs (Parsers OK — Informational)");
+    expect(body).toContain("`input-placeholder` (static, 3 changed line(s))");
+    expect(body.length).toBeLessThanOrEqual(60_000);
+  });
+
+  it("keeps ci-nightly-compat.yml real-cli job hardened, SHA-pinned, and wired to report (#192)", async () => {
+    const workflowPath = fileURLToPath(new URL("../../.github/workflows/ci-nightly-compat.yml", import.meta.url));
+    const yaml = await readFile(workflowPath, "utf8");
+
+    // Extract the `real-cli:` job section up to the `report:` job.
+    const realCliMatch = yaml.match(/\n {2}real-cli:\n([\s\S]*?)\n {2}report:\n/);
+    expect(realCliMatch, "real-cli job must exist before report job").not.toBeNull();
+    const realCliBlock = realCliMatch![1];
+
+    expect(realCliBlock).toMatch(/continue-on-error:\s*true/);
+    expect(realCliBlock).toMatch(/permissions:\s*\n\s+contents:\s*read/);
+    expect(realCliBlock).not.toMatch(/issues:\s*write/);
+    expect(realCliBlock).not.toContain("secrets.");
+    expect(realCliBlock).toMatch(/LANG:\s*["']?C\.UTF-8["']?/);
+    expect(realCliBlock).toMatch(/persist-credentials:\s*false/);
+    expect(realCliBlock).not.toContain("--include-prompts");
+    expect(realCliBlock).toContain("node scripts/nightly-real-cli-check.mjs");
+    expect(realCliBlock).toContain("real-cli-report");
+    expect(realCliBlock).toContain("real-cli-captured-screens");
+
+    // Every `uses:` across the entire workflow must be pinned to a 40-hex commit SHA.
+    const usesLines = [...yaml.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1]);
+    expect(usesLines.length).toBeGreaterThan(0);
+    for (const actionRef of usesLines) {
+      expect(actionRef, `action ${actionRef} must be pinned to a 40-hex SHA`).toMatch(
+        /^[^@]+@[0-9a-f]{40}$/,
+      );
+    }
+
+    // `report:` job depends on both `compat` and `real-cli` and wires REAL_CLI_REPORT_PATH.
+    const reportMatch = yaml.match(/\n {2}report:\n([\s\S]*)$/);
+    expect(reportMatch, "report job must exist").not.toBeNull();
+    const reportBlock = reportMatch![1];
+    expect(reportBlock).toMatch(/needs:\s*\[compat,\s*real-cli\]/);
+    expect(reportBlock).toContain("name: real-cli-report");
+    expect(reportBlock).toMatch(/REAL_CLI_REPORT_PATH:\s*\$\{\{\s*runner\.temp\s*\}\}\/real-cli-report\/real-cli-report\.json/);
+    expect(reportBlock).toMatch(/EXPECTED_REAL_CLI_AGENTS:\s*"claude,codex,pi,agy"/);
   });
 });

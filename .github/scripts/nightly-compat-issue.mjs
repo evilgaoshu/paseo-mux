@@ -14,6 +14,11 @@ export const EXPECTED_SUITES = /** @type {const} */ ([
   "e2e-daemon",
   "e2e-frontend",
 ]);
+export const EXPECTED_REAL_CLI_AGENTS = /** @type {const} */ (["claude", "codex", "pi", "agy"]);
+
+const MAX_ISSUE_BODY_CHARS = 60_000;
+const MAX_DRIFT_SNIPPET_LINES = 12;
+const MAX_DRIFT_SNIPPET_CHARS = 800;
 
 /**
  * @typedef {{
@@ -27,6 +32,63 @@ export const EXPECTED_SUITES = /** @type {const} */ ([
  *   missing?: boolean;
  *   error?: string;
  * }} MatrixCompatReport
+ */
+
+/**
+ * @typedef {{
+ *   changed: boolean;
+ *   changedLines: number;
+ *   summary: string;
+ * }} RealCliTextDrift
+ */
+
+/**
+ * @typedef {{
+ *   scenario: string;
+ *   kind: "static" | "sequence";
+ *   status: "pass" | "fail" | "untested";
+ *   failures: string[];
+ *   untestedReason?: string;
+ *   textDrift?: RealCliTextDrift;
+ * }} RealCliScenarioResult
+ */
+
+/**
+ * @typedef {{
+ *   status: "pass" | "fail" | "untested";
+ *   message?: string;
+ * }} RealCliCanaryResult
+ */
+
+/**
+ * @typedef {{
+ *   agent: string;
+ *   version: string | null;
+ *   installStatus: "installed" | "missing" | "install_failed";
+ *   installError?: string;
+ *   status: "pass" | "fail" | "untested";
+ *   canary: RealCliCanaryResult;
+ *   scenarios: RealCliScenarioResult[];
+ *   summary: { passed: number; failed: number; untested: number; textDriftCount: number };
+ * }} RealCliAgentReport
+ */
+
+/**
+ * @typedef {{
+ *   schemaVersion: number;
+ *   generatedAt: string;
+ *   platform: string;
+ *   nodeVersion: string;
+ *   tmuxVersion: string;
+ *   paseoVersion: string;
+ *   artifactName: string;
+ *   isolatedOnly: boolean;
+ *   pluginLogs?: { status: "pass" | "fail" | "untested"; message?: string };
+ *   agents: RealCliAgentReport[];
+ *   ok: boolean;
+ *   missing?: boolean;
+ *   error?: string;
+ * }} RealCliNightlyReport
  */
 
 /**
@@ -160,7 +222,7 @@ async function collectJsonFiles(dir) {
     const fullPath = join(dir, entry.name);
     if (entry.isDirectory()) {
       files.push(...(await collectJsonFiles(fullPath)));
-    } else if (entry.isFile() && entry.name.endsWith(".json")) {
+    } else if (entry.isFile() && /^compat-report-node-.+\.json$/.test(entry.name)) {
       files.push(fullPath);
     }
   }
@@ -225,6 +287,340 @@ export async function loadMatrixReports(reportsDir, expectedNodes = ["24", "26"]
 }
 
 /**
+ * @param {unknown} val
+ * @returns {"pass" | "fail" | "untested"}
+ */
+function normalizeTriStatus(val) {
+  if (val === "pass" || val === "fail" || val === "untested") return val;
+  return "untested";
+}
+
+/**
+ * @param {unknown} val
+ * @returns {"installed" | "missing" | "install_failed"}
+ */
+function normalizeInstallStatus(val) {
+  if (val === "installed" || val === "missing" || val === "install_failed") return val;
+  return "missing";
+}
+
+/**
+ * @param {string} agent
+ * @param {string} reason
+ * @returns {RealCliAgentReport}
+ */
+function makeSyntheticUntestedAgent(agent, reason) {
+  return {
+    agent,
+    version: null,
+    installStatus: "missing",
+    installError: reason,
+    status: "untested",
+    canary: { status: "untested", message: reason },
+    scenarios: [],
+    summary: { passed: 0, failed: 0, untested: 0, textDriftCount: 0 },
+  };
+}
+
+/**
+ * @param {readonly string[]} expectedAgents
+ * @param {string} error
+ * @param {boolean} missing
+ * @returns {RealCliNightlyReport}
+ */
+function makeSyntheticFailedRealCliReport(expectedAgents, error, missing) {
+  const agents = expectedAgents
+    .map((a) => String(a).trim())
+    .filter(Boolean)
+    .map((agent) => makeSyntheticUntestedAgent(agent, error));
+  return {
+    schemaVersion: 1,
+    generatedAt: missing ? "missing" : "unknown",
+    platform: "unknown",
+    nodeVersion: "unknown",
+    tmuxVersion: "unknown",
+    paseoVersion: "unknown",
+    artifactName: "real-cli-captured-screens",
+    isolatedOnly: true,
+    agents,
+    ok: false,
+    ...(missing ? { missing: true } : {}),
+    error,
+  };
+}
+
+/**
+ * Evaluates whether a real-CLI TUI drift & canary report is completely passing.
+ * Missing reports, errors, failed/untested plugin logs, empty agents, or any agent
+ * with a non-pass status fail closed. Informational text/layout diffs (`textDriftCount > 0`)
+ * with `status === "pass"` are explicitly passing.
+ *
+ * @param {RealCliNightlyReport} report
+ * @returns {boolean}
+ */
+export function isRealCliReportPassing(report) {
+  if (!report || typeof report !== "object") return false;
+  if (report.missing || report.error) return false;
+  if (report.ok === false) return false;
+  if (report.pluginLogs?.status === "fail" || report.pluginLogs?.status === "untested") {
+    return false;
+  }
+  if (!Array.isArray(report.agents) || report.agents.length === 0) return false;
+  for (const agent of report.agents) {
+    if (agent.status !== "pass") return false;
+    if (agent.installStatus !== "installed") return false;
+    if (agent.canary?.status !== "pass") return false;
+    if (!Array.isArray(agent.scenarios)) return false;
+    for (const scenario of agent.scenarios) {
+      if (scenario.status !== "pass") return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Normalizes a parsed JSON payload into a fail-closed `RealCliNightlyReport`,
+ * synthesizing `untested` rows for any expected agent absent from `agents`.
+ *
+ * @param {unknown} raw
+ * @param {readonly string[]} expectedAgents
+ * @returns {RealCliNightlyReport}
+ */
+export function normalizeRealCliReport(raw, expectedAgents = EXPECTED_REAL_CLI_AGENTS) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return makeSyntheticFailedRealCliReport(
+      expectedAgents,
+      "Real-CLI report payload is not a JSON object",
+      false,
+    );
+  }
+
+  const obj = /** @type {Record<string, unknown>} */ (raw);
+  /** @type {Map<string, RealCliAgentReport>} */
+  const byAgent = new Map();
+
+  if (Array.isArray(obj.agents)) {
+    for (const rawAgent of obj.agents) {
+      if (!rawAgent || typeof rawAgent !== "object" || Array.isArray(rawAgent)) continue;
+      const item = /** @type {Record<string, unknown>} */ (rawAgent);
+      const agentName = typeof item.agent === "string" ? item.agent.trim() : "";
+      if (!agentName) continue;
+
+      const version = typeof item.version === "string" && item.version.trim() ? item.version.trim() : null;
+      const installStatus = normalizeInstallStatus(item.installStatus);
+      const installError =
+        typeof item.installError === "string" && item.installError.trim() ? item.installError.trim() : undefined;
+
+      const rawCanary =
+        item.canary && typeof item.canary === "object" && !Array.isArray(item.canary)
+          ? /** @type {Record<string, unknown>} */ (item.canary)
+          : {};
+      /** @type {RealCliCanaryResult} */
+      const canary = {
+        status: normalizeTriStatus(rawCanary.status),
+        ...(typeof rawCanary.message === "string" && rawCanary.message.trim()
+          ? { message: rawCanary.message.trim() }
+          : {}),
+      };
+
+      /** @type {RealCliScenarioResult[]} */
+      const scenarios = [];
+      if (Array.isArray(item.scenarios)) {
+        for (const rawScenario of item.scenarios) {
+          if (!rawScenario || typeof rawScenario !== "object" || Array.isArray(rawScenario)) continue;
+          const sc = /** @type {Record<string, unknown>} */ (rawScenario);
+          const scenarioName =
+            typeof sc.scenario === "string" && sc.scenario.trim() ? sc.scenario.trim() : "unknown";
+          const kind = sc.kind === "sequence" ? "sequence" : "static";
+          const status = normalizeTriStatus(sc.status);
+          const failures = Array.isArray(sc.failures)
+            ? sc.failures.map((f) => String(f).trim()).filter(Boolean)
+            : [];
+          const untestedReason =
+            typeof sc.untestedReason === "string" && sc.untestedReason.trim()
+              ? sc.untestedReason.trim()
+              : undefined;
+
+          /** @type {RealCliTextDrift | undefined} */
+          let textDrift;
+          if (sc.textDrift && typeof sc.textDrift === "object" && !Array.isArray(sc.textDrift)) {
+            const td = /** @type {Record<string, unknown>} */ (sc.textDrift);
+            if (typeof td.changed === "boolean") {
+              const changedLinesNum = Number(td.changedLines);
+              textDrift = {
+                changed: td.changed,
+                changedLines: Number.isFinite(changedLinesNum) && changedLinesNum >= 0 ? changedLinesNum : 0,
+                summary: typeof td.summary === "string" ? td.summary : "",
+              };
+            }
+          }
+
+          scenarios.push({
+            scenario: scenarioName,
+            kind,
+            status,
+            failures,
+            ...(untestedReason ? { untestedReason } : {}),
+            ...(textDrift ? { textDrift } : {}),
+          });
+        }
+      }
+
+      const rawSummary =
+        item.summary && typeof item.summary === "object" && !Array.isArray(item.summary)
+          ? /** @type {Record<string, unknown>} */ (item.summary)
+          : null;
+      const toCount = (/** @type {unknown} */ v) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n >= 0 ? n : 0;
+      };
+      const summary =
+        scenarios.length > 0
+          ? {
+              passed: scenarios.filter((s) => s.status === "pass").length,
+              failed: scenarios.filter((s) => s.status === "fail").length,
+              untested: scenarios.filter((s) => s.status === "untested").length,
+              textDriftCount: scenarios.filter((s) => s.textDrift?.changed === true).length,
+            }
+          : {
+              passed: toCount(rawSummary?.passed),
+              failed: toCount(rawSummary?.failed),
+              untested: toCount(rawSummary?.untested),
+              textDriftCount: toCount(rawSummary?.textDriftCount),
+            };
+
+      const rawStatus = normalizeTriStatus(item.status);
+      /** @type {"pass" | "fail" | "untested"} */
+      let status;
+      if (rawStatus === "fail" || canary.status === "fail" || scenarios.some((s) => s.status === "fail")) {
+        status = "fail";
+      } else if (
+        rawStatus === "untested" ||
+        installStatus !== "installed" ||
+        canary.status === "untested" ||
+        scenarios.some((s) => s.status === "untested")
+      ) {
+        status = "untested";
+      } else {
+        status = "pass";
+      }
+
+      byAgent.set(agentName, {
+        agent: agentName,
+        version,
+        installStatus,
+        ...(installError ? { installError } : {}),
+        status,
+        canary,
+        scenarios,
+        summary,
+      });
+    }
+  }
+
+  /** @type {RealCliAgentReport[]} */
+  const orderedAgents = [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+
+  for (const expected of expectedAgents) {
+    const normalized = String(expected).trim();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    orderedAgents.push(
+      byAgent.get(normalized) ??
+        makeSyntheticUntestedAgent(normalized, "Agent was omitted from real-cli-report.json"),
+    );
+  }
+
+  const extras = [...byAgent.keys()].filter((name) => !seen.has(name)).sort((a, b) => a.localeCompare(b));
+  for (const extra of extras) {
+    const reportEntry = byAgent.get(extra);
+    if (reportEntry) orderedAgents.push(reportEntry);
+  }
+
+  /** @type {{ status: "pass" | "fail" | "untested"; message?: string } | undefined} */
+  let pluginLogs;
+  if (obj.pluginLogs && typeof obj.pluginLogs === "object" && !Array.isArray(obj.pluginLogs)) {
+    const pl = /** @type {Record<string, unknown>} */ (obj.pluginLogs);
+    pluginLogs = {
+      status: normalizeTriStatus(pl.status),
+      ...(typeof pl.message === "string" && pl.message.trim() ? { message: pl.message.trim() } : {}),
+    };
+  }
+
+  const schemaVersionNum = Number(obj.schemaVersion);
+  /** @type {RealCliNightlyReport} */
+  const report = {
+    schemaVersion: Number.isFinite(schemaVersionNum) && schemaVersionNum > 0 ? schemaVersionNum : 1,
+    generatedAt:
+      typeof obj.generatedAt === "string" && obj.generatedAt.trim() ? obj.generatedAt.trim() : "unknown",
+    platform: typeof obj.platform === "string" && obj.platform.trim() ? obj.platform.trim() : "unknown",
+    nodeVersion:
+      typeof obj.nodeVersion === "string" && obj.nodeVersion.trim() ? obj.nodeVersion.trim() : "unknown",
+    tmuxVersion:
+      typeof obj.tmuxVersion === "string" && obj.tmuxVersion.trim() ? obj.tmuxVersion.trim() : "unknown",
+    paseoVersion:
+      typeof obj.paseoVersion === "string" && obj.paseoVersion.trim() ? obj.paseoVersion.trim() : "unknown",
+    artifactName:
+      typeof obj.artifactName === "string" && obj.artifactName.trim()
+        ? obj.artifactName.trim()
+        : "real-cli-captured-screens",
+    isolatedOnly: typeof obj.isolatedOnly === "boolean" ? obj.isolatedOnly : true,
+    ...(pluginLogs ? { pluginLogs } : {}),
+    agents: orderedAgents,
+    ok: obj.ok !== false,
+    ...(obj.missing === true ? { missing: true } : {}),
+    ...(typeof obj.error === "string" && obj.error.trim() ? { error: obj.error.trim() } : {}),
+  };
+
+  report.ok = isRealCliReportPassing(report);
+  return report;
+}
+
+/**
+ * Loads and normalizes `real-cli-report.json`, returning a synthetic fail-closed
+ * report when the file is missing or malformed.
+ *
+ * @param {string} reportPath
+ * @param {readonly string[]} expectedAgents
+ * @returns {Promise<RealCliNightlyReport>}
+ */
+export async function loadRealCliReport(reportPath, expectedAgents = EXPECTED_REAL_CLI_AGENTS) {
+  let content;
+  try {
+    content = await readFile(reportPath, "utf8");
+  } catch (err) {
+    const code = /** @type {{ code?: string }} */ (err)?.code;
+    if (code === "ENOENT") {
+      return makeSyntheticFailedRealCliReport(
+        expectedAgents,
+        "No real-cli-report.json artifact was uploaded",
+        true,
+      );
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return makeSyntheticFailedRealCliReport(
+      expectedAgents,
+      `Failed to read real-CLI report: ${message}`,
+      false,
+    );
+  }
+
+  try {
+    const parsed = JSON.parse(content);
+    return normalizeRealCliReport(parsed, expectedAgents);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return makeSyntheticFailedRealCliReport(
+      expectedAgents,
+      `Failed to parse real-CLI report JSON: ${message}`,
+      false,
+    );
+  }
+}
+
+/**
  * @param {string | undefined} outcome
  * @returns {string}
  */
@@ -235,10 +631,191 @@ function formatOutcome(outcome) {
 }
 
 /**
+ * @param {RealCliAgentReport} agent
+ * @returns {string}
+ */
+function formatAgentVersion(agent) {
+  if (agent.version) return sanitizeCell(agent.version);
+  if (agent.installStatus === "install_failed") return "install failed";
+  return "missing";
+}
+
+/**
+ * @param {string} snippet
+ * @returns {string}
+ */
+function formatCompactDiffSnippet(snippet) {
+  const safe = snippet.replace(/```/g, "` ` `").trim();
+  if (!safe) return "";
+  const lines = safe.split(/\r?\n/);
+  const truncatedLines = lines.slice(0, MAX_DRIFT_SNIPPET_LINES);
+  let text = truncatedLines.join("\n");
+  const clippedByLines = lines.length > MAX_DRIFT_SNIPPET_LINES;
+  if (text.length > MAX_DRIFT_SNIPPET_CHARS) {
+    text = `${text.slice(0, MAX_DRIFT_SNIPPET_CHARS)}...`;
+  } else if (clippedByLines) {
+    text = `${text}\n... (${lines.length - MAX_DRIFT_SNIPPET_LINES} more line(s))`;
+  }
+  return text;
+}
+
+/**
+ * Formats the Real Agent CLI TUI Drift Check markdown section.
+ *
+ * @param {RealCliNightlyReport} realCliReport
+ * @returns {string[]}
+ */
+function formatRealCliSection(realCliReport) {
+  /** @type {string[]} */
+  const lines = [
+    "",
+    "### Real Agent CLI TUI Drift Check",
+    "",
+    `- **Environment**: \`tmux\` ${sanitizeCell(realCliReport.tmuxVersion)}, \`@getpaseo/cli\` ${sanitizeCell(realCliReport.paseoVersion)}, Node ${sanitizeCell(realCliReport.nodeVersion)} | **Redacted screens artifact**: \`${sanitizeCell(realCliReport.artifactName)}\``,
+  ];
+
+  if (realCliReport.missing || realCliReport.error) {
+    lines.push(
+      `- **Report status**: \`UNTESTED\` — ${sanitizeCell(realCliReport.error ?? "real-cli-report.json missing")} (not confirmed UI drift)`,
+    );
+  }
+  if (realCliReport.pluginLogs && realCliReport.pluginLogs.status !== "pass") {
+    const detail = realCliReport.pluginLogs.message
+      ? ` — ${sanitizeCell(realCliReport.pluginLogs.message)}`
+      : "";
+    lines.push(`- **Plugin logs**: \`${sanitizeCell(realCliReport.pluginLogs.status.toUpperCase())}\`${detail}`);
+  }
+
+  const headerCols = [
+    "Agent",
+    "CLI Version",
+    "Status",
+    "Canary",
+    "Scenarios (pass/fail/untested)",
+    "Text Diffs (informational)",
+  ];
+  const separator = headerCols.map(() => "---");
+  const rows = realCliReport.agents.map((agent) => {
+    const statusLabel = agent.status === "pass" ? "PASS" : agent.status === "fail" ? "FAIL" : "UNTESTED";
+    const scenarioCounts = `${agent.summary.passed}/${agent.summary.failed}/${agent.summary.untested}`;
+    const driftLabel = agent.summary.textDriftCount > 0 ? `${agent.summary.textDriftCount} changed` : "none";
+    const cols = [
+      `\`${sanitizeCell(agent.agent)}\``,
+      formatAgentVersion(agent),
+      statusLabel,
+      sanitizeCell(agent.canary.status),
+      scenarioCounts,
+      driftLabel,
+    ];
+    return `| ${cols.join(" | ")} |`;
+  });
+
+  lines.push("", `| ${headerCols.join(" | ")} |`, `| ${separator.join(" | ")} |`, ...rows);
+
+  /** @type {string[]} */
+  const parserFailures = [];
+  /** @type {string[]} */
+  const untestedItems = [];
+  /** @type {string[]} */
+  const textDiffItems = [];
+
+  if (realCliReport.pluginLogs?.status === "fail") {
+    parserFailures.push(
+      `- **pluginLogs**: ${sanitizeCell(realCliReport.pluginLogs.message ?? "Uncaught plugin error detected")}`,
+    );
+  } else if (realCliReport.pluginLogs?.status === "untested") {
+    untestedItems.push(
+      `- **pluginLogs**: ${sanitizeCell(realCliReport.pluginLogs.message ?? "Plugin log verification did not run")}`,
+    );
+  }
+
+  for (const agent of realCliReport.agents) {
+    const version = formatAgentVersion(agent);
+    const agentLabel = `**\`${sanitizeCell(agent.agent)}\`** (${version})`;
+
+    if (agent.canary.status === "fail") {
+      parserFailures.push(
+        `- ${agentLabel} — **canary**: ${sanitizeCell(agent.canary.message ?? "Canary check failed")}`,
+      );
+    }
+
+    if (agent.installStatus !== "installed") {
+      const reason =
+        agent.installError ??
+        (agent.installStatus === "install_failed" ? "CLI installation failed" : "CLI binary not found");
+      untestedItems.push(`- ${agentLabel} — **${sanitizeCell(agent.installStatus)}**: ${sanitizeCell(reason)}`);
+    } else if (agent.canary.status === "untested") {
+      untestedItems.push(
+        `- ${agentLabel} — **canary**: ${sanitizeCell(agent.canary.message ?? "Canary was skipped or did not run")}`,
+      );
+    }
+
+    for (const sc of agent.scenarios) {
+      if (sc.status === "fail") {
+        const detail = sc.failures.length > 0 ? sc.failures.map(sanitizeCell).join("; ") : "Parser check failed";
+        parserFailures.push(`- ${agentLabel} — \`${sanitizeCell(sc.scenario)}\` (${sc.kind}): ${detail}`);
+      } else if (sc.status === "untested") {
+        if (agent.installStatus === "installed") {
+          const reason = sanitizeCell(sc.untestedReason ?? "Screen was not captured");
+          untestedItems.push(`- ${agentLabel} — \`${sanitizeCell(sc.scenario)}\` (${sc.kind}): ${reason}`);
+        }
+      } else if (sc.textDrift?.changed) {
+        const unit = sc.kind === "sequence" ? "step(s)" : "line(s)";
+        const header = `- ${agentLabel} — \`${sanitizeCell(sc.scenario)}\` (${sc.kind}, ${sc.textDrift.changedLines} changed ${unit})`;
+        const snippet = formatCompactDiffSnippet(sc.textDrift.summary);
+        if (snippet) {
+          textDiffItems.push(`${header}\n  \`\`\`diff\n${snippet}\n  \`\`\``);
+        } else {
+          textDiffItems.push(header);
+        }
+      }
+    }
+  }
+
+  if (parserFailures.length > 0) {
+    lines.push(
+      "",
+      "#### Parser / Canary Failures",
+      "",
+      "_UI compatibility issue: plugin parsers or real-CLI canary assertions failed on freshly captured screens._",
+      "",
+      ...parserFailures,
+    );
+  }
+
+  if (untestedItems.length > 0 || realCliReport.missing || realCliReport.error) {
+    lines.push(
+      "",
+      "#### Untested (Not Captured / CLI Unavailable)",
+      "",
+      "_Not tested — these entries reflect CLI install/launch/capture failures or missing artifacts, **NOT** confirmed UI drift._",
+      "",
+      ...(untestedItems.length > 0
+        ? untestedItems
+        : [`- ${sanitizeCell(realCliReport.error ?? "Real-CLI report was missing")}`]),
+    );
+  }
+
+  if (textDiffItems.length > 0) {
+    lines.push(
+      "",
+      "#### Text / Layout Diffs (Parsers OK — Informational)",
+      "",
+      "_Informational only — plugin parsers recognized every screen below; text/layout diffs alone do not fail the check._",
+      "",
+      ...textDiffItems,
+    );
+  }
+
+  return lines;
+}
+
+/**
  * Formats the rolling tracking issue body for a failing nightly compatibility run.
  *
  * @param {{
  *   reports: readonly MatrixCompatReport[];
+ *   realCliReport?: RealCliNightlyReport;
  *   runUrl: string;
  *   runId?: string;
  *   sha?: string;
@@ -246,7 +823,7 @@ function formatOutcome(outcome) {
  * }} params
  * @returns {string}
  */
-export function formatIssueBody({ reports, runUrl, runId, sha, timestamp }) {
+export function formatIssueBody({ reports, realCliReport, runUrl, runId, sha, timestamp }) {
   const shortSha = sha ? sha.slice(0, 7) : "unknown";
   const failingLegs = reports.filter((r) => !isReportPassing(r));
   const headerCols = [
@@ -285,8 +862,20 @@ export function formatIssueBody({ reports, runUrl, runId, sha, timestamp }) {
     return `- **Node ${sanitizeCell(report.matrixNode)}** (${sanitizeCell(report.nodeVersion)}, \`@getpaseo/cli\` ${sanitizeCell(report.paseoVersion)}): ${reasons.join(", ")}`;
   });
 
+  const matrixFailureLines =
+    failureDetails.length > 0
+      ? failureDetails
+      : realCliReport && reports.length > 0
+        ? ["- None (all Node / `@getpaseo/cli` matrix legs passed)."]
+        : ["- Unknown failure (no passing matrix reports found)"];
+
   const runLabel = runId ? `#${runId}` : "latest run";
-  return [
+  const realCliLines = realCliReport ? formatRealCliSection(realCliReport) : [];
+  const footerText = realCliReport
+    ? "_Managed automatically by `.github/workflows/ci-nightly-compat.yml`. This single issue is updated in-place on subsequent failures and closed automatically once all matrix legs and real-CLI checks pass._"
+    : "_Managed automatically by `.github/workflows/ci-nightly-compat.yml`. This single issue is updated in-place on subsequent failures and closed automatically once all matrix legs pass._";
+
+  const body = [
     ISSUE_MARKER,
     "## Nightly Upstream Compatibility Alert",
     "",
@@ -302,11 +891,20 @@ export function formatIssueBody({ reports, runUrl, runId, sha, timestamp }) {
     "",
     "### Failing legs",
     "",
-    ...(failureDetails.length > 0 ? failureDetails : ["- Unknown failure (no passing matrix reports found)"]),
+    ...matrixFailureLines,
+    ...realCliLines,
     "",
     "---",
-    "_Managed automatically by `.github/workflows/ci-nightly-compat.yml`. This single issue is updated in-place on subsequent failures and closed automatically once all matrix legs pass._",
+    footerText,
   ].join("\n");
+
+  if (body.length <= MAX_ISSUE_BODY_CHARS) {
+    return body;
+  }
+
+  const artifactHint = sanitizeCell(realCliReport?.artifactName ?? "real-cli-captured-screens");
+  const truncationNotice = `\n\n...(truncated to stay within GitHub issue body size limits — inspect workflow logs and the \`${artifactHint}\` artifact for full details)\n\n---\n${footerText}`;
+  return `${body.slice(0, MAX_ISSUE_BODY_CHARS - truncationNotice.length)}${truncationNotice}`;
 }
 
 /**
@@ -314,6 +912,7 @@ export function formatIssueBody({ reports, runUrl, runId, sha, timestamp }) {
  *
  * @param {{
  *   reports: readonly MatrixCompatReport[];
+ *   realCliReport?: RealCliNightlyReport;
  *   runUrl: string;
  *   runId?: string;
  *   sha?: string;
@@ -321,20 +920,29 @@ export function formatIssueBody({ reports, runUrl, runId, sha, timestamp }) {
  * }} params
  * @returns {string}
  */
-export function formatRecoveryComment({ reports, runUrl, runId, sha, timestamp }) {
+export function formatRecoveryComment({ reports, realCliReport, runUrl, runId, sha, timestamp }) {
   const shortSha = sha ? sha.slice(0, 7) : "unknown";
   const runLabel = runId ? `#${runId}` : "latest run";
-  const versions = reports
-    .map(
-      (r) =>
-        `- **Node ${sanitizeCell(r.matrixNode)}** (${sanitizeCell(r.nodeVersion)}) with \`@getpaseo/cli\` ${sanitizeCell(r.paseoVersion)}: all ${EXPECTED_SUITES.length} suites passed`,
-    )
-    .join("\n");
+  const versionLines = reports.map(
+    (r) =>
+      `- **Node ${sanitizeCell(r.matrixNode)}** (${sanitizeCell(r.nodeVersion)}) with \`@getpaseo/cli\` ${sanitizeCell(r.paseoVersion)}: all ${EXPECTED_SUITES.length} suites passed`,
+  );
+
+  if (realCliReport) {
+    const cliSummary = realCliReport.agents
+      .map((a) => `\`${sanitizeCell(a.agent)}\` ${formatAgentVersion(a)}`)
+      .join(", ");
+    const totalTextDiffs = realCliReport.agents.reduce((sum, a) => sum + a.summary.textDriftCount, 0);
+    const driftSuffix = totalTextDiffs > 0 ? ` (${totalTextDiffs} informational text diff(s))` : "";
+    versionLines.push(
+      `- **Real Agent CLIs** (\`tmux\` ${sanitizeCell(realCliReport.tmuxVersion)}, \`@getpaseo/cli\` ${sanitizeCell(realCliReport.paseoVersion)}): ${cliSummary} — all checks passed${driftSuffix}`,
+    );
+  }
 
   return [
     `Nightly compatibility recovered on [${runLabel}](${runUrl}) (\`${shortSha}\`, \`${timestamp}\`).`,
     "",
-    versions,
+    versionLines.join("\n"),
     "",
     "Closing this tracking issue automatically.",
   ].join("\n");
@@ -433,6 +1041,7 @@ async function listOpenIssues({ fetchImpl, apiBaseUrl, owner, repo, token, maxPa
  *   repo: string;
  *   token: string;
  *   reports: readonly MatrixCompatReport[];
+ *   realCliReport?: RealCliNightlyReport;
  *   runUrl: string;
  *   runId?: string;
  *   sha?: string;
@@ -447,6 +1056,7 @@ export async function reconcileCompatIssue({
   repo,
   token,
   reports,
+  realCliReport,
   runUrl,
   runId,
   sha,
@@ -454,13 +1064,15 @@ export async function reconcileCompatIssue({
   apiBaseUrl = "https://api.github.com",
   fetchImpl = globalThis.fetch,
 }) {
-  const allPassed = reports.length > 0 && reports.every((report) => isReportPassing(report));
+  const matrixAllPassed = reports.length > 0 && reports.every((report) => isReportPassing(report));
+  const realCliPassed = !realCliReport || isRealCliReportPassing(realCliReport);
+  const allPassed = matrixAllPassed && realCliPassed;
   const openIssues = await listOpenIssues({ fetchImpl, apiBaseUrl, owner, repo, token });
   const existing = findTrackingIssue(openIssues);
   const baseRepoUrl = `${apiBaseUrl}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 
   if (!allPassed) {
-    const body = formatIssueBody({ reports, runUrl, runId, sha, timestamp });
+    const body = formatIssueBody({ reports, realCliReport, runUrl, runId, sha, timestamp });
     if (existing) {
       await githubRequest(fetchImpl, `${baseRepoUrl}/issues/${existing.number}`, token, {
         method: "PATCH",
@@ -478,7 +1090,7 @@ export async function reconcileCompatIssue({
   }
 
   if (existing) {
-    const commentBody = formatRecoveryComment({ reports, runUrl, runId, sha, timestamp });
+    const commentBody = formatRecoveryComment({ reports, realCliReport, runUrl, runId, sha, timestamp });
     await githubRequest(fetchImpl, `${baseRepoUrl}/issues/${existing.number}/comments`, token, {
       method: "POST",
       body: JSON.stringify({ body: commentBody }),
@@ -505,6 +1117,13 @@ async function main() {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  const realCliReportPath = (process.env.REAL_CLI_REPORT_PATH ?? "").trim();
+  const parsedExpectedAgents = (process.env.EXPECTED_REAL_CLI_AGENTS ?? EXPECTED_REAL_CLI_AGENTS.join(","))
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const expectedRealCliAgents =
+    parsedExpectedAgents.length > 0 ? parsedExpectedAgents : EXPECTED_REAL_CLI_AGENTS;
   const serverUrl = (process.env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "");
   const runId = process.env.GITHUB_RUN_ID ?? "";
   const sha = process.env.GITHUB_SHA ?? "";
@@ -525,11 +1144,15 @@ async function main() {
     : `${serverUrl}/${owner}/${repo}/actions`;
 
   const reports = await loadMatrixReports(reportsDir, expectedNodes);
+  const realCliReport = realCliReportPath
+    ? await loadRealCliReport(realCliReportPath, expectedRealCliAgents)
+    : undefined;
   const result = await reconcileCompatIssue({
     owner,
     repo,
     token,
     reports,
+    realCliReport,
     runUrl,
     runId: runId || undefined,
     sha: sha || undefined,
@@ -545,6 +1168,21 @@ async function main() {
         paseoVersion: r.paseoVersion,
         ok: r.ok,
       })),
+      ...(realCliReport
+        ? {
+            realCli: {
+              ok: realCliReport.ok,
+              tmuxVersion: realCliReport.tmuxVersion,
+              paseoVersion: realCliReport.paseoVersion,
+              agents: realCliReport.agents.map((a) => ({
+                agent: a.agent,
+                version: a.version,
+                status: a.status,
+                textDriftCount: a.summary.textDriftCount,
+              })),
+            },
+          }
+        : {}),
     }),
   );
 }

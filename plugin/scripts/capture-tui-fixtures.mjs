@@ -33,6 +33,8 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   diff: boolean;
  *   ansi: boolean;
  *   includePrompts: boolean;
+ *   isolatedOnly: boolean;
+ *   continueOnError: boolean;
  *   cols: number;
  *   rows: number;
  *   timeoutMs: number;
@@ -41,11 +43,52 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  * }} CaptureCliOptions
  *
  * @typedef {{
+ *   kind: "empty" | "draft" | "completion_menu" | "bash_mode" | "unknown";
+ *   menuKind?: "slash" | "mention";
+ *   text?: string;
+ *   textPattern?: string;
+ *   requireHighlightedSlash?: boolean;
+ *   highlightedSlashIncludes?: string;
+ *   alsoCheckStripped?: boolean;
+ * }} ExpectedInputBoxSpec
+ *
+ * @typedef {{
+ *   text: string;
+ *   ok: boolean;
+ *   reason?: "completion_menu" | "bash_mode" | "mismatch" | "unrecognised";
+ *   stripAnsi: boolean;
+ * }} ExpectedVerifyPastedSpec
+ *
+ * @typedef {{
+ *   kind: "approval";
+ *   decision: "allow" | "deny";
+ *   expectedOutcome: "approved" | "denied";
+ *   expectedOptionScope: "persistent" | "once" | "deny";
+ *   expectedSentKeys?: string[][];
+ *   expectedFinalStatus?: "idle" | "blocked";
+ * } | {
+ *   kind: "nav_key_stability";
+ *   navStepIndices: number[];
+ * }} ExpectedReplaySpec
+ *
+ * @typedef {{
+ *   agent: AgentId;
+ *   scenario: string;
+ *   kind: "static" | "sequence";
+ *   reason: "cli_missing" | "capture_failed";
+ *   message: string;
+ * }} CaptureError
+ *
+ * @typedef {{
  *   agent: AgentId;
  *   scenario: string;
  *   description: string;
  *   expectedStatus: "idle" | "working" | "blocked";
  *   expectedDialog: boolean;
+ *   expectedDialogKind?: "workspace_trust" | "tool_approval";
+ *   expectedDialogInitialHighlight?: "allow" | "deny";
+ *   expectedInputBox?: ExpectedInputBoxSpec;
+ *   expectedVerifyPasted?: ExpectedVerifyPastedSpec;
  *   captureMode: "safe" | "prompts";
  *   captureAnsi?: boolean;
  *   isolatedConfig: boolean;
@@ -120,6 +163,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   initialExpectedDialog: boolean;
  *   initialWaitFor?: RegExp;
  *   actions: SequenceActionSpec[];
+ *   expectedReplay?: ExpectedReplaySpec;
  * }} SequenceSpec
  *
  * @typedef {{
@@ -165,6 +209,8 @@ Options:
   --diff               Re-capture into a temp dir and diff against checked-in fixtures
   --ansi               Preserve ANSI escape sequences (tmux capture-pane -e -p) for all scenarios
   --include-prompts    Opt-in: run interactive LLM-backed working/approval captures (default: off)
+  --isolated-only      Only run scenarios/sequences with isolatedConfig !== false
+  --continue-on-error  Record missing CLIs / capture errors in manifest.json and continue capturing
   --cols <n>           Terminal columns (default: ${DEFAULT_COLS})
   --rows <n>           Terminal rows (default: ${DEFAULT_ROWS})
   --timeout-ms <n>     Per-scenario settle timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
@@ -187,6 +233,8 @@ export function parseArgs(argv, defaults = {}) {
   let diff = false;
   let ansi = false;
   let includePrompts = false;
+  let isolatedOnly = false;
+  let continueOnError = false;
   let cols = DEFAULT_COLS;
   let rows = DEFAULT_ROWS;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
@@ -203,6 +251,10 @@ export function parseArgs(argv, defaults = {}) {
       ansi = true;
     } else if (arg === "--include-prompts") {
       includePrompts = true;
+    } else if (arg === "--isolated-only") {
+      isolatedOnly = true;
+    } else if (arg === "--continue-on-error") {
+      continueOnError = true;
     } else if (arg === "--agents") {
       const raw = argv[++i];
       if (!raw) throw new Error("--agents requires a comma-separated list");
@@ -254,7 +306,21 @@ export function parseArgs(argv, defaults = {}) {
     }
   }
 
-  return { agents, scenarios, outDir, diff, ansi, includePrompts, cols, rows, timeoutMs, tmuxBin, help };
+  return {
+    agents,
+    scenarios,
+    outDir,
+    diff,
+    ansi,
+    includePrompts,
+    isolatedOnly,
+    continueOnError,
+    cols,
+    rows,
+    timeoutMs,
+    tmuxBin,
+    help,
+  };
 }
 
 /**
@@ -831,6 +897,8 @@ export const WRAPPED_DRAFT_TEXT =
  *   description: string;
  *   input: string;
  *   cols?: number;
+ *   expectedInputBox: ExpectedInputBoxSpec;
+ *   expectedVerifyPasted?: ExpectedVerifyPastedSpec;
  *   run: (ctx: InteractContext) => Promise<string | null>;
  * }} InputStep
  */
@@ -879,9 +947,12 @@ function inputBoxSteps(agent, readyPattern) {
     return ctx.waitFor(pattern, 15_000);
   };
   const slashFilter = agent === "claude" ? "/eff" : "/mo";
+  const slashFilteredTarget = agent === "claude" ? "/effort" : "/model";
   const slashFilterRe = agent === "claude" ? /^\s+❯ \/effort\s{2,}\S/m : /^› \/model\s{2,}\S/m;
   const promptGlyph = agent === "claude" ? "❯" : "›";
   const slashRows = agent === "claude" ? /\/add-dir\b/ : /\/model\b/;
+  const pasteBadgePattern =
+    agent === "claude" ? "^\\[Pasted text #\\d+ \\+\\d+ lines\\]$" : "^\\[Pasted Content \\d+ chars\\]$";
 
   /** @type {InputStep[]} */
   const steps = [
@@ -889,42 +960,59 @@ function inputBoxSteps(agent, readyPattern) {
       scenario: "input-placeholder",
       description: "Idle, empty box showing the dim placeholder suggestion",
       input: "(nothing typed)",
+      expectedInputBox: { kind: "empty" },
       run: async (ctx) => ((await ready(ctx)) ? ctx.capture() : null),
     },
     {
       scenario: "input-draft",
       description: "Single-line draft typed with send-keys -l, not submitted",
       input: "send-keys -l 'fix the failing parser test'",
+      expectedInputBox: { kind: "draft", text: "fix the failing parser test" },
+      expectedVerifyPasted: { text: "fix the failing parser test", ok: true, stripAnsi: true },
       run: typed("fix the failing parser test", /fix the failing parser test/),
     },
     {
       scenario: "input-draft-wrapped",
       description: "Long single-line draft that wraps across box rows, not submitted",
       input: "send-keys -l <WRAPPED_DRAFT_TEXT>",
+      expectedInputBox: { kind: "draft" },
+      expectedVerifyPasted: { text: WRAPPED_DRAFT_TEXT, ok: true, stripAnsi: true },
       run: typed(WRAPPED_DRAFT_TEXT, /completion menu/),
     },
     {
       scenario: "input-draft-multiline",
       description: "Short three-line bracketed paste shown inline, not submitted",
       input: "paste-buffer -p <SHORT_MULTILINE_TEXT>",
+      expectedInputBox: { kind: "draft", text: SHORT_MULTILINE_TEXT },
+      expectedVerifyPasted: { text: SHORT_MULTILINE_TEXT, ok: true, stripAnsi: true },
       run: pasted(SHORT_MULTILINE_TEXT, /third line/),
     },
     {
       scenario: "input-mention-popup",
       description: "`@` file-mention popup open for `look at @src`",
       input: "send-keys -l 'look at @src'",
+      expectedInputBox: { kind: "completion_menu", menuKind: "mention", text: "look at @src" },
+      expectedVerifyPasted: { text: "look at @src", ok: false, reason: "completion_menu", stripAnsi: true },
       run: typed("look at @src", agent === "claude" ? /\+ src\/app\.ts/ : /app\.ts\s+src\//),
     },
     {
       scenario: "input-slash-popup",
       description: "`/` slash-command popup open with the first row highlighted",
       input: "send-keys -l '/'",
+      expectedInputBox: { kind: "completion_menu", menuKind: "slash", text: "/", requireHighlightedSlash: true },
       run: typed("/", slashRows),
     },
     {
       scenario: "input-slash-filtered",
       description: `Slash popup filtered by \`${slashFilter}\` with the matching row highlighted`,
       input: `send-keys -l '${slashFilter}'`,
+      expectedInputBox: {
+        kind: "completion_menu",
+        menuKind: "slash",
+        text: slashFilter,
+        highlightedSlashIncludes: slashFilteredTarget,
+      },
+      expectedVerifyPasted: { text: slashFilter, ok: false, reason: "completion_menu", stripAnsi: true },
       run: typed(slashFilter, slashFilterRe),
     },
     {
@@ -932,6 +1020,7 @@ function inputBoxSteps(agent, readyPattern) {
       description: "`/` slash-command popup in a 70-column window",
       input: "send-keys -l '/'",
       cols: 70,
+      expectedInputBox: { kind: "completion_menu", menuKind: "slash", text: "/", requireHighlightedSlash: true },
       run: typed("/", slashRows),
     },
     {
@@ -939,18 +1028,28 @@ function inputBoxSteps(agent, readyPattern) {
       description: `Slash popup filtered by \`${slashFilter}\` in a 70-column window`,
       input: `send-keys -l '${slashFilter}'`,
       cols: 70,
+      expectedInputBox: {
+        kind: "completion_menu",
+        menuKind: "slash",
+        text: slashFilter,
+        highlightedSlashIncludes: slashFilteredTarget,
+      },
+      expectedVerifyPasted: { text: slashFilter, ok: false, reason: "completion_menu", stripAnsi: true },
       run: typed(slashFilter, slashFilterRe),
     },
     {
       scenario: "input-bash-empty",
       description: "Shell mode entered with `!`, nothing typed after it",
       input: "send-keys -l '!'",
+      expectedInputBox: { kind: "bash_mode", text: "" },
       run: typed("!", agent === "claude" ? /^!\s/m : /shell mode/i),
     },
     {
       scenario: "input-bash-draft",
       description: "Shell mode with `ls -la` typed after `!`, not run",
       input: "send-keys -l '!' then send-keys -l 'ls -la'",
+      expectedInputBox: { kind: "bash_mode", text: "ls -la" },
+      expectedVerifyPasted: { text: "ls -la", ok: false, reason: "bash_mode", stripAnsi: true },
       run: async (ctx) => {
         if (!(await ready(ctx))) return null;
         await ctx.sendText("!");
@@ -963,12 +1062,19 @@ function inputBoxSteps(agent, readyPattern) {
       scenario: "input-cmd-hint",
       description: "`/model ` typed: the slash command with its argument hint / options, if any",
       input: "send-keys -l '/model '",
+      expectedInputBox: { kind: "draft", text: "/model" },
+      expectedVerifyPasted:
+        agent === "claude"
+          ? { text: "/model", ok: false, reason: "mismatch", stripAnsi: true }
+          : { text: "/model", ok: true, stripAnsi: true },
       run: typed("/model ", new RegExp(`^${promptGlyph}\\s/model`, "m")),
     },
     {
       scenario: "input-paste-badge",
       description: "Long bracketed paste (40 lines, 3311 chars) collapsed into the paste badge, not submitted",
       input: "load-buffer + paste-buffer -p <LONG_PASTE_TEXT>",
+      expectedInputBox: { kind: "draft", textPattern: pasteBadgePattern },
+      expectedVerifyPasted: { text: LONG_PASTE_TEXT, ok: true, stripAnsi: true },
       run: pasted(LONG_PASTE_TEXT, /\[Pasted (?:text|Content)/i),
     },
   ];
@@ -980,6 +1086,7 @@ function inputBoxSteps(agent, readyPattern) {
         description: "Idle box with placeholder in a 60-column window (where a wrapped `/effort` footer used to appear)",
         input: "(nothing typed)",
         cols: 60,
+        expectedInputBox: { kind: "empty" },
         run: async (ctx) => ((await ready(ctx)) ? ctx.capture() : null),
       },
       {
@@ -987,30 +1094,39 @@ function inputBoxSteps(agent, readyPattern) {
         description: "Idle box with placeholder in an 80-column window",
         input: "(nothing typed)",
         cols: 80,
+        expectedInputBox: { kind: "empty" },
         run: async (ctx) => ((await ready(ctx)) ? ctx.capture() : null),
       },
       {
         scenario: "input-cmd-args",
         description: "`/model sonnet` typed in one send-keys -l burst, settled (issue #86 question a)",
         input: "send-keys -l '/model sonnet'",
+        expectedInputBox: { kind: "draft", text: "/model sonnet" },
+        expectedVerifyPasted: { text: "/model sonnet", ok: true, stripAnsi: true },
         run: typed("/model sonnet", /^❯\s\/model sonnet/m),
       },
       {
         scenario: "input-cmd-args-settle",
         description: `\`/model sonnet\` typed in one send-keys -l burst, captured ${PROMPT_SETTLE_MS} ms later like the split path's post-paste check`,
         input: "send-keys -l '/model sonnet'",
+        expectedInputBox: { kind: "draft", text: "/model sonnet" },
+        expectedVerifyPasted: { text: "/model sonnet", ok: true, stripAnsi: true },
         run: typedAfterSettle("/model sonnet"),
       },
       {
         scenario: "input-mention-trailing",
         description: "Prompt ending in `@src/app` typed in one send-keys -l burst, settled (issue #86 question b)",
         input: "send-keys -l 'please review @src/app'",
+        expectedInputBox: { kind: "completion_menu", menuKind: "mention", text: "please review @src/app" },
+        expectedVerifyPasted: { text: "please review @src/app", ok: false, reason: "completion_menu", stripAnsi: true },
         run: typed("please review @src/app", /\+ src\/app\.ts/),
       },
       {
         scenario: "input-mention-trailing-settle",
         description: `Prompt ending in \`@src/app\` typed in one send-keys -l burst, captured ${PROMPT_SETTLE_MS} ms later like the split path's post-paste check`,
         input: "send-keys -l 'please review @src/app'",
+        expectedInputBox: { kind: "completion_menu", menuKind: "mention", text: "please review @src/app" },
+        expectedVerifyPasted: { text: "please review @src/app", ok: false, reason: "completion_menu", stripAnsi: true },
         run: typedAfterSettle("please review @src/app"),
       },
     );
@@ -1040,6 +1156,9 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         description: "Workspace trust confirmation dialog on startup in an untrusted folder (isolated CLAUDE_CONFIG_DIR)",
         expectedStatus: "blocked",
         expectedDialog: true,
+        expectedDialogKind: "workspace_trust",
+        expectedDialogInitialHighlight: "deny",
+        expectedInputBox: { kind: "unknown" },
         captureMode: "safe",
         isolatedConfig: true,
         argv: ["claude", "--bare"],
@@ -1088,6 +1207,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           description: `${step.description} (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, Enter never pressed)`,
           expectedStatus: "idle",
           expectedDialog: false,
+          expectedInputBox: step.expectedInputBox,
+          ...(step.expectedVerifyPasted ? { expectedVerifyPasted: step.expectedVerifyPasted } : {}),
           captureMode: "safe",
           isolatedConfig: true,
           gitInit: true,
@@ -1130,6 +1251,9 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           description,
           expectedStatus: "blocked",
           expectedDialog: true,
+          expectedDialogKind: "tool_approval",
+          expectedDialogInitialHighlight: "allow",
+          expectedInputBox: { kind: "unknown" },
           captureMode: "prompts",
           isolatedConfig: true,
           argv: ["claude", "--model", "haiku", "--permission-mode", "manual"],
@@ -1183,6 +1307,9 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         description: "Workspace trust confirmation dialog on startup in an untrusted git repo (isolated CODEX_HOME)",
         expectedStatus: "blocked",
         expectedDialog: true,
+        expectedDialogKind: "workspace_trust",
+        expectedDialogInitialHighlight: "allow",
+        expectedInputBox: { kind: "unknown" },
         captureMode: "safe",
         isolatedConfig: true,
         gitInit: true,
@@ -1220,6 +1347,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           description: `${step.description} (ANSI; isolated CODEX_HOME with the temp repo pre-trusted, placeholder API key, Enter never pressed)`,
           expectedStatus: "idle",
           expectedDialog: false,
+          expectedInputBox: step.expectedInputBox,
+          ...(step.expectedVerifyPasted ? { expectedVerifyPasted: step.expectedVerifyPasted } : {}),
           captureMode: "safe",
           isolatedConfig: true,
           gitInit: true,
@@ -1252,6 +1381,9 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             "Opt-in LLM-backed shell command approval dialog (read-only sandbox + on-request approvals, isolated CODEX_HOME seeded with host auth, dismissed with Esc)",
           expectedStatus: "blocked",
           expectedDialog: true,
+          expectedDialogKind: "tool_approval",
+          expectedDialogInitialHighlight: "allow",
+          expectedInputBox: { kind: "unknown" },
           captureMode: "prompts",
           isolatedConfig: true,
           gitInit: false,
@@ -1315,6 +1447,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         description: "Project-local .pi folder trust confirmation dialog on startup (isolated --agent-dir)",
         expectedStatus: "blocked",
         expectedDialog: true,
+        expectedDialogKind: "workspace_trust",
+        expectedDialogInitialHighlight: "allow",
         captureMode: "safe",
         isolatedConfig: true,
         argv: ["pi", "--no-session", "--agent-dir", "__CONFIG_DIR__"],
@@ -1358,6 +1492,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         description: "Workspace trust confirmation dialog on startup in an untrusted folder (never confirmed; host config untouched)",
         expectedStatus: "blocked",
         expectedDialog: true,
+        expectedDialogKind: "workspace_trust",
+        expectedDialogInitialHighlight: "allow",
         captureMode: "safe",
         isolatedConfig: false,
         argv: ["agy"],
@@ -1439,6 +1575,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
        * @param {string} scenario
        * @param {string} description
        * @param {{
+       *   expectedInputBox: ExpectedInputBoxSpec;
+       *   expectedVerifyPasted?: ExpectedVerifyPastedSpec;
        *   setup?: ScenarioSpec["setup"];
        *   interact: NonNullable<ScenarioSpec["interact"]>;
        * }} config
@@ -1450,6 +1588,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         description,
         expectedStatus: "idle",
         expectedDialog: false,
+        expectedInputBox: config.expectedInputBox,
+        ...(config.expectedVerifyPasted ? { expectedVerifyPasted: config.expectedVerifyPasted } : {}),
         captureMode: "safe",
         captureAnsi: true,
         isolatedConfig: false,
@@ -1463,6 +1603,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "idle-ansi",
           "Settled idle composer in Auto mode showing the real SGR 90 gray mode placeholder (capture-pane -e; session-only --settings)",
           {
+            expectedInputBox: { kind: "empty", alsoCheckStripped: true },
             interact: async ({ sendKeys, capture }) => waitForAgyIdle({ sendKeys, capture }),
           },
         ),
@@ -1470,6 +1611,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "idle-empty-ansi",
           "Settled idle composer with empty prompt (no placeholder) after typing and backspacing (capture-pane -e; session-only --settings)",
           {
+            expectedInputBox: { kind: "empty", alsoCheckStripped: true },
             interact: async ({ sendText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
               await sendText("a");
@@ -1483,6 +1625,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "draft-ansi",
           "Single-line user draft text in default foreground color (capture-pane -e; never submitted)",
           {
+            expectedInputBox: { kind: "draft", text: "explain how reconnect backoff works" },
+            expectedVerifyPasted: { text: "explain how reconnect backoff works", ok: true, stripAnsi: false },
             interact: async ({ sendText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
               await sendText("explain how reconnect backoff works");
@@ -1494,6 +1638,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "mention-popup-ansi",
           "Open @ file/context mention completion popup below the composer with workspace file candidates (capture-pane -e; never submitted)",
           {
+            expectedInputBox: { kind: "completion_menu", menuKind: "mention", text: "inspect @" },
+            expectedVerifyPasted: { text: "inspect @", ok: false, reason: "completion_menu", stripAnsi: false },
             setup: async ({ cwd }) => {
               await fsp.writeFile(path.join(cwd, "README.md"), "# Demo\n");
               await fsp.writeFile(path.join(cwd, "package.json"), '{"name":"demo"}\n');
@@ -1514,6 +1660,13 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "slash-popup-ansi",
           "Open / slash command completion popup for partial prefix `/co` highlighting `/config` (capture-pane -e; never submitted)",
           {
+            expectedInputBox: {
+              kind: "completion_menu",
+              menuKind: "slash",
+              text: "/co",
+              highlightedSlashIncludes: "/config",
+            },
+            expectedVerifyPasted: { text: "/co", ok: false, reason: "completion_menu", stripAnsi: false },
             interact: async ({ sendText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
               await sendText("/co");
@@ -1528,6 +1681,13 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "slash-bare-ansi",
           "Exact bare slash command `/compact` with the completion popup highlighting `/compact` (capture-pane -e; never submitted)",
           {
+            expectedInputBox: {
+              kind: "completion_menu",
+              menuKind: "slash",
+              text: "/compact",
+              highlightedSlashIncludes: "/compact",
+            },
+            expectedVerifyPasted: { text: "/compact", ok: true, stripAnsi: false },
             interact: async ({ sendText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
               await sendText("/compact");
@@ -1542,6 +1702,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "slash-cmd-args-ansi",
           "Slash command with free-form arguments (`/compact keep summary`): completion popup and hint row dismiss cleanly (capture-pane -e; never submitted)",
           {
+            expectedInputBox: { kind: "draft", text: "/compact keep summary" },
+            expectedVerifyPasted: { text: "/compact keep summary", ok: true, stripAnsi: false },
             interact: async ({ sendText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
               await sendText("/compact keep summary");
@@ -1556,6 +1718,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "slash-cmd-args-popup-ansi",
           "Slash command with argument completion (`/model gemini`): live argument picker and hint row remain open (capture-pane -e; never submitted)",
           {
+            expectedInputBox: { kind: "completion_menu", menuKind: "slash", text: "/model gemini" },
+            expectedVerifyPasted: { text: "/model gemini", ok: false, reason: "completion_menu", stripAnsi: false },
             interact: async ({ sendText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
               await sendText("/model gemini");
@@ -1570,6 +1734,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           "bash-mode-ansi",
           "Shell/bash mode activated by leading `!` (`! git status`) with bold-blue `!` prompt glyph and bash-mode footer (capture-pane -e; never submitted)",
           {
+            expectedInputBox: { kind: "bash_mode", text: "git status" },
+            expectedVerifyPasted: { text: "git status", ok: false, reason: "bash_mode", stripAnsi: false },
             interact: async ({ sendText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
               await sendText("!git status");
@@ -1588,6 +1754,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           description: "Opt-in LLM-backed command approval prompt (requires signed-in agy CLI)",
           expectedStatus: "blocked",
           expectedDialog: true,
+          expectedDialogKind: "tool_approval",
+          expectedDialogInitialHighlight: "allow",
           captureMode: "prompts",
           isolatedConfig: false,
           argv: ["agy"],
@@ -1639,8 +1807,14 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
 
   for (const agent of agents) {
     if (agent === "claude") {
-      /** @param {string} scenario @param {string} description @param {SequenceActionSpec[]} actions */
-      const claudeTrustSeq = (scenario, description, actions) => ({
+      /**
+       * @param {string} scenario
+       * @param {string} description
+       * @param {SequenceActionSpec[]} actions
+       * @param {ExpectedReplaySpec} expectedReplay
+       * @returns {SequenceSpec}
+       */
+      const claudeTrustSeq = (scenario, description, actions, expectedReplay) => ({
         agent: /** @type {const} */ ("claude"),
         scenario,
         description,
@@ -1664,6 +1838,7 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         initialExpectedDialog: true,
         initialWaitFor: /Is this a project you created or one you trust\?/i,
         actions,
+        expectedReplay,
       });
 
       specs.push(
@@ -1689,6 +1864,14 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
               settleMs: 1200,
             },
           ],
+          {
+            kind: "approval",
+            decision: "allow",
+            expectedOutcome: "approved",
+            expectedOptionScope: "persistent",
+            expectedSentKeys: [["down"], ["enter"]],
+            expectedFinalStatus: "idle",
+          },
         ),
         claudeTrustSeq(
           "trust-prompt-deny",
@@ -1704,11 +1887,24 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
               settleMs: 600,
             },
           ],
+          {
+            kind: "approval",
+            decision: "deny",
+            expectedOutcome: "denied",
+            expectedOptionScope: "deny",
+            expectedSentKeys: [["esc"]],
+          },
         ),
       );
     } else if (agent === "codex") {
-      /** @param {string} scenario @param {string} description @param {SequenceActionSpec[]} actions */
-      const codexTrustSeq = (scenario, description, actions) => ({
+      /**
+       * @param {string} scenario
+       * @param {string} description
+       * @param {SequenceActionSpec[]} actions
+       * @param {ExpectedReplaySpec} expectedReplay
+       * @returns {SequenceSpec}
+       */
+      const codexTrustSeq = (scenario, description, actions, expectedReplay) => ({
         agent: /** @type {const} */ ("codex"),
         scenario,
         description,
@@ -1727,6 +1923,7 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         initialExpectedDialog: true,
         initialWaitFor: /Trust this folder\?/i,
         actions,
+        expectedReplay,
       });
 
       specs.push(
@@ -1744,6 +1941,14 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
               settleMs: 1200,
             },
           ],
+          {
+            kind: "approval",
+            decision: "allow",
+            expectedOutcome: "approved",
+            expectedOptionScope: "persistent",
+            expectedSentKeys: [["enter"]],
+            expectedFinalStatus: "idle",
+          },
         ),
         codexTrustSeq(
           "trust-prompt-deny",
@@ -1759,11 +1964,25 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
               settleMs: 1000,
             },
           ],
+          {
+            kind: "approval",
+            decision: "deny",
+            expectedOutcome: "denied",
+            expectedOptionScope: "deny",
+            expectedSentKeys: [["esc"]],
+            expectedFinalStatus: "idle",
+          },
         ),
       );
     } else if (agent === "pi") {
-      /** @param {string} scenario @param {string} description @param {SequenceActionSpec[]} actions */
-      const piTrustSeq = (scenario, description, actions) => ({
+      /**
+       * @param {string} scenario
+       * @param {string} description
+       * @param {SequenceActionSpec[]} actions
+       * @param {ExpectedReplaySpec} expectedReplay
+       * @returns {SequenceSpec}
+       */
+      const piTrustSeq = (scenario, description, actions, expectedReplay) => ({
         agent: /** @type {const} */ ("pi"),
         scenario,
         description,
@@ -1795,6 +2014,7 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         initialExpectedDialog: true,
         initialWaitFor: /Trust project folder\?/i,
         actions,
+        expectedReplay,
       });
 
       specs.push(
@@ -1812,6 +2032,14 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
               settleMs: 1200,
             },
           ],
+          {
+            kind: "approval",
+            decision: "allow",
+            expectedOutcome: "approved",
+            expectedOptionScope: "persistent",
+            expectedSentKeys: [["enter"]],
+            expectedFinalStatus: "idle",
+          },
         ),
         piTrustSeq(
           "trust-prompt-deny",
@@ -1827,6 +2055,14 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
               settleMs: 1000,
             },
           ],
+          {
+            kind: "approval",
+            decision: "deny",
+            expectedOutcome: "denied",
+            expectedOptionScope: "deny",
+            expectedSentKeys: [["esc"]],
+            expectedFinalStatus: "idle",
+          },
         ),
       );
     } else if (agent === "agy") {
@@ -1867,6 +2103,10 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
             settleMs: 600,
           },
         ],
+        expectedReplay: {
+          kind: "nav_key_stability",
+          navStepIndices: [0, 1, 2],
+        },
       });
     }
   }
@@ -1933,78 +2173,94 @@ async function probeVersion(bin, args = ["--version"]) {
  * }>}
  */
 async function captureScenarioInIsolatedTmux(spec, opts) {
-  // Keep TMUX_TMPDIR short under /tmp so macOS's 104-byte Unix socket path limit is never exceeded.
-  const tmuxTmpDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-tui-"));
-  const cwd = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cwd-"));
-  const configDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cfg-"));
-
-  /** @type {NodeJS.ProcessEnv} */
-  const env = { ...process.env };
-  // Never leak the host agent's own session/config wiring (e.g. when capturing from inside Claude Code or Codex).
-  for (const key of Object.keys(env)) {
-    if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete env[key];
-  }
-  Object.assign(env, {
-    TMUX_TMPDIR: tmuxTmpDir,
-    TERM: "xterm-256color",
-    ...(spec.extraEnv ? spec.extraEnv({ cwd, configDir }) : {}),
-  });
-
-  const sessionName = "pmxcap";
-  const targetPane = `${sessionName}:0.0`;
-  const useAnsi = Boolean(opts.ansi || spec.captureAnsi);
-  const captureArgs = useAnsi ? ["capture-pane", "-e", "-p", "-t", targetPane] : ["capture-pane", "-p", "-t", targetPane];
-  const resolvedArgv = spec.argv.map((arg) => arg.replaceAll("__CONFIG_DIR__", configDir).replaceAll("__CWD__", cwd));
-
-  /**
-   * `-f /dev/null`: the isolated server never reads the user's tmux.conf (e.g. `base-index 1` would move the pane).
-   * @param {string[]} args
-   */
-  const runTmux = (args) =>
-    execFileAsync(opts.tmuxBin, ["-f", "/dev/null", ...args], {
-      env,
-      encoding: "utf8",
-      timeout: Math.max(opts.timeoutMs, 5000),
-      maxBuffer: 4 * 1024 * 1024,
-    });
-
-  const capturePane = async () => {
-    const { stdout } = await runTmux(captureArgs);
-    return stdout;
-  };
-
-  /**
-   * Poll until the pane output is non-empty and unchanged across consecutive samples.
-   * @param {number} [ms]
-   */
-  const waitStable = async (ms = opts.timeoutMs) => {
-    const intervalMs = 250;
-    const steps = Math.max(4, Math.ceil(ms / intervalMs));
-    let prev = "";
-    let stableCount = 0;
-    let last = "";
-    for (let i = 0; i < steps; i++) {
-      await new Promise((r) => setTimeout(r, intervalMs));
-      last = await capturePane();
-      if (last.trim().length > 0 && last === prev) {
-        stableCount += 1;
-        if (stableCount >= 5) break;
-      } else {
-        stableCount = 0;
-        prev = last;
-      }
-    }
-    return last;
-  };
+  /** @type {string | null} */
+  let tmuxTmpDir = null;
+  /** @type {string | null} */
+  let cwd = null;
+  /** @type {string | null} */
+  let configDir = null;
+  /** @type {NodeJS.ProcessEnv | null} */
+  let env = null;
+  let tmuxStarted = false;
 
   try {
+    // Keep TMUX_TMPDIR short under /tmp so macOS's 104-byte Unix socket path limit is never exceeded.
+    tmuxTmpDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-tui-"));
+    cwd = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cwd-"));
+    configDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cfg-"));
+    const resolvedCwd = cwd;
+    const resolvedConfigDir = configDir;
+
+    /** @type {NodeJS.ProcessEnv} */
+    const localEnv = { ...process.env };
+    // Never leak the host agent's own session/config wiring (e.g. when capturing from inside Claude Code or Codex).
+    for (const key of Object.keys(localEnv)) {
+      if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete localEnv[key];
+    }
+    Object.assign(localEnv, {
+      TMUX_TMPDIR: tmuxTmpDir,
+      TERM: "xterm-256color",
+      ...(spec.extraEnv ? spec.extraEnv({ cwd: resolvedCwd, configDir: resolvedConfigDir }) : {}),
+    });
+    env = localEnv;
+
+    const sessionName = "pmxcap";
+    const targetPane = `${sessionName}:0.0`;
+    const useAnsi = Boolean(opts.ansi || spec.captureAnsi);
+    const captureArgs = useAnsi ? ["capture-pane", "-e", "-p", "-t", targetPane] : ["capture-pane", "-p", "-t", targetPane];
+    const resolvedArgv = spec.argv.map((arg) =>
+      arg.replaceAll("__CONFIG_DIR__", resolvedConfigDir).replaceAll("__CWD__", resolvedCwd),
+    );
+
+    /**
+     * `-f /dev/null`: the isolated server never reads the user's tmux.conf (e.g. `base-index 1` would move the pane).
+     * @param {string[]} args
+     */
+    const runTmux = (args) =>
+      execFileAsync(opts.tmuxBin, ["-f", "/dev/null", ...args], {
+        env: localEnv,
+        encoding: "utf8",
+        timeout: Math.max(opts.timeoutMs, 5000),
+        maxBuffer: 4 * 1024 * 1024,
+      });
+
+    const capturePane = async () => {
+      const { stdout } = await runTmux(captureArgs);
+      return stdout;
+    };
+
+    /**
+     * Poll until the pane output is non-empty and unchanged across consecutive samples.
+     * @param {number} [ms]
+     */
+    const waitStable = async (ms = opts.timeoutMs) => {
+      const intervalMs = 250;
+      const steps = Math.max(4, Math.ceil(ms / intervalMs));
+      let prev = "";
+      let stableCount = 0;
+      let last = "";
+      for (let i = 0; i < steps; i++) {
+        await new Promise((r) => setTimeout(r, intervalMs));
+        last = await capturePane();
+        if (last.trim().length > 0 && last === prev) {
+          stableCount += 1;
+          if (stableCount >= 5) break;
+        } else {
+          stableCount = 0;
+          prev = last;
+        }
+      }
+      return last;
+    };
+
     if (spec.gitInit) {
-      await execFileAsync("git", ["init", "-q"], { cwd, env, timeout: 5000 });
+      await execFileAsync("git", ["init", "-q"], { cwd: resolvedCwd, env: localEnv, timeout: 5000 });
     }
     if (spec.setup) {
-      await spec.setup({ cwd, configDir });
+      await spec.setup({ cwd: resolvedCwd, configDir: resolvedConfigDir });
     }
 
+    tmuxStarted = true;
     // Set remain-on-exit server-wide before the session exists so an agent that exits at once keeps its last screen.
     await runTmux([
       "start-server",
@@ -2023,7 +2279,7 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
       "-y",
       String(spec.rows ?? opts.rows),
       "-c",
-      cwd,
+      resolvedCwd,
       "--",
       ...resolvedArgv,
     ]);
@@ -2032,9 +2288,9 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
     /** @param {string} text */
     const redact = (text) =>
       redactScreenText(text, {
-        cwd,
-        cwdParent: path.dirname(cwd),
-        configDir,
+        cwd: resolvedCwd,
+        cwdParent: path.dirname(resolvedCwd),
+        configDir: resolvedConfigDir,
         home: os.homedir(),
         username: userInfo.username,
         hostname: os.hostname(),
@@ -2095,7 +2351,7 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
     const redacted = redact(rawScreen);
 
     const sanitizedArgv = resolvedArgv.map((arg) =>
-      arg.replaceAll(configDir, "<CONFIG_DIR>").replaceAll(cwd, "<CWD>"),
+      arg.replaceAll(resolvedConfigDir, "<CONFIG_DIR>").replaceAll(resolvedCwd, "<CWD>"),
     );
 
     return {
@@ -2106,17 +2362,19 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
       resolvedArgv: sanitizedArgv,
     };
   } finally {
-    await execFileAsync(opts.tmuxBin, ["kill-server"], { env, timeout: 5000 }).catch(() => undefined);
-    // Give child processes inside the killed tmux server a brief moment to release temp config dirs.
-    await new Promise((r) => setTimeout(r, 150));
-    if (spec.teardown) {
+    if (tmuxStarted && env) {
+      await execFileAsync(opts.tmuxBin, ["kill-server"], { env, timeout: 5000 }).catch(() => undefined);
+      // Give child processes inside the killed tmux server a brief moment to release temp config dirs.
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (spec.teardown && cwd && configDir) {
       await spec.teardown({ cwd, configDir }).catch((error) => {
         console.error(`[teardown] ${spec.agent}/${spec.scenario}: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
-    await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
-    await fsp.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
-    await fsp.rm(configDir, { recursive: true, force: true }).catch(() => undefined);
+    if (tmuxTmpDir) await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
+    if (cwd) await fsp.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+    if (configDir) await fsp.rm(configDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -2145,81 +2403,97 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
  * }>}
  */
 async function captureSequenceInIsolatedTmux(spec, opts) {
-  const tmuxTmpDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-tui-"));
-  const cwd = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cwd-"));
-  const configDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cfg-"));
-
-  /** @type {NodeJS.ProcessEnv} */
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete env[key];
-  }
-  Object.assign(env, {
-    TMUX_TMPDIR: tmuxTmpDir,
-    TERM: "xterm-256color",
-    ...(spec.extraEnv ? spec.extraEnv({ cwd, configDir }) : {}),
-  });
-
-  const sessionName = "pmxcap";
-  const targetPane = `${sessionName}:0.0`;
-  const useAnsi = Boolean(opts.ansi || spec.captureAnsi);
-  const captureArgs = useAnsi ? ["capture-pane", "-e", "-p", "-t", targetPane] : ["capture-pane", "-p", "-t", targetPane];
-  const resolvedArgv = spec.argv.map((arg) => arg.replaceAll("__CONFIG_DIR__", configDir).replaceAll("__CWD__", cwd));
-
-  /** @param {string[]} args */
-  const runTmux = (args) =>
-    execFileAsync(opts.tmuxBin, ["-f", "/dev/null", ...args], {
-      env,
-      encoding: "utf8",
-      timeout: Math.max(opts.timeoutMs, 5000),
-      maxBuffer: 4 * 1024 * 1024,
-    });
-
-  const capturePane = async () => {
-    const { stdout } = await runTmux(captureArgs);
-    return stdout;
-  };
-
-  const isPaneDead = async () => {
-    const { stdout } = await runTmux(["display-message", "-p", "-t", targetPane, "#{pane_dead}"]);
-    return stdout.trim() === "1";
-  };
-
-  /** @param {number} ms */
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  /**
-   * Poll until the screen satisfies `predicate`, then settle for `settleMs` and capture the settled screen.
-   * @param {(plain: string, dead: boolean) => boolean} predicate
-   * @param {number} timeoutMs
-   * @param {number} settleMs
-   * @returns {Promise<{ screen: string; dead: boolean } | null>}
-   */
-  const waitUntil = async (predicate, timeoutMs, settleMs) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      await sleep(150);
-      const raw = await capturePane();
-      const dead = await isPaneDead();
-      if (!predicate(stripAnsiEscapes(raw), dead)) continue;
-      if (settleMs > 0) await sleep(settleMs);
-      const settled = await capturePane();
-      const settledDead = await isPaneDead();
-      if (predicate(stripAnsiEscapes(settled), settledDead)) {
-        return { screen: settled, dead: settledDead };
-      }
-    }
-    return null;
-  };
+  /** @type {string | null} */
+  let tmuxTmpDir = null;
+  /** @type {string | null} */
+  let cwd = null;
+  /** @type {string | null} */
+  let configDir = null;
+  /** @type {NodeJS.ProcessEnv | null} */
+  let env = null;
+  let tmuxStarted = false;
 
   try {
+    tmuxTmpDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-tui-"));
+    cwd = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cwd-"));
+    configDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cfg-"));
+    const resolvedCwd = cwd;
+    const resolvedConfigDir = configDir;
+
+    /** @type {NodeJS.ProcessEnv} */
+    const localEnv = { ...process.env };
+    for (const key of Object.keys(localEnv)) {
+      if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete localEnv[key];
+    }
+    Object.assign(localEnv, {
+      TMUX_TMPDIR: tmuxTmpDir,
+      TERM: "xterm-256color",
+      ...(spec.extraEnv ? spec.extraEnv({ cwd: resolvedCwd, configDir: resolvedConfigDir }) : {}),
+    });
+    env = localEnv;
+
+    const sessionName = "pmxcap";
+    const targetPane = `${sessionName}:0.0`;
+    const useAnsi = Boolean(opts.ansi || spec.captureAnsi);
+    const captureArgs = useAnsi ? ["capture-pane", "-e", "-p", "-t", targetPane] : ["capture-pane", "-p", "-t", targetPane];
+    const resolvedArgv = spec.argv.map((arg) =>
+      arg.replaceAll("__CONFIG_DIR__", resolvedConfigDir).replaceAll("__CWD__", resolvedCwd),
+    );
+
+    /** @param {string[]} args */
+    const runTmux = (args) =>
+      execFileAsync(opts.tmuxBin, ["-f", "/dev/null", ...args], {
+        env: localEnv,
+        encoding: "utf8",
+        timeout: Math.max(opts.timeoutMs, 5000),
+        maxBuffer: 4 * 1024 * 1024,
+      });
+
+    const capturePane = async () => {
+      const { stdout } = await runTmux(captureArgs);
+      return stdout;
+    };
+
+    const isPaneDead = async () => {
+      const { stdout } = await runTmux(["display-message", "-p", "-t", targetPane, "#{pane_dead}"]);
+      return stdout.trim() === "1";
+    };
+
+    /** @param {number} ms */
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    /**
+     * Poll until the screen satisfies `predicate`, then settle for `settleMs` and capture the settled screen.
+     * @param {(plain: string, dead: boolean) => boolean} predicate
+     * @param {number} timeoutMs
+     * @param {number} settleMs
+     * @returns {Promise<{ screen: string; dead: boolean } | null>}
+     */
+    const waitUntil = async (predicate, timeoutMs, settleMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(150);
+        const raw = await capturePane();
+        const dead = await isPaneDead();
+        if (!predicate(stripAnsiEscapes(raw), dead)) continue;
+        if (settleMs > 0) await sleep(settleMs);
+        const settled = await capturePane();
+        const settledDead = await isPaneDead();
+        if (predicate(stripAnsiEscapes(settled), settledDead)) {
+          return { screen: settled, dead: settledDead };
+        }
+      }
+      return null;
+    };
+
     if (spec.gitInit) {
-      await execFileAsync("git", ["init", "-q"], { cwd, env, timeout: 5000 });
+      await execFileAsync("git", ["init", "-q"], { cwd: resolvedCwd, env: localEnv, timeout: 5000 });
     }
     if (spec.setup) {
-      await spec.setup({ cwd, configDir });
+      await spec.setup({ cwd: resolvedCwd, configDir: resolvedConfigDir });
     }
 
+    tmuxStarted = true;
     await runTmux([
       "start-server",
       ";",
@@ -2237,7 +2511,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
       "-y",
       String(spec.rows ?? opts.rows),
       "-c",
-      cwd,
+      resolvedCwd,
       "--",
       ...resolvedArgv,
     ]);
@@ -2246,9 +2520,9 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
     /** @param {string} text */
     const redact = (text) =>
       redactScreenText(text, {
-        cwd,
-        cwdParent: path.dirname(cwd),
-        configDir,
+        cwd: resolvedCwd,
+        cwdParent: path.dirname(resolvedCwd),
+        configDir: resolvedConfigDir,
         home: os.homedir(),
         username: userInfo.username,
         hostname: os.hostname(),
@@ -2324,7 +2598,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
     }
 
     const sanitizedArgv = resolvedArgv.map((arg) =>
-      arg.replaceAll(configDir, "<CONFIG_DIR>").replaceAll(cwd, "<CWD>"),
+      arg.replaceAll(resolvedConfigDir, "<CONFIG_DIR>").replaceAll(resolvedCwd, "<CWD>"),
     );
 
     return {
@@ -2334,16 +2608,18 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
       resolvedArgv: sanitizedArgv,
     };
   } finally {
-    await execFileAsync(opts.tmuxBin, ["kill-server"], { env, timeout: 5000 }).catch(() => undefined);
-    await new Promise((r) => setTimeout(r, 150));
-    if (spec.teardown) {
+    if (tmuxStarted && env) {
+      await execFileAsync(opts.tmuxBin, ["kill-server"], { env, timeout: 5000 }).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (spec.teardown && cwd && configDir) {
       await spec.teardown({ cwd, configDir }).catch((error) => {
         console.error(`[teardown] ${spec.agent}/${spec.scenario}: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
-    await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
-    await fsp.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
-    await fsp.rm(configDir, { recursive: true, force: true }).catch(() => undefined);
+    if (tmuxTmpDir) await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
+    if (cwd) await fsp.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+    if (configDir) await fsp.rm(configDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -2352,7 +2628,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
  * @param {CaptureCliOptions} opts
  * @param {string} targetDir
  */
-async function runCaptureToDir(opts, targetDir) {
+export async function runCaptureToDir(opts, targetDir) {
   const tmuxVersion = await probeVersion(opts.tmuxBin, ["-V"]);
   if (!tmuxVersion) {
     throw new Error(`tmux binary "${opts.tmuxBin}" not found or failed to execute`);
@@ -2363,6 +2639,9 @@ async function runCaptureToDir(opts, targetDir) {
   for (const agent of opts.agents) {
     cliVersions[agent] = await probeVersion(agent, ["--version"]);
   }
+
+  const isolatedOnly = Boolean(opts.isolatedOnly);
+  const continueOnError = Boolean(opts.continueOnError);
 
   const allStaticSpecs = buildScenarioSpecs(opts.agents, opts.includePrompts);
   const allSequenceSpecs = buildSequenceSpecs(opts.agents, opts.includePrompts);
@@ -2378,161 +2657,218 @@ async function runCaptureToDir(opts, targetDir) {
       );
     }
   }
-  const specs = wanted ? allStaticSpecs.filter((spec) => wanted.includes(spec.scenario)) : allStaticSpecs;
-  const sequenceSpecs = wanted ? allSequenceSpecs.filter((spec) => wanted.includes(spec.scenario)) : allSequenceSpecs;
+  const specs = (wanted ? allStaticSpecs.filter((spec) => wanted.includes(spec.scenario)) : allStaticSpecs).filter(
+    (spec) => !isolatedOnly || spec.isolatedConfig !== false,
+  );
+  const sequenceSpecs = (
+    wanted ? allSequenceSpecs.filter((spec) => wanted.includes(spec.scenario)) : allSequenceSpecs
+  ).filter((spec) => !isolatedOnly || spec.isolatedConfig !== false);
   /** @type {Array<{ agent: AgentId; scenario: string; screenFile: string; metaFile: string; expectedStatus: string; expectedDialog: boolean; cliVersion: string | null }>} */
   const entries = [];
   /** @type {Array<{ agent: AgentId; scenario: string; metaFile: string; stepCount: number; cliVersion: string | null }>} */
   const sequenceEntries = [];
+  /** @type {CaptureError[]} */
+  const errors = [];
 
   await fsp.mkdir(targetDir, { recursive: true });
 
   for (const spec of specs) {
     const cliVersion = cliVersions[spec.agent];
     if (!cliVersion) {
-      console.error(`[skip] ${spec.agent}/${spec.scenario}: binary "${spec.agent}" not found on PATH`);
+      const message = `binary "${spec.agent}" not found on PATH`;
+      console.error(`[skip] ${spec.agent}/${spec.scenario}: ${message}`);
+      if (continueOnError) {
+        errors.push({
+          agent: spec.agent,
+          scenario: spec.scenario,
+          kind: "static",
+          reason: "cli_missing",
+          message,
+        });
+      }
       continue;
     }
-    const captured = await captureScenarioInIsolatedTmux(spec, {
-      cols: opts.cols,
-      rows: opts.rows,
-      timeoutMs: opts.timeoutMs,
-      tmuxBin: opts.tmuxBin,
-      ansi: opts.ansi,
-    });
-    if (!captured.screenText.trim()) {
-      throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} (paneDead=${captured.paneDead})`);
+    try {
+      const captured = await captureScenarioInIsolatedTmux(spec, {
+        cols: opts.cols,
+        rows: opts.rows,
+        timeoutMs: opts.timeoutMs,
+        tmuxBin: opts.tmuxBin,
+        ansi: opts.ansi,
+      });
+      if (!captured.screenText.trim()) {
+        throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} (paneDead=${captured.paneDead})`);
+      }
+
+      const agentDir = path.join(targetDir, spec.agent);
+      await fsp.mkdir(agentDir, { recursive: true });
+      const screenFile = `${spec.agent}/${spec.scenario}.screen.txt`;
+      const metaFile = `${spec.agent}/${spec.scenario}.meta.json`;
+      const screenSha256 = createHash("sha256").update(captured.screenText).digest("hex");
+
+      const meta = {
+        schemaVersion: 1,
+        agent: spec.agent,
+        scenario: spec.scenario,
+        description: spec.description,
+        expectedStatus: spec.expectedStatus,
+        expectedDialog: spec.expectedDialog,
+        captureMode: spec.captureMode,
+        isolatedConfig: spec.isolatedConfig,
+        cliVersion,
+        tmuxVersion,
+        geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
+        ...(spec.input ? { input: spec.input } : {}),
+        captureArgs: captured.captureArgs,
+        argv: captured.resolvedArgv,
+        capturedAt: new Date().toISOString(),
+        platform: process.platform,
+        paneDead: captured.paneDead,
+        redactions: captured.redactions,
+        screenSha256,
+      };
+
+      await fsp.writeFile(path.join(targetDir, screenFile), captured.screenText, "utf8");
+      await fsp.writeFile(path.join(targetDir, metaFile), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+      entries.push({
+        agent: spec.agent,
+        scenario: spec.scenario,
+        screenFile,
+        metaFile,
+        expectedStatus: spec.expectedStatus,
+        expectedDialog: spec.expectedDialog,
+        cliVersion,
+      });
+      console.log(`[captured] ${spec.agent}/${spec.scenario} (${cliVersion}, ${captured.screenText.split("\n").length} lines)`);
+    } catch (error) {
+      if (!continueOnError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[error] ${spec.agent}/${spec.scenario}: ${message}`);
+      errors.push({
+        agent: spec.agent,
+        scenario: spec.scenario,
+        kind: "static",
+        reason: "capture_failed",
+        message,
+      });
     }
-
-    const agentDir = path.join(targetDir, spec.agent);
-    await fsp.mkdir(agentDir, { recursive: true });
-    const screenFile = `${spec.agent}/${spec.scenario}.screen.txt`;
-    const metaFile = `${spec.agent}/${spec.scenario}.meta.json`;
-    const screenSha256 = createHash("sha256").update(captured.screenText).digest("hex");
-
-    const meta = {
-      schemaVersion: 1,
-      agent: spec.agent,
-      scenario: spec.scenario,
-      description: spec.description,
-      expectedStatus: spec.expectedStatus,
-      expectedDialog: spec.expectedDialog,
-      captureMode: spec.captureMode,
-      isolatedConfig: spec.isolatedConfig,
-      cliVersion,
-      tmuxVersion,
-      geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
-      ...(spec.input ? { input: spec.input } : {}),
-      captureArgs: captured.captureArgs,
-      argv: captured.resolvedArgv,
-      capturedAt: new Date().toISOString(),
-      platform: process.platform,
-      paneDead: captured.paneDead,
-      redactions: captured.redactions,
-      screenSha256,
-    };
-
-    await fsp.writeFile(path.join(targetDir, screenFile), captured.screenText, "utf8");
-    await fsp.writeFile(path.join(targetDir, metaFile), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
-    entries.push({
-      agent: spec.agent,
-      scenario: spec.scenario,
-      screenFile,
-      metaFile,
-      expectedStatus: spec.expectedStatus,
-      expectedDialog: spec.expectedDialog,
-      cliVersion,
-    });
-    console.log(`[captured] ${spec.agent}/${spec.scenario} (${cliVersion}, ${captured.screenText.split("\n").length} lines)`);
   }
 
   for (const spec of sequenceSpecs) {
     const cliVersion = cliVersions[spec.agent];
     if (!cliVersion) {
-      console.error(`[skip] ${spec.agent}/${spec.scenario} (sequence): binary "${spec.agent}" not found on PATH`);
+      const message = `binary "${spec.agent}" not found on PATH`;
+      console.error(`[skip] ${spec.agent}/${spec.scenario} (sequence): ${message}`);
+      if (continueOnError) {
+        errors.push({
+          agent: spec.agent,
+          scenario: spec.scenario,
+          kind: "sequence",
+          reason: "cli_missing",
+          message,
+        });
+      }
       continue;
     }
-    const captured = await captureSequenceInIsolatedTmux(spec, {
-      cols: opts.cols,
-      rows: opts.rows,
-      timeoutMs: opts.timeoutMs,
-      tmuxBin: opts.tmuxBin,
-      ansi: opts.ansi,
-    });
+    try {
+      const captured = await captureSequenceInIsolatedTmux(spec, {
+        cols: opts.cols,
+        rows: opts.rows,
+        timeoutMs: opts.timeoutMs,
+        tmuxBin: opts.tmuxBin,
+        ansi: opts.ansi,
+      });
 
-    const agentDir = path.join(targetDir, spec.agent);
-    await fsp.mkdir(agentDir, { recursive: true });
-    const metaFile = `${spec.agent}/${spec.scenario}.meta.json`;
-    /** @type {CapturedSequenceStepMeta[]} */
-    const stepMetas = [];
-
-    for (const step of captured.steps) {
-      if (!step.screenText.trim() && !step.paneDead) {
-        throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} step ${step.index} (${step.label})`);
+      for (const step of captured.steps) {
+        if (!step.screenText.trim() && !step.paneDead) {
+          throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} step ${step.index} (${step.label})`);
+        }
       }
-      const padded = String(step.index).padStart(2, "0");
-      const safeLabel = step.label.replace(/[^a-z0-9_-]/gi, "-");
-      const screenFile = `${spec.agent}/${spec.scenario}.${padded}-${safeLabel}.screen.txt`;
-      const screenSha256 = createHash("sha256").update(step.screenText).digest("hex");
-      await fsp.writeFile(path.join(targetDir, screenFile), step.screenText, "utf8");
-      stepMetas.push({
-        index: step.index,
-        label: step.label,
-        keys: step.keys,
-        tmuxKeys: step.tmuxKeys,
-        screenFile,
-        screenSha256,
-        expectedStatus: step.expectedStatus,
-        expectedDialog: step.expectedDialog,
-        paneDead: step.paneDead,
-        redactions: step.redactions,
+
+      const agentDir = path.join(targetDir, spec.agent);
+      await fsp.mkdir(agentDir, { recursive: true });
+      const metaFile = `${spec.agent}/${spec.scenario}.meta.json`;
+      /** @type {CapturedSequenceStepMeta[]} */
+      const stepMetas = [];
+
+      for (const step of captured.steps) {
+        const padded = String(step.index).padStart(2, "0");
+        const safeLabel = step.label.replace(/[^a-z0-9_-]/gi, "-");
+        const screenFile = `${spec.agent}/${spec.scenario}.${padded}-${safeLabel}.screen.txt`;
+        const screenSha256 = createHash("sha256").update(step.screenText).digest("hex");
+        await fsp.writeFile(path.join(targetDir, screenFile), step.screenText, "utf8");
+        stepMetas.push({
+          index: step.index,
+          label: step.label,
+          keys: step.keys,
+          tmuxKeys: step.tmuxKeys,
+          screenFile,
+          screenSha256,
+          expectedStatus: step.expectedStatus,
+          expectedDialog: step.expectedDialog,
+          paneDead: step.paneDead,
+          redactions: step.redactions,
+        });
+      }
+
+      const sequenceSha256 = createHash("sha256")
+        .update(JSON.stringify(stepMetas.map((s) => ({ label: s.label, keys: s.keys, screenSha256: s.screenSha256 }))))
+        .digest("hex");
+
+      const meta = {
+        schemaVersion: 1,
+        kind: "sequence",
+        agent: spec.agent,
+        scenario: spec.scenario,
+        description: spec.description,
+        captureMode: spec.captureMode,
+        isolatedConfig: spec.isolatedConfig,
+        cliVersion,
+        tmuxVersion,
+        geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
+        captureArgs: captured.captureArgs,
+        argv: captured.resolvedArgv,
+        capturedAt: new Date().toISOString(),
+        platform: process.platform,
+        redactions: captured.redactions,
+        sequenceSha256,
+        steps: stepMetas,
+      };
+
+      await fsp.writeFile(path.join(targetDir, metaFile), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+      sequenceEntries.push({
+        agent: spec.agent,
+        scenario: spec.scenario,
+        metaFile,
+        stepCount: stepMetas.length,
+        cliVersion,
+      });
+      console.log(`[captured-sequence] ${spec.agent}/${spec.scenario} (${cliVersion}, ${stepMetas.length} frames)`);
+    } catch (error) {
+      if (!continueOnError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[error] ${spec.agent}/${spec.scenario} (sequence): ${message}`);
+      errors.push({
+        agent: spec.agent,
+        scenario: spec.scenario,
+        kind: "sequence",
+        reason: "capture_failed",
+        message,
       });
     }
-
-    const sequenceSha256 = createHash("sha256")
-      .update(JSON.stringify(stepMetas.map((s) => ({ label: s.label, keys: s.keys, screenSha256: s.screenSha256 }))))
-      .digest("hex");
-
-    const meta = {
-      schemaVersion: 1,
-      kind: "sequence",
-      agent: spec.agent,
-      scenario: spec.scenario,
-      description: spec.description,
-      captureMode: spec.captureMode,
-      isolatedConfig: spec.isolatedConfig,
-      cliVersion,
-      tmuxVersion,
-      geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
-      captureArgs: captured.captureArgs,
-      argv: captured.resolvedArgv,
-      capturedAt: new Date().toISOString(),
-      platform: process.platform,
-      redactions: captured.redactions,
-      sequenceSha256,
-      steps: stepMetas,
-    };
-
-    await fsp.writeFile(path.join(targetDir, metaFile), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
-    sequenceEntries.push({
-      agent: spec.agent,
-      scenario: spec.scenario,
-      metaFile,
-      stepCount: stepMetas.length,
-      cliVersion,
-    });
-    console.log(`[captured-sequence] ${spec.agent}/${spec.scenario} (${cliVersion}, ${stepMetas.length} frames)`);
   }
 
-  /** @type {{ schemaVersion: number; tmuxVersion: string; geometry: { cols: number; rows: number }; includePrompts: boolean; capturedAt: string; fixtures: typeof entries; sequences: typeof sequenceEntries }} */
+  /** @type {{ schemaVersion: number; tmuxVersion: string; cliVersions: Record<string, string | null>; geometry: { cols: number; rows: number }; includePrompts: boolean; capturedAt: string; fixtures: typeof entries; sequences: typeof sequenceEntries; errors?: CaptureError[] }} */
   let manifest = {
     schemaVersion: 1,
     tmuxVersion,
+    cliVersions,
     geometry: { cols: opts.cols, rows: opts.rows },
     includePrompts: opts.includePrompts,
     capturedAt: new Date().toISOString(),
     fixtures: entries,
     sequences: sequenceEntries,
+    ...(continueOnError || errors.length > 0 ? { errors } : {}),
   };
   const manifestPath = path.join(targetDir, "manifest.json");
   if (wanted && fs.existsSync(manifestPath)) {
@@ -2561,13 +2897,20 @@ async function runCaptureToDir(opts, targetDir) {
     };
     manifest = {
       ...existing,
+      cliVersions: { ...(existing.cliVersions ?? {}), ...cliVersions },
       includePrompts: Boolean(existing.includePrompts) || opts.includePrompts,
       fixtures: mergeByKey(existing.fixtures, entries),
       sequences: mergeByKey(existing.sequences, sequenceEntries),
+      ...(continueOnError || errors.length > 0 ? { errors } : {}),
     };
   }
   await fsp.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-  return { ...manifest, fixtures: entries, sequences: sequenceEntries };
+  return {
+    ...manifest,
+    fixtures: entries,
+    sequences: sequenceEntries,
+    ...(continueOnError || errors.length > 0 ? { errors } : {}),
+  };
 }
 
 /**
@@ -2650,6 +2993,13 @@ export async function main(argv) {
         driftCount += 1;
       } else {
         console.log(`[ok] ${seq.agent}/${seq.scenario} (${actualSteps.length} frames) matches checked-in sequence`);
+      }
+    }
+
+    if (freshManifest.errors && freshManifest.errors.length > 0) {
+      for (const err of freshManifest.errors) {
+        console.error(`[error] ${err.agent}/${err.scenario} (${err.kind}, ${err.reason}): ${err.message}`);
+        driftCount += 1;
       }
     }
 
