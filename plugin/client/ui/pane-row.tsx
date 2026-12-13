@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { usePaseo } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { agentLabel, backendLabel, deriveProject, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
+import { agentLabel, agentRowSummary, backendLabel, deriveProject, errorMessage, harnessBadgeSpec, isFinishedUnseen, remoteHostOf, isLocalPiAgent, plainRowTitle, primaryRowAction, rowActions, statusLabel, type PrimaryRowAction } from "../helpers.js";
 import { agentPlace } from "../../shared/labels.js";
 import { rowTexts, rowTickIntervalMs } from "../row.js";
 import { paneBackend, type FlatAgent } from "../view.js";
@@ -75,6 +75,7 @@ export const PaneRowContent = memo(function PaneRowContent({
     grouped: true,
     extraContext,
   });
+  const rowSummary = agentRowSummary(item.agent);
   const wideHead = head && headSuffix ? `${head} ${headSuffix}` : head;
   const line2Lead = [compact ? null : wideHead, place].filter(Boolean).join(" · ");
   const line2Pin = pin || null;
@@ -101,6 +102,11 @@ export const PaneRowContent = memo(function PaneRowContent({
       {leading}
       <View style={styles.paneMain}>
         {titleRow}
+        {rowSummary ? (
+          <Text style={[styles.muted, styles.paneSummary]} numberOfLines={1} testID="mux-row-summary">
+            {rowSummary.text}
+          </Text>
+        ) : null}
         {hasLine2 ? (
           <View style={styles.paneMeta}>
             {line2Lead ? (

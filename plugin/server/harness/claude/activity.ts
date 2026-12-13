@@ -1,9 +1,23 @@
-import { cleanIso, cleanModel, laterIso } from "../../activity.js";
+import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
 import { isSyntheticUserText } from "./transcript.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function extractClaudeAssistantExcerpt(content: unknown): string | null {
+  if (typeof content === "string") return cleanSummaryText(content);
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const block of content) {
+    const part = record(block);
+    if (part?.type === "text" && typeof part.text === "string") {
+      const cleaned = cleanSummaryText(part.text, Number.MAX_SAFE_INTEGER);
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+  return parts.length > 0 ? cleanSummaryText(parts.join(" ")) : null;
 }
 
 /**
@@ -54,6 +68,16 @@ export function foldClaudeTranscriptLines(previous: TranscriptSummary, lines: It
         const message = record(entry.message);
         const recorded = cleanModel(message?.model);
         if (recorded) next.model = recorded;
+        const isApiError =
+          entry.isApiErrorMessage === true ||
+          (typeof entry.error === "string" && entry.error.trim().length > 0);
+        if (!isApiError) {
+          const excerpt = extractClaudeAssistantExcerpt(message?.content);
+          if (excerpt) {
+            next.lastAssistantExcerpt = excerpt;
+            next.lastAssistantExcerptAt = at;
+          }
+        }
         break;
       }
       case "api-request": {

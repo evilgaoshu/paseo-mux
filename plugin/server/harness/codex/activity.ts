@@ -1,9 +1,27 @@
-import { cleanIso, cleanModel, laterIso } from "../../activity.js";
+import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
 import { extractCodexUserMessageText } from "./to-provider-items.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function extractCodexAssistantExcerpt(content: unknown): string | null {
+  if (typeof content === "string") return cleanSummaryText(content);
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const block of content) {
+    const part = record(block);
+    if (
+      part &&
+      typeof part.text === "string" &&
+      (part.type === "output_text" || part.type === "input_text" || part.type === "text" || part.type === undefined)
+    ) {
+      const cleaned = cleanSummaryText(part.text, Number.MAX_SAFE_INTEGER);
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+  return parts.length > 0 ? cleanSummaryText(parts.join(" ")) : null;
 }
 
 function modelFromContext(payload: Record<string, unknown>): string | null {
@@ -51,6 +69,11 @@ export function foldCodexTranscriptLines(previous: TranscriptSummary, lines: Ite
       if (itemType === "message") {
         if (payload.role === "assistant") {
           next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
+          const excerpt = extractCodexAssistantExcerpt(payload.content);
+          if (excerpt) {
+            next.lastAssistantExcerpt = excerpt;
+            next.lastAssistantExcerptAt = at;
+          }
         } else if (payload.role === "user" && extractCodexUserMessageText(payload.content)) {
           next.lastUserAt = laterIso(next.lastUserAt, at);
         }
@@ -70,7 +93,14 @@ export function foldCodexTranscriptLines(previous: TranscriptSummary, lines: Ite
         if (model) next.model = model;
       } else if (eventType === "user_message") {
         next.lastUserAt = laterIso(next.lastUserAt, at);
-      } else if (eventType === "agent_message" || eventType === "task_complete") {
+      } else if (eventType === "agent_message") {
+        next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
+        const excerpt = cleanSummaryText(payload.message) ?? cleanSummaryText(payload.text);
+        if (excerpt) {
+          next.lastAssistantExcerpt = excerpt;
+          next.lastAssistantExcerptAt = at;
+        }
+      } else if (eventType === "task_complete") {
         next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
       }
     }

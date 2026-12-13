@@ -88,6 +88,53 @@ export function isFinishedUnseen(agent: Pick<OverviewAgent, "plain" | "status"> 
   return !agent.plain && Boolean(agent.finishedUnseen) && (agent.status === "idle" || agent.status === "done");
 }
 
+/**
+ * Display-only single-line summary for an overview row:
+ * - Blocked non-plain agents show their active `pendingDecision.summary`.
+ * - Finished-unseen, idle, or done non-plain agents show their latest `lastReply.text`.
+ * - Plain, working, and unknown rows (or empty/missing summaries) return null.
+ */
+export function agentRowSummary(
+  agent: Pick<OverviewAgent, "plain" | "status" | "finishedUnseen" | "pendingDecision" | "lastReply">,
+): { kind: "decision" | "reply"; text: string } | null {
+  if (agent.plain) return null;
+  if (agent.status === "blocked") {
+    const summary = agent.pendingDecision?.summary.trim();
+    return summary ? { kind: "decision", text: summary } : null;
+  }
+  if (isFinishedUnseen(agent) || agent.status === "idle" || agent.status === "done") {
+    const text = agent.lastReply?.text.trim();
+    return text ? { kind: "reply", text } : null;
+  }
+  return null;
+}
+
+function truncateBannerSummary(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  const chars = Array.from(trimmed);
+  if (chars.length <= maxChars) return trimmed;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("").trimEnd()}…`;
+}
+
+/**
+ * Compact display text for the blocked-agents banner (up to 3 agents, bounded per item so mobile banners stay compact).
+ */
+export function blockedBannerText(blocked: ReadonlyArray<{ agent: OverviewAgent }>): string {
+  if (blocked.length === 0) return "";
+  if (blocked.length === 1) {
+    const { agent } = blocked[0]!;
+    const label = agentLabel(agent);
+    const summary = agent.pendingDecision?.summary.trim();
+    return summary ? `${label}: ${truncateBannerSummary(summary, 100)}` : label;
+  }
+  const items = blocked.slice(0, 3).map(({ agent }) => {
+    const label = agentLabel(agent);
+    const summary = agent.pendingDecision?.summary.trim();
+    return summary ? `${label} (${truncateBannerSummary(summary, 48)})` : label;
+  });
+  return items.join(", ") + (blocked.length > 3 ? ", …" : "");
+}
+
 const RAW_HASH_ID_RE = /^(?:sp|tb|hc:(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/)?(?:ws:sp|tab:))[0-9a-f]{12,}$/i;
 
 /**
@@ -218,6 +265,14 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
   const parts = [label, state];
   const harness = harnessBadgeSpec(agent)?.label;
   if (harness && harness.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(harness);
+  const summary = agentRowSummary(agent);
+  if (summary) {
+    parts.push(
+      summary.kind === "decision"
+        ? `needs ${agent.pendingDecision?.kind === "question" ? "answer" : "approval"}: ${summary.text}`
+        : `last reply: ${summary.text}`,
+    );
+  }
   if (agent.inputMode === "degraded") parts.push("degraded, backend fallback without companion");
   else if (agent.inputReady === false) parts.push("read-only, input unavailable");
   const tab = tabText(item.tab);

@@ -5,7 +5,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, backendOf, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, PASEO_MUX_INSTALL_COMMAND, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, backendOf, blockedBannerText, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, PASEO_MUX_INSTALL_COMMAND, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import { parseOverviewParams } from "./notifications.js";
 import { getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
 import {
@@ -688,7 +688,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
             </>
           )}
         >
-          {blocked.slice(0, 3).map((item) => agentLabel(item.agent)).join(", ") + (blocked.length > 3 ? ", …" : "")}
+          {blockedBannerText(blocked)}
         </Banner>
       ) : null}
 

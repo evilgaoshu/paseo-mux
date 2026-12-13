@@ -1,4 +1,4 @@
-import { cleanIso, cleanModel, laterIso } from "../../activity.js";
+import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
 import { asCount, asNonEmptyString } from "./transcript.js";
 
@@ -36,6 +36,11 @@ export function foldAgyTranscriptLines(previous: TranscriptSummary, lines: Itera
       next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
       const model = cleanModel(entry.model);
       if (model) next.model = model;
+      const excerpt = cleanSummaryText(entry.content);
+      if (excerpt) {
+        next.lastAssistantExcerpt = excerpt;
+        next.lastAssistantExcerptAt = at;
+      }
     }
   }
   return next;

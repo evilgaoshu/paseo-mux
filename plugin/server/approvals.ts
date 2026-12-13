@@ -19,6 +19,8 @@ import {
   type ApprovalOptionScope,
   type DecisionRowData,
 } from "../shared/decision.js";
+import type { OverviewPendingDecision } from "../shared/rpc.js";
+import { OVERVIEW_SUMMARY_MAX_CHARS, cleanIso, cleanSummaryText, firstMeaningfulLine } from "./activity.js";
 
 /** Approvals need both halves of the adapter contract. */
 export function supportsApprovals(adapter: HarnessAdapter): boolean {
@@ -186,6 +188,86 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
+const DETAIL_BODY_KEYS = ["command", "filePath", "path", "pattern", "query", "text"] as const;
+const ARGS_BODY_KEYS = ["command", "cmd", "file_path", "filePath", "path", "url", "query", "pattern", "prompt", "description"] as const;
+
+/**
+ * Produce a display-only single-line overview summary for an active pending approval or question.
+ * Never serialises full tool arguments; returns `null` when no safe summary or timestamp can be formed.
+ */
+export function summarizePendingDecision(decision: PendingDecision): OverviewPendingDecision | null {
+  const observedAt = cleanIso(decision.createdAt);
+  if (!observedAt) return null;
+
+  if (decision.kind === "question") {
+    const first = decision.questions[0];
+    const summary =
+      firstMeaningfulLine(first?.question) ??
+      firstMeaningfulLine(first?.header) ??
+      cleanSummaryText(decision.toolName);
+    return summary ? { kind: "question", summary, observedAt } : null;
+  }
+
+  const tool = cleanSummaryText(decision.toolName, 40);
+  let label: string | null = null;
+  let body: string | null = null;
+
+  if (decision.detail) {
+    if (decision.detail.type === "shell") {
+      body = firstMeaningfulLine(decision.detail.command);
+    } else if (decision.detail.type === "plain_text") {
+      body = firstMeaningfulLine(decision.detail.text);
+      const detailLabel = cleanSummaryText(decision.detail.label, 40);
+      if (detailLabel && detailLabel.toLowerCase() !== "approval details") {
+        label = detailLabel;
+      }
+    } else {
+      const detailObj = decision.detail as Record<string, unknown>;
+      for (const key of DETAIL_BODY_KEYS) {
+        const candidate = firstMeaningfulLine(detailObj[key]);
+        if (candidate) {
+          body = candidate;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!body) {
+    if (isPlainObject(decision.args) && decision.args.truncated !== true) {
+      for (const key of ARGS_BODY_KEYS) {
+        const value = decision.args[key];
+        if (typeof value === "string") {
+          const candidate = firstMeaningfulLine(value);
+          if (candidate) {
+            body = candidate;
+            break;
+          }
+        }
+      }
+    } else if (typeof decision.args === "string") {
+      body = firstMeaningfulLine(decision.args);
+    }
+  }
+
+  if (!body) {
+    body = firstMeaningfulLine(decision.reason) ?? firstMeaningfulLine(decision.title);
+  }
+
+  const prefix = label ?? tool;
+  let rawSummary: string | null;
+  if (prefix && body) {
+    const bodyLower = body.toLowerCase();
+    const prefixLower = prefix.toLowerCase();
+    rawSummary = bodyLower === prefixLower || bodyLower.startsWith(`${prefixLower}:`) ? body : `${prefix}: ${body}`;
+  } else {
+    rawSummary = body ?? prefix;
+  }
+
+  const summary = cleanSummaryText(rawSummary, OVERVIEW_SUMMARY_MAX_CHARS);
+  return summary ? { kind: "approval", summary, observedAt } : null;
+}
+
 /** Turns a harness's pending approvals and questions into Paseo permission cards, and decisions back into the harness. Owned by one session. */
 export class ApprovalController {
   enabled: ApprovalsEnabled;
@@ -210,6 +292,26 @@ export class ApprovalController {
 
   /** Number of cards currently tracked in memory (active + retained settled window). */
   get cardCount(): number { return this.cards.size; }
+
+  /** Read-only view of the most recent active, visible, non-held, non-superseded pending decision for overview summaries. */
+  currentPendingDecision(): PendingDecision | null {
+    if (this.closed || !this.active()) return null;
+    let latest: PendingDecision | null = null;
+    for (const card of this.cards.values()) {
+      if (card.state === "open" && card.visible && card.hold === 0 && !this.isSuperseded(card.id)) {
+        latest = card.native;
+      }
+    }
+    return latest;
+  }
+
+  private notifyChange(): void {
+    try {
+      this.session.deps.onApprovalChange?.();
+    } catch {
+      // Best-effort overview dirty signal; never interfere with approval state transitions.
+    }
+  }
 
   private get adapter(): HarnessAdapter { return this.session.adapter; }
   private get decisions() { return this.session.state.binding.decisions ??= []; }
@@ -266,9 +368,11 @@ export class ApprovalController {
   }
 
   close(): void {
+    const wasClosed = this.closed;
     this.closed = true;
     this.cards.clear();
     this.confirmingNoticeActive = false;
+    if (!wasClosed) this.notifyChange();
   }
 
   // ---- polling -------------------------------------------------------------------------------------------------
@@ -448,6 +552,7 @@ export class ApprovalController {
     const card: Card = { id: entry.id, native: entry, request, headers, state: "open", visible: true, hold: 0, resolvedEmitted: false };
     this.cards.set(entry.id, card);
     this.session.emit({ type: "session.permission", sessionId: this.sessionId, request });
+    this.notifyChange();
   }
 
   /** Paseo deletes a card the moment the user clicks; a refused decision needs the same card shown again. */
@@ -458,6 +563,7 @@ export class ApprovalController {
     card.resolvedEmitted = false;
     this.syncConfirmingNotice();
     this.session.emit({ type: "session.permission", sessionId: this.sessionId, request: card.request });
+    this.notifyChange();
   }
 
   private emitResolved(permissionId: string, card?: Card): void {
@@ -584,6 +690,7 @@ export class ApprovalController {
       this.cards.set(card.id, card);
     }
     this.pruneSettledCards();
+    this.notifyChange();
   }
 
   /** Evict oldest settled cards past {@link MAX_SETTLED_CARDS} while keeping every active or in-flight card intact. */
@@ -713,6 +820,7 @@ export class ApprovalController {
     card.state = "resolving";
     card.hold = 0;
     this.syncConfirmingNotice();
+    this.notifyChange();
     let result: ResolveResult;
     if (!target || !resolve) result = { type: "rejected", code: "unavailable", message: "The agent cannot be reached right now." };
     else {
@@ -765,6 +873,7 @@ export class ApprovalController {
       card.visible = false;
       card.hold = UNCERTAIN_POLLS;
       this.showConfirmingNotice();
+      this.notifyChange();
       this.startLoop();
     }
   }

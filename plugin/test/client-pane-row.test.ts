@@ -1068,3 +1068,100 @@ describe("PaneRow inline close button (Scheme B)", () => {
     expect(busyStyle({ pressed: true, hovered: true, focused: true })).not.toContain(busyRender.styles.focusedInset);
   });
 });
+
+describe("PaneRow pendingDecision and lastReply summaries (#280)", () => {
+  it("renders a single-line muted pendingDecision summary on blocked rows and includes it in accessibilityLabel without altering paneMeta", async () => {
+    const blocked = makeItem({
+      status: "blocked",
+      title: "Deploy script",
+      lastActivityAt: new Date(NOW - 60_000).toISOString(),
+      pendingDecision: {
+        kind: "approval",
+        summary: "Run rm -rf dist && npm run build",
+        observedAt: new Date(NOW - 10_000).toISOString(),
+      },
+      lastReply: { text: "Old reply should not show while blocked", at: new Date(NOW - 120_000).toISOString() },
+    }, 2);
+
+    const { tree, metaTree, styles } = await renderPaneRow({ item: blocked, compact: false });
+    const summaries = collectElements(metaTree, (el) => el.props?.testID === "mux-row-summary");
+    expect(summaries).toHaveLength(1);
+    const summary = summaries[0]!;
+    expect(summary.type).toBe("Text");
+    expect(summary.props?.numberOfLines).toBe(1);
+    expect(textContent(summary)).toBe("Run rm -rf dist && npm run build");
+    expect(flattenStyle(summary.props?.style)).toMatchObject({
+      color: THEME.colors.foregroundMuted,
+      fontSize: 12,
+      lineHeight: 16,
+      minWidth: 0,
+      flexShrink: 1,
+    });
+
+    // Summary sits directly between titleRow and paneMeta inside paneMain, and paneMeta is untouched.
+    const paneMain = collectElements(metaTree, (el) => el.type === "View" && el.props?.style === styles.paneMain)[0]!;
+    const mainChildren = (paneMain.props!.children as unknown[]).filter(Boolean) as ElementNode[];
+    expect(mainChildren).toHaveLength(3);
+    expect(mainChildren[0]!.props?.style).toBe(styles.paneTitleRow);
+    expect(mainChildren[1]!.props?.testID).toBe("mux-row-summary");
+    expect(mainChildren[2]!.props?.style).toBe(styles.paneMeta);
+
+    const metaTexts = collectElements(findMetaRow(metaTree, styles), (el) => el.type === "Text").map(textContent);
+    expect(metaTexts).toEqual(["Blocked · very-long-tab-name", "\u00A0·\u00A0", "pane 2", "\u00A0·\u00A0", "active 1m ago"]);
+
+    // Screen-reader label announces the pending decision; row remains display-only (no approve/deny/answer controls).
+    const pressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
+    expect(String(pressable.props?.accessibilityLabel)).toContain("needs approval: Run rm -rf dist && npm run build");
+    const buttonLabels = collectElements(tree, (el) => el.type === RowButton || el.type === Button).map((el) => el.props?.label);
+    expect(buttonLabels).not.toEqual(expect.arrayContaining([expect.stringMatching(/allow|approve|deny|reject|answer/i)]));
+  });
+
+  it("renders a single-line muted lastReply summary on finished-unseen, idle, and done rows and includes it in accessibilityLabel", async () => {
+    const cases: Array<Partial<OverviewAgent>> = [
+      { status: "idle", finishedUnseen: true, lastReply: { text: "All 42 unit tests passed.", at: new Date(NOW - 30_000).toISOString() } },
+      { status: "idle", finishedUnseen: false, lastReply: { text: "Refactored client helpers.", at: null } },
+      { status: "done", finishedUnseen: false, lastReply: { text: "PR ready for review.", at: new Date(NOW - 10_000).toISOString() } },
+    ];
+
+    for (const extra of cases) {
+      const { metaTree } = await renderPaneRow({ item: makeItem(extra), compact: true });
+      const summaries = collectElements(metaTree, (el) => el.props?.testID === "mux-row-summary");
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]!.props?.numberOfLines).toBe(1);
+      expect(textContent(summaries[0])).toBe(extra.lastReply!.text);
+
+      const pressable = collectElements(metaTree, (el) => el.type === "Pressable")[0]!;
+      expect(String(pressable.props?.accessibilityLabel)).toContain(`last reply: ${extra.lastReply!.text}`);
+    }
+  });
+
+  it("omits mux-row-summary for working rows, plain rows, and rows with null or blank summaries", async () => {
+    const cases: Array<Partial<OverviewAgent>> = [
+      {
+        status: "working",
+        pendingDecision: { kind: "approval", summary: "Stale approval", observedAt: new Date(NOW).toISOString() },
+        lastReply: { text: "Previous reply", at: new Date(NOW).toISOString() },
+      },
+      {
+        status: "unknown",
+        plain: true,
+        isShell: true,
+        program: "zsh",
+        kind: null,
+        harness: null,
+        provider: null,
+        pendingDecision: { kind: "approval", summary: "Should never show", observedAt: new Date(NOW).toISOString() },
+        lastReply: { text: "Should never show", at: null },
+      },
+      { status: "blocked", pendingDecision: null, lastReply: { text: "Prior reply", at: null } },
+      { status: "blocked", pendingDecision: { kind: "question", summary: "   ", observedAt: new Date(NOW).toISOString() }, lastReply: null },
+      { status: "idle", pendingDecision: null, lastReply: null },
+      { status: "idle", finishedUnseen: true, lastReply: { text: "   ", at: null } },
+    ];
+
+    for (const extra of cases) {
+      const { metaTree } = await renderPaneRow({ item: makeItem(extra), compact: false });
+      expect(collectElements(metaTree, (el) => el.props?.testID === "mux-row-summary")).toEqual([]);
+    }
+  });
+});

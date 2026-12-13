@@ -49,6 +49,10 @@ export interface TranscriptSummary {
   lastUserAt: string | null;
   /** `provider/id`: the newest of a model_change entry and an assistant message's provider and model. */
   model: string | null;
+  /** Single-line sanitised excerpt of the latest assistant text reply, or null when none/unreadable. */
+  lastAssistantExcerpt: string | null;
+  /** ISO timestamp of the entry that produced `lastAssistantExcerpt`, or null when unavailable. */
+  lastAssistantExcerptAt: string | null;
 }
 
 /** Result of reading a transcript file for overview facts. */

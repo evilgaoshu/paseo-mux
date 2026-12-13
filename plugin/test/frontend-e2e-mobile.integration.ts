@@ -709,9 +709,8 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       // `test/client-overview.test.ts`). Here we verify real touch-drag scrolling on the FlatList plus tapping the
       // mobile `Refresh` toolbar button dispatches a fresh `mux.overview` WebSocket RPC and reflects live backend state.
       if (opts.checkTouchAndRefresh) {
-        // Touch-drag gesture on Overview FlatList must not error or cause horizontal overflow.
-        const touchStartX = Math.round(width / 2);
-        await page.touchscreen.tap(touchStartX, 300).catch(() => {});
+        // Touch gesture on neutral Overview FlatList margin must not error, trigger navigation, or cause horizontal overflow.
+        await page.touchscreen.tap(8, Math.round(height / 2)).catch(() => {});
         await page.evaluate(`(() => {
           const scroller = [...document.querySelectorAll("div")].find((el) => {
             const st = getComputedStyle(el);

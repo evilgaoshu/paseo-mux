@@ -92,6 +92,19 @@ export const connectionSchema = z.discriminatedUnion("status", [
 ]);
 export type MuxConnection = z.infer<typeof connectionSchema>;
 
+export const overviewPendingDecisionSchema = z.object({
+  kind: z.enum(["approval", "question"]),
+  summary: z.string().max(200),
+  observedAt: z.string().max(40),
+});
+export type OverviewPendingDecision = z.infer<typeof overviewPendingDecisionSchema>;
+
+export const overviewLastReplySchema = z.object({
+  text: z.string().max(200),
+  at: z.string().max(40).nullable(),
+});
+export type OverviewLastReply = z.infer<typeof overviewLastReplySchema>;
+
 export const overviewAgentSchema = z.object({
   /** Which backend owns this pane; absent when the id belongs to none (tests). */
   backend: backendKindSchema.optional(),
@@ -186,6 +199,10 @@ export const overviewAgentSchema = z.object({
   sessionRef: z.object({ kind: z.string(), value: z.string() }).nullable().default(null),
   /** Display-only longest-running descendant subprocess for a local Working agent; never used for control decisions. */
   blockingSubprocess: blockingSubprocessSchema.nullable().default(null),
+  /** Display-only summary of the active pending approval/question from a bound session's ApprovalController; never triggers screen reads or actions. */
+  pendingDecision: overviewPendingDecisionSchema.nullable().default(null),
+  /** Display-only single-line excerpt of the latest assistant text reply from the local transcript; null when unavailable or unreadable. */
+  lastReply: overviewLastReplySchema.nullable().default(null),
   /** Active foreground PID (or shell PID) when sampled for this overview snapshot; display-only in Details. */
   pid: z.number().int().positive().nullable().optional(),
   /** Controlling TTY device path when sampled for this overview snapshot; display-only in Details. */

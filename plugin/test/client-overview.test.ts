@@ -374,6 +374,56 @@ describe("MuxOverviewScreen banners", () => {
     expect(banners).toHaveLength(5);
   });
 
+  it("displays pendingDecision.summary in the blocked banner and falls back cleanly to labels when null (#280)", async () => {
+    const singleWithSummary = await renderOverview({
+      connection: { status: "connected", version: "0.1.0" },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", {
+          status: "blocked",
+          title: "Deploy worker",
+          pendingDecision: { kind: "approval", summary: "Run kubectl apply", observedAt: "2026-11-12T12:00:00Z" },
+        }),
+      ]),
+    });
+    const singleBanner = collectElements(singleWithSummary, (el) => el.type === Banner && el.props?.title === "1 agent needs you")[0];
+    expect(singleBanner?.props?.children).toBe("Deploy worker: Run kubectl apply");
+
+    const singleFallback = await renderOverview({
+      connection: { status: "connected", version: "0.1.0" },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", { status: "blocked", title: "Deploy worker", pendingDecision: null }),
+      ]),
+    });
+    const fallbackBanner = collectElements(singleFallback, (el) => el.type === Banner && el.props?.title === "1 agent needs you")[0];
+    expect(fallbackBanner?.props?.children).toBe("Deploy worker");
+
+    const multipleBlocked = await renderOverview({
+      connection: { status: "connected", version: "0.1.0" },
+      piEnabled: true,
+      chatError: null,
+      workspaces: workspaceWith([
+        piAgent("hc:t1", {
+          status: "blocked",
+          title: "Alpha",
+          pendingDecision: { kind: "approval", summary: "Run npm publish", observedAt: "2026-11-12T12:00:00Z" },
+        }),
+        piAgent("hc:t2", { status: "blocked", title: "Beta", pendingDecision: null }),
+        piAgent("hc:t3", {
+          status: "blocked",
+          title: "Gamma",
+          pendingDecision: { kind: "question", summary: "Target prod?", observedAt: "2026-11-12T12:00:00Z" },
+        }),
+        piAgent("hc:t4", { status: "blocked", title: "Delta", pendingDecision: null }),
+      ]),
+    });
+    const multiBanner = collectElements(multipleBlocked, (el) => el.type === Banner && el.props?.title === "4 agents need you")[0];
+    expect(multiBanner?.props?.children).toBe("Alpha (Run npm publish), Beta, Gamma (Target prod?), …");
+  });
+
   it("does not show a top degraded-input warning banner on the overview (rows and PaneSheet already surface degraded state)", async () => {
     for (const state of ["current", "missing"] as const) {
       const degradedTree = await renderOverview({
