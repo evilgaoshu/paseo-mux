@@ -976,7 +976,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       }
     });
 
-    it("preserves local-only Pi companion requirements on remote panes (degraded remote fallback on hc:/rex:, rejected on non-fallback panes)", async () => {
+    it("preserves local-only Pi companion requirements on remote panes (degraded remote fallback gated by guardedWrite capability, not pane prefix)", async () => {
       const collisionPid = process.pid;
       const fallbackAgent = makeAgent({
         terminal_id: "hc:m/t1",
@@ -985,7 +985,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: "/s/pi.jsonl" },
       });
 
-      // 1. Remote backend-fallback Pi pane with supported remote identity -> degraded backend mode with host-scoped remote token
+      // 1. Remote backend-fallback Pi pane with supported remote identity + guardedWrite -> degraded backend mode with host-scoped remote token
       const events1: ProviderEvent[] = [];
       let token = "tok-a";
       const fallbackSession = new MuxHarnessSession("sess-pi-remote-fallback", bindingOf(fallbackAgent, realPiAdapter), {
@@ -1033,24 +1033,24 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       expect(await fallbackSession.validateAgent()).toBeNull();
       expect(fallbackSession.state.outcome).toBe("readonly");
 
-      // 2. Non-fallback remote Pi pane (requires local Pi companion) -> rejected, never opens local companion socket for process.pid
+      // 2. Non-fallback remote Pi pane (`guardedWrite: "none"`, even on an `hc:` pane) -> rejected, never opens local companion socket for process.pid
       const nonFallbackAgent = makeAgent({
-        terminal_id: "custom:remote-pi",
-        pane_id: "custom:remote-pi",
+        terminal_id: "hc:m/t2",
+        pane_id: "hc:m/t2",
         agent: "pi",
-        agent_session: { source: "custom:pi", agent: "pi", kind: "path", value: "/s/pi.jsonl" },
+        agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: "/s/pi.jsonl" },
       });
       const events2: ProviderEvent[] = [];
       const nonFallbackSession = new MuxHarnessSession("sess-pi-remote-nonfallback", bindingOf(nonFallbackAgent, realPiAdapter), {
         adapter: realPiAdapter,
-        capabilities: () => REMOTE_CAPABLE,
+        capabilities: () => ({ ...REMOTE_CAPABLE, guardedWrite: "none" }),
         listAgents: async () => [nonFallbackAgent],
         request: mockBackendRequest(async (method) => {
           if (method === "pane.process_info") {
             return {
               type: "pane_process_info",
               process_info: {
-                pane_id: "custom:remote-pi",
+                pane_id: "hc:m/t2",
                 foreground_process_group_id: collisionPid,
                 tty: null,
                 foreground_processes: [{ pid: collisionPid, name: "node", argv0: "pi" }],

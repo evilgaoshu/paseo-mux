@@ -1,4 +1,4 @@
-import type { BackendRequestFn } from "./backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { BlockingSubprocess, CliVersions, CompanionStatus, InputMode, PaseoUsageGuard } from "../shared/rpc.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeCliVersions } from "./cli-versions.js";
@@ -38,6 +38,7 @@ export interface StatusProbes {
     reconciled: Map<string, ReconciledTerminal>,
     enabled: (adapterId: string) => boolean,
     processCache?: Map<string, Promise<PaneProcessInfo | null>>,
+    capabilities?: (paneId?: string) => BackendCapabilities,
   ): Promise<Map<string, InputMode | null>>;
   /**
    * The foreground program of each pane with no agent (one `pane.process_info` each, bounded). A pane the backend can't read, or one
@@ -151,6 +152,7 @@ export function createStatusProbes({
     reconciled: Map<string, ReconciledTerminal>,
     enabled: (adapterId: string) => boolean,
     processCache?: Map<string, Promise<PaneProcessInfo | null>>,
+    capabilities?: (paneId?: string) => BackendCapabilities,
   ): Promise<Map<string, InputMode | null>> =>
     new Map(await Promise.all(agents.map(async (agent): Promise<[string, InputMode | null]> => {
       const adapter = ownerAdapter(reconciled, agent, resolver);
@@ -160,7 +162,19 @@ export function createStatusProbes({
         const process = await fetchCachedPaneProcess(req, agent.pane_id, processCache);
         if (!process) return [agent.terminal_id, null];
         const pid = process.foreground_process_group_id;
-        return [agent.terminal_id, pid && adapter.isOccupant(process) ? normalizeInputMode(await adapter.inputReachable(pid, { paneId: agent.pane_id, terminalId: agent.terminal_id })) : null];
+        const paneCaps = capabilities?.(agent.pane_id);
+        return [
+          agent.terminal_id,
+          pid && adapter.isOccupant(process)
+            ? normalizeInputMode(
+                await adapter.inputReachable(pid, {
+                  paneId: agent.pane_id,
+                  terminalId: agent.terminal_id,
+                  ...(paneCaps ? { capabilities: paneCaps } : {}),
+                }),
+              )
+            : null,
+        ];
       } catch {
         return [agent.terminal_id, null];
       }

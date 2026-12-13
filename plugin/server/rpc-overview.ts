@@ -132,7 +132,7 @@ export async function buildOverviewSnapshot(
     };
     const restartCandidates = agents.filter(isRestartEligible);
     const [inputReady, blockingSubprocesses, restartProcesses] = await Promise.all([
-      probes.readInputReady(active.req, agents, reconciled, enabled, processCache),
+      probes.readInputReady(active.req, agents, reconciled, enabled, processCache, active.capabilities),
       probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
       Promise.all(
         restartCandidates.map(async (agent): Promise<[string, PaneProcessInfo | null]> => {
@@ -613,7 +613,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
       const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
       const [inputReady, blockingSubprocesses] = await Promise.all([
-        probes.readInputReady(active.req, listed, reconciled, enabled, processCache),
+        probes.readInputReady(active.req, listed, reconciled, enabled, processCache, active.capabilities),
         probes.readBlockingSubprocesses(active.req, listed, fetchedProcesses, processCache),
       ]);
       agents = listed.map((agent) => {

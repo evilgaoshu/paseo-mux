@@ -1,5 +1,5 @@
 import { PaneReadResultSchema, type AgentSessionRef } from "../../backend/protocol.js";
-import type { BackendRequestFn } from "../../backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "../../backend/pane-backend.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { remoteHostOf } from "../../../shared/remote.js";
@@ -31,11 +31,12 @@ import {
 const BACKEND_INSTANCE_PREFIX = "backend:";
 
 /**
- * `herdr-core` (`hc:`), `tmux` (`tmux:`), and `rex` (`rex:`) panes can fall back to degraded backend prompt
- * delivery when the Pi input companion is not active (without companion draft/dialog guards or live configure).
+ * A pane whose backend declares pre-write guarded writes (`guardedWrite !== "none"`) can fall back to
+ * degraded backend prompt delivery and `/reload` when the Pi input companion is not active (without
+ * companion draft/dialog guards or live configure).
  */
-function isBackendFallbackPane(id: string | undefined): boolean {
-  return Boolean(id && (id.startsWith("hc:") || id.startsWith("tmux:") || id.startsWith("rex:")));
+function supportsBackendFallback(capabilities: BackendCapabilities | undefined): boolean {
+  return capabilities !== undefined && capabilities.guardedWrite !== "none";
 }
 
 /**
@@ -139,7 +140,11 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
 
 export async function reloadPiCompanion(
   target: { terminalId: string; paneId: string; pid: number; ref: AgentSessionRef | null },
-  ctx: { request: BackendRequestFn; signal: AbortSignal },
+  ctx: {
+    request: BackendRequestFn;
+    capabilities?: (paneId?: string) => BackendCapabilities;
+    signal: AbortSignal;
+  },
   opts?: {
     probe?: (pid: number, ref: AgentSessionRef | null, signal?: AbortSignal) => Promise<PiCompanionProbe>;
     pollMs?: number;
@@ -149,7 +154,7 @@ export async function reloadPiCompanion(
   if (isRemotePane(target)) {
     return { status: "skipped", reason: "Remote panes cannot be reloaded locally." };
   }
-  if (!isBackendFallbackPane(target.paneId)) {
+  if (!supportsBackendFallback(ctx.capabilities?.(target.paneId))) {
     return { status: "skipped", reason: "This terminal backend cannot deliver /reload." };
   }
   const probeFn = opts?.probe ?? probePiCompanion;
@@ -280,14 +285,14 @@ export async function submitPiInProcessReset(
 }
 
 export async function inspectPiPaneInput(
-  { pid, ref, pane, processIdentity }: InputTarget,
+  { pid, ref, pane, processIdentity, capabilities }: InputTarget,
   signal?: AbortSignal,
 ): Promise<{
   pid: number;
   instanceId: string;
   degraded?: { title?: string; description: string };
 }> {
-  const paneId = pane?.paneId ?? pane?.terminalId;
+  const canFallback = supportsBackendFallback(capabilities);
   const isRemote = processIdentity?.remote === true || isRemotePane(pane);
   if (isRemote) {
     // Never read local /proc, ps, or local companion socket with a remote pid (#16).
@@ -299,7 +304,7 @@ export async function inspectPiPaneInput(
           processIdentity.reason ?? "Remote Pi pane cannot be validated without remote process identity",
         );
       }
-      if (!isBackendFallbackPane(paneId)) {
+      if (!canFallback) {
         throw new InputValidationFreezeError(
           "remote_unsupported",
           "Input companion unavailable",
@@ -317,7 +322,7 @@ export async function inspectPiPaneInput(
         },
       };
     }
-    if (!isBackendFallbackPane(paneId)) {
+    if (!canFallback) {
       throw new InputValidationFreezeError(
         "remote_unsupported",
         "Input companion unavailable",
@@ -353,7 +358,7 @@ export async function inspectPiPaneInput(
       },
     };
   };
-  if (isBackendFallbackPane(paneId) && !(await piInputReachable(pid))) {
+  if (canFallback && !(await piInputReachable(pid))) {
     return localDegradedIdentity();
   }
   if (!ref) {
@@ -361,7 +366,7 @@ export async function inspectPiPaneInput(
     if (probe.transientFailure) {
       throw new Error(probe.errorMessage ?? "Pi input companion probe failed transiently.");
     }
-    if (!probe.reachable && isBackendFallbackPane(paneId)) {
+    if (!probe.reachable && canFallback) {
       // Stale unlistening socket left on disk: no live companion is listening, so degrade instead of freezing.
       return localDegradedIdentity();
     }
@@ -385,11 +390,12 @@ export async function inspectPiPaneInput(
 export async function submitPiPrompt(
   target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
   text: string,
-  { signal, request, delivery }: PromptDeliveryContext,
+  { signal, request, delivery, capabilities }: PromptDeliveryContext,
 ): Promise<PromptDelivery> {
+  const canFallback = supportsBackendFallback(capabilities?.(target.paneId) ?? target.capabilities);
   if (
     isBackendInstance(target.instanceId) ||
-    (isBackendFallbackPane(target.paneId) && (isRemotePane(target) || !(await piInputReachable(target.pid))))
+    (canFallback && (isRemotePane(target) || !(await piInputReachable(target.pid))))
   ) {
     const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
     if (draftCheck === "draft") {
@@ -470,11 +476,11 @@ export async function configurePiPane(
 
 export async function piInputMode(
   pid: number,
-  pane?: { paneId: string; terminalId: string },
+  pane?: { paneId: string; terminalId: string; capabilities?: BackendCapabilities },
 ): Promise<InputMode | null> {
   // Remote: the local daemon can't see the remote companion, and local remedies (install, /reload) can't change it.
   if (isRemotePane(pane)) return null;
   if (await piInputReachable(pid)) return "companion";
-  if (isBackendFallbackPane(pane?.paneId ?? pane?.terminalId)) return "degraded";
+  if (supportsBackendFallback(pane?.capabilities)) return "degraded";
   return "readonly";
 }

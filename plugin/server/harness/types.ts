@@ -393,6 +393,8 @@ export interface InputTarget {
   pane?: { paneId: string; terminalId: string; process: PaneProcessInfo };
   /** Backend-supplied process identity from `pane.process_identity` when available (avoids local `/proc` reads). */
   processIdentity?: PaneProcessIdentityResult;
+  /** Resolved backend capabilities for the bound pane, when supplied by the backend client. */
+  capabilities?: BackendCapabilities;
 }
 export interface PromptDeliveryContext {
   /** Correlates an accepted prompt echo with the Paseo optimistic user row. */
@@ -577,7 +579,7 @@ export interface HarnessAdapter {
    */
   reloadCompanion?(
     target: { terminalId: string; paneId: string; pid: number; ref: AgentSessionRef | null },
-    ctx: { request: BackendRequestFn; signal: AbortSignal },
+    ctx: { request: BackendRequestFn; capabilities?: (paneId?: string) => BackendCapabilities; signal: AbortSignal },
   ): Promise<{ status: "reloaded" | "skipped" | "failed"; reason?: string }>;
   /** P3.5A: live model/thinking state and the install-wide model list. */
   readConfig?(target: ConfigTarget, signal?: AbortSignal): Promise<HarnessConfig>;
@@ -614,7 +616,10 @@ export interface HarnessAdapter {
    * `"companion"` (or `true`), `"degraded"` (backend fallback without companion), `"readonly"` (or `false`), or null when
    * this host can't tell (e.g. a remote pane).
    */
-  inputReachable?(pid: number, pane?: { paneId: string; terminalId: string }): Promise<InputMode | boolean | null>;
+  inputReachable?(
+    pid: number,
+    pane?: { paneId: string; terminalId: string; capabilities?: BackendCapabilities },
+  ): Promise<InputMode | boolean | null>;
   /**
    * Optional: a turn Paseo submitted was aborted before the harness recorded it, and the harness may have put the prompt
    * text back into its input box. Clear it only if the box holds exactly `text`; never touch anything else. Called at most
