@@ -344,6 +344,7 @@ describe("buildHealthCheckReport", () => {
         statusLabel: "Safe",
         tone: "success",
         detail: "Usage polling is disabled in ~/.paseo/config.json.",
+        action: null,
       },
     ]);
 
@@ -597,6 +598,7 @@ describe("buildHealthCheckReport", () => {
         statusLabel: "Warning",
         tone: "warning",
         detail: "Usage polling is active.",
+        action: "disable",
       },
     ]);
 
@@ -608,6 +610,7 @@ describe("buildHealthCheckReport", () => {
         statusLabel: "Not checked",
         tone: "muted",
         detail: null,
+        action: null,
       },
     ]);
   });

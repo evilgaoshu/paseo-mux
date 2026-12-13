@@ -41,6 +41,8 @@ let mockOverviewState: {
 let mockInstallCompanion: { isPending: boolean; mutate: ReturnType<typeof vi.fn> };
 let mockRemoteHostsState: TestRemoteHostsState;
 const mockCopyText = vi.fn();
+const mockDisableUsageGuardRpc = vi.fn<(input: unknown) => Promise<unknown>>();
+const mockInvalidateQueries = vi.fn<(filters?: unknown) => Promise<void>>();
 const useRemoteHostsSpy = vi.fn(
   (_workspaces: unknown, _currentServerId?: string | null, _hostFilter?: string, _backendFilter?: string) => mockRemoteHostsState,
 );
@@ -109,6 +111,14 @@ vi.mock("react-native", () => ({
   ScrollView: "ScrollView",
   Text: "Text",
   View: "View",
+}));
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  useRpc: () => mockDisableUsageGuardRpc,
+}));
+
+vi.mock("@tanstack/react-query", () => ({
+  useQueryClient: () => ({ invalidateQueries: mockInvalidateQueries }),
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
@@ -201,6 +211,9 @@ function collectElements(node: unknown, predicate: (el: ElementNode) => boolean,
     if (predicate(el)) out.push(el);
     if (el.props && "children" in el.props) collectElements(el.props.children, predicate, out);
     if (el.type === "FlatList" && el.props) collectElements(flatListContent(el.props), predicate, out);
+    if (typeof el.type === "function" && (el.type.name === "UsageGuardBanner" || el.type.name === "UsageGuardBannerView") && el.props) {
+      collectElements((el.type as (props: Record<string, unknown>) => unknown)(el.props), predicate, out);
+    }
     const memoInner =
       el.type && typeof el.type === "object" && "type" in el.type
         ? (el.type as { type?: unknown }).type
@@ -399,6 +412,93 @@ describe("MuxOverviewScreen banners", () => {
     expect(children).toContain("Disable usage polling (/home/u/.paseo/config.json)");
     expect(children).toContain("Couldn't check which agents already have a Paseo chat: agents.list failed");
     expect(banners).toHaveLength(5);
+    const usageBanner = banners.find((b) => b.props?.children === "Disable usage polling (/home/u/.paseo/config.json)");
+    expect(usageBanner?.props?.action).toBeDefined();
+    expect(mockDisableUsageGuardRpc).not.toHaveBeenCalled();
+  });
+
+  it("wires the one-click Disable usage polling button on the overview banner through idle -> fixing -> fixed and refused states", async () => {
+    const overviewData = {
+      connection: { status: "connected", version: "0.1.0" },
+      piEnabled: true,
+      paseoUsageGuard: { safe: false, usageEnabled: "default", configPath: "/home/u/.paseo/config.json", warning: "Disable usage polling" },
+      chatError: null,
+      workspaces: [],
+    };
+    const tree1 = await renderOverview(overviewData);
+    const banners1 = collectElements(tree1, (el) => el.type === Banner);
+    expect(banners1).toHaveLength(1);
+    const actionBtn1 = banners1[0]!.props?.action as ElementNode;
+    expect(actionBtn1.type).toBe(Button);
+    expect(actionBtn1.props?.label).toBe("Disable usage polling");
+    expect(actionBtn1.props?.disabled).toBe(false);
+    expect(mockDisableUsageGuardRpc).not.toHaveBeenCalled();
+
+    let resolveRpc!: (value: unknown) => void;
+    mockDisableUsageGuardRpc.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRpc = resolve; }),
+    );
+    const pendingClick = (actionBtn1.props!.onPress as () => Promise<void>)();
+
+    // Re-render while in-flight -> disabled "Disabling…" button.
+    const treeFixing = await renderOverview(overviewData);
+    const fixingBtn = collectElements(treeFixing, (el) => el.type === Banner)[0]!.props?.action as ElementNode;
+    expect(fixingBtn.props?.label).toBe("Disabling…");
+    expect(fixingBtn.props?.disabled).toBe(true);
+
+    resolveRpc({
+      status: "updated",
+      configPath: "/home/u/.paseo/config.json",
+      backupPath: "/home/u/.paseo/config.json.paseo-mux-backup-2026-12-13T07-00-00-000Z",
+      created: false,
+      restartRequired: true,
+      guard: { configPath: "/home/u/.paseo/config.json", usageEnabled: false, safe: true, warning: null },
+    });
+    await pendingClick;
+    expect(mockDisableUsageGuardRpc).toHaveBeenCalledTimes(1);
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ queryKey: ["mux", "overview"] });
+
+    // Even after overview refreshes to safe=true, the success + restart notice stays visible until dismissed.
+    const treeFixed = await renderOverview({
+      ...overviewData,
+      paseoUsageGuard: { safe: true, usageEnabled: false, configPath: "/home/u/.paseo/config.json", warning: null },
+    });
+    const fixedBanner = collectElements(treeFixed, (el) => el.type === Banner)[0]!;
+    expect(fixedBanner.props?.tone).toBe("success");
+    expect(String(fixedBanner.props?.title)).toContain("restart Paseo daemon");
+    expect(String(fixedBanner.props?.children)).toContain("config.json.paseo-mux-backup-");
+    expect(String(fixedBanner.props?.children)).toContain("Restart the Paseo daemon");
+
+    // Dismissing clears the banner when guard is now safe.
+    const dismissBtn = fixedBanner.props?.action as ElementNode;
+    expect(dismissBtn.props?.label).toBe("Dismiss");
+    (dismissBtn.props!.onPress as () => void)();
+    const treeDismissed = await renderOverview({
+      ...overviewData,
+      paseoUsageGuard: { safe: true, usageEnabled: false, configPath: "/home/u/.paseo/config.json", warning: null },
+    });
+    expect(collectElements(treeDismissed, (el) => el.type === Banner)).toHaveLength(0);
+
+    // Refused response surfaces manual instructions and a retry button.
+    mockDisableUsageGuardRpc.mockResolvedValueOnce({
+      status: "refused",
+      configPath: "/home/u/.paseo/config.json",
+      backupPath: null,
+      reason: "invalid_json",
+      message: 'Could not parse /home/u/.paseo/config.json as valid JSON; file was left untouched. Edit it manually to set "daemon": { "usage": { "enabled": false } }, then restart the Paseo daemon.',
+      guard: { configPath: "/home/u/.paseo/config.json", usageEnabled: "default", safe: false, warning: "Disable usage polling" },
+    });
+    const treeUnsafe = await renderOverview(overviewData);
+    const unsafeBtn = collectElements(treeUnsafe, (el) => el.type === Banner)[0]!.props?.action as ElementNode;
+    await (unsafeBtn.props!.onPress as () => Promise<void>)();
+
+    const treeRefused = await renderOverview(overviewData);
+    const refusedBanner = collectElements(treeRefused, (el) => el.type === Banner)[0]!;
+    expect(refusedBanner.props?.tone).toBe("danger");
+    expect(String(refusedBanner.props?.children)).toContain("left untouched");
+    expect(String(refusedBanner.props?.children)).toContain('"enabled": false');
+    const retryBtn = refusedBanner.props?.action as ElementNode | undefined;
+    expect(retryBtn?.props?.label).toBe("Try again");
   });
 
   it("displays pendingDecision.summary in the blocked banner slots and omits it cleanly when null (#280)", async () => {

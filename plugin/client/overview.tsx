@@ -5,7 +5,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
 import type { BackendsHealth, OverviewWorkspace } from "../shared/rpc.js";
-import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
+import { agentLabel, availableLaunchAgents, backendLabel, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone } from "./helpers.js";
 import {
   focusedBannerState,
   parseOverviewParams,
@@ -62,6 +62,7 @@ import { RefreshButton } from "./ui/refresh-button.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles, type Styles, type WebPressableState } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
+import { UsageGuardBanner } from "./ui/usage-guard-banner.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet =
@@ -417,7 +418,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   useEffect(() => {
     if (!replacingCompanion) setConfirmReplaceCompanion(false);
   }, [replacingCompanion]);
-  const usageNotice = data ? usageGuardBanner(data.paseoUsageGuard) : null;
   const visibleFilters = PANE_FILTERS.filter(({ id }) => id === "all" || id === filter || counts[id] > 0);
   const dismissFocused = useCallback(() => {
     pendingNotificationFilterRef.current = null;
@@ -711,7 +711,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           {`This overwrites the existing file${data?.companion?.path ? ` at ${data.companion.path}` : ""} with this plugin's Pi input companion. Any custom contents in that file will be lost.`}
         </Banner>
       ) : null}
-      {usageNotice ? <Banner tone="warning" styles={styles} theme={theme}>{usageNotice}</Banner> : null}
+      <UsageGuardBanner guard={data?.paseoUsageGuard} styles={styles} theme={theme} />
       {data?.chatError ? <Banner tone="warning" styles={styles} theme={theme}>{`Couldn't check which agents already have a Paseo chat: ${data.chatError}`}</Banner> : null}
       {focusedBanner ? (
         <Banner
