@@ -1,5 +1,9 @@
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { createLogger } from "./log.js";
+import { observability } from "./observability.js";
 import type { MuxHarnessSession } from "./session.js";
+
+const log = createLogger("prompt");
 
 export type PromptResult = Extract<ProviderEvent, { type: "session.prompt_result" }>["result"];
 
@@ -94,11 +98,28 @@ export class PromptIdempotencyStore {
   }
 
   private emitReplay(clientMessageId: string, result: PromptResult, end: TurnEnd | undefined): void {
+    const projected = this.replayResult(result, end);
+    if (
+      (result.type === "turn" || result.type === "steer") &&
+      this.session.state.tracker.activeTurn !== result.turnId &&
+      end?.state !== "completed"
+    ) {
+      observability.recordDelivery("delivery_uncertain", "ended_turn_replay");
+      log.warn("ended_turn_replay", {
+        paneId: this.session.state.paneId ?? undefined,
+        terminalId: this.session.state.binding.terminalId || undefined,
+        adapter: this.session.adapter.id,
+        delivery: result.type === "steer" ? "steer" : "auto",
+        code: "delivery_uncertain",
+        reason: "ended_turn_replay",
+        turnEndState: end?.state ?? "unknown",
+      });
+    }
     this.session.emit({
       type: "session.prompt_result",
       sessionId: this.session.sessionId,
       clientMessageId,
-      result: this.replayResult(result, end),
+      result: projected,
     });
   }
 
