@@ -1,6 +1,6 @@
 import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
-import { extractCodexUserMessageText } from "./to-provider-items.js";
+import { extractCodexUserMessageText } from "./message-text.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;

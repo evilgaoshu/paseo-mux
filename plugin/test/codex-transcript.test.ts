@@ -4,7 +4,7 @@ import { foldCodexTranscriptLines } from "../server/harness/codex/activity.js";
 import {
   extractCodexUserMessageText,
   stripCodexInjectedContext,
-} from "../server/harness/codex/to-provider-items.js";
+} from "../server/harness/codex/message-text.js";
 import {
   codexContextWindowForModel,
   createCodexIncrementalParser,
