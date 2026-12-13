@@ -9,6 +9,6 @@ beforeAll(async () => {
   await import("../server/harness/registry.js");
   const { setDefaultCliVersionRunner } = await import("../server/cli-versions.js");
   setDefaultCliVersionRunner(async () => null);
-  const { DISABLED_BLOCKING_SUBPROCESS_READER, setDefaultBlockingSubprocessReader } = await import("../server/backend/ps-table-cache.js");
+  const { DISABLED_BLOCKING_SUBPROCESS_READER, setDefaultBlockingSubprocessReader } = await import("../server/backend/blocking-subprocess.js");
   setDefaultBlockingSubprocessReader(DISABLED_BLOCKING_SUBPROCESS_READER);
 });

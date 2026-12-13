@@ -2,7 +2,7 @@ import { mapConcurrent } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { deriveHookStatus } from "../backend/hook-events.js";
 import { liveForegroundPids } from "../backend/hook-store.js";
-import { extractAgentRootPid } from "../backend/ps-table-cache.js";
+import { extractAgentRootPid } from "../backend/blocking-subprocess-tree.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";

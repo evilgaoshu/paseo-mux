@@ -8,7 +8,7 @@ import { probeRexBinaryStatus } from "./cli-versions.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { processInstanceId } from "./backend/process-instance.js";
-import { isDefaultBlockingSubprocessReaderDisabled } from "./backend/ps-table-cache.js";
+import { isDefaultBlockingSubprocessReaderDisabled } from "./backend/blocking-subprocess.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
 import { type AgentInfo, type IntegrationInfo, IntegrationListResultSchema, type PaneProcessInfo, TabListResultSchema, WorkspaceListResultSchema } from "./backend/protocol.js";
 import { mergeIntegrations, type PaneBackendClient } from "./backend/composite.js";
