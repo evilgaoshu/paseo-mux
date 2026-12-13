@@ -54,7 +54,7 @@ Gating assertions rely strictly on DOM state and `boundingBox()` geometry across
 2. **Composer `/sw` & `hello /sw` autocomplete (PR #169)**: typing `/sw` at start-of-line and `hello /sw` mid-line in a bound `mux-agy` chat both surface `/swarm` (`kind: "skill"`).
 3. **`+ New` Backend selector, inline `×` close, & cold-start model/thinking selectors (PR #166, PR #167, PR #178)**:
    - Selecting an existing workspace in `+ New` keeps `BACKEND` (`Auto` / `herdr-core` / `tmux`) visible and switchable.
-   - Clicking inline `×` opens only the standalone `ClosePaneSheet` confirmation dialog (never `PaneSheet`).
+   - Row overflow `···` opens `PaneSheet`, where `Close pane` under Danger zone exposes the inline confirmation and linked-chat archive checkbox (no inline `×` on the row).
    - `Claude Code (Mux)`, `Codex (Mux)`, and `Antigravity (Mux)` all render non-empty models with thinking levels.
 4. **`390×844` mobile viewport sheet geometry & banner hygiene (PR #177, PR #182)**:
    - `PaneSheet` action buttons span the sheet container width (`width >= 390 - 64`), labels stay centered without overflow or right-drift, and document `scrollWidth <= 390`.

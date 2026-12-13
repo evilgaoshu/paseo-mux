@@ -55,8 +55,9 @@ import * as overviewHooks from "./ui/hooks.js";
 import { useCopyText, useInstallCompanion, useOverview, useRemoteHosts, type RemoteHostsState } from "./ui/hooks.js";
 import { NewSheet } from "./ui/new-sheet.js";
 import { EMPTY_SECTIONS, rawClockSkewMs, stabilizeSections, stabilizeSkewMs } from "./ui/overview-stability.js";
-import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
+import { PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
+import { RefreshButton } from "./ui/refresh-button.js";
 import { RemoteHostAliasSheet } from "./ui/remote-host-alias-picker.js";
 import { SortSheet } from "./ui/sort-sheet.js";
 import { SPACE, toneColor, useStyles, type Styles, type WebPressableState } from "./ui/styles.js";
@@ -65,7 +66,6 @@ import { WorkspaceSection } from "./ui/workspace-section.js";
 
 type Sheet =
   | { kind: "pane"; item: FlatAgent }
-  | { kind: "close"; item: FlatAgent }
   | { kind: "new"; workspaceId: string | null; target?: SectionNewTarget | null }
   | { kind: "backends" }
   | { kind: "filter" }
@@ -394,7 +394,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const closeSheet = useCallback(() => setSheet(null), []);
   const openPane = useCallback((item: FlatAgent) => setSheet({ kind: "pane", item }), []);
-  const openClosePane = useCallback((item: FlatAgent) => setSheet({ kind: "close", item }), []);
   const openNew = useCallback((workspaceId: string | null, target?: SectionNewTarget | null) => {
     setSheet({ kind: "new", workspaceId, target: target ?? null });
   }, []);
@@ -525,7 +524,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
 
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
-  const closeSheetItem = sheet?.kind === "close" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const hasPiAgents = useMemo(() => items.some(({ agent }) => isLocalPiAgent(agent)), [items]);
   const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
   const canEnablePiInput = Boolean(companion?.action);
@@ -737,7 +735,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           multiHost={multiHost}
           multiBackend={multiBackend}
           canEnablePiInput={canEnablePiInput}
-          stale={stale}
           hideRemoteFootnote
           collapsible={isCollapsibleIdle}
           collapsed={isCollapsibleIdle ? idleCollapsed : false}
@@ -749,13 +746,12 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           navigation={navigation}
           onChanged={refresh}
           onMore={openPane}
-          onClosePane={openClosePane}
           onNew={openNew}
           onMapHost={openMapHost}
         />
       );
     },
-    [canCollapseIdle, activeSort.by, idleCollapsed, toggleIdleExpanded, skew, multiHost, multiBackend, canEnablePiInput, stale, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, openMapHost],
+    [canCollapseIdle, activeSort.by, idleCollapsed, toggleIdleExpanded, skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openNew, openMapHost],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -773,8 +769,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
             styles={styles}
           />
         </View>
-        <IconButton icon={refreshing ? "LoaderCircle" : "RefreshCw"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
-        {!compact && Shortcut ? <Shortcut action={ACTION_REFRESH_OVERVIEW} /> : null}
+        <RefreshButton refreshing={refreshing} failed={Boolean(query.error)} onPress={refreshAll} styles={styles} theme={theme} compact={compact} />
         {navigation && connected ? <Button kind="primary" label="+ New" onPress={() => openNew(null)} styles={styles} /> : null}
       </View>
 
@@ -1205,14 +1200,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         theme={theme}
         styles={styles}
         navigation={navigation}
-        onChanged={refresh}
-      />
-      <ClosePaneSheet
-        item={closeSheetItem}
-        onClose={closeSheet}
-        stale={stale}
-        staleReason={staleReason}
-        styles={styles}
         onChanged={refresh}
       />
       <NewSheet

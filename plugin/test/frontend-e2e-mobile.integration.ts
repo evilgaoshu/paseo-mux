@@ -836,8 +836,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       }
       await dismissMobileSheet(page, "New folder…");
 
-      // 5. PaneSheet + mobile in-sheet Close confirmation (`PaneRow` hides inline `×` on compact viewports so close
-      // confirmation lives inside `PaneSheet`, while wide/desktop rows use standalone `ClosePaneSheet`).
+      // 5. PaneSheet + in-sheet Close confirmation (close confirmation lives inside `PaneSheet` on both compact and wide layouts).
       const piRow = page
         .locator(
           "button[aria-label*=', Pi,'], [role='button'][aria-label*=', Pi,'], button[aria-label^='Pi,'], [role='button'][aria-label^='Pi,']",
