@@ -6,12 +6,16 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+  # Called by release-gate.yml.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # github.workflow is the caller's name when release-gate.yml calls this, so a release run never shares (or
+  # cancels) the group of an ordinary run on the same ref.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
