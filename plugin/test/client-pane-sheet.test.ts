@@ -292,6 +292,8 @@ async function renderPaneSheet(props: {
 
 async function renderClosePaneSheet(props: {
   item: ReturnType<typeof flatItem> | null;
+  stale?: boolean;
+  staleReason?: string | null;
   styles?: Record<string, unknown>;
   onChanged?: ReturnType<typeof vi.fn>;
   onClose?: ReturnType<typeof vi.fn>;
@@ -306,6 +308,8 @@ async function renderClosePaneSheet(props: {
   };
   const raw = ClosePaneSheet({
     item: props.item,
+    ...(props.stale !== undefined ? { stale: props.stale } : {}),
+    ...(props.staleReason !== undefined ? { staleReason: props.staleReason } : {}),
     styles: props.styles ?? styles,
     onChanged: props.onChanged ?? vi.fn(),
     onClose: props.onClose ?? vi.fn(),
@@ -1484,5 +1488,163 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
     const selfBanner = collectElements(selfAliasTree, (el) => el.type === Banner && el.props?.title === "Runs on homelab")[0]!;
     expect(selfBanner.props?.tone).toBe("warning");
     expect(textContent(selfBanner)).toContain("Saved alias for homelab points to this host (srv_local)");
+  });
+});
+
+describe("PaneSheet and ClosePaneSheet close-identity verification UX", () => {
+  const closeIdentity = {
+    plain: false,
+    agentKind: "pi",
+    sessionRef: { kind: "path", value: "/tmp/pi-session.jsonl" },
+    pid: 4242,
+    processInstanceId: "4242@1000",
+    shellPid: 1000,
+    shellInstanceId: "1000@500",
+  };
+
+  it("forwards expected closeIdentity and handles status=changed by refreshing, closing, and warning", async () => {
+    const item = flatItem(
+      piAgent("tmux:%12", {
+        paneId: "tmux:%12",
+        title: "Worker Pi",
+        paseoAgentId: "chat-12",
+        closeIdentity,
+      }),
+    );
+    const onChanged = vi.fn();
+    const onClose = vi.fn();
+    await renderClosePaneSheet({ item, onChanged, onClose });
+
+    const closeOptions = capturedMutations.find(
+      (opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[0] === "mux" && opts.mutationKey[1] === "close",
+    );
+    expect(closeOptions).toBeDefined();
+
+    await (closeOptions!.mutationFn as (input: boolean) => Promise<unknown>)(true);
+    expect(mockCloseRpc).toHaveBeenCalledWith({
+      terminalId: "tmux:%12",
+      paneId: "tmux:%12",
+      archiveChat: true,
+      expected: closeIdentity,
+    });
+
+    (closeOptions!.onSuccess as (res: unknown) => void)({
+      closed: false,
+      status: "changed",
+      reason: "The process running in this pane changed; nothing was closed.",
+      archived: [],
+      archiveFailures: [],
+    });
+    expect(onChanged).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(mockToast.show).toHaveBeenCalledWith(
+      "The process running in this pane changed; nothing was closed.",
+      { variant: "warning" },
+    );
+  });
+
+  it("keeps ClosePaneSheet open on status=unverified and requires explicit Close anyway with confirmUnverified", async () => {
+    const item = flatItem(
+      piAgent("tmux:%13", {
+        paneId: "tmux:%13",
+        title: "Unverified Pi",
+        paseoAgentId: null,
+        closeIdentity,
+      }),
+    );
+    const onChanged = vi.fn();
+    const onClose = vi.fn();
+    await renderClosePaneSheet({ item, onChanged, onClose });
+
+    const closeOptions = capturedMutations.find(
+      (opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[0] === "mux" && opts.mutationKey[1] === "close",
+    );
+    expect(closeOptions).toBeDefined();
+
+    // Server reports live verification couldn't read the foreground process.
+    (closeOptions!.onSuccess as (res: unknown) => void)({
+      closed: false,
+      status: "unverified",
+      reason: "Could not verify the foreground process in this pane.",
+      archived: [],
+      archiveFailures: [],
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(mockToast.show).not.toHaveBeenCalled();
+
+    // Re-render reflects explicit second-confirmation state with "Close anyway".
+    const { tree: secondTree } = await renderClosePaneSheet({ item, onChanged, onClose });
+    expect(textContent(secondTree)).toContain("Could not verify the foreground process in this pane.");
+    expect(textContent(secondTree)).toContain("Confirm again only if you are sure");
+    const closeAnywayBtn = collectElements(secondTree, (el) => el.type === Button && el.props?.label === "Close anyway")[0];
+    expect(closeAnywayBtn).toBeDefined();
+    expect(closeAnywayBtn!.props?.disabled).toBe(false);
+
+    (closeAnywayBtn!.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).toHaveBeenCalledWith({ archiveChat: false, confirmUnverified: true });
+
+    const latestOptions = capturedMutations
+      .filter((opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[0] === "mux" && opts.mutationKey[1] === "close")
+      .at(-1);
+    mockCloseRpc.mockClear();
+    await (latestOptions!.mutationFn as (input: { archiveChat: boolean; confirmUnverified?: boolean }) => Promise<unknown>)({
+      archiveChat: false,
+      confirmUnverified: true,
+    });
+    expect(mockCloseRpc).toHaveBeenCalledWith({
+      terminalId: "tmux:%13",
+      paneId: "tmux:%13",
+      archiveChat: false,
+      expected: closeIdentity,
+      confirmUnverified: true,
+    });
+
+    // While stale, "Close anyway" MUST also be disabled.
+    const { tree: staleSecondTree } = await renderClosePaneSheet({ item, onChanged, onClose, stale: true });
+    const disabledCloseAnyway = collectElements(
+      staleSecondTree,
+      (el) => el.type === Button && el.props?.label === "Close anyway",
+    )[0];
+    expect(disabledCloseAnyway?.props?.disabled).toBe(true);
+  });
+
+  it("keeps PaneSheet danger-zone confirm banner open on status=unverified and switches to Close anyway", async () => {
+    const item = flatItem(
+      piAgent("tmux:%14", {
+        paneId: "tmux:%14",
+        title: "Details Pi",
+        paseoAgentId: null,
+        closeIdentity,
+      }),
+    );
+    const onChanged = vi.fn();
+    const onClose = vi.fn();
+    const initialTree = await renderPaneSheet({ item, onChanged, onClose });
+    const closeTrigger = collectElements(initialTree, (el) => el.type === Button && el.props?.label === "Close pane")[0]!;
+    (closeTrigger.props!.onPress as () => void)();
+    await renderPaneSheet({ item, onChanged, onClose });
+
+    const closeOptions = capturedMutations
+      .filter((opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[0] === "mux" && opts.mutationKey[1] === "close")
+      .at(-1);
+    (closeOptions!.onSuccess as (res: unknown) => void)({
+      closed: false,
+      status: "unverified",
+      reason: "Could not inspect the live process in this pane.",
+      archived: [],
+      archiveFailures: [],
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const unverifiedTree = await renderPaneSheet({ item, onChanged, onClose });
+    const banner = collectElements(unverifiedTree, (el) => el.type === Banner && el.props?.title === "Close Details Pi?")[0];
+    expect(banner).toBeDefined();
+    expect(textContent(banner)).toContain("Could not inspect the live process in this pane.");
+    const buttons = collectElements(banner!.props?.action, (el) => el.type === Button);
+    const closeAnyway = buttons.find((b) => b.props?.label === "Close anyway");
+    expect(closeAnyway).toBeDefined();
+    (closeAnyway!.props!.onPress as () => void)();
+    expect(mockCloseMutation.mutate).toHaveBeenCalledWith({ archiveChat: false, confirmUnverified: true });
   });
 });

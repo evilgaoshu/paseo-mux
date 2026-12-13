@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
 import * as pluginClient from "@getpaseo/plugin/client";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { FlatList, Icon, Loading, TextInput } from "@getpaseo/plugin/client/ui";
-import type { OverviewWorkspace } from "../shared/rpc.js";
+import type { BackendsHealth, OverviewWorkspace } from "../shared/rpc.js";
 import { agentLabel, availableLaunchAgents, backendLabel, backendOf, companionNotice, errorMessage, isLocalPiAgent, offersPiInputEnable, PASEO_MUX_INSTALL_COMMAND, remoteHostOf, rowActions, showCompanionBanner, statusFilterIconTone, usageGuardBanner } from "./helpers.js";
 import { parseOverviewParams } from "./notifications.js";
 import { effectiveOverviewSort, getOverviewState, reconcileOverviewState, setOverviewState } from "./overview-state.js";
@@ -17,6 +17,7 @@ import {
   pickNextBlocked,
   recordJumpedBlockedTerminalId,
 } from "./shortcuts.js";
+import { TICK_FAST_MS, TICK_SLOW_MS } from "./time.js";
 import { viewedAgentIds, viewedTerminalIds } from "./viewed-agents.js";
 import {
   availableBackends,
@@ -53,7 +54,7 @@ import { ClosePaneSheet, PaneSheet } from "./ui/pane-sheet.js";
 import { Badge, Banner, Button, Chip, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { RemoteHostAliasSheet } from "./ui/remote-host-alias-picker.js";
 import { SortSheet } from "./ui/sort-sheet.js";
-import { SPACE, toneColor, useStyles, type WebPressableState } from "./ui/styles.js";
+import { SPACE, toneColor, useStyles, type Styles, type WebPressableState } from "./ui/styles.js";
 import { useRegisterToast } from "./ui/toast-hook.js";
 import { WorkspaceSection } from "./ui/workspace-section.js";
 
@@ -119,6 +120,58 @@ function ActivityBucketClock({ onTick }: { onTick: (tick: number) => void }) {
   }, [tick, onTick]);
   return null;
 }
+
+/**
+ * Memoized leaf clock for the header's backend/reconnect status pill: ticks ONLY while
+ * `reconnecting && lastUpdatedAt > 0` so elapsed reconnect time updates without re-rendering
+ * `MuxOverviewScreen`, `FlatList`, `WorkspaceSection`, or `PaneRow`.
+ */
+export const OverviewStatusBadge = memo(function OverviewStatusBadge({
+  connection,
+  backends,
+  error,
+  reconnecting,
+  lastUpdatedAt,
+  onOpenBackends,
+  styles,
+}: {
+  connection: { status: "connected" } | { status: "unavailable" } | null | undefined;
+  backends: BackendsHealth | undefined;
+  error: unknown;
+  reconnecting: boolean;
+  lastUpdatedAt: number;
+  onOpenBackends(): void;
+  styles: Styles;
+}) {
+  const nowMs = Date.now();
+  const hasUpdatedAt = typeof lastUpdatedAt === "number" && lastUpdatedAt > 0;
+  const elapsed = hasUpdatedAt ? Math.max(0, nowMs - lastUpdatedAt) : 0;
+  const tickInterval = reconnecting && hasUpdatedAt ? (elapsed < 60_000 ? TICK_FAST_MS : TICK_SLOW_MS) : null;
+  useOptionalTick(tickInterval);
+  const status = backendSummary(connection, backends, {
+    error,
+    reconnecting,
+    lastUpdatedAt,
+    nowMs,
+  });
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Backends: ${status.text}`}
+      onPress={onOpenBackends}
+      hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+      style={({ pressed, hovered, focused }: WebPressableState) => [
+        styles.backendsLink,
+        { maxWidth: "100%" as const },
+        hovered && styles.hovered,
+        focused && styles.focused,
+        pressed && styles.pressed,
+      ]}
+    >
+      <Badge label={status.text} tone={status.tone} dot styles={styles} />
+    </Pressable>
+  );
+});
 
 /** A section's stable list key: keeps its cell (and scroll place) across refetches and filter changes. */
 function sectionKey(section: PaneSection): string {
@@ -257,12 +310,15 @@ function remoteHostBannerItems(
 export function MuxOverviewScreen({ host, theme, layout, navigation, params }: PluginScreenProps) {
   const compact = layout.compact;
   const styles = useStyles(theme, compact);
-  const { query, refresh, refreshing } = useOverview();
+  const hostId = host?.id ?? null;
+  const { query, refresh, refreshing, freshness } = useOverview(hostId);
   const data = query.data;
   const workspaces = data?.workspaces ?? NO_WORKSPACES;
   const connected = data?.connection.status === "connected";
+  const stale = freshness?.stale ?? false;
+  const reconnecting = freshness?.reconnecting ?? false;
+  const staleReason = freshness?.reason ?? null;
 
-  const hostId = host?.id ?? null;
   const initialPersisted = useMemo(() => getOverviewState(hostId), [hostId]);
   const [filter, setFilterState] = useState<PaneFilter>(() => initialPersisted.filter);
   const [hostFilter, setHostFilterState] = useState<HostFilter>(() => initialPersisted.hostFilter);
@@ -323,6 +379,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   }, []);
   const openSort = useCallback(() => setSheet({ kind: "sort" }), []);
   const openFilter = useCallback(() => setSheet({ kind: "filter" }), []);
+  const openBackends = useCallback(() => setSheet({ kind: "backends" }), []);
   const openMapHost = useCallback((machine: string) => setSheet({ kind: "map-host", machine }), []);
   const copyText = useCopyText();
 
@@ -448,10 +505,6 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
   // A sheet shows the pane as of the latest data, and keeps the last copy if the pane has just gone.
   const sheetItem = sheet?.kind === "pane" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
   const closeSheetItem = sheet?.kind === "close" ? items.find((item) => item.agent.terminalId === sheet.item.agent.terminalId) ?? sheet.item : null;
-  const status = backendSummary(data?.connection, data?.backends, {
-    error: query.error,
-    lastUpdatedAt: query.dataUpdatedAt,
-  });
   const hasPiAgents = useMemo(() => items.some(({ agent }) => isLocalPiAgent(agent)), [items]);
   const companion = data ? companionNotice(data.companion, data.piEnabled, hasPiAgents) : null;
   const canEnablePiInput = Boolean(companion?.action);
@@ -593,6 +646,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
           multiHost={multiHost}
           multiBackend={multiBackend}
           canEnablePiInput={canEnablePiInput}
+          stale={stale}
           hideRemoteFootnote
           collapsible={isCollapsibleIdle}
           collapsed={isCollapsibleIdle ? idleCollapsed : false}
@@ -610,7 +664,7 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         />
       );
     },
-    [canCollapseIdle, activeSort.by, idleCollapsed, toggleIdleExpanded, skew, multiHost, multiBackend, canEnablePiInput, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, openMapHost],
+    [canCollapseIdle, activeSort.by, idleCollapsed, toggleIdleExpanded, skew, multiHost, multiBackend, canEnablePiInput, stale, remoteHosts, compact, theme, styles, navigation, refresh, openPane, openClosePane, openNew, openMapHost],
   );
 
   // Passed as elements, not component types, so a re-render updates the header in place: the search box keeps its focus.
@@ -618,21 +672,15 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
     <View style={styles.overviewHeader}>
       <View style={styles.header}>
         <View style={styles.grow}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Backends: ${status.text}`}
-            onPress={() => setSheet({ kind: "backends" })}
-            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
-            style={({ pressed, hovered, focused }: WebPressableState) => [
-              styles.backendsLink,
-              { maxWidth: "100%" as const },
-              hovered && styles.hovered,
-              focused && styles.focused,
-              pressed && styles.pressed,
-            ]}
-          >
-            <Badge label={status.text} tone={status.tone} dot styles={styles} />
-          </Pressable>
+          <OverviewStatusBadge
+            connection={data?.connection}
+            backends={data?.backends}
+            error={query.error}
+            reconnecting={reconnecting}
+            lastUpdatedAt={query.dataUpdatedAt}
+            onOpenBackends={openBackends}
+            styles={styles}
+          />
         </View>
         <IconButton icon={refreshing ? "LoaderCircle" : "RefreshCw"} label={refreshing ? "Refreshing" : "Refresh"} disabled={refreshing} onPress={refreshAll} styles={styles} />
         {!compact && Shortcut ? <Shortcut action={ACTION_REFRESH_OVERVIEW} /> : null}
@@ -1033,6 +1081,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
         skewMs={skew}
         companion={companion}
         remoteHosts={remoteHosts}
+        stale={stale}
+        staleReason={staleReason}
         theme={theme}
         styles={styles}
         navigation={navigation}
@@ -1041,6 +1091,8 @@ export function MuxOverviewScreen({ host, theme, layout, navigation, params }: P
       <ClosePaneSheet
         item={closeSheetItem}
         onClose={closeSheet}
+        stale={stale}
+        staleReason={staleReason}
         styles={styles}
         onChanged={refresh}
       />

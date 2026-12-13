@@ -63,6 +63,23 @@ const FRONTEND_DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
     },
   ],
 };
+const FRONTEND_POST_RESTART_DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
+  allowlist: [
+    ...(FRONTEND_DAEMON_LOG_GATE_OPTIONS.allowlist ?? []),
+    {
+      id: "intentional_daemon_sigterm_agent_manager_shutting_down",
+      pattern: /AgentManagerShuttingDownError.*Agent manager is shutting down/,
+      reason:
+        "The final reconnect E2E test intentionally SIGTERMs the running Paseo daemon mid-session to test Reconnecting… and recovery; an in-flight agent refresh can race with AgentManager shutdown.",
+    },
+    {
+      id: "intentional_daemon_sigterm_metadata_mirror_closed",
+      pattern: /\[paseo-mux\] failed to mirror agent metadata for .*: Daemon client closed/,
+      reason:
+        "The final reconnect E2E test intentionally SIGTERMs the running Paseo daemon; an in-flight metadata mirror write can fail with 'Daemon client closed' as the daemon exits.",
+    },
+  ],
+};
 const PINNED_PASEO_VERSION = process.env.PASEO_MUX_E2E_PASEO_VERSION?.trim() || UPSTREAM_BASELINES.paseo.version;
 const PASEO_BIN = process.env.PASEO_MUX_E2E_PASEO_BIN?.trim() || "paseo";
 const STRICT_VERSION = process.env.PASEO_MUX_E2E_STRICT_VERSION === "1";
@@ -798,7 +815,7 @@ esac
     if (paseoHome) {
       const logViolations = await auditDaemonLogFiles(
         { paseoHome, daemonOutPath: daemonLog },
-        FRONTEND_DAEMON_LOG_GATE_OPTIONS,
+        FRONTEND_POST_RESTART_DAEMON_LOG_GATE_OPTIONS,
       );
       if (logViolations.length > 0) {
         problems.push(formatLogViolations(logViolations));
@@ -1914,4 +1931,133 @@ esac
     // Sanity-check every pane ID we set up was referenced.
     expect([agyPaneId, piPaneId, claudeTrustPaneId, shellPaneId].every((id) => id.startsWith("tmux:%"))).toBe(true);
   }, 30_000);
+
+  it("shows Reconnecting… and disables pane close when the daemon drops, then auto-updates overview after daemon recovery", async () => {
+    // Use an isolated BrowserContext so expected WebSocket disconnect logs during intentional daemon stop
+    // stay separated from the main browser log gate above while still enforcing zero uncaught `pageerror`s.
+    const reconnectContext = await browser!.newContext({ viewport: { width: 1280, height: 800 } });
+    const pageErrors: string[] = [];
+    let createdDuringOutageRawPane: string | null = null;
+    try {
+      const page = await reconnectContext.newPage();
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      await page.route("**:6767/**", (route) => route.abort("blockedbyclient"));
+      await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await approvePluginIfPrompted(page);
+      await openMuxOverview(page, "e2e-ws");
+
+      const statusBtn = page.locator("[aria-label^='Backends:']:visible").first();
+      await statusBtn.waitFor({ state: "visible", timeout: 15_000 });
+      await waitFor(
+        "initial healthy Backends status before daemon disconnect",
+        async () => {
+          const label = (await statusBtn.getAttribute("aria-label")) ?? "";
+          return label.includes("tmux") && !label.includes("Reconnecting") ? label : undefined;
+        },
+        15_000,
+      );
+
+      // 1. Stop the Paseo daemon while the browser stays open on the Mux overview.
+      await client.close().catch(() => {});
+      const prevPgid = daemon?.pid;
+      if (prevPgid && groupAlive(prevPgid)) {
+        process.kill(-prevPgid, "SIGTERM");
+        await waitFor("paseo daemon stopped", () => (!groupAlive(prevPgid) ? true : undefined), 15_000);
+      }
+
+      // 2. Past the 1.5s anti-flicker grace window, the header MUST show Reconnecting… (or stale) and disable inline Close.
+      await waitFor(
+        "overview header showing Reconnecting… / stale after daemon disconnect",
+        async () => {
+          const label = (await statusBtn.getAttribute("aria-label")) ?? "";
+          return label.includes("Reconnecting…") || label.includes("May be stale") ? label : undefined;
+        },
+        20_000,
+      );
+
+      const staleCloseButtons = await page
+        .locator("[aria-label$='(unavailable while reconnecting)']:visible")
+        .evaluateAll((els) =>
+          els.map((el) => ({
+            label: el.getAttribute("aria-label") ?? "",
+            disabled: el.getAttribute("aria-disabled") === "true" || (el as HTMLButtonElement).disabled === true,
+          })),
+        );
+      expect(staleCloseButtons.length).toBeGreaterThan(0);
+      expect(staleCloseButtons.every((b) => b.disabled)).toBe(true);
+
+      // Opening Details (`More for ...`) MUST still work while reconnecting, with Close pane disabled and reason shown.
+      const moreBtn = page.locator("button[aria-label^='More for ']:visible, [role='button'][aria-label^='More for ']:visible").first();
+      await moreBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await moreBtn.click();
+      const stalePaneDialog = page.locator("[role='dialog']:visible").first();
+      await stalePaneDialog.waitFor({ state: "visible", timeout: 10_000 });
+      const closePaneBtn = stalePaneDialog.locator("button, [role='button']").filter({ hasText: /^Close pane$/ }).first();
+      await closePaneBtn.waitFor({ state: "visible", timeout: 10_000 });
+      expect(
+        await closePaneBtn.evaluate((el) => el.getAttribute("aria-disabled") === "true" || (el as HTMLButtonElement).disabled === true),
+      ).toBe(true);
+      await page.keyboard.press("Escape");
+      await stalePaneDialog.waitFor({ state: "detached", timeout: 10_000 });
+
+      // 3. Create a brand-new tmux pane while the daemon is offline so recovery MUST fetch live state.
+      const { stdout: newPaneOut } = await tmux([
+        "new-window",
+        "-t",
+        "e2e-ws",
+        "-c",
+        workDir,
+        "-P",
+        "-F",
+        "#{pane_id}",
+      ]);
+      createdDuringOutageRawPane = newPaneOut.trim();
+      expect(createdDuringOutageRawPane).toMatch(/^%\d+$/);
+      await tmux(["select-pane", "-t", createdDuringOutageRawPane, "-T", "PostReconnectPane"]);
+
+      // 4. Restart the Paseo daemon on the exact same PASEO_HOME & port.
+      const out = openSync(daemonLog, "a");
+      daemon = spawn(PASEO_BIN, ["daemon", "run", "--home", paseoHome], {
+        env,
+        cwd: root,
+        stdio: ["ignore", out, out],
+        detached: true,
+      });
+      closeSync(out);
+
+      await waitFor(
+        "restarted daemon HTTP Web UI",
+        async () => {
+          const response = await fetch(origin, { signal: AbortSignal.timeout(1_000) });
+          return response.ok ? true : undefined;
+        },
+        60_000,
+      );
+
+      client = createHostClient(`ws://127.0.0.1:${port}`, { clientId: "paseo-mux-frontend-e2e-reconnected", clientType: "cli" });
+      await waitFor("reconnected daemon WebSocket client", async () => {
+        await client.connect();
+        return true;
+      }, 30_000);
+
+      // 5. Without clicking Refresh, the overview MUST recover to healthy status and show the pane created during the outage.
+      await waitFor(
+        "overview recovered from Reconnecting… and displays pane created during outage",
+        async () => {
+          const label = (await statusBtn.getAttribute("aria-label")) ?? "";
+          if (label.includes("Reconnecting") || label.includes("May be stale")) return undefined;
+          const text = await readPageText(page);
+          return text.includes("PostReconnectPane") ? { label, text } : undefined;
+        },
+        30_000,
+      );
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      if (createdDuringOutageRawPane) {
+        await tmux(["kill-pane", "-t", createdDuringOutageRawPane]).catch(() => {});
+      }
+      await reconnectContext.close().catch(() => {});
+    }
+  }, 120_000);
 });

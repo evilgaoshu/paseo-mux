@@ -153,12 +153,13 @@ function remoteWorkspaceFootnote(
  * host badge, harness icon + name, backend badge, or activity bucket label), its panes as rows with non-redundant
  * row badges, remote host footnote, and "+" when grouped by project.
  */
-export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, hideRemoteFootnote = false, collapsible = false, collapsed = false, onToggleCollapse, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onMapHost }: {
+export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs, multiHost, multiBackend = false, canEnablePiInput = false, stale = false, hideRemoteFootnote = false, collapsible = false, collapsed = false, onToggleCollapse, remoteHosts, compact, theme, styles, navigation, onChanged, onMore, onClosePane, onNew, onMapHost }: {
   section: PaneSection;
   skewMs: number;
   multiHost: boolean;
   multiBackend?: boolean;
   canEnablePiInput?: boolean;
+  stale?: boolean;
   hideRemoteFootnote?: boolean;
   collapsible?: boolean;
   collapsed?: boolean;
@@ -355,6 +356,7 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
               showRowBackend={showRowBackend}
               hideRowHarness={hideRowHarness}
               canEnablePiInput={canEnablePiInput}
+              stale={stale}
               remoteHosts={remoteHosts}
               compact={compact}
               theme={theme}

@@ -12,7 +12,7 @@ import {
   type DerivedProject,
   type HarnessBadgeSpec,
 } from "./helpers.js";
-import { clockTextMs } from "./time.js";
+import { clockTextMs, formatSpan } from "./time.js";
 import type { RemoteHostResolution } from "../shared/remote.js";
 import type { BackendKind, BackendsHealth, OverviewAgent, OverviewWorkspace, PaneAgentStatus } from "../shared/rpc.js";
 
@@ -1094,9 +1094,11 @@ export function blockedAgents(items: readonly FlatAgent[]): FlatAgent[] {
 export interface BackendSummaryOptions {
   /** Query error from the latest overview refresh; prevents showing a stale "Connected" status. */
   error?: unknown;
+  /** True when the host or overview subscription is reconnecting past the anti-flicker grace window. */
+  reconnecting?: boolean;
   /** Device timestamp (ms) of the last successful overview fetch. */
   lastUpdatedAt?: number | null;
-  /** Reference device timestamp (ms) for deciding whether `lastUpdatedAt` is today. */
+  /** Reference device timestamp (ms) for deciding whether `lastUpdatedAt` is today or computing elapsed time. */
   nowMs?: number;
   /** Optional IANA time zone (for deterministic tests). */
   timeZone?: string;
@@ -1108,8 +1110,19 @@ export function backendSummary(
   backends: BackendsHealth | undefined,
   options?: BackendSummaryOptions,
 ): { tone: "success" | "warning" | "danger" | "muted"; text: string } {
+  if (!connection) {
+    if (options?.error) return { tone: "danger", text: "Connection error" };
+    return { tone: "muted", text: "Connecting…" };
+  }
+  if (options?.reconnecting) {
+    const tone = connection.status === "connected" ? "warning" : "danger";
+    if (typeof options.lastUpdatedAt === "number" && options.lastUpdatedAt > 0) {
+      const span = formatSpan(((options.nowMs ?? Date.now()) - options.lastUpdatedAt) / 1000, true);
+      return { tone, text: `Reconnecting… · updated ${span} ago` };
+    }
+    return { tone, text: "Reconnecting…" };
+  }
   if (options?.error) {
-    if (!connection) return { tone: "danger", text: "Connection error" };
     const updated =
       typeof options.lastUpdatedAt === "number" && options.lastUpdatedAt > 0
         ? clockTextMs(options.lastUpdatedAt, options.nowMs ?? Date.now(), options.timeZone)
@@ -1119,7 +1132,6 @@ export function backendSummary(
       text: updated ? `May be stale · updated ${updated}` : "May be stale",
     };
   }
-  if (!connection) return { tone: "muted", text: "Connecting…" };
   if (connection.status !== "connected") return { tone: "danger", text: "No backend reachable" };
   if (!backends) return { tone: "success", text: "Connected" };
   const all = [

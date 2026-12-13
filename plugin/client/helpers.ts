@@ -770,13 +770,24 @@ export function archiveDuplicatesLabel(count: number): string {
 }
 
 /**
- * Toast text and variant after `mux.pane.close` succeeds. Surfaces a warning with the first error when
- * any linked chat failed to archive, while confirming the pane itself closed.
+ * Toast text and variant after `mux.pane.close` settles. Reports a warning when the server refused to close
+ * because the pane changed, surfaces a warning with the first error when any linked chat failed to archive,
+ * and confirms success when the pane closed cleanly.
  */
 export function paneCloseToast(result: {
+  closed?: boolean;
+  status?: "closed" | "changed" | "unverified";
+  reason?: string;
   archived: readonly string[];
   archiveFailures: readonly { error: string }[];
 }): { message: string; variant: "success" | "warning" } {
+  if (result.closed === false) {
+    const detail = result.reason?.trim();
+    return {
+      message: detail || "This pane changed; nothing was closed.",
+      variant: "warning",
+    };
+  }
   const failed = result.archiveFailures.length;
   if (failed > 0) {
     const total = result.archived.length + failed;

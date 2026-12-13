@@ -20,6 +20,8 @@ export type ViewerSubscribeFn = (
 
 let subscriber: ViewerSubscribeFn | null = null;
 let permanentlyUnsupported = false;
+type ViewerHostRecoveryListener = (hostId: string | null) => void;
+const hostRecoveryListeners = new Set<ViewerHostRecoveryListener>();
 
 /**
  * Registers the host's imperative `mux.pane.viewing` subscription function (wired from `index.client.tsx`
@@ -70,8 +72,24 @@ export function openPaneViewingSubscription(
   }
 }
 
+/** Subscribes to host-online recovery notifications so active chat viewers can retry subscription upgrades immediately. */
+export function subscribeViewerHostRecovery(listener: ViewerHostRecoveryListener): () => void {
+  hostRecoveryListeners.add(listener);
+  return () => {
+    hostRecoveryListeners.delete(listener);
+  };
+}
+
+/** Notifies mounted chat viewers that `hostId` transitioned back to online. */
+export function notifyViewerHostRecovery(hostId: string | null): void {
+  for (const listener of [...hostRecoveryListeners]) {
+    listener(hostId);
+  }
+}
+
 /** Resets all module state (intended for unit tests). */
 export function resetViewerSubscriptionState(): void {
   subscriber = null;
   permanentlyUnsupported = false;
+  hostRecoveryListeners.clear();
 }
