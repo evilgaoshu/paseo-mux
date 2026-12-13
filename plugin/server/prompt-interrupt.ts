@@ -101,7 +101,12 @@ export class PromptInterruptController {
   async interrupt(requestId: string, inFlight: Promise<void> | null): Promise<void> {
     const session = this.session;
     const state = session.state;
-    const done = () => session.emit({ type: "request.completed", requestId });
+    let completed = false;
+    const done = () => {
+      if (completed || session.isAborted) return;
+      completed = true;
+      session.emit({ type: "request.completed", requestId });
+    };
     if (session.isAborted) return;
     // A Stop pressed while the prompt is still being delivered applies to that turn once it starts;
     // a rejected delivery has no turn to stop, an uncertain one is handled below.
@@ -112,7 +117,7 @@ export class PromptInterruptController {
     const generation = state.generation;
     try {
       const agent = await session.validateAgent();
-      if (!session.current(generation) || !agent || !state.connected || !stoppable()) { done(); return; }
+      if (!session.current(generation) || !agent || !state.connected || !stoppable()) return;
       if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
         // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
         // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
@@ -122,7 +127,6 @@ export class PromptInterruptController {
             state.workingSeen = false;
           }
         }
-        done();
         return;
       }
       let fallbackKeys: readonly string[] | undefined;
@@ -133,7 +137,6 @@ export class PromptInterruptController {
             id: "interrupt-unavailable", severity: "warning", title: "Stop is not available for this agent",
             description: "Paseo has not verified a running agent instance for this chat yet; nothing was sent. Stop it in the terminal.",
           } });
-          done();
           return;
         }
         const result = await session.adapter.interrupt({ pid: occupant.pid, ref: state.binding.sessionRef,
@@ -151,7 +154,6 @@ export class PromptInterruptController {
           }
           // An uncertain Stop may have landed. "idle" ran nothing, so the turn's own end is not relabelled.
           if (result.type !== "rejected" && result.type !== "idle") state.tracker.interruptRequested();
-          done();
           return;
         }
       }
@@ -161,7 +163,6 @@ export class PromptInterruptController {
           id: "interrupt-unavailable", severity: "warning", title: "Stop is not available for this agent",
           description: "Paseo has no safe interrupt key for this agent; no key was sent. Stop it in the terminal.",
         } });
-        done();
         return;
       }
       const expectedPid = state.binding.occupant?.pid ?? state.process?.foreground_process_group_id ?? undefined;
@@ -186,8 +187,8 @@ export class PromptInterruptController {
             throw error;
           }
         }
+        if (!session.current(generation)) return;
         if (nativeSupported) {
-          if (!session.current(generation)) return;
           const parsed = PaneInterruptResultSchema.safeParse(rawResult);
           if (!parsed.success) {
             session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
@@ -207,7 +208,6 @@ export class PromptInterruptController {
               void session.live.reconcile();
             }
           }
-          done();
           return;
         }
       }
@@ -263,7 +263,8 @@ export class PromptInterruptController {
         id: "interrupt-failed", severity: "error", title: "Interrupt could not be delivered",
         description: error instanceof Error ? error.message : String(error),
       } });
+    } finally {
+      done();
     }
-    done();
   }
 }
