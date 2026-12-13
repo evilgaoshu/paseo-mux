@@ -1,3 +1,4 @@
+import type { StatePollerMode } from "../shared/observability.js";
 import { sessionRefOf } from "./binding.js";
 import type { StateStamper } from "./activity.js";
 import {
@@ -9,9 +10,12 @@ import {
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import { livePaneIdentities } from "./finished-unseen-identity.js";
 import type { AdapterResolver } from "./harness/resolve.js";
+import { createLogger, extractErrorCode } from "./log.js";
 import type { MuxNotifier } from "./notifications.js";
 import { type ActiveBackendResolver, bothSucceeded } from "./rpc-backend.js";
 import type { ManagementDeps } from "./rpc-context.js";
+
+const log = createLogger("poller");
 
 /** How long the foreground state-polling loop stays active after the last `mux.overview` request. */
 export const DEFAULT_STATE_POLL_LEASE_MS = 60_000;
@@ -44,6 +48,8 @@ export interface StatePoller {
   syncBackground(options?: { baselineNow?: boolean }): Promise<void>;
   /** Whether the foreground polling loop is currently running (background polling counts as gapped for `StateStamper`). */
   isPolling(): boolean;
+  /** Current public polling mode (`"foreground"`, `"background"`, or `"stopped"`). */
+  mode(): StatePollerMode;
   stop(): void;
 }
 
@@ -158,11 +164,20 @@ export function createStatePoller({
     Boolean(deps.notifications?.send) &&
     backgroundStatePollMs > 0;
 
+  const toPublicMode = (m: PollMode): StatePollerMode => (m === "none" ? "stopped" : m);
+
+  const setPollMode = (next: PollMode): void => {
+    if (pollMode === next) return;
+    const prevMode = toPublicMode(pollMode);
+    pollMode = next;
+    log.info("state_poller_mode", { mode: toPublicMode(next), prevMode, activeLeases });
+  };
+
   const stopPollTimer = (): void => {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = undefined;
-    pollMode = "none";
     lastSampleSignature = null;
+    setPollMode("none");
   };
 
   const isUnaryLeaseExpired = (): boolean =>
@@ -194,7 +209,18 @@ export function createStatePoller({
       if (stopped() || (mode === "background" && pollMode !== "background")) return;
       const listedAt = now();
       // `pane.list` tells a pane `agent.list` left out (failed detection) from a closed one; without it nothing is pruned.
-      const [{ agents, succeededBackends }, paneListing] = await Promise.all([listAgents(), listPanes().catch(() => null)]);
+      const [{ agents, succeededBackends }, paneListing] = await Promise.all([
+        listAgents(),
+        listPanes().catch((err) => {
+          const errorCode = extractErrorCode(err);
+          log.warn(
+            "state_poll_failed",
+            { phase: "list_panes", mode, errorCode },
+            { key: `poll_failed:list_panes:${errorCode}` },
+          );
+          return null;
+        }),
+      ]);
       if (stopped() || (mode === "background" && pollMode !== "background")) return;
       const at = now();
       if (mode === "background") stamper.markGap();
@@ -280,14 +306,22 @@ export function createStatePoller({
       if (!stopped() && (changed || pruned > 0 || anyNewlyFinishedUnseen)) {
         try {
           onSampled?.();
-        } catch {
+        } catch (err) {
           // Never allow an observer hook error to disrupt state sampling.
+          const errorCode = extractErrorCode(err);
+          log.warn(
+            "state_poll_failed",
+            { phase: "on_sampled", mode, errorCode },
+            { key: `poll_failed:on_sampled:${errorCode}` },
+          );
         }
       }
       maybeLogHookStatusComparison(at);
       maybeLogHookStatusResolution(at);
-    } catch {
+    } catch (err) {
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.
+      const errorCode = extractErrorCode(err);
+      log.warn("state_poll_failed", { phase: "sample", mode, errorCode }, { key: `poll_failed:sample:${errorCode}` });
     }
   };
 
@@ -319,7 +353,7 @@ export function createStatePoller({
 
   const startBackgroundTimer = (): void => {
     if (!canEverBackgroundPoll() || pollMode !== "none") return;
-    pollMode = "background";
+    setPollMode("background");
     pollTimer = setInterval(() => {
       if (stopped() || !canEverBackgroundPoll() || !isPollLeaseExpired()) {
         if (pollMode === "background") stopPollTimer();
@@ -341,7 +375,13 @@ export function createStatePoller({
     try {
       const settings = await deps.readSettings();
       notificationsEnabled = settings.notificationsEnabled ?? true;
-    } catch {
+    } catch (err) {
+      const errorCode = extractErrorCode(err);
+      log.warn(
+        "state_poll_failed",
+        { phase: "sync_settings", errorCode },
+        { key: `poll_failed:sync_settings:${errorCode}` },
+      );
       return;
     }
     if (seq !== backgroundSyncSeq || stopped()) return;
@@ -363,8 +403,12 @@ export function createStatePoller({
   const startForegroundTimer = (): void => {
     if (!deps.statePollMs || stopped() || pollMode === "foreground") return;
     backgroundSyncSeq += 1;
-    if (pollTimer) stopPollTimer();
-    pollMode = "foreground";
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+      lastSampleSignature = null;
+    }
+    setPollMode("foreground");
     pollTimer = setInterval(() => {
       if (stopped()) {
         stopPollTimer();
@@ -412,6 +456,7 @@ export function createStatePoller({
     acquireLease,
     syncBackground,
     isPolling: () => pollMode === "foreground",
+    mode: () => toPublicMode(pollMode),
     stop: () => {
       localStopped = true;
       backgroundSyncSeq += 1;

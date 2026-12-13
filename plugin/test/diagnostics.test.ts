@@ -79,8 +79,8 @@ it("mux.diagnostics returns the bug-report shape with backend version, companion
     paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
     cliVersions: { paseo: null, backends: { herdrCore: null, rex: null, tmux: null }, agents: { pi: null } },
     agents: [
-      { paneId: "p1", inputReady: null, inputMode: null, agent: "pi", status: "working", plain: false },
-      { paneId: "p2", inputReady: null, inputMode: null, agent: "claude", status: "working", plain: false },
+      { paneId: "p1", inputReady: null, inputMode: null, agent: "pi", status: "working", plain: false, finishedUnseen: false },
+      { paneId: "p2", inputReady: null, inputMode: null, agent: "claude", status: "working", plain: false, finishedUnseen: false },
     ],
     counts: { agents: 2, inputReady: 0, degraded: 0, readOnly: 0, unknown: 2 },
   });
@@ -328,9 +328,10 @@ it("mux.diagnostics reports blockingSubprocess per local agent and sanitizes con
       agent: "pi",
       status: "working",
       plain: false,
+      finishedUnseen: false,
       pid: 4100,
     },
-    { paneId: "p2", inputReady: null, inputMode: null, agent: "claude", status: "working", plain: false },
+    { paneId: "p2", inputReady: null, inputMode: null, agent: "claude", status: "working", plain: false, finishedUnseen: false },
   ]);
 
   const sanitized = buildDiagnostics(homeInput({

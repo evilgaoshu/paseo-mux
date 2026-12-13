@@ -22,6 +22,10 @@ import {
 } from "./finished-unseen-identity.js";
 import { ViewerLeaseTracker, type ViewerSeqRecord } from "./finished-unseen-leases.js";
 import { FinishedUnseenPersistence } from "./finished-unseen-persistence.js";
+import { createLogger, extractErrorCode } from "./log.js";
+import { observability, type UnseenTriggerKind } from "./observability.js";
+
+const log = createLogger("unseen");
 
 /**
  * Server-side store tracking background panes that finished a turn while unseen by the user.
@@ -217,7 +221,7 @@ export class FinishedUnseenStore {
       return false;
     }
 
-    let triggered = false;
+    let trigger: UnseenTriggerKind | null = null;
     if (status === "idle" || status === "done") {
       // Coordinator refinement: do NOT trigger on `blocked -> idle` alone without a completionSeq
       // or lastAssistantAt advance (avoids false positives when dismissing a trust/login prompt).
@@ -234,12 +238,14 @@ export class FinishedUnseenStore {
         prev.lastAssistantAt !== undefined &&
         isLaterIso(incomingLastAssistantAt, prev.lastAssistantAt);
 
-      triggered = statusCompleted || seqCompleted || assistantCompleted;
+      if (statusCompleted) trigger = "statusCompleted";
+      else if (seqCompleted) trigger = "seqCompleted";
+      else if (assistantCompleted) trigger = "assistantCompleted";
     }
 
     this.baselines.set(terminalId, merged());
 
-    if (!triggered) return false;
+    if (!trigger) return false;
     if (this.isViewing(terminalId, mergedAgentId)) {
       // A poll that did not read the transcript (e.g. sampleStates) suppressed this completion while viewing:
       // invalidate `lastAssistantAt` so a later overview after leaving won't compare against a pre-turn timestamp.
@@ -247,8 +253,15 @@ export class FinishedUnseenStore {
         const current = this.baselines.get(terminalId);
         if (current) current.lastAssistantAt = undefined;
       }
+      log.debug(
+        "finished_unseen_suppressed",
+        { terminalId, trigger, reason: "active_viewer" },
+        { key: `suppressed:${terminalId}` },
+      );
       return false;
     }
+    observability.recordUnseenTrigger(trigger);
+    log.info("finished_unseen_marked", { terminalId, trigger, status, prevStatus: prev.status });
     return this.markEntryUnseen(terminalId, sessionRef, this.baselines.get(terminalId)?.agentKind ?? null);
   }
 
@@ -290,7 +303,16 @@ export class FinishedUnseenStore {
       });
     }
     const effectiveAgentId = paseoAgentId ?? prev?.paseoAgentId ?? null;
-    if (this.isViewing(terminalId, effectiveAgentId)) return false;
+    if (this.isViewing(terminalId, effectiveAgentId)) {
+      log.debug(
+        "finished_unseen_suppressed",
+        { terminalId, trigger: "markTurnCompleted", reason: "active_viewer" },
+        { key: `suppressed:${terminalId}` },
+      );
+      return false;
+    }
+    observability.recordUnseenTrigger("markTurnCompleted");
+    log.info("finished_unseen_marked", { terminalId, trigger: "markTurnCompleted" });
     return this.markEntryUnseen(terminalId, sessionRef, prev?.agentKind ?? null);
   }
 
@@ -322,6 +344,19 @@ export class FinishedUnseenStore {
     return this.leases.hasActiveViewerLease(terminalId, paseoAgentId);
   }
 
+  /** Lightweight privacy-safe summary of active viewer leases and unseen entry count for diagnostics. */
+  diagnosticsSummary(): {
+    activeViewerLeases: number;
+    activeSubscriptionLeases: number;
+    unseenCount: number;
+  } {
+    const leases = this.leases.diagnosticsSummary();
+    return {
+      ...leases,
+      unseenCount: this.entries.size,
+    };
+  }
+
   /** Clear all unseen entries for `terminalId`. Returns `true` if any entry was removed. */
   clearTerminal(terminalId: string): boolean {
     if (!terminalId) return false;
@@ -335,6 +370,7 @@ export class FinishedUnseenStore {
       }
     }
     if (cleared) {
+      log.debug("finished_unseen_cleared", { terminalId, cleared });
       this.persistence.schedulePersist();
       this.notifyChange();
     }
@@ -434,8 +470,10 @@ export class FinishedUnseenStore {
     for (const listener of [...this.changeListeners]) {
       try {
         listener();
-      } catch {
+      } catch (err) {
         // Never allow a listener error to disrupt unseen state mutations.
+        const errorCode = extractErrorCode(err);
+        log.warn("finished_unseen_notify_failed", { errorCode }, { key: `notify_failed:${errorCode}` });
       }
     }
   }
@@ -463,6 +501,9 @@ export class FinishedUnseenStore {
       if (oldestKey === undefined) break;
       this.entries.delete(oldestKey);
       evicted += 1;
+    }
+    if (evicted > 0) {
+      log.warn("finished_unseen_overflow_evicted", { count: evicted });
     }
     return evicted;
   }

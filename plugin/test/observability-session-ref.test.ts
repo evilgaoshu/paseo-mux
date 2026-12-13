@@ -825,6 +825,7 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
           agent: "claude",
           status: "idle",
           plain: false,
+          finishedUnseen: false,
           pid: 200,
           tty: "/dev/ttys001",
           sessionRefLayer: "argv",

@@ -9,6 +9,7 @@ import {
   isPreferHookStatusEnabled,
   type PreferHookStatusSetting,
 } from "../backend/hook-status.js";
+import { createLogger } from "../log.js";
 import type { RexHookStoreOptions } from "./hooks.js";
 import { parseRexPaneTarget } from "./ids.js";
 import {
@@ -35,6 +36,8 @@ import {
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
   type RexExecFn,
 } from "./transport.js";
+
+const statusLog = createLogger("status");
 
 export interface RexClientOptions {
   /** Path or name of the Superlogical `rex` CLI binary (empty auto-discovers `PATH` and standard Rex install locations). */
@@ -148,7 +151,7 @@ class RexBlockStateTracker {
     paneId: string,
     status: AgentStatus,
     startWriteEpoch?: number,
-    options?: { stale?: boolean },
+    options?: { stale?: boolean; rule?: string },
   ): TrackedRexBlockState {
     const prev = this.states.get(paneId);
     if (prev && startWriteEpoch !== undefined && prev.writeEpoch !== startWriteEpoch) {
@@ -175,6 +178,11 @@ class RexBlockStateTracker {
       if (completed) {
         completionSeq = stateChangeSeq;
       }
+      statusLog.debug(
+        "rex_status_classified",
+        { paneId, prevStatus: previousStatus, status, rule: options?.rule ?? "unknown" },
+        { key: `rex:${paneId}` },
+      );
     }
 
     const next: TrackedRexBlockState = {

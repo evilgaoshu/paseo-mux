@@ -14,15 +14,38 @@ export interface RexProgramStatus {
   ownerName?: string | null;
 }
 
+export interface RexStatusClassification {
+  status: AgentStatus;
+  rule:
+    | "osc_blocked"
+    | "osc_working"
+    | "osc_done"
+    | "osc_idle"
+    | "osc_error_with_kind_blocked"
+    | "osc_error_idle"
+    | "osc_unknown"
+    | "osc_absent";
+}
+
+/** Classify Rex OSC 7501 `program_status` record to `AgentStatus` with a static rule ID. */
+export function classifyRexProgramStatus(status: RexProgramStatus | null | undefined): RexStatusClassification {
+  const state = status?.state?.trim().toLowerCase();
+  if (!state) return { status: "unknown", rule: "osc_absent" };
+  if (state === "blocked") return { status: "blocked", rule: "osc_blocked" };
+  if (state === "working") return { status: "working", rule: "osc_working" };
+  if (state === "done") return { status: "done", rule: "osc_done" };
+  if (state === "idle") return { status: "idle", rule: "osc_idle" };
+  if (state === "error") {
+    return status?.kind
+      ? { status: "blocked", rule: "osc_error_with_kind_blocked" }
+      : { status: "idle", rule: "osc_error_idle" };
+  }
+  return { status: "unknown", rule: "osc_unknown" };
+}
+
 /** Map Rex OSC 7501 `program_status` record to the backend `AgentStatus`. */
 export function mapRexProgramStatus(status: RexProgramStatus | null | undefined): AgentStatus {
-  const state = status?.state?.trim().toLowerCase();
-  if (state === "blocked") return "blocked";
-  if (state === "working") return "working";
-  if (state === "done") return "done";
-  if (state === "idle") return "idle";
-  if (state === "error") return status?.kind ? "blocked" : "idle";
-  return "unknown";
+  return classifyRexProgramStatus(status).status;
 }
 
 export function parseProgramStatusPayload(raw: unknown): RexProgramStatus | null {

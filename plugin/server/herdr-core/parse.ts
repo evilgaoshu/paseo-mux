@@ -122,20 +122,41 @@ export function mapHcAppToAgentKind(
   return probes.mapAppHint(app);
 }
 
+export interface HcStatusClassification {
+  status: AgentStatus;
+  rule:
+    | "osc_idle"
+    | "osc_working"
+    | "osc_blocked"
+    | "osc_done"
+    | "osc_error_unknown"
+    | "osc_unknown"
+    | "osc_absent";
+}
+
+/** Classify `herdr-core` OSC 7501 status word (`idle|working|done|blocked|error`) with a static rule ID. */
+export function classifyHcStatusState(status: HcStatus | null | undefined): HcStatusClassification {
+  const state = status?.state;
+  if (!state) return { status: "unknown", rule: "osc_absent" };
+  switch (state) {
+    case "idle":
+      return { status: "idle", rule: "osc_idle" };
+    case "working":
+      return { status: "working", rule: "osc_working" };
+    case "blocked":
+      return { status: "blocked", rule: "osc_blocked" };
+    case "done":
+      return { status: "done", rule: "osc_done" };
+    case "error":
+      return { status: "unknown", rule: "osc_error_unknown" };
+    default:
+      return { status: "unknown", rule: "osc_unknown" };
+  }
+}
+
 /** Map `herdr-core` status word (`idle|working|done|blocked|error`) to the backend `AgentStatus`. */
 export function mapHcStatusState(status: HcStatus | null | undefined): AgentStatus {
-  switch (status?.state) {
-    case "idle":
-      return "idle";
-    case "working":
-      return "working";
-    case "blocked":
-      return "blocked";
-    case "done":
-      return "done";
-    default:
-      return "unknown";
-  }
+  return classifyHcStatusState(status).status;
 }
 
 export function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProcessInfo {

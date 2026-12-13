@@ -278,6 +278,36 @@ export class ViewerLeaseTracker {
     return this.agentTerminalHint.get(agentId);
   }
 
+  /** Lightweight privacy-safe lease counts for diagnostics; prunes expired TTL leases first. */
+  diagnosticsSummary(): { activeViewerLeases: number; activeSubscriptionLeases: number } {
+    const currentNow = this.now();
+    let activeViewerLeases = 0;
+    for (const [targetKey, viewers] of this.viewerLeases) {
+      for (const [viewerId, expiresAt] of viewers) {
+        if (expiresAt > currentNow) {
+          activeViewerLeases += 1;
+        } else {
+          viewers.delete(viewerId);
+        }
+      }
+      if (viewers.size === 0) {
+        this.viewerLeases.delete(targetKey);
+      }
+    }
+    const activeSubLeaseIds = new Set<string>();
+    for (const [targetKey, leases] of this.subscriptionLeases) {
+      if (leases.size === 0) {
+        this.subscriptionLeases.delete(targetKey);
+        continue;
+      }
+      for (const leaseId of leases) activeSubLeaseIds.add(leaseId);
+    }
+    return {
+      activeViewerLeases,
+      activeSubscriptionLeases: activeSubLeaseIds.size,
+    };
+  }
+
   /**
    * Consume any recorded plain-pane period when an agent reappears on `terminalId`.
    * Drops terminal viewers if the session changed or the grace elapsed; returns `true` when the grace elapsed.

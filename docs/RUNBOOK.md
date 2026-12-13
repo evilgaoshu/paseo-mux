@@ -465,8 +465,28 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 
 ### Start here
 
-1. Check `paseo plugin logs paseo-mux` only for uncaught exceptions (note: `FinishedUnseenStore`, `rpc-pane-seen.ts`, `rpc-state-poll.ts`, `notifications.ts`, and backend status classifiers emit no log lines — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+1. Check `paseo plugin logs paseo-mux` (set `PASEO_MUX_DEBUG=unseen,poller,notify,status` or `PASEO_MUX_DEBUG=1` to enable `debug` lines):
+   - **`[paseo-mux:unseen]`** (`plugin/server/finished-unseen.ts`, `plugin/server/rpc-pane-seen.ts`):
+     - `info event=finished_unseen_marked terminalId=<id> trigger=<statusCompleted|seqCompleted|assistantCompleted|markTurnCompleted>` (plus `status`, `prevStatus` from `observePane`)
+     - `debug event=finished_unseen_suppressed terminalId=<id> trigger=<...> reason=active_viewer` (rate-limited)
+     - `debug event=finished_unseen_cleared terminalId=<id> cleared=true`
+     - `warn event=finished_unseen_overflow_evicted count=<N>` and `warn event=finished_unseen_notify_failed errorCode=<code>` (rate-limited)
+     - `debug event=pane_seen_negative_cache_hit keyHash=<8-hex>` / `debug event=pane_seen_negative_cache_miss keyHash=<8-hex> misses=<N> ttlMs=<ms>` (rate-limited)
+     - `debug event=pane_seen_owner_mismatch terminalId=<id>` (rate-limited)
+     - `warn event=pane_viewing_limit_reached scope=<global|client> active=<N> limit=<N>` and `warn event=pane_seen_chats_failed|pane_viewing_chats_failed|pane_viewing_push_failed errorCode=<code>` (rate-limited)
+   - **`[paseo-mux:poller]`** (`plugin/server/rpc-state-poll.ts`):
+     - `info event=state_poller_mode mode=<foreground|background|stopped> prevMode=<...> activeLeases=<N>`
+     - `warn event=state_poll_failed phase=<list_panes|on_sampled|sample|sync_settings> errorCode=<code>` (rate-limited)
+   - **`[paseo-mux:notify]`** (`plugin/server/notifications.ts`):
+     - `info event=notification_dispatched kind=<blocked|finished> terminalId=<id> agentKind=<kind>` (never logs `title` or `body`)
+     - `debug event=notification_blocked_armed terminalId=<id> agentKind=<kind>`
+     - `debug event=notification_suppressed kind=<blocked|finished> terminalId=<id> reason=<disabled|viewing|handled_by_host|no_sender>` (rate-limited)
+     - `warn event=notification_send_failed kind=<blocked|finished> terminalId=<id> errorCode=<code>` (rate-limited)
+   - **`[paseo-mux:status]`** (`plugin/server/tmux/detect.ts`, `plugin/server/herdr-core/observer.ts`, `plugin/server/rex/core.ts`):
+     - `debug event=tmux_status_classified|hc_status_classified|rex_status_classified paneId=<id> prevStatus=<...> status=<...> rule=<static_rule_id>` (logged on status transitions only, rate-limited; never logs screen lines or matched text)
 2. Check `mux.diagnostics`:
+   - `observability.unseen`: `pollerMode` (`"foreground" | "background" | "stopped"`), `activeViewerLeases`, `activeSubscriptionLeases`, `unseenCount`, `negativeCacheHits`, `negativeCacheSize`, and `triggers.{statusCompleted, seqCompleted, assistantCompleted, markTurnCompleted}`.
+   - `agents[]`: per-pane `status` and `finishedUnseen` alongside `paneId`, `inputReady`, `inputMode`, `blockingSubprocess`, `agent`, `plain`, `pid`, and `tty`.
    - `hookStatusComparison` (local `tmux` + Claude only; omitted if 0 samples or tmux inactive): `agreements`, `noData`, `transientSkew`, `knownDivergences.postApprovalRunning`, `disagreements.{total, hookBlockedScreenIdle, hookWorkingScreenIdle, hookWorkingScreenBlocked, hookIdleScreenWorking, hookIdleScreenBlocked, other}`.
    - `backends.<name>.{available, error}`
    - `sessionHooks.claude.state`
@@ -533,6 +553,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 ### Existing tests to consult
 
 - `plugin/test/finished-unseen.test.ts`
+- `plugin/test/observability-unseen.test.ts`
 - `plugin/test/pane-seen-negative-cache.test.ts`
 - `plugin/test/client-chat-viewer.test.ts`
 - `plugin/test/client-badges-shortcuts.test.ts`
