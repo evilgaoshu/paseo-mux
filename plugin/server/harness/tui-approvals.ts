@@ -4,7 +4,14 @@ import { sleep as defaultSleep } from "../backend/async.js";
 import {
   APPROVAL_PROMPT_TITLE_RE,
   APPROVAL_SPINNER_GLYPHS_RE,
+  DASHED_DIVIDER_RE,
+  KNOWN_DIALOG_HEADER_RE,
+  SCROLL_OVERFLOW_INDICATOR_RE,
+  collectUpperDialogContext,
+  isApprovalDialogScreenCutOff,
+  isSelfContainedBelowBodyDialog,
   locateApprovalDialog,
+  type UpperDialogContext,
 } from "../backend/approval-anchor.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
 import {
@@ -16,9 +23,7 @@ import {
 } from "../backend/protocol.js";
 import {
   BOX_BOTTOM_BORDER_RE,
-  BOX_INNER_SEPARATOR_RE,
   BOX_TOP_BORDER_RE,
-  HORIZONTAL_RULE_RE,
   grantsBeyondOnce,
   hasMatchingBoxBottom,
   inferApprovalHarness,
@@ -48,13 +53,6 @@ const MAX_TRACKED_SESSIONS = 64;
 const MAX_RETAINED_OUTCOMES = 32;
 /** Poll intervals while verifying that arrow navigation moved the cursor to the workspace-trust option. */
 const WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS = [80, 120, 200, 300] as const;
-/** How far above / below the prompt question the dialog identity extends. */
-const MAX_CONTEXT_LINES = 12;
-const DASHED_DIVIDER_RE = /^[\s╌╍┄┅┈┉]+$/;
-const KNOWN_DIALOG_HEADER_RE =
-  /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file)$/i;
-const UPPER_DIALOG_HEADER_RE =
-  /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file|folder access|accessing workspace:?)$/i;
 const COMMAND_HEADER_RE = /^(?:command|bash command|shell command|run command)$/i;
 const COMMAND_QUESTION_RE =
   /\b(?:run (?:this|the following) command|allow (?:this )?(?:\S+ )?command|execute (?:this|the following) command)\b[^?\n]*\?/i;
@@ -68,6 +66,8 @@ const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const SPINNER_STATUS_LINE_RE = /^\s*[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s+\S/;
 /** A highlighted option Allow may confirm: a one-time yes. ("trust" is never one-time: trusting is saved.) */
 const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
+
+export type DialogTruncationReason = "screen_cutoff" | "card_truncated";
 
 export interface ParsedDialog {
   /** Card title: `<label>: <question>` or the generic fallback. */
@@ -92,6 +92,10 @@ export interface ParsedDialog {
   options: ApprovalOptionDescriptor[];
   /** Uniquely highlighted option descriptor, or `null` when none or ambiguous. */
   highlightedOption: ApprovalOptionDescriptor | null;
+  /** True when the dialog is cut off on screen or truncated to fit the card (Allow must be refused with zero keys sent). */
+  truncated: boolean;
+  /** Why the dialog content is incomplete when `truncated` is true. */
+  truncationReason?: DialogTruncationReason;
 }
 
 function normalizeKeyLine(line: string): string {
@@ -116,9 +120,13 @@ function truncateHead(text: string, maxChars: number): string {
   return maxChars > 1 ? `${text.slice(0, maxChars - 1)}…` : text.slice(0, maxChars);
 }
 
-function buildLowerPreview(lowerLines: readonly string[], firstOptionIdx: number, maxChars: number): string {
+function buildLowerPreview(
+  lowerLines: readonly string[],
+  firstOptionIdx: number,
+  maxChars: number,
+): { text: string; truncated: boolean } {
   const full = lowerLines.join("\n");
-  if (full.length <= maxChars) return full;
+  if (full.length <= maxChars) return { text: full, truncated: false };
 
   if (firstOptionIdx > 1) {
     const optionCap = Math.floor(maxChars / 2);
@@ -151,7 +159,7 @@ function buildLowerPreview(lowerLines: readonly string[], firstOptionIdx: number
         headLen += cost;
       }
       if (keptHead.length > 0) {
-        return `${keptHead.join("\n")}\n…\n${optionsPart}`;
+        return { text: `${keptHead.join("\n")}\n…\n${optionsPart}`, truncated: true };
       }
     }
   }
@@ -168,80 +176,7 @@ function buildLowerPreview(lowerLines: readonly string[], firstOptionIdx: number
     kept.push(line);
     len += cost;
   }
-  return kept.join("\n");
-}
-
-interface UpperDialogContext {
-  upperLines: string[];
-  upperRawLines: string[];
-  headerAboveDivider: string | null;
-  anchoredUpper: boolean;
-}
-
-function hasMatchingBoxTop(lines: readonly string[], bottomIdx: number): boolean {
-  let depth = 1;
-  for (let j = bottomIdx - 1; j >= 0; j--) {
-    const candidate = lines[j]!;
-    if (BOX_BOTTOM_BORDER_RE.test(candidate)) {
-      depth += 1;
-    } else if (BOX_TOP_BORDER_RE.test(candidate)) {
-      depth -= 1;
-      if (depth === 0) return true;
-    } else if (isDialogBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
-      return false;
-    }
-  }
-  return false;
-}
-
-function collectUpperDialogContext(lines: readonly string[], titleIdx: number): UpperDialogContext {
-  const upperRawLines: string[] = [];
-  let nestedBoxDepth = 0;
-  let headerAboveDivider: string | null = null;
-  let anchoredUpper = false;
-  const titleIsReasonLine = /^\s*reason:/i.test(lines[titleIdx] ?? "");
-  for (let i = titleIdx - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (isDialogBoundary(line)) {
-      if (BOX_BOTTOM_BORDER_RE.test(line) && hasMatchingBoxTop(lines, i)) {
-        nestedBoxDepth += 1;
-        continue;
-      }
-      if (BOX_TOP_BORDER_RE.test(line) && nestedBoxDepth > 0) {
-        nestedBoxDepth -= 1;
-        continue;
-      }
-      if (nestedBoxDepth > 0) {
-        continue;
-      }
-      if (HORIZONTAL_RULE_RE.test(line) || BOX_TOP_BORDER_RE.test(line)) {
-        anchoredUpper = true;
-        if (HORIZONTAL_RULE_RE.test(line) && i > 0) {
-          const candidate = lines[i - 1]!.trim();
-          if (KNOWN_DIALOG_HEADER_RE.test(candidate)) {
-            headerAboveDivider = candidate;
-          }
-        }
-      }
-      break;
-    }
-    if (nestedBoxDepth === 0 && SPINNER_STATUS_LINE_RE.test(line)) {
-      break;
-    }
-    upperRawLines.unshift(line);
-    if (
-      nestedBoxDepth === 0 &&
-      (UPPER_DIALOG_HEADER_RE.test(trimmed) ||
-        (titleIsReasonLine && COMMAND_QUESTION_RE.test(trimmed) && !/^reason:/i.test(trimmed)))
-    ) {
-      anchoredUpper = true;
-      break;
-    }
-  }
-  const upperLines = upperRawLines.filter((line) => !DASHED_DIVIDER_RE.test(line));
-  return { upperLines, upperRawLines, headerAboveDivider, anchoredUpper };
+  return { text: kept.join("\n"), truncated: true };
 }
 
 function formatDialogTitle(label: string, questionLine: string, below: readonly string[]): string {
@@ -338,7 +273,7 @@ function extractDialogDetail(
   questionLine: string,
   below: readonly string[],
   contextPreview: string,
-): ProviderToolCallDetail | undefined {
+): { detail?: ProviderToolCallDetail; truncated: boolean } {
   const upperHeader = upper.upperLines[0]?.trim() ?? "";
   const dialogHeader =
     (upper.headerAboveDivider && KNOWN_DIALOG_HEADER_RE.test(upper.headerAboveDivider) ? upper.headerAboveDivider : null) ??
@@ -375,7 +310,10 @@ function extractDialogDetail(
       }
     }
     if (command) {
-      return { type: "shell", command: truncateHead(command, MAX_DIALOG_CHARS) };
+      return {
+        detail: { type: "shell", command: truncateHead(command, MAX_DIALOG_CHARS) },
+        truncated: command.length > MAX_DIALOG_CHARS,
+      };
     }
   }
 
@@ -384,9 +322,12 @@ function extractDialogDetail(
     const pathLine = [...upper.upperLines, ...below].find((line) => PATH_LINE_RE.test(line))?.trim();
     const text = pathLine || questionLine.trim();
     return {
-      type: "plain_text",
-      label: trustKind === "workspace" ? "Workspace trust" : "Trust request",
-      text: truncateHead(text, MAX_DIALOG_CHARS),
+      detail: {
+        type: "plain_text",
+        label: trustKind === "workspace" ? "Workspace trust" : "Trust request",
+        text: truncateHead(text, MAX_DIALOG_CHARS),
+      },
+      truncated: text.length > MAX_DIALOG_CHARS,
     };
   }
 
@@ -399,9 +340,12 @@ function extractDialogDetail(
       .filter(Boolean);
     const text = (bodyFromBelow.length > 0 ? bodyFromBelow : bodyFromUpper).join("\n") || questionLine.trim();
     return {
-      type: "plain_text",
-      label: dialogHeader,
-      text: truncateHead(text, MAX_DIALOG_CHARS),
+      detail: {
+        type: "plain_text",
+        label: dialogHeader,
+        text: truncateHead(text, MAX_DIALOG_CHARS),
+      },
+      truncated: text.length > MAX_DIALOG_CHARS,
     };
   }
 
@@ -410,11 +354,14 @@ function extractDialogDetail(
     .filter((line) => line.length > 0 && !FOLLOWUP_QUESTION_RE.test(line))
     .join("\n");
   const fallbackText = belowTarget || contextPreview.trim() || questionLine.trim();
-  if (!fallbackText) return undefined;
+  if (!fallbackText) return { truncated: false };
   return {
-    type: "plain_text",
-    label: "Approval details",
-    text: truncateHead(fallbackText, MAX_DIALOG_CHARS),
+    detail: {
+      type: "plain_text",
+      label: "Approval details",
+      text: truncateHead(fallbackText, MAX_DIALOG_CHARS),
+    },
+    truncated: fallbackText.length > MAX_DIALOG_CHARS,
   };
 }
 
@@ -422,7 +369,7 @@ function buildAnchoredPreview(
   upperDialogLines: readonly string[],
   lowerLines: readonly string[],
   firstOptionIdx: number,
-): string {
+): { text: string; truncated: boolean } {
   let upperTotalLen = 0;
   for (let i = upperDialogLines.length - 1; i >= 0 && upperTotalLen < MAX_DIALOG_CHARS; i--) {
     const line = upperDialogLines[i]!;
@@ -432,9 +379,10 @@ function buildAnchoredPreview(
     firstOptionIdx <= 1 && upperTotalLen > 0
       ? Math.max(Math.floor(MAX_DIALOG_CHARS / 2), MAX_DIALOG_CHARS - upperTotalLen - 1)
       : MAX_DIALOG_CHARS;
-  const lowerText = buildLowerPreview(lowerLines, firstOptionIdx, lowerBudget);
-  let remaining = MAX_DIALOG_CHARS - lowerText.length - 1;
+  const lower = buildLowerPreview(lowerLines, firstOptionIdx, lowerBudget);
+  let remaining = MAX_DIALOG_CHARS - lower.text.length - 1;
   const upperLines: string[] = [];
+  let upperTruncated = false;
   if (remaining > 0) {
     for (let i = upperDialogLines.length - 1; i >= 0; i--) {
       const line = upperDialogLines[i]!;
@@ -443,6 +391,7 @@ function buildAnchoredPreview(
         upperLines.unshift(line);
         remaining -= cost;
       } else {
+        upperTruncated = true;
         const avail = upperLines.length === 0 ? remaining : remaining - 1;
         if (upperLines.length === 0 || avail > 1) {
           upperLines.unshift(truncateHead(line, avail));
@@ -450,8 +399,13 @@ function buildAnchoredPreview(
         break;
       }
     }
+  } else if (upperDialogLines.length > 0) {
+    upperTruncated = true;
   }
-  return (upperLines.length > 0 ? [...upperLines, lowerText].join("\n") : lowerText).trim();
+  return {
+    text: (upperLines.length > 0 ? [...upperLines, lower.text].join("\n") : lower.text).trim(),
+    truncated: lower.truncated || upperTruncated,
+  };
 }
 
 /** Generic card for a screen without a credible live question: shows the bottom of the screen, never approvable. */
@@ -475,6 +429,7 @@ function unrecognizedDialog(lines: readonly string[], label: string): ParsedDial
     highlighted: null,
     options: [],
     highlightedOption: null,
+    truncated: false,
   };
 }
 
@@ -490,7 +445,9 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   const below: string[] = [];
   let inOptions = false;
   let firstOptionIdx = -1;
+  let hasLowerScrollIndicator = false;
   let lowerNestedBoxDepth = 0;
+  let scanResumeIdx = lowerEnd;
   for (let i = titleIdx + 1; i < lowerEnd; i++) {
     const line = lines[i]!;
     if (isDialogBoundary(line)) {
@@ -505,13 +462,20 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       if (lowerNestedBoxDepth > 0) {
         continue;
       }
+      scanResumeIdx = i + 1;
       break;
     }
-    if (!line.trim()) continue;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
     if (lowerNestedBoxDepth === 0) {
+      const isScrollIndicator = SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed);
+      if (isScrollIndicator) hasLowerScrollIndicator = true;
       if (i > lastOptionOrCursorIdx) {
-        if (isFooterOrStatusLine(line)) {
-          if (inOptions) break;
+        if (isFooterOrStatusLine(line) || isScrollIndicator) {
+          if (inOptions) {
+            scanResumeIdx = i + 1;
+            break;
+          }
           continue;
         }
       } else if (SPINNER_STATUS_LINE_RE.test(line)) {
@@ -522,8 +486,13 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       if (!inOptions) firstOptionIdx = lowerLines.length;
       inOptions = true;
     }
-    if (!inOptions && below.length < MAX_CONTEXT_LINES) below.push(line);
+    if (!inOptions && !SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) below.push(line);
     lowerLines.push(line);
+  }
+  for (let i = scanResumeIdx; i < lines.length; i++) {
+    if (SCROLL_OVERFLOW_INDICATOR_RE.test(lines[i]!.trim())) {
+      hasLowerScrollIndicator = true;
+    }
   }
   const resolvedHarness = harness ?? inferApprovalHarness(label);
   const parsedOptions = parseHarnessApprovalOptions(resolvedHarness, lines.slice(titleIdx + 1), {
@@ -534,34 +503,68 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   const previewFirstOptionIdx = parsedOptions.options.length > 0 ? optionStartIdx : firstOptionIdx;
   const effectiveBelow =
     parsedOptions.options.length > 0
-      ? lowerLines.slice(1, optionStartIdx).slice(0, MAX_CONTEXT_LINES)
+      ? lowerLines.slice(1, optionStartIdx).filter((line) => !SCROLL_OVERFLOW_INDICATOR_RE.test(line.trim()))
       : below;
-  const effectiveUpper: UpperDialogContext =
-    effectiveBelow.length > 0 && COMMAND_QUESTION_RE.test(lines[titleIdx]!) && !upper.anchoredUpper
-      ? { upperLines: [], upperRawLines: [], headerAboveDivider: null, anchoredUpper: false }
-      : upper;
-  const above = effectiveUpper.upperLines.slice(-MAX_CONTEXT_LINES);
-  const preview = buildAnchoredPreview(effectiveUpper.upperLines, lowerLines, previewFirstOptionIdx);
+  const titleLine = lines[titleIdx]!;
+  const isBelowBodyDialog = isSelfContainedBelowBodyDialog(titleLine, upper, effectiveBelow.length > 0);
+  const screenCutOff = isApprovalDialogScreenCutOff(titleLine, upper, {
+    hasBelowContext: effectiveBelow.length > 0,
+    hasLowerScrollIndicator,
+  });
+  let effectiveUpper: UpperDialogContext;
+  if (isBelowBodyDialog) {
+    effectiveUpper = {
+      upperLines: [],
+      upperRawLines: [],
+      headerAboveDivider: null,
+      rawHeaderAboveDivider: null,
+      anchoredUpper: false,
+      stopReason: upper.stopReason,
+      unmatchedDashedDivider: false,
+      hasUpperScrollIndicator: false,
+    };
+  } else if (screenCutOff && upper.stopReason === "unmatched_bottom_border") {
+    // Recover visible content above an unmatched closing box border (`╰──╯`) so cut-off boxed
+    // dialogs preserve their visible diff/body tail in the card and keep distinct dialog keys.
+    const recoveredRaw = lines.slice(0, titleIdx).filter((line) => line.trim().length > 0 && !isDialogBoundary(line));
+    effectiveUpper = {
+      ...upper,
+      upperRawLines: recoveredRaw,
+      upperLines: recoveredRaw.filter((line) => !DASHED_DIVIDER_RE.test(line)),
+    };
+  } else {
+    effectiveUpper = upper;
+  }
+  const previewResult = buildAnchoredPreview(effectiveUpper.upperLines, lowerLines, previewFirstOptionIdx);
   // Too much unexplained text below to be sure this is the live dialog: keep its excerpt in `preview`, but the card
   // (`contextPreview` / `detail`) shows the bottom of the screen and nothing can be approved.
-  if (anchor.verdict === "unclear") return { ...unrecognizedDialog(lines, label), preview };
-  const contextPreview =
+  if (anchor.verdict === "unclear") return { ...unrecognizedDialog(lines, label), preview: previewResult.text };
+  const contextPreviewResult =
     parsedOptions.options.length > 0
       ? buildAnchoredPreview(effectiveUpper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
-      : preview;
-  const detail = extractDialogDetail(effectiveUpper, lines[titleIdx]!, effectiveBelow, contextPreview);
-  const fingerprint = hashPreview(preview, label);
-  const key = [...above, lines[titleIdx]!, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
+      : previewResult;
+  const detailResult = extractDialogDetail(effectiveUpper, titleLine, effectiveBelow, contextPreviewResult.text);
+  const cardTruncated = contextPreviewResult.truncated || detailResult.truncated;
+  const truncated = screenCutOff || cardTruncated;
+  const truncationReason: DialogTruncationReason | undefined = screenCutOff
+    ? "screen_cutoff"
+    : cardTruncated
+      ? "card_truncated"
+      : undefined;
+  const fingerprint = hashPreview(previewResult.text, label);
+  const key = [...effectiveUpper.upperLines, titleLine, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
   return {
-    title: formatDialogTitle(label, lines[titleIdx]!, effectiveBelow),
-    preview,
-    contextPreview,
-    ...(detail ? { detail } : {}),
+    title: formatDialogTitle(label, titleLine, effectiveBelow),
+    preview: previewResult.text,
+    contextPreview: contextPreviewResult.text,
+    ...(detailResult.detail ? { detail: detailResult.detail } : {}),
     fingerprint,
     key,
     highlighted,
     options: parsedOptions.options,
     highlightedOption: parsedOptions.highlightedOption,
+    truncated,
+    ...(truncationReason ? { truncationReason } : {}),
   };
 }
 
@@ -584,10 +587,10 @@ function isWorkspaceTrustOption(opt: ApprovalOptionDescriptor | null | undefined
  * Determine what the card's Allow button may confirm across all parsed options of a dialog:
  * - `"once"` when a confirmable one-time allow option exists (and no workspace-trust option)
  * - `"trust"` when a workspace-trust option exists (and no confirmable one-time option)
- * - `"none"` when the dialog is unrecognised, ambiguous (both once and trust), or has no confirmable allow option
+ * - `"none"` when the dialog is unrecognised, cut off / truncated, ambiguous (both once and trust), or has no confirmable allow option
  */
 export function computeAllowScope(dialog: ParsedDialog): ApprovalAllowScope {
-  if (dialog.key === null) return "none";
+  if (dialog.key === null || dialog.truncated) return "none";
   const hasOnce = dialog.options.some((opt) => isConfirmableOnceOption(opt));
   const hasTrust = dialog.options.some((opt) => isWorkspaceTrustOption(opt));
   if (hasOnce && hasTrust) return "none";
@@ -640,7 +643,21 @@ export const UNRECOGNIZED_BLIND_CARD_POLLS = 3;
 interface ActiveTuiApproval {
   /** Identity of the dialog the card describes (`null` while only an unrecognised frame was seen). */
   key: string | null;
+  /** True when the dialog shown on this card was cut off on screen or truncated to fit the card. */
+  truncated: boolean;
+  truncationReason?: DialogTruncationReason;
   pending: PendingApproval;
+}
+
+function formatCardReason(dialog: ParsedDialog): string {
+  return dialog.options.length > 0 || dialog.key === null ? dialog.contextPreview : dialog.preview;
+}
+
+function formatCardDetail(dialog: ParsedDialog): ProviderToolCallDetail | undefined {
+  if (!dialog.detail) return undefined;
+  if (!dialog.truncated || dialog.detail.type !== "plain_text") return dialog.detail;
+  const tag = dialog.truncationReason === "card_truncated" ? "truncated" : "incomplete";
+  return { ...dialog.detail, label: `${dialog.detail.label} (${tag})` };
 }
 
 interface SessionApprovalState {
@@ -747,7 +764,8 @@ export function createTuiApprovalSupport(
       ) {
         return { ...snapshot(), pending: [] };
       }
-      const nextReason = dialog.options.length > 0 || dialog.key === null ? dialog.contextPreview : dialog.preview;
+      const nextReason = formatCardReason(dialog);
+      const nextDetail = formatCardDetail(dialog);
       const active = state.active;
       const prevScope: ApprovalAllowScope = active?.pending.allowScope ?? "none";
       const nextScope = computeAllowScope(dialog);
@@ -757,15 +775,23 @@ export function createTuiApprovalSupport(
         dialog.key === active.key &&
         nextScope !== "none" &&
         nextScope !== prevScope;
+      const truncationChanged =
+        active !== null &&
+        active.key !== null &&
+        dialog.key !== null &&
+        active.key === dialog.key &&
+        (active.truncated !== dialog.truncated || active.truncationReason !== dialog.truncationReason);
       // Paseo never re-renders a card it already shows, so a different decision — including a blind card
-      // (`active.key === null`) upgrading to a recognised dialog (`dialog.key !== null`) or an actionable
-      // scope change (`none -> once`, `none -> trust`, `once <-> trust`) — must get a fresh `pending.id`.
-      // A transient unrecognised flicker after a recognised card (`active.key !== null`, `dialog.key === null`),
-      // a drop to `"none"` (`once -> none`, `trust -> none`), cursor movement on the same dialog, and repeated
-      // unrecognised frames (`null` -> `null`) keep their existing id and fixed `allowScope`.
+      // (`active.key === null`) upgrading to a recognised dialog (`dialog.key !== null`), an actionable
+      // scope change (`none -> once`, `none -> trust`, `once <-> trust`), or a dialog's cut-off/truncated
+      // state changing — must get a fresh `pending.id`. A transient unrecognised flicker after a recognised
+      // card (`active.key !== null`, `dialog.key === null`), a non-truncated drop to `"none"` (`once -> none`,
+      // `trust -> none`), cursor movement on the same dialog, and repeated unrecognised frames (`null` -> `null`)
+      // keep their existing id and fixed `allowScope`.
       const sameDecision =
         active !== null &&
         !scopeReissue &&
+        !truncationChanged &&
         (dialog.key === null || (active.key !== null && active.key === dialog.key));
       if (active && sameDecision) {
         if (dialog.key !== null) state.unrecognizedPolls = 0;
@@ -782,14 +808,23 @@ export function createTuiApprovalSupport(
           } else {
             delete nextPending.options;
           }
-          if (dialog.detail) {
-            nextPending.detail = dialog.detail;
+          if (nextDetail) {
+            nextPending.detail = nextDetail;
           } else {
             delete nextPending.detail;
+          }
+          if (dialog.truncated) {
+            nextPending.truncated = true;
+            if (dialog.truncationReason) nextPending.truncationReason = dialog.truncationReason;
+          } else {
+            delete nextPending.truncated;
+            delete nextPending.truncationReason;
           }
         }
         state.active = {
           key: active.key,
+          truncated: active.truncated,
+          ...(active.truncationReason ? { truncationReason: active.truncationReason } : {}),
           pending: nextPending,
         };
         return snapshot();
@@ -802,14 +837,24 @@ export function createTuiApprovalSupport(
       } else {
         state.unrecognizedPolls = 0;
       }
+      const upgradedFromTruncated = Boolean(
+        active?.key &&
+          active.truncated &&
+          !dialog.truncated &&
+          dialog.key?.endsWith(active.key),
+      );
       const supersededId =
-        active && ((active.key === null && dialog.key !== null) || scopeReissue)
+        active &&
+        dialog.key !== null &&
+        (active.key === null || scopeReissue || truncationChanged || upgradedFromTruncated)
           ? active.pending.id
           : undefined;
       state.lastResolvedKey = null;
       state.lastResolvedFingerprint = null;
       state.active = {
         key: dialog.key,
+        truncated: dialog.truncated,
+        ...(dialog.truncationReason ? { truncationReason: dialog.truncationReason } : {}),
         pending: {
           id: `tui-approval:${++state.nextId}:${dialog.fingerprint.slice(0, 8)}`,
           kind: "tool",
@@ -817,8 +862,9 @@ export function createTuiApprovalSupport(
           title: dialog.title,
           allowScope: nextScope,
           ...(nextReason ? { reason: nextReason } : {}),
-          ...(dialog.detail ? { detail: dialog.detail } : {}),
+          ...(nextDetail ? { detail: nextDetail } : {}),
           ...(dialog.options.length > 0 ? { options: dialog.options } : {}),
+          ...(dialog.truncated ? { truncated: true, ...(dialog.truncationReason ? { truncationReason: dialog.truncationReason } : {}) } : {}),
           ...(supersededId ? { supersedes: supersededId } : {}),
           createdAt: new Date().toISOString(),
         },
@@ -937,6 +983,20 @@ export function createTuiApprovalSupport(
           type: "rejected",
           code: "dialog_changed",
           message: "The terminal now shows a different request; review the new card or decide in the terminal.",
+        };
+      }
+
+      // Live pre-write safety check #3b: never Allow a dialog whose content was cut off on screen
+      // or truncated to fit the card — zero keys are sent; Deny (Esc) remains fail-safe.
+      if (decision.type === "allow" && (active.truncated || live.truncated)) {
+        const truncationReason = live.truncationReason ?? active.truncationReason;
+        return {
+          type: "rejected",
+          code: "truncated_dialog",
+          message:
+            truncationReason === "card_truncated"
+              ? "This approval request was truncated on the card; inspect the full request and decide in the terminal."
+              : "Part of this approval dialog is cut off in the terminal; inspect the full request and decide in the terminal.",
         };
       }
 
@@ -1161,7 +1221,7 @@ export function createTuiApprovalSupport(
               }
               if (!isStillActive()) return notPending();
               const nextLive = parseDialog(nextScreenText, options.label, options.harness);
-              if (nextLive.key !== active.key) {
+              if (nextLive.key !== active.key || nextLive.truncated) {
                 clearIfActive();
                 return {
                   type: "rejected",

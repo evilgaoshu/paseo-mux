@@ -1,0 +1,40 @@
+ │ echo line-050 >> out.txt
+ │ echo line-051 >> out.txt
+ │ echo line-052 >> out.txt
+ │ echo line-053 >> out.txt
+ │ echo line-054 >> out.txt
+ │ echo line-055 >> out.txt
+ │ echo line-056 >> out.txt
+ │ echo line-057 >> out.txt
+ │ echo line-058 >> out.txt
+ │ echo line-059 >> out.txt
+ │ echo line-060 >> out.txt
+ │ echo line-061 >> out.txt
+ │ echo line-062 >> out.txt
+ │ echo line-063 >> out.txt
+ │ echo line-064 >> out.txt
+ │ echo line-065 >> out.txt
+ │ echo line-066 >> out.txt
+ │ echo line-067 >> out.txt
+ │ echo line-068 >> out.txt
+ │ echo line-069 >> out.txt
+ │ echo line-070 >> out.txt
+ │ echo line-071 >> out.txt
+ │ echo line-072 >> out.txt
+ │ echo line-073 >> out.txt
+ │ echo line-074 >> out.txt
+ │ echo line-075 >> out.txt
+ │ echo line-076 >> out.txt
+ │ echo line-077 >> out.txt
+ │ echo line-078 >> out.txt
+ │ echo line-079 >> out.txt
+ │ rm -rf build-tail
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for echo line-000, echo line-001, echo line-002, echo line-003, and echo line-004
+      commands in /tmp/pmx-workspace
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+ ↑ 55 more lines
+ Esc to cancel · Tab to amend

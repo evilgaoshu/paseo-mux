@@ -9,6 +9,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -97,7 +98,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   rows?: number;
  *   input?: string;
  *   argv: string[];
- *   setup?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
+ *   setup?: (ctx: { cwd: string; configDir: string }) => Promise<{ extraEnv?: Record<string, string> } | void>;
  *   extraEnv?: (ctx: { cwd: string; configDir: string }) => Record<string, string>;
  *   secrets?: () => string[];
  *   teardown?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
@@ -840,6 +841,107 @@ function createHostCodexAuthSeed() {
 }
 
 /**
+ * Start a minimal local loopback Anthropic Messages API server (`127.0.0.1:0`) that responds to
+ * trigger words with synthetic `tool_use` SSE events (zero network traffic, zero LLM tokens).
+ * @param {string} longCommand
+ * @returns {Promise<{ baseUrl: string; close: () => Promise<void> }>}
+ */
+async function startFakeAnthropicMessagesServer(longCommand) {
+  let served = 0;
+  /** @param {unknown} msgs */
+  const plan = (msgs) => {
+    if (!Array.isArray(msgs)) return [];
+    /** @type {string[]} */
+    const words = [];
+    for (const msg of msgs) {
+      if (!msg || typeof msg !== "object" || msg.role !== "user") continue;
+      const blocks = Array.isArray(msg.content) ? msg.content : [{ text: msg.content }];
+      for (const block of blocks) {
+        if (block && typeof block === "object" && typeof block.text === "string") {
+          words.push(block.text.trim());
+        }
+      }
+    }
+    const hits = words.filter((w) => w === "long" || w === "two");
+    if (hits.length <= served) return [];
+    served = hits.length;
+    return hits.at(-1) === "long" ? [longCommand] : ["touch first-a", "touch second-b"];
+  };
+
+  let reqCounter = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    /** @type {Buffer[]} */
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on("end", () => {
+      /** @type {Record<string, unknown>} */
+      let body = {};
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      } catch {
+        body = {};
+      }
+      const reqId = ++reqCounter;
+      const cmds = body.tools ? plan(body.messages) : [];
+      const base = {
+        id: `msg_${reqId}`,
+        type: "message",
+        role: "assistant",
+        model: typeof body.model === "string" ? body.model : "m",
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 1 },
+      };
+      /** @type {Array<Record<string, unknown>>} */
+      const events = [{ type: "message_start", message: base }];
+      for (let i = 0; i < cmds.length; i++) {
+        events.push(
+          { type: "content_block_start", index: i, content_block: { type: "tool_use", id: `toolu_${reqId}_${i}`, name: "Bash", input: {} } },
+          { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify({ command: cmds[i], description: "demo" }) } },
+          { type: "content_block_stop", index: i },
+        );
+      }
+      if (cmds.length === 0) {
+        events.push(
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
+          { type: "content_block_stop", index: 0 },
+        );
+      }
+      events.push(
+        { type: "message_delta", delta: { stop_reason: cmds.length > 0 ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+        { type: "message_stop" },
+      );
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      for (const ev of events) {
+        res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+      }
+      res.end();
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve(undefined));
+  });
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    server.close();
+    throw new Error("failed to bind local fake Anthropic API server");
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise((resolve) => server.close(() => resolve(undefined))),
+  };
+}
+
+/**
  * Poll the pane until `pattern` matches, let the dialog finish drawing, and return the settled frame.
  * @param {() => Promise<string>} capture
  * @param {RegExp} pattern
@@ -1233,6 +1335,58 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             );
           },
           interact: step.run,
+        });
+      }
+      {
+        const longCommand = [
+          ...Array.from({ length: 80 }, (_, i) => `echo line-${String(i).padStart(3, "0")} >> out.txt`),
+          "rm -rf build-tail",
+        ].join("\n");
+        /** @type {Map<string, () => Promise<void>>} */
+        const fakeServers = new Map();
+        specs.push({
+          agent: "claude",
+          scenario: "approval-bash-cutoff",
+          description:
+            "Cut-off 81-line Bash tool approval dialog taller than 120x40 screen (isolated CLAUDE_CONFIG_DIR + local loopback fake Anthropic API, zero tokens, dismissed with Esc)",
+          expectedStatus: "blocked",
+          expectedDialog: true,
+          captureMode: "safe",
+          isolatedConfig: true,
+          argv: ["claude", "--permission-mode", "default"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+            const srv = await startFakeAnthropicMessagesServer(longCommand);
+            fakeServers.set(configDir, srv.close);
+            return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+          },
+          teardown: async ({ configDir }) => {
+            const close = fakeServers.get(configDir);
+            fakeServers.delete(configDir);
+            if (close) await close();
+          },
+          interact: async ({ sendText, sendKeys, waitFor, capture }) => {
+            if ((await waitFor(/Try "|^❯/m, 12_000)) === null) return null;
+            await sendText("long");
+            await sendKeys(["Enter"]);
+            const screen = await waitForDialog(capture, /do you want to proceed\?/i, 20_000);
+            if (screen !== null) await sendKeys(["Escape"]);
+            return screen;
+          },
         });
       }
       if (includePrompts) {
@@ -2257,7 +2411,10 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
       await execFileAsync("git", ["init", "-q"], { cwd: resolvedCwd, env: localEnv, timeout: 5000 });
     }
     if (spec.setup) {
-      await spec.setup({ cwd: resolvedCwd, configDir: resolvedConfigDir });
+      const setupResult = await spec.setup({ cwd: resolvedCwd, configDir: resolvedConfigDir });
+      if (setupResult?.extraEnv) {
+        Object.assign(localEnv, setupResult.extraEnv);
+      }
     }
 
     tmuxStarted = true;

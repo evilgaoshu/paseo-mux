@@ -475,6 +475,15 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.172.0"
+    },
+    {
+      "agent": "claude",
+      "scenario": "approval-bash-cutoff",
+      "screenFile": "claude/approval-bash-cutoff.screen.txt",
+      "metaFile": "claude/approval-bash-cutoff.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "2.1.332 (Claude Code)"
     }
   ],
   "sequences": [

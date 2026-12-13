@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "approval-bash-cutoff",
+  "description": "Cut-off 81-line Bash tool approval dialog taller than 120x40 screen (isolated CLAUDE_CONFIG_DIR + local loopback fake Anthropic API, zero tokens, dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.332 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-13T01:48:50.514Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "563a663597e77b1deb9e135704469ab4dd9c9ad77639d614162bb28512410b62"
+}

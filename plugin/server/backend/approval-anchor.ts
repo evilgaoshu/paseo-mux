@@ -32,6 +32,18 @@ export const COMMAND_QUESTION_RE =
 export const CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
 export const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 export const SPINNER_STATUS_LINE_RE = /^\s*[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s+\S/;
+export const DASHED_DIVIDER_RE = /^[\s╌╍┄┅┈┉]+$/;
+export const KNOWN_DIALOG_HEADER_RE =
+  /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file)$/i;
+export const UPPER_DIALOG_HEADER_RE =
+  /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file|folder access|accessing workspace:?)$/i;
+/**
+ * Scroll-overflow indicator drawn by TUIs when dialog content extends off-screen
+ * (e.g. `↑ 55 more lines`, `↓ 12 more lines`, `──── ↑ 2 more ────`, `… +40 lines`).
+ * Used as supplementary cut-off evidence alongside missing top-boundary detection.
+ */
+export const SCROLL_OVERFLOW_INDICATOR_RE =
+  /^\s*(?:(?:[─━═]{2,}\s*)?[↑↓▲▼]\s*\d+\s+(?:more(?:\s+lines?)?|lines?\s+(?:above|below|hidden))(?:\s*[─━═]{2,})?|(?:…|\.\.\.)\s*\+?\d+\s+(?:more\s+)?lines?(?:\s+(?:above|below|hidden|omitted))?)\s*$/i;
 export const FOOTER_OR_STATUS_LINE_RE =
   /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|ctrl\+[a-z]\s+(?:to\s+)?(?:edit|expand|review|report|cancel|exit|abort)\b|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]|(?:auto|plan|manual|normal)\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
 
@@ -43,6 +55,23 @@ export function isDialogFrameBoundary(line: string): boolean {
     BOX_BOTTOM_BORDER_RE.test(line) ||
     BOX_INNER_SEPARATOR_RE.test(line)
   );
+}
+
+/** True when a box bottom border at `bottomIdx` has a matching top border earlier in `lines` before any outer rule. */
+export function hasMatchingBoxTop(lines: readonly string[], bottomIdx: number): boolean {
+  let depth = 1;
+  for (let j = bottomIdx - 1; j >= 0; j--) {
+    const candidate = lines[j]!;
+    if (BOX_BOTTOM_BORDER_RE.test(candidate)) {
+      depth += 1;
+    } else if (BOX_TOP_BORDER_RE.test(candidate)) {
+      depth -= 1;
+      if (depth === 0) return true;
+    } else if (isDialogFrameBoundary(candidate) && !BOX_INNER_SEPARATOR_RE.test(candidate)) {
+      return false;
+    }
+  }
+  return false;
 }
 
 /** True when a box top border at `topIdx` has a matching bottom border later in `lines` before any outer rule. */
@@ -59,6 +88,175 @@ export function hasMatchingBoxBottom(lines: readonly string[], topIdx: number): 
       return false;
     }
   }
+  return false;
+}
+
+export type UpperStopReason =
+  | "top_border"
+  | "header"
+  | "spinner"
+  | "unmatched_bottom_border"
+  | "screen_top";
+
+export interface UpperDialogContext {
+  /** Non-dashed dialog lines collected above `titleIdx`. */
+  upperLines: string[];
+  /** Raw non-empty lines collected above `titleIdx` (including dashed dividers `╌╌╌`). */
+  upperRawLines: string[];
+  /** Known dialog header sitting directly above a horizontal rule (e.g. `Command\n────`), or `null`. */
+  headerAboveDivider: string | null;
+  /** Raw header line directly above a horizontal rule when it matches {@link UPPER_DIALOG_HEADER_RE}, or `null`. */
+  rawHeaderAboveDivider: string | null;
+  /** True when the dialog's own top boundary (top border, known header, or parent command question) was found. */
+  anchoredUpper: boolean;
+  /** Why the upward scan from `titleIdx` stopped. */
+  stopReason: UpperStopReason;
+  /** True when an odd number of dashed dividers (`╌`) appeared above `titleIdx`, indicating the opening divider scrolled off. */
+  unmatchedDashedDivider: boolean;
+  /** True when a scroll-overflow indicator (`↑ N more lines`, etc.) appeared in the scanned upper lines. */
+  hasUpperScrollIndicator: boolean;
+}
+
+const PARENT_COMMAND_QUESTION_RE = /^(?:would you like|do you want) to\b[^?]*\?$/i;
+
+/**
+ * Walk upward from `titleIdx` to collect dialog context and locate the dialog's top/start boundary.
+ * Shared by `parseDialog` and `normalizeGuardedApprovalScreen` so both agree on dialog bounds and cut-off state.
+ */
+export function collectUpperDialogContext(lines: readonly string[], titleIdx: number): UpperDialogContext {
+  const upperRawLines: string[] = [];
+  let nestedBoxDepth = 0;
+  let headerAboveDivider: string | null = null;
+  let rawHeaderAboveDivider: string | null = null;
+  let anchoredUpper = false;
+  let stopReason: UpperStopReason = "screen_top";
+  let dashedCount = 0;
+  let hasUpperScrollIndicator = false;
+  const titleIsReasonLine = /^\s*reason:/i.test(lines[titleIdx] ?? "");
+
+  for (let i = titleIdx - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (isDialogFrameBoundary(line)) {
+      if (BOX_BOTTOM_BORDER_RE.test(line) && hasMatchingBoxTop(lines, i)) {
+        nestedBoxDepth += 1;
+        continue;
+      }
+      if (BOX_TOP_BORDER_RE.test(line) && nestedBoxDepth > 0) {
+        nestedBoxDepth -= 1;
+        continue;
+      }
+      if (nestedBoxDepth > 0) {
+        continue;
+      }
+      if (HORIZONTAL_RULE_RE.test(line) || BOX_TOP_BORDER_RE.test(line)) {
+        anchoredUpper = true;
+        stopReason = "top_border";
+        if (HORIZONTAL_RULE_RE.test(line) && i > 0) {
+          const candidateLine = lines[i - 1]!;
+          const candidate = candidateLine.trim();
+          if (UPPER_DIALOG_HEADER_RE.test(candidate)) {
+            rawHeaderAboveDivider = candidateLine;
+            if (KNOWN_DIALOG_HEADER_RE.test(candidate)) {
+              headerAboveDivider = candidate;
+            }
+          }
+        }
+      } else {
+        stopReason = "unmatched_bottom_border";
+      }
+      break;
+    }
+    if (nestedBoxDepth === 0 && SPINNER_STATUS_LINE_RE.test(line)) {
+      stopReason = "spinner";
+      break;
+    }
+    if (nestedBoxDepth === 0) {
+      if (DASHED_DIVIDER_RE.test(line)) dashedCount += 1;
+      if (SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) hasUpperScrollIndicator = true;
+    }
+    upperRawLines.unshift(line);
+    if (nestedBoxDepth === 0) {
+      const isUpperHeader = UPPER_DIALOG_HEADER_RE.test(trimmed);
+      const isParentCommandQuestion =
+        COMMAND_QUESTION_RE.test(trimmed) &&
+        PARENT_COMMAND_QUESTION_RE.test(trimmed) &&
+        !/^reason:/i.test(trimmed) &&
+        (titleIsReasonLine || upperRawLines.some((row) => CODEX_BODY_ROW_RE.test(row)));
+      if (isUpperHeader || isParentCommandQuestion) {
+        anchoredUpper = true;
+        stopReason = "header";
+        break;
+      }
+    }
+  }
+
+  const upperLines = upperRawLines.filter((line) => !DASHED_DIVIDER_RE.test(line));
+  return {
+    upperLines,
+    upperRawLines,
+    headerAboveDivider,
+    rawHeaderAboveDivider,
+    anchoredUpper,
+    stopReason,
+    unmatchedDashedDivider: dashedCount % 2 === 1,
+    hasUpperScrollIndicator,
+  };
+}
+
+const BELOW_BODY_SUBJECT_RE = /\b(?:the following|these)\b/i;
+
+/**
+ * True when an unframed dialog is self-contained with its subject drawn below `titleIdx`
+ * (e.g. `Would you like to run the following command?` with `$ cmd` below, or
+ * `Would you like to make the following edits?` / `apply these changes?` with diff lines below).
+ * Such dialogs begin at `titleIdx` itself, so prior scrollback above `titleIdx` is excluded.
+ */
+export function isSelfContainedBelowBodyDialog(
+  titleLine: string,
+  upper: UpperDialogContext,
+  hasBelowContext: boolean,
+): boolean {
+  if (!hasBelowContext || upper.anchoredUpper) return false;
+  if (/^\s*reason:/i.test(titleLine)) return false;
+  return COMMAND_QUESTION_RE.test(titleLine) || BELOW_BODY_SUBJECT_RE.test(titleLine);
+}
+
+/**
+ * True when the approval dialog anchored at `titleIdx` is cut off on the visible terminal screen.
+ *
+ * Primary criterion: the dialog's top/start boundary was not found on screen (unanchored content
+ * above `titleIdx`, an unmatched closing box border `╰──╯` above `titleIdx`, a `Reason:` line whose
+ * parent command question scrolled off, or an unmatched dashed divider `╌╌╌`). Self-contained
+ * below-body dialogs (see {@link isSelfContainedBelowBodyDialog}) begin at `titleIdx` itself and
+ * do not require an upper frame.
+ *
+ * Supplementary criterion: an explicit scroll-overflow indicator (`↑ N more lines`, `↓ N more lines`,
+ * etc.) is visible on or beside the dialog (upper scroll indicators are ignored when lines above
+ * `titleIdx` are discarded scrollback above a self-contained below-body dialog).
+ */
+export function isApprovalDialogScreenCutOff(
+  titleLine: string,
+  upper: UpperDialogContext,
+  options: { hasBelowContext: boolean; hasLowerScrollIndicator: boolean },
+): boolean {
+  const titleIsReasonLine = /^\s*reason:/i.test(titleLine);
+  const isBelowBodyDialog = isSelfContainedBelowBodyDialog(titleLine, upper, options.hasBelowContext);
+
+  // Primary criterion: dialog top/start boundary missing from the visible screen.
+  if (titleIsReasonLine && !upper.anchoredUpper) return true;
+  if (!isBelowBodyDialog) {
+    if (!upper.anchoredUpper && upper.upperRawLines.length > 0) return true;
+    if (upper.stopReason === "unmatched_bottom_border") return true;
+    if (upper.unmatchedDashedDivider) return true;
+    // Supplementary upper-region indicator only counts when upper lines belong to the dialog.
+    if (upper.hasUpperScrollIndicator) return true;
+  }
+
+  // Supplementary criterion: explicit scroll-overflow indicator below/inside the dialog.
+  if (options.hasLowerScrollIndicator) return true;
+
   return false;
 }
 
@@ -212,7 +410,7 @@ function classifyRowsBelow(lines: readonly string[], from: number, menu: DialogM
     }
     const continuesHint = afterHint;
     afterHint = false;
-    if (SPINNER_STATUS_LINE_RE.test(text) || MODE_STATUS_ROW_RE.test(text)) {
+    if (SPINNER_STATUS_LINE_RE.test(text) || MODE_STATUS_ROW_RE.test(text) || SCROLL_OVERFLOW_INDICATOR_RE.test(text)) {
       canWrap = false;
       continue;
     }

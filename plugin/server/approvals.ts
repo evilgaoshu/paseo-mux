@@ -32,7 +32,7 @@ const STEADY_DELAY_MS = 1000;
 /** After an uncertain write the harness is polled this many times before the card is shown again. */
 const UNCERTAIN_POLLS = 2;
 const MAX_DESCRIPTION_CHARS = 2048;
-const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection"]);
+const PRE_WRITE_REFUSALS = new Set(["unavailable", "bad_request", "invalid_decision", "unsafe_selection", "truncated_dialog"]);
 const IDENTITY_REFUSALS = new Set(["unknown_request", "ref_mismatch", "identity_mismatch", "no_session"]);
 const NO_LONGER_PENDING_REFUSALS = new Set(["already_resolved", "not_pending"]);
 const SUPERSEDED_WITHDRAW_NOTE = "Replaced by a card with full dialog details";
@@ -124,6 +124,8 @@ function truncateMiddle(text: string, maxChars: number): string {
   return `${text.slice(0, head)}\n…\n${text.slice(text.length - (keep - head))}`;
 }
 
+const TRUNCATED_DESCRIPTION_NOTE = "Preview truncated — inspect the full request in the terminal.";
+
 /** Formats the complete desktop TUI option list and scope labels as read-only context for mobile approval cards. */
 export function formatApprovalOptions(
   options: readonly ApprovalOptionDescriptor[],
@@ -167,12 +169,22 @@ function serializeArgs(args: unknown): string {
   try { return typeof args === "string" ? args : JSON.stringify(args, null, 2) ?? ""; } catch { return ""; }
 }
 
-function describeArgs(args: unknown): string {
-  const text = serializeArgs(args);
-  return text.length > MAX_DESCRIPTION_CHARS ? `${text.slice(0, MAX_DESCRIPTION_CHARS)}…` : text;
+function effectiveApprovalAllowScope(entry: PendingApproval): ApprovalAllowScope | undefined {
+  return entry.truncated ? "none" : entry.allowScope;
 }
 
-function toolDescriptionPreface(allowScope: ApprovalAllowScope | undefined, canAttachTerminal: boolean): string {
+function toolDescriptionPreface(
+  allowScope: ApprovalAllowScope | undefined,
+  canAttachTerminal: boolean,
+  truncated?: boolean,
+  truncationReason?: PendingApproval["truncationReason"],
+): string {
+  if (truncated) {
+    const attachHint = canAttachTerminal ? " (use Terminal from the chat input)" : "";
+    return truncationReason === "card_truncated"
+      ? `Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal${attachHint}, or tap Deny below.`
+      : `Incomplete dialog: part of this request is cut off in the terminal. Inspect and decide in the terminal${attachHint}, or tap Deny below.`;
+  }
   if (allowScope === "trust") {
     return "This choice is saved for this folder and is not a one-time approval.";
   }
@@ -199,46 +211,63 @@ function toolActions(allowScope: ApprovalAllowScope | undefined): NonNullable<Pr
 }
 
 /**
- * Card description: any scope preface first (never truncated or dropped), then the dialog preview (it holds the
- * question and the command being approved), then the bounded option list, then arguments with whatever room is left.
+ * Card description: any scope/truncation preface first (never truncated or dropped), then the dialog preview
+ * (it holds the question and the command being approved), then the bounded option list, then arguments with
+ * whatever room is left, plus a truncation note whenever this formatter had to shorten or omit content.
  */
 function buildToolDescription(entry: PendingApproval, options: { canAttachTerminal: boolean }): string {
-  const preface = toolDescriptionPreface(entry.allowScope, options.canAttachTerminal);
-  const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options, entry.allowScope) : "";
+  const allowScope = effectiveApprovalAllowScope(entry);
+  const preface = toolDescriptionPreface(allowScope, options.canAttachTerminal, entry.truncated, entry.truncationReason);
+  const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options, allowScope) : "";
+  const argsAlreadyTruncated = isPlainObject(entry.args) && entry.args.truncated === true;
+  const rawArgs = argsAlreadyTruncated ? "" : serializeArgs(entry.args);
   const parts: string[] = preface ? [preface] : [];
-  const remaining = (): number => {
-    if (parts.length === 0) return MAX_DESCRIPTION_CHARS;
-    const used = parts.join(DESCRIPTION_SEPARATOR).length;
-    return MAX_DESCRIPTION_CHARS - used - DESCRIPTION_SEPARATOR.length;
+  const remainingFrom = (current: readonly string[], reserve = 0): number => {
+    const used = current.length === 0 ? 0 : current.join(DESCRIPTION_SEPARATOR).length + DESCRIPTION_SEPARATOR.length;
+    return MAX_DESCRIPTION_CHARS - used - reserve;
   };
   if (!optionsBlock) {
+    const baseReasonBudget = remainingFrom(parts);
+    const willTruncateReason = Boolean(entry.reason && entry.reason.length > baseReasonBudget);
+    const provisional = [...parts];
+    if (entry.reason && baseReasonBudget > 1) {
+      provisional.push(truncateMiddle(entry.reason, baseReasonBudget));
+    }
+    const provisionalArgsBudget = remainingFrom(provisional);
+    const willTruncateOrDropArgs = Boolean(rawArgs && (provisionalArgsBudget <= 1 || rawArgs.length > provisionalArgsBudget));
+    const needsTruncatedNote = !entry.truncated && (willTruncateReason || argsAlreadyTruncated || willTruncateOrDropArgs);
+    const noteReserve = needsTruncatedNote ? TRUNCATED_DESCRIPTION_NOTE.length + DESCRIPTION_SEPARATOR.length : 0;
     if (entry.reason) {
-      if (preface) {
-        const budget = remaining();
-        if (budget > 1) parts.push(truncateMiddle(entry.reason, budget));
-      } else {
-        parts.push(entry.reason);
-      }
+      const budget = remainingFrom(parts, noteReserve);
+      if (budget > 1) parts.push(truncateMiddle(entry.reason, budget));
     }
-    const rawArgs = serializeArgs(entry.args);
     if (rawArgs) {
-      if (preface) {
-        const budget = remaining();
-        if (budget > 1) parts.push(truncateText(rawArgs, budget));
-      } else {
-        parts.push(describeArgs(entry.args));
-      }
+      const budget = remainingFrom(parts, noteReserve);
+      if (budget > 1) parts.push(truncateText(rawArgs, budget));
     }
+    if (needsTruncatedNote) parts.push(TRUNCATED_DESCRIPTION_NOTE);
     return parts.join(DESCRIPTION_SEPARATOR);
   }
-  const reasonBudget = remaining() - optionsBlock.length - DESCRIPTION_SEPARATOR.length;
+  const optionsReserve = optionsBlock.length + DESCRIPTION_SEPARATOR.length;
+  const baseReasonBudget = remainingFrom(parts, optionsReserve);
+  const willTruncateReason = Boolean(entry.reason && entry.reason.length > baseReasonBudget);
+  const provisional = [...parts];
+  if (entry.reason && baseReasonBudget > 1) {
+    provisional.push(truncateMiddle(entry.reason, baseReasonBudget));
+  }
+  provisional.push(optionsBlock);
+  const provisionalArgsBudget = remainingFrom(provisional);
+  const willTruncateOrDropArgs = Boolean(rawArgs && (provisionalArgsBudget <= 1 || rawArgs.length > provisionalArgsBudget));
+  const needsTruncatedNote = !entry.truncated && (willTruncateReason || argsAlreadyTruncated || willTruncateOrDropArgs);
+  const noteReserve = needsTruncatedNote ? TRUNCATED_DESCRIPTION_NOTE.length + DESCRIPTION_SEPARATOR.length : 0;
+  const reasonBudget = remainingFrom(parts, optionsReserve + noteReserve);
   if (entry.reason && reasonBudget > 1) {
     parts.push(truncateMiddle(entry.reason, reasonBudget));
   }
   parts.push(optionsBlock);
-  const argsBudget = remaining();
-  const rawArgs = serializeArgs(entry.args);
+  const argsBudget = remainingFrom(parts, noteReserve);
   if (rawArgs && argsBudget > 1) parts.push(truncateText(rawArgs, argsBudget));
+  if (needsTruncatedNote) parts.push(TRUNCATED_DESCRIPTION_NOTE);
   return parts.join(DESCRIPTION_SEPARATOR);
 }
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -275,7 +304,7 @@ export function summarizePendingDecision(decision: PendingDecision): OverviewPen
     } else if (decision.detail.type === "plain_text") {
       body = firstMeaningfulLine(decision.detail.text);
       const detailLabel = cleanSummaryText(decision.detail.label, 40);
-      if (detailLabel && detailLabel.toLowerCase() !== "approval details") {
+      if (detailLabel && !/^approval details(?:\s*\((?:incomplete|truncated)\))?$/i.test(detailLabel)) {
         label = detailLabel;
       }
     } else {
@@ -311,7 +340,16 @@ export function summarizePendingDecision(decision: PendingDecision): OverviewPen
     body = firstMeaningfulLine(decision.reason) ?? firstMeaningfulLine(decision.title);
   }
 
-  const prefix = label ?? tool;
+  const basePrefix = label ?? tool;
+  const truncationTag = decision.truncated
+    ? decision.truncationReason === "card_truncated"
+      ? "truncated"
+      : "incomplete"
+    : null;
+  const prefix =
+    basePrefix && truncationTag && !/\((?:incomplete|truncated)\)$/i.test(basePrefix)
+      ? `${basePrefix} (${truncationTag})`
+      : basePrefix;
   let rawSummary: string | null;
   if (prefix && body) {
     const bodyLower = body.toLowerCase();
@@ -572,6 +610,7 @@ export class ApprovalController {
   }
 
   private toolRequest(entry: PendingApproval): ProviderPermissionRequest {
+    const allowScope = effectiveApprovalAllowScope(entry);
     const description = buildToolDescription(entry, { canAttachTerminal: this.canAttachTerminal() });
     const input = isPlainObject(entry.args) && entry.args.truncated !== true ? (entry.args as ProviderPermissionRequest["input"]) : undefined;
     const detail: ProviderToolCallDetail | undefined =
@@ -594,13 +633,19 @@ export class ApprovalController {
       ...(description ? { description } : {}),
       ...(input ? { input } : {}),
       ...(detail ? { detail } : {}),
-      actions: toolActions(entry.allowScope),
+      actions: toolActions(allowScope),
       metadata: {
         mux: {
           kind: "tool",
           ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}),
-          ...(entry.allowScope ? { allowScope: entry.allowScope } : {}),
+          ...(allowScope ? { allowScope } : {}),
           ...(options ? { options } : {}),
+          ...(entry.truncated
+            ? {
+                truncated: true,
+                ...(entry.truncationReason ? { truncationReason: entry.truncationReason } : {}),
+              }
+            : {}),
         },
       },
     };
@@ -874,16 +919,15 @@ export class ApprovalController {
       this.reemit(card);
       return;
     }
-    if (card.native.kind === "tool" && card.native.allowScope === "none" && decision.type === "allow") {
+    if (card.native.kind === "tool" && effectiveApprovalAllowScope(card.native) === "none" && decision.type === "allow") {
+      const attachHint = this.canAttachTerminal() ? " (use Terminal from the chat input)" : "";
+      const description = card.native.truncated
+        ? card.native.truncationReason === "card_truncated"
+          ? `This approval request was truncated on the card. Inspect and decide in the terminal${attachHint} or tap Deny.`
+          : `Part of this approval dialog is cut off in the terminal. Inspect and decide in the terminal${attachHint} or tap Deny.`
+        : `This prompt cannot be allowed from Paseo. Answer in the terminal${attachHint} or tap Deny.`;
       this.reemit(card);
-      this.notice(
-        "approval-not-sent",
-        "warning",
-        "Your decision was not sent",
-        this.canAttachTerminal()
-          ? "This prompt cannot be allowed from Paseo. Answer in the terminal (use Terminal from the chat input) or tap Deny."
-          : "This prompt cannot be allowed from Paseo. Answer in the terminal or tap Deny.",
-      );
+      this.notice("approval-not-sent", "warning", "Your decision was not sent", description);
       return;
     }
     const target = this.target();
