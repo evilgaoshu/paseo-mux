@@ -12,13 +12,8 @@ import { TICK_FAST_MS, TICK_SLOW_MS } from "./time.js";
 import {
   availableBackends,
   availableHosts,
-  backendSummary,
   blockedAgents,
-  chipCounts,
   DEFAULT_OVERVIEW_SORT,
-  filterCountsOf,
-  groupedSectionsOf,
-  indexOverview,
   LOCAL_HOST,
   parseTimestampMs,
   workspaceMachines,
@@ -27,9 +22,14 @@ import {
   type HostFilter,
   type OverviewSort,
   type PaneFilter,
+} from "./view.js";
+import { chipCounts, filterCountsOf, indexOverview } from "./view-index.js";
+import {
+  groupedSectionsOf,
   type PaneSection,
   type SectionNewTarget,
-} from "./view.js";
+} from "./view-sections.js";
+import { backendSummary } from "./view-summary.js";
 import { BackendsSheet } from "./ui/backends-sheet.js";
 import { FilterSheet } from "./ui/filter-sheet.js";
 import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./ui/focus-visible.js";

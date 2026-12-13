@@ -1,7 +1,8 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
-import type { FlatAgent, PaneSection } from "../client/view.js";
+import type { FlatAgent } from "../client/view.js";
+import type { PaneSection } from "../client/view-sections.js";
 import {
   act,
   collectText,

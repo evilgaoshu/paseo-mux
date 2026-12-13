@@ -3,7 +3,7 @@ import type { RemoteHostConnectionStatus } from "../client/helpers.js";
 import { rowActions, type RemoteHostTargetState } from "../client/helpers-row-actions.js";
 import { resetOverviewState } from "../client/overview-state.js";
 import { ACTION_JUMP_NEXT_BLOCKED } from "../client/shortcuts.js";
-import { paneSections } from "../client/view.js";
+import { paneSections } from "../client/view-sections.js";
 import { overviewAgentSchema, type CompanionStatus, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 import { boundChats } from "./remote-fixtures.js";
 

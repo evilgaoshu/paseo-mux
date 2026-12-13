@@ -1,5 +1,6 @@
 import { clockSkewMs } from "../time.js";
-import { parseTimestampMs, type FlatAgent, type PaneSection } from "../view.js";
+import { parseTimestampMs, type FlatAgent } from "../view.js";
+import type { PaneSection } from "../view-sections.js";
 
 /**
  * Dead band for daemon clock-skew updates (1 second).

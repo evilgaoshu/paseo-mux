@@ -7,15 +7,14 @@ import {
 import {
   DEFAULT_OVERVIEW_SORT,
   defaultSortDirection,
-  groupedSections,
-  indexOverview,
   LOCAL_HOST,
   matchesQuery,
   OVERVIEW_GROUP_OPTIONS,
-  paneSections,
   type OverviewGroupBy,
   type OverviewSort,
 } from "../client/view.js";
+import { indexOverview } from "../client/view-index.js";
+import { groupedSections, paneSections } from "../client/view-sections.js";
 import { overviewAgentSchema, type OverviewAgent, type OverviewWorkspace } from "../shared/rpc.js";
 
 vi.mock("react", async () => {

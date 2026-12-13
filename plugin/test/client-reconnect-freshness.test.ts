@@ -23,7 +23,8 @@ import {
   resetOverviewSubscriptionState,
 } from "../client/overview-subscription.js";
 import { resetOverviewState } from "../client/overview-state.js";
-import { backendSummary, type FlatAgent } from "../client/view.js";
+import type { FlatAgent } from "../client/view.js";
+import { backendSummary } from "../client/view-summary.js";
 import {
   notifyViewerHostRecovery,
   registerViewerSubscriber,
