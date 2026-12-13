@@ -2,14 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parseInputBox } from "../server/harness/prompt-guard-parsers.js";
+import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";
 import {
   checkLexicalPromptHazard,
   formatDraftQuote,
   formatLexicalRejection,
   formatPreSendRejection,
   formatWrittenNotSubmitted,
-  parseInputBox,
-  verifyPastedInput,
 } from "../server/harness/prompt-guards.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
