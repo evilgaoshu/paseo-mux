@@ -263,6 +263,17 @@ export class ViewerLeaseTracker {
     return false;
   }
 
+  /**
+   * Strictly read-only check for whether any unexpired viewer lease matches `terminalId` or `paseoAgentId`.
+   * Never mutates lease maps (does not prune expired entries, create, or extend leases).
+   */
+  hasActiveViewerLease(terminalId: string, paseoAgentId?: string | null): boolean {
+    const currentNow = this.now();
+    if (terminalId && this.hasActiveLeaseReadOnly(`terminal:${terminalId}`, currentNow)) return true;
+    if (paseoAgentId && this.hasActiveLeaseReadOnly(`agent:${paseoAgentId}`, currentNow)) return true;
+    return false;
+  }
+
   getHintedTerminal(agentId: string): string | undefined {
     return this.agentTerminalHint.get(agentId);
   }
@@ -405,5 +416,16 @@ export class ViewerLeaseTracker {
     }
     if (viewers.size === 0) this.viewerLeases.delete(targetKey);
     return active;
+  }
+
+  private hasActiveLeaseReadOnly(targetKey: string, currentNow: number): boolean {
+    const subLeases = this.subscriptionLeases.get(targetKey);
+    if (subLeases && subLeases.size > 0) return true;
+    const viewers = this.viewerLeases.get(targetKey);
+    if (!viewers) return false;
+    for (const expiresAt of viewers.values()) {
+      if (expiresAt > currentNow) return true;
+    }
+    return false;
   }
 }

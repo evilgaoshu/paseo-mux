@@ -9,6 +9,7 @@ import {
   type CliVersions,
   type CompanionStatus,
   type Diagnostics,
+  type HookDecisionStats,
   type HookStatusComparison,
   type InputMode,
   type PaseoUsageGuard,
@@ -38,6 +39,8 @@ export interface DiagnosticsInput {
   agentBaselines?: Readonly<Record<string, string>>;
   /** Optional tmux-only hook-vs-screen shadow comparison counters (strictly allowlisted integers). */
   hookStatusComparison?: HookStatusComparison | null;
+  /** Optional synchronous hook approval decision counters (strictly allowlisted integers). */
+  hookDecisions?: HookDecisionStats | null;
   agents: readonly {
     paneId: string;
     inputReady: boolean | null;
@@ -285,6 +288,34 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       },
     };
   })();
+  const hookDecisions: HookDecisionStats | undefined = (() => {
+    const raw = input.hookDecisions;
+    if (!raw || typeof raw !== "object") return undefined;
+    const stats: HookDecisionStats = {
+      active: safeNonNegInt(raw.active),
+      admitted: safeNonNegInt(raw.admitted),
+      allowed: safeNonNegInt(raw.allowed),
+      denied: safeNonNegInt(raw.denied),
+      fallbacks: safeNonNegInt(raw.fallbacks),
+      cancelled: safeNonNegInt(raw.cancelled),
+      expired: safeNonNegInt(raw.expired),
+      disconnected: safeNonNegInt(raw.disconnected),
+      uncertain: safeNonNegInt(raw.uncertain),
+      capacityRejected: safeNonNegInt(raw.capacityRejected),
+    };
+    const total =
+      stats.active +
+      stats.admitted +
+      stats.allowed +
+      stats.denied +
+      stats.fallbacks +
+      stats.cancelled +
+      stats.expired +
+      stats.disconnected +
+      stats.uncertain +
+      stats.capacityRejected;
+    return total > 0 ? stats : undefined;
+  })();
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
     ...(nodeVersion !== undefined ? { nodeVersion } : {}),
@@ -303,6 +334,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(cliVersions ? { cliVersions } : {}),
     ...(compatWarnings.length > 0 ? { compatWarnings } : {}),
     ...(hookStatusComparison ? { hookStatusComparison } : {}),
+    ...(hookDecisions ? { hookDecisions } : {}),
     agents,
     counts: {
       agents: agents.length,

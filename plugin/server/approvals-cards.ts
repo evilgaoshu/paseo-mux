@@ -15,6 +15,8 @@ import type {
 import type {
   ApprovalOptionDescriptor,
   ApprovalOptionScope,
+  ApprovalTransport,
+  DecisionConfirmation,
   DecisionRowData,
 } from "../shared/decision.js";
 
@@ -266,6 +268,7 @@ function buildToolRequest(entry: PendingApproval, options: { canAttachTerminal: 
     metadata: {
       mux: {
         kind: "tool",
+        ...(entry.transport ? { transport: entry.transport } : {}),
         ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}),
         ...(allowScope ? { allowScope } : {}),
         ...(formattedOptions ? { options: formattedOptions } : {}),
@@ -308,6 +311,8 @@ export function buildDecisionRow(
     answer?: QuestionAnswer[];
     optionLabel?: string;
     optionScope?: ApprovalOptionScope;
+    transport?: ApprovalTransport;
+    confirmation?: DecisionConfirmation;
     note?: string;
     at?: string;
   } = {},
@@ -321,6 +326,7 @@ export function buildDecisionRow(
     })
     : undefined;
   const optionLabel = extra.optionLabel?.trim();
+  const transport = extra.transport ?? (native.kind === "tool" ? native.transport : undefined);
   return {
     kind: native.kind, outcome, source,
     title: card.request.title ?? native.toolName,
@@ -328,6 +334,8 @@ export function buildDecisionRow(
     ...(answers?.length ? { answers } : {}),
     ...(optionLabel ? { optionLabel } : {}),
     ...(extra.optionScope !== undefined ? { optionScope: extra.optionScope } : {}),
+    ...(transport !== undefined ? { transport } : {}),
+    ...(extra.confirmation !== undefined ? { confirmation: extra.confirmation } : {}),
     ...(extra.note ? { note: extra.note } : {}),
     at: extra.at ?? new Date().toISOString(),
   };
@@ -339,6 +347,7 @@ export function buildPermissionResponse(card: DecisionCardView, record: Decision
     case "approved": return { behavior: "allow", selectedActionId: "allow" };
     case "denied": return { behavior: "deny", selectedActionId: "deny", message: "Denied in the terminal" };
     case "cancelled": return { behavior: "deny", message: "Cancelled in the terminal", interrupt: true };
+    case "withdrawn": return { behavior: "deny", message: record.note ?? "Card withdrawn; decide in the terminal" };
     case "chat": return { behavior: "allow", updatedInput: { ...(card.request.input ?? {}), answers: {}, mux } };
     case "answered":
     case "timed_out": {
