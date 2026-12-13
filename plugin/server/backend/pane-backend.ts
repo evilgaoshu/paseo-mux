@@ -229,6 +229,13 @@ export interface BackendCapabilities {
    * returns an observed outcome instead of blind raw keystrokes.
    */
   readonly nativeInterrupt?: boolean;
+  /**
+   * Backend can report a live session reference for this pane (e.g. via OSC 7577 resume records)
+   * without relying on local open-FD inspection. `false` means the pane deterministically lacks a
+   * live session-ref channel; `true` means one is available (or assumed available when status is
+   * unknown); `undefined` means unknown.
+   */
+  readonly liveSessionRef?: boolean;
 }
 
 /**

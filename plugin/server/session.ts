@@ -1,7 +1,7 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import { homedir } from "node:os";
 import type { ProviderCommand, ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderMetric, ProviderPrompt, ProviderSessionConfig, ProviderUsage } from "@getpaseo/plugin/server/provider";
-import type { HarnessAdapter, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
+import type { HarnessAdapter, HarnessHostContext, PaneObservation, QuotaSnapshot, RestoredPromptOutcome, TranscriptReader, TranscriptSnapshot, UnresolvableSessionRefPrediction } from "./harness/types.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import {
   PaneProcessIdentityResultSchema,
@@ -93,6 +93,8 @@ export interface SessionDeps {
   interruptPollMs?: number;
   /** Tests: clock for the passive quota read throttle (default `Date.now`). */
   now?: () => number;
+  /** Optional daemon host paths/env forwarded to local adapter helpers (defaults to `os.homedir()` / `process.env`). */
+  host?: HarnessHostContext;
 }
 /**
  * Paseo subscribes to a created session only after registering it, and drops rows emitted before that
@@ -252,6 +254,8 @@ export class MuxHarnessSession {
   private degraded = false;
   private degradedNoticeEmitted = false;
   private unresolvedSessionNoticeEmitted = false;
+  private unresolvedSessionNoticeTitle: string | null = null;
+  private lastUnresolvablePredictionKey: string | null = null;
   /** `agent.metadata.mux` mirror; armed once `session.opened` has been sent, so Paseo has the agent by then. */
   private readonly metadata: MetadataMirror;
   private metadataArmed = false;
@@ -1119,6 +1123,45 @@ export class MuxHarnessSession {
         },
       });
     }
+    if (
+      committed &&
+      !stale() &&
+      this.lazySessionRef &&
+      this.state.binding.sessionRef === null &&
+      !this.unresolvedSessionNoticeEmitted &&
+      typeof this.adapter.predictUnresolvableSessionRef === "function"
+    ) {
+      const caps = this.deps.capabilities?.(committed.pane_id);
+      const predictionKey = `${pid}:${String(caps?.liveSessionRef)}`;
+      if (this.lastUnresolvablePredictionKey !== predictionKey) {
+        this.lastUnresolvablePredictionKey = predictionKey;
+        const leader = process.foreground_processes.find((p) => p.pid === pid);
+        const argv = leader?.argv ?? [];
+        let prediction: UnresolvableSessionRefPrediction = "unknown";
+        try {
+          prediction = await this.adapter.predictUnresolvableSessionRef(argv, caps, {
+            isRemote,
+            ...(this.deps.host ? { host: this.deps.host } : {}),
+            signal: this.signal,
+          });
+        } catch {
+          prediction = "unknown";
+        }
+        if (
+          this.current(generation) &&
+          this.state.outcome === "active" &&
+          this.state.binding.sessionRef === null &&
+          !this.unresolvedSessionNoticeEmitted
+        ) {
+          if (prediction === true && this.adapter.unresolvedSessionNotice) {
+            this.emitUnresolvedSessionNotice(this.adapter.unresolvedSessionNotice);
+          } else if (typeof prediction === "object" && prediction !== null && prediction.unresolvable) {
+            const notice = prediction.notice ?? this.adapter.unresolvedSessionNotice;
+            if (notice) this.emitUnresolvedSessionNotice(notice);
+          }
+        }
+      }
+    }
     return committed;
   }
 
@@ -1148,18 +1191,22 @@ export class MuxHarnessSession {
     const adoptedRef = this.lazySessionRef && binding.sessionRef === null && candidateRef !== null;
     if (adoptedRef) {
       binding.sessionRef = candidateRef;
-      if (this.unresolvedSessionNoticeEmitted && this.adapter.unresolvedSessionNotice) {
+      if (this.unresolvedSessionNoticeEmitted) {
+        const dismissTitle = this.unresolvedSessionNoticeTitle ?? this.adapter.unresolvedSessionNotice?.title;
         this.unresolvedSessionNoticeEmitted = false;
-        this.emit({
-          type: "session.notice",
-          sessionId: this.sessionId,
-          notice: {
-            id: "unresolved-session-ref",
-            severity: "warning",
-            title: this.adapter.unresolvedSessionNotice.title,
-            dismissed: true,
-          },
-        });
+        this.unresolvedSessionNoticeTitle = null;
+        if (dismissTitle) {
+          this.emit({
+            type: "session.notice",
+            sessionId: this.sessionId,
+            notice: {
+              id: "unresolved-session-ref",
+              severity: "warning",
+              title: dismissTitle,
+              dismissed: true,
+            },
+          });
+        }
       }
     }
     binding.occupant = occupant;
@@ -1269,17 +1316,7 @@ export class MuxHarnessSession {
         !this.unresolvedSessionNoticeEmitted &&
         this.adapter.unresolvedSessionNotice
       ) {
-        this.unresolvedSessionNoticeEmitted = true;
-        this.emit({
-          type: "session.notice",
-          sessionId: this.sessionId,
-          notice: {
-            id: "unresolved-session-ref",
-            severity: "warning",
-            title: this.adapter.unresolvedSessionNotice.title,
-            description: this.adapter.unresolvedSessionNotice.description,
-          },
-        });
+        this.emitUnresolvedSessionNotice(this.adapter.unresolvedSessionNotice);
       }
     } else if (effect.type === "prompt_failed") {
       const code = effect.code ?? "delivery_uncertain";
@@ -1314,6 +1351,22 @@ export class MuxHarnessSession {
         ...noticeBase, ...(effect.id === "blocked" ? { description: this.blockedDescription() } : {}),
       } });
     }
+  }
+
+  private emitUnresolvedSessionNotice(notice: { readonly title: string; readonly description: string }): void {
+    if (this.unresolvedSessionNoticeEmitted) return;
+    this.unresolvedSessionNoticeEmitted = true;
+    this.unresolvedSessionNoticeTitle = notice.title;
+    this.emit({
+      type: "session.notice",
+      sessionId: this.sessionId,
+      notice: {
+        id: "unresolved-session-ref",
+        severity: "warning",
+        title: notice.title,
+        description: notice.description,
+      },
+    });
   }
 
   /** Resolve backend-aware attach instructions for the fallback blocked-approval notice. */

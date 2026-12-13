@@ -141,7 +141,7 @@ export class HerdrCoreClient implements PaneBackend {
     this.agents = new HerdrCoreAgents({ config, rpc: this.rpc, snapshots: this.snapshots, addresses: this.addresses, scope: this.scope });
   }
 
-  capabilities(_paneId?: string): BackendCapabilities {
+  capabilities(paneId?: string): BackendCapabilities {
     return {
       closePane: true,
       processIdentity: { local: true, remote: false },
@@ -150,6 +150,8 @@ export class HerdrCoreClient implements PaneBackend {
       // `terminal.read` returns plain text without ANSI styling (#140), so herdr-core keeps its non-ANSI `agent.prompt` path.
       ansiScreenRead: false,
       nativeInterrupt: true,
+      // Local `herdr-core` persists OSC 7577 resume records to `terminals.json`; remote panes have no RPC resume channel.
+      liveSessionRef: paneId ? !isRemoteHcAddress(paneId) : true,
     };
   }
 
