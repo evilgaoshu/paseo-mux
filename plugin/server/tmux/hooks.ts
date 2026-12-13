@@ -15,7 +15,7 @@ import {
   writeHookSessionRecord,
 } from "../backend/hook-store.js";
 import type { AgentSessionInfo, IntegrationInfo } from "../backend/protocol.js";
-import { parseTmuxPaneId, sanitizePaneFilename } from "./ids.js";
+import { parseTmuxPaneId, sanitizePaneFilename, toTmuxPaneId } from "./ids.js";
 
 export { TMUX_HOOK_MARKER };
 
@@ -97,6 +97,7 @@ export async function readTmuxHookEvents(
     now: params.now,
     ttlMs: params.ttlMs,
     pruneStaleFiles: params.pruneStaleFiles,
+    paneId: toTmuxPaneId(parsedPane),
   });
 }
 

@@ -5,6 +5,7 @@ import {
   HookStatusResolutionTracker,
   isPreferHookStatusEnabled,
   listHookEventFilesBoundedDetailed,
+  observeHookStatusDecision,
   readLocalPaneHookStatusDetailed,
   UNKNOWN_HOOK_STATUS,
   type HookEventDirListing,
@@ -230,14 +231,36 @@ export class TmuxSnapshotStore {
     });
   }
 
-  private recordHookResolution(entry: EnrichedPane, hookOutcome?: HookStatusResolutionOutcome): void {
+  private recordHookResolution(
+    entry: EnrichedPane,
+    screenStatus: AgentStatus,
+    hookResult?: HookStatusReadResult,
+    hookOutcome?: HookStatusResolutionOutcome,
+  ): void {
     if (entry.detectedKind === null) return;
+    const context = {
+      paneId: entry.nsPaneId,
+      backend: "tmux" as const,
+      agent: entry.detectedKind,
+      fallbackSource: "screen" as const,
+    };
     if (remoteHostOf(entry.nsPaneId) !== null) {
       this.hookResolution.recordFallback("remotePane");
+      observeHookStatusDecision(
+        context,
+        { status: screenStatus, source: "fallback", fallbackReason: "remotePane" },
+        screenStatus,
+      );
     } else if (entry.preservedUnknown) {
       this.hookResolution.recordFallback("stalePane");
+      observeHookStatusDecision(
+        context,
+        { status: screenStatus, source: "fallback", fallbackReason: "stalePane" },
+        screenStatus,
+      );
     } else if (hookOutcome) {
       this.hookResolution.recordOutcome(hookOutcome);
+      observeHookStatusDecision(context, hookOutcome, screenStatus, hookResult?.hook);
     }
   }
 
@@ -267,9 +290,9 @@ export class TmuxSnapshotStore {
         preferHook && entry.detectedKind !== null && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null
           ? await this.readHookStatusForPane(entry)
           : undefined;
-      const { agent, hookOutcome } = this.buildPane(entry, hookResult);
+      const { agent, screenStatus, hookOutcome } = this.buildPane(entry, hookResult);
       if (preferHook) {
-        this.recordHookResolution(entry, hookOutcome);
+        this.recordHookResolution(entry, screenStatus, hookResult, hookOutcome);
       }
       if (agent && resolveTmuxAgent([agent], target)) return agent;
     }
@@ -302,9 +325,9 @@ export class TmuxSnapshotStore {
       remoteHostOf(enriched.nsPaneId) === null
         ? await this.readHookStatusForPane(enriched)
         : undefined;
-    const { agent, hookOutcome } = this.buildPane(enriched, hookResult);
+    const { agent, screenStatus, hookOutcome } = this.buildPane(enriched, hookResult);
     if (preferHook) {
-      this.recordHookResolution(enriched, hookOutcome);
+      this.recordHookResolution(enriched, screenStatus, hookResult, hookOutcome);
     }
     return agent;
   }
@@ -517,7 +540,7 @@ export class TmuxSnapshotStore {
       const hookResult = preferHook ? hookResultByPaneId.get(entry.nsPaneId) : undefined;
       const { pane, agent, screenStatus, hookOutcome } = this.buildPane(entry, hookResult);
       if (preferHook) {
-        this.recordHookResolution(entry, hookOutcome);
+        this.recordHookResolution(entry, screenStatus, hookResult, hookOutcome);
       }
       panes.push(pane);
       if (agent) {

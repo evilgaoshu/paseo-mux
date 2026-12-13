@@ -4,6 +4,7 @@ import { remoteHostOf } from "../../shared/remote.js";
 import {
   HookStatusResolutionTracker,
   listHookEventFilesBoundedDetailed,
+  observeHookStatusDecision,
   readLocalPaneHookStatusDetailed,
   resolveHookFirstStatusWithOutcome,
   type HookEventDirListing,
@@ -544,10 +545,26 @@ export class HerdrCoreSnapshots {
 
     const preferHook = this.config.preferHookStatus();
     if (preferHook && agentKind !== null) {
+      const hookDecisionCtx = {
+        paneId,
+        backend: "herdr-core" as const,
+        agent: agentKind,
+        fallbackSource: "osc" as const,
+      };
       if (isRemote || remoteHostOf(paneId) !== null) {
         this.hookResolution.recordFallback("remotePane");
+        observeHookStatusDecision(
+          hookDecisionCtx,
+          { status: fallbackStatus, source: "fallback", fallbackReason: "remotePane" },
+          fallbackStatus,
+        );
       } else if (proc.foreground_unknown) {
         this.hookResolution.recordFallback("foregroundUnknown");
+        observeHookStatusDecision(
+          hookDecisionCtx,
+          { status: fallbackStatus, source: "fallback", fallbackReason: "foregroundUnknown" },
+          fallbackStatus,
+        );
         const floored = this.addresses.syncFallbackStatus(term.address, fallbackStatus, turn);
         if (floored) {
           stateChangeSeq = floored.stateChangeSeq;
@@ -570,6 +587,7 @@ export class HerdrCoreSnapshots {
         });
         const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult);
         this.hookResolution.recordOutcome(outcome);
+        observeHookStatusDecision(hookDecisionCtx, outcome, fallbackStatus, hookResult.hook);
         status = outcome.status;
         const tracked = this.addresses.observeStatus(term.address, status, turn, { fallbackStatus });
         stateChangeSeq = tracked.stateChangeSeq;

@@ -1,11 +1,14 @@
 import type { HookStatusComparison } from "../../shared/rpc.js";
 import type { HookDerivedStatus } from "../backend/hook-events.js";
 import type { AgentStatus } from "../backend/protocol.js";
+import { createLogger, type Logger } from "../log.js";
+import { observability } from "../observability.js";
 
 /** Minimum consecutive polls with the same mismatch category before counting a sustained divergence. */
 export const DEFAULT_MIN_SUSTAINED_POLLS = 2;
 /** Minimum elapsed wall-clock ms across the streak before counting a sustained divergence (avoids back-to-back burst noise). */
 export const DEFAULT_MIN_SUSTAINED_MS = 1500;
+const SHADOW_LOG_RATE_WINDOW_MS = 60_000;
 
 type DisagreementCategory =
   | "hookBlockedScreenIdle"
@@ -66,6 +69,8 @@ export class TmuxHookShadowTracker {
   private readonly minSustainedPolls: number;
   private readonly minSustainedMs: number;
   private readonly pendingByPane = new Map<string, PendingDivergence>();
+  private readonly log: Logger;
+  private currentNowMs = Date.now();
 
   private totalObservations = 0;
   private agreements = 0;
@@ -84,9 +89,11 @@ export class TmuxHookShadowTracker {
   constructor(options: TmuxHookShadowTrackerOptions = {}) {
     this.minSustainedPolls = Math.max(1, options.minSustainedPolls ?? DEFAULT_MIN_SUSTAINED_POLLS);
     this.minSustainedMs = Math.max(0, options.minSustainedMs ?? DEFAULT_MIN_SUSTAINED_MS);
+    this.log = createLogger("hook-status", { now: () => this.currentNowMs });
   }
 
   observe(paneId: string, screenStatus: AgentStatus, hook: HookDerivedStatus, nowMs: number): void {
+    this.currentNowMs = nowMs;
     this.totalObservations += 1;
 
     if (!hook.hasData || hook.status === "unknown") {
@@ -114,6 +121,11 @@ export class TmuxHookShadowTracker {
     } else {
       if (prev && !prev.sustained) {
         this.transientSkew += 1;
+        this.log.debug(
+          "shadow_transient_skew",
+          { paneId, category: prev.kindKey, streakPolls: prev.count },
+          { key: `skew:${paneId}:${prev.kindKey}`, windowMs: SHADOW_LOG_RATE_WINDOW_MS, maxInWindow: 2 },
+        );
       }
       streak = { kindKey, firstSeenAt: nowMs, count: 1, sustained: false };
       this.pendingByPane.set(paneId, streak);
@@ -122,10 +134,31 @@ export class TmuxHookShadowTracker {
     const elapsedMs = Math.max(0, nowMs - streak.firstSeenAt);
     if (streak.count >= this.minSustainedPolls && elapsedMs >= this.minSustainedMs) {
       streak.sustained = true;
+      observability.recordHookSustainedDisagreement(divergence.key);
       if (divergence.group === "known") {
         this.postApprovalRunning += 1;
       } else {
         this.disagreements[divergence.key] += 1;
+      }
+      const fields = {
+        paneId,
+        group: divergence.group,
+        category: divergence.key,
+        hookStatus: hook.status,
+        fallbackStatus: screenStatus,
+        eventKind: hook.latestEvent ?? "none",
+        streakPolls: streak.count,
+        elapsedMs,
+      };
+      const rateLimit = {
+        key: `shadow:${paneId}:${divergence.key}`,
+        windowMs: SHADOW_LOG_RATE_WINDOW_MS,
+        maxInWindow: 1,
+      };
+      if (divergence.group === "known") {
+        this.log.info("shadow_sustained_disagreement", fields, rateLimit);
+      } else {
+        this.log.warn("shadow_sustained_disagreement", fields, rateLimit);
       }
     }
   }
@@ -135,6 +168,11 @@ export class TmuxHookShadowTracker {
     if (!prev) return;
     if (countTransient && !prev.sustained) {
       this.transientSkew += 1;
+      this.log.debug(
+        "shadow_transient_skew",
+        { paneId, category: prev.kindKey, streakPolls: prev.count },
+        { key: `skew:${paneId}:${prev.kindKey}`, windowMs: SHADOW_LOG_RATE_WINDOW_MS, maxInWindow: 2 },
+      );
     }
     this.pendingByPane.delete(paneId);
   }

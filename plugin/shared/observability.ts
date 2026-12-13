@@ -131,6 +131,15 @@ export const approvalStatsSchema = z.object({
 });
 export type ApprovalStats = z.infer<typeof approvalStatsSchema>;
 
+export const hookStatusStatsSchema = z.object({
+  applied: nonNegInt(),
+  fallbacks: nonNegInt(),
+  fallbacksByReason: z.record(z.string(), nonNegInt()).optional(),
+  validationRejections: z.record(z.string(), nonNegInt()).optional(),
+  sustainedDisagreements: z.record(z.string(), nonNegInt()).optional(),
+});
+export type HookStatusStats = z.infer<typeof hookStatusStatsSchema>;
+
 export const observabilityDiagnosticsSchema = z.object({
   delivery: deliveryStatsSchema.optional(),
   sessions: sessionStatsSchema.optional(),
@@ -139,6 +148,7 @@ export const observabilityDiagnosticsSchema = z.object({
   transcript: transcriptStatsSchema.optional(),
   unseen: unseenStatsSchema.optional(),
   approvals: approvalStatsSchema.optional(),
+  hookStatus: hookStatusStatsSchema.optional(),
 });
 export type ObservabilityDiagnostics = z.infer<typeof observabilityDiagnosticsSchema>;
 

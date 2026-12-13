@@ -128,6 +128,13 @@ describe("observability privacy guarantees (#304)", () => {
     store.recordApprovalScreenRefusal("unsafe_selection");
     store.recordApprovalHookFallback(SENTINELS.toolInput);
     store.recordApprovalHookFallback("no_active_viewer");
+    store.recordHookStatusApplied();
+    store.recordHookStatusFallback(SENTINELS.prompt);
+    store.recordHookStatusFallback("sessionMismatch");
+    store.recordHookValidationRejection(SENTINELS.toolInput);
+    store.recordHookValidationRejection("session_mismatch");
+    store.recordHookSustainedDisagreement(SENTINELS.screen);
+    store.recordHookSustainedDisagreement("hookWorkingScreenIdle");
 
     const snap = store.snapshot();
     expect(snap).toBeDefined();
@@ -139,6 +146,13 @@ describe("observability privacy guarantees (#304)", () => {
     expect(snap?.approvals?.degradedByReason).toEqual({ screen_cutoff: 1 });
     expect(snap?.approvals?.screenRefusals).toEqual({ total: 2, byCode: { unsafe_selection: 1 } });
     expect(snap?.approvals?.hookFallbacks).toEqual({ total: 2, byReason: { no_active_viewer: 1 } });
+    expect(snap?.hookStatus).toEqual({
+      applied: 1,
+      fallbacks: 2,
+      fallbacksByReason: { sessionMismatch: 1 },
+      validationRejections: { session_mismatch: 1 },
+      sustainedDisagreements: { hookWorkingScreenIdle: 1 },
+    });
     expect(snap?.sessions?.freezes).toBe(2);
     expect(snap?.sessions?.recentFreezes?.[0]).toMatchObject({
       paneId: "unknown",
@@ -241,6 +255,23 @@ describe("observability privacy guarantees (#304)", () => {
           hookConfirmations: { confirmed: 1, unconfirmed: 0, contradicted: 0, leakedCmd: SENTINELS.command },
           leakedToolInput: SENTINELS.toolInput,
         },
+        hookStatus: {
+          applied: 3,
+          fallbacks: 2,
+          fallbacksByReason: {
+            expired: 1,
+            [SENTINELS.prompt]: 7,
+          },
+          validationRejections: {
+            parse_error: 2,
+            [SENTINELS.toolInput]: 9,
+          },
+          sustainedDisagreements: {
+            hookBlockedScreenIdle: 1,
+            [SENTINELS.screen]: 4,
+          },
+          leakedToolInput: SENTINELS.toolInput,
+        },
       },
       hookStatusResolution: {
         total: 999,
@@ -319,6 +350,13 @@ describe("observability privacy guarantees (#304)", () => {
       hookDecisions: { allow: 1, deny: 1, uncertain: 0 },
       hookFallbacks: { total: 2, byReason: { no_active_viewer: 1 } },
       hookConfirmations: { confirmed: 1, unconfirmed: 0, contradicted: 0 },
+    });
+    expect(out.observability?.hookStatus).toEqual({
+      applied: 3,
+      fallbacks: 2,
+      fallbacksByReason: { expired: 1 },
+      validationRejections: { parse_error: 2 },
+      sustainedDisagreements: { hookBlockedScreenIdle: 1 },
     });
   });
 
