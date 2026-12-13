@@ -6,17 +6,15 @@ import {
   type ParsedJsonlSnapshot,
 } from "../jsonl-tail.js";
 import type { NativeTurnEnd, QuotaSnapshot, QuotaWindow, TranscriptUsage } from "../types.js";
+import { extractCodexUserMessageText } from "./message-text.js";
 import {
   codexTimelineSnapshot,
   createCodexTimelineState,
-  extractCodexErrorMessage,
-  extractCodexUserMessageText,
   foldCodexTimeline,
-  mapCodexRecordsToProviderItems,
-  nonEmptyString,
-  record,
   type CodexTimelineState,
-} from "./to-provider-items.js";
+} from "./timeline-fold.js";
+import { mapCodexRecordsToProviderItems } from "./to-provider-items.js";
+import { extractCodexErrorMessage, nonEmptyString, record } from "./values.js";
 
 function nonNegInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;

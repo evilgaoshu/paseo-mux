@@ -9,7 +9,6 @@
     "client/ui/remote-hosts.ts": 1065,
     "client/view.ts": 1152,
     "server/backend/composite.ts": 952,
-    "server/harness/codex/to-provider-items.ts": 1069,
     "server/harness/pi/adapter.ts": 1173,
     "server/provider.ts": 922,
     "server/rex/parse.ts": 980,
