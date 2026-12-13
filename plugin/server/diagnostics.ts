@@ -9,6 +9,7 @@ import {
   type CliVersions,
   type CompanionStatus,
   type Diagnostics,
+  type HookStatusComparison,
   type InputMode,
   type PaseoUsageGuard,
   type SessionHookStatus,
@@ -35,6 +36,8 @@ export interface DiagnosticsInput {
   cliVersions?: CliVersions;
   /** Verified CLI baselines declared by registered adapters, keyed by adapter id. */
   agentBaselines?: Readonly<Record<string, string>>;
+  /** Optional tmux-only hook-vs-screen shadow comparison counters (strictly allowlisted integers). */
+  hookStatusComparison?: HookStatusComparison | null;
   agents: readonly {
     paneId: string;
     inputReady: boolean | null;
@@ -243,6 +246,45 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
       : {}),
     ...(input.agentBaselines ? { agentBaselines: input.agentBaselines } : {}),
   });
+  const safeNonNegInt = (value: unknown): number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const hookStatusComparison: HookStatusComparison | undefined = (() => {
+    const raw = input.hookStatusComparison;
+    if (!raw || typeof raw !== "object") return undefined;
+    const rawKnown = raw.knownDivergences && typeof raw.knownDivergences === "object" ? raw.knownDivergences : undefined;
+    const rawDis = raw.disagreements && typeof raw.disagreements === "object" ? raw.disagreements : undefined;
+    const hookBlockedScreenIdle = safeNonNegInt(rawDis?.hookBlockedScreenIdle);
+    const hookWorkingScreenIdle = safeNonNegInt(rawDis?.hookWorkingScreenIdle);
+    const hookWorkingScreenBlocked = safeNonNegInt(rawDis?.hookWorkingScreenBlocked);
+    const hookIdleScreenWorking = safeNonNegInt(rawDis?.hookIdleScreenWorking);
+    const hookIdleScreenBlocked = safeNonNegInt(rawDis?.hookIdleScreenBlocked);
+    const other = safeNonNegInt(rawDis?.other);
+    const categorySum =
+      hookBlockedScreenIdle +
+      hookWorkingScreenIdle +
+      hookWorkingScreenBlocked +
+      hookIdleScreenWorking +
+      hookIdleScreenBlocked +
+      other;
+    const rawTotal = safeNonNegInt(rawDis?.total);
+    return {
+      agreements: safeNonNegInt(raw.agreements),
+      noData: safeNonNegInt(raw.noData),
+      transientSkew: safeNonNegInt(raw.transientSkew),
+      knownDivergences: {
+        postApprovalRunning: safeNonNegInt(rawKnown?.postApprovalRunning),
+      },
+      disagreements: {
+        total: Math.max(rawTotal, categorySum),
+        hookBlockedScreenIdle,
+        hookWorkingScreenIdle,
+        hookWorkingScreenBlocked,
+        hookIdleScreenWorking,
+        hookIdleScreenBlocked,
+        other,
+      },
+    };
+  })();
   return diagnosticsSchema.parse({
     pluginVersion: input.pluginVersion,
     ...(nodeVersion !== undefined ? { nodeVersion } : {}),
@@ -260,6 +302,7 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
     ...(backends ? { backends } : {}),
     ...(cliVersions ? { cliVersions } : {}),
     ...(compatWarnings.length > 0 ? { compatWarnings } : {}),
+    ...(hookStatusComparison ? { hookStatusComparison } : {}),
     agents,
     counts: {
       agents: agents.length,

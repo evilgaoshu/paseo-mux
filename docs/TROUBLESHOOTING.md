@@ -78,7 +78,7 @@ Approval cards label the exact scope of Allow: **`Allow once`** (one-time confir
 > Optional tmux session hook for "claude" is not installed …
 > Optional tmux session hook for "claude" could not be checked
 
-Hooks are optional; without them Mux matches transcripts by process and folder (when multiple agents share one folder, the hook lets Mux match each pane to the right transcript). Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it also updates outdated hooks), then restart the agent. If Diagnostics or provider status reports **Couldn't check**, verify read permissions on the agent's config directory and hook script.
+Hooks are optional; without them Mux matches transcripts by process and folder (when multiple agents share one folder, the hook lets Mux match each pane to the right transcript). Older Claude Code hook installs that predate PID ancestry or lifecycle event recording report as **outdated**. Run `node plugin/scripts/install-tmux-hooks.mjs --optional` (it upgrades outdated hooks while preserving your existing hooks, and gates newer events like `Interrupt` on `claude --version >= 2.1.335` so Claude never pauses on a Settings Warning menu), then restart the agent. If Diagnostics or provider status reports **Couldn't check**, verify read permissions on the agent's config directory and hook script. See [Session hooks (optional)](USAGE.md#session-hooks-optional) for what data is stored locally, TTL retention, and how to delete it.
 
 ## Codex replies are hidden in this chat
 
@@ -211,7 +211,7 @@ Then `/reload` or restart Pi. Agents keep running; they only lose the Paseo side
 
 Open an issue at <https://github.com/evilgaoshu/paseo-mux/issues> with:
 
-1. **Settings → Plugins → Mux → Diagnostics → Run check** (to inspect Environment, Terminal backends, Agents, and Configuration directly) and **Copy diagnostics** (to attach the redacted JSON report). It holds plugin/Node/CLI versions, backend health reasons, companion and optional session hook states, Paseo usage-guard status, and per-agent input readiness. It never includes prompts, titles, folders or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
+1. **Settings → Plugins → Mux → Diagnostics → Run check** (to inspect Environment, Terminal backends, Agents, and Configuration directly) and **Copy diagnostics** (to attach the redacted JSON report). It holds plugin/Node/CLI versions, backend health reasons, companion and optional session hook states, Paseo usage-guard status, per-agent input readiness, and (when tmux hook shadow comparison has samples) aggregate integer-only hook-vs-screen agreement/disagreement counts. It never includes prompts, titles, folders, commands, session IDs or transcript text, but error text and paths outside your home directory are shown as they are, so read it before posting.
 2. What you did, what you expected, and the exact message.
 3. `paseo plugin logs paseo-mux` and the relevant part of `$PASEO_HOME/daemon.log`.
 4. Paseo, backend and agent versions, and your **Backend mode**.

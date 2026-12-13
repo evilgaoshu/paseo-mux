@@ -1,7 +1,7 @@
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
-import type { BlockingSubprocess, CliVersions, CompanionStatus, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BlockingSubprocess, CliVersions, CompanionStatus, HookStatusComparison, PaseoUsageGuard } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
@@ -95,6 +95,8 @@ export interface ManagementDeps {
   readBlockingSubprocess?(rootPid: number): Promise<BlockingSubprocess | null>;
   /** Optional override for reading a local OS process instance ID (`pid@start`). */
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
+  /** Optional reader for tmux hook-vs-screen shadow comparison counters surfaced in `mux.diagnostics`. */
+  readHookStatusComparison?(): HookStatusComparison | null;
   /**
    * How often a server-side loop samples the backend to stamp status changes (ms). Absent = no loop, so no agent has a
    * state-change time. The loop starts lazily on overview calls, stops after `statePollLeaseMs` without overview traffic,

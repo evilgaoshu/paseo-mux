@@ -2,6 +2,10 @@ export declare const STATE_DIR_NAME: string;
 export declare const FINISHED_UNSEEN_STATE_FILE: string;
 export declare const HOOK_SCRIPT_NAME: string;
 export declare const CLAUDE_STATUSLINE_SCRIPT_NAME: string;
+export declare const TMUX_EVENTS_SUBDIR: string;
+export declare const HC_EVENTS_SUBDIR: string;
+export declare const REX_EVENTS_SUBDIR: string;
+export declare const CLAUDE_HOOK_EVENT_KEYS: readonly string[];
 export declare const LEGACY_HOOKS_ENTRY: string;
 export declare const KNOWN_STATE_FILES: readonly string[];
 
@@ -52,7 +56,7 @@ export declare function isManagedClaudeStatusLine(statusLine: unknown, expectedS
 export declare function removeClaudeLikeHookConfig(
   configPath: string,
   hookCommand: string,
-  eventKey: string,
+  eventKeys: string | readonly string[],
   options?: ConfigCleanupOptions,
 ): ConfigCleanupStatus;
 export declare function removeAgyHookConfig(configPath: string, options?: ConfigCleanupOptions): ConfigCleanupStatus;

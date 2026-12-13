@@ -1,4 +1,5 @@
 import {
+  HOOK_EVENTS_MARKER,
   HOOK_PID_ANCESTRY_MARKER,
   HOOK_SCRIPT_NAME,
   PI_HOOK_EXT_NAME,
@@ -224,17 +225,23 @@ function isMissingPathError(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-/** Our hook at `path`: missing, current, an older install without `ancestors`, or `unknown` on non-ENOENT fs errors. */
+/**
+ * Our hook at `path`: missing, current, an older install lacking required markers (`ancestors`, or Claude lifecycle
+ * events), or `unknown` on non-ENOENT fs errors.
+ */
 async function hookFileState(
   path: string,
   fsDeps: Pick<Required<HookStoreFsDeps>, "lstat" | "readFile">,
+  requireEventsMarker = false,
 ): Promise<IntegrationInfo["state"]> {
   try {
     const st = await fsDeps.lstat(path);
     if (!st.isFile() || st.size > MAX_HOOK_FILE_BYTES) return "not_installed";
     const text = await fsDeps.readFile(path, "utf8");
     if (!text.includes(TMUX_HOOK_MARKER)) return "not_installed";
-    return text.includes(HOOK_PID_ANCESTRY_MARKER) ? "current" : "outdated";
+    if (!text.includes(HOOK_PID_ANCESTRY_MARKER)) return "outdated";
+    if (requireEventsMarker && !text.includes(HOOK_EVENTS_MARKER)) return "outdated";
+    return "current";
   } catch (error) {
     return isMissingPathError(error) ? "not_installed" : "unknown";
   }
@@ -280,6 +287,7 @@ export async function listHookIntegrations(
       command: "claude",
       dir: claudeDir,
       hookFile: join(claudeDir, "hooks", HOOK_SCRIPT_NAME),
+      requireEventsMarker: true,
     },
     {
       target: "codex",
@@ -312,7 +320,10 @@ export async function listHookIntegrations(
 
   const results: IntegrationInfo[] = [];
   for (const spec of specs) {
-    const [dir, fileState] = await Promise.all([dirState(spec.dir, fsDeps.stat), hookFileState(spec.hookFile, fsDeps)]);
+    const [dir, fileState] = await Promise.all([
+      dirState(spec.dir, fsDeps.stat),
+      hookFileState(spec.hookFile, fsDeps, Boolean(spec.requireEventsMarker)),
+    ]);
     const available = dir !== "missing";
     const state: IntegrationInfo["state"] = dir === "unknown" ? "unknown" : fileState;
     results.push({

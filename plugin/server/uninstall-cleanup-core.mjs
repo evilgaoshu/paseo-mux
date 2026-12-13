@@ -16,6 +16,19 @@ export const STATE_DIR_NAME = "paseo-mux";
 export const FINISHED_UNSEEN_STATE_FILE = "finished-unseen.json";
 export const HOOK_SCRIPT_NAME = "paseo-mux-tmux-session.sh";
 export const CLAUDE_STATUSLINE_SCRIPT_NAME = "paseo-mux-claude-statusline.sh";
+export const TMUX_EVENTS_SUBDIR = "tmux-events";
+export const HC_EVENTS_SUBDIR = "hc-events";
+export const REX_EVENTS_SUBDIR = "rex-events";
+export const CLAUDE_HOOK_EVENT_KEYS = Object.freeze([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PermissionRequest",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "Stop",
+  "StopFailure",
+  "Interrupt",
+]);
 export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";
 
 export const KNOWN_STATE_FILES = Object.freeze(["claude-quota.json", "agy-quota.json", FINISHED_UNSEEN_STATE_FILE]);
@@ -61,6 +74,22 @@ const LEGACY_HOOK_STATE_PATTERNS = Object.freeze([
   ...TMUX_SESSION_PATTERNS,
   ...HC_SESSION_PATTERNS,
   ...REX_SESSION_PATTERNS,
+]);
+
+// Immutable per-event async hook files: `<prefix>-<tsMs>-(ev|perm)-<pid>-<hex8>.json` and `.ev-*.tmp`.
+const TMUX_EVENT_PATTERNS = Object.freeze([
+  /^pane-\d+-\d+-(?:ev|perm)-\d+-[0-9a-f]{8}\.json$/,
+  /^\.ev-[A-Za-z0-9._-]+\.tmp$/,
+]);
+
+const HC_EVENT_PATTERNS = Object.freeze([
+  /^addr-[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?-\d+-(?:ev|perm)-\d+-[0-9a-f]{8}\.json$/,
+  /^\.ev-[A-Za-z0-9._-]+\.tmp$/,
+]);
+
+const REX_EVENT_PATTERNS = Object.freeze([
+  /^block-[A-Za-z0-9][A-Za-z0-9._-]{0,127}-\d+-(?:ev|perm)-\d+-[0-9a-f]{8}\.json$/,
+  /^\.ev-[A-Za-z0-9._-]+\.tmp$/,
 ]);
 
 const ATTACHMENT_PATTERNS = Object.freeze([
@@ -502,42 +531,52 @@ function readRegularJsonConfig(configPath) {
 }
 
 /**
+ * Remove our managed hook command from one or more event keys in a Claude/Codex hooks JSON file.
+ * Preserves all foreign user hooks, unrelated settings, file permissions, and symlinks.
  * @param {string} configPath
  * @param {string} hookCommand
- * @param {string} eventKey
+ * @param {string | readonly string[]} eventKeys
  * @param {ConfigCleanupOptions} [options]
  * @returns {ConfigCleanupStatus}
  */
-export function removeClaudeLikeHookConfig(configPath, hookCommand, eventKey, options = {}) {
+export function removeClaudeLikeHookConfig(configPath, hookCommand, eventKeys, options = {}) {
   const dryRun = Boolean(options.dryRun);
   const removeIfEmpty = Boolean(options.removeIfEmpty);
   const read = readRegularJsonConfig(configPath);
   if (read.status !== "ok") return read.status === "skipped-symlink" ? "skipped-symlink" : "absent";
 
   const raw = read.data;
-  if (!isPlainObject(raw.hooks) || !Array.isArray(raw.hooks[eventKey])) return "unchanged";
+  if (!isPlainObject(raw.hooks)) return "unchanged";
 
-  const before = raw.hooks[eventKey];
+  const keys = typeof eventKeys === "string" ? [eventKeys] : eventKeys;
+  const nextHooks = { ...raw.hooks };
   let changed = false;
-  const after = [];
-  for (const entry of before) {
-    if (isPlainObject(entry) && Array.isArray(entry.hooks)) {
-      const filteredHooks = entry.hooks.filter(
-        (/** @type {unknown} */ hook) => !(isPlainObject(hook) && isManagedHookCommand(hook.command, hookCommand)),
-      );
-      if (filteredHooks.length !== entry.hooks.length) {
-        changed = true;
-        if (filteredHooks.length > 0) after.push({ ...entry, hooks: filteredHooks });
-        continue;
+
+  for (const eventKey of keys) {
+    if (!Array.isArray(nextHooks[eventKey])) continue;
+    const before = nextHooks[eventKey];
+    let keyChanged = false;
+    const after = [];
+    for (const entry of before) {
+      if (isPlainObject(entry) && Array.isArray(entry.hooks)) {
+        const filteredHooks = entry.hooks.filter(
+          (/** @type {unknown} */ hook) => !(isPlainObject(hook) && isManagedHookCommand(hook.command, hookCommand)),
+        );
+        if (filteredHooks.length !== entry.hooks.length) {
+          keyChanged = true;
+          if (filteredHooks.length > 0) after.push({ ...entry, hooks: filteredHooks });
+          continue;
+        }
       }
+      after.push(entry);
     }
-    after.push(entry);
+    if (keyChanged) {
+      changed = true;
+      if (after.length > 0) nextHooks[eventKey] = after;
+      else delete nextHooks[eventKey];
+    }
   }
   if (!changed) return "unchanged";
-
-  const nextHooks = { ...raw.hooks };
-  if (after.length > 0) nextHooks[eventKey] = after;
-  else delete nextHooks[eventKey];
 
   const next = { ...raw };
   if (Object.keys(nextHooks).length > 0) next.hooks = nextHooks;
@@ -766,6 +805,9 @@ export function cleanupStateDirs(options = {}) {
     addCandidate(path.join(stateBase, "hc-sessions"), HC_SESSION_PATTERNS);
     addCandidate(path.join(stateBase, "tmux-sessions"), TMUX_SESSION_PATTERNS);
     addCandidate(path.join(stateBase, "rex-sessions"), REX_SESSION_PATTERNS);
+    addCandidate(path.join(stateBase, HC_EVENTS_SUBDIR), HC_EVENT_PATTERNS);
+    addCandidate(path.join(stateBase, TMUX_EVENTS_SUBDIR), TMUX_EVENT_PATTERNS);
+    addCandidate(path.join(stateBase, REX_EVENTS_SUBDIR), REX_EVENT_PATTERNS);
     addCandidate(path.join(stateBase, "hooks"), LEGACY_HOOK_STATE_PATTERNS);
     if (scope === "all") {
       addCandidate(path.join(stateBase, "attachments"), ATTACHMENT_PATTERNS);
@@ -777,6 +819,9 @@ export function cleanupStateDirs(options = {}) {
     ["PASEO_MUX_HC_STATE_DIR", HC_SESSION_PATTERNS],
     ["PASEO_MUX_TMUX_STATE_DIR", TMUX_SESSION_PATTERNS],
     ["PASEO_MUX_REX_STATE_DIR", REX_SESSION_PATTERNS],
+    ["PASEO_MUX_HC_EVENTS_DIR", HC_EVENT_PATTERNS],
+    ["PASEO_MUX_TMUX_EVENTS_DIR", TMUX_EVENT_PATTERNS],
+    ["PASEO_MUX_REX_EVENTS_DIR", REX_EVENT_PATTERNS],
   ];
   for (const [key, patterns] of envOverrides) {
     const configured = env[key];

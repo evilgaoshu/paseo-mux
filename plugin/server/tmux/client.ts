@@ -42,8 +42,10 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
+import type { HookStatusComparison } from "../../shared/rpc.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import { TmuxStateTracker } from "./detect.js";
+import type { TmuxHookShadowTracker } from "./hook-shadow.js";
 import { listTmuxHookIntegrations, type TmuxHookStoreOptions } from "./hooks.js";
 import {
   isTmuxId,
@@ -100,6 +102,10 @@ export interface TmuxClientOptions {
   inspectProcess?: TmuxProcessInspector;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
+  /** Injectable local process start-time reader (ms since epoch) for tmux hook shadow validation. */
+  readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
+  /** Injectable shadow-mode hook status comparator (for tests). */
+  hookShadow?: TmuxHookShadowTracker;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
   processDeps?: Partial<ProcessInspectDeps>;
   /** Options for locating the tmux session hook state dir and agent config dirs. */
@@ -171,6 +177,8 @@ export class TmuxClient implements PaneBackend {
       scope: this.scope,
       ttlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS),
       now: options.now ?? Date.now,
+      readProcessStartTimeMs: options.readProcessStartTimeMs,
+      hookShadow: options.hookShadow,
     });
     this.processes = new TmuxPaneProcesses({
       execTmux: this.execTmux,
@@ -552,6 +560,11 @@ export class TmuxClient implements PaneBackend {
   /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
   snapshotState(options: RequestOptions = {}, fresh = false): Promise<TmuxObserverSnapshot> {
     return this.snapshots.snapshotState(options, fresh);
+  }
+
+  /** Privacy-safe tmux hook-vs-screen shadow comparison counters, or `null` before any observation. */
+  getHookStatusComparison(): HookStatusComparison | null {
+    return this.snapshots.getHookStatusComparison();
   }
 }
 

@@ -1,5 +1,6 @@
 import { CLAUDE_STATUSLINE_MARKER, CLAUDE_STATUSLINE_SCRIPT_NAME, HOOK_SCRIPT_NAME, PI_COMPANION_MARKER, PI_COMPANION_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
 import {
+  CLAUDE_HOOK_EVENT_KEYS,
   cleanupStateDirs,
   isManagedFile,
   isPlainObject,
@@ -104,7 +105,8 @@ export function cleanupHooksIfPluginRemoved(options: UninstallCheckOptions = {})
     const configCleanups: Array<() => string | null> = [
       () => {
         const cfg = path.join(claudeDir, "settings.json");
-        const hookRemoved = removeClaudeLikeHookConfig(cfg, claudeHook, "SessionStart", { removeIfEmpty: false }) === "removed";
+        const hookRemoved =
+          removeClaudeLikeHookConfig(cfg, claudeHook, CLAUDE_HOOK_EVENT_KEYS, { removeIfEmpty: false }) === "removed";
         const statusRemoved = removeClaudeStatusLineConfig(cfg, claudeStatusLineScript) === "removed";
         return hookRemoved || statusRemoved ? cfg : null;
       },

@@ -3,7 +3,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HOOK_PID_ANCESTRY_MARKER, HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
+import { HOOK_EVENTS_MARKER, HOOK_PID_ANCESTRY_MARKER, HOOK_SCRIPT_NAME, PI_HOOK_EXT_NAME, TMUX_HOOK_MARKER } from "../shared/persisted-names.js";
 import { BackendError } from "../server/backend/types.js";
 import { listHookIntegrations } from "../server/backend/hook-store.js";
 import { checkBackendStatus } from "../server/backend/status.js";
@@ -496,7 +496,7 @@ describe("hook-store inspection states", () => {
     await mkdir(join(home, ".claude", "hooks"), { recursive: true });
     await writeFile(
       join(home, ".claude", "hooks", HOOK_SCRIPT_NAME),
-      `#!/bin/sh\n# ${TMUX_HOOK_MARKER}\n# ${HOOK_PID_ANCESTRY_MARKER}\n`,
+      `#!/bin/sh\n# ${TMUX_HOOK_MARKER}\n# ${HOOK_PID_ANCESTRY_MARKER}\n# ${HOOK_EVENTS_MARKER}\n`,
     );
     // codex -> outdated (missing HOOK_PID_ANCESTRY_MARKER)
     await mkdir(join(home, ".codex", "hooks"), { recursive: true });
