@@ -7,7 +7,7 @@ import { BackendError, isAbortedOrRetiredError, type RequestOptions } from "../b
 import type { PaneListResult, TabCreatedResult, TabListResult, WorkspaceCreatedResult, WorkspaceListResult } from "../backend/protocol.js";
 import { rollupStatus } from "../backend/shell-quote.js";
 import { parseTmuxPaneId, parseTmuxTabId, parseTmuxWorkspaceId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
-import { isNoServerError, safeRawListSessions, safeRawListWindows, TMUX_FIELD_SEP, type TmuxExecFn } from "./exec.js";
+import { isNoServerError, safeRawListPanes, safeRawListSessions, safeRawListWindows, TMUX_FIELD_SEP, type TmuxExecFn } from "./exec.js";
 import type { TmuxPaneProcesses } from "./pane-process.js";
 import type { TmuxSnapshotStore } from "./snapshot.js";
 
@@ -319,7 +319,42 @@ export class TmuxLayout {
     }
   }
 
-  async listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+  async listPanes(options: RequestOptions = {}, fresh = false, paneId?: string): Promise<PaneListResult> {
+    if (paneId !== undefined) {
+      const rawPaneId = parseTmuxPaneId(paneId);
+      if (!rawPaneId) return { type: "pane_list", panes: [] };
+      const rawPanes = await safeRawListPanes(this.execTmux, options);
+      const raw = rawPanes.find((p) => p.id === rawPaneId);
+      if (!raw) return { type: "pane_list", panes: [] };
+      const nsPaneId = toTmuxPaneId(raw.id);
+      return {
+        type: "pane_list",
+        panes: [
+          {
+            pane_id: nsPaneId,
+            terminal_id: nsPaneId,
+            workspace_id: toTmuxWorkspaceId(raw.sessionId),
+            tab_id: toTmuxTabId(raw.windowId),
+            focused: raw.active,
+            cwd: raw.cwd,
+            foreground_cwd: raw.cwd,
+            restore_error: null,
+            label: raw.title || null,
+            agent: null,
+            title: raw.title || null,
+            terminal_title: raw.title || null,
+            terminal_title_stripped: raw.title || null,
+            display_agent: null,
+            agent_status: "unknown",
+            state_labels: {},
+            tokens: {},
+            agent_session: null,
+            scroll: null,
+            revision: 1,
+          },
+        ],
+      };
+    }
     const { panes } = await this.snapshots.snapshotState(options, fresh);
     return { type: "pane_list", panes };
   }

@@ -235,49 +235,80 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
     const { backendMode } = await deps.readSettings();
     const active = await ctx.backend.resolve(backendMode, { recheckUnavailable: true });
 
-    // Step 1: Always verify live `terminalId <-> paneId` mapping via uncached `pane.list({ fresh: true })`.
+    // Steps 1-3 (read-only live probes): run independent uncached lookups concurrently so multi-CLI backends
+    // (notably Rex) coalesce structural listings into a single round-trip instead of 3-4 sequential waterfalls.
+    // Results are still evaluated strictly in Step 1 -> Step 2 -> Step 3 order before any local OS probe or kill.
+    const paneListPromise = active.req("pane.list", {
+      fresh: true,
+      pane_id: paneId,
+      ...(targetBackend ? { backend: targetBackend } : {}),
+    });
+    const identityPromise = active.req("pane.process_identity", { pane_id: paneId });
+    const agentListPromise = expected
+      ? active.req("agent.list", { terminal_id: terminalId, pane_only: true })
+      : null;
+    const procInfoPromise = expected
+      ? active.req("pane.process_info", { pane_id: paneId })
+      : null;
+
+    const [paneListSettled, identitySettled, agentSettled, procSettled] = await Promise.allSettled([
+      paneListPromise,
+      identityPromise,
+      agentListPromise ?? Promise.resolve(null),
+      procInfoPromise ?? Promise.resolve(null),
+    ]);
+
+    // Step 1: Always verify live `terminalId <-> paneId` mapping via uncached `pane.list({ fresh: true, pane_id })`.
     let paneMappingVerified = false;
-    try {
-      const listed = PaneListResultSchema.parse(
-        await active.req("pane.list", { fresh: true, ...(targetBackend ? { backend: targetBackend } : {}) }),
-      );
-      const byPane = listed.panes.find((p) => p.pane_id === paneId);
-      const byTerm = listed.panes.find((p) => p.terminal_id === terminalId);
-      if (!byPane || byPane.terminal_id !== terminalId || (byTerm && byTerm.pane_id !== paneId)) {
-        ctx.notifyOverviewDirty();
-        return {
-          closed: false,
-          status: "changed" as const,
-          reason: "This pane no longer matches the selected terminal; nothing was closed.",
-          archived: [],
-          archiveFailures: [],
-        };
+    if (paneListSettled.status === "fulfilled") {
+      try {
+        const listed = PaneListResultSchema.parse(paneListSettled.value);
+        const byPane = listed.panes.find((p) => p.pane_id === paneId);
+        const byTerm = listed.panes.find((p) => p.terminal_id === terminalId);
+        if (!byPane || byPane.terminal_id !== terminalId || (byTerm && byTerm.pane_id !== paneId)) {
+          ctx.notifyOverviewDirty();
+          return {
+            closed: false,
+            status: "changed" as const,
+            reason: "This pane no longer matches the selected terminal; nothing was closed.",
+            archived: [],
+            archiveFailures: [],
+          };
+        }
+        paneMappingVerified = true;
+      } catch (error) {
+        if (!confirmUnverified) {
+          return {
+            closed: false,
+            status: "unverified" as const,
+            reason: `Could not verify live pane identity before closing (${errorMessage(error)}).`,
+            archived: [],
+            archiveFailures: [],
+          };
+        }
       }
-      paneMappingVerified = true;
-    } catch (error) {
-      if (!confirmUnverified) {
-        return {
-          closed: false,
-          status: "unverified" as const,
-          reason: `Could not verify live pane identity before closing (${errorMessage(error)}).`,
-          archived: [],
-          archiveFailures: [],
-        };
-      }
+    } else if (!confirmUnverified) {
+      return {
+        closed: false,
+        status: "unverified" as const,
+        reason: `Could not verify live pane identity before closing (${errorMessage(paneListSettled.reason)}).`,
+        archived: [],
+        archiveFailures: [],
+      };
     }
 
     // Step 2: Check remote host and read live process instance identity via `pane.process_identity` (never cached).
     let liveIdentity: PaneProcessIdentityResult | null = null;
     let liveIdentityError: string | null = null;
-    try {
-      const raw = await active.req("pane.process_identity", { pane_id: paneId });
-      const parsed = PaneProcessIdentityResultSchema.safeParse(raw);
+    if (identitySettled.status === "fulfilled") {
+      const parsed = PaneProcessIdentityResultSchema.safeParse(identitySettled.value);
       if (parsed.success) {
         liveIdentity = parsed.data;
       } else {
         liveIdentityError = "Invalid pane.process_identity response";
       }
-    } catch (error) {
+    } else {
+      const error = identitySettled.reason;
       if (error instanceof BackendError && error.code === "unknown_method") {
         liveIdentityError = error.message;
       } else if (expected) {
@@ -306,15 +337,21 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
     // Step 3: When `expected` identity was supplied, verify live agent, process, and shell identity.
     let verifiedPid: number | undefined;
     if (expected) {
-      const [agentResult, procResult] = await Promise.allSettled([
-        active.req("agent.list", { terminal_id: terminalId }).then((r) => AgentListResultSchema.parse(r).agents),
-        active.req("pane.process_info", { pane_id: paneId }).then((r) => PaneProcessInfoResultSchema.parse(r).process_info),
-      ]);
-      const agentListOk = agentResult.status === "fulfilled";
-      const liveAgents = agentListOk ? agentResult.value : [];
+      let agentListOk = false;
+      let liveAgents: AgentInfo[] = [];
+      let agentListError: string | null = null;
+      if (agentSettled.status === "fulfilled") {
+        try {
+          liveAgents = AgentListResultSchema.parse(agentSettled.value).agents;
+          agentListOk = true;
+        } catch (error) {
+          agentListError = errorMessage(error);
+        }
+      } else {
+        agentListError = errorMessage(agentSettled.reason);
+      }
       const liveAgent =
         liveAgents.find((a) => a.pane_id === paneId || a.terminal_id === terminalId) ?? null;
-      const agentListError = agentResult.status === "rejected" ? errorMessage(agentResult.reason) : null;
 
       if (liveAgent && (liveAgent.pane_id !== paneId || liveAgent.terminal_id !== terminalId)) {
         ctx.notifyOverviewDirty();
@@ -342,14 +379,24 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
         };
       }
 
-      const rawProc = procResult.status === "fulfilled" ? procResult.value : null;
+      let rawProc: ReturnType<typeof PaneProcessInfoResultSchema.parse>["process_info"] | null = null;
+      let procParseError: string | null = null;
+      if (procSettled.status === "fulfilled") {
+        try {
+          rawProc = PaneProcessInfoResultSchema.parse(procSettled.value).process_info;
+        } catch (error) {
+          procParseError = errorMessage(error);
+        }
+      }
       const liveProcess = rawProc && rawProc.pane_id === paneId ? rawProc : null;
       const liveProcessError =
-        procResult.status === "rejected"
-          ? errorMessage(procResult.reason)
-          : rawProc && rawProc.pane_id !== paneId
-            ? `Pane process info resolved to a different pane (${rawProc.pane_id})`
-            : null;
+        procSettled.status === "rejected"
+          ? errorMessage(procSettled.reason)
+          : procParseError
+            ? procParseError
+            : rawProc && rawProc.pane_id !== paneId
+              ? `Pane process info resolved to a different pane (${rawProc.pane_id})`
+              : null;
 
       let liveShellInstanceId: string | null = null;
       const liveShellPid =

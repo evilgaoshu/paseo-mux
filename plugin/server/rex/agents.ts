@@ -216,14 +216,14 @@ export class RexAgents {
     ) {
       throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
     }
-    const block = await this.inspector.resolveBlockTarget(paneId, options, Boolean(options.expectedPid));
+    const block = await this.inspector.resolveBlockTarget(paneId, options, false);
     if (options.expectedPid !== undefined) {
       const nsPaneId = toRexPaneId(block.id, block.host);
-      const live = await this.inspector.inspectLiveForeground(block, options);
-      if (live.proc.foreground_unknown) {
+      const proc = await this.inspector.inspectLiveForegroundProcess(block, options);
+      if (proc.foreground_unknown) {
         throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`);
       }
-      if (live.proc.foreground_process_group_id !== options.expectedPid) {
+      if (proc.foreground_process_group_id !== options.expectedPid) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");
       }
     }
@@ -533,10 +533,10 @@ export class RexAgents {
    * the overview cache. A remote host that cannot be reached throws instead of yielding an empty list: an outage must
    * surface as a disconnect, never as "agent unavailable".
    */
-  async agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
+  async agentList(options: RequestOptions = {}, terminalId?: string, paneOnly = false): Promise<AgentListResult> {
     const target = terminalId ? parseRexPaneTarget(terminalId) : null;
     if (target) {
-      return { type: "agent_list", agents: await this.liveAgentsFor(target, options) };
+      return { type: "agent_list", agents: await this.liveAgentsFor(target, options, paneOnly) };
     }
     const { agents } = await this.snapshots.snapshotState(options);
     return { type: "agent_list", agents };
@@ -544,9 +544,13 @@ export class RexAgents {
 
   /**
    * Live agents for a validation or prompt check: the target block alone when it still holds an agent, otherwise the
-   * whole host (so a moved or restarted agent can be recovered by its native ref). Never served from the cache.
+   * whole host (so a moved or restarted agent can be recovered by its native ref) unless `paneOnly` is set. Never served from the cache.
    */
-  private async liveAgentsFor(target: { id: string; host: string | null }, options: RequestOptions): Promise<AgentInfo[]> {
+  private async liveAgentsFor(
+    target: { id: string; host: string | null },
+    options: RequestOptions,
+    paneOnly = false,
+  ): Promise<AgentInfo[]> {
     const strict = { throwOnRemoteError: true, live: true };
     const blocks = await this.snapshots.rawListBlocksFor(target.host, options, strict);
     const block = blocks.find((b) => b.id === target.id);
@@ -560,6 +564,7 @@ export class RexAgents {
         );
       }
     }
+    if (paneOnly) return [];
     return (await this.snapshots.fetchHostSnapshot(target.host, options, strict)).agents;
   }
 

@@ -293,8 +293,8 @@ export class HerdrCoreClient implements PaneBackend {
     return this.snapshots.listTabs(options);
   }
 
-  listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
-    return this.snapshots.listPanes(options, fresh);
+  listPanes(options: RequestOptions = {}, fresh = false, paneId?: string): Promise<PaneListResult> {
+    return this.snapshots.listPanes(options, fresh, paneId);
   }
 
   /**
@@ -362,8 +362,8 @@ export class HerdrCoreClient implements PaneBackend {
     return this.agents.sendText(paneId, text, options, bracketed);
   }
 
-  agentList(options: RequestOptions = {}, terminalId?: string): Promise<AgentListResult> {
-    return this.agents.agentList(options, terminalId);
+  agentList(options: RequestOptions = {}, terminalId?: string, paneOnly = false): Promise<AgentListResult> {
+    return this.agents.agentList(options, terminalId, paneOnly);
   }
 
   agentGet(target: string, options: RequestOptions = {}): Promise<AgentInfoResult> {

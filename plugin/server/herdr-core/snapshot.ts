@@ -269,7 +269,61 @@ export class HerdrCoreSnapshots {
     return { type: "tab_list", tabs };
   }
 
-  async listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+  async listPanes(options: RequestOptions = {}, fresh = false, paneId?: string): Promise<PaneListResult> {
+    if (paneId !== undefined) {
+      const addr = parseHcPaneId(paneId);
+      if (!addr) return { type: "pane_list", panes: [] };
+      let term: HcTerminal | null;
+      try {
+        term = (await this.rpc.rpcCall(
+          "terminal.get",
+          { terminal: addr },
+          DEFAULT_REQUEST_TIMEOUT_MS,
+          options.signal,
+        )) as HcTerminal | null;
+      } catch (err) {
+        if (err instanceof BackendError && (err.code === "agent_not_found" || err.code === "pane_not_found")) {
+          return { type: "pane_list", panes: [] };
+        }
+        throw err;
+      }
+      if (!term || typeof term !== "object" || typeof term.address !== "string" || !term.address || term.state === "finished") {
+        return { type: "pane_list", panes: [] };
+      }
+      const nsPaneId = toHcPaneId(term.address);
+      const machine = hcMachineOfAddress(term.address);
+      const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
+      const tabRawId = term.labels?.["herdr.tab"]?.trim() || DEFAULT_TAB_ID;
+      const cwd = term.cwd ?? null;
+      const fgCwd = term.foreground?.cwd ?? cwd;
+      return {
+        type: "pane_list",
+        panes: [
+          {
+            pane_id: nsPaneId,
+            terminal_id: nsPaneId,
+            workspace_id: toHcWorkspaceId(spaceId, machine),
+            tab_id: toHcTabId(spaceId, tabRawId, machine),
+            focused: false,
+            cwd,
+            foreground_cwd: fgCwd,
+            restore_error: null,
+            label: term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null,
+            agent: null,
+            title: term.title ?? null,
+            terminal_title: term.title ?? null,
+            terminal_title_stripped: term.title ?? null,
+            display_agent: null,
+            agent_status: "unknown",
+            state_labels: {},
+            tokens: {},
+            agent_session: null,
+            scroll: null,
+            revision: typeof term.turn === "number" ? term.turn : 0,
+          },
+        ],
+      };
+    }
     const { panes } = await this.buildSnapshot(options, fresh);
     return { type: "pane_list", panes };
   }

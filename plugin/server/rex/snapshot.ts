@@ -7,13 +7,14 @@ import type {
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
-import { toRexPaneId } from "./ids.js";
+import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import type { RexIncrementalEventResult, RexObserverSnapshot } from "./observer.js";
 import { MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
 import {
   emptyHostSnapshot,
   type HostSnapshot,
   parseRexHostsJson,
+  rexBlockLabelName,
   type RawRexBlock,
   type RawRexSession,
   type RawRexWindow,
@@ -84,6 +85,10 @@ export class RexHostSnapshots {
   private readonly hosts = new Map<string, SnapshotCache<HostSnapshot>>();
   /** Latest full/incrementally-maintained snapshot per host (`""` = local), retained even when TTL caching is 0. */
   private readonly observedState = new Map<string, HostSnapshot>();
+  /** In-flight single-flight coalescing for concurrent `rawListBlocksFor` calls on the same host & generation. */
+  private readonly blockListInFlight = new Map<string, { generation: number; promise: Promise<RawRexBlock[]> }>();
+  /** Recently resolved `RawRexBlock` targets keyed by namespaced `pane_id` (bounded by host TTL, cleared on structural writes). */
+  private readonly knownBlocks = new Map<string, { hostKey: string; block: RawRexBlock; at: number }>();
   readonly remoteFailureCount = new Map<string, number>();
   cachedRemoteHosts: { hosts: string[]; fetchedAt: number } | null = null;
   remoteHostsInFlight: Promise<string[]> | null = null;
@@ -208,8 +213,14 @@ export class RexHostSnapshots {
     // Callers arriving after a write must not join a fetch that started before it.
     const key = host ?? "";
     this.hostCache(key).invalidate();
+    for (const k of this.blockListInFlight.keys()) {
+      if (k.startsWith(`${key}:`)) this.blockListInFlight.delete(k);
+    }
     if (options.structural) {
       this.observedState.delete(key);
+      for (const [paneId, entry] of this.knownBlocks) {
+        if (entry.hostKey === key) this.knownBlocks.delete(paneId);
+      }
     }
     if (host) this.remoteFailureCount.delete(host);
   }
@@ -227,6 +238,13 @@ export class RexHostSnapshots {
     }
     for (const key of this.remoteFailureCount.keys()) {
       if (key && !liveHosts.has(key)) this.remoteFailureCount.delete(key);
+    }
+    for (const key of this.blockListInFlight.keys()) {
+      const hostKey = key.slice(0, key.lastIndexOf(":"));
+      if (hostKey && !liveHosts.has(hostKey)) this.blockListInFlight.delete(key);
+    }
+    for (const [paneId, entry] of this.knownBlocks) {
+      if (entry.hostKey && !liveHosts.has(entry.hostKey)) this.knownBlocks.delete(paneId);
     }
     this.blocks.pruneRemovedHosts(liveHosts);
   }
@@ -247,9 +265,37 @@ export class RexHostSnapshots {
   clear(): void {
     this.hosts.clear();
     this.observedState.clear();
+    this.blockListInFlight.clear();
+    this.knownBlocks.clear();
     this.remoteFailureCount.clear();
     this.cachedRemoteHosts = null;
     this.remoteHostsInFlight = null;
+  }
+
+  /** Record live block targets for a host so immediate follow-ups (e.g. `closePane` right after `pane.list`) reuse immutable `sessionId` mappings. */
+  private recordKnownBlocks(host: string | null, blocks: readonly RawRexBlock[]): void {
+    const hostKey = host ?? "";
+    const ttlMs = host ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs;
+    if (ttlMs <= 0 || this.scope.disposed) return;
+    const nowMs = this.config.now();
+    for (const [paneId, entry] of this.knownBlocks) {
+      if (entry.hostKey === hostKey) this.knownBlocks.delete(paneId);
+    }
+    for (const block of blocks) {
+      this.knownBlocks.set(toRexPaneId(block.id, block.host), { hostKey, block, at: nowMs });
+    }
+  }
+
+  /** Recently observed `RawRexBlock` metadata within that host's TTL (or `null` when TTL is disabled/expired). */
+  knownBlockTarget(paneId: string, host: string | null): RawRexBlock | null {
+    const ttlMs = host ? this.config.remoteCacheTtlMs : this.config.localCacheTtlMs;
+    if (ttlMs <= 0) return null;
+    const entry = this.knownBlocks.get(paneId);
+    if (!entry) return null;
+    const age = this.config.now() - entry.at;
+    if (age >= 0 && age < ttlMs) return entry.block;
+    this.knownBlocks.delete(paneId);
+    return null;
   }
 
   async listWorkspaces(options: RequestOptions = {}): Promise<WorkspaceListResult> {
@@ -260,7 +306,43 @@ export class RexHostSnapshots {
     return projectTabs(await this.fullSnapshot(options));
   }
 
-  async listPanes(options: RequestOptions = {}, fresh = false): Promise<PaneListResult> {
+  async listPanes(options: RequestOptions = {}, fresh = false, paneId?: string): Promise<PaneListResult> {
+    if (paneId !== undefined) {
+      const target = parseRexPaneTarget(paneId);
+      if (!target) return { type: "pane_list", panes: [] };
+      const blocks = await this.rawListBlocksFor(target.host, options, { throwOnRemoteError: true });
+      const block = blocks.find((b) => b.id === target.id);
+      if (!block) return { type: "pane_list", panes: [] };
+      const nsPaneId = toRexPaneId(block.id, block.host);
+      return {
+        type: "pane_list",
+        panes: [
+          {
+            pane_id: nsPaneId,
+            terminal_id: nsPaneId,
+            workspace_id: toRexWorkspaceId(block.sessionId, block.host),
+            tab_id: toRexTabId(block.windowId, block.host),
+            focused: block.focused,
+            number: block.index + 1,
+            cwd: null,
+            foreground_cwd: null,
+            restore_error: null,
+            label: rexBlockLabelName(block.label, block.id) ?? (block.label || null),
+            agent: null,
+            title: block.label || null,
+            terminal_title: null,
+            terminal_title_stripped: null,
+            display_agent: null,
+            agent_status: "unknown",
+            state_labels: {},
+            tokens: {},
+            agent_session: null,
+            scroll: null,
+            revision: this.blocks.revisionByBlock.get(nsPaneId) ?? 1,
+          },
+        ],
+      };
+    }
     const { panes } = await this.snapshotState(options, fresh);
     return { type: "pane_list", panes };
   }
@@ -502,6 +584,7 @@ export class RexHostSnapshots {
 
     const snap = buildHostSnapshot(host, sessions, windows, inspected, this.config.now());
     if (listingState.ok && this.generationOf(hostKey) === generation) {
+      this.recordKnownBlocks(host, blocks);
       this.blocks.pruneHost(host, new Set(snap.panes.map((p) => p.pane_id)));
       if (!this.scope.disposed) {
         this.observedState.set(hostKey, snap);
@@ -574,6 +657,31 @@ export class RexHostSnapshots {
     options: RequestOptions,
     behavior: { throwOnRemoteError?: boolean } = {},
   ): Promise<RawRexBlock[]> {
-    return rawListBlocksForImpl(this.listingDeps, host, options, behavior);
+    const effective = this.scope.effectiveSignal(options.signal);
+    if (effective.aborted) {
+      return Promise.reject(this.scope.abortError(REX_ABORT_MESSAGE, effective));
+    }
+    const hostKey = host ?? "";
+    const key = `${hostKey}:${behavior.throwOnRemoteError ? "strict" : "soft"}`;
+    const generation = this.generationOf(hostKey);
+    const existing = this.blockListInFlight.get(key);
+    if (existing && existing.generation === generation) {
+      return raceAbort(existing.promise, effective, REX_ABORT_MESSAGE);
+    }
+    const promise = rawListBlocksForImpl(this.listingDeps, host, { signal: this.scope.signal }, behavior)
+      .then((blocks) => {
+        if (!this.scope.disposed && this.generationOf(hostKey) === generation) {
+          this.recordKnownBlocks(host, blocks);
+        }
+        return blocks;
+      })
+      .finally(() => {
+        if (this.blockListInFlight.get(key)?.promise === promise) {
+          this.blockListInFlight.delete(key);
+        }
+      });
+    promise.catch(() => undefined);
+    this.blockListInFlight.set(key, { generation, promise });
+    return raceAbort(promise, effective, REX_ABORT_MESSAGE);
   }
 }
