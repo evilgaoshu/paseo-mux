@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.js";
+import { ObservabilityStore } from "../server/observability.js";
 import { PLUGIN_VERSION } from "../server/plugin-version.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { muxDiagnosticsRpc, diagnosticsSchema, type Diagnostics } from "../shared/rpc.js";
@@ -450,4 +451,185 @@ it("buildDiagnostics allowlists and sanitizes nodeVersion, sessionHooks, and bac
   expect(JSON.stringify(out)).not.toContain("bob");
   expect(JSON.stringify(out)).not.toContain("secret");
   expect(JSON.stringify(out)).not.toContain("second-line");
+});
+
+it("buildDiagnostics includes allowlisted observability counters and optional agent metadata, and omits empty observability", () => {
+  const empty = buildDiagnostics(homeInput({ observability: {} }));
+  expect(Object.keys(empty).sort()).toEqual(TOP_KEYS);
+  expect(empty.observability).toBeUndefined();
+
+  const store = new ObservabilityStore();
+  store.recordDelivery("accepted");
+  store.recordDelivery("not_written", "draft_present");
+  store.recordDelivery("written_not_submitted", "screen_changed");
+  store.recordDelivery("delivery_uncertain", "hc_timeout");
+  for (let i = 0; i < 12; i++) {
+    store.recordFreeze({
+      paneId: `tmux:%${i}`,
+      adapter: "claude",
+      reason: "session_changed",
+      at: `2026-12-13T12:00:${String(i).padStart(2, "0")}.000Z`,
+    });
+  }
+  store.recordTransientDisconnect();
+  store.recordDedup("merged");
+  store.recordDedup("kept_tty_null");
+  store.recordPartialListFailure();
+  store.recordRexRemoteEviction();
+  store.recordSessionRefHit("hook");
+  store.recordSessionRefHit("pidRef");
+  store.recordSessionRefMiss("no_match");
+  store.recordTranscriptEvent("parse_error", 3);
+  store.recordTranscriptEvent("scan_budget_hit");
+  store.recordUnseenTrigger("statusCompleted");
+  store.recordNegativeCacheHit();
+
+  const snap = store.snapshot({
+    sessions: { active: 2, readonly: 1, connected: 2, disconnected: 0 },
+    unseen: {
+      pollerMode: "foreground",
+      activeViewerLeases: 1,
+      activeSubscriptionLeases: 1,
+      unseenCount: 2,
+      negativeCacheSize: 4,
+    },
+  });
+
+  const out = buildDiagnostics(homeInput({
+    observability: snap,
+    agents: [
+      {
+        paneId: "tmux:%1",
+        inputReady: true,
+        inputMode: "companion",
+        agent: "claude",
+        status: "idle",
+        plain: false,
+        pid: 4321,
+        tty: "/dev/ttys004",
+        finishedUnseen: true,
+        sessionRefLayer: "pidRef",
+      },
+      {
+        paneId: "tmux:%2",
+        inputReady: null,
+        agent: null,
+        plain: true,
+        pid: null,
+        tty: null,
+        sessionRefLayer: null,
+      },
+    ],
+  }));
+
+  expect(diagnosticsSchema.parse(out)).toEqual(out);
+  expect(out.agents).toEqual([
+    {
+      paneId: "tmux:%1",
+      inputReady: true,
+      inputMode: "companion",
+      agent: "claude",
+      status: "idle",
+      plain: false,
+      pid: 4321,
+      tty: "/dev/ttys004",
+      finishedUnseen: true,
+      sessionRefLayer: "pidRef",
+    },
+    {
+      paneId: "tmux:%2",
+      inputReady: null,
+      inputMode: null,
+      agent: null,
+      plain: true,
+      pid: null,
+      tty: null,
+      sessionRefLayer: null,
+    },
+  ]);
+  expect(out.observability).toEqual({
+    delivery: {
+      accepted: 1,
+      notWritten: 1,
+      writtenNotSubmitted: 1,
+      deliveryUncertain: 1,
+      byReason: { draft_present: 1, screen_changed: 1, hc_timeout: 1 },
+    },
+    sessions: {
+      active: 2,
+      readonly: 1,
+      connected: 2,
+      disconnected: 0,
+      freezes: 12,
+      transientDisconnects: 1,
+      recentFreezes: Array.from({ length: 10 }, (_, idx) => ({
+        at: `2026-12-13T12:00:${String(idx + 2).padStart(2, "0")}.000Z`,
+        paneId: `tmux:%${idx + 2}`,
+        adapter: "claude",
+        reason: "session_changed",
+      })),
+    },
+    dedup: {
+      merged: 1,
+      keptTtyNull: 1,
+      keptProbeTimeout: 0,
+      keptProbeError: 0,
+      keptIdentityMismatch: 0,
+      partialListFailures: 1,
+      rexRemoteEvictions: 1,
+    },
+    sessionRef: {
+      resolvedByLayer: { hook: 1, pidRef: 1, liveResume: 0, argv: 0, pidId: 0, fallback: 0 },
+      misses: { no_match: 1 },
+    },
+    transcript: {
+      unusableUnsafe: 0,
+      unusableOversized: 0,
+      parseErrors: 3,
+      scanBudgetHits: 1,
+      deferredAttachFailures: 0,
+      bindFallbackFlushes: 0,
+    },
+    unseen: {
+      pollerMode: "foreground",
+      activeViewerLeases: 1,
+      activeSubscriptionLeases: 1,
+      unseenCount: 2,
+      negativeCacheHits: 1,
+      negativeCacheSize: 4,
+      triggers: {
+        statusCompleted: 1,
+        seqCompleted: 0,
+        assistantCompleted: 0,
+        markTurnCompleted: 0,
+      },
+    },
+  });
+});
+
+it("mux.diagnostics omits observability when reader returns undefined and surfaces it when populated", async () => {
+  fake.reply("agent.list", { type: "agent_list", agents: [] });
+  const emptyResult = diagnosticsSchema.parse(await setup({ readObservabilityDiagnostics: () => undefined })());
+  expect(Object.keys(emptyResult).sort()).toEqual(RPC_TOP_KEYS);
+  expect(emptyResult.observability).toBeUndefined();
+
+  const store = new ObservabilityStore();
+  store.recordDelivery("accepted");
+  const populatedResult = diagnosticsSchema.parse(await setup({
+    readObservabilityDiagnostics: () => store.snapshot(),
+  })());
+  expect(populatedResult.observability).toEqual({
+    delivery: { accepted: 1, notWritten: 0, writtenNotSubmitted: 0, deliveryUncertain: 0 },
+  });
+
+  // Bounded maps cap at 32 keys in both ObservabilityStore and buildDiagnostics, and reset() clears all state.
+  for (let i = 0; i < 40; i++) {
+    store.recordDelivery("not_written", `reason_${i}`);
+    store.recordSessionRefMiss(`miss_${i}`);
+  }
+  const capped = buildDiagnostics(homeInput({ observability: store.snapshot() }));
+  expect(Object.keys(capped.observability?.delivery?.byReason ?? {})).toHaveLength(32);
+  expect(Object.keys(capped.observability?.sessionRef?.misses ?? {})).toHaveLength(32);
+  store.reset();
+  expect(store.snapshot()).toBeUndefined();
 });
