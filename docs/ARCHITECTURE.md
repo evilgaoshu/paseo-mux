@@ -1,6 +1,6 @@
 # Architecture
 
-For contributors. Users should start with the [README](../README.md) and [USAGE.md](USAGE.md). Detailed behaviour lives in the code's doc comments; this page is the map.
+For contributors. Users should start with the [README](../README.md) and [USAGE.md](USAGE.md); for debugging failures and triage decision trees, see [RUNBOOK.md](RUNBOOK.md). Detailed behaviour lives in the code's doc comments; this page is the map.
 
 ```
 Paseo daemon
