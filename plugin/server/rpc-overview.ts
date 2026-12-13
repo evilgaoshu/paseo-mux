@@ -24,6 +24,20 @@ import type { ManagementContext, PaseoApi } from "./rpc-context.js";
 import { fetchCachedPaneProcess, type AgentFacts } from "./rpc-probes.js";
 import { errorMessage, withDeadline } from "./rpc-support.js";
 
+function sampleProcessPid(proc: PaneProcessInfo | null | undefined): number | null {
+  if (!proc) return null;
+  if (proc.foreground_process_group_id && proc.foreground_process_group_id > 0) {
+    return proc.foreground_process_group_id;
+  }
+  if (proc.foreground_processes[0]?.pid && proc.foreground_processes[0].pid > 0) {
+    return proc.foreground_processes[0].pid;
+  }
+  if (proc.shell_pid && proc.shell_pid > 0) {
+    return proc.shell_pid;
+  }
+  return null;
+}
+
 function isKnownDirectLaunch(proc: PaneProcessInfo | null | undefined): boolean {
   return Boolean(
     proc &&
@@ -367,15 +381,7 @@ export async function buildOverviewSnapshot(
                     shellInstanceId: isLocal && shellPid !== null ? (localInstanceIds.get(shellPid) ?? null) : null,
                   }
                 : undefined;
-            const sampledPid = processInfo
-              ? (processInfo.foreground_process_group_id && processInfo.foreground_process_group_id > 0
-                  ? processInfo.foreground_process_group_id
-                  : processInfo.foreground_processes[0]?.pid && processInfo.foreground_processes[0].pid > 0
-                    ? processInfo.foreground_processes[0].pid
-                    : processInfo.shell_pid && processInfo.shell_pid > 0
-                      ? processInfo.shell_pid
-                      : null)
-              : null;
+            const sampledPid = sampleProcessPid(processInfo);
             const sampledTty = processInfo?.tty?.trim() ? processInfo.tty.trim().slice(0, 120) : null;
             return {
               ...(backendKind ? { backend: backendKind } : {}),
@@ -615,15 +621,37 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       const [inputReady, blockingSubprocesses] = await Promise.all([
         probes.readInputReady(active.req, listed, reconciled, enabled, processCache, active.capabilities),
         probes.readBlockingSubprocesses(active.req, listed, fetchedProcesses, processCache),
+        Promise.all(
+          listed.map((agent) =>
+            fetchedProcesses.has(agent.terminal_id)
+              ? Promise.resolve(fetchedProcesses.get(agent.terminal_id) ?? null)
+              : fetchCachedPaneProcess(active.req, agent.pane_id, processCache),
+          ),
+        ),
       ]);
+      const cachedProcesses = new Map(
+        await Promise.all(
+          [...processCache.entries()].map(
+            async ([paneId, pending]): Promise<[string, PaneProcessInfo | null]> => [paneId, await pending],
+          ),
+        ),
+      );
       agents = listed.map((agent) => {
         const mode = inputReady.get(agent.terminal_id) ?? null;
         const blockingSubprocess = blockingSubprocesses.get(agent.terminal_id);
+        const proc = fetchedProcesses.get(agent.terminal_id) ?? cachedProcesses.get(agent.pane_id) ?? null;
+        const sampledPid = sampleProcessPid(proc);
+        const sampledTty = proc?.tty?.trim() || null;
         return {
           paneId: agent.pane_id,
           inputReady: mode === null ? null : mode === "companion",
           inputMode: mode,
           ...(blockingSubprocess ? { blockingSubprocess } : {}),
+          agent: agent.agent ?? null,
+          status: agent.agent_status,
+          plain: !agent.agent,
+          ...(sampledPid !== null ? { pid: sampledPid } : {}),
+          ...(sampledTty !== null ? { tty: sampledTty } : proc && proc.tty === null ? { tty: null } : {}),
         };
       });
     } catch (error) {

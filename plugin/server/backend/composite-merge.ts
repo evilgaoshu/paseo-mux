@@ -17,7 +17,12 @@ import {
 import type { BackendMode } from "../../shared/settings.js";
 import type { BackendKind } from "../../shared/rpc.js";
 import { remoteHostOf } from "../../shared/remote.js";
+import { createLogger, extractErrorCode } from "../log.js";
+import { observability } from "../observability.js";
 import type { BackendSlot, PaneBackendClient } from "./composite.js";
+
+const dedupLog = createLogger("dedup");
+const backendLog = createLogger("backend");
 
 const INTEGRATION_RANK: Record<IntegrationInfo["state"], number> = {
   current: 3,
@@ -53,40 +58,92 @@ interface ProcessIdentity {
   tty: string | null;
 }
 
+type ProbeProcessIdentityResult =
+  | { ok: true; identity: ProcessIdentity | null }
+  | { ok: false; reason: "probe_timeout" | "probe_error"; backendErrorCode: string };
+
+function isProbeTimeoutError(err: unknown, timeoutSignal: AbortSignal, callerSignal?: AbortSignal): boolean {
+  if (timeoutSignal.aborted || callerSignal?.aborted) return true;
+  if (err && typeof err === "object") {
+    const rec = err as { name?: unknown; code?: unknown };
+    if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
+    if (
+      typeof rec.code === "string" &&
+      (rec.code === "timeout" || rec.code === "aborted" || rec.code === "ETIMEDOUT" || rec.code.endsWith("_timeout"))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function probeProcessIdentity(
   client: PaneBackendClient,
+  backend: BackendSlot,
   paneId: string,
   options?: RequestOptions,
-): Promise<ProcessIdentity | null> {
+): Promise<ProbeProcessIdentityResult> {
   const timeout = AbortSignal.timeout(PROC_PROBE_TIMEOUT_MS);
   const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  let firstErrCode: string | null = null;
   try {
     const reply = await client.request("pane.process_identity", { pane_id: paneId, cached: true }, { signal });
     const parsed = PaneProcessIdentityResultSchema.safeParse(reply);
     if (parsed.success) {
       const id = parsed.data;
-      if (!id.pid) return null;
+      if (!id.pid) return { ok: true, identity: null };
       return {
-        remote: id.remote,
-        host: id.host,
-        pid: id.pid,
-        instanceId: id.instanceId,
-        tty: id.tty?.trim() || null,
+        ok: true,
+        identity: {
+          remote: id.remote,
+          host: id.host,
+          pid: id.pid,
+          instanceId: id.instanceId,
+          tty: id.tty?.trim() || null,
+        },
       };
     }
-  } catch {
+  } catch (err) {
+    if (isProbeTimeoutError(err, timeout, options?.signal)) {
+      const extracted = extractErrorCode(err);
+      const backendErrorCode = extracted === "unknown_error" ? (timeout.aborted ? "timeout" : "aborted") : extracted;
+      dedupLog.warn(
+        "dedup_probe_failed",
+        { paneId, backend, reason: "probe_timeout", backendErrorCode },
+        { key: `dedup_probe_failed:${backend}:${paneId}:probe_timeout` },
+      );
+      return { ok: false, reason: "probe_timeout", backendErrorCode };
+    }
+    firstErrCode = extractErrorCode(err);
     // Legacy/mock clients that do not implement `pane.process_identity` fall back to `pane.process_info`.
   }
   try {
     const reply = await client.request("pane.process_info", { pane_id: paneId, cached: true }, { signal });
     const info: PaneProcessInfo = PaneProcessInfoResultSchema.parse(reply).process_info;
     const pid = info.foreground_process_group_id ?? info.shell_pid;
-    if (!pid) return null;
+    if (!pid) return { ok: true, identity: null };
     const host = remoteHostOf(paneId);
     const tty = info.tty?.trim() || null;
-    return { remote: host !== null, host, pid, instanceId: null, tty };
-  } catch {
-    return null;
+    return { ok: true, identity: { remote: host !== null, host, pid, instanceId: null, tty } };
+  } catch (err) {
+    const isTimeout = isProbeTimeoutError(err, timeout, options?.signal);
+    const reason = isTimeout ? "probe_timeout" : "probe_error";
+    const extracted = extractErrorCode(err);
+    const backendErrorCode = isTimeout
+      ? extracted === "unknown_error"
+        ? timeout.aborted
+          ? "timeout"
+          : "aborted"
+        : extracted
+      : extracted === "unknown_error" && firstErrCode && firstErrCode !== "unknown_error"
+        ? firstErrCode
+        : extracted;
+    dedupLog.warn(
+      "dedup_probe_failed",
+      { paneId, backend, reason, backendErrorCode },
+      { key: `dedup_probe_failed:${backend}:${paneId}:${reason}` },
+    );
+    return { ok: false, reason, backendErrorCode };
   }
 }
 
@@ -104,29 +161,104 @@ function sameProcessIdentity(a: ProcessIdentity, b: ProcessIdentity): boolean {
  * is already owned by a higher-priority backend.
  */
 async function mergeDeduplicatedItems<T extends { pane_id: string }>(
-  groups: ReadonlyArray<{ client: PaneBackendClient; items: readonly T[] }>,
+  groups: ReadonlyArray<{ backend: BackendSlot; client: PaneBackendClient; items: readonly T[] }>,
   options?: RequestOptions,
 ): Promise<T[]> {
   const nonEmpty = groups.filter((group) => group.items.length > 0);
   if (nonEmpty.length === 0) return [];
   if (nonEmpty.length === 1) return [...nonEmpty[0]!.items];
 
-  const identities = await Promise.all(
+  const probes = await Promise.all(
     nonEmpty.map((group) =>
-      Promise.all(group.items.map((item) => probeProcessIdentity(group.client, item.pane_id, options))),
+      Promise.all(group.items.map((item) => probeProcessIdentity(group.client, group.backend, item.pane_id, options))),
     ),
   );
 
   const accepted: T[] = [];
-  const claimed: ProcessIdentity[] = [];
+  const claimed: Array<{ paneId: string; backend: BackendSlot; identity: ProcessIdentity }> = [];
   for (let g = 0; g < nonEmpty.length; g++) {
-    const groupItems = nonEmpty[g]!.items;
-    const groupIds = identities[g]!;
+    const group = nonEmpty[g]!;
+    const groupItems = group.items;
+    const groupProbes = probes[g]!;
     for (let i = 0; i < groupItems.length; i++) {
-      const id = groupIds[i];
-      if (id && claimed.some((existing) => sameProcessIdentity(existing, id))) continue;
-      accepted.push(groupItems[i]!);
-      if (id) claimed.push(id);
+      const item = groupItems[i]!;
+      const probe = groupProbes[i]!;
+      if (!probe.ok) {
+        if (probe.reason === "probe_timeout") {
+          observability.recordDedup("kept_probe_timeout");
+          dedupLog.warn(
+            "dedup_kept_duplicate",
+            { paneId: item.pane_id, backend: group.backend, reason: "probe_timeout" },
+            { key: `dedup_kept_duplicate:${group.backend}:${item.pane_id}:probe_timeout` },
+          );
+        } else {
+          observability.recordDedup("kept_probe_error");
+          dedupLog.warn(
+            "dedup_kept_duplicate",
+            {
+              paneId: item.pane_id,
+              backend: group.backend,
+              reason: "probe_error",
+              backendErrorCode: probe.backendErrorCode,
+            },
+            { key: `dedup_kept_duplicate:${group.backend}:${item.pane_id}:probe_error` },
+          );
+        }
+        accepted.push(item);
+        continue;
+      }
+
+      const id = probe.identity;
+      if (!id) {
+        accepted.push(item);
+        continue;
+      }
+
+      const matched = claimed.find((existing) => sameProcessIdentity(existing.identity, id));
+      if (matched) {
+        observability.recordDedup("merged");
+        dedupLog.debug(
+          "dedup_merged",
+          { droppedPaneId: item.pane_id, keptPaneId: matched.paneId, backend: group.backend, pid: id.pid },
+          { key: `dedup_merged:${group.backend}:${item.pane_id}:${matched.paneId}` },
+        );
+        continue;
+      }
+
+      if (id.tty === null) {
+        observability.recordDedup("kept_tty_null");
+        dedupLog.warn(
+          "dedup_kept_duplicate",
+          { paneId: item.pane_id, backend: group.backend, reason: "tty_null", pid: id.pid, remote: id.remote },
+          { key: `dedup_kept_duplicate:${group.backend}:${item.pane_id}:tty_null` },
+        );
+      } else {
+        const mismatch = claimed.find(
+          (existing) =>
+            existing.backend !== group.backend &&
+            existing.identity.tty !== null &&
+            ((existing.identity.pid === id.pid && existing.identity.host === id.host) ||
+              (existing.identity.pid === id.pid && existing.identity.tty === id.tty) ||
+              (existing.identity.host === id.host && existing.identity.tty === id.tty)),
+        );
+        if (mismatch) {
+          observability.recordDedup("kept_identity_mismatch");
+          dedupLog.warn(
+            "dedup_kept_duplicate",
+            {
+              paneId: item.pane_id,
+              otherPaneId: mismatch.paneId,
+              backend: group.backend,
+              reason: "identity_mismatch",
+              pid: id.pid,
+            },
+            { key: `dedup_kept_duplicate:${group.backend}:${item.pane_id}:${mismatch.paneId}:identity_mismatch` },
+          );
+        }
+      }
+
+      accepted.push(item);
+      claimed.push({ paneId: item.pane_id, backend: group.backend, identity: id });
     }
   }
   return accepted;
@@ -174,22 +306,38 @@ export async function requestCompositeListWithSources<M extends ListMethod>(
   );
   const successes: Partial<Record<BackendSlot, BackendResults[M]>> = {};
   const succeededBackends = new Set<BackendSlot>();
-  const errors: unknown[] = [];
+  const errors: Array<{ kind: BackendSlot; reason: unknown }> = [];
   for (let i = 0; i < enabled.length; i++) {
     const result = settled[i]!;
+    const kind = enabled[i]!.kind;
     if (result.status === "fulfilled") {
-      const kind = enabled[i]!.kind;
       successes[kind] = result.value;
       succeededBackends.add(kind);
       if (method !== "integration.list") {
         everAvailable.add(kind);
       }
     } else {
-      errors.push(result.reason);
+      errors.push({ kind, reason: result.reason });
     }
   }
   if (succeededBackends.size === 0) {
-    throw errors[0] ?? new Error(`${method} failed on all enabled backends`);
+    throw errors[0]?.reason ?? new Error(`${method} failed on all enabled backends`);
+  }
+  if (errors.length > 0) {
+    for (const failure of errors) {
+      observability.recordPartialListFailure();
+      const backendErrorCode = extractErrorCode(failure.reason);
+      backendLog.warn(
+        "backend_partial_list_failed",
+        {
+          method,
+          backend: failure.kind,
+          backendErrorCode,
+          succeededCount: succeededBackends.size,
+        },
+        { key: `backend_partial_list_failed:${method}:${failure.kind}:${backendErrorCode}` },
+      );
+    }
   }
 
   const merge = async (): Promise<BackendResults[ListMethod]> => {
@@ -210,17 +358,29 @@ export async function requestCompositeListWithSources<M extends ListMethod>(
         return { type: "tab_list", tabs: [...hcTabs, ...rexTabs, ...tmuxTabs] };
       }
       case "pane.list": {
-        const groups: Array<{ client: PaneBackendClient; items: PaneInfo[] }> = [];
-        if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: PaneListResultSchema.parse(successes["herdr-core"]).panes });
-        if (rex && successes.rex) groups.push({ client: rex, items: PaneListResultSchema.parse(successes.rex).panes });
-        if (tmux && successes.tmux) groups.push({ client: tmux, items: PaneListResultSchema.parse(successes.tmux).panes });
+        const groups: Array<{ backend: BackendSlot; client: PaneBackendClient; items: PaneInfo[] }> = [];
+        if (herdrCore && successes["herdr-core"]) {
+          groups.push({ backend: "herdr-core", client: herdrCore, items: PaneListResultSchema.parse(successes["herdr-core"]).panes });
+        }
+        if (rex && successes.rex) {
+          groups.push({ backend: "rex", client: rex, items: PaneListResultSchema.parse(successes.rex).panes });
+        }
+        if (tmux && successes.tmux) {
+          groups.push({ backend: "tmux", client: tmux, items: PaneListResultSchema.parse(successes.tmux).panes });
+        }
         return { type: "pane_list", panes: await mergeDeduplicatedItems(groups, reqOptions) };
       }
       case "agent.list": {
-        const groups: Array<{ client: PaneBackendClient; items: AgentInfo[] }> = [];
-        if (herdrCore && successes["herdr-core"]) groups.push({ client: herdrCore, items: AgentListResultSchema.parse(successes["herdr-core"]).agents });
-        if (rex && successes.rex) groups.push({ client: rex, items: AgentListResultSchema.parse(successes.rex).agents });
-        if (tmux && successes.tmux) groups.push({ client: tmux, items: AgentListResultSchema.parse(successes.tmux).agents });
+        const groups: Array<{ backend: BackendSlot; client: PaneBackendClient; items: AgentInfo[] }> = [];
+        if (herdrCore && successes["herdr-core"]) {
+          groups.push({ backend: "herdr-core", client: herdrCore, items: AgentListResultSchema.parse(successes["herdr-core"]).agents });
+        }
+        if (rex && successes.rex) {
+          groups.push({ backend: "rex", client: rex, items: AgentListResultSchema.parse(successes.rex).agents });
+        }
+        if (tmux && successes.tmux) {
+          groups.push({ backend: "tmux", client: tmux, items: AgentListResultSchema.parse(successes.tmux).agents });
+        }
         return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
       }
       case "integration.list": {
@@ -255,12 +415,21 @@ export async function targetedCompositeAgentList(
   const higher = enabled.slice(0, index);
   if (higher.length === 0) return { type: "agent_list", agents: own };
   const settled = await Promise.allSettled(higher.map((entry) => entry.client.request("agent.list", {}, reqOptions)));
-  const groups: Array<{ client: PaneBackendClient; items: AgentInfo[] }> = [];
+  const groups: Array<{ backend: BackendSlot; client: PaneBackendClient; items: AgentInfo[] }> = [];
   settled.forEach((result, i) => {
-    if (result.status !== "fulfilled") return;
+    const entry = higher[i]!;
+    if (result.status !== "fulfilled") {
+      const backendErrorCode = extractErrorCode(result.reason);
+      backendLog.debug(
+        "targeted_list_fallback",
+        { backend: entry.kind, backendErrorCode },
+        { key: `targeted_list_fallback:${entry.kind}:${backendErrorCode}` },
+      );
+      return;
+    }
     const parsed = AgentListResultSchema.safeParse(result.value);
-    if (parsed.success) groups.push({ client: higher[i]!.client, items: parsed.data.agents });
+    if (parsed.success) groups.push({ backend: entry.kind, client: entry.client, items: parsed.data.agents });
   });
-  groups.push({ client: ownerClient, items: own });
+  groups.push({ backend: owner, client: ownerClient, items: own });
   return { type: "agent_list", agents: await mergeDeduplicatedItems(groups, reqOptions) };
 }

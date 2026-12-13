@@ -65,7 +65,10 @@ it("mux.diagnostics returns the bug-report shape with backend version, companion
     sessionHooks: { pi: { state: "unknown", available: true } },
     paseoUsageGuard: safeGuard(join(dir, ".paseo", "config.json")),
     cliVersions: { paseo: null, backends: { herdrCore: null, rex: null, tmux: null }, agents: { pi: null } },
-    agents: [{ paneId: "p1", inputReady: null, inputMode: null }, { paneId: "p2", inputReady: null, inputMode: null }],
+    agents: [
+      { paneId: "p1", inputReady: null, inputMode: null, agent: "pi", status: "working", plain: false },
+      { paneId: "p2", inputReady: null, inputMode: null, agent: "claude", status: "working", plain: false },
+    ],
     counts: { agents: 2, inputReady: 0, degraded: 0, readOnly: 0, unknown: 2 },
   });
 });
@@ -304,8 +307,17 @@ it("mux.diagnostics reports blockingSubprocess per local agent and sanitizes con
     readBlockingSubprocess: async (pid) => (pid === 4100 ? { command: "npm test", elapsedSec: 42 } : null),
   })());
   expect(result.agents).toEqual([
-    { paneId: "p1", inputReady: false, inputMode: "readonly", blockingSubprocess: { command: "npm test", elapsedSec: 42 } },
-    { paneId: "p2", inputReady: null, inputMode: null },
+    {
+      paneId: "p1",
+      inputReady: false,
+      inputMode: "readonly",
+      blockingSubprocess: { command: "npm test", elapsedSec: 42 },
+      agent: "pi",
+      status: "working",
+      plain: false,
+      pid: 4100,
+    },
+    { paneId: "p2", inputReady: null, inputMode: null, agent: "claude", status: "working", plain: false },
   ]);
 
   const sanitized = buildDiagnostics(homeInput({

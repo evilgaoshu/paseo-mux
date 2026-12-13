@@ -289,12 +289,23 @@ User clicked Allow (`Allow once` or `Trust folder`) and it was refused
 
 ### Start here
 
-1. Check `paseo plugin logs paseo-mux` for startup/uncaught errors (note: `composite.ts` and `rex/snapshot.ts` emit no log lines on partial failures or dedup misses — see [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)).
+1. Check `paseo plugin logs paseo-mux` for structured dedup and backend warnings (enable `PASEO_MUX_DEBUG=dedup,backend` for debug-level events):
+   - `[paseo-mux:dedup]`:
+     - `level=warn event=dedup_probe_failed` (`paneId`, `backend`, `reason="probe_timeout"|"probe_error"`, `backendErrorCode`) — identity probe failed during multi-backend merge.
+     - `level=warn event=dedup_kept_duplicate` (`paneId`, `backend`, `reason="probe_timeout"|"probe_error"|"tty_null"|"identity_mismatch"`, plus `backendErrorCode` / `pid` / `remote` / `otherPaneId` as applicable) — cross-backend dedup failed open and kept a potential duplicate.
+     - `level=debug event=dedup_merged` (`droppedPaneId`, `keptPaneId`, `backend`, `pid`) — lower-priority duplicate merged away.
+   - `[paseo-mux:backend]`:
+     - `level=warn event=backend_partial_list_failed` (`method`, `backend`, `backendErrorCode`, `succeededCount`) — one backend's list RPC failed while >=1 other backend succeeded.
+     - `level=warn event=rex_remote_fetch_failed` (`host`, `failures`, `ageMs`, `evicted`, `backendErrorCode`) and `event=rex_remote_evicted` (`host`, `failures`, `ageMs`, `backendErrorCode`) — remote Rex host refresh failed or evicted its stale snapshot.
+     - `level=warn event=rex_remote_snapshot_error` (`host`, `reason="fresh_fetch_failed"|"cold_wait_timeout"|"hosts_list_failed"`, `backendErrorCode`) — remote Rex fresh fetch, cold wait, or host discovery failed.
+     - `level=warn event=hc_spaces_fetch_failed` (`backendErrorCode`) — `herdr-core` `mux-app` spaces document fetch failed.
+     - `level=debug` events: `targeted_list_fallback` (`backend`, `backendErrorCode`), `hc_tty_resolve_failed` (`paneId`, `pid`, `backendErrorCode`), `tmux_pane_stale_foreground_unknown` (`paneId`, `preservedAgent`), `tmux_capture_pane_failed` (`paneId`, `backendErrorCode`).
 2. Check `mux.diagnostics`:
    - `backends.mode` (`auto`, `herdr-core`, `tmux`, `rex`)
    - `backends.{herdrCore, tmux, rex}`: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `terminals` / `sessions`, `remoteTerminals` / `remoteSessions`, `error`
    - `enabledHarnesses`
-   - `agents[]` (note: lists non-plain targets only, with `{ paneId, inputReady, inputMode, blockingSubprocess }`)
+   - `observability.dedup`: `{ merged, keptTtyNull, keptProbeTimeout, keptProbeError, keptIdentityMismatch, partialListFailures, rexRemoteEvictions }`
+   - `agents[]` (lists non-plain targets only, with `{ paneId, inputReady, inputMode, blockingSubprocess?, agent, status, plain, pid?, tty? }` — `pid` and `tty` come from cached process info without extra subprocesses; `tty: null` flags panes that cannot deduplicate)
 3. Run the backend CLIs directly as the daemon user: `tmux ls`, `hc` / socket check, `rex --autostart=false server status`.
 
 ### Decision tree
@@ -302,12 +313,12 @@ User clicked Allow (`Allow once` or `Trust folder`) and it was refused
 ```
 Overview pane list is wrong
 ├─ Duplicate rows for the same running agent (e.g. both `hc:...` and `tmux:...`)
-│  └─ Cross-backend dedup (`mergeDeduplicatedItems`, priority `herdr-core > rex > tmux`, `plugin/server/backend/composite.ts`) is fail-open by design.
+│  └─ Cross-backend dedup (`mergeDeduplicatedItems`, priority `herdr-core > rex > tmux`, `plugin/server/backend/composite-merge.ts`) is fail-open by design.
 │     `sameProcessIdentity` requires `remote`, `host`, `pid` match, matching `instanceId` if both non-null, AND `a.tty !== null && b.tty !== null && a.tty === b.tty`.
-│     Check:
-│     1. Did one backend return `tty: null` (e.g. `/proc/<pid>/fd/0` failed in `plugin/server/herdr-core/snapshot.ts`, or macOS `ps` tty lookup failed, or remote backend omitted tty)?
-│     2. Did `probeProcessIdentity` exceed `PROC_PROBE_TIMEOUT_MS = 1500` ms or throw (returns `null` → duplicate kept)?
-│     3. Did the two backends report different PIDs (shell PID vs foreground pgrp PID) or different `host` strings?
+│     Check `observability.dedup` and `[paseo-mux:dedup] event=dedup_kept_duplicate`:
+│     1. `keptTtyNull` / `reason=tty_null`: one backend returned `tty: null` (e.g. `/proc/<pid>/fd/0` failed in `plugin/server/herdr-core/snapshot.ts` → check debug `hc_tty_resolve_failed`, macOS `ps` tty lookup failed, or remote backend omitted tty).
+│     2. `keptProbeTimeout` / `keptProbeError` / `event=dedup_probe_failed`: `probeProcessIdentity` exceeded `PROC_PROBE_TIMEOUT_MS = 1500` ms or threw (duplicate kept).
+│     3. `keptIdentityMismatch` / `reason=identity_mismatch`: two backends disagreed on `instanceId`, `tty`, `pid` (shell PID vs foreground pgrp PID), or `host` strings.
 │     (Note: duplicate *Paseo chats* bound to one `terminalId` are reconciled separately in `reconcileChats` in `plugin/server/rpc-chats.ts` → `duplicateChatIds` in `plugin/server/rpc-overview.ts`.)
 │
 ├─ Panes appear wrongly merged or open on the wrong host
@@ -326,9 +337,9 @@ Overview pane list is wrong
    │  │  ├─ `enabled: false` → `backendMode` excludes it (`plugin/server/backend-registry.ts`).
    │  │  ├─ `reason: "not_installed"` / `"not_running"` / `"failed"` → check exact backend health error (`plugin/server/herdr-core/client.ts`, `plugin/server/rex/client.ts`, `plugin/server/tmux/client.ts`, `plugin/client/backend-health.ts`). Note: Rex requires Superlogical `rex` (`rex version --json`) and never auto-starts (`--autostart=false`).
    │  │  └─ `available: true` yet panes from one backend vanish while another backend works:
-   │  │     `requestListWithSources` (`plugin/server/backend/composite.ts`) uses `Promise.allSettled` and silently drops a failing backend's errors when >=1 other backend succeeds, while health is cached for `DEFAULT_HEALTH_CACHE_TTL_MS = 10_000` ms (`mux.diagnostics` passes `recheckUnavailable: true`, `mux.overview` does not).
+   │  │     `requestCompositeListWithSources` (`plugin/server/backend/composite-merge.ts`) uses `Promise.allSettled` and logs `[paseo-mux:backend] level=warn event=backend_partial_list_failed` + increments `observability.dedup.partialListFailures` when a backend fails while >=1 other backend succeeds, while health is cached for `DEFAULT_HEALTH_CACHE_TTL_MS = 10_000` ms (`mux.diagnostics` passes `recheckUnavailable: true`, `mux.overview` does not).
    │  ├─ Remote **Rex** panes vanished while local Rex panes remain?
-   │  │  └─ `RexHostSnapshots` (`plugin/server/rex/snapshot.ts`, `plugin/server/rex/transport.ts`) evicts a remote host to `emptyHostSnapshot(host)` after `MAX_REMOTE_STALE_FAILURES = 3` failures or `DEFAULT_REMOTE_MAX_STALE_MS = 60_000` ms while `backends.rex.available` stays `true`.
+   │  │  └─ `RexHostSnapshots` (`plugin/server/rex/snapshot.ts`, `plugin/server/rex/transport.ts`) evicts a remote host to `emptyHostSnapshot(host)` after `MAX_REMOTE_STALE_FAILURES = 3` failures or `DEFAULT_REMOTE_MAX_STALE_MS = 60_000` ms while `backends.rex.available` stays `true` (emits `[paseo-mux:backend] level=warn event=rex_remote_fetch_failed` and `event=rex_remote_evicted`, and increments `observability.dedup.rexRemoteEvictions`).
    │  ├─ Pane appears in Overview with no chat action / `harness: null`?
    │  │  └─ Harness is disabled in `diagnostics.enabledHarnesses` (`plugin/server/rpc-overview.ts`), or pane is a plain shell (`plain: true`, `plugin/server/backend/targets.ts`).
    │  └─ Whole Overview stuck stale or stopped updating?
@@ -346,6 +357,7 @@ Overview pane list is wrong
 
 - `plugin/test/composite-backend.test.ts`
 - `plugin/test/snapshot-cache-and-dedup.test.ts`
+- `plugin/test/observability-dedup.test.ts`
 - `plugin/test/backend-health-reasons.test.ts`
 - `plugin/test/server-health-diagnostics.test.ts`
 - `plugin/test/rex-remote-stale-facts.test.ts`

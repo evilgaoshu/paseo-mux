@@ -9,6 +9,8 @@ import type { DisposeScope } from "../backend/dispose-scope.js";
 import { listHookEventFilesBounded } from "../backend/hook-status.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { rexEventsStateDir } from "./hooks.js";
+import { createLogger, extractErrorCode } from "../log.js";
+import { observability } from "../observability.js";
 import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import type { RexIncrementalEventResult, RexObserverSnapshot } from "./observer.js";
 import { MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
@@ -79,6 +81,8 @@ export type RexBlockRefreshStateFn = (
   scopes: ReadonlySet<RexBlockRefreshScope>,
   options: RequestOptions,
 ) => Promise<InspectedRexBlock | null>;
+
+const log = createLogger("backend");
 
 /** Host snapshot caching and raw `rex` list queries of `RexClient`. */
 export class RexHostSnapshots {
@@ -396,17 +400,35 @@ export class RexHostSnapshots {
           }
           return snap;
         })
-        .catch((): HostSnapshot => {
+        .catch((err): HostSnapshot => {
           const nowMs = this.config.now();
           if (!current()) return { ...emptyHostSnapshot(host), fetchedAt: nowMs, lastFreshAt: 0 };
           const failures = (this.remoteFailureCount.get(host) ?? 0) + 1;
           this.remoteFailureCount.set(host, failures);
           const prev = cache.peek();
           const origin = prev ? (prev.lastFreshAt ?? prev.fetchedAt) : 0;
+          const hadLiveSnapshot = prev !== null && origin > 0;
           const age = origin > 0 ? nowMs - origin : Number.POSITIVE_INFINITY;
+          const ageMs = Number.isFinite(age) ? Math.max(0, Math.round(age)) : null;
           const withinAge = this.config.remoteMaxStaleMs > 0 && age >= 0 && age < this.config.remoteMaxStaleMs;
-          if (prev && failures < MAX_REMOTE_STALE_FAILURES && withinAge) {
+          const keepStale = prev !== null && failures < MAX_REMOTE_STALE_FAILURES && withinAge;
+          const evicted = hadLiveSnapshot && !keepStale;
+          const backendErrorCode = extractErrorCode(err);
+          log.warn(
+            "rex_remote_fetch_failed",
+            { host, failures, ageMs, evicted, backendErrorCode },
+            { key: `rex_remote_fetch_failed:${host}:${backendErrorCode}` },
+          );
+          if (keepStale) {
             return markHostSnapshotStale(prev, nowMs);
+          }
+          if (evicted) {
+            observability.recordRexRemoteEviction();
+            log.warn(
+              "rex_remote_evicted",
+              { host, failures, ageMs, backendErrorCode },
+              { key: `rex_remote_evicted:${host}` },
+            );
           }
           return { ...emptyHostSnapshot(host), fetchedAt: nowMs, lastFreshAt: 0 };
         });
@@ -426,7 +448,17 @@ export class RexHostSnapshots {
       return cache.bypass(
         () =>
           this.fetchHostSnapshot(host, options, { live: true, throwOnRemoteError: false }).catch(
-            (): HostSnapshot => emptyHostSnapshot(host),
+            (err): HostSnapshot => {
+              if (!this.scope.disposed && !effective.aborted) {
+                const backendErrorCode = extractErrorCode(err);
+                log.warn(
+                  "rex_remote_snapshot_error",
+                  { host, reason: "fresh_fetch_failed", backendErrorCode },
+                  { key: `rex_remote_snapshot_error:${host}:fresh_fetch_failed:${backendErrorCode}` },
+                );
+              }
+              return emptyHostSnapshot(host);
+            },
           ),
         effective,
       );
@@ -456,7 +488,16 @@ export class RexHostSnapshots {
         return await Promise.race([
           promise,
           new Promise<HostSnapshot>((resolveWait) => {
-            timer = setTimeout(() => resolveWait(emptyHostSnapshot(host)), this.config.remoteColdWaitMs);
+            timer = setTimeout(() => {
+              if (!this.scope.disposed && !effective.aborted) {
+                log.warn(
+                  "rex_remote_snapshot_error",
+                  { host, reason: "cold_wait_timeout", backendErrorCode: "timeout" },
+                  { key: `rex_remote_snapshot_error:${host}:cold_wait_timeout` },
+                );
+              }
+              resolveWait(emptyHostSnapshot(host));
+            }, this.config.remoteColdWaitMs);
             timer.unref?.();
             if (effective.aborted) {
               resolveWait(emptyHostSnapshot(host));
@@ -626,7 +667,15 @@ export class RexHostSnapshots {
             this.cachedRemoteHosts = { hosts, fetchedAt: this.config.now() };
           }
           return hosts;
-        } catch {
+        } catch (err) {
+          if (!this.scope.disposed) {
+            const backendErrorCode = extractErrorCode(err);
+            log.warn(
+              "rex_remote_snapshot_error",
+              { host: "local", reason: "hosts_list_failed", backendErrorCode },
+              { key: `rex_remote_snapshot_error:hosts_list_failed:${backendErrorCode}` },
+            );
+          }
           return this.cachedRemoteHosts?.hosts ?? [];
         }
       })().finally(() => {
