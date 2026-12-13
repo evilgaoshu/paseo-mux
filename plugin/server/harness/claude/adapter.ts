@@ -37,17 +37,19 @@ import {
   type ClaudeTimelineState,
 } from "./to-provider-items.js";
 import {
+  createClaudeTranscriptState,
+  foldClaudeTranscriptLinesIncremental,
+  parseClaudeTranscript,
+  type ClaudeTranscriptState,
+} from "./transcript.js";
+import {
   claudeObservationFromState,
   createClaudeObservationState,
-  createClaudeTranscriptState,
   foldClaudeObservation,
-  foldClaudeTranscriptLinesIncremental,
   observeClaudeBranch,
-  parseClaudeTranscript,
   type ClaudeObservationState,
-  type ClaudeTranscriptState,
   type ClaudeUsageSummary,
-} from "./transcript.js";
+} from "./transcript-observation.js";
 
 export interface ClaudeTranscriptLocator extends TranscriptLocator {
   readonly ref?: AgentSessionRef;

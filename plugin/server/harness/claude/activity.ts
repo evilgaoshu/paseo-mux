@@ -1,6 +1,6 @@
 import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
-import { isSyntheticUserText } from "./transcript.js";
+import { isSyntheticUserText } from "./transcript-entry.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
