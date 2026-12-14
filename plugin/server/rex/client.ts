@@ -288,6 +288,14 @@ export class RexClient implements PaneBackend {
 
   /** Probe Rex installation (rejecting Perl `(R)?ex`) and live server status without autostarting. */
   async rexStatus(options: RequestOptions = {}): Promise<RexStatusInfo> {
+    const probed = await this.probeStatus(options, true);
+    return { ...probed, blocks: probed.blocks ?? 0 };
+  }
+
+  private async probeStatus(
+    options: RequestOptions,
+    includeBlockCount: boolean,
+  ): Promise<Omit<RexStatusInfo, "blocks"> & { blocks?: number }> {
     let version: string | null = null;
     try {
       const { stdout } = await this.transport.execRex(["--autostart=false", "version", "--json"], {
@@ -362,7 +370,16 @@ export class RexClient implements PaneBackend {
       const reportedSessions = asNumber(statusObj?.sessions) ?? asNumber(statusObj?.session_count);
       const reportedBlocks = asNumber(statusObj?.blocks) ?? asNumber(statusObj?.block_count);
       const localSessions = reportedSessions === undefined ? (await this.snapshots.rawListSessionsFor(null, options).catch(() => [])).length : reportedSessions;
-      const localBlocks = reportedBlocks === undefined ? (await this.snapshots.rawListBlocksFor(null, options).catch(() => [])).length : reportedBlocks;
+      let localBlocks: number | undefined;
+      if (reportedBlocks !== undefined) {
+        localBlocks = reportedBlocks;
+      } else if (localSessions === 0) {
+        localBlocks = 0;
+      } else if (includeBlockCount) {
+        localBlocks = (await this.snapshots.rawListBlocksFor(null, options).catch(() => [])).length;
+      } else {
+        localBlocks = this.snapshots.freshHostSnapshot("")?.blocks.length;
+      }
       const remoteSnaps = this.snapshots.cachedRemoteSnapshots();
       let remoteSessions: number | undefined;
       let remoteBlocks: number | undefined;
@@ -380,7 +397,7 @@ export class RexClient implements PaneBackend {
         running: true,
         version: asString(statusObj?.rex_version)?.trim() || asString(statusObj?.version)?.trim() || version,
         sessions: localSessions,
-        blocks: localBlocks,
+        ...(localBlocks !== undefined ? { blocks: localBlocks } : {}),
         ...(remoteSessions !== undefined ? { remoteSessions } : {}),
         ...(remoteBlocks !== undefined ? { remoteBlocks } : {}),
       };
@@ -412,7 +429,7 @@ export class RexClient implements PaneBackend {
 
   /** The backend-compatible version/health probe. Throws `rex_unavailable` if Rex is not installed or stopped. */
   async ping(options: RequestOptions = {}): Promise<PingResult> {
-    const status = await this.rexStatus(options);
+    const status = await this.probeStatus(options, false);
     if (!status.installed || !status.running) {
       throw new BackendError("rex_unavailable", status.diagnostic ?? "Rex server is unavailable", {
         healthReason: status.reason ?? "failed",
@@ -428,7 +445,7 @@ export class RexClient implements PaneBackend {
         rexVersion: status.version,
         running: status.running,
         sessions: status.sessions,
-        blocks: status.blocks,
+        ...(status.blocks !== undefined ? { blocks: status.blocks } : {}),
         ...(status.remoteSessions !== undefined ? { remoteSessions: status.remoteSessions } : {}),
         ...(status.remoteBlocks !== undefined ? { remoteBlocks: status.remoteBlocks } : {}),
       },

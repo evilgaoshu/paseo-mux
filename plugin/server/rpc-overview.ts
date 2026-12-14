@@ -74,9 +74,17 @@ export async function buildOverviewSnapshot(
   const notificationsEnabled = notificationsSetting ?? true;
   if (renewPollLease) await statePoll.ensure();
   const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
-  const [chatResult, backendResult] = await Promise.allSettled([
-    muxChats(paseo, deps.harnesses),
-    ctx.backend.resolve(backendMode, { intent: { defaultLaunchBackend, herdrCoreSocketPath, rexBin } }),
+  const [chatResult, backendResult, { companion, companions }, paseoUsageGuard] = await Promise.all([
+    muxChats(paseo, deps.harnesses).then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason: unknown) => ({ status: "rejected" as const, reason }),
+    ),
+    ctx.backend.resolve(backendMode, { intent: { defaultLaunchBackend, herdrCoreSocketPath, rexBin } }).then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason: unknown) => ({ status: "rejected" as const, reason }),
+    ),
+    probes.readCompanions(),
+    probes.readUsageGuard(),
   ]);
   const chats = chatResult.status === "fulfilled" ? chatResult.value : [];
   if (chatResult.status === "fulfilled") {
@@ -85,7 +93,6 @@ export async function buildOverviewSnapshot(
     reconnects.prune();
   }
   const chatError = chatResult.status === "rejected" ? errorMessage(chatResult.reason) : null;
-  const [{ companion, companions }, paseoUsageGuard] = await Promise.all([probes.readCompanions(), probes.readUsageGuard()]);
   const enabledHarnesses = enabledMap(enabled);
   const unavailable = (error: unknown, backends?: BackendsHealth): MuxOverview => ({
     piEnabled, enabledHarnesses, connection: { status: "unavailable" as const, error: errorMessage(error) },
@@ -113,13 +120,13 @@ export async function buildOverviewSnapshot(
     const isPlain = (agent: AgentInfo) => !agent.agent;
     const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
     const hasRexPane = agents.some((agent) => backendKindOfId(agent.terminal_id) === "rex");
-    const [programs, rexPath] = await Promise.all([
+    const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
+    const [programs, rexPath, fetchedProcesses] = await Promise.all([
       probes.readPrograms(active.req, agents.filter(isPlain), processCache),
       hasRexPane && (deps.rexClient || deps.findRex) ? attach.findRexBinary(rexBin) : Promise.resolve(null),
+      paneProcesses(chats, live, resolver, active.req),
     ]);
     const rexBinCommand = rexPath && isAbsolute(rexPath) ? shellQuoteArg(rexPath) : "rex";
-    const live = new Map(agents.map((agent) => [agent.terminal_id, agent]));
-    const fetchedProcesses = await paneProcesses(chats, live, resolver, active.req);
     for (const [terminalId, proc] of fetchedProcesses) {
       const target = live.get(terminalId);
       if (target && !processCache.has(target.pane_id)) {
@@ -144,7 +151,7 @@ export async function buildOverviewSnapshot(
     };
     const restartCandidates = agents.filter(isRestartEligible);
     const resolveAttach = attach.createAttachResolver();
-    const [inputReady, blockingSubprocesses, restartProcesses, attachSpecs] = await Promise.all([
+    const [inputReady, blockingSubprocesses, restartProcesses, attachSpecs, , facts] = await Promise.all([
       probes.readInputReady(active.req, agents, reconciled, enabled, processCache, active.capabilities),
       probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
       Promise.all(
@@ -172,6 +179,14 @@ export async function buildOverviewSnapshot(
             : fetchCachedPaneProcess(active.req, agent.pane_id, processCache),
         ),
       ),
+      Promise.all(
+        agents.map(async (agent): Promise<[string, AgentFacts]> => {
+          const owner = ownerAdapter(reconciled, agent, resolver);
+          // A pane with no agent has no session file: nothing is read for it.
+          const activeOwner = owner && enabled(owner.id) && !isPlain(agent) ? owner : undefined;
+          return [agent.terminal_id, await probes.readFacts(agent, reconciled.get(agent.terminal_id)?.owner.lastActivityAt ?? null, activeOwner)];
+        }),
+      ).then((entries) => new Map(entries)),
     ]);
     const cachedProcesses = new Map(
       await Promise.all([...processCache.entries()].map(async ([paneId, pending]): Promise<[string, PaneProcessInfo | null]> => [paneId, await pending])),
@@ -206,12 +221,6 @@ export async function buildOverviewSnapshot(
         }),
       );
     }
-    const facts = new Map(await Promise.all(agents.map(async (agent): Promise<[string, AgentFacts]> => {
-      const owner = ownerAdapter(reconciled, agent, resolver);
-      // A pane with no agent has no session file: nothing is read for it.
-      const activeOwner = owner && enabled(owner.id) && !isPlain(agent) ? owner : undefined;
-      return [agent.terminal_id, await probes.readFacts(agent, reconciled.get(agent.terminal_id)?.owner.lastActivityAt ?? null, activeOwner)];
-    })));
     // Keep each stamp current with what the backend says now (idempotent with the loop), so a change never leaves a gap before the next sample.
     if (deps.statePollMs) {
       const seen = now();

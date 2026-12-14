@@ -3837,6 +3837,87 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     }
   });
 
+  it("ping() skips raw block enumeration when `rex server status --json` omits `blocks`, and `agentList()` skips `program_resume_records` when `--restore=false`", async () => {
+    const calls: string[][] = [];
+    let serverArgv: string[] = ["rex", "server", "run", "--restore=false"];
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "ping-fast-hooks"),
+      env: {},
+      includeRemoteHosts: false,
+      localCacheTtlMs: 0,
+      readProcArgv: async (pid) => (pid === 4242 ? serverArgv : null),
+      execRex: async (args) => {
+        calls.push([...args]);
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "version") return { stdout: JSON.stringify({ version: "1.0.1" }), stderr: "" };
+        if (rest[0] === "server" && rest[1] === "status") {
+          // Real rex 1.0.1 shape: reports `session_count` and `pid`, omits `blocks`/`block_count`.
+          return { stdout: JSON.stringify({ rex_version: "1.0.1", api_revision: 25, pid: 4242, session_count: 3 }), stderr: "" };
+        }
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              active_window_id: "window:w-1",
+              windows: [{ window_id: "window:w-1", label: "main", focused_block_id: "block:b-1" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "claude", placement: "placed" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 5000, name: "bash" },
+                foreground: { pid: 5001, name: "claude", argv0: "claude", cwd: "/work" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/work"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
+          return { stdout: JSON.stringify({}), stderr: "" };
+        }
+        return { stdout: JSON.stringify({}), stderr: "" };
+      },
+    });
+    try {
+      // 1. ping() must NOT spawn `rex ls` or `rex window ls` just to count unused `blocks`.
+      const pong = PingResultSchema.parse(await client.ping());
+      expect(pong.capabilities).toMatchObject({ backend: "rex", running: true, sessions: 3 });
+      expect((pong.capabilities as Record<string, unknown>).blocks).toBeUndefined();
+      expect(calls.some((c) => c.includes("ls"))).toBe(false);
+
+      // 2. With `--restore=false` observed during ping(), agentList() must NOT call `program_resume_records`.
+      calls.length = 0;
+      await client.agentList();
+      expect(calls.some((c) => c.includes("program_resume_records"))).toBe(false);
+
+      // 3. When restore is enabled on the server, agentList() calls `program_resume_records` again.
+      serverArgv = ["rex", "server", "run", "--restore=true"];
+      await client.ping();
+      calls.length = 0;
+      await client.agentList();
+      expect(calls.some((c) => c.includes("program_resume_records"))).toBe(true);
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("passes --no-daemon when launching codex in-place or via rex run without duplicating it (#246)", async () => {
     const sent: Array<{ args: readonly string[]; stdin?: string }> = [];
     const client = createRexClient({
