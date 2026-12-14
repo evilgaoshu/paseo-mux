@@ -6,7 +6,7 @@ This directory holds **genuine captured terminal screens** from real local agent
 
 ## Captured Fixtures (Safe Mode — No LLM Calls)
 
-Captured with `node plugin/scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.8` at `120x40`:
+Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.8` at `120x40`:
 
 | Agent | CLI Version | Scenario | Expected Status | Dialog Parser | Isolation |
 | --- | --- | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs` on `darwin` using `
 
 ## Captured Interactive Frame Sequences (Safe Mode — No LLM Calls)
 
-Captured with `node plugin/scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,agy --scenarios trust-prompt-allow,trust-prompt-deny,trust-prompt-nav-deny` on `darwin` using `tmux 3.8a` at `120x40`. Each sequence records `initial frame → plugin key sequence → subsequent settled frame(s)` alongside a `.meta.json` containing per-step `keys`, `tmuxKeys`, `screenSha256`, `sequenceSha256`, CLI version, and tmux version, and is verified by `--diff` drift detection.
+Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,agy --scenarios trust-prompt-allow,trust-prompt-deny,trust-prompt-nav-deny` on `darwin` using `tmux 3.8a` at `120x40`. Each sequence records `initial frame → plugin key sequence → subsequent settled frame(s)` alongside a `.meta.json` containing per-step `keys`, `tmuxKeys`, `screenSha256`, `sequenceSha256`, CLI version, and tmux version, and is verified by `--diff` drift detection.
 
 | Agent | CLI Version | Sequence | Steps (Keys → Outcome) | Isolation |
 | --- | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40`
 
 ## Claude Code and Codex Prompt-Box Screens (`capture-pane -e -p`, Safe Mode — No LLM Calls)
 
-Captured with `node plugin/scripts/capture-tui-fixtures.mjs --agents claude,codex --scenarios <all input-* scenarios>` on `linux` using `tmux 3.5a`. Each agent ran in a fresh isolated tmux server, in a throwaway `git init` temp folder with a few dummy files (so `@` has candidates), with an isolated config dir (`CLAUDE_CONFIG_DIR` pre-trusting the folder / `CODEX_HOME` with the folder `trust_level = "trusted"` and the update check off) and a **placeholder API key**. Text was typed with `send-keys -l` or pasted with `paste-buffer -p` (exactly how the tmux backend writes prompts), and **Enter was never pressed**; the tmux server was killed after the capture. `plugin/test/prompt-guards-fixtures.test.ts` runs the parser over every one of them: `parseInputBox` on the ANSI screen (the pre-check), and `verifyPastedInput` on the ANSI-stripped screen (the post-paste check).
+Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex --scenarios <all input-* scenarios>` on `linux` using `tmux 3.5a`. Each agent ran in a fresh isolated tmux server, in a throwaway `git init` temp folder with a few dummy files (so `@` has candidates), with an isolated config dir (`CLAUDE_CONFIG_DIR` pre-trusting the folder / `CODEX_HOME` with the folder `trust_level = "trusted"` and the update check off) and a **placeholder API key**. Text was typed with `send-keys -l` or pasted with `paste-buffer -p` (exactly how the tmux backend writes prompts), and **Enter was never pressed**; the tmux server was killed after the capture. `plugin/test/prompt-guards-fixtures.test.ts` runs the parser over every one of them: `parseInputBox` on the ANSI screen (the pre-check), and `verifyPastedInput` on the ANSI-stripped screen (the post-paste check).
 
 | Scenario | Input | Claude Code `2.1.345` | Codex `codex-cli 0.172.0` |
 | --- | --- | --- | --- |
@@ -77,7 +77,7 @@ Captured with `node plugin/scripts/capture-tui-fixtures.mjs --agents claude,code
 
 ## Captured Fixtures (Opt-In `--include-prompts` — Live LLM Calls)
 
-Captured with `node plugin/scripts/capture-tui-fixtures.mjs --include-prompts --agents claude --scenarios approval-bash,approval-write` on `linux` using `tmux 3.5a` at `120x40`. Each fixture's `.meta.json` records its own CLI and tmux versions (they differ from the safe-mode set above). The agent ran in an isolated, pre-trusted `CLAUDE_CONFIG_DIR` with `--model haiku --permission-mode manual`; host auth was passed in through the environment (`ANTHROPIC_API_KEY`, or a short-lived OAuth access token as `CLAUDE_CODE_OAUTH_TOKEN`), never by copying the host config. The dialog was dismissed with `Esc` right after the capture, so the tool never ran.
+Captured with `node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude --scenarios approval-bash,approval-write` on `linux` using `tmux 3.5a` at `120x40`. Each fixture's `.meta.json` records its own CLI and tmux versions (they differ from the safe-mode set above). The agent ran in an isolated, pre-trusted `CLAUDE_CONFIG_DIR` with `--model haiku --permission-mode manual`; host auth was passed in through the environment (`ANTHROPIC_API_KEY`, or a short-lived OAuth access token as `CLAUDE_CODE_OAUTH_TOKEN`), never by copying the host config. The dialog was dismissed with `Esc` right after the capture, so the tool never ran.
 
 | Agent | CLI Version | Scenario | Expected Status | Dialog Parser |
 | --- | --- | --- | --- | --- |
@@ -101,7 +101,6 @@ These states are not captured yet. Triggering them needs authenticated live LLM 
 To capture opt-in interactive LLM-backed screens locally when you have valid auth and explicitly want to spend tokens:
 
 ```bash
-cd plugin
 node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,pi,agy --scenarios approval-bash,approval-write,approval-command
 ```
 
@@ -110,7 +109,6 @@ node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,pi
 When any local agent CLI updates, re-run the capture script in `--diff` mode to re-capture into a temporary directory and diff normalized screens (both static fixtures and interactive frame sequences) against the checked-in fixtures (exits non-zero on drift):
 
 ```bash
-cd plugin
 node scripts/capture-tui-fixtures.mjs --diff
 ```
 
@@ -118,7 +116,7 @@ To refresh checked-in fixtures after reviewing an intentional upstream UI change
 
 ```bash
 cd plugin
-node scripts/capture-tui-fixtures.mjs
+node ../scripts/capture-tui-fixtures.mjs
 npm run test -- test/tui-fixtures.test.ts test/tui-approvals.test.ts
 ```
 
@@ -140,11 +138,11 @@ npm run test:e2e:real-cli
   3. **Pi** isolated companion installation (`mux.companion`), live Unix-socket companion handshake (`inputMode: "companion"`, `inputReady: true`), and zero-token interrupt.
   4. **Antigravity (`agy`)** isolated cold-start process identification (`Select login method` in isolated `HOME`, asserting host `~/.gemini/antigravity-cli/settings.json` stays untouched).
   5. **Drift check**: runs `capture-tui-fixtures.mjs --diff` against checked-in fixtures (must exit `0`) and against a perturbed fixture copy (must exit `1` with unified diff).
-- **Drift troubleshooting**: if `capture-tui-fixtures.mjs --diff` exits non-zero, inspect the printed unified diff to check whether an upstream CLI changed its prompt wording, cursor glyph, or layout; update parser logic in `plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` (or `plugin/server/tmux/detect.ts`) if needed, then refresh fixtures with `node scripts/capture-tui-fixtures.mjs --scenarios <name>` and re-run `npm test && npm run test:tmux-smoke && npm run test:e2e:real-cli`.
+- **Drift troubleshooting**: if `capture-tui-fixtures.mjs --diff` exits non-zero, inspect the printed unified diff to check whether an upstream CLI changed its prompt wording, cursor glyph, or layout; update parser logic in `plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` (or `plugin/server/tmux/detect.ts`) if needed, then refresh fixtures from the repo root with `node scripts/capture-tui-fixtures.mjs --scenarios <name>` and re-run `npm test && npm run test:tmux-smoke && npm run test:e2e:real-cli` from `plugin/`.
 
 ## Nightly Real-CLI TUI Drift Check (CI)
 
-`.github/workflows/ci-nightly-compat.yml` runs an independent, non-blocking `real-cli` job (`ubuntu-latest`, `permissions: contents: read`, zero secrets, zero LLM calls) that installs the latest `claude`, `codex`, `pi`, and `agy` CLIs and evaluates fresh captures with `plugin/scripts/nightly-real-cli-check.mjs`:
+`.github/workflows/ci-nightly-compat.yml` runs an independent, non-blocking `real-cli` job (`ubuntu-latest`, `permissions: contents: read`, zero secrets, zero LLM calls) that installs the latest `claude`, `codex`, `pi`, and `agy` CLIs and evaluates fresh captures with `scripts/nightly-real-cli-check.mjs`:
 
 - **What is tested nightly**:
   - `test:e2e:real-cli` canary checks (`PASEO_MUX_REAL_CLI_SKIP_TEXT_DIFF=1`, `PASEO_MUX_E2E_REQUIRED=1`) against an isolated `paseo` daemon and isolated `tmux` server.
@@ -164,4 +162,4 @@ npm run test:e2e:real-cli
 
 ## Privacy & Redaction
 
-`plugin/scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname (unless it is just an agent/product name such as `claude`), email addresses, API key/token patterns, and (for prompt captures) every credential string passed to the agent before writing any fixture — evaluating redactions over visible text mapped back onto raw ANSI output so tokens adjacent to or split across escape sequences are scrubbed without corrupting SGR codes. The isolated tmux server starts with `-f /dev/null`, so the user's `tmux.conf` never applies, and the host agent's own `CLAUDE*` / `CODEX_*` environment is not inherited. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures (both raw and ANSI-stripped) contain no personal paths, emails, or secret patterns.
+`scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname (unless it is just an agent/product name such as `claude`), email addresses, API key/token patterns, and (for prompt captures) every credential string passed to the agent before writing any fixture — evaluating redactions over visible text mapped back onto raw ANSI output so tokens adjacent to or split across escape sequences are scrubbed without corrupting SGR codes. The isolated tmux server starts with `-f /dev/null`, so the user's `tmux.conf` never applies, and the host agent's own `CLAUDE*` / `CODEX_*` environment is not inherited. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures (both raw and ANSI-stripped) contain no personal paths, emails, or secret patterns.

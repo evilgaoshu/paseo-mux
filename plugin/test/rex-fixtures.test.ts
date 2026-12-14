@@ -30,7 +30,7 @@ import {
   main as runRecordRexFixtures,
   normalizeRexText,
   recordRexFixtures,
-} from "../scripts/record-rex-fixtures.mjs";
+} from "../../scripts/record-rex-fixtures.mjs";
 import {
   createFixtureExecRex,
   hasRecordedRexFixtures,
@@ -40,7 +40,7 @@ import {
 
 /**
  * Create a self-contained stub `rex` executable in `dir` for end-to-end testing of
- * `plugin/scripts/record-rex-fixtures.mjs` (never checked in as a real golden fixture).
+ * `scripts/record-rex-fixtures.mjs` (never checked in as a real golden fixture).
  */
 async function createStubRexBin(dir: string, logPath: string): Promise<string> {
   const binPath = join(dir, "stub-rex");

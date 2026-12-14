@@ -44,8 +44,8 @@ jobs:
         id: install_herdr_core
         run: |
           set -euo pipefail
-          HC_VERSION="$(node scripts/read-compat.mjs herdrCore.version)"
-          HC_SHA256="$(node scripts/read-compat.mjs herdrCore.linuxX64Sha256)"
+          HC_VERSION="$(node ../scripts/read-compat.mjs herdrCore.version)"
+          HC_SHA256="$(node ../scripts/read-compat.mjs herdrCore.linuxX64Sha256)"
           mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
           curl -fsSL --retry 3 "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
           echo "${HC_SHA256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
@@ -60,8 +60,8 @@ jobs:
       - name: Install Rex (Linux, SHA256-verified)
         run: |
           set -euo pipefail
-          REX_COMMIT="$(node scripts/read-compat.mjs rex.commit)"
-          REX_SHA256="$(node scripts/read-compat.mjs rex.linuxAmd64Sha256)"
+          REX_COMMIT="$(node ../scripts/read-compat.mjs rex.commit)"
+          REX_SHA256="$(node ../scripts/read-compat.mjs rex.linuxAmd64Sha256)"
           mkdir -p "${RUNNER_TEMP}/rex-bin"
           curl -fsSL --retry 3 "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-linux-amd64.tar.gz" -o "${RUNNER_TEMP}/rex.tar.gz"
           echo "${REX_SHA256}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -

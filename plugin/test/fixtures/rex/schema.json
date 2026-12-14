@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Rex Golden Fixture Manifest and Case Schema",
-  "description": "Documentation schema for real Superlogical `rex` CLI golden fixtures recorded by plugin/scripts/record-rex-fixtures.mjs. This file is a schema document only, not a recorded fixture.",
+  "description": "Documentation schema for real Superlogical `rex` CLI golden fixtures recorded by scripts/record-rex-fixtures.mjs. This file is a schema document only, not a recorded fixture.",
   "definitions": {
     "meta": {
       "type": "object",

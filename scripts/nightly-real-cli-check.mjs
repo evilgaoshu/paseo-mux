@@ -16,9 +16,9 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PLUGIN_DIR = path.resolve(SCRIPT_DIR, "..");
+const PLUGIN_DIR = path.resolve(SCRIPT_DIR, "..", "plugin");
 const DEFAULT_BASELINE_DIR = path.join(PLUGIN_DIR, "test", "fixtures", "tui");
-const CAPTURE_SCRIPT = path.join(PLUGIN_DIR, "scripts", "capture-tui-fixtures.mjs");
+const CAPTURE_SCRIPT = path.join(SCRIPT_DIR, "capture-tui-fixtures.mjs");
 const VITEST_BIN = path.join(PLUGIN_DIR, "node_modules", "vitest", "vitest.mjs");
 const DEFAULT_ARTIFACT_NAME = "real-cli-captured-screens";
 export const SUPPORTED_AGENTS = /** @type {const} */ (["claude", "codex", "pi", "agy"]);

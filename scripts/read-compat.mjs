@@ -86,7 +86,7 @@ if (!keyPath) {
   process.exit(1);
 }
 
-const compatPath = fileURLToPath(new URL("../server/compat.ts", import.meta.url));
+const compatPath = fileURLToPath(new URL("../plugin/server/compat.ts", import.meta.url));
 const source = readFileSync(compatPath, "utf8");
 /** @type {unknown} */
 let current = parseUpstreamBaselines(source);

@@ -17,19 +17,12 @@ const DECLARATION = /\.d\.[cm]?ts$/;
 
 const RUNTIME_ROOTS = ["index.server.ts", "index.client.tsx", "server", "shared", "client", "harness-extension"];
 
-/** Scripts a user runs (setup guide, uninstall). They ship with the plugin and are scanned. */
+/**
+ * Scripts a user runs (setup guide, uninstall). They ship with the plugin and are scanned.
+ * Development and CI scripts live at repo-root `../scripts/` outside the shipped `plugin/` package, so they are
+ * neither shipped nor scanned here; `plugin/scripts/` holds only shipped user scripts with zero dev-script exemptions.
+ */
 const USER_SCRIPTS = ["scripts/install-tmux-hooks.mjs", "scripts/uninstall-hooks.mjs", "scripts/install-pi-companion.mjs"];
-
-/** Development and CI scripts: never run on a user's machine by the plugin or the setup guide. Not scanned. */
-const DEV_SCRIPTS: Record<string, string> = {
-  "scripts/bench-agy-hook.mjs": "local micro-benchmark for agy hook POSIX sh fast-exit vs python3 latency",
-  "scripts/capture-tui-fixtures.mjs": "records TUI fixtures; serves a throwaway 127.0.0.1 HTTP stub to the agent CLIs",
-  "scripts/nightly-real-cli-check.mjs": "nightly CI canary",
-  "scripts/read-compat.mjs": "CI helper that prints pinned upstream versions",
-  "scripts/record-rex-fixtures.mjs": "records Rex golden fixtures",
-  "scripts/sync-companion-source.mjs": "dev-time code generation",
-  "scripts/typecheck-e2e-frontend.mjs": "dev/CI typecheck wrapper",
-};
 
 /** Modules whose only purpose is network I/O (or that can reach the network). Never allowed. */
 const FORBIDDEN_MODULES = new Set([
@@ -251,13 +244,10 @@ describe("no network requests of its own (AGENTS.md hard constraint)", () => {
     expect(stale).toEqual([]);
   });
 
-  it("every script under scripts/ is classified as a user script or a dev script", () => {
-    const scripts = readdirSync(join(ROOT, "scripts"))
-      .filter((name) => SOURCE.test(name))
-      .map((name) => `scripts/${name}`);
-    const unclassified = scripts.filter((rel) => !USER_SCRIPTS.includes(rel) && !(rel in DEV_SCRIPTS));
-    expect(unclassified).toEqual([]);
-    const missing = [...USER_SCRIPTS, ...Object.keys(DEV_SCRIPTS)].filter((rel) => !scripts.includes(rel));
-    expect(missing).toEqual([]);
+  it("every script under plugin/scripts/ is a shipped user script (no dev scripts)", () => {
+    const scripts = walk(join(ROOT, "scripts"))
+      .map((file) => relative(ROOT, file).split("\\").join("/"))
+      .sort();
+    expect(scripts).toEqual([...USER_SCRIPTS].sort());
   });
 });

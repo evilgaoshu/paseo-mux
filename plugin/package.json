@@ -28,8 +28,8 @@
     "assets/"
   ],
   "scripts": {
-    "lint": "biome lint --diagnostic-level=warn --error-on-warnings .",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json && node scripts/typecheck-e2e-frontend.mjs",
+    "lint": "biome lint --diagnostic-level=warn --error-on-warnings . ../scripts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json && node ../scripts/typecheck-e2e-frontend.mjs",
     "typecheck:e2e-frontend": "tsc --noEmit -p tsconfig.e2e-frontend.json",
     "test": "vitest run",
     "test:tmux-smoke": "vitest run -c vitest.tmux-smoke.config.ts",
@@ -39,7 +39,7 @@
     "test:e2e:real-cli": "vitest run -c vitest.e2e-real-cli.config.ts",
     "test:e2e:frontend": "vitest run -c vitest.e2e-frontend.config.ts",
     "install:pi-companion": "node scripts/install-pi-companion.mjs",
-    "sync:companion-source": "node scripts/sync-companion-source.mjs"
+    "sync:companion-source": "node ../scripts/sync-companion-source.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

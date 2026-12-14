@@ -477,10 +477,10 @@ describe("nightly-compat-issue", () => {
     const yaml = await readFile(workflowPath, "utf8");
 
     // Reads herdr-core and Rex baselines dynamically from server/compat.ts via scripts/read-compat.mjs.
-    expect(yaml).toContain("node scripts/read-compat.mjs herdrCore.version");
-    expect(yaml).toContain("node scripts/read-compat.mjs herdrCore.linuxX64Sha256");
-    expect(yaml).toContain("node scripts/read-compat.mjs rex.commit");
-    expect(yaml).toContain("node scripts/read-compat.mjs rex.linuxAmd64Sha256");
+    expect(yaml).toContain("node ../scripts/read-compat.mjs herdrCore.version");
+    expect(yaml).toContain("node ../scripts/read-compat.mjs herdrCore.linuxX64Sha256");
+    expect(yaml).toContain("node ../scripts/read-compat.mjs rex.commit");
+    expect(yaml).toContain("node ../scripts/read-compat.mjs rex.linuxAmd64Sha256");
     expect(yaml).not.toMatch(/HERDR_CORE_VERSION:/);
     expect(yaml).not.toMatch(/HERDR_CORE_SHA256_LINUX_X86_64:/);
     expect(yaml).not.toMatch(/REX_COMMIT:/);
@@ -885,7 +885,7 @@ describe("nightly-compat-issue", () => {
     expect(canary).toMatch(/LANG:\s*["']?C\.UTF-8["']?/);
     expect(canary).toMatch(/persist-credentials:\s*false/);
     expect(canary).not.toContain("--include-prompts");
-    expect(canary).toContain("node scripts/nightly-real-cli-check.mjs");
+    expect(canary).toContain("node ../scripts/nightly-real-cli-check.mjs");
     expect(canary).toContain("real-cli-report");
     expect(canary).toContain("real-cli-captured-screens");
 

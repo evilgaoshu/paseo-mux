@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "recordedBy": "plugin/scripts/record-rex-fixtures.mjs",
+  "recordedBy": "scripts/record-rex-fixtures.mjs",
   "recordedAt": "2026-12-09T01:44:58.650Z",
   "platform": "darwin-arm64",
   "mode": "full",

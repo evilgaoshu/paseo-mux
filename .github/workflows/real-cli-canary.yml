@@ -210,7 +210,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/real-cli-report" "${RUNNER_TEMP}/real-cli-captured"
-          node scripts/nightly-real-cli-check.mjs \
+          node ../scripts/nightly-real-cli-check.mjs \
             --install-meta "${RUNNER_TEMP}/real-cli-install-meta.json" \
             --report-out "${RUNNER_TEMP}/real-cli-report/real-cli-report.json" \
             --artifacts-dir "${RUNNER_TEMP}/real-cli-captured"

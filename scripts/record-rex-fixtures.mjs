@@ -18,7 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_FIXTURES_DIR = path.resolve(SCRIPT_DIR, "..", "test", "fixtures", "rex");
+export const DEFAULT_FIXTURES_DIR = path.resolve(SCRIPT_DIR, "..", "plugin", "test", "fixtures", "rex");
 export const REX_FIXTURE_SCHEMA_VERSION = 1;
 /** Strictly above `REX_BLOCK_EVENT_ARGV_MAX_BYTES` (100 KiB = 102,400 bytes) to exercise the `-` stdin path. */
 export const LARGE_BLOCK_EVENT_TEXT_BYTES = 105 * 1024;
@@ -1615,7 +1615,7 @@ export async function recordRexFixtures(options) {
     /** @type {RexFixtureMeta} */
     const meta = {
       schemaVersion: REX_FIXTURE_SCHEMA_VERSION,
-      recordedBy: "plugin/scripts/record-rex-fixtures.mjs",
+      recordedBy: "scripts/record-rex-fixtures.mjs",
       recordedAt: new Date().toISOString(),
       platform: `${platform}-${os.arch()}`,
       mode: allowMutating ? "full" : "read-only",
@@ -1868,7 +1868,7 @@ export function parseCliArgs(argv) {
   return parsed;
 }
 
-const USAGE = `Usage: node plugin/scripts/record-rex-fixtures.mjs [options]
+const USAGE = `Usage: node scripts/record-rex-fixtures.mjs [options]
 
 Record or diff real Superlogical \`rex\` CLI golden fixtures.
 
@@ -1918,7 +1918,7 @@ export async function main(argv, io = {}) {
     if (!existing) {
       error(
         `No checked-in golden fixtures found at ${path.join(args.outDir, "meta.json")}. ` +
-          `Record them first with: node plugin/scripts/record-rex-fixtures.mjs --allow-mutating --out ${args.outDir}`,
+          `Record them first with: node scripts/record-rex-fixtures.mjs --allow-mutating --out ${args.outDir}`,
       );
       return 1;
     }

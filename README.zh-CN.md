@@ -269,8 +269,8 @@ npm run test:tmux-smoke                                # 真实 tmux 集成冒�
 npm run test:herdr-core-smoke                          # 真实 herdr-core 冒烟测试（无 PATH 时自动跳过）
 npm run test:rex-smoke                                 # 在独立的 `rex server run` 上跑真实 Rex 冒烟测试（无 PATH 时自动跳过）
 npm run test:e2e:daemon                                # 隔离 paseo daemon + 真实 tmux 端到端门禁（无 paseo/tmux 时自动跳过）
-node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # 重新录制并对比 Rex golden fixtures
-node scripts/capture-tui-fixtures.mjs --diff                   # 在隔离 tmux 中重新抓取真实 Agent TUI fixtures
+node ../scripts/record-rex-fixtures.mjs --allow-mutating --diff   # 重新录制并对比 Rex golden fixtures
+node ../scripts/capture-tui-fixtures.mjs --diff                   # 在隔离 tmux 中重新抓取真实 Agent TUI fixtures
 ```
 
 Linux CI 会运行以上除 fixture 脚本外的全部测试。macOS CI（`ci-macos.yml`，arm64，不是合并门禁）运行单元测试、tmux、Rex、herdr-core 冒烟测试以及 daemon 端到端门禁。

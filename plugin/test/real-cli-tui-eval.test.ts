@@ -6,12 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   buildScenarioSpecs,
   buildSequenceSpecs,
-} from "../scripts/capture-tui-fixtures.mjs";
+} from "../../scripts/capture-tui-fixtures.mjs";
 import {
   formatSummaryTable,
   mergeInstallMeta,
   parseArgs as parseCheckArgs,
-} from "../scripts/nightly-real-cli-check.mjs";
+} from "../../scripts/nightly-real-cli-check.mjs";
 import {
   evaluateCapturedDirectory,
   evaluateSequenceFixture,

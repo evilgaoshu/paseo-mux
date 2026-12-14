@@ -5,7 +5,7 @@ import {
   buildSequenceSpecs,
   diffFixtureScreens,
   diffFixtureSequences,
-} from "../../scripts/capture-tui-fixtures.mjs";
+} from "../../../scripts/capture-tui-fixtures.mjs";
 import type { AgentStatus } from "../../server/backend/protocol.js";
 import { stripAnsi } from "../../server/backend/shell-quote.js";
 import { parseInputBox } from "../../server/harness/prompt-guard-parsers.js";

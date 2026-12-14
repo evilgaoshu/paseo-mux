@@ -16,7 +16,7 @@ import {
   redactScreenText,
   stripAnsiEscapes,
   trimCapturedScreen,
-} from "../scripts/capture-tui-fixtures.mjs";
+} from "../../scripts/capture-tui-fixtures.mjs";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import { stripAnsi } from "../server/backend/shell-quote.js";
