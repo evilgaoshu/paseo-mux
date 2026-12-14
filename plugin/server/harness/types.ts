@@ -605,6 +605,13 @@ export interface HarnessAdapter {
   readonly blockedHint: string;
   /** Optional: input companion install check; a not-ok result keeps import read-only. */
   inputCompanionStatus?(): Promise<{ ok: boolean; diagnostic?: string }>;
+  /**
+   * Optional: called once after a `+ New` launch reports ready and before the first binding validates, with the
+   * launched local occupant's PID. Waits (bounded, best effort) until the adapter's input channel for that process is
+   * reachable, so the first binding does not record a startup-time fallback identity that the next validation would
+   * freeze as `input_identity_changed`. Must resolve on timeout or abort; never sends input.
+   */
+  awaitLaunchedInput?(pid: number, signal: AbortSignal): Promise<void>;
   /** Optional: structured install status of this adapter's companion extension (overview/diagnostics). */
   companionStatus?(ctx?: HarnessHostContext): Promise<CompanionInstallStatus>;
   /** Writes the input companion. Only ever called for an explicit user action; `replace` overwrites a file that isn't ours. */

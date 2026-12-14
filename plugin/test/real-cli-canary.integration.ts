@@ -548,13 +548,18 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
 
       try {
         const live = await waitFor(
-          "Pi process identification + live companion handshake",
+          "Pi process identification + live companion handshake + idle",
           async () => {
             const ov = await call(muxOverviewRpc, {});
             const found = ov.workspaces
               .flatMap((w) => w.tabs.flatMap((t) => t.agents))
               .find((a) => a.paseoAgentId === agentId && a.kind === "pi" && a.provider === "mux-pi");
-            return found && found.inputMode === "companion" && found.inputReady === true ? found : undefined;
+            // tmux reports one `screen_changed` "working" sample while Pi re-renders as its companion connects (Pi's
+            // footer never looks like an idle prompt), so wait for idle instead of sampling the first match; a Pi
+            // stuck in "working" still times out here.
+            return found && found.inputMode === "companion" && found.inputReady === true && found.status === "idle"
+              ? found
+              : undefined;
           },
           35_000,
         );

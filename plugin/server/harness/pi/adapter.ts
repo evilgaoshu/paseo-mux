@@ -4,6 +4,7 @@ import { processInstanceId } from "../process-identity.js";
 import { createProcessMatcher } from "../kit/process-match.js";
 import type { HarnessAdapter, PaneObservation } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
+import { awaitPiLaunchedInput } from "./launch-input.js";
 import { listPiCommands } from "./commands.js";
 import { piCatalogCacheKey, piLaunchArgs, readPiCatalog } from "./models.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
@@ -188,6 +189,7 @@ export const piAdapter: PiAdapter = {
   inputReachable: piInputMode,
   isOccupantInputModeCompatible: isPiOccupantInputModeCompatible,
   inputCompanionStatus: () => piCompanionDiagnostic(),
+  awaitLaunchedInput: (pid, signal) => awaitPiLaunchedInput(pid, signal),
   companionStatus: (ctx) => piCompanionInstallStatus(ctx?.env, ctx?.home),
   installCompanion: (ctx, { replace }) => installPiCompanion({ replace, env: ctx?.env, home: ctx?.home }),
   reloadCompanion: (target, ctx) => reloadPiCompanion(target, ctx),
