@@ -41,6 +41,11 @@ import {
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -591,20 +596,18 @@ esac
     await writeFile(claudeBin, `#!${nodeLink}\n${fakeClaudeSource}`, "utf8");
     await chmod(claudeBin, 0o755);
 
+    // Isolate `rex` (prevent macOS `/Applications/Rex.app/Contents/MacOS/rex` fallback) and unstubbed host agent CLIs.
+    await writeRexUnreachableStub(binDir);
+    await writeUnavailableAgentCliStubs(binDir, { exclude: ["agy", "claude"] });
+
     port = await allocateFreePort();
     origin = `http://127.0.0.1:${port}`;
     env = buildSandboxEnv(root, paseoHome, port, binDir, eventLogPath, gateDir);
 
-    await writeFile(
-      join(paseoHome, "config.json"),
-      `${JSON.stringify({
-        version: 1,
-        pluginsEnabled: true,
-        features: { webUi: { enabled: true }, dictation: { enabled: false }, voiceMode: { enabled: false } },
-        daemon: { listen: `127.0.0.1:${port}`, relay: { enabled: false }, usage: { enabled: false } },
-      }, null, 2)}\n`,
-      "utf8",
-    );
+    await writeIsolatedDaemonConfig(paseoHome, {
+      features: { webUi: { enabled: true } },
+      daemon: { listen: `127.0.0.1:${port}` },
+    });
 
     // Start isolated herdr-core so BOTH herdr-core and tmux are reachable for `+ New` Backend selector testing.
     const { stdout: hcStartOut } = await execFileAsync(herdrCoreBin!, ["server", "start", "--json"], { env, timeout: 10_000 });

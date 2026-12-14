@@ -50,6 +50,11 @@ import {
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
   allowlist: [
@@ -383,6 +388,11 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
       await writeFile(piBin, `#!${nodeLink}\n${fakePiSource}`, "utf8");
       await chmod(piBin, 0o755);
 
+      if (driver.backend !== "rex") {
+        await writeRexUnreachableStub(binDir);
+      }
+      await writeUnavailableAgentCliStubs(binDir, { exclude: ["pi"] });
+
       // Login shells (e.g. macOS tmux/Rex) must still resolve sandbox `bin/pi` and `PI_CODING_AGENT_DIR` first.
       const rcSnippet = [
         `export PATH=${JSON.stringify(`${binDir}:${dirname(process.execPath)}`)}:"$PATH"`,
@@ -401,10 +411,7 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
         "utf8",
       );
 
-      await writeFile(
-        join(paseoHome, "config.json"),
-        `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-      );
+      await writeIsolatedDaemonConfig(paseoHome);
 
       const hcBaseEnv: NodeJS.ProcessEnv = {
         HOME: join(root, "h"),

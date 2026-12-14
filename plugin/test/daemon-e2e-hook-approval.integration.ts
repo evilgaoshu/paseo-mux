@@ -44,6 +44,11 @@ import {
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -541,16 +546,18 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       await writeFile(claudeBin, `#!${nodeLink}\n${fakeSource}`, "utf8");
       await chmod(claudeBin, 0o755);
 
+      if (driver.backend !== "rex") {
+        await writeRexUnreachableStub(binDir);
+      }
+      await writeUnavailableAgentCliStubs(binDir, { exclude: ["claude"] });
+
       await writeFile(
         join(root, "c", "herdr-core", "config.toml"),
         'notes = false\nshell = ["/bin/sh"]\n',
         "utf8",
       );
 
-      await writeFile(
-        join(paseoHome, "config.json"),
-        `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-      );
+      await writeIsolatedDaemonConfig(paseoHome);
 
       const hcBaseEnv: NodeJS.ProcessEnv = {
         HOME: join(root, "h"),

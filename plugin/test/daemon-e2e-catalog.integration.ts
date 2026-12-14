@@ -28,6 +28,11 @@ import {
   auditDaemonLogFiles,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -266,11 +271,10 @@ describe.skipIf(!runnable)("paseo daemon cold-start model & thinking catalog E2E
       await mkdir(dir, { recursive: true });
     }
     await seedSandboxCatalogs(homeDir, binDir);
-    // Plugins are off by default; usage polling is disabled so no external quota probes run.
-    await writeFile(
-      join(paseoHome, "config.json"),
-      `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-    );
+    await writeRexUnreachableStub(binDir);
+    await writeUnavailableAgentCliStubs(binDir, { exclude: ["agy"] });
+    // Plugins are off by default; disable relay, usage, dictation, and voiceMode so no external network calls run.
+    await writeIsolatedDaemonConfig(paseoHome);
     env = sandboxEnv(root, paseoHome, socket, binDir);
 
     const out = openSync(daemonLog, "a");

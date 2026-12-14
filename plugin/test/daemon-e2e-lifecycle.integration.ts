@@ -23,7 +23,7 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
@@ -47,6 +47,11 @@ import {
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
   allowlist: [
@@ -132,6 +137,7 @@ function sandboxEnv(
   root: string,
   paseoHome: string,
   socket: string,
+  stubBinDir: string,
   eventLogPath: string,
   gateDir: string,
   hcSocketPath: string,
@@ -142,8 +148,13 @@ function sandboxEnv(
     if (key === "VITEST" || key.startsWith("VITEST_") || key === "NODE_ENV") continue;
     env[key] = value;
   }
+  const basePath = env.PATH ?? "/usr/bin:/bin";
   return {
     ...env,
+    // Keep `binDir` (interactive `fake-claude` launched by absolute path in panes) OFF daemon PATH so Paseo's
+    // built-in Claude SDK provider never spawns `fake-claude` directly; prepend `stubBinDir` (fast-exit stubs)
+    // so CLI version probes never leak into host CLIs or `/Applications/Rex.app`.
+    PATH: basePath ? `${stubBinDir}${delimiter}${basePath}` : stubBinDir,
     SHELL: "/bin/sh",
     PASEO_HOME: paseoHome,
     PASEO_LISTEN: socket,
@@ -333,6 +344,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       const socket = join(root, "d.sock");
       const workDir = join(root, "w");
       const binDir = join(root, "bin");
+      const stubBinDir = join(root, "stub-bin");
       const eventLogPath = join(root, "events.jsonl");
       const gateDir = join(root, "gates");
       const daemonLog = join(root, "daemon.out");
@@ -341,6 +353,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         paseoHome,
         workDir,
         binDir,
+        stubBinDir,
         gateDir,
         join(root, "h"),
         join(root, "r"),
@@ -352,8 +365,8 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         await mkdir(dir, { recursive: true });
       }
 
-      // Deterministic fake `claude` binary on sandbox PATH: `#!<binDir>/node` so `isClaudeProcess`
-      // stably detects `argv[0]=node`, `argv[1]=.../bin/claude` on both macOS and Linux CI.
+      // Deterministic fake `claude` binary launched by absolute path in backend panes: `#!<binDir>/node` so
+      // `isClaudeProcess` stably detects `argv[0]=node`, `argv[1]=.../bin/claude` on both macOS and Linux CI.
       const nodeLink = join(binDir, "node");
       await symlink(process.execPath, nodeLink);
       const fakeSource = await readFile(FAKE_CLAUDE_SRC, "utf8");
@@ -361,16 +374,18 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       await writeFile(claudeBin, `#!${nodeLink}\n${fakeSource}`, "utf8");
       await chmod(claudeBin, 0o755);
 
+      if (driver.backend !== "rex") {
+        await writeRexUnreachableStub(stubBinDir);
+      }
+      await writeUnavailableAgentCliStubs(stubBinDir);
+
       await writeFile(
         join(root, "c", "herdr-core", "config.toml"),
         'notes = false\nshell = ["/bin/sh"]\n',
         "utf8",
       );
 
-      await writeFile(
-        join(paseoHome, "config.json"),
-        `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-      );
+      await writeIsolatedDaemonConfig(paseoHome);
 
       const hcBaseEnv: NodeJS.ProcessEnv = {
         HOME: join(root, "h"),
@@ -387,7 +402,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         session: HC_SESSION,
       });
 
-      const env = sandboxEnv(root, paseoHome, socket, eventLogPath, gateDir, hcSocketPath);
+      const env = sandboxEnv(root, paseoHome, socket, stubBinDir, eventLogPath, gateDir, hcSocketPath);
       const hcServerEnv: NodeJS.ProcessEnv = { ...env };
       delete hcServerEnv.HC_SOCKET;
 

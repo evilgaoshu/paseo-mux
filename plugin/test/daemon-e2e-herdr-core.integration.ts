@@ -37,6 +37,11 @@ import {
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
   allowlist: [
@@ -300,11 +305,10 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
     );
     await chmod(claudeStub, 0o755);
 
-    // Stub `rex` on sandbox PATH so macOS hosts with `/Applications/Rex.app` never auto-start a host Rex server
-    // during plugin startup or `getProvidersSnapshot()` before settings are written (exit code 4 = server unreachable).
-    const rexStub = join(binDir, "rex");
-    await writeFile(rexStub, "#!/bin/sh\necho 'server unreachable' >&2\nexit 4\n", "utf8");
-    await chmod(rexStub, 0o755);
+    // Stub `rex` and unstubbed agent CLIs on sandbox PATH so macOS hosts with `/Applications/Rex.app`
+    // or local agent CLIs never leak into startup/probes.
+    await writeRexUnreachableStub(binDir);
+    await writeUnavailableAgentCliStubs(binDir, { exclude: ["claude"] });
 
     // Ensure login shells (e.g. tmux default shells on macOS running /etc/profile + path_helper) still resolve our stub first.
     const pathLine = `export PATH=${JSON.stringify(`${binDir}:${dirname(process.execPath)}`)}:"$PATH"\n`;
@@ -312,10 +316,7 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
       await writeFile(join(root, "h", rc), pathLine, "utf8");
     }
 
-    await writeFile(
-      join(paseoHome, "config.json"),
-      `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-    );
+    await writeIsolatedDaemonConfig(paseoHome);
 
     env = sandboxEnv(root, paseoHome, socket, binDir, hcSocket);
 
