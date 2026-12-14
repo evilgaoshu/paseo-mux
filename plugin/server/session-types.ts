@@ -65,6 +65,8 @@ export interface SessionDeps {
   approvalSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** Optional callback fired when a session's pending approval/question card state changes. */
   onApprovalChange?: () => void;
+  /** Optional callback fired when an open session transitions to read-only (`freeze`). */
+  onSessionFreeze?: () => void;
   /** Tests: override how long a disconnect must persist before emitting a warning notice (default 5000ms). */
   connectivityNoticeDelayMs?: number;
   /** Tests: override minimum cooldown between repeated disconnect notices (default 5m). */

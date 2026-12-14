@@ -74,13 +74,12 @@ export function fetchCachedPaneProcess(
   const existing = processCache?.get(paneId);
   if (existing) return existing;
   const promise = withDeadline(
-    req("pane.process_info", { pane_id: paneId, cached: true }).then(
-      (reply) => {
+    req("pane.process_info", { pane_id: paneId, cached: true })
+      .then((reply) => {
         const parsed = PaneProcessInfoResultSchema.parse(reply).process_info;
         return parsed.pane_id === paneId ? parsed : null;
-      },
-      () => null,
-    ),
+      })
+      .catch(() => null),
     FACTS_DEADLINE_MS,
   );
   processCache?.set(paneId, promise);

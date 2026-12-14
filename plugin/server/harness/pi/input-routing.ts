@@ -484,3 +484,12 @@ export async function piInputMode(
   if (supportsBackendFallback(pane?.capabilities)) return "degraded";
   return "readonly";
 }
+
+/**
+ * A chat bound via degraded backend fallback (`backend:...`) can never match a live companion socket:
+ * `validateAgent` / `validateOnOpen` will always freeze it with `input_identity_changed`.
+ * Returns `true` for all other modes so transient probe failures never drop a live binding.
+ */
+export function isPiOccupantInputModeCompatible(instanceId: string, inputMode: InputMode): boolean {
+  return !(isBackendInstance(instanceId) && inputMode === "companion");
+}

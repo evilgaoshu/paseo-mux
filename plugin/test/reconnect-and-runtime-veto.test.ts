@@ -329,14 +329,25 @@ describe("mux.chat.reconnect", () => {
       const afterCooldown = await harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, {});
       expect(afterCooldown).toEqual({ reconnected: ["chat-b"], skipped: ["chat-a"], skipReasons: { "chat-a": "reload_failed" } });
 
-      // Manual force: true bypasses the 20s cooldown AND reconnects a frozen (outcome: "readonly") session!
+      // Manual force: true bypasses the 20s cooldown on an unopened live chat.
       failA = false;
-      harness.openSessions.add({ isAborted: false, paseoAgentId: "chat-a", state: { outcome: "readonly" } } as never);
       const forced = await harness.call<{ reconnected: string[]; skipped: string[] }>(muxChatReconnectRpc.name, {
         agentId: "chat-a",
         force: true,
       });
       expect(forced).toEqual({ reconnected: ["chat-a"], skipped: [] });
+
+      // A frozen (outcome: "readonly") session is permanently read-only and must not be reconnected even with force: true.
+      harness.openSessions.add({ isAborted: false, paseoAgentId: "chat-a", state: { outcome: "readonly" } } as never);
+      const forcedFrozen = await harness.call<{ reconnected: string[]; skipped: string[]; skipReasons?: Record<string, string> }>(muxChatReconnectRpc.name, {
+        agentId: "chat-a",
+        force: true,
+      });
+      expect(forcedFrozen).toEqual({
+        reconnected: [],
+        skipped: ["chat-a"],
+        skipReasons: { "chat-a": "pane_unavailable" },
+      });
     } finally {
       harness.stop();
     }

@@ -21,9 +21,9 @@ import { cacheInfo } from "./activity.js";
 import { summarizePendingDecision } from "./approvals-summary.js";
 import type { ObservabilityLiveInput } from "./observability.js";
 import { backendKindOfId, shellQuoteArg } from "./rpc-attach.js";
-import { muxChats, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
+import { muxChats, occupantReplaced, ownerAdapter, paneProcesses, reconcileChats, type MuxChat } from "./rpc-chats.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
-import { fetchCachedPaneProcess, type AgentFacts } from "./rpc-probes.js";
+import { FACTS_DEADLINE_MS, fetchCachedPaneProcess, type AgentFacts } from "./rpc-probes.js";
 import { errorMessage, withDeadline } from "./rpc-support.js";
 
 function sampleProcessPid(proc: PaneProcessInfo | null | undefined): number | null {
@@ -133,11 +133,7 @@ export async function buildOverviewSnapshot(
         processCache.set(target.pane_id, Promise.resolve(proc));
       }
     }
-    const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
-    if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
-      const ownerIds = [...reconciled.values()].map((entry) => entry.owner.agentId);
-      void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
-    }
+    const initialReconciled = reconcileChats(chats, live, resolver, fetchedProcesses, { openSessions: deps.openSessions });
     const localAgents = agents.filter(
       (agent) => (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null,
     );
@@ -145,14 +141,14 @@ export async function buildOverviewSnapshot(
     const isRestartEligible = (agent: AgentInfo): boolean => {
       if (isPlain(agent)) return false;
       if ((remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null) return false;
-      const resolved = ownerAdapter(reconciled, agent, resolver);
+      const resolved = ownerAdapter(initialReconciled, agent, resolver);
       const adapter = resolved && enabled(resolved.id) ? resolved : undefined;
       return Boolean(adapter?.launch && adapter.resumeArgs && agent.agent_session);
     };
     const restartCandidates = agents.filter(isRestartEligible);
     const resolveAttach = attach.createAttachResolver();
     const [inputReady, blockingSubprocesses, restartProcesses, attachSpecs, , facts] = await Promise.all([
-      probes.readInputReady(active.req, agents, reconciled, enabled, processCache, active.capabilities),
+      probes.readInputReady(active.req, agents, initialReconciled, enabled, processCache, active.capabilities),
       probes.readBlockingSubprocesses(active.req, workingAgents, fetchedProcesses, processCache),
       Promise.all(
         restartCandidates.map(async (agent): Promise<[string, PaneProcessInfo | null]> => {
@@ -181,13 +177,47 @@ export async function buildOverviewSnapshot(
       ),
       Promise.all(
         agents.map(async (agent): Promise<[string, AgentFacts]> => {
-          const owner = ownerAdapter(reconciled, agent, resolver);
+          const owner = ownerAdapter(initialReconciled, agent, resolver);
           // A pane with no agent has no session file: nothing is read for it.
           const activeOwner = owner && enabled(owner.id) && !isPlain(agent) ? owner : undefined;
-          return [agent.terminal_id, await probes.readFacts(agent, reconciled.get(agent.terminal_id)?.owner.lastActivityAt ?? null, activeOwner)];
+          return [agent.terminal_id, await probes.readFacts(agent, initialReconciled.get(agent.terminal_id)?.owner.lastActivityAt ?? null, activeOwner)];
         }),
       ).then((entries) => new Map(entries)),
     ]);
+    // If a live pane's input mode upgraded (e.g. Pi companion loaded via manual `/reload`) or its cached
+    // foreground process indicates replacement before an open session ran its fallback reconcile timer,
+    // reconcile it with uncached validation now so it freezes and releases `paneClaims` before overview
+    // offers a fresh bind (and never drops a healthy active session on a stale cached snapshot).
+    const staleOpenSessions = (deps.openSessions?.all() ?? []).filter((session) => {
+      if (session.state?.outcome !== "active") return false;
+      const occupant = session.state.binding?.occupant;
+      const terminalId = session.state.binding?.terminalId;
+      if (!occupant || !terminalId || !session.adapter) return false;
+      const liveMode = inputReady.get(terminalId);
+      if (
+        occupant.instanceId &&
+        session.adapter.isOccupantInputModeCompatible &&
+        liveMode &&
+        !session.adapter.isOccupantInputModeCompatible(occupant.instanceId, liveMode)
+      ) {
+        return true;
+      }
+      const proc = fetchedProcesses.get(terminalId);
+      return Boolean(proc && occupantReplaced(session.adapter, occupant, proc));
+    });
+    if (staleOpenSessions.length > 0) {
+      await Promise.allSettled(
+        staleOpenSessions.map((session) => withDeadline(session.live.reconcile(), FACTS_DEADLINE_MS)),
+      );
+    }
+    const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses, {
+      openSessions: deps.openSessions,
+      inputModes: inputReady,
+    });
+    if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
+      const ownerIds = [...reconciled.values()].map((entry) => entry.owner.agentId);
+      void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
+    }
     const cachedProcesses = new Map(
       await Promise.all([...processCache.entries()].map(async ([paneId, pending]): Promise<[string, PaneProcessInfo | null]> => [paneId, await pending])),
     );
@@ -621,7 +651,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       const chats = await muxChats(paseo, deps.harnesses).catch((): MuxChat[] => []);
       const live = new Map(listed.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
       const fetchedProcesses = await paneProcesses(chats, live, resolver, active.req);
-      const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses);
+      const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses, { openSessions: deps.openSessions });
       const processCache = new Map<string, Promise<PaneProcessInfo | null>>();
       const [inputReady, blockingSubprocesses] = await Promise.all([
         probes.readInputReady(active.req, listed, reconciled, enabled, processCache, active.capabilities),

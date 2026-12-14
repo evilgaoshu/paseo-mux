@@ -628,6 +628,7 @@ export class MuxHarnessSession {
       id: "history-or-agent-unavailable", severity: "warning", title, description,
     } });
     this.syncAgentMetadata();
+    this.deps.onSessionFreeze?.();
   }
 
   /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */

@@ -657,6 +657,12 @@ export interface HarnessAdapter {
     pane?: { paneId: string; terminalId: string; capabilities?: BackendCapabilities },
   ): Promise<InputMode | boolean | null>;
   /**
+   * Optional: pure check of whether a previously bound occupant's `instanceId` is provably incompatible
+   * with a live `inputMode` (for example, a degraded fallback binding once a companion socket is live).
+   * Must return `true` whenever unsure or when the probe could reflect a transient fallback.
+   */
+  isOccupantInputModeCompatible?(instanceId: string, inputMode: InputMode): boolean;
+  /**
    * Optional: a turn Paseo submitted was aborted before the harness recorded it, and the harness may have put the prompt
    * text back into its input box. Clear it only if the box holds exactly `text`; never touch anything else. Called at most
    * once per canceled turn, never retried. "unsupported" = this harness/companion cannot tell (older companion).
