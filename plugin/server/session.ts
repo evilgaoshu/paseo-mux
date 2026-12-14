@@ -98,7 +98,7 @@ export class MuxHarnessSession {
     this.state = {
       binding, paneId: null, process: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
-      pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null,
+      pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {

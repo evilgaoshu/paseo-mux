@@ -3,6 +3,7 @@ import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
   extractUserPromptText,
+  hasToolResultBlocks,
   isRejectedOrInterruptedToolResult,
 } from "./transcript-entry.js";
 
@@ -266,4 +267,123 @@ export function observeClaudeBranch(
   const state = createClaudeObservationState();
   foldClaudeObservation(state, branch);
   return claudeObservationFromState(state, options);
+}
+
+/**
+ * Metadata describing an unanswered trailing conversational user prompt at the end of a Claude branch
+ * (e.g. after an early Stop before Claude emitted any assistant reply).
+ */
+export interface TrailingUnansweredUser {
+  readonly prefixLength: number;
+  readonly userUuid: string;
+  readonly parentUuid: string | null;
+  readonly droppedUuids: ReadonlySet<string>;
+}
+
+/**
+ * Identify a trailing unanswered conversational user prompt at the end of `branch`.
+ * Returns `null` unless `turnState === "working"` and the tail of `branch` consists strictly of one
+ * conversational user prompt (with explicit `uuid` and explicit `parentUuid` — string or `null`, never
+ * legacy linkless `undefined`) followed optionally by non-prompt `attachment` or `isMeta: true` children
+ * descending from that prompt, with zero assistant, tool_result, or system records after it.
+ */
+export function findTrailingUnansweredUser(
+  branch: readonly ClaudeEntry[],
+  turnState: "idle" | "working" | "unknown",
+): TrailingUnansweredUser | null {
+  if (turnState !== "working" || branch.length === 0) return null;
+
+  let userIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (!entry.uuid) return null;
+    if (entry.type === "attachment") {
+      if (extractUserPromptText(entry) !== undefined) return null;
+      continue;
+    }
+    if (entry.type === "user") {
+      if (hasToolResultBlocks(entry)) return null;
+      if (entry.raw.isMeta === true) continue;
+      if (extractUserPromptText(entry) === undefined) return null;
+      userIdx = i;
+      break;
+    }
+    return null;
+  }
+  if (userIdx < 0) return null;
+
+  const userEntry = branch[userIdx];
+  if (!userEntry.uuid) return null;
+  if (userEntry.parentUuid === undefined && userEntry.logicalParentUuid === undefined) return null;
+  const parentUuid = userEntry.parentUuid ?? userEntry.logicalParentUuid ?? null;
+
+  const droppedUuids = new Set<string>([userEntry.uuid]);
+  for (let i = userIdx + 1; i < branch.length; i++) {
+    const child = branch[i];
+    if (!child.uuid) return null;
+    const childParent = child.parentUuid ?? child.logicalParentUuid;
+    if (!childParent || !droppedUuids.has(childParent)) return null;
+    droppedUuids.add(child.uuid);
+  }
+
+  return {
+    prefixLength: userIdx,
+    userUuid: userEntry.uuid,
+    parentUuid,
+    droppedUuids,
+  };
+}
+
+/**
+ * Narrow continuation check for early-stopped Claude prompts: returns `true` ONLY when the sole
+ * divergence from `earlier` is replacing its trailing unanswered user prompt (and any non-prompt
+ * attachment/isMeta children) with a new conversational user prompt sharing the exact same parent,
+ * AND the dropped user prompt never received an assistant reply, tool_result, turn_duration, or
+ * compact_boundary descendant anywhere in `current.allNodes`.
+ */
+export function isUnansweredTailUserReplacement(
+  earlier: {
+    readonly chainIds: readonly string[];
+    readonly trailingUnanswered: TrailingUnansweredUser | null;
+  },
+  current: {
+    readonly chainIds: readonly string[];
+    readonly branch: readonly ClaudeEntry[];
+    readonly allNodes: readonly ClaudeEntry[];
+    readonly allNodesLength: number;
+  },
+): boolean {
+  const tu = earlier.trailingUnanswered;
+  if (!tu) return false;
+  if (current.chainIds.length <= tu.prefixLength) return false;
+  for (let i = 0; i < tu.prefixLength; i++) {
+    if (current.chainIds[i] !== earlier.chainIds[i]) return false;
+  }
+
+  const replacement = current.branch[tu.prefixLength];
+  if (!replacement?.uuid || replacement.uuid === tu.userUuid) return false;
+  if (replacement.type !== "user" || replacement.raw.isMeta === true || hasToolResultBlocks(replacement)) {
+    return false;
+  }
+  if (extractUserPromptText(replacement) === undefined) return false;
+  if (replacement.parentUuid === undefined && replacement.logicalParentUuid === undefined) return false;
+  const replacementParent = replacement.parentUuid ?? replacement.logicalParentUuid ?? null;
+  if (replacementParent !== tu.parentUuid) return false;
+
+  // Strict allowlist for descendants of the dropped prompt: only non-prompt attachments and
+  // non-tool-result `isMeta: true` companions are tolerated; any assistant reply, tool_result,
+  // system record, interrupt marker, or chained prompt proves the dropped turn progressed.
+  const descendants = new Set<string>(tu.droppedUuids);
+  const limit = Math.min(current.allNodesLength, current.allNodes.length);
+  for (let i = 0; i < limit; i++) {
+    const node = current.allNodes[i];
+    if (node.uuid && tu.droppedUuids.has(node.uuid)) continue;
+    const nodeParent = node.parentUuid ?? node.logicalParentUuid;
+    if (!nodeParent || !descendants.has(nodeParent)) continue;
+    const allowedAttachment = node.type === "attachment" && extractUserPromptText(node) === undefined;
+    const allowedMeta = node.type === "user" && node.raw.isMeta === true && !hasToolResultBlocks(node);
+    if (!allowedAttachment && !allowedMeta) return false;
+    if (node.uuid) descendants.add(node.uuid);
+  }
+  return true;
 }

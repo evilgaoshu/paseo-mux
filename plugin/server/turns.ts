@@ -220,6 +220,11 @@ export class TurnTracker {
     return this.phase.kind === "active" || this.phase.kind === "ending";
   }
 
+  /** Whether Stop/interrupt was requested for the current active or pending turn. */
+  get isInterrupted(): boolean {
+    return this.interruptedAt !== null;
+  }
+
   /** Reserve a Paseo submission before `agent.prompt` is sent. */
   reservePending(submission: PendingSubmission): void {
     if (this.phase.kind !== "idle") {

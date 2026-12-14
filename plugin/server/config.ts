@@ -4,6 +4,7 @@ import type {
 import { InputValidationFreezeError } from "./backend/types.js";
 import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
+import { isNativeTurnSettled } from "./timeline.js";
 import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 
 /** Session config (model and thinking selection) needs both halves of the adapter contract. */
@@ -431,7 +432,7 @@ export class ConfigController {
         return fail(session.isAborted ? "The conversation was closed" : "The conversation changed before the request; nothing was changed", session.isAborted ? "closed" : "disconnected");
       }
       if (state.tracker.activeTurn || (agent.agent_status !== "idle" && agent.agent_status !== "done") ||
-          (state.snapshot && state.snapshot.turnState !== "idle")) {
+          (state.snapshot && state.snapshot.turnState !== "idle" && !isNativeTurnSettled(state.snapshot, state.settledWorkingHead))) {
         return fail("The agent is working or its turn state is unknown; change the model between turns", "busy");
       }
       const target = this.target();

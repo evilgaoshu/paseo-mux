@@ -143,6 +143,13 @@ export interface SessionState {
    * consumed, so a phantom turn could never end.
    */
   staleWorking: { endId: string | undefined; echoed: boolean } | null;
+  /**
+   * Transcript `chainHead` of an unanswered trailing user prompt whose turn was already settled via confirmed backend
+   * idle/done (e.g. an early Stop before the harness wrote any assistant reply or turn-end record).
+   * Releases `nativeBusy` ONLY for this exact `chainHead` while `turnState === "working"` (never for `"unknown"`),
+   * and is cleared immediately on any `working`/`blocked` status, new delivery, or transcript head change.
+   */
+  settledWorkingHead: string | null;
   tracker: TurnTracker;
 }
 
