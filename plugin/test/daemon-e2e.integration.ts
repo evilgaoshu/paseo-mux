@@ -10,7 +10,7 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,6 +38,11 @@ import {
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
   allowlist: [
@@ -215,16 +220,12 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
     for (const dir of [paseoHome, workDir, binDir, join(root, "home"), join(root, "xdg", "run"), join(root, "xdg", "state"), join(root, "xdg", "config"), join(root, "xdg", "data"), join(root, "xdg", "cache")]) {
       await mkdir(dir, { recursive: true });
     }
-    // Stub `rex` on sandbox PATH so hosts with `/Applications/Rex.app` or `/usr/local/bin/rex` never
-    // auto-start a host Rex server during plugin startup before settings are written (exit code 4 = unreachable).
-    const rexStub = join(binDir, "rex");
-    await writeFile(rexStub, "#!/bin/sh\necho 'server unreachable' >&2\nexit 4\n", "utf8");
-    await chmod(rexStub, 0o755);
-    // Plugins are off by default; usage polling would read agent OAuth tokens (none exist in the sandbox HOME anyway).
-    await writeFile(
-      join(paseoHome, "config.json"),
-      `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-    );
+    // Stub `rex` and agent CLIs on sandbox PATH so hosts with `/Applications/Rex.app` or local agent CLIs
+    // never leak into startup/probes.
+    await writeRexUnreachableStub(binDir);
+    await writeUnavailableAgentCliStubs(binDir);
+    // Plugins are off by default; disable relay, usage, dictation, and voiceMode so no external network calls run.
+    await writeIsolatedDaemonConfig(paseoHome);
     env = sandboxEnv(root, paseoHome, socket, binDir);
 
     const out = openSync(daemonLog, "a");

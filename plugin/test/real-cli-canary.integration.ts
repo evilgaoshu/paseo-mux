@@ -19,7 +19,7 @@ import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_proces
 import { closeSync, existsSync, openSync, statSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
@@ -31,6 +31,7 @@ import {
   muxOverviewRpc,
   muxPaneCloseRpc,
 } from "../shared/rpc.js";
+import { writeIsolatedDaemonConfig, writeRexUnreachableStub } from "./support/e2e-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -81,7 +82,7 @@ const LEAKY_ENV_PREFIXES = [
   "GEMINI_",
 ];
 
-function buildCanaryEnv(root: string, paseoHome: string, socket: string): NodeJS.ProcessEnv {
+function buildCanaryEnv(root: string, paseoHome: string, socket: string, binDir: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (LEAKY_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
@@ -89,8 +90,12 @@ function buildCanaryEnv(root: string, paseoHome: string, socket: string): NodeJS
     env[key] = value;
   }
   const homeDir = join(root, "home");
+  const currentPath = env.PATH ?? "/usr/bin:/bin";
   return {
     ...env,
+    // Prepend `binDir` (which only holds the `rex` stub) so `resolveRexBin` never falls back to host Rex.app,
+    // while real agent CLIs (`claude`, `codex`, `pi`, `agy`) continue resolving from host PATH.
+    PATH: currentPath ? `${binDir}${delimiter}${currentPath}` : binDir,
     SHELL: "/bin/sh",
     TERM: "xterm-256color",
     PASEO_HOME: paseoHome,
@@ -218,9 +223,7 @@ async function seedIsolatedCliConfigs(homeDir: string, binDir: string): Promise<
   await writeFile(join(piAgentDir, "settings.json"), `${JSON.stringify({ quietStartup: false }, null, 2)}\n`);
 
   // 4. Stub `rex` binary so macOS hosts with Rex.app never touch a host Rex server during the canary.
-  const rexStubPath = join(binDir, "rex");
-  await writeFile(rexStubPath, "#!/bin/sh\nexit 4\n");
-  await chmod(rexStubPath, 0o755);
+  const rexStubPath = await writeRexUnreachableStub(binDir);
 
   return { rexStubPath };
 }
@@ -284,12 +287,9 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
 
     const { rexStubPath } = await seedIsolatedCliConfigs(homeDir, binDir);
 
-    await writeFile(
-      join(paseoHome, "config.json"),
-      `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-    );
+    await writeIsolatedDaemonConfig(paseoHome);
 
-    env = buildCanaryEnv(root, paseoHome, socket);
+    env = buildCanaryEnv(root, paseoHome, socket, binDir);
 
     const out = openSync(daemonLog, "a");
     daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], {

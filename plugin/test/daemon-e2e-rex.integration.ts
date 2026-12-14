@@ -41,6 +41,10 @@ import {
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
+import {
+  writeIsolatedDaemonConfig,
+  writeUnavailableAgentCliStubs,
+} from "./support/e2e-sandbox.js";
 
 const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
   allowlist: [
@@ -364,6 +368,7 @@ describe.skipIf(!runnable)("paseo daemon + real Rex, herdr-core & tmux end-to-en
       "utf8",
     );
     await chmod(claudeStub, 0o755);
+    await writeUnavailableAgentCliStubs(binDir, { exclude: ["claude"] });
 
     // Login shells (tmux on macOS runs /etc/profile + path_helper) must still resolve the stub first.
     const pathLine = `export PATH=${JSON.stringify(`${binDir}:${dirname(process.execPath)}`)}:"$PATH"\n`;
@@ -371,10 +376,7 @@ describe.skipIf(!runnable)("paseo daemon + real Rex, herdr-core & tmux end-to-en
       await writeFile(join(root, "h", rc), pathLine, "utf8");
     }
 
-    await writeFile(
-      join(paseoHome, "config.json"),
-      `${JSON.stringify({ version: 1, pluginsEnabled: true, daemon: { relay: { enabled: false }, usage: { enabled: false } } }, null, 2)}\n`,
-    );
+    await writeIsolatedDaemonConfig(paseoHome);
 
     env = sandboxEnv(root, paseoHome, socket, binDir, hcSocket);
 
