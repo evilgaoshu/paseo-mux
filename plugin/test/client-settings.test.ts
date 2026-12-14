@@ -1119,6 +1119,7 @@ describe("MuxSettings on-demand Health Check", () => {
     expect(txt).toContain("Version not detected");
     expect(txt).toContain("Optional hook not installed");
     expect(txt).toContain("Session hook outdated");
+    expect(txt).toContain("Install or update it from Settings → Plugins → Mux → Session hooks");
     expect(txt).toContain("node plugin/scripts/install-tmux-hooks.mjs --optional");
     expect(txt).toContain("Usage polling is disabled in ~/.paseo/config.json.");
 
@@ -1260,7 +1261,7 @@ describe("MuxSettings on-demand Health Check", () => {
 
     const launchSelect = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Default launch backend")[0]!;
     expect(launchSelect.props?.options).toEqual([
-      { label: "Auto (herdr-core → Rex (Experimental) → tmux)", value: "auto" },
+      { label: "Auto (herdr-core → tmux → Rex (Experimental))", value: "auto" },
       { label: "herdr-core", value: "herdr-core" },
       { label: "Rex (Experimental)", value: "rex" },
       { label: "tmux", value: "tmux" },

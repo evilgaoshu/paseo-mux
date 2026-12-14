@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { diagnosticsSchema, type Diagnostics } from "../shared/rpc.js";
 import { backendModeLabel, classifyBackendHealth, formatUnavailableBackendDetail } from "../client/backend-health.js";
-import { buildHealthCheckReport, SESSION_HOOK_INSTALL_COMMAND } from "../client/health-check.js";
+import { buildHealthCheckReport, SESSION_HOOK_INSTALL_COMMAND, SESSION_HOOK_INSTALL_HINT } from "../client/health-check.js";
 
 function baseDiagnostics(overrides: Partial<Diagnostics> = {}): Diagnostics {
   return diagnosticsSchema.parse({
@@ -425,7 +425,7 @@ describe("buildHealthCheckReport", () => {
       explanation: expect.stringContaining("multiple agents share one folder"),
       command: SESSION_HOOK_INSTALL_COMMAND,
       restartNote: "Restart the agent after installing. See Troubleshooting → Session hook missing or outdated.",
-      hint: null,
+      hint: SESSION_HOOK_INSTALL_HINT,
       showCommand: true,
     });
 
@@ -437,7 +437,7 @@ describe("buildHealthCheckReport", () => {
       explanation: expect.stringContaining("multiple agents share one folder"),
       command: SESSION_HOOK_INSTALL_COMMAND,
       restartNote: "Restart the agent after updating. See Troubleshooting → Session hook missing or outdated.",
-      hint: null,
+      hint: SESSION_HOOK_INSTALL_HINT,
       showCommand: true,
     });
     expect(agy.tone).toBe("warning");

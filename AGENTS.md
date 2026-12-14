@@ -20,7 +20,7 @@ npx vitest run test/turns.test.ts -t "part of a test name"
 | `test:tmux-smoke` | `tmux` | yes |
 | `test:herdr-core-smoke` | `herdr-core` | yes |
 | `test:rex-smoke` | Superlogical `rex` | yes |
-| `test:e2e:daemon` | `paseo`, `tmux`; `herdr-core` for its cases | yes |
+| `test:e2e:daemon` | `paseo`, `tmux`; `herdr-core` and `rex` for their cases | yes |
 | `test:e2e:frontend` | `paseo`, `tmux`, `herdr-core`, Playwright Chromium | yes |
 | `test:e2e:real-cli` | `paseo`, `tmux`, the real agent CLIs | no (opt-in locally; also runs in non-blocking nightly `ci-nightly-compat.yml` `real-cli` job) |
 | Release gate (`release-gate.yml`) | everything above, plus the real-CLI canary against the latest agent CLIs (`real-cli-canary.yml`, blocking) | no: runs on `v*` tags and on demand before a release; see [docs/RELEASING.md](docs/RELEASING.md) |
@@ -32,7 +32,7 @@ npx vitest run test/turns.test.ts -t "part of a test name"
 ## Hard constraints
 
 - **No network requests of its own.** The plugin talks to local backends, CLIs, the Pi companion socket and files on disk. Never call a vendor API, including for models or quota; running an agent CLI that may do so (`agy` quota refresh) needs an explicit user action. Enforced by `test/no-network.test.ts` (static scan of shipped sources; network modules, `fetch`, TCP `connect`; `node:net` only for Unix sockets in listed files) and, in unit tests, the runtime guard `test/setup-no-network.ts`. Neither sees subprocesses.
-- **The core is agent-neutral.** `index.server.ts`, `server/*.ts` and `server/harness/{types,resolve,jsonl-tail,process-identity,tui-approvals}.ts` never import an adapter or contain an agent name in a string literal (only `server/uninstall-cleanup.ts` may). Agent-specific behaviour goes behind `HarnessAdapter` (`server/harness/types.ts`). Enforced by `test/core-is-neutral.test.ts`.
+- **The core is agent-neutral.** `index.server.ts`, `server/*.ts` and `server/harness/{types,resolve,jsonl-tail,process-identity,tui-approvals,tui-approval-*}.ts` (and the other neutral modules listed in `test/core-is-neutral.test.ts`) never import an adapter or contain an agent name in a string literal (only `server/uninstall-cleanup.ts` may). Agent-specific behaviour goes behind `HarnessAdapter` (`server/harness/types.ts`). Enforced by `test/core-is-neutral.test.ts`.
 - **Backends stay separate.** `server/{backend,herdr-core,rex,tmux}/` never reach `server/harness/`, even transitively, and drivers never import each other. Same test.
 - **Branch on `capabilities()`, not on the backend id or pane-id prefix,** when behaviour depends on what a backend can do (`terminalAttach`, `ansiScreenRead`, `guardedWrite`).
 - **`shared/` is bundled for client and server:** no Node built-ins, no imports from `server/`. Enforced by `test/shared-bundle-purity.test.ts`.
