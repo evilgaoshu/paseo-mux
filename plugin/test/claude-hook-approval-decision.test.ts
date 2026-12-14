@@ -35,6 +35,7 @@ import {
   HOOK_MAX_ANCESTORS,
   HOOK_MAX_CLOCK_SKEW_MS,
   buildHookPendingApproval,
+  computeHookToolInputHash,
   evaluateConfirmationTransition,
   type HookConfirmationTracker,
 } from "../server/harness/claude/hook-approval-format.js";
@@ -2580,6 +2581,275 @@ describe("7. Decision confirmation state transitions (Req 5.5)", () => {
     expect(connOk.sent).toHaveLength(1);
     expect(rigConfirmed.requestCalls.filter((c) => c.method === "pane.send_keys")).toHaveLength(0);
     await rigConfirmed.cleanup();
+  });
+
+  it("handles Deny + PostToolUseFailure and toolInputHash correlation without false contradicted or false confirmed (#387)", () => {
+    const deniedHash = computeHookToolInputHash(VALID_SESSION_ID, "Bash", { command: "touch qa-hook-deny.txt" })!;
+    const otherHash = computeHookToolInputHash(VALID_SESSION_ID, "Bash", { command: "ls qa-hook-deny.txt" })!;
+    expect(deniedHash).toMatch(/^[0-9a-f]{32}$/);
+    expect(otherHash).toMatch(/^[0-9a-f]{32}$/);
+    expect(deniedHash).not.toBe(otherHash);
+
+    const mkTracker = (
+      action: "allow" | "deny",
+      overrides: Partial<HookConfirmationTracker> = {},
+    ): HookConfirmationTracker => ({
+      requestId: `hook-approval:387-${action}`,
+      action,
+      outcome: action === "allow" ? "approved" : "denied",
+      optionScope: action === "allow" ? "once" : "deny",
+      agentId: "",
+      toolName: "Bash",
+      toolInputHash: deniedHash,
+      entryTs: 1_000,
+      writeStartedAt: 2_000,
+      deliveredAt: 2_000,
+      terminalResolvedBeforeWrite: false,
+      leftBlocked: false,
+      ...overrides,
+    });
+
+    const mkEvent = (
+      event: HookEventRecord["event"],
+      ts: number,
+      opts: { toolName?: string; toolInputHash?: string } = {},
+    ): HookEventRecord => ({
+      v: 1,
+      id: TERMINAL_ID,
+      pid: HOOK_CHILD_PID,
+      event,
+      agent: "claude",
+      sessionId: VALID_SESSION_ID,
+      ts,
+      ...(opts.toolName ? { toolName: opts.toolName } : {}),
+      ...(opts.toolInputHash ? { toolInputHash: opts.toolInputHash } : {}),
+      ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+      fileName: `${event}-${ts}.json`,
+    });
+
+    // 1. Deny + same-turn PostToolUseFailure with DISTINCT toolInputHash (e.g. follow-up `ls qa-hook-deny.txt` exiting 1):
+    //    must NEVER settle to contradicted and must settle to confirmed once window closes.
+    const denyFollowupFail = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyFollowupFail, {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUseFailure", 2_400, { toolName: "Bash", toolInputHash: otherHash })] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denyFollowupFail, {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("PostToolUseFailure", 2_400, { toolName: "Bash", toolInputHash: otherHash }),
+            mkEvent("Stop", 2_800),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 1b. Deny + same-turn PostToolUse with DISTINCT toolInputHash (e.g. follow-up `ls` succeeding):
+    //     must NEVER settle to contradicted and must settle to confirmed.
+    const denyFollowupOk = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyFollowupOk, {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("PostToolUse", 2_400, { toolName: "Bash", toolInputHash: otherHash }),
+            mkEvent("Stop", 2_800),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 2. Deny + post-write PostToolUseFailure with MATCHING toolInputHash (indistinguishable from raced terminal Yes + command failure)
+    //    or UNHASHED legacy hook script: must NEVER settle to contradicted ("Not applied") AND must NEVER falsely settle to confirmed -> unconfirmed.
+    for (const hashOpt of [deniedHash, undefined]) {
+      const tracker = mkTracker("deny");
+      expect(
+        evaluateConfirmationTransition(tracker, {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [mkEvent("PostToolUseFailure", 2_400, { toolName: "Bash", ...(hashOpt ? { toolInputHash: hashOpt } : {}) })],
+          },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBeNull();
+      // Even if the event file is evicted before the window closes, it must still settle to unconfirmed (never confirmed).
+      expect(
+        evaluateConfirmationTransition(tracker, {
+          status: "idle",
+          lifecycle: { readable: true, events: [mkEvent("Stop", 2_800)] },
+          nowMs: 17_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("unconfirmed");
+    }
+
+    // 2b. Turn N+1 PostToolUseFailure (even matching/unhashed, polled before Turn N Stop lands) must NOT downgrade Turn N Deny.
+    const denyNextTurnFail = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyNextTurnFail, {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUseFailure", 3_500, { toolName: "Bash" })] },
+        nowMs: 3_600,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denyNextTurnFail, {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [mkEvent("Stop", 2_500), mkEvent("PostToolUseFailure", 3_500, { toolName: "Bash" })],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 3. Terminal answered Yes & tool executed (PostToolUse with matching hash or legacy unhashed): STILL contradicted!
+    for (const hashOpt of [deniedHash, undefined]) {
+      expect(
+        evaluateConfirmationTransition(mkTracker("deny"), {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [mkEvent("PostToolUse", 2_400, { toolName: "Bash", ...(hashOpt ? { toolInputHash: hashOpt } : {}) })],
+          },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("contradicted");
+    }
+
+    // 3b. Pre-write PostToolUseFailure (entryTs <= ts < writeStartedAt) with matching/unhashed input: STILL contradicted!
+    //     While a pre-write PostToolUseFailure with a DISTINCT toolInputHash does NOT contradict.
+    expect(
+      evaluateConfirmationTransition(mkTracker("deny"), {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUseFailure", 1_500, { toolName: "Bash", toolInputHash: deniedHash })] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("contradicted");
+    expect(
+      evaluateConfirmationTransition(mkTracker("deny"), {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUseFailure", 1_500, { toolName: "Bash", toolInputHash: otherHash })] },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 4. Allow: matching/unhashed PostToolUse or PostToolUseFailure confirms; distinct-hash event does NOT falsely confirm Allow.
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow"), {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUseFailure", 2_400, { toolName: "Bash", toolInputHash: deniedHash })] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow"), {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUse", 2_400, { toolName: "Bash", toolInputHash: otherHash })] },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+  });
+
+  it("end-to-end rig: Deny + follow-up failing Bash settles to confirmed; Deny + unhashed PostToolUseFailure settles to unconfirmed, not contradicted (#387)", async () => {
+    const reqCmd = { command: "touch qa-hook-deny.txt" };
+    const otherHash = computeHookToolInputHash(VALID_SESSION_ID, "Bash", { command: "ls qa-hook-deny.txt" })!;
+
+    // Case 1: follow-up failing Bash (distinct toolInputHash) -> confirmed
+    const rigFollowup = await createRig({ status: "blocked", confirmWindowMs: 5_000 });
+    const conn1 = new FakeHookConnection("conf-387-followup");
+    await rigFollowup.runtime.handleRequest(makeWireRequest({ ts: BASE_NOW - 1_000, toolInput: reqCmd }), conn1);
+    await vi.waitFor(() => expect(rigFollowup.permissions()).toHaveLength(1));
+    const card1 = rigFollowup.permissions()[0]!;
+
+    await rigFollowup.session.approvals.respond(card1.id, { behavior: "deny" });
+    rigFollowup.session.state.status = "working";
+    rigFollowup.state.nowMs = BASE_NOW + 1_000;
+    rigFollowup.state.hookEvents = [
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "PostToolUseFailure",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW + 500,
+        toolName: "Bash",
+        toolInputHash: otherHash,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "fail-other.json",
+      },
+    ];
+    rigFollowup.session.approvals.wake();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(rigFollowup.decisionRows().filter((r) => r.id === card1.id).at(-1)?.data.confirmation).toBe("pending");
+
+    rigFollowup.session.state.status = "idle";
+    rigFollowup.state.nowMs = BASE_NOW + 6_000;
+    rigFollowup.session.approvals.wake();
+    await vi.waitFor(() => {
+      expect(rigFollowup.decisionRows().filter((r) => r.id === card1.id).at(-1)?.data.confirmation).toBe("confirmed");
+    });
+    await rigFollowup.cleanup();
+
+    // Case 2: legacy unhashed PostToolUseFailure -> unconfirmed (NEVER contradicted, NEVER confirmed)
+    const rigLegacy = await createRig({ status: "blocked", confirmWindowMs: 5_000 });
+    const conn2 = new FakeHookConnection("conf-387-legacy");
+    await rigLegacy.runtime.handleRequest(makeWireRequest({ ts: BASE_NOW - 1_000, toolInput: reqCmd }), conn2);
+    await vi.waitFor(() => expect(rigLegacy.permissions()).toHaveLength(1));
+    const card2 = rigLegacy.permissions()[0]!;
+
+    await rigLegacy.session.approvals.respond(card2.id, { behavior: "deny" });
+    rigLegacy.session.state.status = "idle";
+    rigLegacy.state.nowMs = BASE_NOW + 1_000;
+    rigLegacy.state.hookEvents = [
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "PostToolUseFailure",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW + 500,
+        toolName: "Bash",
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "fail-legacy.json",
+      },
+    ];
+    rigLegacy.session.approvals.wake();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(rigLegacy.decisionRows().filter((r) => r.id === card2.id).at(-1)?.data.confirmation).toBe("pending");
+
+    rigLegacy.state.nowMs = BASE_NOW + 6_000;
+    rigLegacy.session.approvals.wake();
+    await vi.waitFor(() => {
+      expect(rigLegacy.decisionRows().filter((r) => r.id === card2.id).at(-1)?.data.confirmation).toBe("unconfirmed");
+    });
+    expect(describeDecision(rigLegacy.decisionRows().filter((r) => r.id === card2.id).at(-1)!.data)).not.toContain(
+      "terminal answered first",
+    );
+    await rigLegacy.cleanup();
   });
 });
 

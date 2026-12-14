@@ -17,13 +17,19 @@ import { MAX_DIALOG_CHARS } from "../tui-approval-detail.js";
 import type {
   ApprovalAllowScope,
   ApprovalContext,
-  ApprovalOptionScope,
   BackendRequestFn,
   ConfigTarget,
-  DecisionConfirmation,
   HarnessHostContext,
   PendingApproval,
 } from "../types.js";
+import { isDistinctToolInputHash } from "./hook-confirmation.js";
+
+export {
+  computeHookToolInputHash,
+  evaluateConfirmationTransition,
+  type HookConfirmationTracker,
+  type HookTurnBoundary,
+} from "./hook-confirmation.js";
 
 export const DEFAULT_HOOK_APPROVAL_WAIT_SECONDS = 30;
 export const MIN_HOOK_APPROVAL_WAIT_SECONDS = 5;
@@ -90,27 +96,6 @@ export interface MainThreadWatchState {
   sawBlocked: boolean;
   observedDialogKey: string | null;
   missingDialogPolls: number;
-}
-
-export interface HookTurnBoundary {
-  readonly ts: number;
-  readonly inclusive: boolean;
-}
-
-export interface HookConfirmationTracker {
-  readonly requestId: string;
-  readonly action: "allow" | "deny";
-  readonly outcome: "approved" | "denied";
-  readonly optionScope: ApprovalOptionScope;
-  readonly agentId: string;
-  readonly toolName: string;
-  readonly entryTs: number;
-  readonly writeStartedAt: number;
-  readonly deliveredAt: number;
-  readonly terminalResolvedBeforeWrite: boolean;
-  leftBlocked: boolean;
-  turnBoundary?: HookTurnBoundary;
-  earliestAmbiguousToolTs?: number;
 }
 
 export interface LifecycleReadResult {
@@ -400,11 +385,17 @@ export function formatClaudeHookApprovalCard(
   };
 }
 
-/** Whether a lifecycle event is a `PostToolUse` / `PostToolUseFailure` matching `(agentId, toolName)`. */
-export function isMatchingToolCompletionEvent(ev: HookEventRecord, agentId: string, toolName: string): boolean {
+/** Whether a lifecycle event is a `PostToolUse` / `PostToolUseFailure` matching `(agentId, toolName, toolInputHash?)`. */
+export function isMatchingToolCompletionEvent(
+  ev: HookEventRecord,
+  agentId: string,
+  toolName: string,
+  toolInputHash?: string,
+): boolean {
   if (ev.event !== "PostToolUse" && ev.event !== "PostToolUseFailure") return false;
   if ((ev.agentId ?? "") !== agentId) return false;
   if (ev.toolName && ev.toolName !== toolName) return false;
+  if (isDistinctToolInputHash(ev, toolInputHash)) return false;
   return true;
 }
 
@@ -417,12 +408,21 @@ export function isMatchingStopEvent(ev: HookEventRecord, agentId: string): boole
 /** Whether any lifecycle event in `events` resolves a request `(agentId, toolName)` at or after `minTs`. */
 export function hasResolvingLifecycleEvent(
   events: readonly HookEventRecord[],
-  scope: { readonly agentId: string; readonly toolName: string; readonly minTs: number; readonly maxTsExclusive?: number },
+  scope: {
+    readonly agentId: string;
+    readonly toolName: string;
+    readonly toolInputHash?: string;
+    readonly minTs: number;
+    readonly maxTsExclusive?: number;
+  },
 ): boolean {
   for (const ev of events) {
     if (ev.ts < scope.minTs) continue;
     if (scope.maxTsExclusive !== undefined && ev.ts >= scope.maxTsExclusive) continue;
-    if (isMatchingToolCompletionEvent(ev, scope.agentId, scope.toolName) || isMatchingStopEvent(ev, scope.agentId)) {
+    if (
+      isMatchingToolCompletionEvent(ev, scope.agentId, scope.toolName, scope.toolInputHash) ||
+      isMatchingStopEvent(ev, scope.agentId)
+    ) {
       return true;
     }
   }
@@ -638,118 +638,6 @@ export async function readClaudeLifecycleEvents(params: {
   }
 }
 
-/** Whether a lifecycle event is a confirmation-eligible `PostToolUse` / `PostToolUseFailure` for `(agentId, toolName)`. */
-function isConfirmationToolEvent(ev: HookEventRecord, agentId: string, toolName: string): boolean {
-  if (ev.event !== "PostToolUse" && ev.event !== "PostToolUseFailure") return false;
-  if ((ev.agentId ?? "") !== agentId) return false;
-  return Boolean(ev.toolName) && ev.toolName === toolName;
-}
-
-/** Whether a lifecycle event is a same-scope `PostToolUse` / `PostToolUseFailure` missing `toolName` (ambiguous). */
-function isAmbiguousToolCompletionEvent(ev: HookEventRecord, agentId: string): boolean {
-  if (ev.event !== "PostToolUse" && ev.event !== "PostToolUseFailure") return false;
-  if ((ev.agentId ?? "") !== agentId) return false;
-  return !ev.toolName;
-}
-
-/** Whether a lifecycle event is a `Stop` / `StopFailure` / `Interrupt` belonging strictly to `agentId`. */
-function isScopedStopEvent(ev: HookEventRecord, agentId: string): boolean {
-  if (ev.event !== "Stop" && ev.event !== "StopFailure" && ev.event !== "Interrupt") return false;
-  return (ev.agentId ?? "") === agentId;
-}
-
-/** Whether a lifecycle event is a `UserPromptSubmit` belonging strictly to `agentId`. */
-function isScopedPromptSubmitEvent(ev: HookEventRecord, agentId: string): boolean {
-  if (ev.event !== "UserPromptSubmit") return false;
-  return (ev.agentId ?? "") === agentId;
-}
-
-function earlierTurnBoundary(current: HookTurnBoundary | undefined, candidate: HookTurnBoundary): HookTurnBoundary {
-  if (!current) return candidate;
-  if (candidate.ts < current.ts) return candidate;
-  if (candidate.ts === current.ts && !candidate.inclusive && current.inclusive) return candidate;
-  return current;
-}
-
-function isWithinTurnBoundary(ts: number, boundary: HookTurnBoundary | undefined): boolean {
-  if (!boundary) return true;
-  return boundary.inclusive ? ts <= boundary.ts : ts < boundary.ts;
-}
-
-/**
- * Evaluate one step of the Req 5.5 / §7.7 hook decision confirmation state machine.
- * Returns the final confirmation state when settled, or `null` while still `pending`.
- */
-export function evaluateConfirmationTransition(
-  tracker: HookConfirmationTracker,
-  params: {
-    readonly status: ApprovalContext["status"];
-    readonly lifecycle: LifecycleReadResult;
-    readonly nowMs: number;
-    readonly confirmWindowMs: number;
-  },
-): DecisionConfirmation | null {
-  if (tracker.action === "deny") {
-    if (params.status === "blocked") tracker.leftBlocked = false;
-    else if (params.status !== "unknown") tracker.leftBlocked = true;
-  }
-
-  const events = params.lifecycle.readable ? params.lifecycle.events : [];
-  const matchingToolEvents = events.filter((ev) => isConfirmationToolEvent(ev, tracker.agentId, tracker.toolName));
-  const ambiguousToolEvents = events.filter((ev) => isAmbiguousToolCompletionEvent(ev, tracker.agentId));
-  const matchingStopEvents = events.filter((ev) => isScopedStopEvent(ev, tracker.agentId));
-  const matchingPromptSubmitEvents = events.filter((ev) => isScopedPromptSubmitEvent(ev, tracker.agentId));
-  const postWriteMinTs = Math.max(tracker.entryTs, tracker.writeStartedAt);
-
-  const resolvedBeforeWrite =
-    tracker.terminalResolvedBeforeWrite ||
-    matchingToolEvents.some((ev) => ev.ts >= tracker.entryTs && ev.ts < tracker.writeStartedAt) ||
-    matchingStopEvents.some((ev) => ev.ts >= tracker.entryTs && ev.ts < tracker.writeStartedAt) ||
-    matchingPromptSubmitEvents.some((ev) => ev.ts > tracker.entryTs && ev.ts < tracker.writeStartedAt);
-
-  for (const ev of matchingStopEvents) {
-    if (ev.ts >= postWriteMinTs) {
-      tracker.turnBoundary = earlierTurnBoundary(tracker.turnBoundary, { ts: ev.ts, inclusive: true });
-    }
-  }
-  for (const ev of matchingPromptSubmitEvents) {
-    if (ev.ts >= postWriteMinTs && ev.ts > tracker.entryTs) {
-      tracker.turnBoundary = earlierTurnBoundary(tracker.turnBoundary, { ts: ev.ts, inclusive: false });
-    }
-  }
-
-  for (const ev of ambiguousToolEvents) {
-    if (ev.ts >= tracker.entryTs) {
-      tracker.earliestAmbiguousToolTs =
-        tracker.earliestAmbiguousToolTs === undefined ? ev.ts : Math.min(tracker.earliestAmbiguousToolTs, ev.ts);
-    }
-  }
-
-  const turnToolEvents = matchingToolEvents.filter((ev) => isWithinTurnBoundary(ev.ts, tracker.turnBoundary));
-  const hasAmbiguousTurnToolEvent =
-    tracker.earliestAmbiguousToolTs !== undefined &&
-    isWithinTurnBoundary(tracker.earliestAmbiguousToolTs, tracker.turnBoundary);
-
-  const deniedButExecuted =
-    tracker.action === "deny" && turnToolEvents.some((ev) => ev.ts >= tracker.entryTs);
-
-  if (resolvedBeforeWrite || deniedButExecuted) return "contradicted";
-  if (tracker.action === "allow" && turnToolEvents.some((ev) => ev.ts >= postWriteMinTs)) {
-    return "confirmed";
-  }
-  if (params.nowMs - tracker.deliveredAt >= params.confirmWindowMs) {
-    if (tracker.action === "allow") return "unconfirmed";
-    return !hasAmbiguousTurnToolEvent &&
-      tracker.leftBlocked &&
-      params.status !== "blocked" &&
-      params.status !== "unknown" &&
-      params.lifecycle.readable
-      ? "confirmed"
-      : "unconfirmed";
-  }
-  return null;
-}
-
 /** Assemble a `PendingApproval` card from an admitted broker entry and its sanitized template. */
 export function buildHookPendingApproval(
   requestId: string,
@@ -782,7 +670,13 @@ export function buildHookPendingApproval(
 
 /** Return request IDs of waiting hook entries resolved by validated disk lifecycle events (FIFO per tool event). */
 export function findExternallyResolvedHookIds(
-  waiting: ReadonlyArray<{ readonly requestId: string; readonly agentId: string; readonly toolName: string; readonly ts: number }>,
+  waiting: ReadonlyArray<{
+    readonly requestId: string;
+    readonly agentId: string;
+    readonly toolName: string;
+    readonly toolInputHash?: string;
+    readonly ts: number;
+  }>,
   events: readonly HookEventRecord[],
 ): string[] {
   const ordered = [...waiting].sort((a, b) => a.ts - b.ts);
@@ -797,7 +691,7 @@ export function findExternallyResolvedHookIds(
         resolved = true;
         break;
       }
-      if (!consumedToolEventIdx.has(i) && isMatchingToolCompletionEvent(ev, entry.agentId, entry.toolName)) {
+      if (!consumedToolEventIdx.has(i) && isMatchingToolCompletionEvent(ev, entry.agentId, entry.toolName, entry.toolInputHash)) {
         consumedToolEventIdx.add(i);
         resolved = true;
         break;

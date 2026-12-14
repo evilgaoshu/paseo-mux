@@ -76,6 +76,7 @@ const EVENT_TIE_ORDER: Readonly<Record<HookLifecycleEventName, number>> = {
 
 /** Exact event file naming pattern written by the installed shell hook script. */
 const EVENT_FILE_RE = /^(.+)-(\d+)-(ev|perm)-(\d+)-[0-9a-f]{8}\.json$/;
+const TOOL_INPUT_HASH_RE = /^[0-9a-f]{32}$/;
 
 export interface HookEventRecord {
   v: 1;
@@ -90,6 +91,8 @@ export interface HookEventRecord {
   agentId?: string;
   toolName?: string;
   toolUseId?: string;
+  /** Session-salted 32-char lowercase hex SHA-256 digest of canonical `tool_input` on `PostToolUse` / `PostToolUseFailure`. */
+  toolInputHash?: string;
   /** Present ONLY on `PermissionRequest` when `tool_input` fit within the size cap. */
   toolInput?: unknown;
   /** True on `PermissionRequest` when `tool_input` exceeded the size cap (never silently truncated). */
@@ -550,8 +553,13 @@ export async function readValidatedHookEventsDetailed(
     if (typeof rec.toolUseId === "string" && rec.toolUseId.trim()) {
       parsed.toolUseId = rec.toolUseId.trim();
     }
-    if ((eventName === "PostToolUse" || eventName === "PostToolUseFailure") && rec.prunedPerm === true) {
-      parsed.prunedPerm = true;
+    if (eventName === "PostToolUse" || eventName === "PostToolUseFailure") {
+      if (rec.prunedPerm === true) {
+        parsed.prunedPerm = true;
+      }
+      if (typeof rec.toolInputHash === "string" && TOOL_INPUT_HASH_RE.test(rec.toolInputHash)) {
+        parsed.toolInputHash = rec.toolInputHash;
+      }
     }
     if (eventName === "PermissionRequest") {
       if (rec.toolInputTruncated === true) {

@@ -42,31 +42,13 @@ import {
   logHookRequestReceived,
 } from "./hook-approval-log.js";
 import {
-  DEFAULT_DENY_MESSAGE,
-  DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
-  DEFAULT_HOOK_CONFIRM_WINDOW_MS,
-  DEFAULT_STOP_MESSAGE,
-  HOOK_CANCELLED_WITHDRAW_NOTE,
-  HOOK_DISCONNECTED_WITHDRAW_NOTE,
-  HOOK_MAX_CLOCK_SKEW_MS,
-  HOOK_REPLACED_TUI_WITHDRAW_NOTE,
-  HOOK_TIMEOUT_WITHDRAW_NOTE,
-  advanceMainThreadWatch,
-  buildHookPendingApproval,
-  checkClaudeHookToolEligibility,
-  evaluateConfirmationTransition,
-  formatClaudeHookApprovalCard,
-  hasResolvingLifecycleEvent,
-  isValidHookAncestors,
-  readClaudeLifecycleEvents,
-  resolveCandidateLocalTerminalIds,
-  resolveHookWaitMs,
-  sanitizeDenyFeedback,
-  verifyLiveHookIdentity,
-  type HookCardTemplate,
-  type HookConfirmationTracker,
-  type LifecycleReadResult,
-  type MainThreadWatchState,
+  DEFAULT_DENY_MESSAGE, DEFAULT_HOOK_APPROVAL_WAIT_SECONDS, DEFAULT_HOOK_CONFIRM_WINDOW_MS, DEFAULT_STOP_MESSAGE,
+  HOOK_CANCELLED_WITHDRAW_NOTE, HOOK_DISCONNECTED_WITHDRAW_NOTE, HOOK_MAX_CLOCK_SKEW_MS, HOOK_REPLACED_TUI_WITHDRAW_NOTE,
+  HOOK_TIMEOUT_WITHDRAW_NOTE, advanceMainThreadWatch, buildHookPendingApproval, checkClaudeHookToolEligibility,
+  computeHookToolInputHash, evaluateConfirmationTransition, formatClaudeHookApprovalCard, hasResolvingLifecycleEvent,
+  isValidHookAncestors, readClaudeLifecycleEvents, resolveCandidateLocalTerminalIds, resolveHookWaitMs,
+  sanitizeDenyFeedback, verifyLiveHookIdentity, type HookCardTemplate, type HookConfirmationTracker,
+  type LifecycleReadResult, type MainThreadWatchState,
 } from "./hook-approval-format.js";
 
 export {
@@ -112,6 +94,7 @@ interface ClaudeHookRequestMeta {
   readonly instanceId: string;
   readonly pid: number;
   readonly card: HookCardTemplate;
+  readonly toolInputHash?: string;
 }
 
 interface SessionHookState {
@@ -331,9 +314,15 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       readProcessStartTimeMs: readProcStartTimeMs,
       now,
     });
+    const toolInputHash = getMeta(entry)?.toolInputHash;
     if (
       lifecycle.readable &&
-      hasResolvingLifecycleEvent(lifecycle.events, { agentId: entry.agentId, toolName: entry.toolName, minTs: entry.ts })
+      hasResolvingLifecycleEvent(lifecycle.events, {
+        agentId: entry.agentId,
+        toolName: entry.toolName,
+        ...(toolInputHash ? { toolInputHash } : {}),
+        minTs: entry.ts,
+      })
     ) {
       return {
         ok: false,
@@ -496,12 +485,14 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         return;
       }
 
+      const toolInputHash = computeHookToolInputHash(requestSessionId, eligibility.toolName, request.toolInput);
       const meta: ClaudeHookRequestMeta = {
         token: runtimeToken,
         terminalId,
         instanceId: occupant.instanceId,
         pid: occupant.pid,
         card: cardResult.card,
+        ...(toolInputHash ? { toolInputHash } : {}),
       };
       const admitted = deps.broker.admit({
         connection,
@@ -551,6 +542,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         !entry.agentId && watch?.sawBlocked && ctx.status !== "blocked" && ctx.status !== "unknown",
       );
       state.mainThreadTrackers.delete(entry.requestId);
+      const toolInputHash = getMeta(entry)?.toolInputHash;
       state.confirmations.set(entry.requestId, {
         requestId: entry.requestId,
         action,
@@ -558,6 +550,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         optionScope: outcome.optionScope!,
         agentId: entry.agentId,
         toolName: entry.toolName,
+        ...(toolInputHash ? { toolInputHash } : {}),
         entryTs: entry.ts,
         writeStartedAt,
         deliveredAt,
@@ -637,7 +630,15 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         }
 
         if (lifecycle.readable && lifecycle.events.length > 0) {
-          const stillWaiting = listOwned().filter((entry) => entry.state === "waiting");
+          const stillWaiting = listOwned()
+            .filter((entry) => entry.state === "waiting")
+            .map((entry) => ({
+              requestId: entry.requestId,
+              agentId: entry.agentId,
+              toolName: entry.toolName,
+              toolInputHash: getMeta(entry)?.toolInputHash,
+              ts: entry.ts,
+            }));
           for (const resolved of findExternallyResolvedHookEntries(stillWaiting, lifecycle.events)) {
             if (deps.broker.cancel(resolved.requestId, "resolved_in_terminal", "cancelled")) {
               logHookExternalCancel(resolved.requestId, terminalId, resolved.source);

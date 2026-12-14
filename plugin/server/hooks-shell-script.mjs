@@ -251,7 +251,30 @@ if is_claude_lifecycle:
         tid = payload.get("tool_use_id")
         if isinstance(tid, str) and tid.strip():
             base_event["toolUseId"] = tid.strip()[:128]
-    # Data minimization: ONLY PermissionRequest may store tool_input; never store prompt, tool_response, error, or last_assistant_message.
+        if "toolName" in base_event and "tool_input" in payload and payload["tool_input"] is not None:
+            def canonicalize_tool_input(obj):
+                if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+                    return obj
+                if isinstance(obj, float):
+                    if obj != obj or abs(obj) == float("inf"):
+                        return None
+                    if obj == 0.0:
+                        return 0
+                    return int(obj) if (obj.is_integer() and abs(obj) < 1e21) else obj
+                if isinstance(obj, int):
+                    return obj
+                if isinstance(obj, list):
+                    return [canonicalize_tool_input(v) for v in obj]
+                if isinstance(obj, dict):
+                    return {str(k): canonicalize_tool_input(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
+                return str(obj)
+            try:
+                canon_ti = json.dumps(canonicalize_tool_input(payload["tool_input"]), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                digest_src = "\\x00".join(["v1", value, base_event["toolName"], canon_ti]).encode("utf-8")
+                base_event["toolInputHash"] = hashlib.sha256(digest_src).hexdigest()[:32]
+            except Exception:
+                pass
+    # Data minimization: ONLY PermissionRequest may store tool_input; PostToolUse/PostToolUseFailure store at most a session-salted toolInputHash; never store prompt, tool_response, error, or last_assistant_message.
     if event_name == "PermissionRequest" and "tool_input" in payload and payload["tool_input"] is not None:
         try:
             serialized_ti = json.dumps(payload["tool_input"], separators=(",", ":"))

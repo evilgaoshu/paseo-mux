@@ -88,6 +88,16 @@ const DUPLICATE_CLICK_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
   ],
 };
 
+const UNCONFIRMED_DENY_LOG_ALLOWLIST = [
+  {
+    id: "intentional_unconfirmed_same_input_post_tool_failure",
+    pattern:
+      /\[paseo-mux:hook-decision\].*\blevel=warn\b.*\bevent=confirmation_settled\b(?=.*\baction=deny\b)(?=.*\btool=Bash\b)(?=.*\bconfirmation=unconfirmed\b)/,
+    reason:
+      "Test 7d intentionally simulates an indistinguishable same-input PostToolUseFailure after Deny and asserts conservative settlement to unconfirmed.",
+  },
+];
+
 function hasBinary(bin: string, args: string[]): boolean {
   const res = spawnSync(bin, args, { stdio: "ignore", timeout: 10_000 });
   return res.error === undefined && res.status === 0;
@@ -475,6 +485,7 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
     let viewingLease: ViewingLeaseHandle | null = null;
     let msgSeq = 0;
     let allowDuplicateClickDaemonError = false;
+    let allowUnconfirmedDenyWarn = false;
 
     const nextMessageId = (label: string) => `hk-${driver.backend}-${++msgSeq}-${label}`;
 
@@ -734,13 +745,27 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
     }, 120_000);
 
     // Every test case passes the zero-noise log gate (plugin logs + daemon logs).
-    // Tests 0–7 run with an empty allowlist; Test 8 enables the narrow duplicate-click allowlist.
+    // Tests 0–7c run with an empty allowlist; Test 7d enables the narrow unconfirmed-deny warning allowlist,
+    // and Test 8 enables the narrow duplicate-click allowlist.
     afterEach(async () => {
       if (!ctx?.client) return;
-      assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));
+      assertPluginLogsClean(
+        await ctx.client.getPluginLogs(PLUGIN_ID),
+        allowUnconfirmedDenyWarn ? { allowlist: UNCONFIRMED_DENY_LOG_ALLOWLIST } : undefined,
+      );
       await assertDaemonLogClean(
         { paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog },
-        allowDuplicateClickDaemonError ? DUPLICATE_CLICK_LOG_GATE_OPTIONS : STRICT_LOG_GATE_OPTIONS,
+        allowDuplicateClickDaemonError
+          ? {
+              ...DUPLICATE_CLICK_LOG_GATE_OPTIONS,
+              allowlist: [
+                ...(DUPLICATE_CLICK_LOG_GATE_OPTIONS.allowlist ?? []),
+                ...(allowUnconfirmedDenyWarn ? UNCONFIRMED_DENY_LOG_ALLOWLIST : []),
+              ],
+            }
+          : allowUnconfirmedDenyWarn
+            ? { ...STRICT_LOG_GATE_OPTIONS, allowlist: UNCONFIRMED_DENY_LOG_ALLOWLIST }
+            : STRICT_LOG_GATE_OPTIONS,
       );
     }, 30_000);
 
@@ -819,7 +844,17 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       if (ctx.paseoHome) {
         const logViolations = await auditDaemonLogFiles(
           { paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog },
-          allowDuplicateClickDaemonError ? DUPLICATE_CLICK_LOG_GATE_OPTIONS : STRICT_LOG_GATE_OPTIONS,
+          allowDuplicateClickDaemonError
+            ? {
+                ...DUPLICATE_CLICK_LOG_GATE_OPTIONS,
+                allowlist: [
+                  ...(DUPLICATE_CLICK_LOG_GATE_OPTIONS.allowlist ?? []),
+                  ...(allowUnconfirmedDenyWarn ? UNCONFIRMED_DENY_LOG_ALLOWLIST : []),
+                ],
+              }
+            : allowUnconfirmedDenyWarn
+              ? { ...STRICT_LOG_GATE_OPTIONS, allowlist: UNCONFIRMED_DENY_LOG_ALLOWLIST }
+              : STRICT_LOG_GATE_OPTIONS,
         );
         if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
       }
@@ -1492,6 +1527,90 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       expect(settledDeny.data.transport).toBe("hook");
       expect(settledDeny.data.confirmation).toBe("confirmed");
     }, 90_000);
+
+    it("7c. Same-turn follow-up failing Bash after hook Deny (#387): distinct toolInputHash settles Deny to confirmed, not contradicted", async () => {
+      await ensureViewingLease();
+      const deniedCmd = "touch denied-387.txt";
+      const followupCmd = "ls denied-387.txt";
+      const promptText = `APPROVE_HOOK_DENY_FOLLOWUP_FAIL:Bash:${deniedCmd}|${followupCmd}`;
+      const beforeEvents = await readEvents(ctx.eventLogPath);
+      const beforeTurns = beforeEvents.filter((e) => e.event === "turn_completed" && e.text === promptText).length;
+
+      await ctx.client.sendMessage(agentId, promptText, { messageId: nextMessageId("deny-followup-fail") });
+      const denyCard = await waitFor(
+        "7c Deny hook card",
+        async () => {
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractPendingPermissions(snap).find(
+            (p) => p.id.startsWith("hook-approval:") && p.metadata?.mux?.transport === "hook",
+          );
+        },
+        15_000,
+      );
+
+      await ctx.client.respondToPermission(agentId, denyCard.id, { behavior: "deny", selectedActionId: "deny" });
+      await waitForTurnCompleted(promptText, beforeTurns, 20_000);
+
+      const postFailEvent = await waitFor(
+        "7c PostToolUseFailure fired",
+        async () => {
+          const evs = (await readEvents(ctx.eventLogPath)).slice(beforeEvents.length);
+          return evs.find((e) => e.event === "lifecycle_hook_fired" && e.hookEvent === "PostToolUseFailure" && e.toolName === "Bash");
+        },
+        10_000,
+      );
+      expect(postFailEvent).toBeDefined();
+
+      const settled = await waitFor(
+        "7c Deny settled DecisionRow",
+        async () => {
+          const tl = await ctx.client.fetchAgentTimeline(agentId);
+          const latest = extractDecisionRows(tl).filter((r) => r.id === denyCard.id).at(-1);
+          return latest && latest.data.confirmation !== "pending" ? latest : undefined;
+        },
+        25_000,
+      );
+      expect(settled.data.outcome).toBe("denied");
+      expect(settled.data.transport).toBe("hook");
+      expect(settled.data.confirmation).toBe("confirmed");
+    }, 60_000);
+
+    it("7d. Same-input PostToolUseFailure after hook Deny (#387): settles conservatively to unconfirmed, never contradicted or confirmed", async () => {
+      await ensureViewingLease();
+      allowUnconfirmedDenyWarn = true;
+      const deniedCmd = "rm missing-387.txt";
+      const promptText = `APPROVE_HOOK_DENY_SAME_FAIL:Bash:${deniedCmd}`;
+      const beforeEvents = await readEvents(ctx.eventLogPath);
+      const beforeTurns = beforeEvents.filter((e) => e.event === "turn_completed" && e.text === promptText).length;
+
+      await ctx.client.sendMessage(agentId, promptText, { messageId: nextMessageId("deny-same-fail") });
+      const denyCard = await waitFor(
+        "7d Deny hook card",
+        async () => {
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractPendingPermissions(snap).find(
+            (p) => p.id.startsWith("hook-approval:") && p.metadata?.mux?.transport === "hook",
+          );
+        },
+        15_000,
+      );
+
+      await ctx.client.respondToPermission(agentId, denyCard.id, { behavior: "deny", selectedActionId: "deny" });
+      await waitForTurnCompleted(promptText, beforeTurns, 20_000);
+
+      const settled = await waitFor(
+        "7d Deny settled DecisionRow",
+        async () => {
+          const tl = await ctx.client.fetchAgentTimeline(agentId);
+          const latest = extractDecisionRows(tl).filter((r) => r.id === denyCard.id).at(-1);
+          return latest && latest.data.confirmation !== "pending" ? latest : undefined;
+        },
+        25_000,
+      );
+      expect(settled.data.outcome).toBe("denied");
+      expect(settled.data.transport).toBe("hook");
+      expect(settled.data.confirmation).toBe("unconfirmed");
+    }, 60_000);
 
     it("8. Duplicate click on the same card: delivers once and records one decision row", async () => {
       await ensureViewingLease();
