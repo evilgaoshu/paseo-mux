@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to `paseo-mux` are documented in this file.
+
+## 0.5.0 (unreleased)
+
+### Features
+
+- Added synchronous Claude Code `PermissionRequest` hook approvals over a local plugin-owned Unix domain socket (Claude Code `>= 2.1.332`), complete with a neutral decision broker, installer support, and approval-card/timeline transport and confirmation states (`pending`, `confirmed`, `unconfirmed`, `contradicted`) (#346, #356, #362, #366, #376, #377).
+- Added in-app Session Hooks inspection, installation, and removal in **Settings → Plugins → Mux → Session hooks** and the Mux Overview **Hooks** modal/outdated-hooks banner, backed by a shared installer core and `mux.hooks` RPC (#380).
+- Added opt-in hook-first status detection (`preferHookStatus`, default off) across local tmux, herdr-core, and Rex panes, paired with Claude lifecycle event recording, shadow status comparison, and fallback-reason diagnostics (#289, #363, #367, #374).
+- Added structured observability logging, privacy-safe counters, and diagnostics across prompt delivery, session validation/freezes, cross-backend deduplication, layered session-ref resolution, transcript reads, finished-unseen/viewer-lease tracking, approvals, and hook-first status (#361, #365, #368, #369, #372, #373, #378, #379, #381).
+- Surfaced live model and thinking-level state directly in Paseo's native composer picker, migrated composer pills to `addComposerPillItem`, and added provider metadata, `request.cancel`, and reactive `settings.subscribe()` (#210, #240, #321).
+- Added Paseo native notifications, sidebar attention badges, keyboard shortcuts, and push-based overview and viewer-lease subscriptions (#223, #245).
+- Redesigned the Mux overview and `PaneSheet` with Paseo-native styling and Lucide icons, a status-first compact mobile layout, pending-decision and last-reply summaries, persistent filters, backend health checks, and remote pane close (#204, #205, #207, #239, #270, #283, #284, #287, #293, #294).
+- Added a one-click Paseo usage-guard fix banner and `mux.usage-guard.disable` RPC that disables daemon usage polling with an automatic `config.json` backup (#323).
+- Added explicit `remoteHostAliases` settings to map remote machine names to Paseo host `serverId` values (#266).
+- Enriched Claude Code Bash approval cards with verified command details from lifecycle hooks (#292).
+- Added native `terminal.interrupt` and dedicated `mux-app` document subscriptions for herdr-core, plus event-driven incremental updates, bounded capture, write-time mode guards, and persistent block rename for Rex (#222, #227, #230).
+- Reduced background resource usage via incremental file-tail deltas, shared directory `fs.watch` handles, targeted herdr-core/agy/tmux process probing, POSIX `sh` fast-exit for `agy` subagent/PreInvocation hooks, and bounded in-memory caches (#217, #219, #220, #224, #371).
+- Added a blocking release gate with the real-CLI canary, nightly upstream compatibility tracking, macOS smoke/e2e CI, PR screenshot previews, runtime import-cycle/no-network/file-size-ratchet guards, and maintainer docs (`AGENTS.md`, `docs/RUNBOOK.md`, `docs/QA-CHECKLIST.md`, PR template) (#225, #226, #231, #232, #234, #235, #236, #237, #238, #243, #244, #291, #297, #298, #299, #302, #303, #307, #308).
+
+### Security & Fixes
+
+- Hardened terminal-write and process-identity guards across backends and adapters, refusing tmux writes in copy-mode or dead panes, guarding `startAgent`, `pane.send_keys`, and `send_text` with `expected_pid`, preventing resends on uncertain image paste, and protecting `SIGTERM` restarts against direct-launch panes and PID reuse (#196, #197, #209, #262, #276, #277).
+- Hardened approval dialog validation to refuse Allow when the prompt is not the live dialog or is cut off/truncated, prevent blind cards from silently upgrading, fix spinner screen-hash livelocks and horizontal-rule border truncation, label action scopes, and emit opening approval cards before `session.ready` (#198, #212, #229, #273, #275, #286, #288).
+- Prevented false permanent freezes on transient validation failures, Rex local layout listing errors, and tmux screen-capture failures, while fixing Claude turn locks, paste-wrapper prompt correlation, post-freeze interrupt completion, and zero-turn lazy Pi sessions (#228, #256, #258, #265, #278, #344, #353, #374).
+- Migrated Antigravity (`agy`) hooks to the updated flat-array schema (`agy >= 1.5.22`) with `agy`/`codex` subagent guards, scoped `PostToolUse` permission pruning with flapping-watcher fallback polling, and restricted `install-tmux-hooks --uninstall` cleanup to hook state (#254, #295, #364).
+- Fixed cross-backend and cross-host local logic defects, routed prefixed `tab.list`/`pane.list` to the owning backend, gated overview attach, companionless launch, and Pi degraded fallback on `BackendCapabilities`, keyed `catalogInFlight` by `cwd`, and passed `deps.host` to passive quota and command publishing (#213, #345, #351, #352, #355, #360, #370).
+- Hardened Codex daemon-mode session resolution and launch/timeline parsing (`--no-daemon`, Braille splash, injected context, null exit codes), recovered stale Pi UDS directories, fixed macOS/Linux process and TTY enrichment, bounded Rex stale remote facts and close latency, and fixed allowlisted generic CLI agent discovery across backends (#203, #218, #259, #260, #261, #268, #282, #348, #350, #357).
+- Fixed Paseo structured `ProviderContent` prompt attachments, background notification sampling and live-chat deduplication, stale-overview recovery on reconnect, mobile layout and accessibility labels/states, unfocused polling, and model popover capability copy (#200, #202, #208, #257, #264, #267, #269, #274, #285, #290, #296).
+
+### Behavior Changes
+
+- Claude Code synchronous `PermissionRequest` hook approvals are **enabled by default** (when optional hooks are installed on Claude Code `>= 2.1.332`), with `hookApprovalWaitSeconds` defaulting to `30` seconds (valid values: `0`, or `5`–`120`; waits only while someone is actively viewing the bound chat, with subagent prompts capped at 10 s); set `hookApprovalWaitSeconds` to `0` under **Settings → Plugins → Mux → Approvals → Hook approval wait (seconds)** to disable synchronous hook decisions and use terminal-screen fallback only (#362, #366).
+- Hook-first status detection (`preferHookStatus`) is opt-in and **disabled by default** (`false`) under **Settings → Plugins → Mux → Experimental → Hook-first status detection (Experimental)**, keeping terminal screen detection as the default until explicitly enabled (#363, #367).
+- Live model and thinking-level controls moved into Paseo's native composer picker, replacing the removed top-level model pill (#210, #321).
+- Plain terminal panes are now included under the `Status: All` filter in the Mux overview (#199).
+- Removed `@getpaseo/plugin@0.11.2` compatibility shims and declared `requirements.app >= 0.20.0` in `plugin/paseo-plugin.json` (#201).
+- Transient backend or session validation failures now mark a chat disconnected for automatic recovery rather than permanently freezing it read-only (#278, #353).
+
+### Experimental
+
+- Marked the **Rex** backend and **Generic** adapter as **Experimental** and feature-frozen: both receive security fixes only, will not add new features, and are not required targets for new plugin capabilities (#315, #316).
+- Shipped hook-first status detection (`preferHookStatus`, default `false`) as an **Experimental** opt-in setting for local panes while shadow-comparison diagnostics validate hook-vs-screen parity (#363, #367, #374).

@@ -12,23 +12,24 @@ Collect these three artefacts first:
 1. **Redacted diagnostics JSON** (`mux.diagnostics` RPC, or **Settings → Plugins → Mux → Diagnostics → Bug report info → Copy diagnostics**). Allowlisted fields are constructed in `plugin/server/diagnostics.ts` (schema in `plugin/shared/rpc.ts`, handler in `plugin/server/rpc-overview.ts`):
    - `pluginVersion`, `nodeVersion`, `piEnabled`, `enabledHarnesses`
    - `backend`: `{ connected, version, error }` (`error` capped at 300 chars)
-   - `backends`: `{ mode, herdrCore?, tmux, rex? }` — per backend: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `version`, `terminals` / `sessions`, `remoteTerminals` / `remoteSessions`, `error`
+   - `backends`: `{ mode, herdrCore?, tmux, rex? }` (`rex` is Experimental) — per backend: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `version`, `terminals` / `sessions`, `remoteTerminals` / `remoteSessions`, `error`
    - `companion` and `companions[id]`: `{ state: "current" | "outdated" | "missing" | "foreign" | "unknown", path? }`
    - `sessionHooks[id]`: `{ state: "not_installed" | "current" | "outdated" | "unknown", available }`
    - `paseoUsageGuard`: `{ configPath, usageEnabled, safe, warning }`
    - `cliVersions`, `compatWarnings`
    - `hookStatusComparison` (local tmux + Claude shadow counters only)
    - `hookStatusResolution` (opt-in `preferHookStatus` hit/fallback counters with `fallbackReasons` and `byBackend` totals)
+   - `hookDecisions` (live synchronous hook approval broker counters: `active`, `admitted`, `allowed`, `denied`, `fallbacks`, `cancelled`, `expired`, `disconnected`, `uncertain`, `capacityRejected`; omitted when all zero)
    - `observability` (privacy-safe aggregate counters and bounded summaries, omitted when empty; schema in `plugin/shared/observability.ts`, store in `plugin/server/observability.ts`): `delivery`, `sessions` (including up to 10 `recentFreezes` with allowlisted `{ at, paneId, adapter, reason }`), `dedup`, `sessionRef`, `transcript`, `unseen`, `approvals`, and `hookStatus`
    - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }` plus optional allowlisted metadata fields (`agent`, `status`, `plain`, `pid`, `tty`, `finishedUnseen`, `sessionRefLayer`)
    - `counts`: `{ agents, inputReady, degraded, readOnly, unknown }`
-2. **Plugin logs** (`paseo plugin logs paseo-mux` and `$PASEO_HOME/daemon.log`).
+2. **Plugin logs** (`paseo plugin logs paseo-mux` and `$PASEO_HOME/daemon.log` — the plugin writes no standalone log file and performs no custom log rotation; all output flows through Paseo daemon stdout/stderr capture).
    - **Structured logger (`plugin/server/log.ts`):** emits single-line `key=value` entries prefixed with `[paseo-mux:<subsystem>] level=<level> event=<event> ...`.
      - `debug`, `info`, and `warn` are routed to `console.log` (`stdout`) so routine warnings stay visible without tripping stderr log gates; `error` is routed to `console.error` (`stderr`) and reserved for unexpected errors.
-     - `debug` output is opt-in via `PASEO_MUX_DEBUG` (`1`, `true`, `*`, or a comma-separated list of subsystem names).
-     - Built-in per-key rate limiting suppresses repetitive bursts and appends `suppressed=<N>` on the next allowed emission.
+     - `debug` output is opt-in via `PASEO_MUX_DEBUG` (`1`, `true`, `*`, or a comma-separated list of the 13 subsystem names: `approvals`, `backend`, `dedup`, `hook-decision`, `hook-status`, `notify`, `poller`, `prompt`, `session`, `session-ref`, `status`, `transcript`, `unseen`).
+     - Built-in per-key rate limiting (default `60_000 ms` window, `5` per window, `512` keys) suppresses repetitive bursts and appends `suppressed=<N>` on the next allowed emission.
      - Hard privacy guard: strips ANSI/control characters, caps string values to 80 chars, redacts forbidden field keys (prompts, screen text, commands, transcripts, tokens, secrets, etc.) to `[redacted]`, and extracts error codes via `extractErrorCode` (never raw `err.message`).
-   - **Rollout status (tracked in [#304](https://github.com/evilgaoshu/paseo-mux/issues/304)):** structured `[paseo-mux:<subsystem>]` logging and allowlisted `mux.diagnostics` `observability` counters are wired across all areas (`delivery`, `sessions`, `approvals`, `dedup`, `sessionRef`, `transcript`, `unseen`, and `hookStatus`, alongside `hookStatusComparison` and `hookStatusResolution`). Three legacy `console.*` lines also remain in `plugin/server/`:
+   - **Periodic/on-demand summary lines & legacy `console.*` lines:** `StatePoller` (every 5 min when changed, `plugin/server/rpc-state-poll.ts`) and `mux.diagnostics` (`plugin/server/rpc-overview.ts`) also emit single-line `[paseo-mux] hookStatusComparison: ...` and `[paseo-mux] hookStatusResolution: ...` summaries via `console.log` when samples exist. Three legacy `console.*` lines also remain in `plugin/server/`:
      - `plugin/server/metadata-mirror.ts`: `[paseo-mux] failed to mirror agent metadata for <agentId>: <detail>` (`console.warn`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> invoked (<adapter.id>)` (`console.log`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> (<adapter.id>) failed: <detail>` (`console.error`)
@@ -225,7 +226,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 
 ## 3. Approval card shows only `[Deny]`, or `Allow` is refused
 
-TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-approvals.ts`) is wired for `claude` (plus optional `claudeHookApprovalDetailSource`), `codex`, and `agy`. `pi` and `generic` do not implement `snapshotApprovals`/`resolveApproval`.
+TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-approvals.ts`) is wired for `claude` (plus optional `claudeHookApprovalDetailSource` and synchronous hook approval decisions on Claude `>= 2.1.332`), `codex`, and `agy`. `pi` and `generic` *(Experimental)* do not implement `snapshotApprovals`/`resolveApproval`.
 
 ### Start here
 
@@ -300,10 +301,37 @@ User clicked Allow (`Allow once` or `Trust folder`) and it was refused
    └─ `pane.guarded_send_keys` threw or returned a malformed reply; keys may have been sent (`plugin/server/approvals.ts`, `plugin/server/harness/tui-approvals.ts`)
 ```
 
+### Decision tree C — Synchronous Claude hook approval fell back or did not confirm
+
+Synchronous Claude `PermissionRequest` hook decisions are **enabled by default** once hooks are installed on Claude Code `>= 2.1.332` (`CLAUDE_PERMISSION_DECISION_MIN_VERSION`, `timeout: 150` s in `plugin/server/hooks-targets.mjs`; setting `hookApprovalWaitSeconds` defaults to `30`, valid `5`–`120`, `0` disables; subagents cap at `SUBAGENT_MAX_HOOK_WAIT_MS = 10_000` ms; test-only env `PASEO_MUX_HOOK_WAIT_MS` accepts `100`–`120_000` ms).
+
+```
+Expected `Via hook` card fell back to terminal/screen, or hook decision did not confirm
+├─ Card opened `Via screen` (or only in terminal) instead of `Via hook`
+│  ├─ Hook not registered synchronously?
+│  │  └─ Check `sessionHooks.claude.state` and `~/.claude/settings.json`: Claude `< 2.1.332` or undetected `claude --version` keeps `PermissionRequest` async/omitted. Re-install via UI (**Hooks** / **Settings → Plugins → Mux → Session hooks**) or `node plugin/scripts/install-tmux-hooks.mjs --optional`.
+│  ├─ Check `[paseo-mux:hook-decision] event=request_fallback` and `observability.approvals.hookFallbacks.byReason`:
+│  │  ├─ `disabled` → `hookApprovalWaitSeconds === 0` in Settings → Approvals.
+│  │  ├─ `no_active_viewer` / `session_not_bound` / `session_disconnected` → hook only holds open when an active, connected bound chat has an unexpired active-viewing lease (`finishedUnseen.hasActiveViewerLease`, 45 s TTL via `mux.pane.seen` or `mux.pane.viewing`).
+│  │  ├─ `unsupported_tool` / `tool_input_truncated` / `remote_pane` → only local allowlisted tools (`Bash`, `Edit`, `Write`, `NotebookEdit`, `tool_input <= 8 KiB`, non-`mcp_skill`) use hooks; interactive tools (`AskUserQuestion`, `ExitPlanMode`, `EnterPlanMode`, `EnterWorktree`, `ExitWorktree`) always fall back.
+│  │  └─ `session_mismatch` / `process_changed` / `ancestry_mismatch` / `identity_mismatch` / `stale_timestamp` → failed live 4-rule + fresh `processInstanceId(pid, { fresh: true })` check (`plugin/server/harness/claude/hook-approval-format.ts`).
+│  └─ No `request_received` logged at all?
+│     └─ Check `[paseo-mux:hook-decision] event=server_start_failed` and socket path (`PASEO_MUX_HOOK_SOCKET`, else `<stateBase>/hook/s`, else `/tmp/pmx-hk-<uid>-<hash8>/s` when > 100 UTF-8 bytes; must be non-symlink `0700` dir + `0600` socket owned by daemon UID, `plugin/server/hook-socket-path.mjs`, `plugin/server/hook-decision-server.ts`).
+│
+├─ Decision row stays `Awaiting confirmation`, becomes `Unconfirmed`, or shows `Not applied`
+│  ├─ `pending` (`Allow/Deny sent to … via hook`) → waiting up to `DEFAULT_HOOK_CONFIRM_WINDOW_MS = 15_000` ms for lifecycle evidence (`PostToolUse`/`PostToolUseFailure` for Allow; leaving `blocked` without tool execution while lifecycle dir is readable for Deny).
+│  ├─ `unconfirmed` (`Sent via hook; … did not confirm. Check the terminal`) → 15 s elapsed without confirmation or `{tmux,hc,rex}-events/` unreadable (`plugin/server/harness/claude/hook-approval-format.ts`).
+│  └─ `contradicted` (`The terminal answered first; Paseo's choice was not applied`) → lifecycle event predated write start or tool ran after Deny.
+│
+└─ Stop pressed during a waiting hook approval
+   └─ `PromptInterruptController` calls `approvals.interruptPendingHook()` (`deny` + `interrupt: true`) first; once written (or if `uncertain`), Stop sends zero terminal keys (`plugin/server/prompt-interrupt.ts`).
+```
+
 ### How to reproduce
 
 - **`[Deny]`-only**: shrink the pane height so the dialog's top border scrolls off (`screen_cutoff`), run a >15-line / >1200-char command (`card_truncated`), or capture upstream TUI drift with `node plugin/scripts/capture-tui-fixtures.mjs --diff`.
 - **Allow refused**: trigger a normal `[Allow once]` card, press `Down` in the terminal to highlight a session/always option, then click `Allow once` in Paseo (`unsafe_selection`); or enter `tmux` copy-mode before clicking Allow (`unavailable`).
+- **Hook approval fallback**: set `hookApprovalWaitSeconds` to `0`, close/unfocus the chat to drop the active-viewing lease (`no_active_viewer`), or trigger an `AskUserQuestion` / `ExitPlanMode` prompt (`unsupported_tool`).
 
 ### Existing tests to consult
 
@@ -311,6 +339,9 @@ User clicked Allow (`Allow once` or `Trust folder`) and it was refused
 - `plugin/test/tui-fixtures.test.ts`
 - `plugin/test/provider-permission.test.ts`
 - `plugin/test/claude-approval-hook-detail.test.ts`
+- `plugin/test/claude-hook-approval-decision.test.ts`
+- `plugin/test/hook-decision-broker.test.ts`
+- `plugin/test/hook-decision-server.test.ts`
 - `plugin/test/guarded-send-keys.test.ts`
 
 ---
@@ -368,7 +399,7 @@ Overview pane list is wrong
    │  │  ├─ `reason: "not_installed"` / `"not_running"` / `"failed"` → check exact backend health error (`plugin/server/herdr-core/client.ts`, `plugin/server/rex/client.ts`, `plugin/server/tmux/client.ts`, `plugin/client/backend-health.ts`). Note: Rex requires Superlogical `rex` (`rex version --json`) and never auto-starts (`--autostart=false`).
    │  │  └─ `available: true` yet panes from one backend vanish while another backend works:
    │  │     `requestCompositeListWithSources` (`plugin/server/backend/composite-merge.ts`) uses `Promise.allSettled` and logs `[paseo-mux:backend] level=warn event=backend_partial_list_failed` + increments `observability.dedup.partialListFailures` when a backend fails while >=1 other backend succeeds, while health is cached for `DEFAULT_HEALTH_CACHE_TTL_MS = 10_000` ms (`mux.diagnostics` passes `recheckUnavailable: true`, `mux.overview` does not).
-   │  ├─ Remote **Rex** panes vanished while local Rex panes remain?
+   │  ├─ Remote **Rex (Experimental)** panes vanished while local Rex panes remain?
    │  │  └─ `RexHostSnapshots` (`plugin/server/rex/snapshot.ts`, `plugin/server/rex/transport.ts`) evicts a remote host to `emptyHostSnapshot(host)` after `MAX_REMOTE_STALE_FAILURES = 3` failures or `DEFAULT_REMOTE_MAX_STALE_MS = 60_000` ms while `backends.rex.available` stays `true` (emits `[paseo-mux:backend] level=warn event=rex_remote_fetch_failed` and `event=rex_remote_evicted`, and increments `observability.dedup.rexRemoteEvictions`).
    │  ├─ Pane appears in Overview with no chat action / `harness: null`?
    │  │  └─ Harness is disabled in `diagnostics.enabledHarnesses` (`plugin/server/rpc-overview.ts`), or pane is a plain shell (`plain: true`, `plugin/server/backend/targets.ts`).
@@ -432,8 +463,9 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  └─ `bind()` holds `pendingHistory` until the client sends `mux.chat.ready({ terminalId })` (`plugin/server/session.ts`, `plugin/server/rpc-reconnect.ts`; logs `[paseo-mux:transcript] level=info event=bind_history_ready terminalId=... flushed=...`) or `BIND_HISTORY_FALLBACK_MS = 5000` ms fires (logs `[paseo-mux:transcript] level=warn event=bind_history_fallback_flushed paneId=... terminalId=... adapter=... delayMs=...` and increments `observability.transcript.bindFallbackFlushes`; always hits the 5 s fallback for cross-host binds; `plugin/client/ui/remote-open.ts`).
 │
 ├─ `sessionRef` was NEVER resolved (`agent_session` null) — walk the 6-layer chain (`resolveLayeredSessionRef`, `plugin/server/backend/session-ref.ts`):
-│  ├─ Layer 1 — Local hook file (`~/.local/state/paseo-mux/{tmux,hc,rex}-sessions/{pane,addr,block}-*.json`, `plugin/server/backend/hook-store.ts`)
-│  │  └─ Missing (check `diagnostics.sessionHooks`), >64 KiB, symlink, wrong `PASEO_MUX_*_STATE_DIR` / `XDG_STATE_HOME`, or `ancestors` PID list does not overlap `liveForegroundPids(proc)`.
+│  ├─ Layer 1 — Local hook file (`~/.local/state/paseo-mux/{tmux,hc,rex}-sessions/{pane,addr,block}-*.json`, `plugin/server/backend/hook-store.ts`; managed via `mux.hooks` RPC in `plugin/server/rpc-hooks.ts` or `plugin/scripts/install-tmux-hooks.mjs`, both sharing `plugin/server/hooks-installer-core.mjs`)
+│  │  ├─ Missing (check `diagnostics.sessionHooks`), >64 KiB, symlink, wrong `PASEO_MUX_*_STATE_DIR` / `XDG_STATE_HOME`, or `ancestors` PID list does not overlap `liveForegroundPids(proc)`.
+│  │  └─ Antigravity (`agy`): requires `agy >= 1.5.22` (`AGY_MIN_HOOK_VERSION`; older versions report `unsupported`); writes flat `SessionStart` and `PreInvocation` handler arrays under `"paseo-mux-tmux"` in `${ANTIGRAVITY_CLI_CONFIG_DIR:-~/.gemini/config}/hooks.json` (`timeout: 5` s) and uses a fail-closed pure-POSIX `sh` fast-exit pre-filter (`plugin/server/hooks-agy-fast-exit.mjs`) to skip subagents (`rootConversationId != conversationId`) and `PreInvocation` `invocationNum > 0` without spawning `python3`.
 │  ├─ Layer 2 — Live PID session ref reader (Pi only: `discoverPiSessionRef`, `plugin/server/harness/pi/input.ts`)
 │  │  └─ Missing `pi-input-<pid>/sock`, unsafe dir/socket perms (must be owned `0o600`/`0o700`), `mode !== "tui"`, `COMPANION_SHA256` mismatch (`diagnostics.companions.pi.state === "outdated"`), or `processInstanceId` changed.
 │  ├─ Layer 3 — Live OSC 7577 resume record (`herdr-core` `~/.local/state/herdr-core/<session>/terminals.json`, `plugin/server/herdr-core/session-resolve.ts`; Rex `program_resume_records`)
@@ -458,7 +490,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  └─ Partial/missing tail rows without freeze
 │     └─ Incomplete trailing JSONL line is held in `partial` until `\n`; malformed JSON lines are skipped (`plugin/server/harness/jsonl-tail.ts`; logs rate-limited `transcript_jsonl_parse_errors` `count=<N>` without raw line text and increments `observability.transcript.parseErrors`).
 │
-└─ Generic adapter (`plugin/server/harness/generic/adapter.ts`)
+└─ Generic adapter *(Experimental)* (`plugin/server/harness/generic/adapter.ts`)
    └─ Uses `binding: "pane"` and `openScreenReader` (screen sample only — never loads native transcript history).
 ```
 
@@ -499,6 +531,8 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 - `plugin/test/claude-paths.test.ts`
 - `plugin/test/codex-paths.test.ts`
 - `plugin/test/agy-paths.test.ts`
+- `plugin/test/agy-hook-fast-exit.test.ts`
+- `plugin/test/session-hooks-rpc.test.ts`
 - `plugin/test/pi-transcript.test.ts`
 - `plugin/test/provider-bind.test.ts`
 - `plugin/test/observability-transcript.test.ts`
@@ -586,8 +620,16 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 ├─ Backend is `herdr-core`
 │  └─ Status comes directly from OSC 7501 `term.status.state` (`mapHcStatusState`, `plugin/server/herdr-core/parse.ts`, `plugin/server/herdr-core/snapshot.ts`). Inspect `hc` terminal status directly.
 │
-├─ Backend is `Rex`
+├─ Backend is `Rex` *(Experimental)*
 │  └─ Status comes from OSC 7501 `program_status` (`mapRexProgramStatus`, `plugin/server/rex/parse.ts`). Note: `state === "error"` with a truthy `status.kind` ALSO maps to `"blocked"`.
+│
+├─ Opt-in hook-first status (`preferHookStatus`, default `false` under **Settings → Plugins → Mux → Experimental → Hook-first status detection (Experimental)**)
+│  ├─ Before enabling: check `diagnostics.hookStatusComparison` (or **Settings → Plugins → Mux → Diagnostics → Run check → Configuration → Hook status comparison**):
+│  │  ├─ Verify `comparedSamples > 0` and high `agreementRatePct` (Health Check marks `>= 95%` green, `< 95%` warning), low `noData`, and zero unexplained sustained `disagreements.*`.
+│  │  └─ `knownDivergences.postApprovalRunning` and `transientSkew` (<2 polls or <1500 ms) are expected and do not count as disagreements.
+│  └─ After enabling: check `diagnostics.hookStatusResolution` (`hookHit`/`total`, `fallbackReasons.*`, `byBackend.{tmux,herdrCore,rex}`), `observability.hookStatus`, and `[paseo-mux:hook-status]` logs (`hook_applied`, `hook_fallback`, `hook_event_rejected`):
+│     ├─ `fallbackBlockedGuard` rising → hook reported `idle`/`working` while screen/OSC reported `blocked`; safety invariant kept `blocked` (never downgrades `blocked`).
+│     └─ `noEvents` / `expired` / `missingSessionId` / `ancestorsMismatch` / `processStartMismatch` / `timeout` (500 ms read cap) → inspect `hook_event_rejected` and verify hooks are current and agents were restarted after install (`plugin/server/backend/hook-status.ts`, `plugin/server/backend/hook-events.ts`).
 │
 ├─ Overview shows `Needs you` badge, but no `pendingDecision` preview?
 │  └─ `pendingDecision` (`plugin/server/rpc-overview.ts`) is populated ONLY for local, non-plain, `blocked` panes with an open, active, connected `MuxHarnessSession` whose `approvals.currentPendingDecision()` is non-null.
