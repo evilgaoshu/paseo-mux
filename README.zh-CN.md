@@ -177,9 +177,15 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 ## 安装
 
 **前置条件**（*插件以当前用户身份非沙盒运行*）：
-- [Paseo](https://paseo.sh) `>= 0.20.0`（App 需 `>= 0.20.0` 以启用输入框胶囊与阅读中未读抑制；Daemon 最低 `>= 0.19.0`），并开启 **Settings → Plugins → Enable plugins**
+- [Paseo](https://paseo.sh) `>= 0.20.0`（App 需 `>= 0.20.0` 以启用输入框胶囊与阅读中未读抑制；Daemon 最低 `>= 0.19.0`），并开启 **Settings → Plugins → Enable plugins**（或运行 `paseo daemon config set pluginsEnabled true` 后执行 `paseo daemon restart`）
 - Daemon 宿主机已安装 Node `^22.13.0 || >=24.3.0`
 - 已安装 `herdr-core`、`rex` 或 `tmux` 中的至少一个
+
+> [!WARNING]
+> **不要把 Paseo Daemon 暴露到网络上。** Mux 会向你的终端输入内容并代你回答审批，因此任何能连上你 Paseo Daemon 的人都能以你的身份执行命令。请保持 Daemon 默认的 `127.0.0.1` 监听地址，不要绑定到 `0.0.0.0` 或公网 IP，也不要把端口转发到公网。需要从手机或其他电脑使用时，请用 `paseo daemon pair` 配对，或通过你自己掌控的私有网络（如 SSH 隧道、VPN）连接。
+
+> [!TIP]
+> **想让编码 Agent 帮你安装？** 让它阅读 [docs/INSTALL-FOR-AGENTS.md](docs/INSTALL-FOR-AGENTS.md)。里面有逐步的命令和检查项，并列出了哪些改动必须先征得你的同意。
 
 ### 1. 安装插件
 
@@ -191,7 +197,15 @@ paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.5.0
 
 ### 2. 关闭 Paseo 自带的用量轮询
 
-Paseo Daemon 自带的用量轮询会读取 Agent 的 OAuth 凭证，请在 `~/.paseo/config.json` 中关闭（关闭前 Mux 界面会持续提示）：
+> [!IMPORTANT]
+> Paseo Daemon 自带的用量轮询会读取 Agent CLI 的 OAuth 凭证，请关闭它。关闭之前，Mux 界面会一直显示提示，并提供 **Disable usage polling** 按钮：点击后先备份 `config.json`，再只修改这一项配置。
+
+```bash
+paseo daemon config set daemon.usage.enabled false
+paseo daemon restart
+```
+
+也可以直接在 `~/.paseo/config.json` 中设置，然后重启 Daemon：
 
 ```json
 {
@@ -249,6 +263,7 @@ node plugin/scripts/uninstall-hooks.mjs
 |---|---|
 | **[USAGE.md](docs/USAGE.md)** | Mux 界面详解、Chat 与 Terminal 使用、远程主机（`herdr-core` 与 `Rex`）、只读冻结原因、设置项及 `agent.metadata.mux` 编排契约 |
 | **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | 常见提示排查、连接故障处理与 Pi Companion 配置 |
+| **[INSTALL-FOR-AGENTS.md](docs/INSTALL-FOR-AGENTS.md)** | 给编码 Agent 看的逐步安装说明，含安全规则与检查项 |
 | **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 贡献者地图、模块边界、回合生命周期与投递错误码 |
 | **[AGENTS.md](AGENTS.md)** | 供编码 Agent 阅读的开发命令、硬性约束与安全不变量 |
 | **[Issues](https://github.com/evilgaoshu/paseo-mux/issues)** | 反馈问题时请附上 `paseo plugin logs paseo-mux` 日志（可在 Daemon 环境变量设置 `PASEO_MUX_DEBUG=1` 开启调试日志）以及 **Settings → Plugins → Mux → Diagnostics → Copy diagnostics** 脱敏报告 |
