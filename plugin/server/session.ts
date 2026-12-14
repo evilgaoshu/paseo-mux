@@ -10,6 +10,8 @@ import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
 import { LiveSession } from "./live-session.js";
 import { attachHint } from "./backend/attach.js";
+import { PaneProcessInfoResultSchema } from "./backend/protocol.js";
+import { remoteHostOf } from "../shared/remote.js";
 import { ConfigController } from "./config.js";
 import { ApprovalController } from "./approvals.js";
 import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
@@ -265,6 +267,8 @@ export class MuxHarnessSession {
       importTitled: true,
     };
     this.deps.finishedUnseen?.clearTerminal(launched.terminalId);
+    await this.awaitLaunchedInput(launched.paneId);
+    if (this.isAborted) return;
     try {
       await this.open(config, history, requestId);
     } catch (error) {
@@ -283,6 +287,26 @@ export class MuxHarnessSession {
       description: `The agent ${launched.agentName} is running in its terminal and keeps running if you close this conversation.${attach ? ` Attach from a terminal with: ${attach}` : ""}`
         + (readonly ? ". This conversation is read-only." : ""),
     } });
+  }
+
+  /**
+   * Create path only: give the adapter a bounded chance to see its input channel on the process it just launched before
+   * the first validation records the occupant identity. Best effort: a failed read is unknown and `open` validates from
+   * scratch either way, so this never freezes, binds or writes anything itself.
+   */
+  private async awaitLaunchedInput(paneId: string): Promise<void> {
+    const wait = this.adapter.awaitLaunchedInput;
+    if (!wait || remoteHostOf(paneId) !== null) return;
+    try {
+      const { process_info: process } = PaneProcessInfoResultSchema.parse(
+        await this.deps.request("pane.process_info", { pane_id: paneId }, { signal: this.signal }),
+      );
+      const pid = process.foreground_process_group_id;
+      if (process.foreground_unknown || !pid || !this.adapter.isOccupant(process)) return;
+      await wait.call(this.adapter, pid, this.signal);
+    } catch {
+      // Unknown: fall through to the normal open flow, which validates the binding with its own fresh reads.
+    }
   }
 
   /**

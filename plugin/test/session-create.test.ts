@@ -65,6 +65,32 @@ it("creates: opened carries launch identity, ready, one attach notice, then prom
   expect(events.filter((event) => event.type === "session.prompt_result" && event.result.type === "failed")).toEqual([]);
 });
 
+it("lets the adapter see the launched occupant's input channel before the first binding, so it is not frozen moments later", async () => {
+  const { session, events } = setup();
+  let channelLive = false;
+  const order: string[] = [];
+  // The launched agent's input channel comes up just after the backend reports it ready (e.g. Pi's companion socket).
+  session.adapter.awaitLaunchedInput = async (pid) => { order.push(`await:${pid}`); channelLive = true; };
+  vi.spyOn(session.adapter, "inspectInput").mockImplementation(async ({ pid }) => {
+    order.push("inspect");
+    return { pid, instanceId: channelLive ? "channel:100" : "fallback:100" };
+  });
+  await session.create(config, "replay", "req");
+  channelLive = true;
+  await session.live.reconcile();
+  expect(session.state.outcome).toBe("active");
+  expect(session.state.binding.occupant?.instanceId).toBe("channel:100");
+  expect(order[0]).toBe("await:100");
+  expect(events.some((event) => event.type === "session.notice" && event.notice.id !== "attach")).toBe(false);
+});
+
+it("a failing launched-input wait never blocks or freezes the created chat", async () => {
+  const { session } = setup();
+  session.adapter.awaitLaunchedInput = async () => { throw new Error("probe exploded"); };
+  await session.create(config, "replay", "req");
+  expect(session.state.outcome).toBe("active");
+});
+
 it("leaves the attach command out for a terminal no current backend owns", async () => {
   const { session, events } = setup({ launch: async () => launched({ terminalId: "t-legacy" }), agent: { ...makeAgent(), terminal_id: "t-legacy" } });
   await session.create(config, "skip", "req");
