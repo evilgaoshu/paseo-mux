@@ -2,7 +2,7 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-14)
 
 ### Features
 
@@ -19,6 +19,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - Added native `terminal.interrupt` and dedicated `mux-app` document subscriptions for herdr-core, plus event-driven incremental updates, bounded capture, write-time mode guards, and persistent block rename for Rex (#222, #227, #230).
 - Reduced background resource usage via incremental file-tail deltas, shared directory `fs.watch` handles, targeted herdr-core/agy/tmux process probing, POSIX `sh` fast-exit for `agy` subagent/PreInvocation hooks, and bounded in-memory caches (#217, #219, #220, #224, #371).
 - Added a blocking release gate with the real-CLI canary, nightly upstream compatibility tracking, macOS smoke/e2e CI, PR screenshot previews, runtime import-cycle/no-network/file-size-ratchet guards, and maintainer docs (`AGENTS.md`, `docs/RUNBOOK.md`, `docs/QA-CHECKLIST.md`, PR template) (#225, #226, #231, #232, #234, #235, #236, #237, #238, #243, #244, #291, #297, #298, #299, #302, #303, #307, #308).
+- Prepared the Paseo plugin registry listing: manifest `media` screenshots and `zh-CN` translations, registry-style `OVERVIEW.md` and `OVERVIEW.zh-CN.md`, an aligned `plugin/LICENSE`, development and CI scripts moved out of the shipped `plugin/` folder to the repository-root `scripts/`, and a README install command pinned to the release tag (#400, #401, #402, #403, #404).
 
 ### Security & Fixes
 
@@ -28,6 +29,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - Migrated Antigravity (`agy`) hooks to the updated flat-array schema (`agy >= 1.5.22`) with `agy`/`codex` subagent guards, scoped `PostToolUse` permission pruning with flapping-watcher fallback polling, and restricted `install-tmux-hooks --uninstall` cleanup to hook state (#254, #295, #364).
 - Fixed cross-backend and cross-host local logic defects, routed prefixed `tab.list`/`pane.list` to the owning backend, gated overview attach, companionless launch, and Pi degraded fallback on `BackendCapabilities`, keyed `catalogInFlight` by `cwd`, and passed `deps.host` to passive quota and command publishing (#213, #345, #351, #352, #355, #360, #370).
 - Hardened Codex daemon-mode session resolution and launch/timeline parsing (`--no-daemon`, Braille splash, injected context, null exit codes), recovered stale Pi UDS directories, fixed macOS/Linux process and TTY enrichment, bounded Rex stale remote facts and close latency, and fixed allowlisted generic CLI agent discovery across backends (#203, #218, #259, #260, #261, #268, #282, #348, #350, #357).
+- Fixed issues found in pre-release QA against real CLIs: a Claude Code prompt stopped before any reply no longer leaves the chat busy or freezes it as a branch, hook Deny confirmation correlates PostToolUse events by a session-salted tool-input hash instead of tool name alone, hook confirmation stops at turn boundaries, frozen chats no longer hold their pane in the Mux overview (so Chat opens a fresh writable chat), delayed Turn-1 transcripts no longer duplicate the user bubble, and Rex hook-approval takeover sends no screen keys (#375, #383, #384, #386, #387, #388, #390, #392, #396, #397, #398).
 - Fixed Paseo structured `ProviderContent` prompt attachments, background notification sampling and live-chat deduplication, stale-overview recovery on reconnect, mobile layout and accessibility labels/states, unfocused polling, and model popover capability copy (#200, #202, #208, #257, #264, #267, #269, #274, #285, #290, #296).
 
 ### Behavior Changes
