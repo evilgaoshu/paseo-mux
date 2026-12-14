@@ -27,6 +27,7 @@ on:
       - "plugin/vitest*.config.ts"
       - "plugin/index.server.ts"
       - "plugin/scripts/**"
+      - "scripts/**"
       - "plugin/server/**"
       - "plugin/harness-extension/**"
       - "plugin/shared/**"
@@ -117,7 +118,7 @@ jobs:
       - name: Install herdr-core (macOS, SHA256-verified)
         run: |
           set -euo pipefail
-          hc_version="$(node scripts/read-compat.mjs herdrCore.version)"
+          hc_version="$(node ../scripts/read-compat.mjs herdrCore.version)"
           arch="$(uname -m)"
           case "${arch}" in
             arm64)
@@ -164,7 +165,7 @@ jobs:
       - name: Install Rex (macOS, SHA256-verified)
         run: |
           set -euo pipefail
-          rex_commit="$(node scripts/read-compat.mjs rex.commit)"
+          rex_commit="$(node ../scripts/read-compat.mjs rex.commit)"
           arch="$(uname -m)"
           case "${arch}" in
             arm64)
@@ -213,7 +214,7 @@ jobs:
       - name: Install herdr-core (macOS, SHA256-verified)
         run: |
           set -euo pipefail
-          hc_version="$(node scripts/read-compat.mjs herdrCore.version)"
+          hc_version="$(node ../scripts/read-compat.mjs herdrCore.version)"
           arch="$(uname -m)"
           case "${arch}" in
             arm64)
@@ -241,7 +242,7 @@ jobs:
       - name: Install Rex (macOS, SHA256-verified)
         run: |
           set -euo pipefail
-          rex_commit="$(node scripts/read-compat.mjs rex.commit)"
+          rex_commit="$(node ../scripts/read-compat.mjs rex.commit)"
           arch="$(uname -m)"
           case "${arch}" in
             arm64)
@@ -266,7 +267,7 @@ jobs:
           "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
       - name: Install Paseo CLI
         run: |
-          PASEO_VERSION="$(node scripts/read-compat.mjs paseo.version)"
+          PASEO_VERSION="$(node ../scripts/read-compat.mjs paseo.version)"
           npm install -g "@getpaseo/cli@${PASEO_VERSION}" && paseo --version
       - run: npm ci
       - run: npm run test:e2e:daemon

@@ -5,7 +5,7 @@ import {
   loadRexFixtureSet,
   type RexFixtureCase,
   type RexFixtureMeta,
-} from "../../../scripts/record-rex-fixtures.mjs";
+} from "../../../../scripts/record-rex-fixtures.mjs";
 import { REX_BLOCK_EVENT_ARGV_MAX_BYTES, type RexExecFn } from "../../../server/rex/transport.js";
 
 export type { RexFixtureCase, RexFixtureMeta };

@@ -20,6 +20,7 @@
     "shared/**/*.mjs",
     "harness-extension/**/*.ts",
     "scripts/**/*.mjs",
+    "../scripts/**/*.mjs",
     "test/**/*.ts"
   ],
   "exclude": [

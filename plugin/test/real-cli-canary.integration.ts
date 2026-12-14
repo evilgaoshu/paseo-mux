@@ -39,7 +39,7 @@ type DaemonClient = ReturnType<typeof createHostClient>;
 
 const PLUGIN_ID = "paseo-mux";
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CAPTURE_SCRIPT = join(PLUGIN_DIR, "scripts", "capture-tui-fixtures.mjs");
+const CAPTURE_SCRIPT = join(PLUGIN_DIR, "..", "scripts", "capture-tui-fixtures.mjs");
 const TUI_FIXTURES_DIR = join(PLUGIN_DIR, "test", "fixtures", "tui");
 const SETTINGS_ID = "mux-connection";
 

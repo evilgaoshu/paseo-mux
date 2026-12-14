@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildShellHookScript } from "./install-tmux-hooks.mjs";
+import { buildShellHookScript } from "../plugin/scripts/install-tmux-hooks.mjs";
 
 const runsArg = process.argv.find((a) => a.startsWith("--runs="));
 const RUNS = Math.max(5, Number(runsArg?.slice("--runs=".length) ?? 30) || 30);

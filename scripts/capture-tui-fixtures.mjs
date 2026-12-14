@@ -18,7 +18,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_OUT_DIR = path.resolve(SCRIPT_DIR, "..", "test", "fixtures", "tui");
+export const DEFAULT_OUT_DIR = path.resolve(SCRIPT_DIR, "..", "plugin", "test", "fixtures", "tui");
 export const SUPPORTED_AGENTS = /** @type {const} */ (["claude", "codex", "pi", "agy"]);
 export const DEFAULT_COLS = 120;
 export const DEFAULT_ROWS = 40;

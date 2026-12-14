@@ -11,7 +11,7 @@ import {
 import { buildAgentCliBaselines, defaultAgentCliBaselines, harnesses } from "../server/harness/registry.js";
 import { compatWarningSchema } from "../shared/rpc.js";
 
-const READ_COMPAT_SCRIPT = fileURLToPath(new URL("../scripts/read-compat.mjs", import.meta.url));
+const READ_COMPAT_SCRIPT = fileURLToPath(new URL("../../scripts/read-compat.mjs", import.meta.url));
 
 function mustParse(raw: string) {
   const parsed = parseVersion(raw);

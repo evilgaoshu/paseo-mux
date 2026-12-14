@@ -8,8 +8,8 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const pluginRequire = createRequire(new URL("../package.json", import.meta.url));
+const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "plugin");
+const pluginRequire = createRequire(new URL("../plugin/package.json", import.meta.url));
 
 /**
  * @typedef {{

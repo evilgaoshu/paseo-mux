@@ -15,7 +15,7 @@ import {
   PROMPT_SETTLE_MS,
   SHORT_MULTILINE_TEXT,
   WRAPPED_DRAFT_TEXT,
-} from "../scripts/capture-tui-fixtures.mjs";
+} from "../../scripts/capture-tui-fixtures.mjs";
 import { stripAnsi } from "../server/backend/shell-quote.js";
 import { parseInputBox } from "../server/harness/prompt-guard-parsers.js";
 import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";

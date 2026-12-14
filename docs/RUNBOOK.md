@@ -329,7 +329,7 @@ Expected `Via hook` card fell back to terminal/screen, or hook decision did not 
 
 ### How to reproduce
 
-- **`[Deny]`-only**: shrink the pane height so the dialog's top border scrolls off (`screen_cutoff`), run a >15-line / >1200-char command (`card_truncated`), or capture upstream TUI drift with `node plugin/scripts/capture-tui-fixtures.mjs --diff`.
+- **`[Deny]`-only**: shrink the pane height so the dialog's top border scrolls off (`screen_cutoff`), run a >15-line / >1200-char command (`card_truncated`), or capture upstream TUI drift with `node scripts/capture-tui-fixtures.mjs --diff`.
 - **Allow refused**: trigger a normal `[Allow once]` card, press `Down` in the terminal to highlight a session/always option, then click `Allow once` in Paseo (`unsafe_selection`); or enter `tmux` copy-mode before clicking Allow (`unavailable`).
 - **Hook approval fallback**: set `hookApprovalWaitSeconds` to `0`, close/unfocus the chat to drop the active-viewing lease (`no_active_viewer`), or trigger an `AskUserQuestion` / `ExitPlanMode` prompt (`unsupported_tool`).
 
@@ -614,7 +614,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  ├─ Check `diagnostics.hookStatusComparison.disagreements` (local Claude with optional hooks installed; sustained requires >=2 polls and >=1500 ms, `plugin/server/tmux/hook-shadow.ts`):
 │  │  ├─ `hookIdleScreenBlocked` / `hookWorkingScreenBlocked` rising → screen scraper false positive.
 │  │  │  Check `detectTmuxScreenStatus` and `looksLikeSelectionMenu` (`plugin/server/tmux/detect.ts`): ANY cursor glyph `[❯›>▶➤→]` on `\d+[.)]` with >=2 numbered options in the bottom 12 lines classifies `"blocked"` (e.g. `/model`, `/resume`, or numbered output with a leading arrow).
-│  │  └─ `hookBlockedScreenIdle` rising → screen scraper missed an approval dialog (likely upstream CLI wording/UI drift; run `node plugin/scripts/capture-tui-fixtures.mjs --diff`).
+│  │  └─ `hookBlockedScreenIdle` rising → screen scraper missed an approval dialog (likely upstream CLI wording/UI drift; run `node scripts/capture-tui-fixtures.mjs --diff`).
 │  └─ Non-Claude agent (`codex`, `agy`, `pi`): capture `tmux capture-pane -p -t <pane>` and test against per-agent bottom-line rules in `plugin/server/tmux/detect.ts`.
 │
 ├─ Backend is `herdr-core`

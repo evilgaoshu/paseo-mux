@@ -27,7 +27,6 @@ Prerequisites:
 ### 1. Re-record full golden fixtures (recommended)
 
 ```bash
-cd plugin
 node scripts/record-rex-fixtures.mjs --allow-mutating
 ```
 
@@ -42,7 +41,6 @@ What `--allow-mutating` does safely:
 ### 2. Record read-only probes only (no session creation)
 
 ```bash
-cd plugin
 node scripts/record-rex-fixtures.mjs
 ```
 
@@ -51,7 +49,6 @@ Records only read-only global probes (`version-flag`, `version-text`, `version-j
 ### 3. Check for upstream `rex` protocol drift (`--diff`)
 
 ```bash
-cd plugin
 node scripts/record-rex-fixtures.mjs --allow-mutating --diff
 ```
 

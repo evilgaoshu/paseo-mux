@@ -269,8 +269,8 @@ npm run test:tmux-smoke                                # real tmux integration s
 npm run test:herdr-core-smoke                          # real herdr-core smoke (skips if not on PATH)
 npm run test:rex-smoke                                 # real Rex smoke on a private `rex server run` (skips if not on PATH)
 npm run test:e2e:daemon                                # isolated paseo daemon + real tmux e2e gate (skips if paseo/tmux not on PATH)
-node scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures
-node scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real TUI fixtures in isolated tmux
+node ../scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures
+node ../scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real TUI fixtures in isolated tmux
 ```
 
 Linux CI runs all of these except the fixture scripts. macOS CI (`ci-macos.yml`, arm64, not a merge gate) runs the unit tests, the tmux, Rex and herdr-core smokes and the daemon e2e gate.

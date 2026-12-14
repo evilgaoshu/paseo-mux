@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { runFrontendTypecheck } from "../scripts/typecheck-e2e-frontend.mjs";
+import { runFrontendTypecheck } from "../../scripts/typecheck-e2e-frontend.mjs";
 
 const PLUGIN_DIR = fileURLToPath(new URL("..", import.meta.url));
 
