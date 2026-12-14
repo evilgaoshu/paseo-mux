@@ -603,6 +603,289 @@ describe("neutral core", () => {
     }
   });
 
+  it("correlates Turn-1 clientMessageId even when status-mode turn completes BEFORE lazy sessionRef and transcript arrive (#390)", async () => {
+    const store = new FakeTranscript();
+    const adapter = {
+      ...makeFakeAdapter(store),
+      sessionRefTiming: "lazy" as const,
+      submitPrompt: async () => ({ type: "accepted" as const }),
+    };
+    let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
+    const events: ProviderEvent[] = [];
+    const binding = bindingOf(currentAgent, adapter);
+
+    const session = new MuxHarnessSession("lazy-delayed-ref", binding, {
+      adapter,
+      listAgents: async () => [currentAgent],
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
+        pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
+        foreground_processes: [{ pid: 100, name: "fake" }],
+      } })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      await session.open(config, "skip");
+      await session.prompt({
+        clientMessageId: "c-delayed-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Reply with OK only." }] },
+      });
+
+      // Tick 1: Turn 1 settles in status mode (completion_seq advances) BEFORE agent_session resolves.
+      currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 2, completion_seq: 1 });
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.pending).toBeNull();
+      expect(session.state.reader).toBeNull();
+      expect(session.state.uncorrelatedPrompts.map((p) => p.clientMessageId)).toEqual(["c-delayed-1"]);
+
+      // Tick 2 (later): lazy sessionRef resolves and transcript appears on disk.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-delayed-uuid" },
+        agent_status: "idle",
+        state_change_seq: 2,
+        completion_seq: 1,
+      });
+      store.set([
+        { id: "u1", kind: "user", text: "Reply with OK only." },
+        { id: "a1", kind: "assistant", text: "OK" },
+      ]);
+      await session.live.reconcile();
+
+      const userRows = events.flatMap((e) =>
+        e.type === "timeline.item" && e.item.type === "user_message" ? [[e.item.text, e.item.clientMessageId] as const] : [],
+      );
+      expect(userRows).toEqual([["Reply with OK only.", "c-delayed-1"]]);
+      expect(session.state.uncorrelatedPrompts).toEqual([]);
+      expect(Object.values(session.state.binding.submittedMessages)).toEqual(["c-delayed-1"]);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("correlates two rapid identical prompts 1:1 even when both are sent before lazy transcript arrives (#390)", async () => {
+    const store = new FakeTranscript();
+    const adapter = {
+      ...makeFakeAdapter(store),
+      sessionRefTiming: "lazy" as const,
+      submitPrompt: async () => ({ type: "accepted" as const }),
+    };
+    let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
+    const events: ProviderEvent[] = [];
+    const binding = bindingOf(currentAgent, adapter);
+
+    const session = new MuxHarnessSession("lazy-rapid-identical", binding, {
+      adapter,
+      listAgents: async () => [currentAgent],
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
+        pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
+        foreground_processes: [{ pid: 100, name: "fake" }],
+      } })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      await session.open(config, "skip");
+
+      // Prompt 1 settles in status mode while sessionRef is still null.
+      await session.prompt({
+        clientMessageId: "c-dup-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Reply with OK only." }] },
+      });
+      currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 2, completion_seq: 1 });
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+
+      // Prompt 2 with identical text is sent before transcript arrives.
+      await session.prompt({
+        clientMessageId: "c-dup-2",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Reply with OK only." }] },
+      });
+
+      // First transcript snapshot arrives with only Prompt 1's user row while Prompt 2 is still running.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-rapid-uuid" },
+        agent_status: "working",
+        state_change_seq: 3,
+        completion_seq: 1,
+      });
+      store.set([
+        { id: "u1", kind: "user", text: "Reply with OK only." },
+        { id: "a1", kind: "assistant", text: "OK" },
+      ]);
+      await session.live.reconcile();
+
+      // Prompt 2 must NOT steal u1 from c-dup-1.
+      expect(Object.values(session.state.binding.submittedMessages)).toEqual(["c-dup-1"]);
+
+      // Second transcript snapshot includes Prompt 2's user row and reply.
+      store.set([
+        { id: "u1", kind: "user", text: "Reply with OK only." },
+        { id: "a1", kind: "assistant", text: "OK" },
+        { id: "u2", kind: "user", text: "Reply with OK only." },
+        { id: "a2", kind: "assistant", text: "OK" },
+      ]);
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-rapid-uuid" },
+        agent_status: "idle",
+        state_change_seq: 4,
+        completion_seq: 2,
+      });
+      await session.live.reconcile();
+
+      const userRows = events.flatMap((e) =>
+        e.type === "timeline.item" && e.item.type === "user_message" ? [[e.item.text, e.item.clientMessageId] as const] : [],
+      );
+      expect(userRows).toEqual([
+        ["Reply with OK only.", "c-dup-1"],
+        ["Reply with OK only.", "c-dup-2"],
+      ]);
+      expect(Object.values(session.state.binding.submittedMessages)).toEqual(["c-dup-1", "c-dup-2"]);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("expires unmatched settled prompts only after a transcript snapshot exists and the session stays cleanly idle", async () => {
+    let fakeNow = 10_000;
+    const store = new FakeTranscript();
+    const adapter = {
+      ...makeFakeAdapter(store),
+      sessionRefTiming: "lazy" as const,
+      submitPrompt: async () => ({ type: "accepted" as const }),
+    };
+    let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
+    const events: ProviderEvent[] = [];
+
+    const session = new MuxHarnessSession("lazy-expire", bindingOf(currentAgent, adapter), {
+      adapter,
+      now: () => fakeNow,
+      uncorrelatedPromptIdleExpireMs: 5_000,
+      listAgents: async () => [currentAgent],
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
+        pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
+        foreground_processes: [{ pid: 100, name: "fake" }],
+      } })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      await session.open(config, "skip");
+      await session.prompt({
+        clientMessageId: "c-no-row",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "echo later" }] },
+      });
+      currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 2, completion_seq: 1 });
+      await session.live.reconcile();
+      expect(session.state.uncorrelatedPrompts).toHaveLength(1);
+
+      // Even 20s later while reader is still unattached, the prompt is NOT prematurely expired.
+      fakeNow += 20_000;
+      await session.live.reconcile();
+      expect(session.state.uncorrelatedPrompts).toHaveLength(1);
+
+      // Reader attaches with an empty snapshot -> idle clock starts now.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-expire-uuid" },
+        agent_status: "idle",
+        state_change_seq: 2,
+        completion_seq: 1,
+      });
+      await session.live.reconcile();
+      expect(session.state.reader).not.toBeNull();
+      expect(session.state.uncorrelatedPrompts).toHaveLength(1);
+
+      // After the idle grace window with a readable transcript, the unmatched prompt expires so a later
+      // manual terminal message with the same text is NOT falsely claimed.
+      fakeNow += 5_000;
+      await session.live.reconcile();
+      expect(session.state.uncorrelatedPrompts).toEqual([]);
+
+      store.set([{ id: "u-manual", kind: "user", text: "echo later" }]);
+      await session.live.reconcile();
+      const userRows = events.flatMap((e) =>
+        e.type === "timeline.item" && e.item.type === "user_message" ? [[e.item.text, e.item.clientMessageId] as const] : [],
+      );
+      expect(userRows).toEqual([["echo later", undefined]]);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("does not retain rejected or failed-uncertain prompts in uncorrelatedPrompts", async () => {
+    const store = new FakeTranscript();
+    let delivery: { type: "rejected"; message: string } | { type: "uncertain"; message: string } = {
+      type: "rejected",
+      message: "busy",
+    };
+    const adapter = {
+      ...makeFakeAdapter(store),
+      sessionRefTiming: "lazy" as const,
+      submitPrompt: async () => delivery,
+    };
+    let currentAgent = fakeAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
+    const events: ProviderEvent[] = [];
+
+    const session = new MuxHarnessSession("lazy-not-accepted", bindingOf(currentAgent, adapter), {
+      adapter,
+      listAgents: async () => [currentAgent],
+      request: mockBackendRequest(async () => ({ type: "pane_process_info", process_info: {
+        pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/fake",
+        foreground_processes: [{ pid: 100, name: "fake" }],
+      } })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    try {
+      await session.open(config, "skip");
+
+      // Rejected delivery must never be retained.
+      await session.prompt({
+        clientMessageId: "c-rejected",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "never sent" }] },
+      });
+      expect(session.state.uncorrelatedPrompts).toEqual([]);
+
+      // Uncertain delivery in status mode that never starts a turn and fails on idle settle must never be retained.
+      delivery = { type: "uncertain", message: "timed out" };
+      await session.prompt({
+        clientMessageId: "c-uncertain-failed",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "uncertain text" }] },
+      });
+      // Advance tracker past uncertain settle via bindingLoss/idle settle: simulate idle settle failing the reservation.
+      await session.interrupt("req-cancel-uncertain");
+      await session.live.reconcile();
+      expect(session.state.pending).toBeNull();
+      expect(session.state.uncorrelatedPrompts).toEqual([]);
+
+      // A later manual terminal message with the same text stays uncorrelated.
+      currentAgent = fakeAgent({
+        agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "lazy-na-uuid" },
+        agent_status: "idle",
+        state_change_seq: 2,
+        completion_seq: 1,
+      });
+      store.set([{ id: "u1", kind: "user", text: "uncertain text" }]);
+      await session.live.reconcile();
+      const userRows = events.flatMap((e) =>
+        e.type === "timeline.item" && e.item.type === "user_message" ? [[e.item.text, e.item.clientMessageId] as const] : [],
+      );
+      expect(userRows).toEqual([["uncertain text", undefined]]);
+    } finally {
+      session.close();
+    }
+  });
+
   it("rpc overview summarizes kind:'id' transcripts via adapter sessionRoots, resolveSessionFile, foldTranscriptLines, and companionStatus", async () => {
     const dir = await mkdtemp(join(tmpdir(), "neutral-rpc-"));
     const fake = await FakeBackend.create();

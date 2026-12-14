@@ -47,6 +47,8 @@ export interface SessionDeps {
   pendingSteers?: PendingSteerStore;
   /** Tests: override idle grace window before expiring unmatched pending steers (default `PENDING_STEER_IDLE_EXPIRE_MS`). */
   pendingSteerIdleExpireMs?: number;
+  /** Tests: override idle grace window before expiring unmatched settled prompts once a transcript snapshot exists (default `UNCORRELATED_PROMPT_IDLE_EXPIRE_MS`). */
+  uncorrelatedPromptIdleExpireMs?: number;
   /** Tests: shorten the transcript-mode idle-settle safety valve (default 3000ms). */
   transcriptIdleSettleMs?: number;
   /** Tests: first retry delay of a failed or deferred `agent.metadata.mux` write (default 1000ms, doubling). */
@@ -86,6 +88,18 @@ export interface SessionDeps {
  */
 export const BIND_HISTORY_FALLBACK_MS = 5000;
 
+/** Active-turn prompt awaiting acceptance or transcript user-row correlation. */
+export interface PendingPrompt extends SubmittedPrompt {
+  /** True once `TurnTracker` started a turn for this prompt (not a rejected or failed-uncertain send). */
+  accepted?: boolean;
+}
+
+/** An accepted prompt whose turn settled before its transcript user row was correlated. */
+export interface UncorrelatedPrompt extends SubmittedPrompt {
+  /** Epoch ms when the session was first observed cleanly idle with a transcript snapshot while still unmatched. */
+  idleSince: number | null;
+}
+
 /** An accepted mid-turn steer; its `text` is the full label, never the truncated wire preview. */
 export interface PendingSteer extends SubmittedPrompt {
   /** Stable wire item id (`clientMessageId`, or a generated UUID if blank). */
@@ -115,7 +129,9 @@ export interface SessionState {
   status: AgentStatus;
   generation: number;
   admitting: boolean;
-  pending: SubmittedPrompt | null;
+  pending: PendingPrompt | null;
+  /** Accepted prompts whose turn settled before transcript correlation (e.g. lazy-ref Turn 1 or idle-settle). */
+  uncorrelatedPrompts: UncorrelatedPrompt[];
   /** Accepted mid-turn steers awaiting transcript echo correlation to prevent duplicate user bubbles. */
   pendingSteers: PendingSteer[];
   turnBaselineEndId: string | null;

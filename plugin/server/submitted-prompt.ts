@@ -60,10 +60,18 @@ export function userRowsSince(snapshot: TranscriptSnapshot, prompt: SubmittedPro
   return rows;
 }
 
+/** True when `clientMessageId` is non-empty and already linked to a native row in `linked`. */
+export function isSubmittedMessageLinked(
+  linked: Readonly<Record<string, string>>,
+  clientMessageId: string,
+): boolean {
+  return Boolean(clientMessageId) && Object.values(linked).includes(clientMessageId);
+}
+
 /**
- * The row among `rows` that records `prompt`: the one already linked to it, else the first exact match, else the first
- * equivalent one. An equivalent row is never taken from another prompt, be it linked to that prompt already or an exact
- * match for one in `outstanding`.
+ * The row among `rows` that records `prompt`: the one already linked to it, else the first unlinked exact match,
+ * else the first equivalent one. A row already linked to another prompt is never claimed, and an equivalent row
+ * is never taken from another prompt that is an exact match for one in `outstanding`.
  */
 export function findSubmittedRow(
   rows: readonly RecordedUserRow[],
@@ -79,7 +87,7 @@ export function findSubmittedRow(
   const { adapter, linked, outstanding } = context;
   return (
     (prompt.clientMessageId ? rows.find((row) => linked[row.id] === prompt.clientMessageId) : undefined) ??
-    rows.find((row) => row.text === prompt.text) ??
+    rows.find((row) => linked[row.id] === undefined && row.text === prompt.text) ??
     rows.find(
       (row) =>
         linked[row.id] === undefined &&
@@ -87,4 +95,69 @@ export function findSubmittedRow(
         matchSubmittedText(prompt, row.text, adapter) !== null,
     )
   );
+}
+
+export interface CorrelatedPromptMatch {
+  readonly nativeId: string;
+  readonly clientMessageId: string;
+}
+
+/**
+ * Correlate a FIFO queue of submitted prompts (uncorrelated settled prompts or mid-turn steers) against `snapshot`
+ * without mutating `context.linked`. Each matched native row is reserved immediately so rapid identical messages
+ * correlate 1:1 in submission order.
+ */
+export function correlateSubmittedQueue<T extends SubmittedPrompt>(
+  queue: readonly T[],
+  snapshot: TranscriptSnapshot,
+  context: {
+    adapter: Pick<HarnessAdapter, "unwrapRecordedPrompt">;
+    linked: Readonly<Record<string, string>>;
+    /** Other prompts still waiting for their row (excluding `queue`). */
+    otherOutstanding: readonly SubmittedPrompt[];
+  },
+): { remaining: T[]; matches: CorrelatedPromptMatch[] } {
+  const workingLinked: Record<string, string> = { ...context.linked };
+  const remaining: T[] = [];
+  const matches: CorrelatedPromptMatch[] = [];
+  for (let i = 0; i < queue.length; i++) {
+    const prompt = queue[i]!;
+    if (isSubmittedMessageLinked(workingLinked, prompt.clientMessageId)) continue;
+    const unlinked = userRowsSince(snapshot, prompt).filter((row) => workingLinked[row.id] === undefined);
+    const outstanding = [...remaining, ...queue.slice(i), ...context.otherOutstanding];
+    const matched = findSubmittedRow(unlinked, prompt, {
+      adapter: context.adapter,
+      linked: workingLinked,
+      outstanding,
+    });
+    if (matched) {
+      workingLinked[matched.id] = prompt.clientMessageId;
+      matches.push({ nativeId: matched.id, clientMessageId: prompt.clientMessageId });
+    } else {
+      remaining.push(prompt);
+    }
+  }
+  return { remaining, matches };
+}
+
+/** Expire queue items that have remained cleanly idle for at least `expireMs`. */
+export function pruneIdleSubmittedQueue<T extends { idleSince: number | null }>(
+  queue: readonly T[],
+  now: number,
+  expireMs: number,
+): { remaining: T[]; dropped: boolean; minRemaining: number } {
+  let dropped = false;
+  let minRemaining = Number.POSITIVE_INFINITY;
+  const remaining: T[] = [];
+  for (const item of queue) {
+    item.idleSince ??= now;
+    const left = expireMs - (now - item.idleSince);
+    if (left <= 0) {
+      dropped = true;
+    } else {
+      remaining.push(item);
+      if (left < minRemaining) minRemaining = left;
+    }
+  }
+  return { remaining, dropped, minRemaining };
 }

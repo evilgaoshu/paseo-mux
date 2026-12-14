@@ -1,13 +1,21 @@
 import { InputValidationFreezeError, type BackendSubscription, type SubscriptionEventEnvelope } from "./backend/types.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
-import { recordSubmittedMessage } from "./binding.js";
 import { diffTimeline, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
-import { findSubmittedRow, matchSubmittedText, userRowsSince, type RecordedUserRow, type SubmittedPrompt } from "./submitted-prompt.js";
+import {
+  correlateQueuedPrompts,
+  PENDING_STEER_IDLE_EXPIRE_MS,
+  pruneQueuedPromptExpiry,
+  reconcilePendingPrompt,
+  retainUncorrelatedPending,
+  UNCORRELATED_PROMPT_IDLE_EXPIRE_MS,
+} from "./live-session-correlation.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
+
+export { PENDING_STEER_IDLE_EXPIRE_MS, UNCORRELATED_PROMPT_IDLE_EXPIRE_MS };
 
 const log = createLogger("session");
 const transcriptLog = createLogger("transcript");
@@ -25,11 +33,6 @@ export const RECONCILE_FALLBACK_INTERVAL_MS = 30_000;
 export const RECONCILE_DISCONNECTED_INTERVAL_MS = 10_000;
 
 const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
-/**
- * Grace window after the session becomes cleanly idle (`!activeTurn && status in ["idle", "done"]`) before
- * unmatched `pendingSteers` are dropped. Preserves correlation when a queued steer drains right at a turn boundary.
- */
-export const PENDING_STEER_IDLE_EXPIRE_MS = 5_000;
 
 /**
  * Passive quota caches (e.g. Claude's statusLine file) change independently of this chat's transcript — after the
@@ -49,14 +52,16 @@ export class LiveSession {
   observeTurn(turnId: string, state: string): void {
     if (state === "started") {
       this.screenTurn = null;
+      if (this.session.state.pending) this.session.state.pending.accepted = true;
       for (const steer of this.session.state.pendingSteers) steer.idleSince = null;
-      clearTimeout(this.pendingSteerExpireTimer);
-      this.pendingSteerExpireTimer = undefined;
+      for (const prompt of this.session.state.uncorrelatedPrompts) prompt.idleSince = null;
+      clearTimeout(this.pendingQueueExpireTimer);
+      this.pendingQueueExpireTimer = undefined;
       this.scheduleConnectivityNotice();
     } else if (state === "completed" || state === "failed" || state === "canceled") {
       this.screenTurn = turnId;
       if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
-      this.reconcilePendingSteerExpiry();
+      this.reconcileQueuedPromptExpiry();
     }
   }
 
@@ -76,7 +81,7 @@ export class LiveSession {
   /** Transcript-mode idle-settle safety valve: prevents an active turn from spinning forever if the backend is idle/done without a trailing text turn-end. */
   private transcriptIdleSince: number | null = null;
   private transcriptSettleTimer: NodeJS.Timeout | undefined;
-  private pendingSteerExpireTimer: NodeJS.Timeout | undefined;
+  private pendingQueueExpireTimer: NodeJS.Timeout | undefined;
   private activeCompletionBaseline: number | null = null;
   /** Last snapshot reference passed to `session.onSnapshot()` during this live run. */
   private lastTelemetrySnapshot: TranscriptSnapshot | null = null;
@@ -154,8 +159,8 @@ export class LiveSession {
     this.connectivityNoticeTimer = undefined;
     clearTimeout(this.transcriptSettleTimer);
     this.transcriptSettleTimer = undefined;
-    clearTimeout(this.pendingSteerExpireTimer);
-    this.pendingSteerExpireTimer = undefined;
+    clearTimeout(this.pendingQueueExpireTimer);
+    this.pendingQueueExpireTimer = undefined;
     this.transcriptIdleSince = null;
     this.activeCompletionBaseline = null;
     this.lastTelemetrySnapshot = null;
@@ -385,10 +390,15 @@ export class LiveSession {
         if (!this.statusEvidence) {
           this.checkTranscriptIdleSettle(agent.completion_seq ?? null);
         }
-        this.reconcilePendingSteerExpiry();
         // Deferred until after doReadTranscript so a lazy-ref Turn 1 that settles in the same tick as its transcript
         // arrival can still correlate `state.binding.submittedMessages[user.id] = pending.clientMessageId`.
-        if (this.statusEvidence && state.pending && !state.tracker.activeTurn) state.pending = null;
+        // If the turn settled before `sessionRef` / transcript arrived, retain the accepted prompt in FIFO order
+        // so the delayed user row still carries its `clientMessageId` and Paseo deduplicates its optimistic bubble.
+        if (this.statusEvidence && state.pending && !state.tracker.activeTurn) {
+          retainUncorrelatedPending(session);
+          state.pending = null;
+        }
+        this.reconcileQueuedPromptExpiry();
         // Once a lazy-ref adapter has attached its transcript reader and no turn is in flight, graduate to its native evidence mode.
         if (session.lazySessionRef && state.reader && !state.tracker.activeTurn &&
             state.tracker.evidenceMode !== session.adapter.turnEvidence) {
@@ -458,10 +468,12 @@ export class LiveSession {
     if (remaining <= 0) {
       state.tracker.observeNativeTurnEnd("completed");
       state.workingSeen = false;
+      retainUncorrelatedPending(this.session);
       state.pending = null;
       state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? state.turnBaselineEndId;
       this.activeCompletionBaseline = null;
       this.clearTranscriptSettle();
+      this.reconcileQueuedPromptExpiry();
       return;
     }
     if (this.running && !this.transcriptSettleTimer) {
@@ -606,127 +618,32 @@ export class LiveSession {
     }
   }
 
-  /** The row among `rows` that records `prompt` (see {@link findSubmittedRow}). */
-  private findRow(rows: readonly RecordedUserRow[], prompt: SubmittedPrompt): RecordedUserRow | undefined {
-    const { adapter, state } = this.session;
-    const linked = state.binding.submittedMessages;
-    // `pending` outlives its own match (until the turn ends), so it counts as waiting only while no row is linked to it.
-    const { pending } = state;
-    const waiting = pending && !Object.values(linked).includes(pending.clientMessageId) ? [pending] : [];
-    return findSubmittedRow(rows, prompt, { adapter, linked, outstanding: [...waiting, ...state.pendingSteers] });
+  private correlateQueuedPrompts(snapshot: TranscriptSnapshot): Set<string> {
+    const correlatedEarlierIds = correlateQueuedPrompts(this.session, snapshot);
+    const state = this.session.state;
+    if (state.uncorrelatedPrompts.length === 0 && state.pendingSteers.length === 0) {
+      clearTimeout(this.pendingQueueExpireTimer);
+      this.pendingQueueExpireTimer = undefined;
+    }
+    return correlatedEarlierIds;
   }
 
-  private correlatePendingSteers(snapshot: TranscriptSnapshot): void {
-    const session = this.session;
-    const state = session.state;
-    if (state.pendingSteers.length === 0) return;
-    let persistedSteer = false;
-    const remainingSteers: typeof state.pendingSteers = [];
-    for (const steer of state.pendingSteers) {
-      const unlinked = userRowsSince(snapshot, steer).filter((row) => state.binding.submittedMessages[row.id] === undefined);
-      const matched = this.findRow(unlinked, steer);
-      if (matched) {
-        recordSubmittedMessage(state.binding, matched.id, steer.clientMessageId);
-        persistedSteer = true;
-      } else {
-        remainingSteers.push(steer);
-      }
-    }
-    if (persistedSteer) {
-      state.pendingSteers = remainingSteers;
-      session.persist();
-      session.publishPendingSteers();
-      if (state.pendingSteers.length === 0) {
-        clearTimeout(this.pendingSteerExpireTimer);
-        this.pendingSteerExpireTimer = undefined;
-      }
-    }
-  }
-
-  /**
-   * Drop unmatched `pendingSteers` only after the session has stayed cleanly idle
-   * (`!activeTurn && (status === "idle" || status === "done")`) for the full grace window.
-   * While a turn is active or the agent is working/blocked, reset `idleSince` so a queued steer
-   * draining across a turn boundary keeps its `clientMessageId` correlation and live UI state.
-   */
-  private reconcilePendingSteerExpiry(): void {
-    clearTimeout(this.pendingSteerExpireTimer);
-    this.pendingSteerExpireTimer = undefined;
-    const session = this.session;
-    const state = session.state;
-    if (state.pendingSteers.length === 0 || session.isAborted || state.outcome !== "active") return;
-    const busy = Boolean(state.tracker.activeTurn) || state.status === "working" || state.status === "blocked";
-    if (busy) {
-      for (const steer of state.pendingSteers) steer.idleSince = null;
-      return;
-    }
-    if (state.status !== "idle" && state.status !== "done") return;
-    const now = session.now();
-    const expireMs = session.deps.pendingSteerIdleExpireMs ?? PENDING_STEER_IDLE_EXPIRE_MS;
-    let dropped = false;
-    let minRemaining = Number.POSITIVE_INFINITY;
-    const remainingSteers: typeof state.pendingSteers = [];
-    for (const steer of state.pendingSteers) {
-      steer.idleSince ??= now;
-      const remaining = expireMs - (now - steer.idleSince);
-      if (remaining <= 0) {
-        dropped = true;
-      } else {
-        remainingSteers.push(steer);
-        if (remaining < minRemaining) minRemaining = remaining;
-      }
-    }
-    if (dropped) {
-      state.pendingSteers = remainingSteers;
-      session.publishPendingSteers();
-    }
-    if (state.pendingSteers.length > 0 && this.running && Number.isFinite(minRemaining)) {
-      this.pendingSteerExpireTimer = setTimeout(() => {
-        this.pendingSteerExpireTimer = undefined;
-        if (!this.running || session.isAborted) return;
+  private reconcileQueuedPromptExpiry(): void {
+    clearTimeout(this.pendingQueueExpireTimer);
+    this.pendingQueueExpireTimer = undefined;
+    const nextDelayMs = pruneQueuedPromptExpiry(this.session);
+    if (nextDelayMs !== null && this.running) {
+      this.pendingQueueExpireTimer = setTimeout(() => {
+        this.pendingQueueExpireTimer = undefined;
+        if (!this.running || this.session.isAborted) return;
         void this.reconcile();
-      }, Math.max(minRemaining, 0));
-      this.pendingSteerExpireTimer.unref?.();
+      }, nextDelayMs);
+      this.pendingQueueExpireTimer.unref?.();
     }
   }
 
   private reconcilePending(snapshot: TranscriptSnapshot, previous: TranscriptSnapshot | null): void {
-    const session = this.session;
-    const state = session.state;
-    const pending = state.pending;
-    if (!pending) return;
-    // Status evidence: rows are still diffed and emitted below, but turn ownership never comes from the
-    // transcript — no terminal-turn synthesis from new user rows. For a lazy-ref transcript adapter still
-    // finishing turn 1 in status mode, still correlate the pending Paseo prompt id to avoid duplicate user rows.
-    if (this.statusEvidence) {
-      if (session.adapter.turnEvidence === "transcript") {
-        const user = this.findRow(userRowsSince(snapshot, pending), pending);
-        if (user && recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
-          session.persist();
-        }
-      }
-      return;
-    }
-    const rows = userRowsSince(snapshot, pending);
-    const user = this.findRow(rows, pending);
-    if (user) {
-      if (recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
-        session.persist();
-      }
-      state.tracker.acceptPending();
-    } else if (state.tracker.isUncertain) {
-      // Only the transcript can prove an uncertain prompt arrived; status alone never settles it.
-      const foreignUserEntry = rows.some((row) => matchSubmittedText(pending, row.text, session.adapter) === null);
-      const nativeIdle = (state.status === "idle" || state.status === "done") && snapshot.turnState === "idle";
-      if (state.tracker.settleUncertain({ nativeIdle, foreignUserEntry })) {
-        state.pending = null;
-        if (foreignUserEntry && !state.tracker.activeTurn) {
-          state.turnBaselineEndId = previous?.lastTurnEndId ?? null;
-          state.tracker.observeStatus("working");
-          state.tracker.observeStatus(state.status);
-        }
-      }
-    }
+    reconcilePendingPrompt(this.session, snapshot, previous, this.statusEvidence);
   }
 
   private observeNativeTurnEnd(snapshot: TranscriptSnapshot): void {
@@ -753,7 +670,7 @@ export class LiveSession {
     if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
     const previous = state.snapshot;
     if (previous && snapshot === previous) {
-      if (state.pendingSteers.length > 0) this.correlatePendingSteers(snapshot);
+      if (state.uncorrelatedPrompts.length > 0 || state.pendingSteers.length > 0) this.correlateQueuedPrompts(snapshot);
       if (state.pending) this.reconcilePending(snapshot, previous);
       const sampledScreen = snapshot.screen;
       const emitTurnScreen = Boolean(this.screenTurn && !state.tracker.activeTurn);
@@ -780,7 +697,7 @@ export class LiveSession {
         session.publishSnapshotTelemetry(snapshot);
       }
       this.observeNativeTurnEnd(snapshot);
-      this.reconcilePendingSteerExpiry();
+      this.reconcileQueuedPromptExpiry();
       return;
     }
     if (previous && !snapshot.extendsPrevious(previous)) {
@@ -801,11 +718,17 @@ export class LiveSession {
     }
     const oldUserIds = new Set(previous?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
     const newUsers = snapshot.items.filter((item) => item.type === "user_message" && !oldUserIds.has(item.id));
-    // Correlate any accepted mid-turn steers with newly arrived transcript user rows so Paseo deduplicates them.
-    if (state.pendingSteers.length > 0) this.correlatePendingSteers(snapshot);
+    // Correlate settled-but-unmatched prompts first (oldest FIFO), then mid-turn steers and the active prompt.
+    const correlatedEarlierIds = state.uncorrelatedPrompts.length > 0 || state.pendingSteers.length > 0
+      ? this.correlateQueuedPrompts(snapshot)
+      : null;
     if (state.pending) {
       this.reconcilePending(snapshot, previous);
-    } else if (!this.statusEvidence && newUsers.length && !state.tracker.activeTurn) {
+    } else if (
+      !this.statusEvidence &&
+      !state.tracker.activeTurn &&
+      newUsers.some((item) => !correlatedEarlierIds?.has(item.id))
+    ) {
       state.turnBaselineEndId = previous?.lastTurnEndId ?? null;
       state.tracker.observeStatus("working");
       state.tracker.observeStatus(state.status);
@@ -841,6 +764,6 @@ export class LiveSession {
     this.lastTelemetryAt = Date.now();
     session.onSnapshot(previous, snapshot);
     this.observeNativeTurnEnd(snapshot);
-    this.reconcilePendingSteerExpiry();
+    this.reconcileQueuedPromptExpiry();
   }
 }
