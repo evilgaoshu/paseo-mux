@@ -177,9 +177,15 @@ For backend-specific delivery differences, draft-guard boundaries, and approval 
 ## Install
 
 **Prerequisites** (*plugins run unsandboxed as your user*):
-- [Paseo](https://paseo.sh) `>= 0.20.0` (app `>= 0.20.0` for composer pills and active-reading unread suppression; daemon `>= 0.19.0`) with **Settings → Plugins → Enable plugins** turned on
+- [Paseo](https://paseo.sh) `>= 0.20.0` (app `>= 0.20.0` for composer pills and active-reading unread suppression; daemon `>= 0.19.0`) with **Settings → Plugins → Enable plugins** turned on (or `paseo daemon config set pluginsEnabled true`, then `paseo daemon restart`)
 - Node `^22.13.0 || >=24.3.0` on the daemon host
 - At least one of `herdr-core`, `rex`, or `tmux`
+
+> [!WARNING]
+> **Keep the Paseo daemon local.** Mux types into your terminals and answers approval prompts, so anyone who can reach your Paseo daemon can run commands as you. Leave the daemon on its default `127.0.0.1` listen address. Never bind it to `0.0.0.0` or a public IP, and never forward its port to the internet. To use Paseo from your phone or another machine, pair it with `paseo daemon pair`, or go through a private network you control, such as an SSH tunnel or a VPN.
+
+> [!TIP]
+> **Installing with a coding agent?** Point it at [docs/INSTALL-FOR-AGENTS.md](docs/INSTALL-FOR-AGENTS.md). It gives step-by-step commands with checks, and lists the changes the agent must ask you about first.
 
 ### 1. Install the plugin
 
@@ -191,7 +197,15 @@ paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.5.0
 
 ### 2. Disable Paseo's built-in usage polling
 
-Paseo's daemon usage polling reads agent OAuth credentials; disable it in `~/.paseo/config.json` (the Mux screen warns until you do):
+> [!IMPORTANT]
+> Paseo's own daemon usage polling reads your agent CLIs' OAuth credentials. Turn it off. Until you do, the Mux screen shows a warning with a **Disable usage polling** button, which backs up `config.json` and then changes only this key.
+
+```bash
+paseo daemon config set daemon.usage.enabled false
+paseo daemon restart
+```
+
+Or set it in `~/.paseo/config.json` and restart the daemon:
 
 ```json
 {
@@ -249,6 +263,7 @@ node plugin/scripts/uninstall-hooks.mjs
 |---|---|
 | **[USAGE.md](docs/USAGE.md)** | Mux screen walkthrough, chatting, terminals, remote hosts (`herdr-core` & `Rex`), read-only freeze reasons, settings, and `agent.metadata.mux` contract |
 | **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | Fixes for specific notices, connection issues, and companion setup |
+| **[INSTALL-FOR-AGENTS.md](docs/INSTALL-FOR-AGENTS.md)** | Step-by-step install instructions for a coding agent, with safety rules and checks |
 | **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Contributor map, module seams, turn lifecycle, and delivery failure codes |
 | **[AGENTS.md](AGENTS.md)** | Commands, hard constraints, and safety invariants for coding agents working on this repo |
 | **[Issues](https://github.com/evilgaoshu/paseo-mux/issues)** | Report bugs — include output from `paseo plugin logs paseo-mux` (set `PASEO_MUX_DEBUG=1` on the daemon for debug logs) and **Settings → Plugins → Mux → Diagnostics → Copy diagnostics** |
