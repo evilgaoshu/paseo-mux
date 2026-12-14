@@ -15,7 +15,7 @@ Complete these checks before starting the matrix:
   - `tmux`: `tmux ls` succeeds.
   - `herdr-core`: `hc` is running and its socket is reachable (configured via **herdr-core socket path** or `HC_SOCKET` / default XDG path).
   - `Rex`: `rex --autostart=false server status` succeeds (Mux is connect-only and never auto-starts Rex).
-  - Confirm **Settings → Plugins → Mux → Backends → Backend mode** is set to `Auto (herdr-core + Rex + tmux)` (or switch temporarily to a single-backend mode when isolating a backend).
+  - Confirm **Settings → Plugins → Mux → Backends → Backend mode** is set to `Auto (herdr-core + Rex (Experimental) + tmux)` (or switch temporarily to a single-backend mode when isolating a backend).
 - [ ] **Optional Pi companion & Claude hooks**:
   - If testing Pi companion flows, check **Settings → Plugins → Mux → Pi input companion** shows `Installed and current` (else tap **Install** or **Update**, or run `node plugin/scripts/install-pi-companion.mjs`, then `/reload` Pi).
   - If testing Claude lifecycle hook flows, note whether optional hooks are installed (`node plugin/scripts/install-tmux-hooks.mjs --optional`; remove with `--uninstall` when testing the non-hook path).

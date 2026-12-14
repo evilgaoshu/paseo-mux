@@ -32,7 +32,7 @@ const BACKEND_MODE_OPTIONS: readonly { label: string; value: BackendMode }[] = [
 ];
 
 const DEFAULT_LAUNCH_BACKEND_OPTIONS: readonly { label: string; value: LaunchBackend }[] = [
-  { label: "Auto (herdr-core → Rex (Experimental) → tmux)", value: "auto" },
+  { label: "Auto (herdr-core → tmux → Rex (Experimental))", value: "auto" },
   { label: "herdr-core", value: "herdr-core" },
   { label: "Rex (Experimental)", value: "rex" },
   { label: "tmux", value: "tmux" },
@@ -224,7 +224,7 @@ function MuxSettingsForm({
           {settings.values.backendMode === "auto" ? (
             <SettingsSelect
               label="Default launch backend"
-              hint="Target backend for new agents and terminals when Backend mode is Auto. Auto picks herdr-core, then Rex (Experimental), then tmux."
+              hint="Target backend for new agents and terminals when Backend mode is Auto. Auto creates new workspaces on backends with an interactive terminal first: herdr-core, then tmux, then Rex (Experimental). Reusing an existing local workspace in the same folder checks herdr-core, then Rex (Experimental), then tmux."
               value={settings.values.defaultLaunchBackend ?? "auto"}
               options={DEFAULT_LAUNCH_BACKEND_OPTIONS}
               disabled={settings.saving}

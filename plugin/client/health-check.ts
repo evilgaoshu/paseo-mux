@@ -22,6 +22,10 @@ import type { CompanionAction } from "./helpers-companion.js";
 /** Manual copyable command for installing or updating optional agent session hooks (never executed automatically). */
 export const SESSION_HOOK_INSTALL_COMMAND = "node plugin/scripts/install-tmux-hooks.mjs --optional";
 
+/** Points users at the in-app installer before the CLI fallback command. */
+export const SESSION_HOOK_INSTALL_HINT =
+  "Install or update it from Settings → Plugins → Mux → Session hooks, or run this command:";
+
 const SESSION_HOOK_EXPLANATION =
   "When multiple agents share one folder, the hook lets Mux match each pane to the right transcript. Mux still works without it.";
 
@@ -333,7 +337,7 @@ function buildSessionHookItem(hook: SessionHookStatus): HealthCheckSessionHookIt
         explanation: SESSION_HOOK_EXPLANATION,
         command: SESSION_HOOK_INSTALL_COMMAND,
         restartNote: "Restart the agent after installing. See Troubleshooting → Session hook missing or outdated.",
-        hint: null,
+        hint: SESSION_HOOK_INSTALL_HINT,
         showCommand: true,
       };
     case "outdated":
@@ -344,7 +348,7 @@ function buildSessionHookItem(hook: SessionHookStatus): HealthCheckSessionHookIt
         explanation: SESSION_HOOK_EXPLANATION,
         command: SESSION_HOOK_INSTALL_COMMAND,
         restartNote: "Restart the agent after updating. See Troubleshooting → Session hook missing or outdated.",
-        hint: null,
+        hint: SESSION_HOOK_INSTALL_HINT,
         showCommand: true,
       };
     case "unknown":
