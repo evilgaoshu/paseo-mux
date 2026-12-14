@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
+import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxCompanionRpc, muxOverviewRpc } from "../shared/rpc.js";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { bindingOf, persistenceOf, type Binding } from "../server/binding.js";
@@ -8,6 +9,7 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { isPiOccupantInputModeCompatible } from "../server/harness/pi/input-routing.js";
 import { createResolver } from "../server/harness/resolve.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
+import { createMuxProvider } from "../server/provider.js";
 import { liveChat, muxChats, reconcileChats } from "../server/rpc-chats.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -531,5 +533,82 @@ describe("frozen chat release and overview resume (#388)", () => {
     const resolver = createResolver([adapter]);
     expect(liveChat(parsed[0]!, live, resolver)).toBeUndefined();
     expect(reconcileChats(parsed, live, resolver).size).toBe(0);
+  });
+
+  it("handleBindSessionOpen passes terminal_id to agent.list so live sessionRef is bound instead of a stale overview cache", async () => {
+    const transcript = new FakeTranscript();
+    const adapter = makeFakeAdapter(transcript);
+    const staleAgent = makeLiveAgent({
+      terminal_id: "rex:block:b1",
+      pane_id: "rex:block:b1",
+      agent: FAKE_HARNESS_ID,
+      agent_session: { source: `rex:resume:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "stale-id" },
+    });
+    const liveAgent = makeLiveAgent({
+      terminal_id: "rex:block:b1",
+      pane_id: "rex:block:b1",
+      agent: FAKE_HARNESS_ID,
+      agent_session: { source: `rex:${FAKE_HARNESS_ID}-pid`, agent: FAKE_HARNESS_ID, kind: "id", value: transcript.nativeSessionKey },
+    });
+    const agentListParams: Array<Record<string, unknown>> = [];
+    const req = mockBackendRequest(async (method, params) => {
+      if (method === "agent.list") {
+        const rec = (params ?? {}) as Record<string, unknown>;
+        agentListParams.push(rec);
+        return {
+          type: "agent_list",
+          agents: rec.terminal_id === "rex:block:b1" ? [liveAgent] : [staleAgent],
+        };
+      }
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "rex:block:b1",
+            foreground_process_group_id: 700,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 700, name: FAKE_HARNESS_ID }],
+          },
+        };
+      }
+      return {};
+    });
+    const provider = createMuxProvider(adapter, async () => "/tmp/mux-bind-live-test.sock", {
+      createClient: async () => ({
+        ping: async () => ({ type: "pong", version: "0.9.5", protocol: 1 }),
+        integrationList: async () => ({ type: "integration_list", integrations: [] }),
+        request: req,
+        subscribe: () => ({
+          close: () => {},
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        }),
+        close: () => {},
+      }),
+    });
+    const conn = await provider.connect({ versions: [1], capabilities: ["session.persistence"] });
+    stops.push(() => { void conn.close(); });
+    const events: Array<{ type: string; notice?: { title?: string } }> = [];
+    conn.onEvent((event) => events.push(event as { type: string; notice?: { title?: string } }));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "req-bind-1",
+      sessionId: "sess-bind-1",
+      history: "skip",
+      config: {
+        cwd: "/work",
+        env: { PASEO_AGENT_ID: "agent-upgraded" },
+        mcpServers: {},
+        settings: {},
+        persist: true,
+        providerOptions: { [MUX_BIND_OPTION]: { terminalId: "rex:block:b1", paneId: "rex:block:b1" } },
+      },
+    });
+    await vi.waitFor(() => expect(events.some((e) => e.type === "session.ready")).toBe(true));
+
+    // Both handleBindSessionOpen and validateOnOpen must scope agent.list with terminal_id (never stale overview cache).
+    expect(agentListParams.length).toBeGreaterThanOrEqual(2);
+    expect(agentListParams.every((p) => p.terminal_id === "rex:block:b1")).toBe(true);
+    expect(events.some((e) => e.type === "session.notice" && e.notice?.title === "The native session changed")).toBe(false);
   });
 });
