@@ -1846,6 +1846,550 @@ describe("7. Decision confirmation state transitions (Req 5.5)", () => {
     ).toBe("unconfirmed");
   });
 
+  it("bounds Deny, Stop, and Allow confirmation windows at turn boundaries (Stop / StopFailure / Interrupt / UserPromptSubmit) (#375)", () => {
+    const mkTracker = (action: "allow" | "deny", overrides: Partial<HookConfirmationTracker> = {}): HookConfirmationTracker => ({
+      requestId: "hook-approval:turn-bound",
+      action,
+      outcome: action === "allow" ? "approved" : "denied",
+      optionScope: action === "allow" ? "once" : "deny",
+      agentId: "",
+      toolName: "Bash",
+      entryTs: 1_000,
+      writeStartedAt: 2_000,
+      deliveredAt: 2_000,
+      terminalResolvedBeforeWrite: false,
+      leftBlocked: false,
+      ...overrides,
+    });
+
+    const mkEvent = (
+      event: HookEventRecord["event"],
+      ts: number,
+      opts: { toolName?: string; agentId?: string } = {},
+    ): HookEventRecord => ({
+      v: 1,
+      id: TERMINAL_ID,
+      pid: HOOK_CHILD_PID,
+      event,
+      agent: "claude",
+      sessionId: VALID_SESSION_ID,
+      ts,
+      ...(opts.toolName ? { toolName: opts.toolName } : {}),
+      ...(opts.agentId ? { agentId: opts.agentId } : {}),
+      ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+      fileName: `${event}-${ts}-${opts.agentId ?? "main"}.json`,
+    });
+
+    // 1. Deny in turn N followed by Stop / StopFailure / Interrupt and next-turn Bash PostToolUse within 15 s -> confirmed (NOT contradicted)
+    for (const boundaryEvent of ["Stop", "StopFailure", "Interrupt"] as const) {
+      const tracker = mkTracker("deny");
+      expect(
+        evaluateConfirmationTransition(tracker, {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [
+              mkEvent("UserPromptSubmit", 900), // turn N's own prompt
+              mkEvent(boundaryEvent, 2_500),
+              mkEvent("UserPromptSubmit", 3_000),
+              mkEvent("PostToolUse", 3_500, { toolName: "Bash" }),
+            ],
+          },
+          nowMs: 4_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBeNull();
+      expect(
+        evaluateConfirmationTransition(tracker, {
+          status: "idle",
+          lifecycle: {
+            readable: true,
+            events: [
+              mkEvent(boundaryEvent, 2_500),
+              mkEvent("UserPromptSubmit", 3_000),
+              mkEvent("PostToolUse", 3_500, { toolName: "Bash" }),
+            ],
+          },
+          nowMs: 17_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("confirmed");
+    }
+
+    // 2. Deny bounded by UserPromptSubmit alone (even when Stop is absent) including same-ms PostToolUse -> confirmed
+    const denyByPrompt = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyByPrompt, {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("UserPromptSubmit", 1_000), // turn N's own prompt at exact entryTs must NOT truncate
+            mkEvent("UserPromptSubmit", 3_000),
+            mkEvent("PostToolUse", 3_000, { toolName: "Bash" }),
+            mkEvent("PostToolUse", 3_500, { toolName: "Bash" }),
+          ],
+        },
+        nowMs: 4_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denyByPrompt, {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [mkEvent("UserPromptSubmit", 3_000), mkEvent("PostToolUse", 3_500, { toolName: "Bash" })],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 3. Same-turn PostToolUse (<= Stop ts) still contradicts Deny, even if Stop arrived on an earlier poll
+    const denySameTurnLate = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denySameTurnLate, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("Stop", 2_500)] },
+        nowMs: 2_600,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denySameTurnLate, {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [mkEvent("PostToolUse", 2_500, { toolName: "Bash" }), mkEvent("Stop", 2_500)],
+        },
+        nowMs: 2_700,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("contradicted");
+
+    // 4. Allow in turn N that never ran MUST NOT be falsely confirmed by next-turn Bash PostToolUse -> unconfirmed
+    for (const boundaryEvent of ["Stop", "StopFailure", "Interrupt", "UserPromptSubmit"] as const) {
+      const allowTracker = mkTracker("allow");
+      expect(
+        evaluateConfirmationTransition(allowTracker, {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [
+              mkEvent(boundaryEvent, 2_500),
+              mkEvent("PostToolUse", 3_500, { toolName: "Bash" }),
+            ],
+          },
+          nowMs: 4_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBeNull();
+      expect(
+        evaluateConfirmationTransition(allowTracker, {
+          status: "idle",
+          lifecycle: {
+            readable: true,
+            events: [
+              mkEvent(boundaryEvent, 2_500),
+              mkEvent("PostToolUse", 3_500, { toolName: "Bash" }),
+            ],
+          },
+          nowMs: 17_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("unconfirmed");
+    }
+
+    // 5. Allow with same-turn PostToolUse (ts <= Stop ts) still confirms even when async PostToolUse lands after Stop
+    const allowLateSameTurn = mkTracker("allow");
+    expect(
+      evaluateConfirmationTransition(allowLateSameTurn, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("Stop", 2_500)] },
+        nowMs: 2_600,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(allowLateSameTurn, {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [mkEvent("PostToolUse", 2_400, { toolName: "Bash" }), mkEvent("Stop", 2_500)],
+        },
+        nowMs: 2_700,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 6. Latched turn boundary survives disk event eviction (>24 events in turn N+1)
+    const denyEvicted = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyEvicted, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("Stop", 2_500)] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denyEvicted, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUse", 9_500, { toolName: "Bash" })] },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    const allowEvicted = mkTracker("allow");
+    expect(
+      evaluateConfirmationTransition(allowEvicted, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("Stop", 2_500)] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(allowEvicted, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUse", 9_500, { toolName: "Bash" })] },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+
+    // 7. UserPromptSubmit strictly between entryTs and writeStartedAt means turn already ended before write -> contradicted
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow"), {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("UserPromptSubmit", 1_500)] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("contradicted");
+
+    // 8. Missing toolName on in-turn PostToolUse is ambiguous -> unconfirmed (never confirmed or contradicted),
+    // including across multi-poll disk eviction, while a Turn N+1 ambiguous PostToolUse does NOT downgrade Turn N
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow"), {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUse", 2_500)] },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+    const denyAmbigEvicted = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyAmbigEvicted, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUse", 2_200), mkEvent("Stop", 2_500)] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denyAmbigEvicted, {
+        status: "idle",
+        lifecycle: { readable: true, events: [] }, // ambiguous PostToolUse evicted from disk
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+    const denyNextTurnAmbig = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyNextTurnAmbig, {
+        status: "working",
+        lifecycle: { readable: true, events: [mkEvent("PostToolUse", 3_500)] }, // polled before Turn N Stop lands
+        nowMs: 3_600,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denyNextTurnAmbig, {
+        status: "idle",
+        lifecycle: { readable: true, events: [mkEvent("Stop", 2_500), mkEvent("PostToolUse", 3_500)] },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 9. Same-ms Stop + UserPromptSubmit tie-breaker chooses the tighter exclusive UserPromptSubmit boundary
+    const allowTie = mkTracker("allow");
+    expect(
+      evaluateConfirmationTransition(allowTie, {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 2_500),
+            mkEvent("UserPromptSubmit", 2_500),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash" }),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+
+    // 10. Backward clock skew (writeStartedAt < entryTs): prior-turn Stop / PostToolUse (< entryTs) must be ignored
+    const allowClockSkew = mkTracker("allow", { entryTs: 2_000, writeStartedAt: 1_500, deliveredAt: 2_000 });
+    expect(
+      evaluateConfirmationTransition(allowClockSkew, {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 1_800),
+            mkEvent("PostToolUse", 1_900, { toolName: "Bash" }),
+          ],
+        },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(allowClockSkew, {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 1_800),
+            mkEvent("PostToolUse", 2_100, { toolName: "Bash" }),
+          ],
+        },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+  });
+
+  it("strictly isolates main-thread and subagent confirmation events in both directions (#375)", () => {
+    const mkTracker = (
+      action: "allow" | "deny",
+      agentId: string,
+      overrides: Partial<HookConfirmationTracker> = {},
+    ): HookConfirmationTracker => ({
+      requestId: `hook-approval:scope-${agentId || "main"}`,
+      action,
+      outcome: action === "allow" ? "approved" : "denied",
+      optionScope: action === "allow" ? "once" : "deny",
+      agentId,
+      toolName: "Bash",
+      entryTs: 1_000,
+      writeStartedAt: 2_000,
+      deliveredAt: 2_000,
+      terminalResolvedBeforeWrite: false,
+      leftBlocked: false,
+      ...overrides,
+    });
+
+    const mkEvent = (
+      event: HookEventRecord["event"],
+      ts: number,
+      opts: { toolName?: string; agentId?: string } = {},
+    ): HookEventRecord => ({
+      v: 1,
+      id: TERMINAL_ID,
+      pid: HOOK_CHILD_PID,
+      event,
+      agent: "claude",
+      sessionId: VALID_SESSION_ID,
+      ts,
+      ...(opts.toolName ? { toolName: opts.toolName } : {}),
+      ...(opts.agentId ? { agentId: opts.agentId } : {}),
+      ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+      fileName: `${event}-${ts}-${opts.agentId ?? "main"}.json`,
+    });
+
+    // Subagent events must NOT confirm or contradict main-thread decisions, and must NOT truncate main's turn
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow", ""), {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 1_500, { agentId: "sub-1" }),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash", agentId: "sub-1" }),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+
+    expect(
+      evaluateConfirmationTransition(mkTracker("deny", ""), {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("PostToolUse", 1_500, { toolName: "Bash", agentId: "sub-1" }),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash", agentId: "sub-1" }),
+            mkEvent("Stop", 1_600, { agentId: "sub-1" }),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // Subagent Stop after writeStartedAt must NOT block main-thread's own later PostToolUse from confirming
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow", ""), {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 2_200, { agentId: "sub-1" }),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash" }),
+          ],
+        },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // Main-thread events (including pre-write Stop!) must NOT confirm, contradict, or truncate subagent decisions
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow", "sub-1"), {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 1_500),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash" }),
+            mkEvent("PostToolUse", 2_600, { toolName: "Bash", agentId: "sub-2" }),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+
+    expect(
+      evaluateConfirmationTransition(mkTracker("deny", "sub-1"), {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 1_500),
+            mkEvent("PostToolUse", 1_600, { toolName: "Bash" }),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash" }),
+            mkEvent("PostToolUse", 2_600, { toolName: "Bash", agentId: "sub-2" }),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // Main-thread Stop / UserPromptSubmit after writeStartedAt must NOT block a background subagent's own PostToolUse
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow", "sub-1"), {
+        status: "idle",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 2_100),
+            mkEvent("UserPromptSubmit", 2_200),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash", agentId: "sub-1" }),
+          ],
+        },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // Same-subagent Stop DOES bound that subagent's own confirmation window
+    expect(
+      evaluateConfirmationTransition(mkTracker("deny", "sub-1"), {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            mkEvent("Stop", 2_300, { agentId: "sub-1" }),
+            mkEvent("PostToolUse", 2_500, { toolName: "Bash", agentId: "sub-1" }),
+          ],
+        },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+  });
+
+  it("end-to-end Stop (deny + interrupt: true) followed by next-turn Bash PostToolUse settles to confirmed, not contradicted (#375)", async () => {
+    const rig = await createRig({ status: "blocked", confirmWindowMs: 5_000 });
+    rig.session.state.tracker.observeStatus("blocked");
+
+    const conn = new FakeHookConnection("conf-stop-next-turn");
+    await rig.runtime.handleRequest(makeWireRequest({ ts: BASE_NOW - 1_000 }), conn);
+    await vi.waitFor(() => expect(rig.permissions()).toHaveLength(1));
+    const card = rig.permissions()[0]!;
+
+    await rig.session.interrupt("req-stop-next-turn");
+    expect(conn.sent).toEqual([
+      { action: "deny", requestId: card.id, message: "Stopped by user in Paseo.", interrupt: true },
+    ]);
+
+    // Turn N ends with Interrupt/Stop, then Turn N+1 runs Bash inside the 5 s confirmation window.
+    rig.state.nowMs = BASE_NOW + 1_500;
+    rig.session.state.status = "working";
+    rig.state.hookEvents = [
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "Interrupt",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW + 300,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "interrupt.json",
+      },
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "UserPromptSubmit",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW + 800,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "prompt-next.json",
+      },
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "PostToolUse",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW + 1_200,
+        toolName: "Bash",
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "post-next.json",
+      },
+    ];
+    rig.session.approvals.wake();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Must still be pending (NOT prematurely marked contradicted)
+    expect(rig.decisionRows().filter((r) => r.id === card.id).at(-1)?.data.confirmation).toBe("pending");
+
+    // Once the confirmation window elapses, settles to confirmed
+    rig.state.nowMs = BASE_NOW + 6_000;
+    rig.session.state.status = "idle";
+    rig.session.approvals.wake();
+
+    await vi.waitFor(() => {
+      const latest = rig.decisionRows().filter((r) => r.id === card.id).at(-1);
+      expect(latest?.data.confirmation).toBe("confirmed");
+    });
+    expect(describeDecision(rig.decisionRows().filter((r) => r.id === card.id).at(-1)!.data)).toBe("Denied in Paseo");
+  });
+
   it("end-to-end confirmation updates emit updated timeline items, persist, and NEVER write to hook connection or terminal", async () => {
     const rig = await createRig({ status: "blocked", confirmWindowMs: 5_000 });
     const conn = new FakeHookConnection("conf-e2e");

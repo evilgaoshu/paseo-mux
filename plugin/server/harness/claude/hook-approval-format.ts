@@ -92,6 +92,11 @@ export interface MainThreadWatchState {
   missingDialogPolls: number;
 }
 
+export interface HookTurnBoundary {
+  readonly ts: number;
+  readonly inclusive: boolean;
+}
+
 export interface HookConfirmationTracker {
   readonly requestId: string;
   readonly action: "allow" | "deny";
@@ -104,6 +109,8 @@ export interface HookConfirmationTracker {
   readonly deliveredAt: number;
   readonly terminalResolvedBeforeWrite: boolean;
   leftBlocked: boolean;
+  turnBoundary?: HookTurnBoundary;
+  earliestAmbiguousToolTs?: number;
 }
 
 export interface LifecycleReadResult {
@@ -631,6 +638,44 @@ export async function readClaudeLifecycleEvents(params: {
   }
 }
 
+/** Whether a lifecycle event is a confirmation-eligible `PostToolUse` / `PostToolUseFailure` for `(agentId, toolName)`. */
+function isConfirmationToolEvent(ev: HookEventRecord, agentId: string, toolName: string): boolean {
+  if (ev.event !== "PostToolUse" && ev.event !== "PostToolUseFailure") return false;
+  if ((ev.agentId ?? "") !== agentId) return false;
+  return Boolean(ev.toolName) && ev.toolName === toolName;
+}
+
+/** Whether a lifecycle event is a same-scope `PostToolUse` / `PostToolUseFailure` missing `toolName` (ambiguous). */
+function isAmbiguousToolCompletionEvent(ev: HookEventRecord, agentId: string): boolean {
+  if (ev.event !== "PostToolUse" && ev.event !== "PostToolUseFailure") return false;
+  if ((ev.agentId ?? "") !== agentId) return false;
+  return !ev.toolName;
+}
+
+/** Whether a lifecycle event is a `Stop` / `StopFailure` / `Interrupt` belonging strictly to `agentId`. */
+function isScopedStopEvent(ev: HookEventRecord, agentId: string): boolean {
+  if (ev.event !== "Stop" && ev.event !== "StopFailure" && ev.event !== "Interrupt") return false;
+  return (ev.agentId ?? "") === agentId;
+}
+
+/** Whether a lifecycle event is a `UserPromptSubmit` belonging strictly to `agentId`. */
+function isScopedPromptSubmitEvent(ev: HookEventRecord, agentId: string): boolean {
+  if (ev.event !== "UserPromptSubmit") return false;
+  return (ev.agentId ?? "") === agentId;
+}
+
+function earlierTurnBoundary(current: HookTurnBoundary | undefined, candidate: HookTurnBoundary): HookTurnBoundary {
+  if (!current) return candidate;
+  if (candidate.ts < current.ts) return candidate;
+  if (candidate.ts === current.ts && !candidate.inclusive && current.inclusive) return candidate;
+  return current;
+}
+
+function isWithinTurnBoundary(ts: number, boundary: HookTurnBoundary | undefined): boolean {
+  if (!boundary) return true;
+  return boundary.inclusive ? ts <= boundary.ts : ts < boundary.ts;
+}
+
 /**
  * Evaluate one step of the Req 5.5 / §7.7 hook decision confirmation state machine.
  * Returns the final confirmation state when settled, or `null` while still `pending`.
@@ -649,28 +694,53 @@ export function evaluateConfirmationTransition(
     else if (params.status !== "unknown") tracker.leftBlocked = true;
   }
 
-  const matchingToolEvents = params.lifecycle.readable
-    ? params.lifecycle.events.filter((ev) => isMatchingToolCompletionEvent(ev, tracker.agentId, tracker.toolName))
-    : [];
-  const matchingStopEvents = params.lifecycle.readable
-    ? params.lifecycle.events.filter((ev) => isMatchingStopEvent(ev, tracker.agentId))
-    : [];
+  const events = params.lifecycle.readable ? params.lifecycle.events : [];
+  const matchingToolEvents = events.filter((ev) => isConfirmationToolEvent(ev, tracker.agentId, tracker.toolName));
+  const ambiguousToolEvents = events.filter((ev) => isAmbiguousToolCompletionEvent(ev, tracker.agentId));
+  const matchingStopEvents = events.filter((ev) => isScopedStopEvent(ev, tracker.agentId));
+  const matchingPromptSubmitEvents = events.filter((ev) => isScopedPromptSubmitEvent(ev, tracker.agentId));
+  const postWriteMinTs = Math.max(tracker.entryTs, tracker.writeStartedAt);
 
   const resolvedBeforeWrite =
     tracker.terminalResolvedBeforeWrite ||
     matchingToolEvents.some((ev) => ev.ts >= tracker.entryTs && ev.ts < tracker.writeStartedAt) ||
-    matchingStopEvents.some((ev) => ev.ts >= tracker.entryTs && ev.ts < tracker.writeStartedAt);
+    matchingStopEvents.some((ev) => ev.ts >= tracker.entryTs && ev.ts < tracker.writeStartedAt) ||
+    matchingPromptSubmitEvents.some((ev) => ev.ts > tracker.entryTs && ev.ts < tracker.writeStartedAt);
+
+  for (const ev of matchingStopEvents) {
+    if (ev.ts >= postWriteMinTs) {
+      tracker.turnBoundary = earlierTurnBoundary(tracker.turnBoundary, { ts: ev.ts, inclusive: true });
+    }
+  }
+  for (const ev of matchingPromptSubmitEvents) {
+    if (ev.ts >= postWriteMinTs && ev.ts > tracker.entryTs) {
+      tracker.turnBoundary = earlierTurnBoundary(tracker.turnBoundary, { ts: ev.ts, inclusive: false });
+    }
+  }
+
+  for (const ev of ambiguousToolEvents) {
+    if (ev.ts >= tracker.entryTs) {
+      tracker.earliestAmbiguousToolTs =
+        tracker.earliestAmbiguousToolTs === undefined ? ev.ts : Math.min(tracker.earliestAmbiguousToolTs, ev.ts);
+    }
+  }
+
+  const turnToolEvents = matchingToolEvents.filter((ev) => isWithinTurnBoundary(ev.ts, tracker.turnBoundary));
+  const hasAmbiguousTurnToolEvent =
+    tracker.earliestAmbiguousToolTs !== undefined &&
+    isWithinTurnBoundary(tracker.earliestAmbiguousToolTs, tracker.turnBoundary);
 
   const deniedButExecuted =
-    tracker.action === "deny" && matchingToolEvents.some((ev) => ev.ts >= tracker.entryTs);
+    tracker.action === "deny" && turnToolEvents.some((ev) => ev.ts >= tracker.entryTs);
 
   if (resolvedBeforeWrite || deniedButExecuted) return "contradicted";
-  if (tracker.action === "allow" && matchingToolEvents.some((ev) => ev.ts >= tracker.writeStartedAt)) {
+  if (tracker.action === "allow" && turnToolEvents.some((ev) => ev.ts >= postWriteMinTs)) {
     return "confirmed";
   }
   if (params.nowMs - tracker.deliveredAt >= params.confirmWindowMs) {
     if (tracker.action === "allow") return "unconfirmed";
-    return tracker.leftBlocked &&
+    return !hasAmbiguousTurnToolEvent &&
+      tracker.leftBlocked &&
       params.status !== "blocked" &&
       params.status !== "unknown" &&
       params.lifecycle.readable

@@ -186,8 +186,9 @@ function killHookProc(child) {
 
 function fireLifecycleHooks(eventName, matchSubject, stdinPayload) {
   const hooks = readConfiguredHooks(eventName, matchSubject);
-  if (hooks.length === 0) return;
+  if (hooks.length === 0) return [];
   const serialized = `${JSON.stringify(stdinPayload)}\n`;
+  const children = [];
   for (const hook of hooks) {
     const child = spawn("/bin/sh", ["-c", hook.command], {
       cwd,
@@ -195,6 +196,7 @@ function fireLifecycleHooks(eventName, matchSubject, stdinPayload) {
       stdio: ["pipe", "ignore", "ignore"],
       detached: true,
     });
+    children.push(child);
     runningHookProcs.add(child);
     const timer = setTimeout(() => {
       killHookProc(child);
@@ -222,6 +224,7 @@ function fireLifecycleHooks(eventName, matchSubject, stdinPayload) {
     ...(typeof stdinPayload.tool_name === "string" ? { toolName: stdinPayload.tool_name } : {}),
     ...(typeof stdinPayload.agent_id === "string" ? { agentId: stdinPayload.agent_id } : {}),
   });
+  return children;
 }
 
 function parseApproveHookTrigger(promptText) {
@@ -422,7 +425,7 @@ function completeApprovalAllow(approval, source) {
     isSubagent: approval.isSubagent,
     agentId: approval.agentId,
   });
-  fireLifecycleHooks("PostToolUse", approval.toolName, {
+  const postToolHooks = fireLifecycleHooks("PostToolUse", approval.toolName, {
     hook_event_name: "PostToolUse",
     session_id: currentSessionId,
     transcript_path: transcriptPath,
@@ -432,7 +435,32 @@ function completeApprovalAllow(approval, source) {
     tool_use_id: `toolu_fake_${process.pid}_${approval.id}`,
     ...(approval.isSubagent ? { agent_id: approval.agentId, agent_type: approval.agentType } : {}),
   });
-  finishTurn(approval.promptText, `allowed(${source}): ${approval.payload}`);
+  const replyText = `allowed(${source}): ${approval.payload}`;
+  if (postToolHooks.length === 0) {
+    finishTurn(approval.promptText, replyText);
+    return;
+  }
+  // Clear the terminal approval dialog back to working, then fire Stop once PostToolUse has written its record
+  // (mirroring real Claude Code's post-tool LLM round-trip so async PostToolUse/Stop python startups cannot invert ts).
+  render();
+  let finished = false;
+  let remaining = postToolHooks.length;
+  const done = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(guardTimer);
+    finishTurn(approval.promptText, replyText);
+  };
+  const guardTimer = setTimeout(done, 2000);
+  guardTimer.unref?.();
+  const onOne = () => {
+    remaining -= 1;
+    if (remaining <= 0) done();
+  };
+  for (const child of postToolHooks) {
+    child.once("close", onOne);
+    child.once("error", onOne);
+  }
 }
 
 function completeApprovalDeny(approval, source, interrupt, message) {

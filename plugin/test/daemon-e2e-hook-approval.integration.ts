@@ -1420,6 +1420,72 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       await waitForTurnCompleted(promptText, beforeTurnCount, 20_000);
     }, 60_000);
 
+    it("7b. Cross-turn Deny followed by same-tool Allow (#375): next-turn Bash PostToolUse settles prior Deny to confirmed, not contradicted", async () => {
+      await ensureViewingLease();
+      const denyCmd = "echo cross-turn-deny-375";
+      const allowCmd = "echo cross-turn-allow-375";
+      const denyPrompt = `APPROVE_HOOK:Bash:${denyCmd}`;
+      const allowPrompt = `APPROVE_HOOK:Bash:${allowCmd}`;
+      const beforeEvents = await readEvents(ctx.eventLogPath);
+      const beforeDenyTurns = beforeEvents.filter((e) => e.event === "turn_completed" && e.text === denyPrompt).length;
+      const beforeAllowTurns = beforeEvents.filter((e) => e.event === "turn_completed" && e.text === allowPrompt).length;
+
+      // Turn N: Deny Bash via hook -> turn completes (Stop written to disk).
+      await ctx.client.sendMessage(agentId, denyPrompt, { messageId: nextMessageId("cross-deny") });
+      const denyCard = await waitFor(
+        "Cross-turn Deny hook card",
+        async () => {
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractPendingPermissions(snap).find(
+            (p) => p.id.startsWith("hook-approval:") && p.metadata?.mux?.transport === "hook",
+          );
+        },
+        15_000,
+      );
+      await ctx.client.respondToPermission(agentId, denyCard.id, { behavior: "deny", selectedActionId: "deny" });
+      await waitForTurnCompleted(denyPrompt, beforeDenyTurns, 20_000);
+
+      // Turn N+1 (well inside the 15 s confirmation window): Allow another Bash -> real PostToolUse(Bash) lands on disk.
+      await ctx.client.sendMessage(agentId, allowPrompt, { messageId: nextMessageId("cross-allow") });
+      const allowCard = await waitFor(
+        "Cross-turn Allow hook card",
+        async () => {
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractPendingPermissions(snap).find(
+            (p) => p.id.startsWith("hook-approval:") && p.id !== denyCard.id && p.metadata?.mux?.transport === "hook",
+          );
+        },
+        15_000,
+      );
+      await ctx.client.respondToPermission(agentId, allowCard.id, { behavior: "allow", selectedActionId: "allow" });
+      await waitForTurnCompleted(allowPrompt, beforeAllowTurns, 20_000);
+
+      // Wait until Turn N+1's Allow settles to confirmed (proving Turn N+1's PostToolUse(Bash) was read).
+      await waitFor(
+        "Cross-turn Allow confirmed DecisionRow",
+        async () => {
+          const tl = await ctx.client.fetchAgentTimeline(agentId);
+          const latest = extractDecisionRows(tl).filter((r) => r.id === allowCard.id).at(-1);
+          return latest?.data.confirmation === "confirmed" ? latest : undefined;
+        },
+        15_000,
+      );
+
+      // Turn N's Deny must NEVER become contradicted and must settle to confirmed once the 15 s window closes.
+      const settledDeny = await waitFor(
+        "Cross-turn Deny settled DecisionRow",
+        async () => {
+          const tl = await ctx.client.fetchAgentTimeline(agentId);
+          const latest = extractDecisionRows(tl).filter((r) => r.id === denyCard.id).at(-1);
+          return latest && latest.data.confirmation !== "pending" ? latest : undefined;
+        },
+        25_000,
+      );
+      expect(settledDeny.data.outcome).toBe("denied");
+      expect(settledDeny.data.transport).toBe("hook");
+      expect(settledDeny.data.confirmation).toBe("confirmed");
+    }, 90_000);
+
     it("8. Duplicate click on the same card: delivers once and records one decision row", async () => {
       await ensureViewingLease();
       allowDuplicateClickDaemonError = true;
