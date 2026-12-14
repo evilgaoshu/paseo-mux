@@ -46,10 +46,13 @@ import {
 import {
   claudeObservationFromState,
   createClaudeObservationState,
+  findTrailingUnansweredUser,
   foldClaudeObservation,
+  isUnansweredTailUserReplacement,
   observeClaudeBranch,
   type ClaudeObservationState,
   type ClaudeUsageSummary,
+  type TrailingUnansweredUser,
 } from "./transcript-observation.js";
 
 export interface ClaudeTranscriptLocator extends TranscriptLocator {
@@ -130,6 +133,7 @@ export function parseClaudeSnapshot(
 }
 
 export interface ClaudeIncrementalState {
+  readonly stateToken: symbol;
   readonly namespace: string;
   readonly transcript: ClaudeTranscriptState;
   timeline: ClaudeTimelineState;
@@ -138,9 +142,20 @@ export interface ClaudeIncrementalState {
   chainGeneration: number;
 }
 
+interface ClaudeSnapshotRevision {
+  readonly path: string;
+  readonly stateToken: symbol;
+  readonly chainIds: readonly string[];
+  readonly chainGeneration: number;
+  readonly trailingUnanswered: TrailingUnansweredUser | null;
+}
+
 export function createClaudeIncrementalParser(namespace: string): IncrementalJsonlParser<ClaudeIncrementalState> {
+  // Keyed on each snapshot's fresh `chainIds` array reference (preserved by `openJsonlTranscript`'s finalizeSnapshot).
+  const revisions = new WeakMap<readonly string[], ClaudeSnapshotRevision>();
   return {
     createState: () => ({
+      stateToken: Symbol("claude-transcript-state"),
       namespace,
       transcript: createClaudeTranscriptState(),
       timeline: createClaudeTimelineState(namespace),
@@ -172,13 +187,27 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
       state.chainGeneration++;
     },
     chainGeneration: (state) => state.chainGeneration,
-    toSnapshot(state, { updatedAt }) {
+    toSnapshot(state, { path, updatedAt }) {
       const observation = claudeObservationFromState(state.observation, {
         fallbackModel: state.transcript.fallbackModel,
         totalCostUsd: state.transcript.totalCostUsd,
         modelContextWindows: state.transcript.modelContextWindows,
       });
       const chainIds = [...state.chainIds];
+      const branchSnapshot = [...state.transcript.branch];
+      const allNodes = state.transcript.allNodes;
+      const allNodesLength = allNodes.length;
+      const chainGeneration = state.chainGeneration;
+      const stateToken = state.stateToken;
+      const trailingUnanswered = findTrailingUnansweredUser(branchSnapshot, observation.turnState);
+      revisions.set(chainIds, {
+        path,
+        stateToken,
+        chainIds,
+        chainGeneration,
+        trailingUnanswered,
+      });
+
       return {
         items: [...state.timeline.items],
         timestamps: { ...state.timeline.timestamps },
@@ -193,6 +222,24 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
         ...(observation.model ? { model: observation.model } : {}),
         ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
         ...(observation.usage ? { usage: observation.usage } : {}),
+        extendsPrevious(previous) {
+          if (previous.chainIds.length === 0) return true;
+          const earlier = revisions.get(previous.chainIds);
+          if (!earlier) return previous.chainIds.every((id, index) => chainIds[index] === id);
+          if (earlier.path !== path) return false;
+          if (chainIds.length >= earlier.chainIds.length) {
+            if (earlier.stateToken === stateToken && earlier.chainGeneration === chainGeneration) return true;
+            if (earlier.chainIds.every((id, index) => chainIds[index] === id)) return true;
+          }
+          // Relaxed unanswered-tail replacement is only valid on an append-only file (never after truncation/rewrite).
+          if (earlier.stateToken !== stateToken) return false;
+          return isUnansweredTailUserReplacement(earlier, {
+            chainIds,
+            branch: branchSnapshot,
+            allNodes,
+            allNodesLength,
+          });
+        },
       };
     },
   };

@@ -1,7 +1,7 @@
 import { InputValidationFreezeError, type BackendSubscription, type SubscriptionEventEnvelope } from "./backend/types.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
-import { diffTimeline, type TimelineEntry } from "./timeline.js";
+import { diffTimeline, hashItem, trailingUnansweredUserItem, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
 import {
@@ -378,6 +378,9 @@ export class LiveSession {
             this.clearTranscriptSettle();
             if (!state.tracker.isActive) this.activeCompletionBaseline = null;
           }
+          if (working || agent.agent_status === "blocked") {
+            state.settledWorkingHead = null;
+          }
         }
         session.approvals.observeStatus(agent.agent_status);
         await this.attachDeferredReader(generation);
@@ -388,7 +391,7 @@ export class LiveSession {
         // advanced) and the transcript ended on a tool/GENERIC entry without a fresh lastTurnEndId, settle cleanly
         // after `transcriptIdleSettleMs` instead of spinning forever.
         if (!this.statusEvidence) {
-          this.checkTranscriptIdleSettle(agent.completion_seq ?? null);
+          this.checkTranscriptIdleSettle(agent.completion_seq ?? null, generation);
         }
         // Deferred until after doReadTranscript so a lazy-ref Turn 1 that settles in the same tick as its transcript
         // arrival can still correlate `state.binding.submittedMessages[user.id] = pending.clientMessageId`.
@@ -446,7 +449,7 @@ export class LiveSession {
     this.transcriptSettleTimer = undefined;
   }
 
-  private checkTranscriptIdleSettle(completionSeq: number | null): void {
+  private checkTranscriptIdleSettle(completionSeq: number | null, generation: number): void {
     const state = this.session.state;
     if (!state.tracker.isActive || (state.status !== "idle" && state.status !== "done")) {
       this.clearTranscriptSettle();
@@ -457,7 +460,11 @@ export class LiveSession {
       completionSeq !== null &&
       this.activeCompletionBaseline !== null &&
       completionSeq > this.activeCompletionBaseline;
-    if (!state.workingSeen && !completionAdvanced) {
+    const unansweredUser = trailingUnansweredUserItem(state.snapshot);
+    const isNewUnansweredUser =
+      unansweredUser !== null && !state.pending?.previousUserIds.has(unansweredUser.id);
+    const interruptedUnanswered = state.tracker.isInterrupted && isNewUnansweredUser;
+    if (!state.workingSeen && !completionAdvanced && !interruptedUnanswered) {
       this.clearTranscriptSettle();
       return;
     }
@@ -466,11 +473,32 @@ export class LiveSession {
     const settleMs = this.session.deps.transcriptIdleSettleMs ?? DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS;
     const remaining = settleMs - (now - this.transcriptIdleSince);
     if (remaining <= 0) {
-      state.tracker.observeNativeTurnEnd("completed");
+      const wasInterrupted = state.tracker.isInterrupted;
+      const pendingText = state.pending?.text;
+      state.tracker.observeNativeTurnEnd(wasInterrupted ? "aborted" : "completed");
       state.workingSeen = false;
       retainUncorrelatedPending(this.session);
       state.pending = null;
       state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? state.turnBaselineEndId;
+      if (isNewUnansweredUser && state.snapshot?.chainHead) {
+        state.settledWorkingHead = state.snapshot.chainHead;
+        if (wasInterrupted) {
+          const noteId = `${unansweredUser.id}:interrupted`;
+          if (!state.timeline.has(noteId)) {
+            const noteItem = {
+              type: "notification" as const,
+              id: noteId,
+              level: "info" as const,
+              message: `Stopped before ${this.session.adapter.label} replied — this prompt was interrupted and may still be in the terminal input box.`,
+            };
+            state.timeline.set(noteId, { digest: hashItem(noteItem), item: noteItem });
+            this.session.emit({ type: "timeline.item", sessionId: this.session.sessionId, item: noteItem });
+          }
+        }
+      }
+      if (wasInterrupted && pendingText !== undefined && (!isNewUnansweredUser || this.session.adapter.discardRestoredPrompt)) {
+        void this.session.discardRestoredPrompt(pendingText, generation);
+      }
       this.activeCompletionBaseline = null;
       this.clearTranscriptSettle();
       this.reconcileQueuedPromptExpiry();
@@ -759,6 +787,9 @@ export class LiveSession {
     }
     if (rows.length > 0) state.tracker.noteConversationActivity();
     state.snapshot = snapshot;
+    if (state.settledWorkingHead !== null && (snapshot.chainHead !== state.settledWorkingHead || snapshot.turnState !== "working")) {
+      state.settledWorkingHead = null;
+    }
     if (!this.statusEvidence && state.staleWorking && snapshot.lastTurnEndId !== state.staleWorking.endId) state.staleWorking = null;
     this.lastTelemetrySnapshot = snapshot;
     this.lastTelemetryAt = Date.now();

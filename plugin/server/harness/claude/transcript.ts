@@ -120,11 +120,27 @@ interface ReconstructedClaudeBranch {
   readonly inactiveToolResultIds: Set<string>;
 }
 
+function isExplicitRoot(entry: ClaudeEntry): boolean {
+  return Boolean(entry.uuid && entry.parentUuid === null && !entry.logicalParentUuid);
+}
+
 function reconstructClaudeBranch(
   allNodes: readonly ClaudeEntry[],
   byUuid: ReadonlyMap<string, ClaudeEntry>,
 ): ReconstructedClaudeBranch {
-  const hasTreeLinks = allNodes.some((entry) => typeof entry.parentUuid === "string" && byUuid.has(entry.parentUuid));
+  let hasParentLink = false;
+  let explicitRootCount = 0;
+  for (const entry of allNodes) {
+    if (typeof entry.parentUuid === "string" && byUuid.has(entry.parentUuid)) {
+      hasParentLink = true;
+      break;
+    }
+    if (isExplicitRoot(entry)) {
+      explicitRootCount++;
+      if (explicitRootCount >= 2) break;
+    }
+  }
+  const hasTreeLinks = hasParentLink || explicitRootCount >= 2;
   if (!hasTreeLinks) {
     return {
       branch: [...allNodes],
@@ -315,6 +331,7 @@ export interface ClaudeTranscriptState {
   allNodes: ClaudeEntry[];
   byUuid: Map<string, ClaudeEntry>;
   hasTreeLinks: boolean;
+  explicitRootCount: number;
   lastLeafUuid?: string;
   activeUuids: Set<string>;
   activeMsgIds: Set<string>;
@@ -331,6 +348,7 @@ export function createClaudeTranscriptState(): ClaudeTranscriptState {
     allNodes: [],
     byUuid: new Map(),
     hasTreeLinks: false,
+    explicitRootCount: 0,
     activeUuids: new Set(),
     activeMsgIds: new Set(),
     activeToolUseIds: new Set(),
@@ -409,6 +427,9 @@ export function foldClaudeTranscriptLinesIncremental(
     }
 
     state.allNodes.push(entry);
+    if (isExplicitRoot(entry)) {
+      state.explicitRootCount++;
+    }
     if (uuid) {
       state.byUuid.set(uuid, entry);
       state.unresolvedParentUuids.delete(uuid);
@@ -425,7 +446,7 @@ export function foldClaudeTranscriptLinesIncremental(
     if (needsRebuild) continue;
 
     if (!state.hasTreeLinks) {
-      if (linksIntoTree) {
+      if (linksIntoTree || state.explicitRootCount >= 2) {
         needsRebuild = true;
       } else {
         state.branch.push(entry);

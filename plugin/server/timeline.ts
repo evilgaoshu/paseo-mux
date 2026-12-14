@@ -97,3 +97,29 @@ export function seedTimeline(
 export function emptyTimelineState(): TimelineState {
   return new Map();
 }
+
+/**
+ * Return the trailing `user_message` item when a transcript snapshot is still `turnState: "working"` with no
+ * assistant, reasoning, tool, or error item after the last user prompt (never matches `"idle"` or `"unknown"`).
+ */
+export function trailingUnansweredUserItem(
+  snapshot: TranscriptSnapshot | null,
+): Extract<ProviderTimelineItem, { type: "user_message" }> | null {
+  if (snapshot?.turnState !== "working" || snapshot.chainHead === null) return null;
+  const last = snapshot.items.at(-1);
+  return last?.type === "user_message" ? last : null;
+}
+
+/**
+ * Whether `snapshot`'s `turnState === "working"` matches an already-settled unanswered trailing user turn.
+ * Never returns `true` for `turnState === "unknown"` (failed/unreadable reads always stay fail-closed).
+ */
+export function isNativeTurnSettled(snapshot: TranscriptSnapshot | null, settledWorkingHead: string | null): boolean {
+  return Boolean(
+    settledWorkingHead !== null &&
+      snapshot !== null &&
+      snapshot.turnState === "working" &&
+      snapshot.chainHead !== null &&
+      snapshot.chainHead === settledWorkingHead,
+  );
+}

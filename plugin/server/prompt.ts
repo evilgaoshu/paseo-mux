@@ -26,6 +26,7 @@ import {
 } from "./prompt-idempotency.js";
 import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
+import { isNativeTurnSettled } from "./timeline.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability, type DeliveryOutcome } from "./observability.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -442,7 +443,11 @@ export class PromptController {
           return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
         }
         // Status evidence: the pane's screen is not a native turn state, so only the backend's own idle/done gates input.
-        const nativeBusy = session.adapter.turnEvidence === "transcript" && snapshot !== null && snapshot.turnState !== "idle";
+        const nativeBusy =
+          session.adapter.turnEvidence === "transcript" &&
+          snapshot !== null &&
+          snapshot.turnState !== "idle" &&
+          !isNativeTurnSettled(snapshot, state.settledWorkingHead);
         if (state.tracker.activeTurn || (agent.agent_status !== "idle" && agent.agent_status !== "done") || nativeBusy) {
           return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
         }
@@ -665,6 +670,7 @@ export class PromptController {
         state.pending = null;
         await session.live.reconcile();
       } else {
+        state.settledWorkingHead = null;
         if (outcome.type === "uncertain") {
           this.withResultMeta(
             { outcomeOverride: "delivery_uncertain", reason: deliveryReason ?? "adapter_uncertain", delivery: "auto", pastedCount },
@@ -682,6 +688,9 @@ export class PromptController {
         session.freeze(error.title, error.message, { reason: error.reason });
       }
       const message = error instanceof Error ? error.message : String(error);
+      if (reserved || progress.deliveryStarted) {
+        state.settledWorkingHead = null;
+      }
       if (reserved) {
         this.withResultMeta(
           { outcomeOverride: "delivery_uncertain", reason: "admit_catch_uncertain", delivery: prompt.delivery, backendErrorCode: errCode, pastedCount },

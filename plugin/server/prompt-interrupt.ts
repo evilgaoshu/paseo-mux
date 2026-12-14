@@ -270,6 +270,9 @@ export class PromptInterruptController {
             } });
             state.tracker.interruptRequested({ noticed: true });
           } else {
+            if (parsed.data.outcome === "stopped") {
+              state.workingSeen = true;
+            }
             state.tracker.interruptRequested();
             if (parsed.data.outcome === "stopped" || parsed.data.outcome === "exited") {
               void session.live.reconcile();
