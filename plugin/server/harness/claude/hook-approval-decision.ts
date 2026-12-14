@@ -766,6 +766,10 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       const state = stateForKey(ctx.pane.terminalId, target.instanceId);
 
       if (!id.startsWith(HOOK_REQUEST_ID_PREFIX)) {
+        const boundSessionId = resolveClaudeHookSessionId(target.ref);
+        if (boundSessionId && deps.broker.listPending({ paneId: ctx.pane.terminalId, sessionId: boundSessionId }).some((e) => getMeta(e) !== null && !e.agentId)) {
+          return { type: "rejected", code: "not_pending", message: HOOK_REPLACED_TUI_WITHDRAW_NOTE };
+        }
         if (!tuiSupport.resolveApproval) {
           return { type: "rejected", code: "unavailable", message: "Terminal approval support is unavailable." };
         }

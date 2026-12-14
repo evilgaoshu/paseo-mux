@@ -1414,6 +1414,98 @@ describe("5. Main-thread TUI dedup, ApprovalController.wake(), timeout handoff &
     expect(tuiSnapshot.mock.calls.length).toBe(callsAfterTakeover);
   });
 
+  it("sends ZERO terminal keys when a stale TUI screen card is clicked after hook takeover (and during the pre-poll takeover window)", async () => {
+    const screenDialog = [
+      "────────────────────────────────────────────────────────────────",
+      " Bash command",
+      "",
+      "   echo hook-takeover-zero-keys",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. No",
+      "────────────────────────────────────────────────────────────────",
+    ].join("\n");
+
+    const rig = await createRig({ status: "blocked", initialScreen: screenDialog });
+    // 1. Real TUI screen card appears first (main-thread dialog rendered before hook connected).
+    await vi.waitFor(() => expect(rig.permissions()).toHaveLength(1));
+    const screenCard = rig.permissions()[0]!;
+    expect(screenCard.id).toMatch(/^tui-approval:/);
+    expect((screenCard.metadata as { mux?: { transport?: string } }).mux?.transport).toBe("screen");
+
+    // 2. Main-thread hook arrives -> takes over and withdraws the prior screen card.
+    const connMain = new FakeHookConnection("main-takeover");
+    await rig.runtime.handleRequest(makeWireRequest({ toolInput: { command: "echo hook-takeover-zero-keys" } }), connMain);
+    await vi.waitFor(() => expect(rig.permissions()).toHaveLength(2));
+    const hookCard = rig.permissions()[1]!;
+    expect(hookCard.id.startsWith(HOOK_REQUEST_ID_PREFIX)).toBe(true);
+    expect(rig.decisionRows().find((r) => r.id === screenCard.id)?.data).toMatchObject({
+      outcome: "withdrawn",
+      source: "system",
+      transport: "screen",
+      note: "Replaced by direct hook approval",
+    });
+
+    // 3. Stale click on the withdrawn screen card via ApprovalController AND direct adapter.resolveApproval sends ZERO keys.
+    rig.requestCalls.length = 0;
+    await rig.session.approvals.respond(screenCard.id, { behavior: "allow" });
+    const directAfter = await rig.runtime.approvalSupport.resolveApproval!(
+      { pid: OCCUPANT_PID, instanceId: INSTANCE_ID_1, ref: { kind: "id", value: VALID_SESSION_ID } },
+      screenCard.id,
+      { type: "allow" },
+      undefined,
+      { pane: rig.session.observation, status: "blocked" },
+    );
+    expect(directAfter).toMatchObject({ type: "rejected", code: "not_pending" });
+    expect(
+      rig.requestCalls.filter((c) => c.method === "pane.guarded_send_keys" || c.method === "pane.send_keys" || c.method === "pane.send_text"),
+    ).toEqual([]);
+  });
+
+  it("refuses TUI resolveApproval with ZERO keys even in the pre-poll window after main-thread hook admission, while subagent hooks still allow screen resolution", async () => {
+    const tuiResolve = vi.fn(async (): Promise<ResolveResult> => ({
+      type: "resolved",
+      outcome: {
+        seq: 1,
+        id: "tui-approval:1:prepoll",
+        kind: "tool",
+        outcome: "approved",
+        source: "paseo",
+        transport: "screen",
+        at: new Date(BASE_NOW).toISOString(),
+      },
+    }));
+    const tuiSupport: Pick<HarnessAdapter, "snapshotApprovals" | "resolveApproval"> = {
+      snapshotApprovals: async (): Promise<ApprovalSnapshot> => ({ pending: [], outcomes: [], cursor: 0, lost: false }),
+      resolveApproval: tuiResolve,
+    };
+
+    const rig = await createRig({ status: "blocked", tuiSupport });
+    // Suppress ApprovalController.wake() so handleRequest admits into the broker WITHOUT running snapshotApprovals yet.
+    vi.spyOn(rig.session.approvals, "wake").mockImplementation(() => {});
+    const target = { pid: OCCUPANT_PID, instanceId: INSTANCE_ID_1, ref: { kind: "id" as const, value: VALID_SESSION_ID } };
+    const ctx = { pane: rig.session.observation, status: "blocked" as const };
+
+    // Admit ONLY a subagent hook -> main-thread screen resolve is still allowed.
+    const connSub = new FakeHookConnection("sub-prepoll");
+    await rig.runtime.handleRequest(makeWireRequest({ agentId: "sub-1" }), connSub);
+    const subAllowed = await rig.runtime.approvalSupport.resolveApproval!(target, "tui-approval:1:prepoll", { type: "allow" }, undefined, ctx);
+    expect(subAllowed.type).toBe("resolved");
+    expect(tuiResolve).toHaveBeenCalledTimes(1);
+
+    // Admit a main-thread hook BEFORE snapshotApprovals runs -> screen resolve is refused immediately with ZERO keys.
+    const connMain = new FakeHookConnection("main-prepoll");
+    await rig.runtime.handleRequest(makeWireRequest(), connMain);
+    const blockedRes = await rig.runtime.approvalSupport.resolveApproval!(target, "tui-approval:2:prepoll", { type: "allow" }, undefined, ctx);
+    expect(blockedRes).toMatchObject({
+      type: "rejected",
+      code: "not_pending",
+      message: "Replaced by direct hook approval",
+    });
+    expect(tuiResolve).toHaveBeenCalledTimes(1);
+  });
+
   it("timeout/fallback records explicit hook timeout withdrawal note, wakes ApprovalController, and hands off to fresh TUI screen card", async () => {
     let showScreenCard = false;
     const screenCard: PendingApproval = {

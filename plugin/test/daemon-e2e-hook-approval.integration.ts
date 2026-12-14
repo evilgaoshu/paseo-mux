@@ -1461,14 +1461,28 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       expect(decisions).toHaveLength(1);
       expect(decisions[0]?.behavior).toBe("allow");
       expect(executions).toHaveLength(1);
+      expect(executions[0]?.source).toBe("hook");
 
       const tl = await ctx.client.fetchAgentTimeline(agentId);
       const newRows = extractDecisionRows(tl).filter((r) => !beforeDecisionIds.has(r.id));
-      const uniqueNewIds = new Set(newRows.map((r) => r.id));
-      expect(uniqueNewIds).toEqual(new Set([hookCard.id]));
-      expect(newRows).toHaveLength(1);
-      expect(newRows[0]?.data.outcome).toBe("approved");
-      expect(newRows[0]?.data.transport).toBe("hook");
+      const hookRows = newRows.filter((r) => r.id === hookCard.id);
+      const otherRows = newRows.filter((r) => r.id !== hookCard.id);
+      expect(hookRows).toHaveLength(1);
+      expect(hookRows[0]?.data.outcome).toBe("approved");
+      expect(hookRows[0]?.data.transport).toBe("hook");
+      expect(newRows.filter((r) => r.data.outcome === "approved" || r.data.outcome === "denied")).toHaveLength(1);
+      // Main-thread TUI dialogs render before the hook process connects, so on slower backends (e.g. Rex on macOS)
+      // a `tui-approval:` screen card may appear first and be explicitly withdrawn when the hook takes over (PR #366).
+      expect(otherRows.length).toBeLessThanOrEqual(1);
+      if (otherRows.length === 1) {
+        expect(otherRows[0]!.id).toMatch(/^tui-approval:/);
+        expect(otherRows[0]!.data).toMatchObject({
+          outcome: "withdrawn",
+          source: "system",
+          transport: "screen",
+          note: "Replaced by direct hook approval",
+        });
+      }
     }, 60_000);
   });
 }

@@ -59,6 +59,9 @@ export async function resolveBlockSessionRef(
     isLocal: !block.host,
     readHook: (livePids) => readRexSessionHook(block.id, agentKind, config.hookOpts, livePids),
     readLiveResume: async (livePids) => {
+      if (!block.host && blocks.localRestoreDisabled === true && !behavior.explicitResumeEvent) {
+        return { kind: "absent" };
+      }
       // Native OSC 7577 `program_resume_records` (works for both local and remote Rex using Rex's own `proc` PIDs).
       const resumeRes = await blockCallJsonResult(
         transport,
