@@ -1,9 +1,26 @@
+import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
+import type { InputMode } from "../shared/rpc.js";
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { type AgentInfo, type PaneProcessInfo, PaneProcessInfoResultSchema } from "./backend/protocol.js";
+import type { OpenSessions } from "./bound-sessions.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { adapterAcceptsKind, type AdapterResolver } from "./harness/resolve.js";
 import type { PaseoApi } from "./rpc-context.js";
+
+function readMetadataOutcome(
+  metadata: Record<string, unknown> | null | undefined,
+  terminalId: string,
+  harnessId: string,
+): "active" | "readonly" | undefined {
+  const mux = metadata?.[MUX_METADATA_KEY];
+  if (typeof mux !== "object" || mux === null || Array.isArray(mux)) return undefined;
+  const rec = mux as Record<string, unknown>;
+  if (rec.version !== undefined && rec.version !== MUX_METADATA_VERSION) return undefined;
+  if (rec.terminalId !== terminalId) return undefined;
+  if (typeof rec.harness === "string" && rec.harness && rec.harness !== harnessId) return undefined;
+  return rec.outcome === "active" || rec.outcome === "readonly" ? rec.outcome : undefined;
+}
 
 /** Decode the `{version, data}` plugin persistence from a Paseo agent's persistence handle, or null. */
 export function decodePluginPersistence(handle: { sessionId: string; metadata?: Record<string, unknown> } | null | undefined): { version: number; data: unknown } | null {
@@ -28,8 +45,10 @@ export interface MuxChat {
   cwd: string;
   /** Latest user message or chat update; the newest chat wins when several are bound to one agent. */
   lastActivityAt: string;
-  /** The foreground process the chat was bound to, when the session had validated one (pane-mode liveness). */
-  occupant?: { pid: number; tty: string | null };
+  /** The foreground process the chat was bound to, when the session had validated one. */
+  occupant?: { pid: number; tty: string | null; instanceId?: string };
+  /** Persisted binding/metadata outcome (`"readonly"` once frozen). */
+  outcome?: "active" | "readonly";
   /** Whether Paseo marks this chat as requiring attention (used to detect `true -> false` seen transitions). */
   requiresAttention?: boolean;
 }
@@ -54,12 +73,20 @@ export async function muxChats(
       if (!adapter || !persistence) continue;
       try {
         const binding = parseBinding({ version: persistence.version, data: persistence.data as never }, adapter);
+        const outcome = readMetadataOutcome(
+          (agent as { metadata?: Record<string, unknown> | null }).metadata,
+          binding.terminalId,
+          adapter.id,
+        );
         const chat: MuxChat = {
           agentId: agent.id, terminalId: binding.terminalId, harness: adapter.label,
           harnessId: adapter.id, sessionRef: binding.sessionRef,
           title: agent.title ?? null, cwd: agent.cwd,
           lastActivityAt: activityTime(agent.lastUserMessageAt, agent.updatedAt),
-          ...(binding.occupant ? { occupant: { pid: binding.occupant.pid, tty: binding.occupant.tty } } : {}),
+          ...(binding.occupant
+            ? { occupant: { pid: binding.occupant.pid, tty: binding.occupant.tty, instanceId: binding.occupant.instanceId } }
+            : {}),
+          ...(outcome ? { outcome } : {}),
           ...(typeof agent.requiresAttention === "boolean" ? { requiresAttention: agent.requiresAttention } : {}),
         };
         const seen = chats.get(chat.agentId);
@@ -87,9 +114,9 @@ export type PaneProcesses = ReadonlyMap<string, PaneProcessInfo | null>;
 
 
 /**
- * Pane-mode bindings carry no native session ref, so the persisted occupant is the only evidence that the
- * agent in the terminal is still the one the chat was bound to. Reads one `pane.process_info` per such
- * terminal; a terminal nobody bound a process to costs nothing.
+ * Reads one cached `pane.process_info` per live terminal that hosts a chat with a validated occupant,
+ * so liveness checks detect foreground process replacement (including `--resume` with the same ref)
+ * without touching terminals that never validated a process.
  */
 export async function paneProcesses(
   chats: readonly MuxChat[],
@@ -101,12 +128,10 @@ export async function paneProcesses(
   if (options?.signal?.aborted) return new Map();
   const panes = new Map<string, AgentInfo>();
   for (const chat of chats) {
+    if (chat.outcome === "readonly") continue;
     const agent = agents.get(chat.terminalId);
     const adapter = resolver.byId(chat.harnessId);
-    const needsOccupantCheck =
-      adapter?.binding === "pane" ||
-      (adapter?.binding === "native-ref" && adapter.sessionRefTiming === "lazy" && chat.sessionRef === null);
-    if (agent && chat.occupant && needsOccupantCheck) {
+    if (agent && adapter && chat.occupant) {
       panes.set(chat.terminalId, agent);
     }
   }
@@ -126,7 +151,7 @@ export async function paneProcesses(
 }
 
 /** The same replacement test the session applies on validation: not the harness, another pid, or another known tty. */
-function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<MuxChat["occupant"]>, info: PaneProcessInfo): boolean {
+export function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<MuxChat["occupant"]>, info: PaneProcessInfo): boolean {
   if (info.foreground_unknown) return false;
   const pid = info.foreground_process_group_id;
   const nextTty = info.tty?.trim() || null;
@@ -134,8 +159,29 @@ function occupantReplaced(adapter: HarnessAdapter, occupant: NonNullable<MuxChat
   return !pid || !adapter.isOccupant(info) || pid !== occupant.pid || ttyChanged;
 }
 
-/** A terminal can host a new native conversation after /new; keep its older chats separate. */
-export function liveChat(chat: MuxChat, agents: ReadonlyMap<string, AgentInfo>, resolver: AdapterResolver, processes?: PaneProcesses): AgentInfo | undefined {
+export interface LiveChatOptions {
+  /** Live in-memory open sessions; authoritative over persisted metadata so freezes drop ownership immediately. */
+  openSessions?: Pick<OpenSessions, "byAgentId">;
+  /** Live per-terminal input modes (from `readInputReady`), used to drop unopened bindings that cannot match the current mode. */
+  inputModes?: ReadonlyMap<string, InputMode | null>;
+}
+
+/** A terminal can host a new native conversation after /new or after a freeze; keep frozen/older chats separate. */
+export function liveChat(
+  chat: MuxChat,
+  agents: ReadonlyMap<string, AgentInfo>,
+  resolver: AdapterResolver,
+  processes?: PaneProcesses,
+  options?: LiveChatOptions,
+): AgentInfo | undefined {
+  const open = options?.openSessions?.byAgentId(chat.agentId);
+  const hasActiveOpen = Boolean(open?.some((session) => session.state?.outcome === "active"));
+  if (open && open.length > 0) {
+    // Open session state is authoritative: a frozen open chat never owns its pane, even before metadata mirrors.
+    if (!hasActiveOpen) return undefined;
+  } else if (chat.outcome === "readonly") {
+    return undefined;
+  }
   const agent = agents.get(chat.terminalId);
   if (!agent) return undefined;
   // An existing binding keeps its adapter even after the pane is later detected as another
@@ -145,10 +191,17 @@ export function liveChat(chat: MuxChat, agents: ReadonlyMap<string, AgentInfo>, 
   const awaitingLazyRef =
     adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy" && chat.sessionRef === null;
   if (adapter.binding === "native-ref" && !awaitingLazyRef && (!chat.sessionRef || !sameRef(chat.sessionRef, sessionRefOf(agent)))) return undefined;
-  // A pane-mode or lazy-null-ref chat whose agent was replaced in the terminal is frozen history, not the pane's live chat.
-  // An unreadable pane (no entry, or null) keeps the chat live rather than guessing.
-  const info = (adapter.binding === "pane" || awaitingLazyRef) && chat.occupant ? processes?.get(chat.terminalId) : null;
-  if (info && chat.occupant && occupantReplaced(adapter, chat.occupant, info)) return undefined;
+  // When no open active session holds the pane claim, drop bindings whose foreground process was replaced
+  // or whose recorded input identity cannot match the live input mode. (An active open session is reconciled
+  // with uncached validation before releasing `paneClaims`, so a stale cached snapshot never drops a live owner.)
+  if (!hasActiveOpen) {
+    const info = chat.occupant ? processes?.get(chat.terminalId) : null;
+    if (info && chat.occupant && occupantReplaced(adapter, chat.occupant, info)) return undefined;
+    if (chat.occupant?.instanceId && adapter.isOccupantInputModeCompatible) {
+      const inputMode = options?.inputModes?.get(chat.terminalId);
+      if (inputMode && !adapter.isOccupantInputModeCompatible(chat.occupant.instanceId, inputMode)) return undefined;
+    }
+  }
   return agent;
 }
 
@@ -162,16 +215,17 @@ export interface ReconciledTerminal {
  * F4: reconcile the chats bound to each live backend agent. The owner is the newest live chat
  * (deterministic; ties by agent id); the other live chats on the same terminal are reported as
  * `duplicates` so the client can archive them — the server never archives from a read RPC.
- * Chats that are no longer live (an older native conversation after /new) stay separate.
+ * Chats that are frozen or no longer live (an older native conversation after /new) stay separate.
  */
 export function reconcileChats(
   chats: MuxChat[],
   live: ReadonlyMap<string, AgentInfo>,
   resolver: AdapterResolver,
   processes?: PaneProcesses,
+  options?: LiveChatOptions,
 ): Map<string, ReconciledTerminal> {
   const out = new Map<string, ReconciledTerminal>();
-  for (const chat of chats.filter((chat) => liveChat(chat, live, resolver, processes)).sort(newestFirst)) {
+  for (const chat of chats.filter((chat) => liveChat(chat, live, resolver, processes, options)).sort(newestFirst)) {
     const key = chat.terminalId;
     const entry = out.get(key);
     if (entry) entry.duplicates.push(chat);

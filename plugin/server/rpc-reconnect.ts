@@ -67,10 +67,10 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
   const skipReasonFor = (id: string, options: { force?: boolean } = {}): ReconnectSkipReason | null => {
     if (isStopped()) return "stopped";
     const sessions = deps.openSessions?.byAgentId(id) ?? [];
-    // Frozen (`outcome === "readonly"`) sessions remain in `openSessions` until closed/reloaded.
-    // Manual `force: true` reconnects may retry a frozen session, while non-forced background
-    // auto-reconnect only wakes chats with no open session (preventing a 20s reload spin on
-    // persistently frozen chats).
+    // Frozen (`outcome === "readonly"`) sessions remain in `openSessions` until closed.
+    // Non-forced auto-reconnect short-circuits early with `"already_connected"` (avoiding backend/list I/O),
+    // while `force: true` falls through to `liveChat(..., { openSessions })` in `registerChatReconnectRpc`,
+    // which rejects permanently frozen chats with `"pane_unavailable"` so they are never unfrozen.
     const hasActiveSession = sessions.some((session) => session.state?.outcome !== "readonly");
     if (hasActiveSession || (!options.force && sessions.length > 0)) return "already_connected";
     if (reconnectInFlight.has(id)) return "in_flight";
@@ -162,11 +162,12 @@ export function registerChatReconnectRpc(server: Pick<PluginServerContext, "hand
     reconnects.prune(new Set(chats.map((chat) => chat.agentId)));
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
     const processes = await paneProcesses(chats, live, resolver, active.req);
-    const reconciled = reconcileChats(chats, live, resolver, processes);
+    const liveOptions = { openSessions: deps.openSessions };
+    const reconciled = reconcileChats(chats, live, resolver, processes, liveOptions);
     if (agentId) {
       // `muxChats` excludes archived (`archivedAt`) and non-`mux-*` chats; never unarchive.
       const chat = chats.find((candidate) => candidate.agentId === agentId);
-      if (!chat || !liveChat(chat, live, resolver, processes)) {
+      if (!chat || !liveChat(chat, live, resolver, processes, liveOptions)) {
         return { reconnected: [], skipped: [agentId], skipReasons: { [agentId]: "pane_unavailable" } };
       }
       const result = await reconnects.candidates(paseo, [agentId], [], { force });

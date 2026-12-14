@@ -600,11 +600,16 @@ function cleanupCompanionSocket() {
   }
 }
 
-function startCompanionServer(onReady) {
-  if (!withCompanion) {
+function startCompanionServer(onReady, force = false) {
+  if (!withCompanion && !force) {
     onReady?.();
     return;
   }
+  if (companionServer) {
+    onReady?.();
+    return;
+  }
+  companionCleaned = false;
   const xdg = process.env.XDG_RUNTIME_DIR?.trim();
   const base = xdg && isAbsolute(xdg) ? resolve(xdg) : resolve(tmpdir());
   const dir = join(base, `pi-input-${process.pid}`);
@@ -672,6 +677,25 @@ function handleSubmittedLine(rawLine) {
     emitOsc7577Clear();
     logEvent({ event: "exiting", reason: "EXIT_NOW" });
     cleanupAndExit(0);
+    return;
+  }
+
+  if (!working && text === "/reload") {
+    const extPath = join(agentDir, "extensions", "paseo-mux-pi-input.ts");
+    working = true;
+    render();
+    const finishReload = () => {
+      working = false;
+      render();
+    };
+    if (existsSync(extPath) && !companionServer) {
+      startCompanionServer(() => {
+        logEvent({ event: "companion_reloaded" });
+        finishReload();
+      }, true);
+    } else {
+      finishReload();
+    }
     return;
   }
 

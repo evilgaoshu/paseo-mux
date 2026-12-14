@@ -37,6 +37,8 @@ import { resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
 import { parseRexVersionJson } from "../server/rex/client.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import {
+  muxChatReconnectRpc,
+  muxCompanionRpc,
   muxOverviewRpc,
   muxPaneCloseRpc,
   muxPaneCreateRpc,
@@ -61,9 +63,9 @@ const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
     {
       id: "intentional_frozen_chat_write",
       pattern:
-        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only; import the current native session separately to continue)).*$/,
+        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only)).*$/,
       reason:
-        "Test 6 intentionally sends a message to a frozen bound Pi chat after foreground process replacement and asserts refusal.",
+        "Tests 6 and 6b intentionally send a message to a frozen bound Pi chat and assert refusal.",
     },
   ],
 };
@@ -1122,6 +1124,95 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
         ),
       ).toEqual([]);
     }, 60_000);
+
+    it("6b. upgrading a bound degraded Pi chat to companion drops frozen paseoAgentId and opens a fresh writable companion chat (#388)", async () => {
+      // Confirm the degraded Pi pane from Test 1 is currently owned by noCompAgentId in degraded mode.
+      const before = await waitFor("degraded Pi row before companion install", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, noCompTerminalId);
+        return row && row.paseoAgentId === noCompAgentId && row.inputMode === "degraded" ? row : undefined;
+      });
+      expect(before.paseoAgentId).toBe(noCompAgentId);
+
+      // Install companion into the sandbox Pi profile and reload the degraded Pi pane in place.
+      const installed = await ctx.call(muxCompanionRpc, {
+        action: "install",
+        target: { terminalId: noCompTerminalId, paneId: noCompTerminalId },
+      });
+      expect(installed.state).toBe("current");
+      expect(installed.reload?.status).toBe("reloaded");
+
+      // Old degraded chat must freeze read-only; overview must switch to companion mode with paseoAgentId === null.
+      await waitFor("old degraded Pi chat frozen readonly", async () => {
+        const snap = await ctx.client.fetchAgent(noCompAgentId);
+        return extractMuxMetadata(snap)?.outcome === "readonly" ? true : undefined;
+      });
+      const afterFreeze = await waitFor("overview releases frozen paseoAgentId", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, noCompTerminalId);
+        return row && row.inputMode === "companion" && row.inputReady === true && row.paseoAgentId === null
+          ? row
+          : undefined;
+      });
+      expect(afterFreeze.paseoAgentId).toBeNull();
+      expect(afterFreeze.duplicateChatIds).toEqual([]);
+
+      // Reconnect on the frozen chat must not unfreeze or claim reconnection.
+      const recon = await ctx.call(muxChatReconnectRpc, { agentId: noCompAgentId, force: true });
+      expect(recon).toEqual({
+        reconnected: [],
+        skipped: [noCompAgentId],
+        skipReasons: { [noCompAgentId]: "pane_unavailable" },
+      });
+
+      // Reopening from Mux overview binds a brand-new writable companion chat on the live pane.
+      const created = await ctx.client.createAgent({
+        provider: "mux-pi",
+        cwd: ctx.workDir,
+        providerOptions: {
+          [MUX_BIND_OPTION]: { terminalId: noCompTerminalId, paneId: noCompTerminalId },
+        },
+      });
+      const upgradedAgentId = created.id;
+      expect(upgradedAgentId).not.toBe(noCompAgentId);
+
+      await waitFor("upgraded companion chat active", async () => {
+        const snap = await ctx.client.fetchAgent(upgradedAgentId);
+        return extractMuxMetadata(snap)?.outcome === "active" ? true : undefined;
+      });
+
+      const eventsBeforeTurn = (await readEvents(ctx.eventLogPath)).length;
+      await ctx.client.sendMessage(upgradedAgentId, "upgraded-companion-turn", { messageId: "pi-upgraded-t1" });
+      await waitFor("upgraded companion turn completed", async () => {
+        const tl = await ctx.client.fetchAgentTimeline(upgradedAgentId);
+        const items = extractTimelineTexts(tl);
+        const snap = await ctx.client.fetchAgent(upgradedAgentId);
+        return items.some((i) => i.type === "assistant_message" && i.text.includes("upgraded-companion-turn")) &&
+          extractAgentStatus(snap) === "idle"
+          ? true
+          : undefined;
+      });
+      const newEvents = (await readEvents(ctx.eventLogPath)).slice(eventsBeforeTurn);
+      expect(newEvents.some((e) => e.event === "companion_submit" && e.text === "upgraded-companion-turn")).toBe(true);
+
+      // Overview must point solely to the new writable chat with zero duplicates, and old chat must stay read-only.
+      const finalRow = await waitFor("overview points to upgraded companion chat", async () => {
+        const overview = await ctx.call(muxOverviewRpc, {});
+        const row = findOverviewAgent(overview, noCompTerminalId);
+        return row && row.paseoAgentId === upgradedAgentId ? row : undefined;
+      });
+      expect(finalRow.duplicateChatIds).toEqual([]);
+
+      let oldErr: unknown = null;
+      try {
+        await ctx.client.sendMessage(noCompAgentId, "must-remain-readonly", { messageId: "pi-old-still-frozen" });
+      } catch (error) {
+        oldErr = error;
+      }
+      expect(oldErr).not.toBeNull();
+      const oldSnap = await ctx.client.fetchAgent(noCompAgentId);
+      expect(extractMuxMetadata(oldSnap)?.outcome).toBe("readonly");
+    }, 90_000);
 
     it("7. logged ZERO uncaught errors, slow-request stalls, or agent.provider_history.diverged events", async () => {
       assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));

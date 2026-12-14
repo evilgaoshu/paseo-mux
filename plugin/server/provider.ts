@@ -78,6 +78,8 @@ export interface ProviderHooks {
   approvalSleep?: SessionDeps["approvalSleep"];
   /** Optional callback fired when an open session's pending approval/question card state changes. */
   onApprovalChange?: () => void;
+  /** Optional callback fired when an open session freezes read-only. */
+  onSessionFreeze?: () => void;
   /** Optional override for inspecting a harness CLI version in `installation.inspect`. */
   inspectCliVersion?: (adapter: HarnessAdapter, signal: AbortSignal) => Promise<string | null>;
   /** Optional backend reference pin held for the lifetime of an open session; returns an idempotent release function. */
@@ -175,6 +177,7 @@ export function createMuxProvider(
             ...(hooks.pendingSteers ? { pendingSteers: hooks.pendingSteers } : {}),
             ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
             ...(hooks.onApprovalChange ? { onApprovalChange: hooks.onApprovalChange } : {}),
+            ...(hooks.onSessionFreeze ? { onSessionFreeze: hooks.onSessionFreeze } : {}),
             routesNewWork: (kind) => resolver.select(kind) === adapter,
             ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
             // An adapter without a launch spec is import/bind only; `session.open` refuses to create.

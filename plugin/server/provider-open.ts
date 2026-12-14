@@ -158,7 +158,11 @@ async function handleBindSessionOpen(
   let registered = false;
   try {
     if (ctx.isClosed() || reqSignal.aborted) return;
-    const agent = (await deps.listAgents(reqSignal)).find((candidate) => candidate.terminal_id === parsed.data.terminalId);
+    // Scope to `terminalId` so backends with an overview snapshot cache (e.g. Rex) inspect the pane live and
+    // return the same live `sessionRef` that `validateOnOpen()` will check immediately afterward.
+    const agent = (await deps.listAgents(reqSignal, parsed.data.terminalId)).find(
+      (candidate) => candidate.terminal_id === parsed.data.terminalId,
+    );
     if (ctx.isClosed() || reqSignal.aborted) return;
     if (!agent) throw new Error(`The agent in terminal ${parsed.data.terminalId} is no longer running`);
     const agentRemoteHost = remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id);

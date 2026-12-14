@@ -437,8 +437,14 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
     expect(pickRemoteBoundChat(chats, { plain: false, provider: "mux-pi" })).toBeNull();
     expect(pickRemoteBoundChat(chats, { plain: true, provider: "mux-claude" })).toBeNull();
     expect(pickRemoteBoundChat(chats, { plain: false, provider: null })).toBeNull();
-    // A frozen chat of the same session is still the pane's chat when nothing better exists.
-    expect(pickRemoteBoundChat([chat("pi-frozen", "pi", { kind: "id", value: "p" }, "readonly")], { plain: false, provider: "mux-pi", sessionRef: { kind: "id", value: "p" } })?.agentId).toBe("pi-frozen");
+    // A frozen chat is read-only history and is skipped so the row offers a fresh bind (or opens a newer active chat).
+    expect(pickRemoteBoundChat([chat("pi-frozen", "pi", { kind: "id", value: "p" }, "readonly")], { plain: false, provider: "mux-pi", sessionRef: { kind: "id", value: "p" } })).toBeNull();
+    expect(
+      pickRemoteBoundChat(
+        [chat("pi-frozen", "pi", { kind: "id", value: "p" }, "readonly"), chat("pi-active", "pi", { kind: "id", value: "p" }, "active")],
+        { plain: false, provider: "mux-pi", sessionRef: { kind: "id", value: "p" } },
+      )?.agentId,
+    ).toBe("pi-active");
   });
 
   it("extracts usable mux-* providers from providers.listAvailable entries, dropping ones reported unavailable", () => {

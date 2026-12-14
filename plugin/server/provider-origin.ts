@@ -153,7 +153,7 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
           chat.terminalId === candidate.terminalId &&
           chat.agentId !== candidate.agentId &&
           chat.agentId !== currentAgentId &&
-          Boolean(liveChat(chat, liveMap, resolver, processes)),
+          Boolean(liveChat(chat, liveMap, resolver, processes, { openSessions: hooks.openSessions })),
       );
       if (hasOtherOwner) allowReuse = false;
     }

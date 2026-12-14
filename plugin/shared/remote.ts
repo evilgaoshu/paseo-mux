@@ -404,8 +404,8 @@ function compareBoundChats(a: RemoteBoundChat, b: RemoteBoundChat): number {
  * how `muxChats` in server/rpc.ts reads them:
  * - The binding comes from the chat's plugin persistence, falling back to the best-effort `metadata.mux` mirror.
  * - Repeated `agent.id` entries across pages are deduplicated (newest snapshot wins); archived chats are dropped.
- * - Frozen (`outcome: "readonly"`) chats are kept, ranked after active ones: like a local frozen chat, one whose pane still
- *   runs the same session stays that pane's chat. {@link pickRemoteBoundChat} chooses which one a row opens.
+ * - Frozen (`outcome: "readonly"`) chats remain indexed after active ones for diagnostics, while
+ *   {@link pickRemoteBoundChat} skips them so reopening a pane whose chat froze binds a fresh writable chat.
  */
 export function remoteBoundIndex(entries: readonly RemoteAgentListEntry[]): RemoteBoundChats {
   const byId = new Map<string, { agent: RemoteAgentSnapshot; activityMs: number }>();
@@ -434,9 +434,10 @@ export function remoteBoundIndex(entries: readonly RemoteAgentListEntry[]): Remo
 
 /**
  * The chat a remote pane's row should open, or null when none of the chats bound to its terminal belongs to the agent
- * now running there. Mirrors `liveChat` in server/rpc.ts as far as the client can see: a plain pane or one with no
- * harness has no chat; the chat's harness must be the pane's; and when both the chat and the pane know their native
- * session, they must be the same session (an older conversation after `/new` is history, not the pane's chat).
+ * now running there. Mirrors `liveChat` in server/rpc-chats.ts as far as the client can see: a plain pane or one with no
+ * harness has no chat; frozen (`outcome: "readonly"`) chats stay read-only history rather than blocking a fresh bind;
+ * the chat's harness must be the pane's; and when both the chat and the pane know their native session, they must be
+ * the same session (an older conversation after `/new` is history, not the pane's chat).
  */
 export function pickRemoteBoundChat(
   chats: readonly RemoteBoundChat[] | undefined,
@@ -447,6 +448,7 @@ export function pickRemoteBoundChat(
   if (!harness) return null;
   const paneRef = pane.sessionRef ?? null;
   for (const chat of chats) {
+    if (chat.outcome === "readonly") continue;
     if (chat.harness !== harness) continue;
     if (paneRef && chat.sessionRef && (paneRef.kind !== chat.sessionRef.kind || paneRef.value !== chat.sessionRef.value)) continue;
     return chat;

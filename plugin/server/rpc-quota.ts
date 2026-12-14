@@ -6,7 +6,8 @@ import { listPaneTargets } from "./backend/targets.js";
 import { sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, QuotaSnapshot } from "./harness/types.js";
 import type { ManagementContext } from "./rpc-context.js";
-import { errorMessage } from "./rpc-support.js";
+import { FACTS_DEADLINE_MS } from "./rpc-probes.js";
+import { errorMessage, withDeadline } from "./rpc-support.js";
 
 const RELOAD_TIMEOUT_MS = 8_000;
 
@@ -75,6 +76,18 @@ export function registerCompanionRpc(server: Pick<PluginServerContext, "handle">
       return base;
     }
     const reload = await reloadCompanionTarget({ deps, backend }, adapter, target);
+    if (reload.status === "reloaded") {
+      // Reconcile any active session bound to this pane right away so an upgraded degraded chat
+      // freezes and releases `paneClaims` before the client reopens it from Mux overview.
+      const bound = (deps.openSessions?.all() ?? []).filter(
+        (session) =>
+          session.state.outcome === "active" &&
+          (session.state.binding.terminalId === target.terminalId || session.state.paneId === target.paneId),
+      );
+      if (bound.length > 0) {
+        await Promise.allSettled(bound.map((session) => withDeadline(session.live.reconcile(), FACTS_DEADLINE_MS)));
+      }
+    }
     notifyOverviewDirty();
     return { ...base, reload };
   });

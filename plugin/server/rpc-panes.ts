@@ -60,7 +60,7 @@ export function registerDuplicatesArchiveRpc(server: Pick<PluginServerContext, "
     try { chats = await muxChats(paseo, deps.harnesses); }
     catch (error) { throw new Error(`Paseo's chat list is unavailable (${errorMessage(error)}), so the chats can't be checked.`); }
     const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
-    const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+    const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req), { openSessions: deps.openSessions });
     if (live.get(terminalId)?.pane_id !== paneId) return { skip: "agent-gone" as const, archived: [], failures: [] };
     const bound = reconciled.get(terminalId);
     if (bound?.owner.agentId !== ownerId) return { skip: "owner-changed" as const, archived: [], failures: [] };
@@ -120,7 +120,7 @@ export function registerAgentRestartRpc(server: Pick<PluginServerContext, "handl
       try { chats = await muxChats(paseo, deps.harnesses); }
       catch (error) { throw new Error(`Can't restart this agent: Paseo's chat list is unavailable (${errorMessage(error)}), so the adapter that owns it is unknown. Try again.`); }
       const live = new Map(agents.map((candidate): [string, AgentInfo] => [candidate.terminal_id, candidate]));
-      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req));
+      const reconciled = reconcileChats(chats, live, resolver, await paneProcesses(chats, live, resolver, active.req), { openSessions: deps.openSessions });
       const adapter = ownerAdapter(reconciled, agent, resolver);
       if (!adapter) throw new Error("The agent is no longer running in its terminal.");
       // The overview hides a disabled adapter's restart; a stale row or a direct call must not bypass that.
