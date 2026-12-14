@@ -9,6 +9,11 @@
     "assets/showcase-desktop-terminal.png",
     "assets/showcase-mobile.png"
   ],
+  "translations": {
+    "zh-CN": {
+      "description": "在 Paseo 中与运行在 herdr-core、tmux 和 Rex (Experimental) 面板中的 Claude Code、Codex、Antigravity 和 Pi 进行对话"
+    }
+  },
   "requirements": {
     "paseo": ">=0.19.0",
     "app": ">=0.20.0"
