@@ -98,7 +98,7 @@ export class MuxHarnessSession {
     this.state = {
       binding, paneId: null, process: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
-      pending: null, pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null,
+      pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {
@@ -565,6 +565,7 @@ export class MuxHarnessSession {
     this.state.generation++;
     this.live.stop();
     this.state.pending = null;
+    this.state.uncorrelatedPrompts = [];
     this.clearPendingSteers();
     this.state.tracker.close();
     const reader = this.state.reader;
@@ -617,6 +618,7 @@ export class MuxHarnessSession {
     this.prompts.cancelInterruptWatch();
     this.state.tracker.bindingLost(description, this.prompts.pendingBindingLoss(description));
     this.state.pending = null;
+    this.state.uncorrelatedPrompts = [];
     this.clearPendingSteers();
     this.live.stop();
     this.state.reader?.close();

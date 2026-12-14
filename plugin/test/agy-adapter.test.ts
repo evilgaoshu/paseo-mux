@@ -349,6 +349,147 @@ describe("agyAdapter contract & process identity", () => {
     }
   });
 
+  // Transcript format captured and sanitized from real Antigravity CLI (agy 1.5.30).
+  it("preserves clientMessageId correlation on delayed Turn-1 agy transcript and keeps two rapid identical messages distinct (#390)", async () => {
+    const fake = await FakeBackend.create();
+    const convId = "88888888-9999-aaaa-bbbb-cccccccccccc";
+    let currentAgent = makeAgyAgent({ agent_session: null, agent_status: "idle", state_change_seq: 1, completion_seq: 0 });
+    const proc = makeAgyProc(process.pid);
+    const events: ProviderEvent[] = [];
+
+    fake.handle("agent.list", (req, sock) => {
+      sock.end(JSON.stringify({ id: req.id, result: { type: "agent_list", agents: [currentAgent] } }) + "\n");
+    });
+    fake.handle("pane.process_info", (req, sock) => {
+      sock.end(JSON.stringify({ id: req.id, result: { type: "pane_process_info", process_info: proc } }) + "\n");
+    });
+    fake.handle("agent.prompt", (req, sock) => {
+      sock.end(JSON.stringify({ id: req.id, result: { type: "agent_prompted", agent: currentAgent } }) + "\n");
+    });
+
+    const client = new SocketBackendClient(fake.socketPath);
+    const session = new MuxHarnessSession(
+      "sess-agy-390",
+      {
+        harness: "agy",
+        terminalId: currentAgent.terminal_id,
+        agentName: currentAgent.name ?? null,
+        sessionRef: null,
+        cwd: "/work",
+        submittedMessages: {},
+      },
+      {
+        adapter: agyAdapter,
+        listAgents: async (signal) => {
+          const res = (await client.request("agent.list", {}, { signal })) as { agents: AgentInfo[] };
+          return res.agents;
+        },
+        request: (method, params, opts) => client.request(method, params, opts),
+        subscribe: async (subs, opts) => client.subscribe(subs, opts),
+        emit: (event) => {
+          events.push(event);
+        },
+      },
+    );
+
+    const agyUserLine = (stepIndex: number, text: string, createdAt: string) =>
+      JSON.stringify({
+        step_index: stepIndex,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: createdAt,
+        content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ${createdAt}.\n</ADDITIONAL_METADATA>`,
+      });
+    const agyReplyLine = (stepIndex: number, text: string, createdAt: string) =>
+      JSON.stringify({
+        step_index: stepIndex,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: createdAt,
+        model: "gemini-4-neon-high",
+        content: text,
+      });
+
+    try {
+      await session.bind({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "req-open");
+
+      // 1. Send single message on Turn 1 while sessionRef is null.
+      await session.prompt({
+        clientMessageId: "cmsg-agy-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Reply with OK only." }] },
+      });
+
+      // 2. Backend status settles Turn 1 (e.g. idle bounce or fast reply during AGY_LSOF_MISS_TTL_MS)
+      //    BEFORE sessionRef resolves or transcript_full.jsonl is read.
+      currentAgent = makeAgyAgent({ agent_session: null, agent_status: "idle", state_change_seq: 2, completion_seq: 1 });
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(session.state.pending).toBeNull();
+
+      // 3. Later, agy's presence lock resolves sessionRef and transcript_full.jsonl is read.
+      const logsDir = join(tempDir, "brain", convId, ".system_generated", "logs");
+      const fullPath = join(logsDir, "transcript_full.jsonl");
+      await mkdir(logsDir, { recursive: true });
+      await writeFile(
+        fullPath,
+        [
+          agyUserLine(0, "Reply with OK only.", "2026-12-14T06:01:22Z"),
+          agyReplyLine(1, "OK", "2026-12-14T06:01:23Z"),
+        ].join("\n") + "\n",
+      );
+      currentAgent = makeAgyAgent({
+        agent_session: { source: "tmux:agy", agent: "agy", kind: "id", value: convId },
+        agent_status: "idle",
+        state_change_seq: 2,
+        completion_seq: 1,
+      });
+      await session.live.reconcile();
+
+      const emittedUsers = () =>
+        events.flatMap((e) =>
+          e.type === "timeline.item" && e.item.type === "user_message"
+            ? [[e.item.id, e.item.text, e.item.clientMessageId] as const]
+            : [],
+        );
+      expect(emittedUsers()).toEqual([[`agy:${convId}:[0,"user"]`, "Reply with OK only.", "cmsg-agy-1"]]);
+
+      // 4. Consecutive identical message produces a second correlated user bubble (never swallowed).
+      await session.prompt({
+        clientMessageId: "cmsg-agy-2",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Reply with OK only." }] },
+      });
+      await writeFile(
+        fullPath,
+        [
+          agyUserLine(0, "Reply with OK only.", "2026-12-14T06:01:22Z"),
+          agyReplyLine(1, "OK", "2026-12-14T06:01:23Z"),
+          agyUserLine(2, "Reply with OK only.", "2026-12-14T06:01:30Z"),
+          agyReplyLine(3, "OK", "2026-12-14T06:01:31Z"),
+        ].join("\n") + "\n",
+      );
+      currentAgent = makeAgyAgent({
+        agent_session: { source: "tmux:agy", agent: "agy", kind: "id", value: convId },
+        agent_status: "idle",
+        state_change_seq: 4,
+        completion_seq: 2,
+      });
+      await session.live.reconcile();
+
+      expect(emittedUsers()).toEqual([
+        [`agy:${convId}:[0,"user"]`, "Reply with OK only.", "cmsg-agy-1"],
+        [`agy:${convId}:[2,"user"]`, "Reply with OK only.", "cmsg-agy-2"],
+      ]);
+      expect(fake.requestsFor("agent.prompt")).toHaveLength(2);
+    } finally {
+      await session.close();
+      await fake.close();
+    }
+  });
+
   it("discovers Antigravity built-in commands, local/builtin skills, and workspace workflows safely", async () => {
     const dataDir = join(tempDir, "agy-data");
     const workspaceDir = join(tempDir, "project");

@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { TranscriptSnapshot } from "../server/harness/types.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
-import { findSubmittedRow, matchSubmittedText, userRowsSince, type SubmittedPrompt } from "../server/submitted-prompt.js";
+import {
+  correlateSubmittedQueue,
+  findSubmittedRow,
+  matchSubmittedText,
+  userRowsSince,
+  type SubmittedPrompt,
+} from "../server/submitted-prompt.js";
 
 const wrap = (body: string, id = "6d15", closeId = id) =>
   `<pasted_content id="${id}">\n${body}\n</pasted_content id="${closeId}">\n`;
@@ -116,6 +122,58 @@ describe("findSubmittedRow", () => {
     expect(find([["u1", wrap("go")]], prompt("c1", "go"), { u1: "c2" })).toBeUndefined();
     // The other prompt quotes the wrapper literally, so the row is exactly that prompt's.
     expect(find([["u1", wrap("go")]], prompt("c1", "go"), {}, [prompt("c2", wrap("go"))])).toBeUndefined();
+  });
+
+  it("never steals an exact-text row already linked to another prompt", () => {
+    expect(find([["u1", "Reply with OK only."]], prompt("c2", "Reply with OK only."), { u1: "c1" })).toBeUndefined();
+    expect(
+      find(
+        [["u1", "Reply with OK only."], ["u2", "Reply with OK only."]],
+        prompt("c2", "Reply with OK only."),
+        { u1: "c1" },
+      ),
+    ).toBe("u2");
+  });
+
+  it("correlates rapid identical prompts 1:1 in FIFO order without overwriting earlier links", () => {
+    const snap = (rows: Array<[string, string]>): TranscriptSnapshot => ({
+      items: rows.map(([id, text]) => ({ id, type: "user_message" as const, text })),
+      timestamps: {},
+      chainHead: null,
+      chainIds: [],
+      turnState: "idle",
+      extendsPrevious: () => true,
+    });
+    const queue = [prompt("c1", "Reply with OK only."), prompt("c2", "Reply with OK only.")];
+
+    // Both rows arrive in one batch -> matched 1:1 in submission order.
+    const both = correlateSubmittedQueue(queue, snap([["u1", "Reply with OK only."], ["u2", "Reply with OK only."]]), {
+      adapter: claudeAdapter,
+      linked: {},
+      otherOutstanding: [],
+    });
+    expect(both.matches).toEqual([
+      { nativeId: "u1", clientMessageId: "c1" },
+      { nativeId: "u2", clientMessageId: "c2" },
+    ]);
+    expect(both.remaining).toEqual([]);
+
+    // Only the first row arrives on tick 1 -> c1 claims u1, c2 waits for u2.
+    const firstTick = correlateSubmittedQueue(queue, snap([["u1", "Reply with OK only."]]), {
+      adapter: claudeAdapter,
+      linked: {},
+      otherOutstanding: [],
+    });
+    expect(firstTick.matches).toEqual([{ nativeId: "u1", clientMessageId: "c1" }]);
+    expect(firstTick.remaining.map((p) => p.clientMessageId)).toEqual(["c2"]);
+
+    const secondTick = correlateSubmittedQueue(
+      firstTick.remaining,
+      snap([["u1", "Reply with OK only."], ["u2", "Reply with OK only."]]),
+      { adapter: claudeAdapter, linked: { u1: "c1" }, otherOutstanding: [] },
+    );
+    expect(secondTick.matches).toEqual([{ nativeId: "u2", clientMessageId: "c2" }]);
+    expect(secondTick.remaining).toEqual([]);
   });
 
   it("looks only at user rows recorded after the submission, with their uncut text", () => {
