@@ -18,6 +18,7 @@
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
     "index.server.ts",
     "index.client.tsx",
     "client/",

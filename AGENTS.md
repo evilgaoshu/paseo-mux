@@ -89,6 +89,7 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 - `server/harness/pi/companion-source.ts` is generated. Edit `harness-extension/pi.ts`, then run `npm run sync:companion-source` (`test/pi-companion-install.test.ts` fails until you do).
 - `server/plugin-version.ts` must match `version` in `package.json` (`test/diagnostics.test.ts`).
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) quotes user-facing messages (`test/troubleshooting-copy.test.ts` verifies quoted messages, Settings breadcrumbs, UI labels and internal anchors against shipped sources). `README.zh-CN.md` mirrors `README.md`; update them together (no test checks README parity).
+- `OVERVIEW.zh-CN.md` mirrors `OVERVIEW.md`; update them together along with `paseo-plugin.json` `translations` (`test/overview-copy.test.ts` checks registry compliance and UI-label/Settings-breadcrumb alignment for both files, and `test/manifest-media.test.ts` validates `translations`, `OVERVIEW.*.md` filenames, and `package.json` `files`).
 
 ## Commits and PRs
 
