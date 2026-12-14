@@ -3,6 +3,12 @@
   "name": "Mux",
   "description": "Chat with Claude Code, Codex, Antigravity, and Pi running in herdr-core, tmux, and Rex (Experimental) panes from Paseo",
   "icon": "assets/icon.png",
+  "media": [
+    "assets/showcase-desktop-mux.png",
+    "assets/showcase-desktop-chat.png",
+    "assets/showcase-desktop-terminal.png",
+    "assets/showcase-mobile.png"
+  ],
   "requirements": {
     "paseo": ">=0.19.0",
     "app": ">=0.20.0"
