@@ -71,25 +71,25 @@ All screenshots below are live captures from Paseo running `paseo-mux`.
 
 Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any chat composer. Every agent row gives you one-click access to its full Paseo **Chat** (attaching automatically on demand if no chat exists yet) and, on backends with terminal attach, its live **Terminal** — while plain shells open directly as Paseo terminals.
 
-![Real Paseo Desktop running the Mux Overview screen with Needs you banner, Status filters, Antigravity, Claude Code, Codex, and Chat + Terminal actions](docs/images/showcase-desktop-mux.png)
+![Real Paseo Desktop running the Mux Overview screen with Needs you banner, Status filters, Antigravity, Claude Code, Codex, and Chat + Terminal actions](plugin/assets/showcase-desktop-mux.png)
 
 ### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
 
 Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls, clickable file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry (see [Known limitations](#known-limitations) for per-adapter details). The composer also includes a live **Terminal** pill to jump straight to the underlying pane, and surfaces the active session's model and thinking level directly in Paseo's native composer selectors.
 
-![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](docs/images/showcase-desktop-chat.png)
+![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](plugin/assets/showcase-desktop-chat.png)
 
 ### 3. Live Terminal — Same Process, Zero Context Switch
 
 Click **Terminal** on a row (or in the chat composer / sibling terminal tab) to interact directly with the **exact same live `tmux` / `herdr-core` pane** inside Paseo. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched.
 
-![Real Paseo Desktop Live Terminal tab attached to the exact same Claude Code tmux pane showing the identical reply in Claude Code TUI](docs/images/showcase-desktop-terminal.png)
+![Real Paseo Desktop Live Terminal tab attached to the exact same Claude Code tmux pane showing the identical reply in Claude Code TUI](plugin/assets/showcase-desktop-terminal.png)
 
 ### 4. On the Go — Mobile Overview & Attached Chat
 
 Watch running panes, respond to blocked approvals, and chat with your desktop or remote-host agents straight from your phone — with unread **Finished** badges synced across devices.
 
-![Real Paseo Mobile screenshots showing the compact Mux Overview and attached Claude Code chat side by side](docs/images/showcase-mobile.png)
+![Real Paseo Mobile screenshots showing the compact Mux Overview and attached Claude Code chat side by side](plugin/assets/showcase-mobile.png)
 
 ---
 

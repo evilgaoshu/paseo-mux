@@ -71,25 +71,25 @@
 
 从 Paseo 侧边栏、命令中心或任意 Mux 聊天的输入框 **Mux** 胶囊进入总览页。每个 Agent 行都提供 **Chat**（进入或按需自动附着完整对话），支持终端附着的后端还提供 **Terminal**（进入实时终端）；普通 Shell 面板则直接作为 Paseo 终端打开。
 
-![Paseo 桌面端 Mux 总览真实运行截图：包含 Needs you 提示横幅、Status 筛选、Antigravity/Claude Code/Codex 列表以及 Chat 和 Terminal 按钮](docs/images/showcase-desktop-mux.png)
+![Paseo 桌面端 Mux 总览真实运行截图：包含 Needs you 提示横幅、Status 筛选、Antigravity/Claude Code/Codex 列表以及 Chat 和 Terminal 按钮](plugin/assets/showcase-desktop-mux.png)
 
 ### 2. 完整 Agent Chat —— 原生时间线、工具调用与运行中 Steer
 
 点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开，提供原生对话历史与工具调用、可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测（各适配器边界见[已知限制](#已知限制)）。输入框旁还提供直达底层面板的 **Terminal** 胶囊，并在 Paseo 原生底部选择器中直接显示当前会话的模型与思考强度。
 
-![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图，含工具调用、结构化回复及底部 Mux 胶囊](docs/images/showcase-desktop-chat.png)
+![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图，含工具调用、结构化回复及底部 Mux 胶囊](plugin/assets/showcase-desktop-chat.png)
 
 ### 3. 实时 Terminal —— 同一进程，随时切回原生终端
 
 点击行尾的 **Terminal** 按钮、聊天输入框旁的 **Terminal** 胶囊或右侧终端标签页，即可在 Paseo 内直连**同一个正在运行的 `tmux` / `herdr-core` 面板**。关闭终端标签页仅会 detach，不会终止后台面板或 Agent 进程。
 
-![Paseo 桌面端实时 Terminal 标签页附着到同一个 Claude Code tmux 面板的真实截图，展示与 Chat 中完全同步的 Claude Code TUI 输出](docs/images/showcase-desktop-terminal.png)
+![Paseo 桌面端实时 Terminal 标签页附着到同一个 Claude Code tmux 面板的真实截图，展示与 Chat 中完全同步的 Claude Code TUI 输出](plugin/assets/showcase-desktop-terminal.png)
 
 ### 4. 移动端随时响应 —— 手机端总览与对话
 
 在手机上随时查看各面板状态、处理阻塞中的权限审批、继续与桌面或远程主机上的 Agent 对话；未读 **Finished** 状态绿点在桌面端与手机端实时同步。
 
-![Paseo 手机端 Mux 总览页与附着后的 Claude Code Chat 真实双机截图](docs/images/showcase-mobile.png)
+![Paseo 手机端 Mux 总览页与附着后的 Claude Code Chat 真实双机截图](plugin/assets/showcase-mobile.png)
 
 ---
 
