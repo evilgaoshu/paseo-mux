@@ -319,9 +319,9 @@ Expected `Via hook` card fell back to terminal/screen, or hook decision did not 
 │     └─ Check `[paseo-mux:hook-decision] event=server_start_failed` and socket path (`PASEO_MUX_HOOK_SOCKET`, else `<stateBase>/hook/s`, else `/tmp/pmx-hk-<uid>-<hash8>/s` when > 100 UTF-8 bytes; must be non-symlink `0700` dir + `0600` socket owned by daemon UID, `plugin/server/hook-socket-path.mjs`, `plugin/server/hook-decision-server.ts`).
 │
 ├─ Decision row stays `Awaiting confirmation`, becomes `Unconfirmed`, or shows `Not applied`
-│  ├─ `pending` (`Allow/Deny sent to … via hook`) → waiting up to `DEFAULT_HOOK_CONFIRM_WINDOW_MS = 15_000` ms for lifecycle evidence (`PostToolUse`/`PostToolUseFailure` for Allow; leaving `blocked` without tool execution while lifecycle dir is readable for Deny).
-│  ├─ `unconfirmed` (`Sent via hook; … did not confirm. Check the terminal`) → 15 s elapsed without confirmation or `{tmux,hc,rex}-events/` unreadable (`plugin/server/harness/claude/hook-approval-format.ts`).
-│  └─ `contradicted` (`The terminal answered first; Paseo's choice was not applied`) → lifecycle event predated write start or tool ran after Deny.
+│  ├─ `pending` (`Allow/Deny sent to … via hook`) → waiting up to `DEFAULT_HOOK_CONFIRM_WINDOW_MS = 15_000` ms for lifecycle evidence (`PostToolUse`/`PostToolUseFailure` for Allow; leaving `blocked` without matching `PostToolUse` or indistinguishable `PostToolUseFailure` while lifecycle dir is readable for Deny, correlated by `toolInputHash` when present).
+│  ├─ `unconfirmed` (`Sent via hook; … did not confirm. Check the terminal`) → 15 s elapsed without confirmation, `{tmux,hc,rex}-events/` unreadable, or an indistinguishable post-write `PostToolUseFailure` arrived after Deny (`plugin/server/harness/claude/hook-confirmation.ts`).
+│  └─ `contradicted` (`The terminal answered first; Paseo's choice was not applied`) → matching lifecycle event predated write start or matching `PostToolUse` ran after Deny.
 │
 └─ Stop pressed during a waiting hook approval
    └─ `PromptInterruptController` calls `approvals.interruptPendingHook()` (`deny` + `interrupt: true`) first; once written (or if `uncertain`), Stop sends zero terminal keys (`plugin/server/prompt-interrupt.ts`).

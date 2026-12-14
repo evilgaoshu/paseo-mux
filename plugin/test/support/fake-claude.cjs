@@ -228,7 +228,29 @@ function fireLifecycleHooks(eventName, matchSubject, stdinPayload) {
 }
 
 function parseApproveHookTrigger(promptText) {
-  let m = /^APPROVE_HOOK_SUBAGENT_WAIT:(\d+):([^:\s]+):([^:\s]+):(.+)$/.exec(promptText);
+  let m = /^APPROVE_HOOK_DENY_FOLLOWUP_FAIL:([^:\s]+):([^|]+)\|(.+)$/.exec(promptText);
+  if (m) {
+    return {
+      isSubagent: false,
+      waitMs: null,
+      agentId: null,
+      toolName: m[1],
+      payload: m[2],
+      denyPostFailure: { kind: "followup", command: m[3] },
+    };
+  }
+  m = /^APPROVE_HOOK_DENY_SAME_FAIL:([^:\s]+):(.+)$/.exec(promptText);
+  if (m) {
+    return {
+      isSubagent: false,
+      waitMs: null,
+      agentId: null,
+      toolName: m[1],
+      payload: m[2],
+      denyPostFailure: { kind: "same" },
+    };
+  }
+  m = /^APPROVE_HOOK_SUBAGENT_WAIT:(\d+):([^:\s]+):([^:\s]+):(.+)$/.exec(promptText);
   if (m) {
     return {
       isSubagent: true,
@@ -475,7 +497,49 @@ function completeApprovalDeny(approval, source, interrupt, message) {
     isSubagent: approval.isSubagent,
     agentId: approval.agentId,
   });
-  finishTurn(approval.promptText, interrupt ? `interrupted(${source}): ${approval.payload}` : `denied(${source}): ${approval.payload}`);
+  const replyText = interrupt ? `interrupted(${source}): ${approval.payload}` : `denied(${source}): ${approval.payload}`;
+  if (!interrupt && source === "hook" && approval.denyPostFailure) {
+    const failureInput =
+      approval.denyPostFailure.kind === "followup"
+        ? buildToolInput(approval.toolName, approval.denyPostFailure.command)
+        : approval.toolInput;
+    const postFailHooks = fireLifecycleHooks("PostToolUseFailure", approval.toolName, {
+      hook_event_name: "PostToolUseFailure",
+      session_id: currentSessionId,
+      transcript_path: transcriptPath,
+      cwd,
+      tool_name: approval.toolName,
+      tool_input: failureInput,
+      tool_use_id: `toolu_fake_fail_${process.pid}_${approval.id}`,
+      error: "Exit code 1\nfake failure",
+      is_interrupt: false,
+      duration_ms: 12,
+      ...(approval.isSubagent ? { agent_id: approval.agentId, agent_type: approval.agentType } : {}),
+    });
+    if (postFailHooks.length > 0) {
+      render();
+      let finished = false;
+      let remaining = postFailHooks.length;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(guardTimer);
+        finishTurn(approval.promptText, replyText);
+      };
+      const guardTimer = setTimeout(done, 2000);
+      guardTimer.unref?.();
+      const onOne = () => {
+        remaining -= 1;
+        if (remaining <= 0) done();
+      };
+      for (const child of postFailHooks) {
+        child.once("close", onOne);
+        child.once("error", onOne);
+      }
+      return;
+    }
+  }
+  finishTurn(approval.promptText, replyText);
 }
 
 function startApprovalTurn(promptText, trigger) {
@@ -486,6 +550,7 @@ function startApprovalTurn(promptText, trigger) {
     toolName: trigger.toolName,
     payload: trigger.payload,
     toolInput,
+    denyPostFailure: trigger.denyPostFailure ?? null,
     isSubagent: trigger.isSubagent,
     agentId: trigger.agentId,
     agentType: trigger.isSubagent ? "general-purpose" : null,

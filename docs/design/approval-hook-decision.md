@@ -457,10 +457,10 @@ Every error, ambiguity, or unexpected condition results in the hook exiting **`0
    - A hook decision line that was written means Claude *received* it, not that Claude *used* it. On the main thread the terminal dialog and the hook race, and Claude silently drops the hook's late output when the terminal answered first (Q1). A terminal **deny** produces no `PostToolUse`, so the broker can miss it for up to one screen-poll interval.
    - The settled timeline row and `DecisionRecord` therefore carry a confirmation state (new optional field `confirmation?: "pending" | "confirmed" | "unconfirmed" | "contradicted"` on `DecisionRowSchema`; optional, so `DECISION_ROW_VERSION` stays `1`):
      - written → `pending`: the row reads "Allow sent to Claude via hook" (or "Deny sent…"), never "Approved".
-     - **Allow** → `confirmed` when a validated `PostToolUse` / `PostToolUseFailure` for the same `(paneId, sessionId, agentId ?? "", toolName)` with `ts >= deliveredAt` arrives.
-     - **Deny** → `confirmed` when the pane leaves `blocked` and no such `PostToolUse` arrives within the confirmation window.
-     - `contradicted` when the evidence says the other answer won: a deny followed by that `PostToolUse` (the tool ran), or a terminal-resolution signal that was observed before the write. The row then reads "The terminal answered first; Paseo's choice was not applied".
-     - Otherwise, after a bounded window (default 15 s), the state becomes `unconfirmed`: "Sent via hook; Claude did not confirm. Check the terminal".
+     - **Allow** → `confirmed` when a validated `PostToolUse` / `PostToolUseFailure` for the same `(paneId, sessionId, agentId ?? "", toolName)` (and matching `toolInputHash` when present, ignoring distinct same-turn invocations) with `ts >= deliveredAt` arrives.
+     - **Deny** → `confirmed` when the pane leaves `blocked` and no matching `PostToolUse` (or indistinguishable `PostToolUseFailure`) arrives within the confirmation window; same-turn follow-up tool calls with a distinct session-salted `toolInputHash` are ignored.
+     - `contradicted` when the evidence says the other answer won: a deny followed by a matching `PostToolUse` (the denied tool succeeded), or a matching pre-write terminal-resolution signal observed before the write. The row then reads "The terminal answered first; Paseo's choice was not applied".
+     - Otherwise — including when a post-write matching or legacy unhashed `PostToolUseFailure` arrives after Deny (indistinguishable from a raced terminal Allow whose command failed, or from a CLI build emitting `PostToolUseFailure` on Deny) — after a bounded window (default 15 s), the state becomes `unconfirmed`: "Sent via hook; Claude did not confirm. Check the terminal".
    - Confirmation never sends anything to the terminal or the hook. It only updates the record. A missing or unreadable lifecycle event yields `unconfirmed`, never `confirmed` (AGENTS.md "A failed read is unknown").
 
 ---

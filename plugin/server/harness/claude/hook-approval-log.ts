@@ -139,7 +139,13 @@ export function logHookProcessInfoFailed(paneId: string, error: unknown): void {
 }
 
 export function findExternallyResolvedHookEntries(
-  waiting: ReadonlyArray<{ readonly requestId: string; readonly agentId: string; readonly toolName: string; readonly ts: number }>,
+  waiting: ReadonlyArray<{
+    readonly requestId: string;
+    readonly agentId: string;
+    readonly toolName: string;
+    readonly toolInputHash?: string;
+    readonly ts: number;
+  }>,
   events: readonly HookEventRecord[],
 ): Array<{ readonly requestId: string; readonly source: "PostToolUse" | "PostToolUseFailure" | "Stop" }> {
   const ordered = [...waiting].sort((a, b) => a.ts - b.ts);
@@ -153,7 +159,7 @@ export function findExternallyResolvedHookEntries(
         resolved.push({ requestId: entry.requestId, source: "Stop" });
         break;
       }
-      if (!consumedToolEventIdx.has(i) && isMatchingToolCompletionEvent(ev, entry.agentId, entry.toolName)) {
+      if (!consumedToolEventIdx.has(i) && isMatchingToolCompletionEvent(ev, entry.agentId, entry.toolName, entry.toolInputHash)) {
         consumedToolEventIdx.add(i);
         resolved.push({
           requestId: entry.requestId,

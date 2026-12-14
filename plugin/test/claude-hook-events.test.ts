@@ -30,6 +30,7 @@ import {
 import { parsePsTableOutput } from "../server/backend/ps-table-cache.js";
 import type { PaneProcessInfo } from "../server/backend/protocol.js";
 import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.js";
+import { computeHookToolInputHash } from "../server/harness/claude/hook-confirmation.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 import { TMUX_FIELD_SEP, type TmuxExecFn } from "../server/tmux/exec.js";
 import { TmuxHookShadowTracker } from "../server/tmux/hook-shadow.js";
@@ -1654,5 +1655,133 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
       withHooks.client.dispose();
       withoutHooks.client.dispose();
     }
+  });
+
+  it("emits session-salted toolInputHash matching TypeScript computeHookToolInputHash on PostToolUse/PostToolUseFailure without leaking tool_input (#387)", async () => {
+    const scriptPath = join(dir, HOOK_SCRIPT_NAME);
+    await writeFile(
+      scriptPath,
+      buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      { mode: 0o700 },
+    );
+    await chmod(scriptPath, 0o700);
+
+    const tmuxEvents = join(dir, "tmux-events");
+    const env = {
+      ...process.env,
+      TMUX_PANE: "%9",
+      PASEO_MUX_TMUX_EVENTS_DIR: tmuxEvents,
+      HERDR_ENV: "0",
+      HC_TERMINAL_ID: "",
+      REX_BLOCK: "",
+    };
+
+    const cases: Array<{ event: "PostToolUse" | "PostToolUseFailure"; toolName: string; toolInput: Record<string, unknown> }> = [
+      {
+        event: "PostToolUse",
+        toolName: "Bash",
+        toolInput: { description: "Run touch", command: "touch qa-hook-deny.txt", timeout: 5000 },
+      },
+      {
+        event: "PostToolUseFailure",
+        toolName: "Bash",
+        toolInput: { command: "ls '中文\n\t路径'", nested: { z: 1.0, a: [true, false, null, -0, 2.5] } },
+      },
+      {
+        event: "PostToolUseFailure",
+        toolName: "Edit",
+        toolInput: { file_path: "/tmp/demo.ts", old_string: "a", new_string: "b", replace_all: false },
+      },
+      {
+        event: "PostToolUse",
+        toolName: "Bash",
+        // Numeric-index keys and literal `__proto__` own property must sort identically to Python `sort_keys=True`.
+        toolInput: JSON.parse('{"10":"a","2":"b","!":"c","__proto__":{"k":1},"z":2}') as Record<string, unknown>,
+      },
+    ];
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      const res = await runHookScript(
+        scriptPath,
+        JSON.stringify({
+          hook_event_name: c.event,
+          session_id: SESSION_A,
+          tool_name: c.toolName,
+          tool_use_id: `toolu_hash_${i}`,
+          tool_input: c.toolInput,
+          error: "SECRET_ERROR_LEAK_GUARD",
+          tool_response: { stdout: "SECRET_OUTPUT_LEAK_GUARD" },
+        }),
+        env,
+      );
+      expect(res.code).toBe(0);
+      expect(res.stdout).toBe("");
+    }
+
+    const files = (await readdir(tmuxEvents)).sort();
+    expect(files).toHaveLength(cases.length);
+    for (const f of files) {
+      const raw = await readFile(join(tmuxEvents, f), "utf8");
+      expect(raw).not.toContain("qa-hook-deny.txt");
+      expect(raw).not.toContain("SECRET_ERROR_LEAK_GUARD");
+      expect(raw).not.toContain("SECRET_OUTPUT_LEAK_GUARD");
+      expect(raw).not.toContain("toolInput\":");
+    }
+
+    const parsed = await readValidatedHookEvents({
+      eventsDir: tmuxEvents,
+      filePrefix: "pane-9",
+      idField: "paneId",
+      expectedId: "%9",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      livePids: new Set([process.pid]),
+      isLocal: true,
+      readProcessStartTimeMs: async () => 1,
+      pruneStaleFiles: false,
+    });
+    expect(parsed).toHaveLength(cases.length);
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      const ev = parsed.find((e) => e.toolUseId === `toolu_hash_${i}`);
+      expect(ev?.toolInputHash).toBe(computeHookToolInputHash(SESSION_A, c.toolName, c.toolInput));
+      expect(ev?.toolInputHash).toMatch(/^[0-9a-f]{32}$/);
+    }
+
+    // Malformed toolInputHash values on disk must be ignored by readValidatedHookEvents.
+    const badPath = join(tmuxEvents, `pane-9-${Date.now()}-ev-${process.pid}-deadbeef.json`);
+    await writeFile(
+      badPath,
+      JSON.stringify({
+        v: 1,
+        paneId: "%9",
+        agent: "claude",
+        event: "PostToolUseFailure",
+        sessionId: SESSION_A,
+        ts: Date.now(),
+        pid: process.pid,
+        ancestors: [process.pid],
+        toolName: "Bash",
+        toolUseId: "toolu_bad_hash",
+        toolInputHash: "NOT-A-VALID-HEX-HASH",
+      }),
+      { mode: 0o600 },
+    );
+    const withBad = await readValidatedHookEvents({
+      eventsDir: tmuxEvents,
+      filePrefix: "pane-9",
+      idField: "paneId",
+      expectedId: "%9",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      livePids: new Set([process.pid]),
+      isLocal: true,
+      readProcessStartTimeMs: async () => 1,
+      pruneStaleFiles: false,
+    });
+    const badEv = withBad.find((e) => e.toolUseId === "toolu_bad_hash");
+    expect(badEv).toBeDefined();
+    expect(badEv?.toolInputHash).toBeUndefined();
   });
 });
