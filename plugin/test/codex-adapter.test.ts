@@ -272,21 +272,25 @@ describe("codexAdapter", () => {
       description: "Verify deployment readiness",
       argumentHint: "<env>",
       kind: "command",
+      effect: "turn",
     });
     expect(commands).toContainEqual({
       name: "triage",
       description: "Triage failing CI runs",
       kind: "skill",
+      effect: "turn",
     });
     expect(commands).toContainEqual({
       name: "shared",
       description: "Project-level shared skill",
       kind: "skill",
+      effect: "turn",
     });
     expect(commands).toContainEqual({
       name: "repo-check",
       description: "Run repository sanity checks",
       kind: "skill",
+      effect: "turn",
     });
     expect(commands.some((cmd) => cmd.name === "evil-link" || cmd.name === "evil-skill")).toBe(false);
   });

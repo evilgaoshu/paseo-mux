@@ -239,7 +239,7 @@ describe("kit/markdown-commands", () => {
 
       expect(commands).toEqual([
         { name: "builtin", description: "Core", kind: "command" },
-        { name: "build", description: "Root B build", kind: "command" },
+        { name: "build", description: "Root B build", kind: "command", effect: "turn" },
       ]);
     });
   });

@@ -169,12 +169,17 @@ export interface QuotaCacheCapability {
   read(host?: HarnessHostContext, nowMs?: number): Promise<QuotaSnapshot | null>;
 }
 
+export type SlashCommandEffect = "turn" | "local" | "panel" | "session" | "unknown";
+export type TerminalOverlayState = "closed" | "open" | "unknown";
+
 export interface HarnessCommand {
   /** Command name without leading `/`, e.g. `"compact"` or `"plan"`. */
   name: string;
   description: string;
   argumentHint?: string;
   kind?: "command" | "skill";
+  /** Behavioral effect class for this slash command. */
+  effect?: SlashCommandEffect;
 }
 
 /**
@@ -640,6 +645,20 @@ export interface HarnessAdapter {
   readonly catalogRefresh?: "background" | "on_demand";
   /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */
   listCommands?(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
+  /** Optional: classify a user-typed slash command into its behavioral effect, or `null` for non-slash input. */
+  classifySlashInput?(
+    text: string,
+    ctx?: { discoveredCommands?: readonly HarnessCommand[] },
+  ): SlashCommandEffect | null;
+  /** Optional: inspect whether an interactive terminal panel/overlay is currently open in the pane. */
+  inspectTerminalOverlay?(
+    target: { paneId: string; terminalId: string; pid?: number },
+    ctx: {
+      request: BackendRequestFn;
+      signal: AbortSignal;
+      capabilities?: (paneId?: string) => BackendCapabilities;
+    },
+  ): Promise<TerminalOverlayState>;
   /** Optional: local quota cache path and safe passive reader owned by this harness. */
   readonly quotaCache?: QuotaCacheCapability;
   /** Optional: passive subscription quota windows (5h / weekly) surfaced inside Paseo's Context Window (`session.metrics`). */

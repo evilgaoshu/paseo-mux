@@ -49,16 +49,16 @@ export function dedupKey(clientMessageId: string | undefined | null): string | n
 
 /**
  * Cache every settled delivery outcome where bytes may have reached the terminal (`turn`, `steer`,
- * and `failed` with `written_not_submitted` or `delivery_uncertain`). `{ type: "completed" }` is
- * never emitted or cached directly; it is only synthesized on replay when a cached `turn`/`steer`
- * refers to a turn that has already ended `completed` (any other end replays `delivery_uncertain`).
+ * `completed`, and `failed` with `written_not_submitted` or `delivery_uncertain`). `{ type: "completed" }`
+ * is cached directly for immediate local/session slash commands and also synthesized on replay when a
+ * cached `turn`/`steer` refers to a turn that has already ended `completed` (any other end replays `delivery_uncertain`).
  *
  * Intentionally do NOT cache `failed` with `code: "not_written"`: nothing was written, so legitimate
  * daemon retries using the same `clientMessageId` (e.g. `steer` → `auto` fallback or queued `handBack`
  * retries after transient `busy`/`blocked`) must be allowed to proceed.
  */
 function shouldCachePromptResult(result: PromptResult): boolean {
-  if (result.type === "turn" || result.type === "steer") return true;
+  if (result.type === "turn" || result.type === "steer" || result.type === "completed") return true;
   return result.type === "failed" &&
     (result.error.code === "written_not_submitted" || result.error.code === "delivery_uncertain");
 }

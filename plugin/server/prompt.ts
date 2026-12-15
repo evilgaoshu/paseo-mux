@@ -27,6 +27,13 @@ import {
 import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
+import {
+  classifySessionSlashInput,
+  deliverLocalSlashCommand,
+  deliverSessionSlashCommand,
+  terminalOverlayBlockMessage,
+  type ClassifiedSlashInput,
+} from "./slash-commands.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability, type DeliveryOutcome } from "./observability.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -214,7 +221,7 @@ export class PromptController {
           ...(backendErrorCode ? { backendErrorCode } : {}),
           ...(pastedCount !== undefined && pastedCount > 0 ? { pastedCount } : {}),
         });
-      } else if (result.type === "turn" || result.type === "steer") {
+      } else if (result.type === "turn" || result.type === "steer" || result.type === "completed") {
         observability.recordDelivery("accepted");
         log.info("delivery_accepted", {
           paneId,
@@ -306,6 +313,8 @@ export class PromptController {
         "not_written", "session_readonly");
     }
     if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled", "not_written", "session_disconnected");
+    const overlayMsg = terminalOverlayBlockMessage(state.terminalOverlay);
+    if (overlayMsg) return fail(overlayMsg, "not_written", "terminal_overlay_open");
     if (prompt.delivery !== "auto" && prompt.delivery !== "steer") {
       return fail("Only auto and steer delivery prompts are supported", "not_written", "unsupported_delivery");
     }
@@ -371,10 +380,39 @@ export class PromptController {
     if (hasAttachments && isRemoteTarget([state.binding.terminalId, state.paneId])) {
       return fail("Local image and file attachments cannot be sent to a remote terminal pane", "not_written", "remote_attachments_unsupported");
     }
+    const slash = classifySessionSlashInput(session, rawText);
+    if (slash?.effect === "panel") {
+      return fail(
+        `${slash.commandLabel} opens an interactive panel in the terminal. Use Open in terminal to run it.`,
+        "not_written",
+        "slash_panel_refused",
+      );
+    }
+    if (isSteer && slash?.effect === "local") {
+      return fail(
+        `${slash.commandLabel} runs locally in the terminal and can only be sent when the agent is idle.`,
+        "not_written",
+        "slash_local_steer_refused",
+      );
+    }
+    if (isSteer && slash?.effect === "session") {
+      return fail(
+        `${slash.commandLabel} switches the terminal session and can only be sent when the agent is idle.`,
+        "not_written",
+        "slash_session_steer_refused",
+      );
+    }
+    if (hasAttachments && (slash?.effect === "local" || slash?.effect === "session")) {
+      return fail(
+        "Slash commands cannot be sent with attachments.",
+        "not_written",
+        "slash_attachments_refused",
+      );
+    }
     const steerTurnId = isSteer ? state.tracker.activeTurn : null;
     // Only track `this.inFlight` once entering the `state.admitting = true` critical section so
     // fast-fail rejections and duplicate dedup hits never clobber an active admission's `inFlight`.
-    const run = this.admitAndDeliver(prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments }, fail, progress);
+    const run = this.admitAndDeliver(prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, slash }, fail, progress);
     this.inFlight = run;
     try {
       await run;
@@ -392,13 +430,14 @@ export class PromptController {
       uploadedPaths: string[];
       rawText: string;
       hasAttachments: boolean;
+      slash: ClassifiedSlashInput | null;
     },
     fail: (message: string, code?: PromptErrorCode, reason?: string, backendErrorCode?: string) => void,
     progress: DeliveryProgress,
   ): Promise<void> {
     const session = this.session;
     const state = session.state;
-    const { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments } = parsed;
+    const { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, slash } = parsed;
     // This reservation is synchronous: no second request can pass while preflight awaits I/O.
     state.admitting = true;
     const generation = state.generation;
@@ -418,6 +457,8 @@ export class PromptController {
         if (!session.isAborted) fail("The conversation changed before delivery; input was not sent", "not_written", "conversation_changed");
         return;
       }
+      const liveOverlayMsg = terminalOverlayBlockMessage(state.terminalOverlay);
+      if (liveOverlayMsg) return fail(liveOverlayMsg, "not_written", "terminal_overlay_open");
       const snapshot = state.snapshot;
       // An unreadable transcript cannot confirm delivery or turn state; say why instead of "unknown turn".
       if (session.adapter.turnEvidence === "transcript" && snapshot?.unreadable) {
@@ -580,6 +621,22 @@ export class PromptController {
         request: session.deps.request,
       };
       const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
+      if (!isSteer && slash?.effect === "local") {
+        await deliverLocalSlashCommand({
+          session, generation, clientMessageId: prompt.clientMessageId, commandLabel: slash.commandLabel,
+          activeAgent, target, text: fallbackText, ctx, progress, fail,
+          emitResult: (id, res, meta) => this.emitResult(id, res, meta),
+        });
+        return;
+      }
+      if (!isSteer && slash?.effect === "session") {
+        await deliverSessionSlashCommand({
+          session, generation, clientMessageId: prompt.clientMessageId, commandLabel: slash.commandLabel,
+          occupantPid: occupant.pid, target, rawText, text: fallbackText, ctx, progress, fail,
+          emitResult: (id, res, meta) => this.emitResult(id, res, meta),
+        });
+        return;
+      }
       // Run the pre-send input check BEFORE reserving a turn or setting `deliveryStarted`:
       // nothing has been written yet, so a freeze, throw, or rejection here is strictly `not_written`
       // and must never be cached as `delivery_uncertain`.
@@ -607,6 +664,9 @@ export class PromptController {
           previousUserIds: baselineUserIds,
           baselineChainHead: snapshot?.chainHead ?? null,
           baselineTurnState: snapshot?.turnState ?? null,
+          ...(slash?.effect === "unknown"
+            ? { softSlashCommand: { commandLabel: slash.commandLabel, startedAtMs: session.now() } }
+            : {}),
         };
         state.turnBaselineEndId = snapshot?.lastTurnEndId ?? null;
         // No turn is active here (checked above): a `working` flag left by an earlier uncertain or cancelled delivery is stale.
@@ -668,18 +728,20 @@ export class PromptController {
           return;
         }
         if (outcome.type === "accepted") {
-          state.pendingSteers.push({
-            id: prompt.clientMessageId.trim() || randomUUID(),
-            clientMessageId: prompt.clientMessageId,
-            text: deliveredLabel,
-            pastedImages,
-            previousUserIds: baselineUserIds,
-            queuedAt: new Date(session.now()).toISOString(),
-            idleSince: null,
-            ...(steerTurnId ? { queuedTurnId: steerTurnId } : {}),
-          });
-          if (state.pendingSteers.length > 16) state.pendingSteers.splice(0, state.pendingSteers.length - 16);
-          session.publishPendingSteers();
+          if (slash?.effect !== "unknown") {
+            state.pendingSteers.push({
+              id: prompt.clientMessageId.trim() || randomUUID(),
+              clientMessageId: prompt.clientMessageId,
+              text: deliveredLabel,
+              pastedImages,
+              previousUserIds: baselineUserIds,
+              queuedAt: new Date(session.now()).toISOString(),
+              idleSince: null,
+              ...(steerTurnId ? { queuedTurnId: steerTurnId } : {}),
+            });
+            if (state.pendingSteers.length > 16) state.pendingSteers.splice(0, state.pendingSteers.length - 16);
+            session.publishPendingSteers();
+          }
           this.emitResult(prompt.clientMessageId, { type: "steer", turnId: steerTurnId! }, { delivery: "steer", pastedCount });
           void session.live.reconcile();
         } else if (outcome.type === "uncertain") {

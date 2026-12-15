@@ -1,6 +1,14 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
+import type { ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import type { HarnessAdapter, HarnessHostContext, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
+import type {
+  HarnessAdapter,
+  HarnessCommand,
+  HarnessHostContext,
+  TerminalOverlayState,
+  TranscriptReader,
+  TranscriptSnapshot,
+} from "./harness/types.js";
 import type { AgentInfo, AgentStatus, PaneProcessInfo } from "./backend/protocol.js";
 import type { BackendSubscription, SubscriptionDescriptor } from "./backend/types.js";
 import type { Binding } from "./binding.js";
@@ -82,6 +90,12 @@ export interface SessionDeps {
   now?: () => number;
   /** Optional daemon host paths/env forwarded to local adapter helpers (defaults to `os.homedir()` / `process.env`). */
   host?: HarnessHostContext;
+  /** Tests: override idle settle delay for unknown slash commands before treating them as local (default 1500ms). */
+  softSlashSettleMs?: number;
+  /** Tests: override timeout when waiting for a session-switching slash command to confirm ref change (default 2500ms). */
+  sessionSwitchTimeoutMs?: number;
+  /** Tests: override live local process identity reader (default `processInstanceId`). */
+  readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
 }
 
 /**
@@ -99,6 +113,8 @@ export interface PendingPrompt extends SubmittedPrompt {
   baselineChainHead?: string | null;
   /** Transcript turn state observed when the prompt was reserved (guards `checkEarlyAbort`). */
   baselineTurnState?: TranscriptSnapshot["turnState"] | null;
+  /** Set for unknown slash commands started as a normal send so they can settle silently as local if no turn starts. */
+  softSlashCommand?: { readonly commandLabel: string; readonly startedAtMs: number };
 }
 
 /** An accepted prompt whose turn settled before its transcript user row was correlated. */
@@ -161,6 +177,12 @@ export interface SessionState {
    * and is cleared immediately on any `working`/`blocked` status, new delivery, or transcript head change.
    */
   settledWorkingHead: string | null;
+  /** Raw slash commands discovered for this session via `adapter.listCommands` (used for slash classification). */
+  discoveredCommands: readonly HarnessCommand[];
+  /** Non-blocking interactive terminal panel/overlay state (separate from TurnTracker). */
+  terminalOverlay: TerminalOverlayState;
+  /** True while an in-place session-switch slash command is polling for a new session ref (defers reconcile). */
+  switchingSession?: boolean;
   tracker: TurnTracker;
 }
 

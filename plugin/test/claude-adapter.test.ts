@@ -406,21 +406,25 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
       description: "Stage and draft a conventional commit",
       argumentHint: "[scope]",
       kind: "command",
+      effect: "turn",
     });
     expect(byName.get("bug-triage")).toEqual({
       name: "bug-triage",
       description: "Triage incoming issues",
       kind: "skill",
+      effect: "turn",
     });
     expect(byName.get("ship")).toEqual({
       name: "ship",
       description: "Ship release",
       kind: "command",
+      effect: "turn",
     });
     expect(byName.get("deploy-check")).toEqual({
       name: "deploy-check",
       description: "Verify production deployment readiness",
       kind: "skill",
+      effect: "turn",
     });
     expect(byName.has("evil")).toBe(false);
     expect(byName.has("evil-skill")).toBe(false);

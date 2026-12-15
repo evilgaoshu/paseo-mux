@@ -1,17 +1,19 @@
 import { join } from "node:path";
-import { PaneProcessInfoResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
+import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
+import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import { createProcessMatcher } from "../kit/process-match.js";
-import type { HarnessAdapter, PaneObservation } from "../types.js";
+import type { HarnessAdapter, PaneObservation, TerminalOverlayState } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { awaitPiLaunchedInput } from "./launch-input.js";
-import { listPiCommands } from "./commands.js";
+import { classifyPiSlashInput, listPiCommands } from "./commands.js";
 import { piCatalogCacheKey, piLaunchArgs, readPiCatalog } from "./models.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
-import { defaultSocketBases, discoverPiSessionRef, inspectPiInput, procEnvironSocketBases } from "./input.js";
+import { defaultSocketBases, discoverPiSessionRef, inspectPiInput, probePiCompanion, procEnvironSocketBases } from "./input.js";
 import {
   checkPiResetInput,
   configurePiPane,
+  detectPiScreenDraft,
   inspectPiPaneInput,
   interruptPi,
   isPiOccupantInputModeCompatible,
@@ -185,6 +187,32 @@ export const piAdapter: PiAdapter = {
   readConfig: readPiPaneConfig,
   configure: configurePiPane,
   listCommands: listPiCommands,
+  classifySlashInput: classifyPiSlashInput,
+  async inspectTerminalOverlay(target, ctx): Promise<TerminalOverlayState> {
+    if (ctx.signal.aborted) return "unknown";
+    const isRemote = [target.terminalId, target.paneId].some((id) => remoteHostOf(id) !== null);
+    if (!isRemote && typeof target.pid === "number" && Number.isSafeInteger(target.pid) && target.pid > 0) {
+      const probe = await probePiCompanion(target.pid, null, ctx.signal);
+      if (ctx.signal.aborted) return "unknown";
+      if (probe.reachable && typeof probe.dialogActive === "boolean") {
+        return probe.dialogActive ? "open" : "closed";
+      }
+    }
+    try {
+      const raw = await ctx.request(
+        "pane.read",
+        { pane_id: target.paneId, source: "visible", lines: 25, strip_ansi: true },
+        { signal: ctx.signal },
+      );
+      if (ctx.signal.aborted) return "unknown";
+      const parsed = PaneReadResultSchema.safeParse(raw);
+      if (!parsed.success) return "unknown";
+      const screenState = detectPiScreenDraft(parsed.data.read.text);
+      return screenState === "empty" || screenState === "draft" ? "closed" : "unknown";
+    } catch {
+      return "unknown";
+    }
+  },
   resumeArgs,
   inputReachable: piInputMode,
   isOccupantInputModeCompatible: isPiOccupantInputModeCompatible,

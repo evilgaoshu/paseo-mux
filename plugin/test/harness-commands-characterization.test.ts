@@ -61,17 +61,18 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       const commands = await listClaudeCommands({ cwd, home: root, env: { CLAUDE_CONFIG_DIR: cfg } });
       // Built-in `plan` was overwritten in-place by case-insensitive `PLAN`.
       expect(commands.filter((c) => c.name.toLowerCase() === "plan")).toEqual([
-        { name: "PLAN", description: "Custom plan skill", kind: "skill" },
+        { name: "PLAN", description: "Custom plan skill", kind: "skill", effect: "turn" },
       ]);
       // User skill overwrote user command.
       expect(byNameMap(commands).get("shared")).toEqual({
         name: "shared",
         description: "User skill",
         kind: "skill",
+        effect: "turn",
       });
       // Project skill overwrote project command (case-insensitive).
       expect(commands.filter((c) => c.name.toLowerCase() === "proj-wins")).toEqual([
-        { name: "PROJ-WINS", description: "Project skill", kind: "skill" },
+        { name: "PROJ-WINS", description: "Project skill", kind: "skill", effect: "turn" },
       ]);
       // Built-in order preserved when overwritten in-place.
       const planIdx = commands.findIndex((c) => c.name === "PLAN");
@@ -116,21 +117,23 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
         CODEX_BUILTIN_COMMANDS.find((c) => c.name === "plan"),
       ]);
       expect(commands.filter((c) => c.name.toLowerCase() === "both")).toEqual([
-        { name: "both", description: "Prompt wins over user skill", kind: "command" },
+        { name: "both", description: "Prompt wins over user skill", kind: "command", effect: "turn" },
       ]);
       expect(map.get("PROJ-OVER-PROMPT")).toEqual({
         name: "PROJ-OVER-PROMPT",
         description: "Project skill beats user prompt",
         kind: "skill",
+        effect: "turn",
       });
       expect(map.get("proj-over-skill")).toEqual({
         name: "proj-over-skill",
         description: "Project skill beats user skill",
         kind: "skill",
+        effect: "turn",
       });
       // Sorted dirs: b-dup runs after a-dup and overwrites because overwrite=!builtin.
       expect(commands.filter((c) => c.name.toLowerCase() === "dup")).toEqual([
-        { name: "DUP", description: "Second project dup", kind: "skill" },
+        { name: "DUP", description: "Second project dup", kind: "skill", effect: "turn" },
       ]);
     });
 
@@ -199,9 +202,9 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       const commands = await listPiCommands({ cwd, host: { home: root, env: { PI_CODING_AGENT_DIR: agentDir } } });
       const map = byNameMap(commands);
 
-      expect(map.get("compact")).toEqual({ name: "compact", description: "Custom compact", kind: "command" });
-      expect(map.get("Compact")).toEqual({ name: "Compact", description: "Uppercase Compact", kind: "command" });
-      expect(map.get("shared")).toEqual({ name: "shared", description: "Project skill", kind: "skill" });
+      expect(map.get("compact")).toEqual({ name: "compact", description: "Custom compact", kind: "command", effect: "turn" });
+      expect(map.get("Compact")).toEqual({ name: "Compact", description: "Uppercase Compact", kind: "command", effect: "turn" });
+      expect(map.get("shared")).toEqual({ name: "shared", description: "Project skill", kind: "skill", effect: "turn" });
       expect(commands.findIndex((c) => c.name === "compact")).toBe(
         PI_BUILTIN_COMMANDS.findIndex((c) => c.name === "compact"),
       );

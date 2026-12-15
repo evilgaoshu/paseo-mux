@@ -27,6 +27,7 @@ import {
 } from "./live-session-correlation.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
+import { checkSoftSlashSettle, clearSoftSlashTimer, reconcileTerminalOverlay } from "./slash-commands.js";
 
 export { PENDING_STEER_IDLE_EXPIRE_MS, UNCORRELATED_PROMPT_IDLE_EXPIRE_MS };
 
@@ -85,6 +86,7 @@ export class LiveSession {
       this.scheduleConnectivityNotice();
     } else if (state === "completed" || state === "failed" || state === "canceled") {
       this.screenTurn = turnId;
+      clearSoftSlashTimer(this.session);
       if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
       dropUnmatchedSlashSteers(this.session, turnId);
       this.reconcileQueuedPromptExpiry();
@@ -194,9 +196,15 @@ export class LiveSession {
     this.lastTranscriptReadFailed = false;
     this.unknownNoticeReason = null;
     clearTimeout(this.earlyAbortTimer);
+    clearSoftSlashTimer(this.session);
     this.forks.stop();
   }
   paneChanged(): void { if (this.running) this.subscribePane(); }
+  onReaderReplaced(): void {
+    this.readerUnsubscribe?.();
+    this.readerUnsubscribe = this.running ? (this.session.state.reader?.subscribe(() => { this.notify(); }) ?? null) : null;
+    this.lastTelemetrySnapshot = null;
+  }
 
   private subscribePane(): void {
     const session = this.session;
@@ -314,6 +322,7 @@ export class LiveSession {
     this.queue = next.then(() => undefined, () => undefined);
     return next;
   }
+  drain(): Promise<void> { return this.serialize(async () => {}); }
   readTranscript(): Promise<void> { return this.serialize(() => this.doReadTranscript()); }
 
   /** Immediately reconcile tracker state when a prompt gate sees live backend `working` with no active turn. */
@@ -480,7 +489,7 @@ export class LiveSession {
     const next = this.serialize(async () => {
       this.queuedReconcile = null;
       const session = this.session;
-      if (session.isAborted || session.state.outcome !== "active") return;
+      if (session.isAborted || session.state.outcome !== "active" || session.state.switchingSession) return;
       const generation = session.state.generation;
       const wasConnected = session.state.connected;
       try {
@@ -498,6 +507,8 @@ export class LiveSession {
         await this.attachDeferredReader(generation);
         if (!session.current(generation) || state.outcome !== "active") return;
         await this.doReadTranscript();
+        if (!session.current(generation) || state.outcome !== "active") return;
+        const overlayChecked = await checkSoftSlashSettle(session, agent, generation);
         if (!session.current(generation) || state.outcome !== "active") return;
         // Transcript-mode idle-settle safety valve: if the backend is idle/done after observed work (or completion_seq
         // advanced) and the transcript ended on a tool/GENERIC entry without a fresh lastTurnEndId, settle cleanly
@@ -538,6 +549,8 @@ export class LiveSession {
         if (this.statusEvidence) this.armDeadline();
         else this.checkEarlyAbort(generation);
         this.updateUnknownNotice(this.evaluateVerdict(agent.agent_status));
+        if (!overlayChecked) await reconcileTerminalOverlay(session, agent, generation);
+        if (!session.current(generation) || state.outcome !== "active") return;
         await session.completeInitialValidation(generation);
       } catch (error) {
         if (session.current(generation) && session.state.outcome === "active") {

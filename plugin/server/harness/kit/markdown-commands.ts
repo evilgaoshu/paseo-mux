@@ -428,6 +428,7 @@ function buildCommandEntry(
     description,
     ...(argumentHint ? { argumentHint } : {}),
     kind: root.kind,
+    effect: "turn",
   };
 }
 

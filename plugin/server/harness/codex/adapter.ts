@@ -11,7 +11,7 @@ import { readCodexLatestQuota } from "./quota.js";
 import { codexCatalogCacheKey, codexLaunchArgs, readCodexCatalog } from "./models.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
-import { listCodexCommands } from "./commands.js";
+import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
 import {
   codexSessionRoots,
   findCodexRolloutFile,
@@ -152,6 +152,7 @@ export const codexAdapter: CodexAdapter = {
   cliVersion: { command: "codex", args: ["--version"], verifiedBaseline: "0.172.0" },
   resumeArgs,
   listCommands: listCodexCommands,
+  classifySlashInput: classifyCodexSlashInput,
   readQuota: ({ snapshot, host }) => snapshot?.quota ?? readCodexLatestQuota(host),
   sessionRoots: (ctx) => codexSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveCodexSessionFile(ref, ctx),

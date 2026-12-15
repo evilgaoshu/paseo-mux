@@ -7,6 +7,7 @@ import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
 import type { PendingSteer } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
+import { reconcileTerminalOverlay } from "./slash-commands.js";
 import {
   correlateSubmittedQueue,
   findSubmittedRow,
@@ -415,6 +416,14 @@ export async function executeLiveResync(session: MuxHarnessSession, hooks: Resyn
   if (session.isAborted || state.outcome !== "active") {
     return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
   }
+  if (state.switchingSession) {
+    return {
+      status: "unknown",
+      reason: "session_switching",
+      hasPendingApproval: session.approvals.currentPendingDecision() !== null,
+      activeTurn: state.tracker.activeTurn,
+    };
+  }
   const generation = state.generation;
   const wasConnected = state.connected;
   hooks.clearHeuristics();
@@ -487,6 +496,12 @@ export async function executeLiveResync(session: MuxHarnessSession, hooks: Resyn
     state.tracker.setEvidenceMode(session.adapter.turnEvidence);
   }
   hooks.restoreConnected(wasConnected);
+  if (agent.agent_status !== "blocked") {
+    await reconcileTerminalOverlay(session, agent, generation);
+    if (!session.current(generation) || state.outcome !== "active") {
+      return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
+    }
+  }
   const verdict = hooks.evaluateVerdict(agent.agent_status);
   hooks.updateUnknownNotice(verdict);
   return {
