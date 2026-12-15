@@ -229,6 +229,7 @@ export class TmuxClient implements PaneBackend {
       ansiScreenRead: true,
       nativeInterrupt: false,
       liveSessionRef: false,
+      requireRecognisedInputBox: false,
     };
   }
 

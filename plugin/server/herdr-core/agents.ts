@@ -813,6 +813,7 @@ export class HerdrCoreAgents {
       agent: {
         ...agent,
         agent_status: "working",
+        status_changed_ms: this.config.now(),
         state_change_seq: Math.max(agent.state_change_seq + 1, turn),
         revision: this.addresses.nextRevision(addr),
       },

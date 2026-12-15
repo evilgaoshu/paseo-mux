@@ -60,6 +60,8 @@ export const LEGACY_HOOKS_ENTRY = "paseo-mux-tmux";
 export const USAGE_GUARD_DISABLE_RPC_NAME = "mux.usage-guard.disable";
 /** RPC name for inspecting, installing, and removing optional session hooks (`mux.hooks`). */
 export const SESSION_HOOKS_RPC_NAME = "mux.hooks";
+/** RPC name for resynchronizing a connected chat's live turn and error status (`mux.chat.resync`). */
+export const CHAT_RESYNC_RPC_NAME = "mux.chat.resync";
 /** Filename prefix for backups created before updating Paseo's `config.json`. */
 export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
 /** Host-scoped settings id registered with Paseo (`settings.mux-connection.*`). Changing it orphans saved user settings. */

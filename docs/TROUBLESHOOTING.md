@@ -20,16 +20,19 @@ See the table in [USAGE.md](USAGE.md#read-only-chats). In short: open the agent 
 
 ## Reconnect failed
 
-When a Mux chat enters an error or closed-with-error state, the composer shows a **Reconnect** pill (auto-retrying once silently). Tapping **Reconnect** shows the reason in a toast and pill tooltip if it fails:
+When a Mux chat enters an error or closed-with-error state, the composer shows a **Reconnect** pill (auto-retrying once silently). If the daemon still holds an active session for that chat (for example after a failed or stuck turn), the pill switches to **Sync status** to re-read live backend and transcript state without reloading the chat, while **Reconnect** remains for disconnected chats. Tapping **Reconnect** or **Sync status** shows the reason in a toast and pill tooltip if it fails:
 
 | Message | Fix |
 |---|---|
-| `Reconnect failed: chat is already connected` | The daemon already has an active session for this chat; refresh or reopen the chat if the UI hasn't updated yet. |
+| `Reconnect failed: chat is already connected` | Older daemon without `mux.chat.resync`: the daemon already has an active session for this chat; refresh or reopen the chat if the UI hasn't updated yet. |
 | `Reconnect failed: reconnect is already in progress` / `reconnect was just attempted; try again in a moment` | Wait a moment for the in-flight reload or cooldown to finish, then tap again if still disconnected. |
 | `Reconnect failed: terminal backend is unavailable` | Start or restore the configured backend ([above](#no-terminal-backend-is-reachable)). |
 | `Reconnect failed: pane or agent is no longer available` | The bound pane exited or was replaced, or the chat is archived; open the running agent again from the Mux screen. |
 | `Reconnect failed: failed to reload the chat` | Reload the chat or open it again from the Mux screen. |
 | `Reconnect failed: Mux plugin is stopping` | Wait for the plugin reload/restart to finish, then try again. |
+| `Sync status failed: turn state is still unknown; check the terminal.` | Live backend or transcript inspection could not confirm whether the agent is idle or working; inspect the terminal, then tap **Sync status** again. |
+| `Sync status failed: chat is read-only.` | The session is frozen and read-only ([above](#a-chat-went-read-only)); open the running agent again from the Mux screen. |
+| `Sync status failed: Mux plugin is stopping.` | Wait for the plugin reload/restart to finish, then try again. |
 
 ## Messages from Paseo are refused
 

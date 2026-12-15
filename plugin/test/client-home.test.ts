@@ -426,9 +426,13 @@ const mockAgentReload = vi.fn(async (_agentId: string) => ({}));
 const mockProvidersListModels = vi.fn(async (_provider: string) => ({ models: [{ id: "native-default" }] }));
 const mockProvidersRefresh = vi.fn(async (_opts: unknown) => ({}));
 const mockReconnectRpc = vi.fn(async (_input: unknown): Promise<unknown> => ({ reconnected: [], skipped: [] }));
+const mockResyncRpc = vi.fn(
+  async (_input: unknown): Promise<unknown> => ({ synced: true, status: "idle", reason: "idle", errorCleared: true }),
+);
 const mockToastError = vi.fn();
 const mockToastShow = vi.fn();
 let mockRpcSupported = true;
+let mockResyncRpcSupported = true;
 let mockToastSupported = true;
 let mockPaseoInstance: Record<string, unknown>;
 
@@ -551,6 +555,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useRpc: (contract?: { name?: string }) => {
     if (contract?.name === "mux.overview") return mockOverviewRpc;
     if (contract?.name === "mux.folders.suggest") return mockFoldersSuggestRpc;
+    if (contract?.name === "mux.chat.resync") return mockRpcSupported && mockResyncRpcSupported ? mockResyncRpc : undefined;
     return mockRpcSupported ? mockReconnectRpc : undefined;
   },
 }));
@@ -626,9 +631,12 @@ describe("Declarative Mux composer pills", () => {
     mockProvidersRefresh.mockClear();
     mockReconnectRpc.mockReset();
     mockReconnectRpc.mockResolvedValue({ reconnected: [], skipped: [] });
+    mockResyncRpc.mockReset();
+    mockResyncRpc.mockResolvedValue({ synced: true, status: "idle", reason: "idle", errorCleared: true });
     mockToastError.mockClear();
     mockToastShow.mockClear();
     mockRpcSupported = true;
+    mockResyncRpcSupported = true;
     mockToastSupported = true;
     mockPaseoInstance = makeMockPaseo();
   });
@@ -913,6 +921,8 @@ describe("Declarative Mux composer pills", () => {
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
+      // Simulate an older daemon without `mux.chat.resync` so manual `already_connected` exercises legacy copy.
+      mockResyncRpcSupported = false;
       // Auto-reconnect rejection MUST NOT show a toast!
       mockReconnectRpc
         .mockRejectedValueOnce(new Error("auto failure"))
@@ -1165,5 +1175,138 @@ describe("Declarative Mux composer pills", () => {
     await flushMicrotasks();
     expect(mockReconnectRpc).toHaveBeenCalledTimes(4);
     expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "rec-bg" });
+  });
+
+  it("switches MuxReconnectPill to Sync status on already_connected, invokes mux.chat.resync, and handles unknown/readonly/stopped/disconnected/rejection", async () => {
+    const { MuxReconnectPill } = await loadHomeModule();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // 1. Auto-check returning already_connected silently switches pill to "Sync status" (no error toast).
+      mockReconnectRpc.mockResolvedValueOnce({
+        reconnected: [],
+        skipped: ["sync-a"],
+        skipReasons: { "sync-a": "already_connected" },
+      });
+      mockAgentSnapshots.set("sync-a", { id: "sync-a", provider: "mux-claude", workspaceId: "ws-1", status: "error" });
+      mockFullAgents.set("sync-a", { id: "sync-a", provider: "mux-claude", workspaceId: "ws-1", status: "error", lastError: null });
+
+      const root = createInstance(MuxReconnectPill, makePillProps({ agentId: "sync-a" }));
+      renderInstance(root);
+      await flushMicrotasks();
+      expect(mockToastError).not.toHaveBeenCalled();
+
+      const syncPill = renderInstance(root) as ElementNode;
+      expect(syncPill.props).toMatchObject({
+        icon: "RefreshCw",
+        label: "Sync status",
+        title: "Sync chat status with the terminal",
+        disabled: false,
+      });
+
+      // Tapping Sync status shows "Syncing…" (disabled) while in-flight, then settles to idle on `{ synced: true, status: "idle" }`.
+      let resolveResync!: (value: unknown) => void;
+      mockResyncRpc.mockImplementationOnce(
+        () => new Promise((resolve) => { resolveResync = resolve; }),
+      );
+      (syncPill.props!.onPress as () => void)();
+      expect(mockResyncRpc).toHaveBeenCalledExactlyOnceWith({ agentId: "sync-a" });
+      const syncingPill = renderInstance(root) as ElementNode;
+      expect(syncingPill.props).toMatchObject({
+        label: "Syncing…",
+        title: "Syncing chat status with the terminal…",
+        disabled: true,
+      });
+      resolveResync({ synced: true, status: "idle", reason: "idle", errorCleared: true });
+      await flushMicrotasks();
+      expect(mockToastError).not.toHaveBeenCalled();
+      const settledPill = renderInstance(root) as ElementNode;
+      expect(settledPill.props).toMatchObject({
+        label: "Sync status",
+        title: "Sync chat status with the terminal",
+        disabled: false,
+      });
+
+      // 2. Resync returning "unknown" keeps "Sync status" label with retry title and shows error toast.
+      mockResyncRpc.mockResolvedValueOnce({ synced: true, status: "unknown", reason: "status_unknown", errorCleared: false });
+      (settledPill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      const unknownPill = renderInstance(root) as ElementNode;
+      expect(unknownPill.props).toMatchObject({
+        label: "Sync status",
+        title: "Turn state is still unknown; check the terminal, then tap Sync status to retry.",
+        disabled: false,
+      });
+      expect(mockToastError).toHaveBeenLastCalledWith(
+        "Sync status failed: turn state is still unknown; check the terminal.",
+      );
+
+      // 3. Resync returning "readonly", "stopped", and rejection report clear error toasts.
+      mockResyncRpc.mockResolvedValueOnce({ synced: false, status: "readonly", reason: "session_readonly" });
+      (unknownPill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(mockToastError).toHaveBeenLastCalledWith("Sync status failed: chat is read-only.");
+
+      mockResyncRpc.mockResolvedValueOnce({ synced: false, status: "stopped", reason: "stopped" });
+      ((renderInstance(root) as ElementNode).props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(mockToastError).toHaveBeenLastCalledWith("Sync status failed: Mux plugin is stopping.");
+
+      mockResyncRpc.mockRejectedValueOnce(new Error("rpc unavailable"));
+      ((renderInstance(root) as ElementNode).props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(mockToastError).toHaveBeenLastCalledWith("Sync status failed: rpc unavailable");
+
+      // 4. Resync returning "disconnected" falls back to Reconnect once without infinite ping-pong.
+      mockResyncRpc.mockResolvedValueOnce({ synced: false, status: "disconnected", reason: "not_connected" });
+      mockReconnectRpc.mockResolvedValueOnce({ reconnected: ["sync-a"], skipped: [] });
+      ((renderInstance(root) as ElementNode).props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "sync-a", force: true });
+      const backToReconnectPill = renderInstance(root) as ElementNode;
+      expect(backToReconnectPill.props).toMatchObject({
+        label: "Reconnect",
+        title: "Reconnect Mux chat",
+        disabled: false,
+      });
+
+      // 5. Manual click on Reconnect getting already_connected immediately invokes mux.chat.resync (and stops if resync returns disconnected).
+      mockReconnectRpc.mockResolvedValueOnce({
+        reconnected: [],
+        skipped: ["sync-a"],
+        skipReasons: { "sync-a": "already_connected" },
+      });
+      mockResyncRpc.mockResolvedValueOnce({ synced: false, status: "disconnected", reason: "not_connected" });
+      const reconnectCallsBefore = mockReconnectRpc.mock.calls.length;
+      const resyncCallsBefore = mockResyncRpc.mock.calls.length;
+      (backToReconnectPill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(mockReconnectRpc).toHaveBeenCalledTimes(reconnectCallsBefore + 1);
+      expect(mockResyncRpc).toHaveBeenCalledTimes(resyncCallsBefore + 1);
+      expect((renderInstance(root) as ElementNode).props).toMatchObject({ label: "Reconnect" });
+
+      // 6. Disconnected closed+lastError chat stays "Reconnect" (never switches to "Sync status").
+      mockReconnectRpc.mockResolvedValueOnce({
+        reconnected: [],
+        skipped: ["closed-1"],
+        skipReasons: { "closed-1": "pane_unavailable" },
+      });
+      mockAgentSnapshots.set("closed-1", {
+        id: "closed-1",
+        provider: "mux-pi",
+        workspaceId: "ws-1",
+        status: "closed",
+        lastError: "Provider connection closed",
+      });
+      const closedRoot = createInstance(MuxReconnectPill, makePillProps({ agentId: "closed-1" }));
+      renderInstance(closedRoot);
+      await flushMicrotasks();
+      const closedPill = renderInstance(closedRoot) as ElementNode;
+      expect(closedPill.props).toMatchObject({
+        label: "Reconnect",
+        title: "Reconnect Mux chat",
+      });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

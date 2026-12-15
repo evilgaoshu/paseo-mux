@@ -26,6 +26,7 @@ import type { HarnessAdapter, InputTarget, PromptDelivery } from "./types.js";
 const log = createLogger("prompt");
 const DEFAULT_PROMPT_SETTLE_MS = 120;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
+const UNRECOGNISED_SCREEN_MESSAGE = "A panel or dialog is open in the terminal; close it there, then send again.";
 
 type ScreenReadPhase = "check_input" | "pre_send" | "pre_send_attachments" | "post_paste";
 
@@ -211,8 +212,10 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     tracking SGR state across lines) so dim placeholder suggestions are distinguished from real user
  *     drafts; refuses with `rejected` when a leftover draft, bash/shell mode, or open completion menu is
  *     visible. `herdr-core` `terminal.read` returns plain text without ANSI attributes, so unstyled
- *     single-line text yields `unknown` (never blocking blindly on dynamic placeholders; multi-line drafts,
- *     bash mode, and open menus are still rejected).
+ *     single-line text yields `unknown` with `boxRecognised: true` (never blocking blindly on dynamic
+ *     placeholders; multi-line drafts, bash mode, and open menus are still rejected). On backends
+ *     declaring `requireRecognisedInputBox`, bare `unknown` (no input-box chrome or failed screen read)
+ *     also refuses with `rejected` instead of typing into an open TUI panel or dialog.
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
  *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
  *     `/command` prompts stay allowed.
@@ -259,6 +262,7 @@ export function createTuiPromptSupport(
           message: formatLexicalRejection(options.label, { kind: "control_char", codePoint: controlChar }),
         };
       }
+      const caps = ctx.capabilities?.(target.paneId);
       const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false, {
         phase: "check_input",
         adapter: options.harness,
@@ -267,6 +271,18 @@ export function createTuiPromptSupport(
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
       }
       const parsed: ParsedInputBox = screen !== null ? parseInputBox(options.harness, screen) : { kind: "unknown" };
+      if (caps?.requireRecognisedInputBox === true && parsed.kind === "unknown" && !parsed.boxRecognised) {
+        log.warn("pre_send_guard_rejected", {
+          paneId: target.paneId,
+          adapter: options.harness,
+          phase: "check_input",
+          preParsedKind: "unknown_no_box",
+        });
+        return {
+          type: "rejected",
+          message: UNRECOGNISED_SCREEN_MESSAGE,
+        };
+      }
       if (
         parsed.kind === "draft" ||
         parsed.kind === "bash_mode" ||
@@ -392,6 +408,19 @@ export function createTuiPromptSupport(
         }
         const preParsed: ParsedInputBox =
           preScreen !== null ? parseInputBox(options.harness, preScreen) : { kind: "unknown" };
+        if (caps?.requireRecognisedInputBox === true && preParsed.kind === "unknown" && !preParsed.boxRecognised) {
+          log.warn("pre_send_guard_rejected", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            phase: "pre_send",
+            preParsedKind: "unknown_no_box",
+            hasAttachments: false,
+          });
+          return {
+            type: "rejected",
+            message: UNRECOGNISED_SCREEN_MESSAGE,
+          };
+        }
         if (
           preParsed.kind === "draft" ||
           preParsed.kind === "bash_mode" ||

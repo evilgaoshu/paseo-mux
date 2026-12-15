@@ -181,6 +181,7 @@ const NONE_CAPABILITIES: BackendCapabilities = {
   ansiScreenRead: false,
   nativeInterrupt: false,
   liveSessionRef: false,
+  requireRecognisedInputBox: false,
 };
 
 const GUARDED_WRITE_RANK: Record<GuardedWriteCapability, number> = {
@@ -198,6 +199,7 @@ function defaultCapabilitiesForSlot(slot: BackendSlot, paneId?: string): Backend
     ansiScreenRead: slot !== "herdr-core",
     nativeInterrupt: slot === "herdr-core",
     liveSessionRef: slot === "rex" || (slot === "herdr-core" && (!paneId || remoteHostOf(paneId) === null)),
+    requireRecognisedInputBox: slot === "herdr-core",
   };
 }
 
@@ -278,6 +280,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       ansiScreenRead: all.some((c) => c.ansiScreenRead),
       nativeInterrupt: all.some((c) => Boolean(c.nativeInterrupt)),
       liveSessionRef: all.some((c) => Boolean(c.liveSessionRef)),
+      requireRecognisedInputBox: all.some((c) => Boolean(c.requireRecognisedInputBox)),
     };
   }
 

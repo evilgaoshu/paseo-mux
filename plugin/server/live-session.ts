@@ -1,11 +1,24 @@
+import { randomUUID } from "node:crypto";
+import type { AgentInfo } from "./backend/protocol.js";
 import { InputValidationFreezeError, type BackendSubscription, type SubscriptionEventEnvelope } from "./backend/types.js";
+import {
+  evaluateBusyVerdict,
+  isEarlyAbortTranscriptSafe,
+  shouldSuppressStaleWorking,
+  syncUnknownTurnNotice,
+  type BusyVerdict,
+} from "./busy-verdict.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
 import { diffTimeline, hashItem, trailingUnansweredUserItem, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ForkWatcher } from "./forks.js";
 import {
+  attachDeferredTranscriptReader,
   correlateQueuedPrompts,
+  dropUnmatchedSlashSteers,
+  executeLiveResync,
+  matchesSessionPaneEvent,
   PENDING_STEER_IDLE_EXPIRE_MS,
   pruneQueuedPromptExpiry,
   reconcilePendingPrompt,
@@ -18,7 +31,6 @@ import { observability } from "./observability.js";
 export { PENDING_STEER_IDLE_EXPIRE_MS, UNCORRELATED_PROMPT_IDLE_EXPIRE_MS };
 
 const log = createLogger("session");
-const transcriptLog = createLogger("transcript");
 
 /**
  * Minimum gap between notification-driven reconciles. A burst collapses into one trailing refresh, so a fast-output
@@ -41,6 +53,13 @@ const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
  */
 export const IDLE_QUOTA_REFRESH_MS = 60_000;
 
+export interface LiveResyncResult {
+  readonly status: "idle" | "busy" | "unknown" | "readonly";
+  readonly reason: string;
+  readonly hasPendingApproval: boolean;
+  readonly activeTurn: string | null;
+}
+
 /** Scheduling only: binding, turn, connectivity and transcript state live in SessionState. */
 export class LiveSession {
   private running = false;
@@ -48,6 +67,12 @@ export class LiveSession {
   private screenTurn: string | null = null;
   /** Pane-bound session whose initial screen was deferred until first validation; emit once when fresh. */
   private needsInitialScreen = false;
+  /** True when the most recent `reader.snapshot()` call threw (cleared on the next successful read). */
+  private lastTranscriptReadFailed = false;
+  /** Reason of the currently active `turn-state-unknown` warning notice, or `null` when none is shown. */
+  private unknownNoticeReason: string | null = null;
+
+  get transcriptReadFailed(): boolean { return this.lastTranscriptReadFailed; }
 
   observeTurn(turnId: string, state: string): void {
     if (state === "started") {
@@ -61,6 +86,7 @@ export class LiveSession {
     } else if (state === "completed" || state === "failed" || state === "canceled") {
       this.screenTurn = turnId;
       if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
+      dropUnmatchedSlashSteers(this.session, turnId);
       this.reconcileQueuedPromptExpiry();
     }
   }
@@ -165,6 +191,8 @@ export class LiveSession {
     this.activeCompletionBaseline = null;
     this.lastTelemetrySnapshot = null;
     this.lastTelemetryAt = 0;
+    this.lastTranscriptReadFailed = false;
+    this.unknownNoticeReason = null;
     clearTimeout(this.earlyAbortTimer);
     this.forks.stop();
   }
@@ -275,50 +303,158 @@ export class LiveSession {
       await this.reconcile();
       return;
     }
-    if (!this.shouldHandlePaneEvent(event, subscribedPane)) return;
+    if (!matchesSessionPaneEvent(this.session, event, subscribedPane)) return;
     // Lifecycle events are deliberately re-resolved by terminal identity. Never
     // mutate our native ref from a global event for another pane.
     this.notify();
   }
 
-  /**
-   * Drop pane lifecycle events that explicitly belong to another pane/terminal so one noisy pane cannot wake every
-   * open session on the same backend. Events without any pane or terminal id (e.g. a bare `pane.moved`) still trigger
-   * a full re-resolve defensively.
-   */
-  private shouldHandlePaneEvent(event: SubscriptionEventEnvelope, subscribedPane: string): boolean {
-    const data = event.data && typeof event.data === "object"
-      ? (event.data as Record<string, unknown>)
-      : undefined;
-    const ownPaneId = this.session.state.paneId;
-    if (event.event === "pane.agent_status_changed" || event.event === "pane_agent_status_changed") {
-      const paneId = typeof data?.pane_id === "string" ? data.pane_id : subscribedPane;
-      return paneId === ownPaneId;
-    }
-    const paneObj = data?.pane && typeof data.pane === "object"
-      ? (data.pane as Record<string, unknown>)
-      : undefined;
-    const paneIds: string[] = [];
-    for (const candidate of [data?.pane_id, paneObj?.pane_id, data?.old_pane_id, data?.previous_pane_id]) {
-      if (typeof candidate === "string" && candidate.length > 0) paneIds.push(candidate);
-    }
-    const terminalIds: string[] = [];
-    for (const candidate of [data?.terminal_id, paneObj?.terminal_id]) {
-      if (typeof candidate === "string" && candidate.length > 0) terminalIds.push(candidate);
-    }
-    const ownTerminalId = this.session.state.binding.terminalId;
-    if (ownTerminalId && terminalIds.includes(ownTerminalId)) return true;
-    if (paneIds.length > 0) return ownPaneId !== null && paneIds.includes(ownPaneId);
-    if (terminalIds.length > 0) return false;
-    return true;
-  }
-
-  private serialize(work: () => Promise<void>): Promise<void> {
+  private serialize<T>(work: () => Promise<T>): Promise<T> {
     const next = this.queue.catch(() => {}).then(work);
-    this.queue = next;
+    this.queue = next.then(() => undefined, () => undefined);
     return next;
   }
   readTranscript(): Promise<void> { return this.serialize(() => this.doReadTranscript()); }
+
+  /** Immediately reconcile tracker state when a prompt gate sees live backend `working` with no active turn. */
+  syncBusyFromValidation(agent: AgentInfo): void {
+    const state = this.session.state;
+    if (this.session.isAborted || state.outcome !== "active" || state.tracker.activeTurn) return;
+    if (agent.agent_status !== "working" && agent.agent_status !== "blocked") return;
+    if (this.statusEvidence) {
+      state.tracker.observeStatusEvidence({
+        status: agent.agent_status,
+        stateChangeSeq: agent.state_change_seq,
+        completionSeq: agent.completion_seq ?? null,
+      });
+      this.session.approvals.observeStatus(agent.agent_status);
+      return;
+    }
+    this.driveTranscriptStatus(agent, false);
+    this.session.approvals.observeStatus(agent.agent_status);
+  }
+
+  /** Surface or dismiss the `turn-state-unknown` warning notice when a send gate sees a live verdict. */
+  reportUnknownVerdict(verdict: BusyVerdict): void {
+    this.updateUnknownNotice(verdict);
+  }
+
+  /** Clear Paseo's `error` status after a clean idle resync by emitting a synthetic canceled turn event. */
+  clearPaseoErrorIfIdle(): boolean {
+    const { session } = this;
+    if (
+      session.isAborted ||
+      session.state.outcome !== "active" ||
+      session.state.tracker.activeTurn !== null ||
+      session.approvals.currentPendingDecision() !== null
+    ) {
+      return false;
+    }
+    session.emit({
+      type: "session.turn",
+      sessionId: session.sessionId,
+      turnId: `resync-${randomUUID()}`,
+      state: "canceled",
+    });
+    return true;
+  }
+
+  /** Manual status resync: drop heuristic suppressions, re-read live backend + transcript, and return the verdict. */
+  resync(): Promise<LiveResyncResult> {
+    return this.serialize(() =>
+      executeLiveResync(this.session, {
+        statusEvidence: () => this.statusEvidence,
+        clearHeuristics: () => {
+          const state = this.session.state;
+          state.staleWorking = null;
+          state.tracker.clearEarlyAbort();
+          clearTimeout(this.earlyAbortTimer);
+          this.earlyAbortTimer = undefined;
+          this.clearTranscriptSettle();
+        },
+        attachDeferredReader: (generation) => this.attachDeferredReader(generation),
+        readTranscript: () => this.doReadTranscript(),
+        markTranscriptReadFailed: () => { this.lastTranscriptReadFailed = true; },
+        driveTranscriptStatus: (agent) => { this.driveTranscriptStatus(agent, false); },
+        observeNativeTurnEnd: (snapshot) => { this.observeNativeTurnEnd(snapshot); },
+        reconcileQueuedPromptExpiry: () => { this.reconcileQueuedPromptExpiry(); },
+        restoreConnected: (wasConnected) => {
+          this.session.state.connected = true;
+          if (!wasConnected && this.running) this.armFallbackTimer();
+          clearTimeout(this.connectivityNoticeTimer);
+          this.connectivityNoticeTimer = undefined;
+          this.session.state.tracker.observeConnectivityRestored();
+          if (!wasConnected) this.session.approvals.connectivityRestored();
+        },
+        evaluateVerdict: (status) => this.evaluateVerdict(status),
+        updateUnknownNotice: (verdict) => { this.updateUnknownNotice(verdict); },
+      }),
+    );
+  }
+
+  private evaluateVerdict(status: AgentInfo["agent_status"]): BusyVerdict {
+    const state = this.session.state;
+    return evaluateBusyVerdict({
+      trackerActive: Boolean(state.tracker.activeTurn),
+      status,
+      turnEvidence: this.session.adapter.turnEvidence,
+      snapshot: state.snapshot,
+      settledWorkingHead: state.settledWorkingHead,
+      transcriptReadFailed: this.lastTranscriptReadFailed,
+    });
+  }
+
+  private updateUnknownNotice(verdict: BusyVerdict, forceDismiss = false): void {
+    const session = this.session;
+    this.unknownNoticeReason = syncUnknownTurnNotice(
+      {
+        sessionId: session.sessionId,
+        isAborted: session.isAborted,
+        outcome: session.state.outcome,
+        emit: (event) => session.emit(event),
+      },
+      this.unknownNoticeReason,
+      verdict,
+      forceDismiss,
+    );
+  }
+
+  private driveTranscriptStatus(agent: AgentInfo, allowStaleSuppress: boolean): boolean {
+    const state = this.session.state;
+    const working = agent.agent_status === "working";
+    const blocked = agent.agent_status === "blocked";
+    if (!state.tracker.activeTurn && (working || blocked)) {
+      state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
+    }
+    const echo = state.staleWorking;
+    const wasActive = state.tracker.isActive;
+    if (allowStaleSuppress && !state.tracker.activeTurn && echo && working) {
+      const check = shouldSuppressStaleWorking({
+        guard: echo,
+        currentEndId: state.snapshot?.lastTurnEndId,
+        statusChangedMs: agent.status_changed_ms ?? null,
+        now: this.session.now(),
+      });
+      if (check.clear) state.staleWorking = null;
+      if (check.suppress) {
+        state.tracker.observeStatus("idle");
+        this.clearTranscriptSettle();
+        this.activeCompletionBaseline = null;
+        return true;
+      }
+    } else if ((echo?.echoed && !working) || blocked || (!allowStaleSuppress && working)) {
+      state.staleWorking = null;
+    }
+    state.tracker.observeStatus(agent.agent_status);
+    if (state.tracker.activeTurn && (working || blocked)) state.workingSeen = true;
+    if (!wasActive && state.tracker.isActive) this.activeCompletionBaseline = agent.completion_seq ?? null;
+    if (!state.tracker.isActive || working || blocked) {
+      this.clearTranscriptSettle();
+      if (!state.tracker.isActive) this.activeCompletionBaseline = null;
+    }
+    if (working || blocked) state.settledWorkingHead = null;
+    return false;
+  }
 
   /** Ask for a refresh without waiting for it; bursts are spaced by NOTIFY_MIN_INTERVAL_MS. */
   private notify(): void {
@@ -356,31 +492,7 @@ export class LiveSession {
           // echo bookkeeping (turn baseline, staleWorking, workingSeen) below is transcript-mode machinery.
           state.tracker.observeStatusEvidence({ status: agent.agent_status, stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null });
         } else {
-          if (!state.tracker.activeTurn && (agent.agent_status === "working" || agent.agent_status === "blocked")) {
-            state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
-          }
-          const working = agent.agent_status === "working";
-          const echo = state.staleWorking;
-          const wasActive = state.tracker.isActive;
-          if (!state.tracker.activeTurn && echo && working && state.snapshot?.lastTurnEndId === echo.endId) {
-            // Late `working` for a turn the transcript already ended: no news, so no phantom turn.
-            echo.echoed = true;
-            state.tracker.observeStatus("idle");
-          } else {
-            if (echo?.echoed && !working) state.staleWorking = null;
-            state.tracker.observeStatus(agent.agent_status);
-            if (state.tracker.activeTurn && (working || agent.agent_status === "blocked")) state.workingSeen = true;
-          }
-          if (!wasActive && state.tracker.isActive) {
-            this.activeCompletionBaseline = agent.completion_seq ?? null;
-          }
-          if (!state.tracker.isActive || working || agent.agent_status === "blocked") {
-            this.clearTranscriptSettle();
-            if (!state.tracker.isActive) this.activeCompletionBaseline = null;
-          }
-          if (working || agent.agent_status === "blocked") {
-            state.settledWorkingHead = null;
-          }
+          this.driveTranscriptStatus(agent, true);
         }
         session.approvals.observeStatus(agent.agent_status);
         await this.attachDeferredReader(generation);
@@ -425,6 +537,7 @@ export class LiveSession {
         // Early abort is a transcript-evidence heuristic; in status mode the tracker's own end rules apply.
         if (this.statusEvidence) this.armDeadline();
         else this.checkEarlyAbort(generation);
+        this.updateUnknownNotice(this.evaluateVerdict(agent.agent_status));
         await session.completeInitialValidation(generation);
       } catch (error) {
         if (session.current(generation) && session.state.outcome === "active") {
@@ -480,20 +593,20 @@ export class LiveSession {
       retainUncorrelatedPending(this.session);
       state.pending = null;
       state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? state.turnBaselineEndId;
-      if (isNewUnansweredUser && state.snapshot?.chainHead) {
+      if (state.snapshot?.turnState === "working" && state.snapshot.chainHead !== null) {
         state.settledWorkingHead = state.snapshot.chainHead;
-        if (wasInterrupted) {
-          const noteId = `${unansweredUser.id}:interrupted`;
-          if (!state.timeline.has(noteId)) {
-            const noteItem = {
-              type: "notification" as const,
-              id: noteId,
-              level: "info" as const,
-              message: `Stopped before ${this.session.adapter.label} replied — this prompt was interrupted and may still be in the terminal input box.`,
-            };
-            state.timeline.set(noteId, { digest: hashItem(noteItem), item: noteItem });
-            this.session.emit({ type: "timeline.item", sessionId: this.session.sessionId, item: noteItem });
-          }
+      }
+      if (unansweredUser !== null && isNewUnansweredUser && wasInterrupted) {
+        const noteId = `${unansweredUser.id}:interrupted`;
+        if (!state.timeline.has(noteId)) {
+          const noteItem = {
+            type: "notification" as const,
+            id: noteId,
+            level: "info" as const,
+            message: `Stopped before ${this.session.adapter.label} replied — this prompt was interrupted and may still be in the terminal input box.`,
+          };
+          state.timeline.set(noteId, { digest: hashItem(noteItem), item: noteItem });
+          this.session.emit({ type: "timeline.item", sessionId: this.session.sessionId, item: noteItem });
         }
       }
       if (wasInterrupted && pendingText !== undefined && (!isNewUnansweredUser || this.session.adapter.discardRestoredPrompt)) {
@@ -543,7 +656,16 @@ export class LiveSession {
     clearTimeout(this.earlyAbortTimer);
     const pending = state.pending;
     if (!pending || !state.tracker.isActive) return;
-    const entryMissing = !state.snapshot?.items.some((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id));
+    const snap = state.snapshot;
+    const transcriptSafe = isEarlyAbortTranscriptSafe({
+      transcriptReadFailed: this.lastTranscriptReadFailed,
+      snapshot: snap,
+      baselineChainHead: pending.baselineChainHead,
+      baselineTurnState: pending.baselineTurnState,
+    });
+    const entryMissing =
+      transcriptSafe &&
+      !snap!.items.some((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id));
     const label = session.adapter.label;
     const verdict = state.tracker.observeEarlyAbort({ status: state.status, entryMissing },
       `Stopped before ${label} started this turn; nothing was sent to the model.`);
@@ -552,97 +674,26 @@ export class LiveSession {
     } else if (verdict === "canceled") {
       state.pending = null;
       state.workingSeen = false;
-      state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
+      state.turnBaselineEndId = snap?.lastTurnEndId ?? null;
       // A late backend `working` for the aborted turn must not open a phantom turn that can never end.
-      state.staleWorking = { endId: state.snapshot?.lastTurnEndId, echoed: false };
+      state.staleWorking = {
+        endId: snap?.lastTurnEndId,
+        echoed: false,
+        armedAtMs: session.now(),
+        armedStatusMs: state.statusChangedMs ?? null,
+        suppressedCount: 0,
+      };
       void session.discardRestoredPrompt(pending.text, generation);
     }
   }
 
-  /**
-   * Attach a transcript reader that was deferred during `open()`:
-   * - Pane-bound adapters (`binding: "pane"`): once `validateAgent` validates the pane (`state.paneId !== null`),
-   *   resolve and open the pane reader (freezing `"History unavailable"` if a validated pane-bound adapter still
-   *   returns no locator).
-   * - Lazy-ref adapters (`sessionRefTiming: "lazy"`): once `validateAgent` adopts the first `agent_session`,
-   *   resolve and attach the transcript reader lazily without freezing if the file is not yet on disk.
-   */
   private async attachDeferredReader(generation: number): Promise<void> {
-    const session = this.session;
-    const state = session.state;
-    if (state.reader || session.isAborted || state.outcome !== "active") return;
-    if (session.adapter.binding === "pane") {
-      if (!state.paneId) return;
-      let locator;
-      try {
-        locator = await session.adapter.resolveTranscript(state.binding.sessionRef, {
-          cwd: state.binding.cwd,
-          pane: session.observation,
-        });
-      } catch (err) {
-        if (!session.isAborted) {
-          const backendErrorCode = extractErrorCode(err);
-          observability.recordTranscriptEvent("deferred_attach_failed");
-          transcriptLog.warn(
-            "deferred_reader_attach_failed",
-            {
-              paneId: state.paneId,
-              terminalId: state.binding.terminalId,
-              adapter: session.adapter.id,
-              mode: "pane",
-              backendErrorCode,
-            },
-            { key: `deferred_attach:pane:${state.binding.terminalId}:${backendErrorCode}` },
-          );
-        }
-        return;
-      }
-      if (!session.current(generation) || state.reader || state.outcome !== "active") return;
-      if (!locator) {
-        session.freeze(
-          "History unavailable",
-          "This agent has no readable native history; the conversation is read-only.",
-          { reason: "transcript_unresolvable" },
-        );
-        return;
-      }
-      const reader = session.adapter.openTranscript(locator);
-      state.reader = reader;
-      if (!state.snapshot) this.needsInitialScreen = true;
-      if (this.running) {
-        this.readerUnsubscribe?.();
-        this.readerUnsubscribe = reader.subscribe(() => { this.notify(); });
-      }
-      return;
-    }
-    if (!session.lazySessionRef || !state.binding.sessionRef) return;
-    let locator;
-    try {
-      locator = await session.adapter.resolveTranscript(state.binding.sessionRef, { cwd: state.binding.cwd });
-    } catch (err) {
-      if (!session.isAborted) {
-        const backendErrorCode = extractErrorCode(err);
-        observability.recordTranscriptEvent("deferred_attach_failed");
-        transcriptLog.warn(
-          "deferred_reader_attach_failed",
-          {
-            paneId: state.paneId,
-            terminalId: state.binding.terminalId,
-            adapter: session.adapter.id,
-            mode: "lazy_ref",
-            backendErrorCode,
-          },
-          { key: `deferred_attach:lazy_ref:${state.binding.terminalId}:${backendErrorCode}` },
-        );
-      }
-      return;
-    }
-    if (!locator || !session.current(generation) || state.reader || state.outcome !== "active") return;
-    const reader = session.adapter.openTranscript(locator);
-    state.reader = reader;
+    const attached = await attachDeferredTranscriptReader(this.session, generation);
+    if (!attached) return;
+    if (attached.needsInitialScreen) this.needsInitialScreen = true;
     if (this.running) {
       this.readerUnsubscribe?.();
-      this.readerUnsubscribe = reader.subscribe(() => { this.notify(); });
+      this.readerUnsubscribe = attached.reader.subscribe(() => { this.notify(); });
     }
   }
 
@@ -681,7 +732,15 @@ export class LiveSession {
         snapshot.turnState === "idle" && snapshot.lastTurnEndId && snapshot.lastTurnEndId !== state.turnBaselineEndId &&
         snapshot.lastTurnEnd && snapshot.lastTurnEnd !== "unknown") {
       state.tracker.observeNativeTurnEnd(snapshot.lastTurnEnd);
-      state.staleWorking = state.workingSeen ? null : { endId: snapshot.lastTurnEndId, echoed: false };
+      state.staleWorking = state.workingSeen
+        ? null
+        : {
+            endId: snapshot.lastTurnEndId,
+            echoed: false,
+            armedAtMs: this.session.now(),
+            armedStatusMs: state.statusChangedMs ?? null,
+            suppressedCount: 0,
+          };
       state.workingSeen = false;
       state.pending = null;
       state.turnBaselineEndId = snapshot.lastTurnEndId;
@@ -694,7 +753,14 @@ export class LiveSession {
     const reader = state.reader;
     if (!reader || session.isAborted || state.outcome !== "active") return;
     const generation = state.generation;
-    const snapshot = await reader.snapshot();
+    let snapshot: TranscriptSnapshot;
+    try {
+      snapshot = await reader.snapshot();
+    } catch (error) {
+      this.lastTranscriptReadFailed = true;
+      throw error;
+    }
+    this.lastTranscriptReadFailed = false;
     if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
     const previous = state.snapshot;
     if (previous && snapshot === previous) {

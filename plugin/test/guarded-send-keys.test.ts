@@ -300,6 +300,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         ansiScreenRead: true,
         nativeInterrupt: false,
         liveSessionRef: false,
+        requireRecognisedInputBox: false,
       });
       expect(rex.client.capabilities("rex:block:b1")).toEqual({
         closePane: true,
@@ -318,6 +319,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         ansiScreenRead: false,
         nativeInterrupt: true,
         liveSessionRef: true,
+        requireRecognisedInputBox: true,
       });
 
       expect(tmux.client.capabilities().guardedWrite).toBe("best-effort");
@@ -482,6 +484,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         ansiScreenRead: false,
         nativeInterrupt: true,
         liveSessionRef: true,
+        requireRecognisedInputBox: true,
       });
       expect(composite.capabilities("rex:block:b1")).toEqual({
         closePane: true,
@@ -500,6 +503,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         ansiScreenRead: true,
         nativeInterrupt: false,
         liveSessionRef: false,
+        requireRecognisedInputBox: false,
       });
 
       // Mutate tmux screen -> composite.guardedSendKeys rejects without writing to ANY backend
