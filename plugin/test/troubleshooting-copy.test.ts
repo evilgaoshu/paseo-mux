@@ -824,6 +824,7 @@ describe("docs/TROUBLESHOOTING.md copy alignment", () => {
       "Failed",
       "No backend reachable",
       "Reconnect",
+      "Sync status",
       "Allow once",
       "Trust folder",
       "Deny",

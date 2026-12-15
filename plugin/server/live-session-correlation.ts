@@ -1,5 +1,11 @@
+import type { AgentInfo } from "./backend/protocol.js";
+import { InputValidationFreezeError, type SubscriptionEventEnvelope } from "./backend/types.js";
 import { recordSubmittedMessage } from "./binding.js";
-import type { TranscriptSnapshot } from "./harness/types.js";
+import { isSlashCommandSteerText, type BusyVerdict } from "./busy-verdict.js";
+import type { TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
+import { createLogger, extractErrorCode } from "./log.js";
+import { observability } from "./observability.js";
+import type { PendingSteer } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
 import {
   correlateSubmittedQueue,
@@ -11,6 +17,8 @@ import {
   type RecordedUserRow,
   type SubmittedPrompt,
 } from "./submitted-prompt.js";
+
+const transcriptLog = createLogger("transcript");
 
 /**
  * Grace window after the session becomes cleanly idle (`!activeTurn && status in ["idle", "done"]`) before
@@ -224,4 +232,267 @@ export function pruneQueuedPromptExpiry(session: MuxHarnessSession): number | nu
   return (state.pendingSteers.length > 0 || state.uncorrelatedPrompts.length > 0) && Number.isFinite(minRemaining)
     ? Math.max(minRemaining, 0)
     : null;
+}
+
+/**
+ * Drop unmatched slash-command steers queued during `turnId` when that turn ends so TUI-only commands
+ * (e.g. `/usage`, `/swarm board`) that never echo into the native transcript do not linger in the queue.
+ * Regular non-slash steers keep their 5 s idle grace window.
+ */
+export function dropUnmatchedSlashSteers(session: MuxHarnessSession, turnId: string): void {
+  const state = session.state;
+  if (session.isAborted || state.outcome !== "active" || state.pendingSteers.length === 0) return;
+  const dropped: PendingSteer[] = [];
+  const remaining: PendingSteer[] = [];
+  for (const steer of state.pendingSteers) {
+    const isSlash =
+      (steer.pastedImages ?? 0) === 0 &&
+      isSlashCommandSteerText(steer.text) &&
+      (steer.queuedTurnId === undefined || steer.queuedTurnId === turnId);
+    if (isSlash) dropped.push(steer);
+    else remaining.push(steer);
+  }
+  if (dropped.length === 0) return;
+  state.pendingSteers = remaining;
+  session.publishPendingSteers();
+  const labels = dropped.map((steer) => {
+    const trimmed = steer.text.trim();
+    return trimmed.length > 60 ? `${trimmed.slice(0, 59)}…` : trimmed;
+  });
+  const list = labels.map((label) => `\`${label}\``).join(", ");
+  session.emit({
+    type: "session.notice",
+    sessionId: session.sessionId,
+    notice: {
+      id: "slash-steer-dropped",
+      severity: "info",
+      title: "Command sent to terminal",
+      description:
+        dropped.length === 1
+          ? `${list} was typed into the terminal while the turn was running and cleared from the queue when the turn ended.`
+          : `${list} were typed into the terminal while the turn was running and cleared from the queue when the turn ended.`,
+    },
+  });
+}
+
+/**
+ * Drop pane lifecycle events that explicitly belong to another pane/terminal so one noisy pane cannot wake every
+ * open session on the same backend. Events without any pane or terminal id (e.g. a bare `pane.moved`) still trigger
+ * a full re-resolve defensively.
+ */
+export function matchesSessionPaneEvent(
+  session: MuxHarnessSession,
+  event: SubscriptionEventEnvelope,
+  subscribedPane: string,
+): boolean {
+  const data = event.data && typeof event.data === "object"
+    ? (event.data as Record<string, unknown>)
+    : undefined;
+  const ownPaneId = session.state.paneId;
+  if (event.event === "pane.agent_status_changed" || event.event === "pane_agent_status_changed") {
+    const paneId = typeof data?.pane_id === "string" ? data.pane_id : subscribedPane;
+    return paneId === ownPaneId;
+  }
+  const paneObj = data?.pane && typeof data.pane === "object"
+    ? (data.pane as Record<string, unknown>)
+    : undefined;
+  const paneIds: string[] = [];
+  for (const candidate of [data?.pane_id, paneObj?.pane_id, data?.old_pane_id, data?.previous_pane_id]) {
+    if (typeof candidate === "string" && candidate.length > 0) paneIds.push(candidate);
+  }
+  const terminalIds: string[] = [];
+  for (const candidate of [data?.terminal_id, paneObj?.terminal_id]) {
+    if (typeof candidate === "string" && candidate.length > 0) terminalIds.push(candidate);
+  }
+  const ownTerminalId = session.state.binding.terminalId;
+  if (ownTerminalId && terminalIds.includes(ownTerminalId)) return true;
+  if (paneIds.length > 0) return ownPaneId !== null && paneIds.includes(ownPaneId);
+  if (terminalIds.length > 0) return false;
+  return true;
+}
+
+/**
+ * Attach a transcript reader that was deferred during `open()` (pane-bound or lazy-ref adapters).
+ * Returns the newly opened reader and whether an initial screen should be emitted, or `null`.
+ */
+export async function attachDeferredTranscriptReader(
+  session: MuxHarnessSession,
+  generation: number,
+): Promise<{ reader: TranscriptReader; needsInitialScreen: boolean } | null> {
+  const state = session.state;
+  if (state.reader || session.isAborted || state.outcome !== "active") return null;
+  if (session.adapter.binding === "pane") {
+    if (!state.paneId) return null;
+    let locator;
+    try {
+      locator = await session.adapter.resolveTranscript(state.binding.sessionRef, {
+        cwd: state.binding.cwd,
+        pane: session.observation,
+      });
+    } catch (err) {
+      if (!session.isAborted) {
+        const backendErrorCode = extractErrorCode(err);
+        observability.recordTranscriptEvent("deferred_attach_failed");
+        transcriptLog.warn(
+          "deferred_reader_attach_failed",
+          {
+            paneId: state.paneId,
+            terminalId: state.binding.terminalId,
+            adapter: session.adapter.id,
+            mode: "pane",
+            backendErrorCode,
+          },
+          { key: `deferred_attach:pane:${state.binding.terminalId}:${backendErrorCode}` },
+        );
+      }
+      return null;
+    }
+    if (!session.current(generation) || state.reader || state.outcome !== "active") return null;
+    if (!locator) {
+      session.freeze(
+        "History unavailable",
+        "This agent has no readable native history; the conversation is read-only.",
+        { reason: "transcript_unresolvable" },
+      );
+      return null;
+    }
+    const reader = session.adapter.openTranscript(locator);
+    state.reader = reader;
+    return { reader, needsInitialScreen: !state.snapshot };
+  }
+  if (!session.lazySessionRef || !state.binding.sessionRef) return null;
+  let locator;
+  try {
+    locator = await session.adapter.resolveTranscript(state.binding.sessionRef, { cwd: state.binding.cwd });
+  } catch (err) {
+    if (!session.isAborted) {
+      const backendErrorCode = extractErrorCode(err);
+      observability.recordTranscriptEvent("deferred_attach_failed");
+      transcriptLog.warn(
+        "deferred_reader_attach_failed",
+        {
+          paneId: state.paneId,
+          terminalId: state.binding.terminalId,
+          adapter: session.adapter.id,
+          mode: "lazy_ref",
+          backendErrorCode,
+        },
+        { key: `deferred_attach:lazy_ref:${state.binding.terminalId}:${backendErrorCode}` },
+      );
+    }
+    return null;
+  }
+  if (!locator || !session.current(generation) || state.reader || state.outcome !== "active") return null;
+  const reader = session.adapter.openTranscript(locator);
+  state.reader = reader;
+  return { reader, needsInitialScreen: false };
+}
+
+export interface ResyncOutcome {
+  readonly status: "idle" | "busy" | "unknown" | "readonly";
+  readonly reason: string;
+  readonly hasPendingApproval: boolean;
+  readonly activeTurn: string | null;
+}
+
+export interface ResyncHooks {
+  readonly statusEvidence: () => boolean;
+  clearHeuristics(): void;
+  attachDeferredReader(generation: number): Promise<void>;
+  readTranscript(): Promise<void>;
+  markTranscriptReadFailed(): void;
+  driveTranscriptStatus(agent: AgentInfo): void;
+  observeNativeTurnEnd(snapshot: TranscriptSnapshot): void;
+  reconcileQueuedPromptExpiry(): void;
+  restoreConnected(wasConnected: boolean): void;
+  evaluateVerdict(status: AgentInfo["agent_status"]): BusyVerdict;
+  updateUnknownNotice(verdict: BusyVerdict): void;
+}
+
+/** Manual status resync body serialized inside `LiveSession.resync()`. Never reports `idle` on a failed read. */
+export async function executeLiveResync(session: MuxHarnessSession, hooks: ResyncHooks): Promise<ResyncOutcome> {
+  const state = session.state;
+  if (session.isAborted || state.outcome !== "active") {
+    return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
+  }
+  const generation = state.generation;
+  const wasConnected = state.connected;
+  hooks.clearHeuristics();
+
+  const isReadonly = (): boolean => session.state.outcome === "readonly";
+
+  let agent: AgentInfo | null;
+  try {
+    agent = await session.validateAgent();
+  } catch (error) {
+    if (error instanceof InputValidationFreezeError && session.current(generation) && !isReadonly()) {
+      session.freeze(error.title, error.message, { reason: error.reason });
+    }
+    return {
+      status: isReadonly() ? "readonly" : "unknown",
+      reason: "validation_failed",
+      hasPendingApproval: session.approvals.currentPendingDecision() !== null,
+      activeTurn: state.tracker.activeTurn,
+    };
+  }
+  if (!agent || !session.current(generation) || isReadonly()) {
+    return {
+      status: isReadonly() ? "readonly" : "unknown",
+      reason: "validation_failed",
+      hasPendingApproval: session.approvals.currentPendingDecision() !== null,
+      activeTurn: state.tracker.activeTurn,
+    };
+  }
+  await hooks.attachDeferredReader(generation);
+  if (!session.current(generation) || state.outcome !== "active") {
+    return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
+  }
+  try {
+    await hooks.readTranscript();
+  } catch {
+    hooks.markTranscriptReadFailed();
+    return {
+      status: "unknown",
+      reason: "transcript_unreadable",
+      hasPendingApproval: session.approvals.currentPendingDecision() !== null,
+      activeTurn: state.tracker.activeTurn,
+    };
+  }
+  if (!session.current(generation) || state.outcome !== "active") {
+    return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
+  }
+  if (hooks.statusEvidence()) {
+    state.tracker.observeStatusEvidence({
+      status: agent.agent_status,
+      stateChangeSeq: agent.state_change_seq,
+      completionSeq: agent.completion_seq ?? null,
+    });
+    if (state.pending && !state.tracker.activeTurn) {
+      retainUncorrelatedPending(session);
+      state.pending = null;
+    }
+  } else {
+    hooks.driveTranscriptStatus(agent);
+    if (state.snapshot) hooks.observeNativeTurnEnd(state.snapshot);
+  }
+  session.approvals.observeStatus(agent.agent_status);
+  hooks.reconcileQueuedPromptExpiry();
+  if (
+    session.lazySessionRef &&
+    state.reader &&
+    !state.tracker.activeTurn &&
+    state.tracker.evidenceMode !== session.adapter.turnEvidence
+  ) {
+    state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? null;
+    state.tracker.setEvidenceMode(session.adapter.turnEvidence);
+  }
+  hooks.restoreConnected(wasConnected);
+  const verdict = hooks.evaluateVerdict(agent.agent_status);
+  hooks.updateUnknownNotice(verdict);
+  return {
+    status: verdict.kind,
+    reason: verdict.reason,
+    hasPendingApproval: session.approvals.currentPendingDecision() !== null,
+    activeTurn: state.tracker.activeTurn,
+  };
 }

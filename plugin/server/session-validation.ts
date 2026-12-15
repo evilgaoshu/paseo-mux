@@ -470,6 +470,7 @@ export class SessionValidator {
     session.state.paneId = agent.pane_id;
     session.state.process = process;
     session.state.status = agent.agent_status;
+    session.state.statusChangedMs = agent.status_changed_ms ?? null;
     if (!previous || moved || adoptedRef) session.persist();
     if (moved) {
       session.live.paneChanged();

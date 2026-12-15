@@ -26,7 +26,7 @@ import {
 } from "./prompt-idempotency.js";
 import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
-import { isNativeTurnSettled } from "./timeline.js";
+import { evaluateBusyVerdict } from "./busy-verdict.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability, type DeliveryOutcome } from "./observability.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -439,16 +439,38 @@ export class PromptController {
           return fail("The agent is not currently working; send a normal message instead", "not_written", "steer_agent_not_working");
         }
       } else {
-        if (agent.agent_status === "blocked") {
-          return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
-        }
-        // Status evidence: the pane's screen is not a native turn state, so only the backend's own idle/done gates input.
-        const nativeBusy =
-          session.adapter.turnEvidence === "transcript" &&
-          snapshot !== null &&
-          snapshot.turnState !== "idle" &&
-          !isNativeTurnSettled(snapshot, state.settledWorkingHead);
-        if (state.tracker.activeTurn || (agent.agent_status !== "idle" && agent.agent_status !== "done") || nativeBusy) {
+        const verdict = evaluateBusyVerdict({
+          trackerActive: Boolean(state.tracker.activeTurn),
+          status: agent.agent_status,
+          turnEvidence: session.adapter.turnEvidence,
+          snapshot,
+          settledWorkingHead: state.settledWorkingHead,
+          transcriptReadFailed: session.live.transcriptReadFailed,
+        });
+        if (verdict.kind !== "idle") {
+          if (verdict.reason === "status_working") {
+            session.live.syncBusyFromValidation(agent);
+          } else if (verdict.reason === "status_blocked") {
+            session.approvals.observeStatus("blocked");
+          } else if (verdict.kind === "unknown" && verdict.disagreed) {
+            session.live.reportUnknownVerdict(verdict);
+          }
+          if (verdict.reason === "status_blocked") {
+            return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
+          }
+          if (verdict.reason === "transcript_unreadable") {
+            return fail(
+              snapshot?.unreadable
+                ? unreadableTranscriptPromptError(snapshot.unreadable, session.adapter.label)
+                : "The native transcript could not be read; check the terminal before sending.",
+              "not_written",
+              snapshot?.unreadable === "oversized"
+                ? "transcript_oversized"
+                : snapshot?.unreadable === "unsafe"
+                  ? "transcript_unsafe"
+                  : "transcript_unreadable",
+            );
+          }
           return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
         }
       }
@@ -500,10 +522,38 @@ export class PromptController {
             return fail("The agent is not currently working; send a normal message instead", "not_written", "steer_agent_not_working");
           }
         } else {
-          if (postSaveAgent.agent_status === "blocked") {
-            return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
-          }
-          if (state.tracker.activeTurn || (postSaveAgent.agent_status !== "idle" && postSaveAgent.agent_status !== "done")) {
+          const postVerdict = evaluateBusyVerdict({
+            trackerActive: Boolean(state.tracker.activeTurn),
+            status: postSaveAgent.agent_status,
+            turnEvidence: session.adapter.turnEvidence,
+            snapshot: state.snapshot,
+            settledWorkingHead: state.settledWorkingHead,
+            transcriptReadFailed: session.live.transcriptReadFailed,
+          });
+          if (postVerdict.kind !== "idle") {
+            if (postVerdict.reason === "status_working") {
+              session.live.syncBusyFromValidation(postSaveAgent);
+            } else if (postVerdict.reason === "status_blocked") {
+              session.approvals.observeStatus("blocked");
+            } else if (postVerdict.kind === "unknown" && postVerdict.disagreed) {
+              session.live.reportUnknownVerdict(postVerdict);
+            }
+            if (postVerdict.reason === "status_blocked") {
+              return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
+            }
+            if (postVerdict.reason === "transcript_unreadable") {
+              return fail(
+                state.snapshot?.unreadable
+                  ? unreadableTranscriptPromptError(state.snapshot.unreadable, session.adapter.label)
+                  : "The native transcript could not be read; check the terminal before sending.",
+                "not_written",
+                state.snapshot?.unreadable === "oversized"
+                  ? "transcript_oversized"
+                  : state.snapshot?.unreadable === "unsafe"
+                    ? "transcript_unsafe"
+                    : "transcript_unreadable",
+              );
+            }
             return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
           }
         }
@@ -551,8 +601,13 @@ export class PromptController {
         if (state.tracker.activeTurn) {
           return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
         }
-        state.pending = { clientMessageId: prompt.clientMessageId, text: fallbackText,
-          previousUserIds: baselineUserIds };
+        state.pending = {
+          clientMessageId: prompt.clientMessageId,
+          text: fallbackText,
+          previousUserIds: baselineUserIds,
+          baselineChainHead: snapshot?.chainHead ?? null,
+          baselineTurnState: snapshot?.turnState ?? null,
+        };
         state.turnBaselineEndId = snapshot?.lastTurnEndId ?? null;
         // No turn is active here (checked above): a `working` flag left by an earlier uncertain or cancelled delivery is stale.
         state.workingSeen = false;
@@ -621,6 +676,7 @@ export class PromptController {
             previousUserIds: baselineUserIds,
             queuedAt: new Date(session.now()).toISOString(),
             idleSince: null,
+            ...(steerTurnId ? { queuedTurnId: steerTurnId } : {}),
           });
           if (state.pendingSteers.length > 16) state.pendingSteers.splice(0, state.pendingSteers.length - 16);
           session.publishPendingSteers();

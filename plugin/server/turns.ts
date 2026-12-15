@@ -693,6 +693,11 @@ export class TurnTracker {
     this.tickInterrupt(this.now());
   }
 
+  /** Clear any armed early-abort watch (used by manual status resync). */
+  clearEarlyAbort(): void {
+    this.earlyAbort = null;
+  }
+
   /**
    * A Stop was sent for an accepted Paseo turn whose user entry never reached the transcript, and the backend reports the
    * agent not working: the harness aborted the turn before recording it, so no native end will ever arrive. After the

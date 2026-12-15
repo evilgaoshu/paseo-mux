@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
-import { muxHooksRpc, muxUsageGuardDisableRpc } from "../shared/rpc.js";
+import { muxChatResyncRpc, muxHooksRpc, muxUsageGuardDisableRpc } from "../shared/rpc.js";
 import { muxSettings } from "../shared/settings.js";
 import * as cleanupCore from "../server/uninstall-cleanup-core.mjs";
 import * as hookSocketPath from "../server/hook-socket-path.mjs";
@@ -60,6 +60,8 @@ describe("persisted on-disk names", () => {
     expect(names.USAGE_GUARD_DISABLE_RPC_NAME).toBe("mux.usage-guard.disable");
     expect(muxHooksRpc.name).toBe(names.SESSION_HOOKS_RPC_NAME);
     expect(names.SESSION_HOOKS_RPC_NAME).toBe("mux.hooks");
+    expect(muxChatResyncRpc.name).toBe(names.CHAT_RESYNC_RPC_NAME);
+    expect(names.CHAT_RESYNC_RPC_NAME).toBe("mux.chat.resync");
     expect(names.PASEO_CONFIG_BACKUP_PREFIX).toBe("config.json.paseo-mux-backup-");
   });
 

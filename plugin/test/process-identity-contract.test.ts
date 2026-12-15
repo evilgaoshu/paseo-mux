@@ -93,6 +93,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: false,
         nativeInterrupt: true,
         liveSessionRef: true,
+        requireRecognisedInputBox: true,
       });
       expect(hc.capabilities("hc:box/t1")).toEqual({
         closePane: true,
@@ -102,6 +103,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: false,
         nativeInterrupt: true,
         liveSessionRef: false,
+        requireRecognisedInputBox: true,
       });
       expect(rex.capabilities()).toEqual({
         closePane: true,
@@ -120,6 +122,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: true,
         nativeInterrupt: false,
         liveSessionRef: false,
+        requireRecognisedInputBox: false,
       });
 
       const remoteCapableRex: PaneBackendClient = {
@@ -154,6 +157,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: false,
         nativeInterrupt: true,
         liveSessionRef: true,
+        requireRecognisedInputBox: true,
       });
       expect(composite.capabilities("hc:box/t1")).toEqual({
         closePane: true,
@@ -163,6 +167,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: false,
         nativeInterrupt: true,
         liveSessionRef: false,
+        requireRecognisedInputBox: true,
       });
       expect(composite.capabilities("rex:host-a/block:b1")).toEqual({
         closePane: true,
@@ -181,6 +186,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: true,
         nativeInterrupt: false,
         liveSessionRef: false,
+        requireRecognisedInputBox: false,
       });
 
       // Aggregate capability across enabled backends
@@ -192,6 +198,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: true,
         nativeInterrupt: true,
         liveSessionRef: true,
+        requireRecognisedInputBox: true,
       });
 
       // Disabled backend returns conservative none capabilities for its paneId
@@ -204,6 +211,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: false,
         nativeInterrupt: false,
         liveSessionRef: false,
+        requireRecognisedInputBox: false,
       });
       expect(tmuxOnly.capabilities()).toEqual({
         closePane: true,
@@ -213,6 +221,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         ansiScreenRead: true,
         nativeInterrupt: false,
         liveSessionRef: false,
+        requireRecognisedInputBox: false,
       });
     });
 

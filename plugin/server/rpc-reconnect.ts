@@ -1,5 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { muxChatReadyRpc, muxChatReconnectRpc, type ReconnectSkipReason } from "../shared/rpc.js";
+import {
+  muxChatReadyRpc,
+  muxChatReconnectRpc,
+  muxChatResyncRpc,
+  type ChatResyncStatus,
+  type ReconnectSkipReason,
+} from "../shared/rpc.js";
 import { listPaneTargets } from "./backend/targets.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import type { ActiveBackend } from "./rpc-backend.js";
@@ -192,5 +198,84 @@ export function registerChatReconnectRpc(server: Pick<PluginServerContext, "hand
     });
     if (result.reconnected.length > 0) ctx.notifyOverviewDirty();
     return result;
+  });
+}
+
+export interface ChatResyncResult {
+  synced: boolean;
+  status: ChatResyncStatus;
+  reason?: string;
+  errorCleared?: boolean;
+}
+
+async function readPaseoAgentStatus(paseo: PaseoApi | undefined, agentId: string): Promise<string | null> {
+  if (typeof paseo?.agents?.ref !== "function") return null;
+  const ref = paseo.agents.ref(agentId) as unknown as {
+    refresh?: () => Promise<unknown>;
+  };
+  if (typeof ref?.refresh !== "function") return null;
+  const refreshed = await ref.refresh().catch(() => null);
+  if (!refreshed || typeof refreshed !== "object") return null;
+  const record = refreshed as { agent?: { status?: unknown } | null; status?: unknown };
+  const status =
+    record.agent && typeof record.agent === "object"
+      ? record.agent.status
+      : record.status;
+  return typeof status === "string" ? status : null;
+}
+
+export function registerChatResyncRpc(
+  server: Pick<PluginServerContext, "handle">,
+  ctx: ManagementContext,
+  options?: { isStopped?: () => boolean },
+): void {
+  const { deps } = ctx;
+  server.handle(muxChatResyncRpc, async ({ agentId }, { paseo }): Promise<ChatResyncResult> => {
+    const stopped = options?.isStopped ? options.isStopped() : ctx.reconnects?.skipReason(agentId) === "stopped";
+    if (stopped) {
+      return { synced: false, status: "stopped", reason: "stopped" };
+    }
+    const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
+    if (sessions.length === 0) {
+      return { synced: false, status: "disconnected", reason: "not_connected" };
+    }
+    const activeSession = sessions.find((session) => session.state?.outcome !== "readonly");
+    if (!activeSession) {
+      return { synced: false, status: "readonly", reason: "session_readonly" };
+    }
+    const res = await activeSession.live.resync();
+    if (res.status === "readonly") {
+      return { synced: false, status: "readonly", reason: res.reason };
+    }
+    if (res.status === "unknown") {
+      return {
+        synced: res.reason !== "validation_failed",
+        status: "unknown",
+        reason: res.reason,
+        errorCleared: false,
+      };
+    }
+    if (res.status === "busy") {
+      ctx.notifyOverviewDirty();
+      return {
+        synced: true,
+        status: "busy",
+        reason: res.reason,
+        errorCleared: true,
+      };
+    }
+    const paseoStatus = await readPaseoAgentStatus(paseo, agentId);
+    const shouldClearError =
+      (paseoStatus === null || paseoStatus === "error") &&
+      !res.hasPendingApproval &&
+      res.activeTurn === null;
+    const errorCleared = shouldClearError ? activeSession.live.clearPaseoErrorIfIdle() : false;
+    ctx.notifyOverviewDirty();
+    return {
+      synced: true,
+      status: "idle",
+      reason: res.reason,
+      errorCleared,
+    };
   });
 }

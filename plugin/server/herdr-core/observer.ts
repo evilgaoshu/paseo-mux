@@ -693,6 +693,12 @@ export class HerdrCoreObserver {
       nextTerm = rawTerm;
     } else {
       const statusField = dataObj && "status" in dataObj ? dataObj.status : params.status;
+      const statusMsField =
+        typeof dataObj?.status_ms === "number" || dataObj?.status_ms === null
+          ? dataObj.status_ms
+          : typeof params.status_ms === "number" || params.status_ms === null
+            ? params.status_ms
+            : undefined;
       const turnField = typeof dataObj?.turn === "number" ? dataObj.turn : params.turn;
       const titleField = typeof dataObj?.title === "string" ? dataObj.title : params.title;
       const labelsField =
@@ -718,6 +724,7 @@ export class HerdrCoreObserver {
       nextTerm = {
         ...(prev ?? { address: addr }),
         ...(statusField !== undefined ? { status: statusField as HcStatus | null } : {}),
+        ...(statusMsField !== undefined ? { status_ms: statusMsField } : {}),
         ...(typeof reportedField === "boolean" ? { reported: reportedField } : {}),
         ...(typeof turnField === "number" ? { turn: turnField } : {}),
         ...(typeof titleField === "string" ? { title: titleField } : {}),
