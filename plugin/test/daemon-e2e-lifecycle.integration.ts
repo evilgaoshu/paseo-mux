@@ -262,6 +262,14 @@ function extractTimelineTexts(payload: unknown): Array<{ type: string; text: str
   return items;
 }
 
+interface PublishedMuxOrigin {
+  terminalId?: string;
+  paneId?: string;
+  agentId?: string;
+  model?: string;
+  thinkingOption?: string;
+}
+
 function extractProviderOptions(snapshot: unknown): Record<string, unknown> | undefined {
   const rec = snapshot as {
     agent?: { options?: Record<string, unknown>; config?: { providerOptions?: Record<string, unknown> } };
@@ -269,6 +277,30 @@ function extractProviderOptions(snapshot: unknown): Record<string, unknown> | un
     config?: { providerOptions?: Record<string, unknown> };
   } | null;
   return rec?.agent?.options ?? rec?.options ?? rec?.agent?.config?.providerOptions ?? rec?.config?.providerOptions;
+}
+
+function extractAgentModel(snapshot: unknown): string | undefined {
+  const rec = snapshot as {
+    agent?: { model?: string | null; runtimeInfo?: { model?: string | null } };
+    model?: string | null;
+    runtimeInfo?: { model?: string | null };
+  } | null;
+  const model = rec?.agent?.runtimeInfo?.model ?? rec?.runtimeInfo?.model ?? rec?.agent?.model ?? rec?.model;
+  return typeof model === "string" && model.trim() ? model.trim() : undefined;
+}
+
+function extractAgentThinkingOptionId(snapshot: unknown): string | undefined {
+  const rec = snapshot as {
+    agent?: { thinkingOptionId?: string | null; runtimeInfo?: { thinkingOptionId?: string | null } };
+    thinkingOptionId?: string | null;
+    runtimeInfo?: { thinkingOptionId?: string | null };
+  } | null;
+  const thinking =
+    rec?.agent?.runtimeInfo?.thinkingOptionId ??
+    rec?.runtimeInfo?.thinkingOptionId ??
+    rec?.agent?.thinkingOptionId ??
+    rec?.thinkingOptionId;
+  return typeof thinking === "string" && thinking.trim() ? thinking.trim() : undefined;
 }
 
 function extractMuxMetadataOutcome(snapshot: unknown): string | undefined {
@@ -841,23 +873,39 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       const panesBefore = await driver.countBackendPanes(ctx);
       expect(panesBefore).toBe(1);
 
-      // Read published muxOrigin from the bound agent (if exposed by daemon's agent.options),
-      // falling back to the exact `{ terminalId, paneId, agentId }` payload that Paseo's /clear & /new inherit.
-      const snapBeforeClear = await ctx.client.fetchAgent(agentId);
-      const publishedOrigin1 = extractProviderOptions(snapBeforeClear)?.[MUX_ORIGIN_OPTION] as
-        | { terminalId?: string; paneId?: string; agentId?: string }
-        | undefined;
-      const origin1 =
-        publishedOrigin1?.terminalId === terminalId && publishedOrigin1.agentId === agentId
-          ? publishedOrigin1
-          : { terminalId, paneId: terminalId, agentId };
+      const eventsBeforeClear = await readEvents(ctx.eventLogPath);
+      expect(eventsBeforeClear.filter((e) => e.event === "session_init" && e.reason === "startup")).toHaveLength(1);
+      expect(eventsBeforeClear.filter((e) => e.event === "reset_completed" && e.command === "/clear")).toHaveLength(0);
 
-      // Step 5a: `/clear` flow (archive old chat + create replacement inheriting muxOrigin).
+      // Verify the real Paseo daemon preserved `muxOrigin` (including `model: "claude-sonnet-4-5"`)
+      // and the active model on the bound agent before `/clear`.
+      const beforeClear = await waitFor("published muxOrigin with model before /clear", async () => {
+        const snap = await ctx.client.fetchAgent(agentId);
+        const origin = extractProviderOptions(snap)?.[MUX_ORIGIN_OPTION] as PublishedMuxOrigin | undefined;
+        if (origin?.terminalId === terminalId && origin.agentId === agentId && origin.model === "claude-sonnet-4-5") {
+          return { snap, origin };
+        }
+        return undefined;
+      });
+      const publishedOrigin1 = beforeClear.origin;
+      expect(publishedOrigin1).toMatchObject({
+        terminalId,
+        paneId: terminalId,
+        agentId,
+        model: "claude-sonnet-4-5",
+      });
+      const clonedModel1 = extractAgentModel(beforeClear.snap);
+      expect(clonedModel1).toBe("claude-sonnet-4-5");
+      const clonedThinking1 = extractAgentThinkingOptionId(beforeClear.snap);
+
+      // Step 5a: `/clear` flow (archive old chat + create replacement cloning model/thinking and muxOrigin).
       await ctx.client.archiveAgent(agentId);
       const cleared = await ctx.client.createAgent({
         provider: "mux-claude",
         cwd: ctx.workDir,
-        providerOptions: { [MUX_ORIGIN_OPTION]: origin1 },
+        model: clonedModel1,
+        ...(clonedThinking1 ? { thinkingOptionId: clonedThinking1 } : {}),
+        providerOptions: { [MUX_ORIGIN_OPTION]: publishedOrigin1 },
       });
       clearedAgentId = cleared.id;
       expect(clearedAgentId).not.toBe(agentId);
@@ -871,9 +919,14 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       });
       expect(afterClearRow.terminalId).toBe(terminalId);
 
-      // Fake-claude received `/clear` in-process and rotated its native sessionId.
+      // Stage 1 in-process reset ran without restarting fake-claude: `/clear` rotated native sessionId on the same PID.
       const eventsAfterClear = await readEvents(ctx.eventLogPath);
-      expect(eventsAfterClear.some((e) => e.event === "reset_completed" && e.command === "/clear")).toBe(true);
+      const clearResets = eventsAfterClear.filter((e) => e.event === "reset_completed" && e.command === "/clear");
+      expect(clearResets).toHaveLength(1);
+      expect(clearResets[0]!.pid).toBe(activePid);
+      expect(pidAlive(activePid)).toBe(true);
+      expect(eventsAfterClear.filter((e) => e.event === "session_init" && e.reason === "startup")).toHaveLength(1);
+      expect(new Set(eventsAfterClear.map((e) => e.pid))).toEqual(new Set([activePid]));
 
       // Old timeline must not leak into cleared chat; new message works cleanly on the same pane.
       const clearTimelineBefore = extractTimelineTexts(await ctx.client.fetchAgentTimeline(clearedAgentId));
@@ -888,21 +941,37 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         return extractAgentStatus(snap) === "idle" ? true : undefined;
       });
 
-      // Step 5b: chained `/new` flow using clearedAgent's updated muxOrigin.
-      const snapBeforeNew = await ctx.client.fetchAgent(clearedAgentId);
-      const publishedOrigin2 = extractProviderOptions(snapBeforeNew)?.[MUX_ORIGIN_OPTION] as
-        | { terminalId?: string; paneId?: string; agentId?: string }
-        | undefined;
-      const origin2 =
-        publishedOrigin2?.terminalId === terminalId && publishedOrigin2.agentId === clearedAgentId
-          ? publishedOrigin2
-          : { terminalId, paneId: terminalId, agentId: clearedAgentId };
+      // Step 5b: chained `/new` flow using clearedAgent's updated muxOrigin + cloned model/thinking.
+      const beforeNew = await waitFor("published muxOrigin with model before /new", async () => {
+        const snap = await ctx.client.fetchAgent(clearedAgentId);
+        const origin = extractProviderOptions(snap)?.[MUX_ORIGIN_OPTION] as PublishedMuxOrigin | undefined;
+        if (
+          origin?.terminalId === terminalId &&
+          origin.agentId === clearedAgentId &&
+          origin.model === "claude-sonnet-4-5"
+        ) {
+          return { snap, origin };
+        }
+        return undefined;
+      });
+      const publishedOrigin2 = beforeNew.origin;
+      expect(publishedOrigin2).toMatchObject({
+        terminalId,
+        paneId: terminalId,
+        agentId: clearedAgentId,
+        model: "claude-sonnet-4-5",
+      });
+      const clonedModel2 = extractAgentModel(beforeNew.snap);
+      expect(clonedModel2).toBe("claude-sonnet-4-5");
+      const clonedThinking2 = extractAgentThinkingOptionId(beforeNew.snap);
 
       await ctx.client.archiveAgent(clearedAgentId);
       const fresh = await ctx.client.createAgent({
         provider: "mux-claude",
         cwd: ctx.workDir,
-        providerOptions: { [MUX_ORIGIN_OPTION]: origin2 },
+        model: clonedModel2,
+        ...(clonedThinking2 ? { thinkingOptionId: clonedThinking2 } : {}),
+        providerOptions: { [MUX_ORIGIN_OPTION]: publishedOrigin2 },
       });
       newAgentId = fresh.id;
       expect(newAgentId).not.toBe(clearedAgentId);
@@ -915,6 +984,15 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         return row?.paseoAgentId === newAgentId ? row : undefined;
       });
       expect(afterNewRow.terminalId).toBe(terminalId);
+
+      // Chained `/new` also took Stage 1 in-process reset without restarting fake-claude.
+      const eventsAfterNew = await readEvents(ctx.eventLogPath);
+      const resetsAfterNew = eventsAfterNew.filter((e) => e.event === "reset_completed" && e.command === "/clear");
+      expect(resetsAfterNew).toHaveLength(2);
+      expect(resetsAfterNew[1]!.pid).toBe(activePid);
+      expect(pidAlive(activePid)).toBe(true);
+      expect(eventsAfterNew.filter((e) => e.event === "session_init" && e.reason === "startup")).toHaveLength(1);
+      expect(new Set(eventsAfterNew.map((e) => e.pid))).toEqual(new Set([activePid]));
 
       await ctx.client.sendMessage(newAgentId, "after-new-turn", { messageId: "lc-after-new" });
       await waitFor("after-new turn completion", async () => {

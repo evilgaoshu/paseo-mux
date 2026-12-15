@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { BackendError } from "../server/backend/types.js";
+import { bindingOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -228,6 +230,383 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
     });
   });
 
+  it("keeps Stage 1 in-process /clear for Claude Code when Paseo clones unchanged model/thinkingOption, and restarts only when changed", async () => {
+    const runScenario = async (scenario: {
+      origin: { terminalId: string; paneId: string; model?: string; thinkingOption?: string };
+      config: ProviderSessionConfig;
+      leaderArgv?: string[];
+    }) => {
+      const signals: number[] = [];
+      const prompts: Array<Record<string, unknown>> = [];
+      const starts: Array<Record<string, unknown>> = [];
+      let phase: "old" | "shell" | "restarted" = "old";
+      let sessionId = "claude-old-1111";
+      let clock = 0;
+
+      const adapter = {
+        ...claudeAdapter,
+        inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }),
+      };
+
+      const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [
+              {
+                pane_id: "hc:t1",
+                terminal_id: "hc:t1",
+                workspace_id: "hc:ws:repo",
+                tab_id: "hc:tab:repo:main",
+                focused: true,
+                agent_status: "idle",
+                cwd: "/repo",
+                foreground_cwd: "/repo",
+                revision: 1,
+              },
+            ],
+          };
+        }
+        if (method === "agent.list" || method === "agent.get") {
+          const agents =
+            phase === "shell"
+              ? []
+              : [
+                  {
+                    terminal_id: "hc:t1",
+                    name: "paseo-claude",
+                    agent: "claude",
+                    agent_status: "idle",
+                    agent_session: { source: "herdr-core:claude-pid", agent: "claude", kind: "id", value: sessionId },
+                    workspace_id: "hc:ws:repo",
+                    tab_id: "hc:tab:repo:main",
+                    pane_id: "hc:t1",
+                    focused: true,
+                    interactive_ready: true,
+                    cwd: "/repo",
+                    revision: 1,
+                  },
+                ];
+          if (method === "agent.get") {
+            if (!agents[0]) throw new BackendError("agent_not_found", "gone");
+            return { type: "agent_info", agent: agents[0] };
+          }
+          return { type: "agent_list", agents };
+        }
+        if (method === "pane.process_info") {
+          const pid = phase === "old" ? 200 : phase === "shell" ? 100 : 201;
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "hc:t1",
+              shell_pid: 100,
+              foreground_process_group_id: pid,
+              foreground_processes: [
+                phase === "shell"
+                  ? { pid: 100, name: "zsh", argv0: "-zsh", argv: ["-zsh"] }
+                  : { pid, name: "claude", argv0: "claude", argv: scenario.leaderArgv ?? ["claude"] },
+              ],
+            },
+          };
+        }
+        if (method === "pane.process_identity") {
+          const pid = phase === "old" ? 200 : phase === "shell" ? 100 : 201;
+          return { type: "pane_process_identity", supported: true, remote: false, host: null, pid, instanceId: `${pid}@s`, tty: "/dev/ttys001" };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "hc:t1", text: "❯ \n" } };
+        }
+        if (method === "pane.send_keys") {
+          return { type: "ok" };
+        }
+        if (method === "agent.prompt") {
+          prompts.push(params ?? {});
+          if (params?.text === "/clear") sessionId = "claude-new-2222";
+          return {
+            type: "agent_prompted",
+            agent: {
+              terminal_id: "hc:t1",
+              name: "paseo-claude",
+              agent: "claude",
+              agent_status: "idle",
+              agent_session: { source: "herdr-core:claude-pid", agent: "claude", kind: "id", value: sessionId },
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              pane_id: "hc:t1",
+              focused: true,
+              interactive_ready: true,
+              revision: 2,
+            },
+          };
+        }
+        if (method === "agent.start") {
+          starts.push(params ?? {});
+          phase = "restarted";
+          sessionId = "claude-restarted-3333";
+          return {
+            type: "agent_started",
+            agent: {
+              terminal_id: "hc:t1",
+              name: "paseo-claude",
+              agent: null,
+              agent_status: "unknown",
+              agent_session: null,
+              workspace_id: "hc:ws:repo",
+              tab_id: "hc:tab:repo:main",
+              pane_id: "hc:t1",
+              focused: true,
+              launch_pending: true,
+              interactive_ready: false,
+              revision: 2,
+            },
+          };
+        }
+        throw new Error(`unexpected method: ${method}`);
+      });
+
+      const result = await resetAgentInPane(
+        {
+          request,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          signal: (pid) => {
+            signals.push(pid);
+            phase = "shell";
+          },
+          checkDirectory: async () => {},
+          readProcessInstanceId: async (pid) => `${pid}@s`,
+          inspectLocalProcess: async (pid) => ({
+            pid,
+            name: "zsh",
+            argv: ["-zsh"],
+            cmdline: "-zsh",
+            instanceId: `${pid}@s`,
+          }),
+        },
+        adapter,
+        scenario.config,
+        scenario.origin,
+        new AbortController().signal,
+      );
+      return { signals, prompts, starts, result };
+    };
+
+    // 1. Unchanged cloned model + thinkingOption (common Paseo `/clear` case): in-process `/clear`, zero SIGTERM.
+    const unchanged = await runScenario({
+      origin: { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-opus-4-6", thinkingOption: "high" },
+      config: { ...BASE_CONFIG, model: "claude-opus-4-6", thinkingOption: "high" },
+    });
+    expect(unchanged.signals).toEqual([]);
+    expect(unchanged.starts).toEqual([]);
+    expect(unchanged.prompts).toEqual([{ target: "hc:t1", text: "/clear", expected_pid: 200 }]);
+    expect(unchanged.result?.sessionRef).toEqual({ kind: "id", value: "claude-new-2222" });
+
+    // 2. Unchanged model with thinkingOption omitted on replacement config: still in-process `/clear`.
+    const unchangedModelOnly = await runScenario({
+      origin: { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-sonnet-4-6", thinkingOption: "high" },
+      config: { ...BASE_CONFIG, model: "claude-sonnet-4-6" },
+    });
+    expect(unchangedModelOnly.signals).toEqual([]);
+    expect(unchangedModelOnly.prompts).toEqual([{ target: "hc:t1", text: "/clear", expected_pid: 200 }]);
+
+    // 3. Legacy origin without model/thinkingOption, but running CLI argv already matches: still in-process `/clear`.
+    const argvMatch = await runScenario({
+      origin: { terminalId: "hc:t1", paneId: "hc:t1" },
+      config: { ...BASE_CONFIG, model: "sonnet", thinkingOption: "high" },
+      leaderArgv: ["claude", "--model", "sonnet", "--effort", "high"],
+    });
+    expect(argvMatch.signals).toEqual([]);
+    expect(argvMatch.prompts).toEqual([{ target: "hc:t1", text: "/clear", expected_pid: 200 }]);
+
+    // 4. User explicitly changed model in replacement draft: skip Stage 1 and restart with new flags.
+    const changedModel = await runScenario({
+      origin: { terminalId: "hc:t1", paneId: "hc:t1", model: "sonnet", thinkingOption: "high" },
+      config: { ...BASE_CONFIG, model: "opus", thinkingOption: "high" },
+      leaderArgv: ["claude", "--model", "sonnet", "--effort", "high"],
+    });
+    expect(changedModel.prompts).toEqual([]);
+    expect(changedModel.signals).toEqual([200]);
+    expect(changedModel.starts[0]).toMatchObject({
+      kind: "claude",
+      pane_id: "hc:t1",
+      args: ["--model", "opus", "--effort", "high"],
+    });
+    expect(changedModel.result?.sessionRef).toEqual({ kind: "id", value: "claude-restarted-3333" });
+
+    // 5. Terminal switched model to opus (recorded in origin) while launch argv still says sonnet:
+    //    switching back to sonnet in Paseo must still restart rather than trusting stale launch argv.
+    const staleArgv = await runScenario({
+      origin: { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-opus-4-6", thinkingOption: "high" },
+      config: { ...BASE_CONFIG, model: "sonnet", thinkingOption: "high" },
+      leaderArgv: ["claude", "--model", "sonnet", "--effort", "high"],
+    });
+    expect(staleArgv.prompts).toEqual([]);
+    expect(staleArgv.signals).toEqual([200]);
+    expect(staleArgv.starts[0]).toMatchObject({
+      kind: "claude",
+      args: ["--model", "sonnet", "--effort", "high"],
+    });
+
+    // 6. Switching to native-default or Claude `off` (empty launch args) skips Stage 1, restarts,
+    //    and strips prior --model/--effort flags while keeping custom user flags.
+    const toNativeDefault = await runScenario({
+      origin: { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-opus-4-6", thinkingOption: "high" },
+      config: { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "off" },
+      leaderArgv: ["claude", "--dangerously-skip-permissions", "--model", "opus", "--effort", "high"],
+    });
+    expect(toNativeDefault.prompts).toEqual([]);
+    expect(toNativeDefault.signals).toEqual([200]);
+    expect(toNativeDefault.starts[0]).toMatchObject({
+      kind: "claude",
+      pane_id: "hc:t1",
+      args: ["--dangerously-skip-permissions"],
+    });
+    expect(toNativeDefault.result?.sessionRef).toEqual({ kind: "id", value: "claude-restarted-3333" });
+  });
+
+  it("keeps Stage 1 in-process /new for Codex and degraded Pi when cloned model/thinkingOption is unchanged", async () => {
+    // Codex with cloned model + reasoning effort matching origin (and argv fallback).
+    for (const scenario of [
+      {
+        label: "codex matching origin",
+        origin: { terminalId: "hc:c1", paneId: "hc:c1", model: "gpt-5.4", thinkingOption: "high" },
+        argv: ["codex"],
+      },
+      {
+        label: "codex legacy origin matching argv -c",
+        origin: { terminalId: "hc:c1", paneId: "hc:c1" },
+        argv: ["codex", "-c", "approval_policy=on-request", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high"],
+      },
+    ]) {
+      const signals: number[] = [];
+      const prompts: Array<Record<string, unknown>> = [];
+      let sessionId = "codex-old-1";
+      let clock = 0;
+
+      const adapter = {
+        ...codexAdapter,
+        inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }),
+      };
+
+      const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [{ pane_id: "hc:c1", terminal_id: "hc:c1", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+          };
+        }
+        if (method === "agent.list") {
+          return {
+            type: "agent_list",
+            agents: [{ terminal_id: "hc:c1", name: "codex-main", agent: "codex", agent_status: "idle", agent_session: { source: "hc:codex-hook", agent: "codex", kind: "id", value: sessionId }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:c1", focused: true, interactive_ready: true, cwd: "/repo", revision: 1 }],
+          };
+        }
+        if (method === "pane.process_info") {
+          return { type: "pane_process_info", process_info: { pane_id: "hc:c1", shell_pid: 10, foreground_process_group_id: 310, foreground_processes: [{ pid: 310, name: "codex", argv0: "codex", argv: scenario.argv }] } };
+        }
+        if (method === "pane.process_identity") {
+          return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 310, instanceId: "310@1", tty: null };
+        }
+        if (method === "pane.read") {
+          return { type: "pane_read", read: { pane_id: "hc:c1", text: "› \n" } };
+        }
+        if (method === "agent.prompt") {
+          prompts.push(params ?? {});
+          if (params?.text === "/new") sessionId = "codex-new-2";
+          return {
+            type: "agent_prompted",
+            agent: { terminal_id: "hc:c1", name: "codex-main", agent: "codex", agent_status: "idle", agent_session: { source: "hc:codex-hook", agent: "codex", kind: "id", value: sessionId }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:c1", focused: true, interactive_ready: true, revision: 2 },
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const res = await resetAgentInPane(
+        {
+          request,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          signal: (pid) => signals.push(pid),
+          checkDirectory: async () => {},
+          readProcessInstanceId: async (pid) => `${pid}@1`,
+        },
+        adapter,
+        { ...BASE_CONFIG, model: "gpt-5.4", thinkingOption: "high" },
+        scenario.origin,
+        new AbortController().signal,
+      );
+      expect(signals, scenario.label).toEqual([]);
+      expect(prompts, scenario.label).toEqual([{ target: "hc:c1", text: "/new", expected_pid: 310 }]);
+      expect(res?.sessionRef, scenario.label).toEqual({ kind: "id", value: "codex-new-2" });
+    }
+
+    // Degraded Pi (no companion) with unchanged cloned model/thinkingOption: still uses in-process `/new`.
+    const piSignals: number[] = [];
+    const piPrompts: Array<Record<string, unknown>> = [];
+    let piSession = "/sessions/pi-old.jsonl";
+    let piClock = 0;
+
+    const degradedPi = {
+      ...realPiAdapter,
+      checkResetInput: async () => null,
+      inputReachable: async () => "degraded" as const,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `backend:${pid}@1` }),
+    };
+    const piRequest = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [{ pane_id: "hc:p2", terminal_id: "hc:p2", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "agent.list") {
+        return {
+          type: "agent_list",
+          agents: [{ terminal_id: "hc:p2", name: "pi-deg", agent: "pi", agent_status: "idle", agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: piSession }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:p2", focused: true, interactive_ready: true, cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "pane.process_info") {
+        return { type: "pane_process_info", process_info: { pane_id: "hc:p2", shell_pid: 10, foreground_process_group_id: 410, foreground_processes: [{ pid: 410, name: "node", argv0: "pi", argv: ["pi"] }] } };
+      }
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 410, instanceId: "410@1", tty: null };
+      }
+      if (method === "agent.prompt") {
+        piPrompts.push(params ?? {});
+        if (params?.text === "/new") piSession = "/sessions/pi-new.jsonl";
+        return {
+          type: "agent_prompted",
+          agent: { terminal_id: "hc:p2", name: "pi-deg", agent: "pi", agent_status: "idle", agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: piSession }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:p2", focused: true, interactive_ready: true, revision: 2 },
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const piRes = await resetAgentInPane(
+      {
+        request: piRequest,
+        now: () => piClock,
+        sleep: async (ms) => {
+          piClock += ms;
+        },
+        signal: (pid) => piSignals.push(pid),
+        checkDirectory: async () => {},
+        readProcessInstanceId: async (pid) => `${pid}@1`,
+      },
+      degradedPi,
+      { ...BASE_CONFIG, model: "anthropic/claude-sonnet-4-5", thinkingOption: "high" },
+      { terminalId: "hc:p2", paneId: "hc:p2", model: "anthropic/claude-sonnet-4-5", thinkingOption: "high" },
+      new AbortController().signal,
+    );
+    expect(piSignals).toEqual([]);
+    expect(piPrompts).toEqual([{ target: "hc:p2", text: "/new", expected_pid: 410 }]);
+    expect(piRes?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
+  });
+
   it("resets Pi in-process via /new and syncs live model/thinking via companion configure without SIGTERM", async () => {
     const signals: number[] = [];
     const prompts: Array<Record<string, unknown>> = [];
@@ -304,6 +683,39 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
     expect(prompts).toEqual([{ target: "hc:p1", text: "/new", expected_pid: 210 }]);
     expect(configured).toEqual([{ model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high" }]);
     expect(result?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
+
+    // Switching Pi to native-default when model is unchanged (legacy origin, clean argv) keeps Stage 1 `/new`
+    // and never passes `native-default` to `adapter.configure` (only syncs `thinkingLevel`).
+    configured.length = 0;
+    prompts.length = 0;
+    sessionPath = "/sessions/pi-old-2.jsonl";
+    const nativeWithThinking = await resetAgentInPane(
+      {
+        request,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        signal: (pid) => signals.push(pid),
+        checkDirectory: async () => {},
+        readProcessInstanceId: async (pid) => `${pid}@1`,
+        inspectLocalProcess: async (pid) => ({
+          pid,
+          name: "zsh",
+          argv: ["-zsh"],
+          cmdline: "-zsh",
+          instanceId: `${pid}@1`,
+        }),
+      },
+      adapter,
+      { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "medium" },
+      { terminalId: "hc:p1", paneId: "hc:p1" },
+      new AbortController().signal,
+    );
+    expect(signals).toEqual([]);
+    expect(prompts).toEqual([{ target: "hc:p1", text: "/new", expected_pid: 210 }]);
+    expect(configured).toEqual([{ thinkingLevel: "medium" }]);
+    expect(nativeWithThinking?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
   });
 
   it("falls back to Stage 2 in-pane restart when in-process /new does not switch sessionRef (e.g. Codex without hooks)", async () => {
@@ -1254,7 +1666,8 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     };
 
     const openSessions = new OpenSessions();
-    const resets: Array<{ terminalId: string; agentId?: string }> = [];
+    const resets: Array<{ terminalId: string; agentId?: string; model?: string; thinkingOption?: string }> = [];
+    const resetConfigs: ProviderSessionConfig[] = [];
     const launches: ProviderSessionConfig[] = [];
 
     const backend = await FakeBackend.create();
@@ -1325,7 +1738,13 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
           }
         : {}),
       resetInPane: async (cfg, origin) => {
-        resets.push({ terminalId: origin.terminalId, agentId: cfg.env?.PASEO_AGENT_ID });
+        resetConfigs.push(cfg);
+        resets.push({
+          terminalId: origin.terminalId,
+          agentId: cfg.env?.PASEO_AGENT_ID,
+          ...(origin.model ? { model: origin.model } : {}),
+          ...(origin.thinkingOption ? { thinkingOption: origin.thinkingOption } : {}),
+        });
         activeSessionId = "sess-new";
         return {
           agentName: "agent-one",
@@ -1361,7 +1780,7 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     const events: ProviderEvent[] = [];
     connection.onEvent((event) => events.push(event));
 
-    return { connection, events, resets, launches };
+    return { connection, events, resets, resetConfigs, launches, oldTranscript };
   }
 
   it("publishes muxOrigin on bind, preserves it across draft probes, and resets the original pane in-place after /clear", async () => {
@@ -1530,6 +1949,282 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     expect(launches).toHaveLength(2);
 
     await connection.close();
+  });
+
+  it("propagates initial and transcript-updated model/thinkingOption on muxOrigin into resetInPane on /clear", async () => {
+    const archived = new Set<string>();
+    const { connection, events, resets, launches, oldTranscript } = await setupProviderRig({ archived });
+    oldTranscript.model = "claude-opus-4-6";
+    oldTranscript.thinkingLevel = "high";
+
+    await connection.send({
+      type: "session.open",
+      requestId: "open-cfg-1",
+      sessionId: "s-cfg-1",
+      config: {
+        ...BASE_CONFIG,
+        model: "sonnet",
+        thinkingOption: "medium",
+        env: { PASEO_AGENT_ID: "paseo-cfg-1" },
+        providerOptions: { [MUX_BIND_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1" } },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-cfg-1")).toBe(true),
+    );
+
+    const cfgEvents = events.filter(
+      (e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config" && e.sessionId === "s-cfg-1",
+    );
+    const latestOrigin = cfgEvents.at(-1)?.config.providerOptions?.[MUX_ORIGIN_OPTION];
+    expect(latestOrigin).toEqual({
+      terminalId: "tmux:%1",
+      paneId: "tmux:%1",
+      agentId: "paseo-cfg-1",
+      model: "claude-opus-4-6",
+      thinkingOption: "high",
+    });
+
+    archived.add("paseo-cfg-1");
+    await connection.send({ type: "session.close", requestId: "close-cfg-1", sessionId: "s-cfg-1" });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-cfg-1")).toBe(true),
+    );
+
+    await connection.send({
+      type: "session.open",
+      requestId: "open-cfg-2",
+      sessionId: "s-cfg-2",
+      config: {
+        ...BASE_CONFIG,
+        model: "claude-opus-4-6",
+        thinkingOption: "high",
+        env: { PASEO_AGENT_ID: "paseo-cfg-2" },
+        providerOptions: { [MUX_ORIGIN_OPTION]: latestOrigin! },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-cfg-2")).toBe(true),
+    );
+
+    expect(launches).toEqual([]);
+    expect(resets).toEqual([
+      {
+        terminalId: "tmux:%1",
+        agentId: "paseo-cfg-2",
+        model: "claude-opus-4-6",
+        thinkingOption: "high",
+      },
+    ]);
+
+    // Chained /clear on s-cfg-2 (at Turn 0 before any transcript) also carries model/thinkingOption on muxOrigin.
+    const s2Cfg = events.find(
+      (e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config" && e.sessionId === "s-cfg-2",
+    );
+    expect(s2Cfg?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toEqual({
+      terminalId: "tmux:%1",
+      paneId: "tmux:%1",
+      agentId: "paseo-cfg-2",
+      model: "claude-opus-4-6",
+      thinkingOption: "high",
+    });
+
+    await connection.close();
+  });
+
+  it("preserves native-default into resetInPane on /clear while stripping it from session.create and fallback launch", async () => {
+    const archived = new Set<string>();
+    const { connection, events, resets, resetConfigs, launches, oldTranscript } = await setupProviderRig({ archived });
+    oldTranscript.model = "claude-opus-4-6";
+    oldTranscript.thinkingLevel = "high";
+
+    await connection.send({
+      type: "session.open",
+      requestId: "open-nd-1",
+      sessionId: "s-nd-1",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "paseo-nd-1" },
+        providerOptions: { [MUX_BIND_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1" } },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-1")).toBe(true),
+    );
+    const origin1 = events
+      .filter((e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config" && e.sessionId === "s-nd-1")
+      .at(-1)?.config.providerOptions?.[MUX_ORIGIN_OPTION];
+    expect(origin1).toMatchObject({ terminalId: "tmux:%1", agentId: "paseo-nd-1", model: "claude-opus-4-6" });
+
+    archived.add("paseo-nd-1");
+    await connection.send({ type: "session.close", requestId: "close-nd-1", sessionId: "s-nd-1" });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-nd-1")).toBe(true),
+    );
+
+    // /clear replacement selects `native-default`: resetInPane must see `NATIVE_DEFAULT_MODEL`,
+    // while the replacement session's published `muxOrigin` never contains `native-default`.
+    await connection.send({
+      type: "session.open",
+      requestId: "open-nd-2",
+      sessionId: "s-nd-2",
+      config: {
+        ...BASE_CONFIG,
+        model: NATIVE_DEFAULT_MODEL,
+        env: { PASEO_AGENT_ID: "paseo-nd-2" },
+        providerOptions: { [MUX_ORIGIN_OPTION]: origin1! },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-2")).toBe(true),
+    );
+
+    expect(resets).toHaveLength(1);
+    expect(resetConfigs[0]?.model).toBe(NATIVE_DEFAULT_MODEL);
+    expect(resets[0]?.model).toBe("claude-opus-4-6");
+    expect(launches).toEqual([]);
+    const s2Cfg = events.find(
+      (e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config" && e.sessionId === "s-nd-2",
+    );
+    expect(s2Cfg?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toEqual({
+      terminalId: "tmux:%1",
+      paneId: "tmux:%1",
+      agentId: "paseo-nd-2",
+    });
+
+    // Fresh non-origin launch with `native-default` still strips `NATIVE_DEFAULT_MODEL` before fallback `launch()`.
+    await connection.send({
+      type: "session.open",
+      requestId: "open-nd-fresh",
+      sessionId: "s-nd-fresh",
+      config: {
+        ...BASE_CONFIG,
+        model: NATIVE_DEFAULT_MODEL,
+        env: { PASEO_AGENT_ID: "paseo-nd-fresh" },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-fresh")).toBe(true),
+    );
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.model).toBeUndefined();
+
+    await connection.close();
+  });
+
+  it("refreshes muxOrigin on onSnapshot while state.connected is false during reconnect after initial validation (E-P2-1)", async () => {
+    const store = new FakeTranscript();
+    store.set([{ id: "u1", kind: "user", text: "hi" }, { id: "a1", kind: "assistant", text: "hello" }]);
+    store.model = "claude-sonnet-4-6";
+    store.thinkingLevel = "medium";
+
+    const adapter = makeFakeAdapter(store, { launch: { kind: "fake", args: () => [] } });
+    const agent = {
+      terminal_id: "tmux:%1",
+      name: "reconn-agent",
+      agent: "fake",
+      agent_status: "idle" as const,
+      agent_session: { source: "tmux:fake", agent: "fake", kind: "id" as const, value: "fake-session-1" },
+      workspace_id: "tmux:ws:$0",
+      tab_id: "tmux:tab:@0",
+      pane_id: "tmux:%1",
+      focused: true,
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      launch_pending: false,
+      interactive_ready: true,
+      state_change_seq: 0,
+      completion_seq: null,
+      cwd: "/repo",
+      revision: 1,
+    };
+
+    // 1. Before initial validation succeeds (transient open failure), onSnapshot must NOT publish muxOrigin.
+    const unvalidatedEvents: ProviderEvent[] = [];
+    const unvalidatedSession = new MuxHarnessSession("unval-1", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => {
+        throw new Error("backend temporarily unavailable");
+      },
+      request: mockBackendRequest(async () => ({})),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => unvalidatedEvents.push(event),
+    });
+    try {
+      await unvalidatedSession.open({ ...BASE_CONFIG, env: { PASEO_AGENT_ID: "paseo-unval" } }, "skip");
+      expect(unvalidatedSession.state.connected).toBe(false);
+      expect(unvalidatedSession.isOriginPublishable()).toBe(false);
+      const prevSnap = unvalidatedSession.state.snapshot;
+      store.model = "claude-opus-4-6";
+      const nextSnap = await unvalidatedSession.state.reader!.snapshot(unvalidatedSession.signal);
+      unvalidatedSession.onSnapshot(prevSnap, nextSnap);
+      const unvalConfig = unvalidatedEvents.filter(
+        (e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config",
+      );
+      expect(unvalConfig.some((e) => e.config.providerOptions?.[MUX_ORIGIN_OPTION] !== undefined)).toBe(false);
+    } finally {
+      unvalidatedSession.close();
+    }
+
+    // 2. After initial validation, a reconnect snapshot while `state.connected === false` MUST still refresh `muxOrigin`.
+    store.model = "claude-sonnet-4-6";
+    store.thinkingLevel = "medium";
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("reconn-1", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: {
+          pane_id: "tmux:%1",
+          foreground_process_group_id: 100,
+          tty: "/dev/pts/1",
+          foreground_processes: [{ pid: 100, name: "fake" }],
+        },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    try {
+      await session.open({ ...BASE_CONFIG, env: { PASEO_AGENT_ID: "paseo-reconn" } }, "skip");
+      expect(session.state.connected).toBe(true);
+      expect(session.isOriginPublishable()).toBe(true);
+
+      // Simulate transient disconnect followed by reconnect's `doReadTranscript()` -> `onSnapshot()`
+      // running BEFORE `state.connected = true` is restored.
+      session.state.connected = false;
+      expect(session.isOriginPublishable()).toBe(true);
+      const beforeCount = events.length;
+      const prevSnap = session.state.snapshot;
+      store.model = "claude-opus-4-6";
+      store.thinkingLevel = "high";
+      const nextSnap = await session.state.reader!.snapshot(session.signal);
+      session.onSnapshot(prevSnap, nextSnap);
+
+      const reconnectConfigs = events
+        .slice(beforeCount)
+        .filter((e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config");
+      expect(reconnectConfigs).toHaveLength(1);
+      expect(reconnectConfigs[0]?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toEqual({
+        terminalId: "tmux:%1",
+        paneId: "tmux:%1",
+        agentId: "paseo-reconn",
+        model: "claude-opus-4-6",
+        thinkingOption: "high",
+      });
+
+      // After freeze(), originOptionValue() returns null so muxOrigin is never published for readonly sessions.
+      session.freeze("The bound agent was restarted", "restarted");
+      expect(session.originOptionValue()).toBeNull();
+    } finally {
+      session.close();
+    }
   });
 });
 

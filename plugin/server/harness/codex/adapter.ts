@@ -9,6 +9,7 @@ import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { readCodexLatestQuota } from "./quota.js";
 import { codexCatalogCacheKey, codexLaunchArgs, readCodexCatalog } from "./models.js";
+import { confirmCodexNewConversation } from "./reset-picker.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
 import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
@@ -149,6 +150,7 @@ export const codexAdapter: CodexAdapter = {
   readCatalog: (ctx) => readCodexCatalog({ host: ctx?.host }),
   getCatalogCacheKey: (options) => codexCatalogCacheKey(options),
   inProcessResetCommand: "/new",
+  confirmInProcessReset: confirmCodexNewConversation,
   cliVersion: { command: "codex", args: ["--version"], verifiedBaseline: "0.172.0" },
   resumeArgs,
   listCommands: listCodexCommands,

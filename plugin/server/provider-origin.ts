@@ -13,17 +13,25 @@ import type { OpenSessions } from "./bound-sessions.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PaseoSessionApi } from "./host.js";
-import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 
 const OriginOptionSchema = z.object({
   terminalId: z.string().min(1),
   paneId: z.string().min(1).optional(),
   agentId: z.string().min(1),
+  model: z.string().nullable().optional(),
+  thinkingOption: z.string().nullable().optional(),
 });
 const MAX_CONSUMED_ORIGINS = 512;
 
-export type ParsedOrigin = z.infer<typeof OriginOptionSchema>;
+export interface ParsedOrigin {
+  readonly terminalId: string;
+  readonly paneId?: string;
+  readonly agentId: string;
+  readonly model?: string;
+  readonly thinkingOption?: string;
+}
 export type ResetInPaneFn = (
   config: Parameters<NonNullable<SessionDeps["launch"]>>[0],
   origin: ResetOrigin,
@@ -119,7 +127,19 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
     return null;
   }
 
-  const candidate = parsedOrigin.data;
+  const rawCandidate = parsedOrigin.data;
+  const originModel = typeof rawCandidate.model === "string" && rawCandidate.model.trim() ? rawCandidate.model.trim() : undefined;
+  const originThinking =
+    typeof rawCandidate.thinkingOption === "string" && rawCandidate.thinkingOption.trim()
+      ? rawCandidate.thinkingOption.trim()
+      : undefined;
+  const candidate: ParsedOrigin = {
+    terminalId: rawCandidate.terminalId,
+    ...(rawCandidate.paneId ? { paneId: rawCandidate.paneId } : {}),
+    agentId: rawCandidate.agentId,
+    ...(originModel ? { model: originModel } : {}),
+    ...(originThinking ? { thinkingOption: originThinking } : {}),
+  };
   let allowReuse = true;
   const paseo = hooks.getPaseo?.() ?? null;
   const knownArchived = hooks.isAgentArchived?.(candidate.agentId) === true;
@@ -175,11 +195,25 @@ export interface WrapLaunchWithOriginReuseParams {
   resetInPane: ResetInPaneFn | null;
   consumedOrigins: ConsumedOriginTracker;
   pendingSteers?: PendingSteerStore;
+  /** Preserve an explicit `native-default` model choice into `resetInPane` without exposing it to `session.create()` or fallback `launch()`. */
+  requestedNativeDefaultModel?: boolean;
   isClosed: () => boolean;
 }
 
 export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParams): void {
-  const { adapter, session, deps, claims, claim, eligibleOrigin, resetInPane, consumedOrigins, pendingSteers, isClosed } = params;
+  const {
+    adapter,
+    session,
+    deps,
+    claims,
+    claim,
+    eligibleOrigin,
+    resetInPane,
+    consumedOrigins,
+    pendingSteers,
+    requestedNativeDefaultModel,
+    isClosed,
+  } = params;
   const launch = deps.launch!;
   deps.launch = async (config, signal) => {
     if (eligibleOrigin && resetInPane && !consumedOrigins.has(eligibleOrigin.agentId)) {
@@ -188,7 +222,11 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
         claims.set(session, originRelease);
         consumedOrigins.remember(eligibleOrigin.agentId);
         pendingSteers?.clear(eligibleOrigin.agentId);
-        const reused = await resetInPane(config, eligibleOrigin, signal);
+        const resetConfig =
+          requestedNativeDefaultModel && config.model === undefined
+            ? { ...config, model: NATIVE_DEFAULT_MODEL }
+            : config;
+        const reused = await resetInPane(resetConfig, eligibleOrigin, signal);
         if (reused) {
           if (!isClosed() && !signal.aborted && reused.terminalId !== eligibleOrigin.terminalId) {
             if (!deps.claimPane?.(reused.terminalId)) {

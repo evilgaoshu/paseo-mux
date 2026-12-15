@@ -334,6 +334,7 @@ export class MuxHarnessSession {
 
   async open(config: ProviderSessionConfig, history: "replay" | "skip" | "replay-live", requestId?: string): Promise<void> {
     let live: TimelineRow[] = [];
+    this.config.seedInitialConfig(config);
     this.approvals.begin(config);
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
     if (this.state.pendingSteers.length === 0) this.clearPendingSteers(true);
@@ -610,13 +611,21 @@ export class MuxHarnessSession {
     return this.validator.validateAgent(moveRetry, seq);
   }
 
-  private originOptionValue(): { terminalId: string; paneId?: string; agentId: string } | null {
+  /** True once initial validation completed, so active config updates (including reconnect snapshots) refresh `muxOrigin`. */
+  isOriginPublishable(): boolean {
+    return this.initialValidated;
+  }
+
+  originOptionValue(): ReturnType<typeof originOptionValue> {
+    const effective = this.config.effectiveConfig();
     return originOptionValue({
       terminalId: this.state.binding.terminalId,
       paneId: this.state.paneId,
       paseoAgentId: this.paseoAgentId,
       outcome: this.state.outcome,
       adapter: this.adapter,
+      model: effective.model,
+      thinkingOption: effective.thinkingOption,
     });
   }
 

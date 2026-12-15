@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "codex",
+  "scenario": "new-worktree-picker-nav-back",
+  "description": "`/new` worktree picker: initial -> `/new` -> Enter (picker) -> Down (`2. Create new Git worktree` highlighted) -> Esc (back to the composer, no new conversation)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-15T15:46:12.426Z",
+  "platform": "linux",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "44194e68e9bbaa9460bb301ef469cb3ac5817b9b74d239dba4a0160a41f6ef6b",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "codex/new-worktree-picker-nav-back.00-initial.screen.txt",
+      "screenSha256": "3d325c8ac548e0514c0d16d6459d6a59c7f8b20dcf98ab6de35cbeebbbbecc76",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-type-new",
+      "keys": [
+        "/new"
+      ],
+      "tmuxKeys": [
+        "/new"
+      ],
+      "screenFile": "codex/new-worktree-picker-nav-back.01-after-type-new.screen.txt",
+      "screenSha256": "35c5a2bf85ec8b45feac8a3094528633f192b35999727a9a0d8e1f9ea334e4b5",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-enter",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/new-worktree-picker-nav-back.02-after-enter.screen.txt",
+      "screenSha256": "0e30efdf5b06d71f275f2d13fcae93c969328ee6542b521ff91a07ace3459164",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-down",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "codex/new-worktree-picker-nav-back.03-after-down.screen.txt",
+      "screenSha256": "f4b3a70804853439bbf01fd9b45d67f826bc539bc384d2b09e616e54e19a2715",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 4,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "codex/new-worktree-picker-nav-back.04-after-esc.screen.txt",
+      "screenSha256": "3d325c8ac548e0514c0d16d6459d6a59c7f8b20dcf98ab6de35cbeebbbbecc76",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

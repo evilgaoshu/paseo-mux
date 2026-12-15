@@ -185,7 +185,7 @@ async function handleBindSessionOpen(
         return;
       }
       const config = { ...input.config };
-      if (config.model === NATIVE_DEFAULT_MODEL) delete config.model;
+      if (typeof config.model === "string" && config.model.trim() === NATIVE_DEFAULT_MODEL) delete config.model;
       await session.bind(config, input.requestId);
       if (ctx.isClosed() || reqSignal.aborted) session.close();
     } catch (error) {
@@ -276,6 +276,8 @@ async function handleCreateSessionOpen(
       pendingBinding(ctx.adapter, input.config.cwd), deps);
     registered = true;
     if (!session) return;
+    const requestedNativeDefaultModel =
+      typeof input.config.model === "string" && input.config.model.trim() === NATIVE_DEFAULT_MODEL;
     wrapLaunchWithOriginReuse({
       adapter: ctx.adapter,
       session,
@@ -286,6 +288,7 @@ async function handleCreateSessionOpen(
       resetInPane,
       consumedOrigins: ctx.consumedOrigins,
       pendingSteers: ctx.hooks.pendingSteers,
+      requestedNativeDefaultModel,
       isClosed: ctx.isClosed,
     });
     const onCancel = () => session.close();
@@ -297,7 +300,7 @@ async function handleCreateSessionOpen(
       }
       // This launch-only selection must never reach a harness as a literal model ID.
       const config = { ...input.config };
-      if (config.model === NATIVE_DEFAULT_MODEL) delete config.model;
+      if (requestedNativeDefaultModel) delete config.model;
       await session.create(config, input.history, input.requestId);
       if (ctx.isClosed() || reqSignal.aborted) session.close();
     } catch (error) {

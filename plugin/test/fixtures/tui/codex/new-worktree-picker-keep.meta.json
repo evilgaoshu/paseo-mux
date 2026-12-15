@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "codex",
+  "scenario": "new-worktree-picker-keep",
+  "description": "`/new` worktree picker: initial -> `/new` -> Enter (picker, `1. Use current Git worktree` highlighted) -> Enter (new conversation, idle composer)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-15T15:46:04.368Z",
+  "platform": "linux",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "127833e4aa6604058edd1cae7c5d1d9058bfc07edfd28058becf91c1ae956767",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "codex/new-worktree-picker-keep.00-initial.screen.txt",
+      "screenSha256": "3d325c8ac548e0514c0d16d6459d6a59c7f8b20dcf98ab6de35cbeebbbbecc76",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-type-new",
+      "keys": [
+        "/new"
+      ],
+      "tmuxKeys": [
+        "/new"
+      ],
+      "screenFile": "codex/new-worktree-picker-keep.01-after-type-new.screen.txt",
+      "screenSha256": "35c5a2bf85ec8b45feac8a3094528633f192b35999727a9a0d8e1f9ea334e4b5",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-enter",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/new-worktree-picker-keep.02-after-enter.screen.txt",
+      "screenSha256": "0e30efdf5b06d71f275f2d13fcae93c969328ee6542b521ff91a07ace3459164",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-enter-keep",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/new-worktree-picker-keep.03-after-enter-keep.screen.txt",
+      "screenSha256": "7accacce20fb1960f1deb6e12c8fd7278d9b0cf909bd3019edbbf6a2a2054bc9",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

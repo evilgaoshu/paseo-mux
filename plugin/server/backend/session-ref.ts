@@ -206,19 +206,23 @@ export function extractSessionRefFromArgv(
 /**
  * Strip session/resume/continue CLI flags from a running agent's `argv` while preserving other user-supplied
  * launch flags (e.g. `--dangerously-skip-permissions`, `--full-auto`, `--no-tools`), then append `configArgs`.
+ * Model and thinking/effort flags are dropped when `configArgs` overrides them, or when `clear` says the new
+ * launch goes back to the CLI default for that setting.
  */
 export function stripSessionArgsFromArgv(
   agentKind: string,
   argv: readonly string[] | null | undefined,
   configArgs: readonly string[] = [],
+  clear: { readonly model?: boolean; readonly thinking?: boolean } = {},
 ): string[] {
   const cleanConfig = configArgs.filter((arg) => !DISALLOWED_CONTROL_CHAR_RE.test(arg) && !/[\r\n\t]/.test(arg));
   if (!argv || argv.length < 2) return [...cleanConfig];
 
-  const overrideModel = cleanConfig.includes("--model") || cleanConfig.includes("-m");
-  const overrideThinking = cleanConfig.includes("--thinking");
-  const overrideEffort = cleanConfig.includes("--effort");
-  const overrideCodexEffort = cleanConfig.some((arg) => arg.startsWith("model_reasoning_effort="));
+  const overrideModel = clear.model === true || cleanConfig.includes("--model") || cleanConfig.includes("-m");
+  const overrideThinking = clear.thinking === true || cleanConfig.includes("--thinking");
+  const overrideEffort = clear.thinking === true || cleanConfig.includes("--effort");
+  const overrideCodexEffort =
+    clear.thinking === true || cleanConfig.some((arg) => arg.startsWith("model_reasoning_effort="));
 
   const valueFlags = new Set<string>();
   const boolFlags = new Set<string>(["--continue"]);

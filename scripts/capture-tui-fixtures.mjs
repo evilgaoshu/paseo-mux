@@ -2128,6 +2128,100 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           },
         ),
       );
+
+      /**
+       * `/new` in a git checkout opens "Where should the new conversation run?" before starting the new
+       * conversation (Paseo's in-place `/new` reset must answer it). Pre-trusted temp git repo, placeholder key:
+       * `/new` makes no model call.
+       * @param {string} scenario
+       * @param {string} description
+       * @param {SequenceActionSpec[]} pickerActions  keys sent once the picker is open
+       * @returns {SequenceSpec}
+       */
+      const codexNewPickerSeq = (scenario, description, pickerActions) => ({
+        agent: /** @type {const} */ ("codex"),
+        scenario,
+        description,
+        captureMode: /** @type {const} */ ("safe"),
+        isolatedConfig: true,
+        gitInit: true,
+        argv: ["codex", "-c", 'approval_policy="on-request"'],
+        extraEnv: (/** @type {{ cwd: string; configDir: string }} */ { configDir }) => ({
+          CODEX_HOME: configDir,
+          OPENAI_API_KEY: placeholderOpenAiKey,
+        }),
+        setup: async (/** @type {{ cwd: string; configDir: string }} */ { cwd, configDir }) => {
+          await fsp.writeFile(path.join(configDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: placeholderOpenAiKey }));
+          await fsp.writeFile(
+            path.join(configDir, "config.toml"),
+            `check_for_update_on_startup = false\n\n[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"\n`,
+          );
+        },
+        initialExpectedStatus: /** @type {const} */ ("idle"),
+        initialExpectedDialog: false,
+        initialWaitFor: /^›\s/m,
+        actions: [
+          {
+            label: "after-type-new",
+            keys: ["/new"],
+            expectedStatus: /** @type {const} */ ("idle"),
+            expectedDialog: false,
+            waitFor: /^› \/new\b/m,
+            settleMs: 1500,
+          },
+          {
+            label: "after-enter",
+            keys: ["enter"],
+            expectedStatus: /** @type {const} */ ("blocked"),
+            // Not an approval or trust dialog: no approval card may be offered for it.
+            expectedDialog: false,
+            waitFor: /Where should the new conversation run\?/,
+            settleMs: 1500,
+          },
+          ...pickerActions,
+        ],
+      });
+
+      specs.push(
+        codexNewPickerSeq(
+          "new-worktree-picker-keep",
+          "`/new` worktree picker: initial -> `/new` -> Enter (picker, `1. Use current Git worktree` highlighted) -> Enter (new conversation, idle composer)",
+          [
+            {
+              label: "after-enter-keep",
+              keys: ["enter"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Where should the new conversation run\?/,
+              waitFor: /^›\s/m,
+              settleMs: 1500,
+            },
+          ],
+        ),
+        codexNewPickerSeq(
+          "new-worktree-picker-nav-back",
+          "`/new` worktree picker: initial -> `/new` -> Enter (picker) -> Down (`2. Create new Git worktree` highlighted) -> Esc (back to the composer, no new conversation)",
+          [
+            {
+              label: "after-down",
+              keys: ["down"],
+              expectedStatus: "blocked",
+              expectedDialog: false,
+              waitFor: /^› 2\. Create new Git worktree/m,
+              settleMs: 1000,
+            },
+            {
+              label: "after-esc",
+              keys: ["esc"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Where should the new conversation run\?/,
+              waitFor: /^›\s/m,
+              settleMs: 1500,
+            },
+          ],
+        ),
+      );
     } else if (agent === "pi") {
       /**
        * @param {string} scenario

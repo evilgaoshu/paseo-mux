@@ -20,6 +20,7 @@ import { supportsApprovals } from "./approvals.js";
 import type { PaseoSessionApi } from "./host.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
+import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { PendingSteerStore } from "./pending-steers.js";
@@ -234,13 +235,23 @@ export function buildMuxAgentMetadata(
   };
 }
 
+export type MuxOriginOptionValue = {
+  terminalId: string;
+  paneId?: string;
+  agentId: string;
+  model?: string;
+  thinkingOption?: string;
+};
+
 export function originOptionValue(params: {
   terminalId: string;
   paneId: string | null;
   paseoAgentId: string | null;
   outcome: SessionState["outcome"];
   adapter: Pick<HarnessAdapter, "launch">;
-}): { terminalId: string; paneId?: string; agentId: string } | null {
+  model?: string | null;
+  thinkingOption?: string | null;
+}): MuxOriginOptionValue | null {
   if (
     !params.paseoAgentId ||
     !params.adapter.launch ||
@@ -250,10 +261,16 @@ export function originOptionValue(params: {
   ) {
     return null;
   }
+  const rawModel = typeof params.model === "string" ? params.model.trim() : "";
+  const model = rawModel && rawModel !== NATIVE_DEFAULT_MODEL ? rawModel : undefined;
+  const rawThinking = typeof params.thinkingOption === "string" ? params.thinkingOption.trim() : "";
+  const thinkingOption = rawThinking || undefined;
   return {
     terminalId: params.terminalId,
     ...(params.paneId ? { paneId: params.paneId } : {}),
     agentId: params.paseoAgentId,
+    ...(model ? { model } : {}),
+    ...(thinkingOption ? { thinkingOption } : {}),
   };
 }
 

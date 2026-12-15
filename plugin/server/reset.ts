@@ -43,11 +43,9 @@ import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
 import { supportsConfigure } from "./config.js";
+import { planInPaneResetConfig, type ResetOrigin } from "./reset-config.js";
 
-export interface ResetOrigin {
-  readonly terminalId: string;
-  readonly paneId?: string;
-}
+export type { ResetOrigin };
 
 export interface ResetInPaneDeps {
   request: BackendRequestFn;
@@ -190,7 +188,7 @@ export async function resetAgentInPane(
   }
 
   const listTargetedAgents = async (): Promise<AgentInfo[]> =>
-    AgentListResultSchema.parse(await call("agent.list", { terminal_id: origin.terminalId })).agents;
+    AgentListResultSchema.parse(await call("agent.list", { terminal_id: origin.terminalId, pane_only: true })).agents;
 
   let liveAgent = (await listTargetedAgents().catch(() => [])).find(
     (candidate) => candidate.terminal_id === origin.terminalId,
@@ -348,9 +346,14 @@ export async function resetAgentInPane(
       // Stage 1: Try in-process native reset (`/clear` or `/new`) when `oldRef` is known and not pinned by CLI argv.
       const resetCmd = adapter.inProcessResetCommand;
       const hasArgvPinnedSession = extractSessionRefFromArgv(kind, leaderArgv) !== null;
-      const configLaunchArgs = launch.args(config);
-      let canApplyConfigInProcess = configLaunchArgs.length === 0;
-      if (!canApplyConfigInProcess && supportsConfigure(adapter) && typeof adapter.inputReachable === "function") {
+      const resetConfigPlan = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
+      let canApplyConfigInProcess = resetConfigPlan.unchanged;
+      if (
+        !canApplyConfigInProcess &&
+        resetConfigPlan.canUseLiveConfigure &&
+        supportsConfigure(adapter) &&
+        typeof adapter.inputReachable === "function"
+      ) {
         const paneCaps = deps.capabilities?.(target.paneId);
         const mode = await adapter
           .inputReachable(pid, {
@@ -378,10 +381,24 @@ export async function resetAgentInPane(
         if (signal.aborted) throw abortedError();
 
         if (delivery.type === "accepted" || delivery.type === "uncertain") {
-          const resetDeadline = now() + inProcessTimeoutMs;
+          let resetDeadline = now() + inProcessTimeoutMs;
+          // An agent may ask how to run the reset (Codex `/new` worktree picker). Answered at most once, with
+          // guarded keys only; an unrecognised picker gets no key and the reset falls back below once it times out.
+          let pickerPending = typeof adapter.confirmInProcessReset === "function";
           while (now() < resetDeadline) {
             await sleep(POLL_MS);
             if (signal.aborted) throw abortedError();
+            if (pickerPending) {
+              const answer = await adapter
+                .confirmInProcessReset!({ pid, paneId: target.paneId }, promptCtx)
+                .catch((error) => ({ type: "uncertain" as const, message: describe(error) }));
+              if (signal.aborted) throw abortedError();
+              if (answer.type === "confirmed" || answer.type === "uncertain") {
+                pickerPending = false;
+                // The new session starts only after the answer: give it the full wait from here.
+                resetDeadline = now() + inProcessTimeoutMs;
+              }
+            }
             const updated = (await listTargetedAgents().catch(() => [])).find(
               (candidate) => candidate.terminal_id === origin.terminalId,
             );
@@ -413,20 +430,9 @@ export async function resetAgentInPane(
               if (!inspected || inspected.pid !== pid) continue;
 
               // Best-effort live model/thinking sync when the draft specified a selection on a configurable adapter.
-              if (
-                supportsConfigure(adapter) &&
-                !inspected.instanceId.startsWith("backend:") &&
-                (config.model !== undefined || config.thinkingOption !== undefined)
-              ) {
+              if (supportsConfigure(adapter) && !inspected.instanceId.startsWith("backend:") && resetConfigPlan.configureChanges) {
                 await adapter
-                  .configure!(
-                    { pid, ref: newRef, instanceId: inspected.instanceId },
-                    {
-                      ...(config.model !== undefined ? { model: config.model } : {}),
-                      ...(config.thinkingOption !== undefined ? { thinkingLevel: config.thinkingOption } : {}),
-                    },
-                    signal,
-                  )
+                  .configure!({ pid, ref: newRef, instanceId: inspected.instanceId }, resetConfigPlan.configureChanges, signal)
                   .catch(() => undefined);
               }
 
@@ -476,7 +482,7 @@ export async function resetAgentInPane(
           throw fail(
             "not_ready",
             preKillAgent && preKillAgent.agent === kind && preKillAgent.pane_id === target.paneId
-              ? `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session`
+              ? `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session${stage1Wrote ? stage2OutcomeSuffix : ""}`
               : `The agent in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`,
           );
         }
@@ -571,7 +577,8 @@ export async function resetAgentInPane(
   }
 
   // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
-  const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(config));
+  const { stage2Config, clearArgv } = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
+  const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(stage2Config), clearArgv);
   let name = agentName ?? makeName();
   let namesUsed = 1;
   let startOk = false;
