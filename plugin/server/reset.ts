@@ -43,15 +43,13 @@ import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
 import { supportsConfigure } from "./config.js";
+import {
+  planInPaneResetConfig,
+  stripClearedConfigFlagsFromArgv,
+  type ResetOrigin,
+} from "./reset-config.js";
 
-export interface ResetOrigin {
-  readonly terminalId: string;
-  readonly paneId?: string;
-  /** Previous Paseo session's effective model, used to detect whether `/clear` / `/new` changed it. */
-  readonly model?: string;
-  /** Previous Paseo session's effective thinking option, used to detect whether `/clear` / `/new` changed it. */
-  readonly thinkingOption?: string;
-}
+export type { ResetOrigin };
 
 export interface ResetInPaneDeps {
   request: BackendRequestFn;
@@ -106,86 +104,6 @@ function isNotFound(error: unknown): boolean {
 
 function isIdleShell(proc: PaneProcessInfo): boolean {
   return isPlainShellForeground(proc);
-}
-
-function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((item, index) => item === b[index]);
-}
-
-/**
- * True when every `[flag, value]` pair in `requiredArgs` is already the active (last) setting
- * for that flag in `argv` (handles `--flag value` and `--flag=value`, stopping at `--`).
- */
-function argvAlreadyHasFlagPairs(
-  argv: readonly string[] | null | undefined,
-  requiredArgs: readonly string[],
-): boolean {
-  if (requiredArgs.length === 0) return true;
-  if (!argv || argv.length < 2 || requiredArgs.length % 2 !== 0) return false;
-  for (let p = 0; p < requiredArgs.length; p += 2) {
-    const flag = requiredArgs[p]!;
-    const value = requiredArgs[p + 1]!;
-    if (!flag.startsWith("-")) return false;
-    const eqIndex = value.indexOf("=");
-    const keyPrefix = eqIndex > 0 ? value.slice(0, eqIndex + 1) : null;
-    let lastValue: string | undefined;
-    for (let i = 1; i < argv.length; i++) {
-      const token = argv[i]!;
-      if (token === "--") break;
-      if (token === flag && i + 1 < argv.length) {
-        const nextVal = argv[i + 1]!;
-        if (!keyPrefix || nextVal.startsWith(keyPrefix)) {
-          lastValue = nextVal;
-        }
-        i++;
-      } else if (flag.startsWith("--") && token.startsWith(`${flag}=`)) {
-        const eqVal = token.slice(flag.length + 1);
-        if (!keyPrefix || eqVal.startsWith(keyPrefix)) {
-          lastValue = eqVal;
-        }
-      }
-    }
-    if (lastValue !== value) return false;
-  }
-  return true;
-}
-
-/**
- * True when `config` does not require changing model or thinking/effort relative to the running
- * session (so Stage 1 in-process `/clear` or `/new` preserves the user's configuration without
- * killing and restarting the agent).
- */
-function isLaunchConfigUnchangedForInProcessReset(
-  launchArgsFn: (config: ProviderSessionConfig) => string[],
-  config: ProviderSessionConfig,
-  origin: ResetOrigin,
-  leaderArgv: readonly string[] | null | undefined,
-): boolean {
-  if (launchArgsFn(config).length === 0) return true;
-
-  const requestedModelArgs = launchArgsFn({ ...config, thinkingOption: undefined });
-  const originModelArgs =
-    origin.model !== undefined
-      ? launchArgsFn({ ...config, model: origin.model, thinkingOption: undefined })
-      : [];
-  const modelUnchanged =
-    requestedModelArgs.length === 0 ||
-    (origin.model !== undefined
-      ? sameStringArray(requestedModelArgs, originModelArgs)
-      : argvAlreadyHasFlagPairs(leaderArgv, requestedModelArgs));
-
-  const requestedThinkingArgs = launchArgsFn({ ...config, model: undefined });
-  const originThinkingArgs =
-    origin.thinkingOption !== undefined
-      ? launchArgsFn({ ...config, model: undefined, thinkingOption: origin.thinkingOption })
-      : [];
-  const thinkingUnchanged =
-    requestedThinkingArgs.length === 0 ||
-    (origin.thinkingOption !== undefined
-      ? sameStringArray(requestedThinkingArgs, originThinkingArgs)
-      : argvAlreadyHasFlagPairs(leaderArgv, requestedThinkingArgs));
-
-  return modelUnchanged && thinkingUnchanged;
 }
 
 /**
@@ -432,8 +350,14 @@ export async function resetAgentInPane(
       // Stage 1: Try in-process native reset (`/clear` or `/new`) when `oldRef` is known and not pinned by CLI argv.
       const resetCmd = adapter.inProcessResetCommand;
       const hasArgvPinnedSession = extractSessionRefFromArgv(kind, leaderArgv) !== null;
-      let canApplyConfigInProcess = isLaunchConfigUnchangedForInProcessReset(launch.args, config, origin, leaderArgv);
-      if (!canApplyConfigInProcess && supportsConfigure(adapter) && typeof adapter.inputReachable === "function") {
+      const resetConfigPlan = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
+      let canApplyConfigInProcess = resetConfigPlan.unchanged;
+      if (
+        !canApplyConfigInProcess &&
+        resetConfigPlan.canUseLiveConfigure &&
+        supportsConfigure(adapter) &&
+        typeof adapter.inputReachable === "function"
+      ) {
         const paneCaps = deps.capabilities?.(target.paneId);
         const mode = await adapter
           .inputReachable(pid, {
@@ -496,20 +420,9 @@ export async function resetAgentInPane(
               if (!inspected || inspected.pid !== pid) continue;
 
               // Best-effort live model/thinking sync when the draft specified a selection on a configurable adapter.
-              if (
-                supportsConfigure(adapter) &&
-                !inspected.instanceId.startsWith("backend:") &&
-                (config.model !== undefined || config.thinkingOption !== undefined)
-              ) {
+              if (supportsConfigure(adapter) && !inspected.instanceId.startsWith("backend:") && resetConfigPlan.configureChanges) {
                 await adapter
-                  .configure!(
-                    { pid, ref: newRef, instanceId: inspected.instanceId },
-                    {
-                      ...(config.model !== undefined ? { model: config.model } : {}),
-                      ...(config.thinkingOption !== undefined ? { thinkingLevel: config.thinkingOption } : {}),
-                    },
-                    signal,
-                  )
+                  .configure!({ pid, ref: newRef, instanceId: inspected.instanceId }, resetConfigPlan.configureChanges, signal)
                   .catch(() => undefined);
               }
 
@@ -654,7 +567,9 @@ export async function resetAgentInPane(
   }
 
   // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
-  const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(config));
+  const { stage2Config } = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
+  const effectiveLeaderArgv = stripClearedConfigFlagsFromArgv(launch.args, config, leaderArgv);
+  const launchArgs = stripSessionArgsFromArgv(kind, effectiveLeaderArgv, launch.args(stage2Config));
   let name = agentName ?? makeName();
   let namesUsed = 1;
   let startOk = false;

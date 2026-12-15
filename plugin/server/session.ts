@@ -607,9 +607,9 @@ export class MuxHarnessSession {
     return this.validator.validateAgent(moveRetry, seq);
   }
 
-  /** True once initial validation completed and the session is connected, so config updates may refresh `muxOrigin`. */
+  /** True once initial validation completed, so active config updates (including reconnect snapshots) refresh `muxOrigin`. */
   isOriginPublishable(): boolean {
-    return this.initialValidated && this.state.connected;
+    return this.initialValidated;
   }
 
   originOptionValue(): ReturnType<typeof originOptionValue> {

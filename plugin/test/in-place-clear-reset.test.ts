@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { BackendError } from "../server/backend/types.js";
+import { bindingOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -446,6 +448,22 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       kind: "claude",
       args: ["--model", "sonnet", "--effort", "high"],
     });
+
+    // 6. Switching to native-default or Claude `off` (empty launch args) skips Stage 1, restarts,
+    //    and strips prior --model/--effort flags while keeping custom user flags.
+    const toNativeDefault = await runScenario({
+      origin: { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-opus-4-6", thinkingOption: "high" },
+      config: { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "off" },
+      leaderArgv: ["claude", "--dangerously-skip-permissions", "--model", "opus", "--effort", "high"],
+    });
+    expect(toNativeDefault.prompts).toEqual([]);
+    expect(toNativeDefault.signals).toEqual([200]);
+    expect(toNativeDefault.starts[0]).toMatchObject({
+      kind: "claude",
+      pane_id: "hc:t1",
+      args: ["--dangerously-skip-permissions"],
+    });
+    expect(toNativeDefault.result?.sessionRef).toEqual({ kind: "id", value: "claude-restarted-3333" });
   });
 
   it("keeps Stage 1 in-process /new for Codex and degraded Pi when cloned model/thinkingOption is unchanged", async () => {
@@ -665,6 +683,39 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
     expect(prompts).toEqual([{ target: "hc:p1", text: "/new", expected_pid: 210 }]);
     expect(configured).toEqual([{ model: "anthropic/claude-sonnet-4-5", thinkingLevel: "high" }]);
     expect(result?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
+
+    // Switching Pi to native-default when model is unchanged (legacy origin, clean argv) keeps Stage 1 `/new`
+    // and never passes `native-default` to `adapter.configure` (only syncs `thinkingLevel`).
+    configured.length = 0;
+    prompts.length = 0;
+    sessionPath = "/sessions/pi-old-2.jsonl";
+    const nativeWithThinking = await resetAgentInPane(
+      {
+        request,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        signal: (pid) => signals.push(pid),
+        checkDirectory: async () => {},
+        readProcessInstanceId: async (pid) => `${pid}@1`,
+        inspectLocalProcess: async (pid) => ({
+          pid,
+          name: "zsh",
+          argv: ["-zsh"],
+          cmdline: "-zsh",
+          instanceId: `${pid}@1`,
+        }),
+      },
+      adapter,
+      { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "medium" },
+      { terminalId: "hc:p1", paneId: "hc:p1" },
+      new AbortController().signal,
+    );
+    expect(signals).toEqual([]);
+    expect(prompts).toEqual([{ target: "hc:p1", text: "/new", expected_pid: 210 }]);
+    expect(configured).toEqual([{ thinkingLevel: "medium" }]);
+    expect(nativeWithThinking?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
   });
 
   it("falls back to Stage 2 in-pane restart when in-process /new does not switch sessionRef (e.g. Codex without hooks)", async () => {
@@ -1616,6 +1667,7 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
 
     const openSessions = new OpenSessions();
     const resets: Array<{ terminalId: string; agentId?: string; model?: string; thinkingOption?: string }> = [];
+    const resetConfigs: ProviderSessionConfig[] = [];
     const launches: ProviderSessionConfig[] = [];
 
     const backend = await FakeBackend.create();
@@ -1686,6 +1738,7 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
           }
         : {}),
       resetInPane: async (cfg, origin) => {
+        resetConfigs.push(cfg);
         resets.push({
           terminalId: origin.terminalId,
           agentId: cfg.env?.PASEO_AGENT_ID,
@@ -1727,7 +1780,7 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     const events: ProviderEvent[] = [];
     connection.onEvent((event) => events.push(event));
 
-    return { connection, events, resets, launches, oldTranscript };
+    return { connection, events, resets, resetConfigs, launches, oldTranscript };
   }
 
   it("publishes muxOrigin on bind, preserves it across draft probes, and resets the original pane in-place after /clear", async () => {
@@ -1979,6 +2032,199 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     });
 
     await connection.close();
+  });
+
+  it("preserves native-default into resetInPane on /clear while stripping it from session.create and fallback launch", async () => {
+    const archived = new Set<string>();
+    const { connection, events, resets, resetConfigs, launches, oldTranscript } = await setupProviderRig({ archived });
+    oldTranscript.model = "claude-opus-4-6";
+    oldTranscript.thinkingLevel = "high";
+
+    await connection.send({
+      type: "session.open",
+      requestId: "open-nd-1",
+      sessionId: "s-nd-1",
+      config: {
+        ...BASE_CONFIG,
+        env: { PASEO_AGENT_ID: "paseo-nd-1" },
+        providerOptions: { [MUX_BIND_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1" } },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-1")).toBe(true),
+    );
+    const origin1 = events
+      .filter((e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config" && e.sessionId === "s-nd-1")
+      .at(-1)?.config.providerOptions?.[MUX_ORIGIN_OPTION];
+    expect(origin1).toMatchObject({ terminalId: "tmux:%1", agentId: "paseo-nd-1", model: "claude-opus-4-6" });
+
+    archived.add("paseo-nd-1");
+    await connection.send({ type: "session.close", requestId: "close-nd-1", sessionId: "s-nd-1" });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-nd-1")).toBe(true),
+    );
+
+    // /clear replacement selects `native-default`: resetInPane must see `NATIVE_DEFAULT_MODEL`,
+    // while the replacement session's published `muxOrigin` never contains `native-default`.
+    await connection.send({
+      type: "session.open",
+      requestId: "open-nd-2",
+      sessionId: "s-nd-2",
+      config: {
+        ...BASE_CONFIG,
+        model: NATIVE_DEFAULT_MODEL,
+        env: { PASEO_AGENT_ID: "paseo-nd-2" },
+        providerOptions: { [MUX_ORIGIN_OPTION]: origin1! },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-2")).toBe(true),
+    );
+
+    expect(resets).toHaveLength(1);
+    expect(resetConfigs[0]?.model).toBe(NATIVE_DEFAULT_MODEL);
+    expect(resets[0]?.model).toBe("claude-opus-4-6");
+    expect(launches).toEqual([]);
+    const s2Cfg = events.find(
+      (e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config" && e.sessionId === "s-nd-2",
+    );
+    expect(s2Cfg?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toEqual({
+      terminalId: "tmux:%1",
+      paneId: "tmux:%1",
+      agentId: "paseo-nd-2",
+    });
+
+    // Fresh non-origin launch with `native-default` still strips `NATIVE_DEFAULT_MODEL` before fallback `launch()`.
+    await connection.send({
+      type: "session.open",
+      requestId: "open-nd-fresh",
+      sessionId: "s-nd-fresh",
+      config: {
+        ...BASE_CONFIG,
+        model: NATIVE_DEFAULT_MODEL,
+        env: { PASEO_AGENT_ID: "paseo-nd-fresh" },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-fresh")).toBe(true),
+    );
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.model).toBeUndefined();
+
+    await connection.close();
+  });
+
+  it("refreshes muxOrigin on onSnapshot while state.connected is false during reconnect after initial validation (E-P2-1)", async () => {
+    const store = new FakeTranscript();
+    store.set([{ id: "u1", kind: "user", text: "hi" }, { id: "a1", kind: "assistant", text: "hello" }]);
+    store.model = "claude-sonnet-4-6";
+    store.thinkingLevel = "medium";
+
+    const adapter = makeFakeAdapter(store, { launch: { kind: "fake", args: () => [] } });
+    const agent = {
+      terminal_id: "tmux:%1",
+      name: "reconn-agent",
+      agent: "fake",
+      agent_status: "idle" as const,
+      agent_session: { source: "tmux:fake", agent: "fake", kind: "id" as const, value: "fake-session-1" },
+      workspace_id: "tmux:ws:$0",
+      tab_id: "tmux:tab:@0",
+      pane_id: "tmux:%1",
+      focused: true,
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      launch_pending: false,
+      interactive_ready: true,
+      state_change_seq: 0,
+      completion_seq: null,
+      cwd: "/repo",
+      revision: 1,
+    };
+
+    // 1. Before initial validation succeeds (transient open failure), onSnapshot must NOT publish muxOrigin.
+    const unvalidatedEvents: ProviderEvent[] = [];
+    const unvalidatedSession = new MuxHarnessSession("unval-1", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => {
+        throw new Error("backend temporarily unavailable");
+      },
+      request: mockBackendRequest(async () => ({})),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => unvalidatedEvents.push(event),
+    });
+    try {
+      await unvalidatedSession.open({ ...BASE_CONFIG, env: { PASEO_AGENT_ID: "paseo-unval" } }, "skip");
+      expect(unvalidatedSession.state.connected).toBe(false);
+      expect(unvalidatedSession.isOriginPublishable()).toBe(false);
+      const prevSnap = unvalidatedSession.state.snapshot;
+      store.model = "claude-opus-4-6";
+      const nextSnap = await unvalidatedSession.state.reader!.snapshot(unvalidatedSession.signal);
+      unvalidatedSession.onSnapshot(prevSnap, nextSnap);
+      const unvalConfig = unvalidatedEvents.filter(
+        (e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config",
+      );
+      expect(unvalConfig.some((e) => e.config.providerOptions?.[MUX_ORIGIN_OPTION] !== undefined)).toBe(false);
+    } finally {
+      unvalidatedSession.close();
+    }
+
+    // 2. After initial validation, a reconnect snapshot while `state.connected === false` MUST still refresh `muxOrigin`.
+    store.model = "claude-sonnet-4-6";
+    store.thinkingLevel = "medium";
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("reconn-1", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: {
+          pane_id: "tmux:%1",
+          foreground_process_group_id: 100,
+          tty: "/dev/pts/1",
+          foreground_processes: [{ pid: 100, name: "fake" }],
+        },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    try {
+      await session.open({ ...BASE_CONFIG, env: { PASEO_AGENT_ID: "paseo-reconn" } }, "skip");
+      expect(session.state.connected).toBe(true);
+      expect(session.isOriginPublishable()).toBe(true);
+
+      // Simulate transient disconnect followed by reconnect's `doReadTranscript()` -> `onSnapshot()`
+      // running BEFORE `state.connected = true` is restored.
+      session.state.connected = false;
+      expect(session.isOriginPublishable()).toBe(true);
+      const beforeCount = events.length;
+      const prevSnap = session.state.snapshot;
+      store.model = "claude-opus-4-6";
+      store.thinkingLevel = "high";
+      const nextSnap = await session.state.reader!.snapshot(session.signal);
+      session.onSnapshot(prevSnap, nextSnap);
+
+      const reconnectConfigs = events
+        .slice(beforeCount)
+        .filter((e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config");
+      expect(reconnectConfigs).toHaveLength(1);
+      expect(reconnectConfigs[0]?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toEqual({
+        terminalId: "tmux:%1",
+        paneId: "tmux:%1",
+        agentId: "paseo-reconn",
+        model: "claude-opus-4-6",
+        thinkingOption: "high",
+      });
+
+      // After freeze(), originOptionValue() returns null so muxOrigin is never published for readonly sessions.
+      session.freeze("The bound agent was restarted", "restarted");
+      expect(session.originOptionValue()).toBeNull();
+    } finally {
+      session.close();
+    }
   });
 });
 

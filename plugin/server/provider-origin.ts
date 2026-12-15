@@ -13,7 +13,7 @@ import type { OpenSessions } from "./bound-sessions.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PaseoSessionApi } from "./host.js";
-import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 
 const OriginOptionSchema = z.object({
@@ -195,11 +195,25 @@ export interface WrapLaunchWithOriginReuseParams {
   resetInPane: ResetInPaneFn | null;
   consumedOrigins: ConsumedOriginTracker;
   pendingSteers?: PendingSteerStore;
+  /** Preserve an explicit `native-default` model choice into `resetInPane` without exposing it to `session.create()` or fallback `launch()`. */
+  requestedNativeDefaultModel?: boolean;
   isClosed: () => boolean;
 }
 
 export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParams): void {
-  const { adapter, session, deps, claims, claim, eligibleOrigin, resetInPane, consumedOrigins, pendingSteers, isClosed } = params;
+  const {
+    adapter,
+    session,
+    deps,
+    claims,
+    claim,
+    eligibleOrigin,
+    resetInPane,
+    consumedOrigins,
+    pendingSteers,
+    requestedNativeDefaultModel,
+    isClosed,
+  } = params;
   const launch = deps.launch!;
   deps.launch = async (config, signal) => {
     if (eligibleOrigin && resetInPane && !consumedOrigins.has(eligibleOrigin.agentId)) {
@@ -208,7 +222,11 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
         claims.set(session, originRelease);
         consumedOrigins.remember(eligibleOrigin.agentId);
         pendingSteers?.clear(eligibleOrigin.agentId);
-        const reused = await resetInPane(config, eligibleOrigin, signal);
+        const resetConfig =
+          requestedNativeDefaultModel && config.model === undefined
+            ? { ...config, model: NATIVE_DEFAULT_MODEL }
+            : config;
+        const reused = await resetInPane(resetConfig, eligibleOrigin, signal);
         if (reused) {
           if (!isClosed() && !signal.aborted && reused.terminalId !== eligibleOrigin.terminalId) {
             if (!deps.claimPane?.(reused.terminalId)) {
