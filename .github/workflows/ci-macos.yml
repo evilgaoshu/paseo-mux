@@ -39,7 +39,7 @@ on:
       - "plugin/test/setup-probes.ts"
       - "plugin/test/pi-input.test.ts"
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "3 4 * * *" # 12:03 UTC+8
   workflow_dispatch:
   # Called by release-gate.yml.
   workflow_call:
