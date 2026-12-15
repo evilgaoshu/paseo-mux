@@ -47,12 +47,16 @@ paseo daemon config set pluginsEnabled true
 ## 4. Install the plugin
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.5.0
+paseo plugin install evilgaoshu/paseo-mux
 ```
 
-- `--ref` pins the reviewed release; without it you get whatever is on `main`.
+- This installs the release reviewed for the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux), pinned to its exact commit. Do not add `--ref`: registry installs refuse it.
 - The command runs without prompts and prints a trust notice. Show that notice to the user.
-- Once Mux is listed in the [Paseo plugin registry](https://paseo.sh/plugins), the listing's install command is an alternative.
+- If the registry cannot be reached, or the user asks for a specific release, install from git with a pinned tag instead. Without `--ref` you get whatever is on `main`.
+
+  ```bash
+  paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.5.0
+  ```
 
 ## 5. Disable Paseo's built-in usage polling (Ask first)
 
@@ -80,7 +84,7 @@ paseo plugin ls
 paseo plugin logs paseo-mux
 ```
 
-- `paseo-mux` should show `STATUS running`, `ENABLED yes` and the revision of the tag you installed.
+- `paseo-mux` should show `STATUS running`, `ENABLED yes` and the revision you installed.
 - In the logs, warnings that a backend is missing are expected for backends the user does not run, such as `rex_remote_snapshot_error ... ENOENT` when Rex is not installed. An `ERROR` column in `paseo plugin ls`, or a status other than `running` after a restart, is a real problem. Report it with the log lines.
 
 ## 8. Tell the user what is next
@@ -89,7 +93,7 @@ paseo plugin logs paseo-mux
 - Optional, from the Mux screen:
   - **Hooks** installs session hooks, for exact pane-to-transcript binding and Claude Code hook approvals.
   - **Install companion** installs the Pi input companion, for exact Pi input.
-- Updating: `paseo plugin update paseo-mux --ref <tag>`.
+- Updating: `paseo plugin update paseo-mux`. A registry install moves to the newest reviewed release; a git install takes `--ref <tag>`.
 - Removing: `paseo plugin remove paseo-mux`. This also removes the hooks and the Pi companion that the plugin installed.
 
 Finish with the list of changes you made (step 3, step 5 and the install).

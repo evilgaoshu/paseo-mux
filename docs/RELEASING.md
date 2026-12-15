@@ -1,6 +1,6 @@
 # Releasing
 
-For maintainers. Users install from git (`paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v<version>`) or from the Paseo plugin registry, which pins a reviewed commit, so a release is a version bump on `main` plus a `v<version>` tag that passed the release gate.
+For maintainers. Users install from the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux) (`paseo plugin install evilgaoshu/paseo-mux`), which pins a reviewed commit, or from git (`paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v<version>`), so a release is a version bump on `main` plus a `v<version>` tag that passed the release gate.
 
 ## What the release gate checks
 
@@ -32,6 +32,6 @@ The canary is the only check that sees today's upstream CLIs. Pull requests neve
 
 ## After releasing
 
-- Update the registry listing: Git updates are never picked up automatically. Open a new submission at [getpaseo/plugins](https://github.com/getpaseo/plugins) with source `https://github.com/evilgaoshu/paseo-mux/tree/v<version>/plugin`, or propose the new tag and commit in the existing registry record.
+- Update the registry listing: Git updates are never picked up automatically, and registry installs stay on the reviewed commit until the record changes. Open a new submission at [getpaseo/plugins](https://github.com/getpaseo/plugins) with source `https://github.com/evilgaoshu/paseo-mux/tree/v<version>/plugin`, or propose the new tag and commit in the existing record (`plugins/evilgaoshu/paseo-mux.json`). The registry reviewer resolves and reviews the update; the listing moves only after that review passes.
 - `paseo plugin update paseo-mux` on a test machine, then check `paseo plugin logs paseo-mux` for errors and the Mux screen for a compatibility warning.
 - Close the nightly tracking issue if this release fixed what it reported.

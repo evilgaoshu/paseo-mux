@@ -285,7 +285,7 @@ export function agentLabel(agent: { title: string | null; name: string | null; k
 }
 
 /** Command that sets up Paseo and the paseo-mux plugin on another machine, so its own daemon can serve its panes. */
-export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin";
+export const PASEO_MUX_INSTALL_COMMAND = "npm install -g @getpaseo/cli && paseo plugin install evilgaoshu/paseo-mux";
 
 export {
   configuredRemoteHostAlias,
