@@ -6,7 +6,8 @@ import {
   type FrontmatterOptions,
   type MarkdownCommandRoot,
 } from "../kit/markdown-commands.js";
-import type { HarnessCommand, HarnessHostContext } from "../types.js";
+import { classifyWithTable, type SlashClassifyTable } from "../kit/slash-classify.js";
+import type { HarnessCommand, HarnessHostContext, SlashCommandEffect } from "../types.js";
 import { agyDataDir } from "./paths.js";
 
 const MAX_DIR_ENTRIES = 200;
@@ -27,17 +28,65 @@ const AGY_FRONTMATTER: FrontmatterOptions = {
 
 /** Safe built-in Antigravity CLI slash commands advertised to Paseo's composer autocomplete. */
 export const AGY_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
-  { name: "plan", description: "Create a step-by-step plan before execution", kind: "command" },
-  { name: "compact", description: "Compact or summarize conversation context", kind: "command" },
-  { name: "swarm", description: "Launch or coordinate a multi-agent swarm", kind: "skill" },
-  { name: "goal", description: "Run a thorough long-running goal until completion", kind: "command" },
-  { name: "grill-me", description: "Align on a plan via interactive design questions", kind: "command" },
-  { name: "boost", description: "Boost reasoning effort for the current task", kind: "command" },
-  { name: "learn", description: "Persist a correction or setup behavior for future tasks", kind: "command" },
-  { name: "schedule", description: "Schedule a one-shot timer or recurring task", kind: "command" },
-  { name: "browser", description: "Interact with or inspect pages in the browser", kind: "command" },
-  { name: "teamwork", description: "Collaborate across specialized agents on a task", kind: "command" },
+  { name: "plan", description: "Create a step-by-step plan before execution", kind: "command", effect: "turn" },
+  { name: "compact", description: "Compact or summarize conversation context", kind: "command", effect: "turn" },
+  { name: "swarm", description: "Launch or coordinate a multi-agent swarm", kind: "skill", effect: "turn" },
+  { name: "goal", description: "Run a thorough long-running goal until completion", kind: "command", effect: "turn" },
+  { name: "grill-me", description: "Align on a plan via interactive design questions", kind: "command", effect: "turn" },
+  { name: "boost", description: "Boost reasoning effort for the current task", kind: "command", effect: "turn" },
+  { name: "learn", description: "Persist a correction or setup behavior for future tasks", kind: "command", effect: "turn" },
+  { name: "schedule", description: "Schedule a one-shot timer or recurring task", kind: "command", effect: "turn" },
+  { name: "browser", description: "Interact with or inspect pages in the browser", kind: "command", effect: "turn" },
+  { name: "teamwork", description: "Collaborate across specialized agents on a task", kind: "command", effect: "turn" },
 ];
+
+const AGY_SLASH_RULES: SlashClassifyTable = {
+  // Interactive panels
+  usage: "panel",
+  config: "panel",
+  settings: "panel",
+  mcp: "panel",
+  agents: "panel",
+  permissions: "panel",
+  hooks: "panel",
+  help: "panel",
+  theme: "panel",
+  memory: "panel",
+  status: "panel",
+  model: { noArgs: "panel", withArgs: "local" },
+  resume: { noArgs: "panel", withArgs: "session" },
+  // Local commands
+  effort: "local",
+  fast: "local",
+  verbose: "local",
+  // Session resets / switches
+  clear: "session",
+  new: "session",
+  // Built-in turn commands
+  plan: "turn",
+  compact: "turn",
+  swarm: (args) => (args.split(/\s+/, 1)[0]?.toLowerCase() === "board" ? "panel" : "turn"),
+  goal: "turn",
+  "grill-me": "turn",
+  boost: "turn",
+  learn: "turn",
+  schedule: "turn",
+  browser: "turn",
+  teamwork: "turn",
+};
+
+/** Classify an Antigravity CLI slash command into its behavioral effect, or `null` for non-slash input. */
+export function classifyAgySlashInput(
+  text: string,
+  ctx?: { discoveredCommands?: readonly HarnessCommand[] },
+): SlashCommandEffect | null {
+  return classifyWithTable(text, {
+    table: AGY_SLASH_RULES,
+    caseSensitive: false,
+    allowSlashInName: false,
+    discoveredCommands: ctx?.discoveredCommands,
+  });
+}
 
 interface ParsedFrontmatter {
   name?: string;

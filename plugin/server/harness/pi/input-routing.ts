@@ -15,6 +15,7 @@ import {
   type PromptDelivery,
   type PromptDeliveryContext,
 } from "../types.js";
+import { classifyPiSlashInput } from "./commands.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
 import {
   abortPi,
@@ -256,25 +257,28 @@ export async function checkPiResetInput(
   return null;
 }
 
-export async function submitPiInProcessReset(
-  target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
-  ctx: PromptDeliveryContext,
+async function submitPiViaBackendPrompt(
+  target: InputTarget & { paneId: string; terminalId: string },
+  text: string,
+  { signal, request, delivery }: Pick<PromptDeliveryContext, "signal" | "request" | "delivery">,
+  sessionRef: AgentSessionRef | null,
 ): Promise<PromptDelivery> {
   const expectation = {
     terminalId: target.terminalId,
-    sessionRef: null,
+    sessionRef,
     accepts: (kind: string | null | undefined) => kind === "pi",
   };
   try {
     return classifyPromptDelivery(
-      await ctx.request(
+      await request(
         "agent.prompt",
         {
           target: target.paneId,
-          text: "/new",
+          text,
+          ...(delivery === "steer" ? { allowWorking: true } : {}),
           ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
         },
-        { signal: ctx.signal },
+        { signal },
       ),
       undefined,
       expectation,
@@ -282,6 +286,13 @@ export async function submitPiInProcessReset(
   } catch (error) {
     return classifyPromptDelivery(undefined, error, expectation);
   }
+}
+
+export async function submitPiInProcessReset(
+  target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
+  ctx: PromptDeliveryContext,
+): Promise<PromptDelivery> {
+  return submitPiViaBackendPrompt(target, "/new", { signal: ctx.signal, request: ctx.request, delivery: "auto" }, null);
 }
 
 export async function inspectPiPaneInput(
@@ -392,6 +403,15 @@ export async function submitPiPrompt(
   text: string,
   { signal, request, delivery, capabilities }: PromptDeliveryContext,
 ): Promise<PromptDelivery> {
+  const slashEffect = classifyPiSlashInput(text);
+  if (slashEffect === "local" || slashEffect === "session") {
+    return submitPiViaBackendPrompt(
+      target,
+      text,
+      { signal, request, delivery: "auto" },
+      slashEffect === "session" ? null : target.ref,
+    );
+  }
   const canFallback = supportsBackendFallback(capabilities?.(target.paneId) ?? target.capabilities);
   if (
     isBackendInstance(target.instanceId) ||
@@ -406,29 +426,7 @@ export async function submitPiPrompt(
           "Send or clear the draft in the terminal, or reload Pi with the input companion so Paseo can protect drafts automatically.",
       };
     }
-    const expectation = {
-      terminalId: target.terminalId,
-      sessionRef: target.ref,
-      accepts: (kind: string | null | undefined) => kind === "pi",
-    };
-    try {
-      return classifyPromptDelivery(
-        await request(
-          "agent.prompt",
-          {
-            target: target.paneId,
-            text,
-            ...(delivery === "steer" ? { allowWorking: true } : {}),
-            ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
-          },
-          { signal },
-        ),
-        undefined,
-        expectation,
-      );
-    } catch (error) {
-      return classifyPromptDelivery(undefined, error, expectation);
-    }
+    return submitPiViaBackendPrompt(target, text, { signal, request, delivery }, target.ref);
   }
   if (delivery === "steer") {
     return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal);

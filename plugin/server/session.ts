@@ -1,9 +1,9 @@
 import { homedir } from "node:os";
 import type { ProviderCommand, ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, TranscriptSnapshot } from "./harness/types.js";
-import type { AgentInfo } from "./backend/protocol.js";
+import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
-import { capSubmittedMessages, MAX_SUBMITTED_MESSAGES, persistenceOf, type Binding } from "./binding.js";
+import { capSubmittedMessages, MAX_SUBMITTED_MESSAGES, persistenceOf, sameRef, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
 import { compactTimelineSnapshot } from "./compact-timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
@@ -30,6 +30,7 @@ import {
 import { SessionTelemetry } from "./session-telemetry.js";
 import { SessionValidator } from "./session-validation.js";
 import { applyTurnEffect, discardRestoredPromptForSession } from "./session-effects.js";
+import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
 import { createLogger } from "./log.js";
 import { observability } from "./observability.js";
 
@@ -101,6 +102,7 @@ export class MuxHarnessSession {
       binding, paneId: null, process: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
       pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
+      discoveredCommands: [], terminalOverlay: "closed",
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {
@@ -218,6 +220,7 @@ export class MuxHarnessSession {
     try {
       const listed = await this.adapter.listCommands({ cwd, host: this.deps.host ?? { home: homedir(), env: process.env } });
       if (this.isAborted) return;
+      this.state.discoveredCommands = [...listed];
       const seen = new Set<string>();
       const commands: ProviderCommand[] = [];
       for (const cmd of listed) {
@@ -578,6 +581,7 @@ export class MuxHarnessSession {
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
   close(): void {
     this.controller.abort();
+    clearSoftSlashTimer(this);
     this.metadata.close();
     if (this.historyTimer) clearTimeout(this.historyTimer);
     this.historyTimer = null;
@@ -639,6 +643,8 @@ export class MuxHarnessSession {
     this.state.outcome = "readonly";
     this.state.connected = false;
     this.state.generation++;
+    clearSoftSlashTimer(this);
+    applyTerminalOverlayState(this, "closed");
     this.prompts.cancelInterruptWatch();
     this.state.tracker.bindingLost(description, this.prompts.pendingBindingLoss(description));
     this.state.pending = null;
@@ -653,6 +659,53 @@ export class MuxHarnessSession {
     } });
     this.syncAgentMetadata();
     this.deps.onSessionFreeze?.();
+  }
+
+  /** Rebind this active session in place after an in-process session switch (`/clear`, `/new`, `/resume`). */
+  async rebindSessionRef(newRef: AgentSessionRef | null, newInstanceId?: string): Promise<void> {
+    if (this.isAborted || this.state.outcome !== "active") return;
+    const generation = this.state.generation;
+    const prevReader = this.state.reader;
+    this.state.reader = null;
+    prevReader?.close();
+    this.live.onReaderReplaced();
+    if (newInstanceId && this.state.binding.occupant) {
+      this.state.binding.occupant = { ...this.state.binding.occupant, instanceId: newInstanceId };
+    }
+    this.state.binding.sessionRef = newRef ? { kind: newRef.kind, value: newRef.value } : null;
+    this.state.binding.submittedMessages = {};
+    this.state.snapshot = null;
+    this.state.timeline = emptyTimelineState();
+    this.state.settledWorkingHead = null;
+    this.state.staleWorking = null;
+    this.state.turnBaselineEndId = null;
+    this.state.workingSeen = false;
+    this.state.uncorrelatedPrompts = [];
+    this.clearPendingSteers();
+    if (newRef === null && this.lazySessionRef) {
+      this.state.tracker.setEvidenceMode("status");
+    } else if (newRef !== null) {
+      this.state.tracker.setEvidenceMode(this.adapter.turnEvidence);
+    }
+    this.persist();
+    this.syncAgentMetadata();
+    if (newRef === null) return;
+    const locator = await this.adapter.resolveTranscript(newRef, { cwd: this.state.binding.cwd }).catch(() => null);
+    if (!locator || !this.current(generation) || this.state.outcome !== "active") return;
+    if (!sameRef(this.state.binding.sessionRef, newRef)) return;
+    const reader = this.adapter.openTranscript(locator);
+    this.state.reader = reader;
+    this.live.onReaderReplaced();
+    const snap = await reader.snapshot(this.signal).catch(() => null);
+    if (!snap || !this.current(generation) || this.state.outcome !== "active" || this.state.reader !== reader) return;
+    this.state.snapshot = snap;
+    this.state.turnBaselineEndId = snap.lastTurnEndId ?? null;
+    const seeded = seedTimeline(this.transformSnapshot(snap), this.state.binding.submittedMessages);
+    this.state.timeline = seeded.state;
+    for (const row of seeded.rows) {
+      this.emit({ type: "timeline.item", sessionId: this.sessionId, item: row.item, timestamp: row.timestamp });
+    }
+    this.onSnapshot(null, snap);
   }
 
   /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */

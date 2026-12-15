@@ -8,6 +8,8 @@ import {
   type FrontmatterOptions,
   type MarkdownCommandRoot,
 } from "../kit/markdown-commands.js";
+import { classifyWithTable, type SlashClassifyTable } from "../kit/slash-classify.js";
+import type { HarnessCommand, SlashCommandEffect } from "../types.js";
 import { claudeConfigDir, type ClaudePathContext } from "./paths.js";
 
 export interface ClaudeCommand {
@@ -15,6 +17,7 @@ export interface ClaudeCommand {
   description: string;
   argumentHint?: string;
   kind?: "command" | "skill";
+  effect?: SlashCommandEffect;
 }
 
 const MAX_SCAN_DEPTH = 4;
@@ -37,17 +40,74 @@ const CLAUDE_BODY_FALLBACK: BodyDescriptionOptions = {
 };
 
 export const CLAUDE_BUILTIN_COMMANDS: readonly ClaudeCommand[] = [
-  { name: "compact", description: "Compact conversation history to free up context", argumentHint: "[focus instructions]", kind: "command" },
-  { name: "plan", description: "Enter plan mode to design before editing", kind: "command" },
-  { name: "review", description: "Review pull request or local changes", argumentHint: "[PR number or scope]", kind: "command" },
-  { name: "cost", description: "Show token usage and session cost", kind: "command" },
-  { name: "context", description: "Inspect current context window usage", kind: "command" },
-  { name: "memory", description: "Inspect or edit CLAUDE.md memory files", kind: "command" },
-  { name: "doctor", description: "Check Claude Code installation and configuration health", kind: "command" },
-  { name: "init", description: "Initialize a CLAUDE.md project guide", kind: "command" },
-  { name: "pr-comments", description: "Fetch and review GitHub pull request comments", argumentHint: "[PR number]", kind: "command" },
-  { name: "security-review", description: "Run a security review of pending changes", kind: "command" },
+  { name: "compact", description: "Compact conversation history to free up context", argumentHint: "[focus instructions]", kind: "command", effect: "turn" },
+  { name: "plan", description: "Enter plan mode to design before editing", kind: "command", effect: "turn" },
+  { name: "review", description: "Review pull request or local changes", argumentHint: "[PR number or scope]", kind: "command", effect: "turn" },
+  { name: "cost", description: "Show token usage and session cost", kind: "command", effect: "local" },
+  { name: "context", description: "Inspect current context window usage", kind: "command", effect: "local" },
+  { name: "memory", description: "Inspect or edit CLAUDE.md memory files", kind: "command", effect: "panel" },
+  { name: "doctor", description: "Check Claude Code installation and configuration health", kind: "command", effect: "local" },
+  { name: "init", description: "Initialize a CLAUDE.md project guide", kind: "command", effect: "turn" },
+  { name: "pr-comments", description: "Fetch and review GitHub pull request comments", argumentHint: "[PR number]", kind: "command", effect: "turn" },
+  { name: "security-review", description: "Run a security review of pending changes", kind: "command", effect: "turn" },
 ];
+
+const CLAUDE_SLASH_RULES: SlashClassifyTable = {
+  // Interactive panels
+  memory: "panel",
+  config: "panel",
+  settings: "panel",
+  mcp: "panel",
+  agents: "panel",
+  permissions: "panel",
+  hooks: "panel",
+  usage: "panel",
+  help: "panel",
+  status: "panel",
+  theme: "panel",
+  tasks: "panel",
+  plugin: "panel",
+  plugins: "panel",
+  rewind: "panel",
+  chrome: "panel",
+  ide: "panel",
+  keybindings: "panel",
+  stats: "panel",
+  model: { noArgs: "panel", withArgs: "local" },
+  resume: { noArgs: "panel", withArgs: "session" },
+  "output-style": { noArgs: "panel", withArgs: "local" },
+  // Local commands
+  cost: "local",
+  context: "local",
+  doctor: "local",
+  fast: "local",
+  vim: "local",
+  export: "local",
+  copy: "local",
+  // Session resets / switches
+  clear: "session",
+  new: "session",
+  // Built-in turn commands
+  compact: "turn",
+  plan: "turn",
+  review: "turn",
+  init: "turn",
+  "pr-comments": "turn",
+  "security-review": "turn",
+};
+
+/** Classify a Claude Code slash command into its behavioral effect, or `null` for non-slash input. */
+export function classifyClaudeSlashInput(
+  text: string,
+  ctx?: { discoveredCommands?: readonly HarnessCommand[] },
+): SlashCommandEffect | null {
+  return classifyWithTable(text, {
+    table: CLAUDE_SLASH_RULES,
+    caseSensitive: false,
+    allowSlashInName: false,
+    discoveredCommands: ctx?.discoveredCommands,
+  });
+}
 
 interface ParsedMarkdownMeta {
   name?: string;

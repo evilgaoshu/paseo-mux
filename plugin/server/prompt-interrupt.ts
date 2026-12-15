@@ -5,6 +5,7 @@ import {
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { isPlainShellForeground } from "./shell.js";
+import { closeTerminalOverlayOnStop } from "./slash-commands.js";
 import type { MuxHarnessSession } from "./session.js";
 
 const log = createLogger("prompt");
@@ -194,25 +195,15 @@ export class PromptInterruptController {
     if (inFlight) await inFlight.catch(() => undefined);
     if (session.isAborted) return;
     const stoppable = () => state.tracker.isActive || state.tracker.isUncertain;
-    if (state.outcome !== "active" || !state.connected || !stoppable()) { done(); return; }
+    const overlayOpen = () => state.terminalOverlay !== "closed";
+    if (state.outcome !== "active" || !state.connected || (!stoppable() && !overlayOpen())) { done(); return; }
     const generation = state.generation;
     let phase: "validate_agent" | "adapter_interrupt" | "native_interrupt" | "process_info" | "send_keys" = "validate_agent";
     let paneId = state.paneId ?? undefined;
     try {
       const agent = await session.validateAgent();
-      if (!session.current(generation) || !agent || !state.connected || !stoppable()) return;
+      if (!session.current(generation) || !agent || !state.connected || (!stoppable() && !overlayOpen())) return;
       paneId = agent.pane_id;
-      if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
-        // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
-        // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
-        if (agent.agent_status === "idle" || agent.agent_status === "done") {
-          if (state.tracker.cancelUncertain("Stopped. Paseo could not confirm delivery; nothing was resent.")) {
-            state.pending = null;
-            state.workingSeen = false;
-          }
-        }
-        return;
-      }
       const hookInterrupt = await session.approvals.interruptPendingHook();
       if (!session.current(generation)) return;
       if (hookInterrupt.type === "interrupted") {
@@ -231,6 +222,26 @@ export class PromptInterruptController {
           },
         });
         state.tracker.interruptRequested();
+        return;
+      }
+      const canCloseOverlay =
+        state.terminalOverlay !== "closed" &&
+        agent.agent_status !== "blocked" &&
+        session.approvals.currentPendingDecision() === null;
+      if (canCloseOverlay) {
+        await closeTerminalOverlayOnStop(session, agent, generation, (nextPhase) => { phase = nextPhase; });
+        return;
+      }
+      if (!stoppable()) return;
+      if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
+        // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
+        // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
+        if (agent.agent_status === "idle" || agent.agent_status === "done") {
+          if (state.tracker.cancelUncertain("Stopped. Paseo could not confirm delivery; nothing was resent.")) {
+            state.pending = null;
+            state.workingSeen = false;
+          }
+        }
         return;
       }
       let fallbackKeys: readonly string[] | undefined;

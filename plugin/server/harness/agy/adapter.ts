@@ -9,7 +9,7 @@ import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./q
 import { agyCatalogCacheKey, agyLaunchArgs, readAgyCatalog } from "./models.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
-import { listAgyCommands } from "./commands.js";
+import { classifyAgySlashInput, listAgyCommands } from "./commands.js";
 import { describeAgyInterruptStillWorking } from "./interrupt-hint.js";
 import {
   agySessionRoots,
@@ -230,6 +230,7 @@ export const agyAdapter: AgyAdapter = {
   supportsSteer: true,
   imagePasteMode: "bracketed-line",
   listCommands: listAgyCommands,
+  classifySlashInput: classifyAgySlashInput,
   quotaCache: {
     path: agyQuotaCachePath,
     read: readAgyQuotaCache,
