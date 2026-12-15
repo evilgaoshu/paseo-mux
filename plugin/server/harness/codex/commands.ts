@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { discoverMarkdownCommands, type MarkdownCommandRoot } from "../kit/markdown-commands.js";
-import type { HarnessCommand, HarnessHostContext } from "../types.js";
+import { classifyWithTable, type SlashClassifyTable } from "../kit/slash-classify.js";
+import type { HarnessCommand, HarnessHostContext, SlashCommandEffect } from "../types.js";
 import { codexHome } from "./paths.js";
 
 const MAX_SCAN_DEPTH = 3;
@@ -9,14 +10,57 @@ const MAX_READ_BYTES = 16_384;
 const SAFE_COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 export const CODEX_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
-  { name: "compact", description: "Compact conversation context to free up space", kind: "command" },
-  { name: "review", description: "Review code changes in the current repository", argumentHint: "[instructions]", kind: "command" },
-  { name: "diff", description: "Show git diff of current working tree changes", kind: "command" },
-  { name: "plan", description: "Plan an approach before making edits", argumentHint: "[task]", kind: "command" },
-  { name: "status", description: "Show session status, active model, and workspace details", kind: "command" },
-  { name: "init", description: "Create an AGENTS.md guide for this repository", kind: "command" },
-  { name: "mention", description: "Attach a file or directory reference to your prompt", argumentHint: "<path>", kind: "command" },
+  { name: "compact", description: "Compact conversation context to free up space", kind: "command", effect: "turn" },
+  { name: "review", description: "Review code changes in the current repository", argumentHint: "[instructions]", kind: "command", effect: "turn" },
+  { name: "diff", description: "Show git diff of current working tree changes", kind: "command", effect: "local" },
+  { name: "plan", description: "Plan an approach before making edits", argumentHint: "[task]", kind: "command", effect: "turn" },
+  { name: "status", description: "Show session status, active model, and workspace details", kind: "command", effect: "local" },
+  { name: "init", description: "Create an AGENTS.md guide for this repository", kind: "command", effect: "turn" },
+  { name: "mention", description: "Attach a file or directory reference to your prompt", argumentHint: "<path>", kind: "command", effect: "panel" },
 ];
+
+const CODEX_SLASH_RULES: SlashClassifyTable = {
+  // Interactive panels
+  permissions: "panel",
+  config: "panel",
+  mcp: "panel",
+  agents: "panel",
+  usage: "panel",
+  help: "panel",
+  experimental: "panel",
+  skills: "panel",
+  ps: "panel",
+  theme: "panel",
+  model: { noArgs: "panel", withArgs: "local" },
+  approvals: { noArgs: "panel", withArgs: "local" },
+  personality: { noArgs: "panel", withArgs: "local" },
+  resume: { noArgs: "panel", withArgs: "session" },
+  mention: { noArgs: "panel", withArgs: "turn" },
+  // Local commands
+  diff: "local",
+  status: "local",
+  // Session resets / switches
+  new: "session",
+  clear: "session",
+  // Built-in turn commands
+  compact: "turn",
+  review: "turn",
+  plan: "turn",
+  init: "turn",
+};
+
+/** Classify a Codex CLI slash command into its behavioral effect, or `null` for non-slash input. */
+export function classifyCodexSlashInput(
+  text: string,
+  ctx?: { discoveredCommands?: readonly HarnessCommand[] },
+): SlashCommandEffect | null {
+  return classifyWithTable(text, {
+    table: CODEX_SLASH_RULES,
+    caseSensitive: false,
+    allowSlashInName: false,
+    discoveredCommands: ctx?.discoveredCommands,
+  });
+}
 
 /**
  * List safe built-in Codex slash commands plus locally discovered prompts and skills:

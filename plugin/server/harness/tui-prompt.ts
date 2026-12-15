@@ -21,14 +21,14 @@ import {
   type GuardedPromptHarnessId,
   type ParsedInputBox,
 } from "./prompt-guards.js";
-import type { HarnessAdapter, InputTarget, PromptDelivery } from "./types.js";
+import type { HarnessAdapter, InputTarget, PromptDelivery, TerminalOverlayState } from "./types.js";
 
 const log = createLogger("prompt");
 const DEFAULT_PROMPT_SETTLE_MS = 120;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
 const UNRECOGNISED_SCREEN_MESSAGE = "A panel or dialog is open in the terminal; close it there, then send again.";
 
-type ScreenReadPhase = "check_input" | "pre_send" | "pre_send_attachments" | "post_paste";
+type ScreenReadPhase = "check_input" | "pre_send" | "pre_send_attachments" | "post_paste" | "overlay_check";
 
 export interface TuiPromptOptions {
   readonly harness: GuardedPromptHarnessId;
@@ -241,10 +241,22 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,
-): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt"> {
+): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
 
   return {
+    async inspectTerminalOverlay(target, ctx): Promise<TerminalOverlayState> {
+      if (ctx.signal.aborted) return "unknown";
+      const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false, {
+        phase: "overlay_check",
+        adapter: options.harness,
+      });
+      if (screen === null || ctx.signal.aborted) return "unknown";
+      const parsed = parseInputBox(options.harness, screen);
+      if (parsed.kind === "unknown" && !parsed.boxRecognised) return "open";
+      return "closed";
+    },
+
     async checkPromptInput(target, text, ctx) {
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };

@@ -699,6 +699,21 @@ export class TurnTracker {
   }
 
   /**
+   * Settle an active Paseo turn silently as a local slash command when no backend work or
+   * transcript user message materialized. Emits `canceled` with no error so Paseo clears the
+   * running indicator without adding an error row or firing a finished notification.
+   */
+  settleSoftLocal(): boolean {
+    if (this.phase.kind !== "active" || this.phase.origin !== "paseo") return false;
+    const { turnId } = this.phase;
+    this.phase = { kind: "idle" };
+    this.idleSince = null;
+    this.clearInterrupt();
+    this.emit({ type: "turn", turnId, state: "canceled" });
+    return true;
+  }
+
+  /**
    * A Stop was sent for an accepted Paseo turn whose user entry never reached the transcript, and the backend reports the
    * agent not working: the harness aborted the turn before recording it, so no native end will ever arrive. After the
    * interrupt has had `earlyAbortMinAfterInterruptMs` to take effect and two consecutive such observations span

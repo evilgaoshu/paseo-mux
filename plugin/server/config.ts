@@ -5,6 +5,7 @@ import { InputValidationFreezeError } from "./backend/types.js";
 import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
+import { terminalOverlayBlockMessage } from "./slash-commands.js";
 import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 
 /** Session config (model and thinking selection) needs both halves of the adapter contract. */
@@ -454,6 +455,8 @@ export class ConfigController {
       if (!supportsConfigure(this.adapter)) return fail("Changing the model or thinking level is not supported", "unsupported");
       if (state.outcome !== "active") return fail("This conversation is read-only; model and thinking level cannot be changed", "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
+      const overlayMessage = terminalOverlayBlockMessage(state.terminalOverlay);
+      if (overlayMessage) return fail(overlayMessage, "not_written");
       if (state.admitting || state.tracker.activeTurn || state.pending) return fail("The agent is working; change the model between turns", "busy");
       if (
         (changes.mode !== undefined && changes.mode !== null) ||

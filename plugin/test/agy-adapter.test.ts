@@ -585,6 +585,7 @@ describe("agyAdapter contract & process identity", () => {
       name: "release",
       description: "Cut a release branch and tag",
       kind: "command",
+      effect: "turn",
     });
 
     // User, global config, workspace, and builtin skills discovered as skill; workspace overrides global.
@@ -593,26 +594,31 @@ describe("agyAdapter contract & process identity", () => {
       description: "Custom user skill",
       argumentHint: "<target>",
       kind: "skill",
+      effect: "turn",
     });
     expect(byName.get("global-skill")).toEqual({
       name: "global-skill",
       description: "Global config skill",
       kind: "skill",
+      effect: "turn",
     });
     expect(byName.get("override-skill")).toEqual({
       name: "override-skill",
       description: "Workspace version",
       kind: "skill",
+      effect: "turn",
     });
     expect(byName.get("legacy-ws-skill")).toEqual({
       name: "legacy-ws-skill",
       description: "Legacy workspace skill",
       kind: "skill",
+      effect: "turn",
     });
     expect(byName.get("run-workflow")).toEqual({
       name: "run-workflow",
       description: "Run a dynamic Python workflow orchestrating many agents.",
       kind: "skill",
+      effect: "turn",
     });
 
     // Disabled and symlinked files skipped.

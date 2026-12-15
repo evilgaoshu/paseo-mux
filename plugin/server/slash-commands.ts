@@ -1,0 +1,761 @@
+import { randomUUID } from "node:crypto";
+import { remoteHostOf } from "../shared/remote.js";
+import { processInstanceId, type ProcessIdentityReadOptions } from "./backend/process-instance.js";
+import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
+import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema } from "./backend/protocol.js";
+import { BackendError } from "./backend/types.js";
+import { sameRef, sessionRefOf } from "./binding.js";
+import { adapterAcceptsKind } from "./harness/resolve.js";
+import type {
+  InputTarget,
+  PromptDelivery,
+  PromptDeliveryContext,
+  PromptErrorCode,
+  SlashCommandEffect,
+  TerminalOverlayState,
+} from "./harness/types.js";
+import type { EmitPromptResultMeta } from "./prompt.js";
+import type { PromptResult } from "./prompt-idempotency.js";
+import type { MuxHarnessSession } from "./session.js";
+import { isPlainShellForeground } from "./shell.js";
+
+/** Default idle settle window for unknown slash commands before treating them as local. */
+export const DEFAULT_SOFT_SLASH_SETTLE_MS = 1_500;
+/** Default timeout when polling for a session-switching slash command to confirm its new session ref. */
+export const DEFAULT_SESSION_SWITCH_TIMEOUT_MS = 2_500;
+const SESSION_SWITCH_POLL_MS = 100;
+
+const softSlashTimers = new WeakMap<MuxHarnessSession, NodeJS.Timeout>();
+const overlayCloseNoticeEmitted = new WeakSet<MuxHarnessSession>();
+
+export interface ClassifiedSlashInput {
+  readonly effect: SlashCommandEffect;
+  readonly commandLabel: string;
+}
+
+/** Extract a concise display label (e.g. `"/diff"`, `"/swarm board"`, `"/resume id"`) from slash input. */
+export function extractSlashCommandLabel(rawText: string): string {
+  const firstLine = rawText.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const tokens = firstLine.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return "/";
+  const head = tokens[0]!;
+  let label = head;
+  if (tokens.length === 2 && tokens[1]!.length <= 24 && /^[a-z0-9:._-]+$/i.test(tokens[1]!)) {
+    label = `${head} ${tokens[1]!}`;
+  }
+  return label.length > 48 ? `${label.slice(0, 47)}…` : label;
+}
+
+/** Classify `rawText` via the session adapter's optional slash classifier, using discovered commands. */
+export function classifySessionSlashInput(
+  session: MuxHarnessSession,
+  rawText: string,
+): ClassifiedSlashInput | null {
+  const effect =
+    session.adapter.classifySlashInput?.(rawText, {
+      discoveredCommands: session.state.discoveredCommands,
+    }) ?? null;
+  if (effect === null) return null;
+  return { effect, commandLabel: extractSlashCommandLabel(rawText) };
+}
+
+/** User-facing send-gate refusal message while a terminal overlay is open or unreadable, or `null` when closed. */
+export function terminalOverlayBlockMessage(overlay: TerminalOverlayState): string | null {
+  if (overlay === "open") {
+    return "A panel is open in the terminal; close it there or press Stop to send Esc, then send again.";
+  }
+  if (overlay === "unknown") {
+    return "A panel may still be open in the terminal (the screen could not be read); check the terminal before sending.";
+  }
+  return null;
+}
+
+/** Transition `session.state.terminalOverlay` and emit/dismiss the deduped `"terminal-overlay"` notice. */
+export function applyTerminalOverlayState(session: MuxHarnessSession, next: TerminalOverlayState): void {
+  const prev = session.state.terminalOverlay;
+  const hadCloseNotice = next === "closed" && overlayCloseNoticeEmitted.delete(session);
+  if (prev === next) {
+    if (hadCloseNotice && !session.isAborted) {
+      session.emit({
+        type: "session.notice",
+        sessionId: session.sessionId,
+        notice: {
+          id: "terminal-overlay-close",
+          severity: "info",
+          title: "Close panel",
+          dismissed: true,
+        },
+      });
+    }
+    return;
+  }
+  session.state.terminalOverlay = next;
+  if (session.isAborted) return;
+  if (next === "open") {
+    session.emit({
+      type: "session.notice",
+      sessionId: session.sessionId,
+      notice: {
+        id: "terminal-overlay",
+        severity: "info",
+        title: "A panel is open in the terminal",
+        description: "Close the panel in the terminal or press Stop to send Esc.",
+      },
+    });
+  } else if (next === "unknown") {
+    // Never treat an unreadable screen as closed. If an "open" notice is already visible, keep it;
+    // otherwise raise the notice so the user knows a panel may be open.
+    if (prev === "closed") {
+      session.emit({
+        type: "session.notice",
+        sessionId: session.sessionId,
+        notice: {
+          id: "terminal-overlay",
+          severity: "info",
+          title: "A panel may be open in the terminal",
+          description: "The terminal screen could not be read; check the terminal or press Stop to send Esc.",
+        },
+      });
+    }
+  } else {
+    session.emit({
+      type: "session.notice",
+      sessionId: session.sessionId,
+      notice: {
+        id: "terminal-overlay",
+        severity: "info",
+        title: "A panel is open in the terminal",
+        dismissed: true,
+      },
+    });
+    if (hadCloseNotice) {
+      session.emit({
+        type: "session.notice",
+        sessionId: session.sessionId,
+        notice: {
+          id: "terminal-overlay-close",
+          severity: "info",
+          title: "Close panel",
+          dismissed: true,
+        },
+      });
+    }
+  }
+}
+
+async function inspectOverlayOnce(
+  session: MuxHarnessSession,
+  agent: Pick<AgentInfo, "pane_id" | "terminal_id">,
+): Promise<TerminalOverlayState | null> {
+  const inspect = session.adapter.inspectTerminalOverlay;
+  if (!inspect) return null;
+  const pid =
+    session.state.binding.occupant?.pid ??
+    session.state.process?.foreground_process_group_id ??
+    undefined;
+  try {
+    return await inspect.call(
+      session.adapter,
+      {
+        paneId: agent.pane_id,
+        terminalId: agent.terminal_id,
+        ...(typeof pid === "number" && Number.isFinite(pid) && pid > 0 ? { pid } : {}),
+      },
+      {
+        request: session.deps.request,
+        signal: session.signal,
+        ...(session.deps.capabilities ? { capabilities: session.deps.capabilities } : {}),
+      },
+    );
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Inspect overlay once right after a local (or soft-settled local) slash command; unreadable enters `"unknown"`. */
+export async function inspectOverlayAfterLocalCommand(
+  session: MuxHarnessSession,
+  agent: Pick<AgentInfo, "pane_id" | "terminal_id">,
+  generation: number,
+): Promise<void> {
+  const observed = await inspectOverlayOnce(session, agent);
+  if (observed === null || !session.current(generation) || session.state.outcome !== "active") return;
+  applyTerminalOverlayState(session, observed);
+}
+
+/**
+ * Reconcile non-blocking terminal overlay state during `LiveSession.reconcile()`.
+ * Skipped while `blocked` so approval dialogs are never mistaken for non-blocking panels.
+ * Never transitions `"open"` to `"closed"` on an unreadable (`"unknown"`) screen.
+ */
+export async function reconcileTerminalOverlay(
+  session: MuxHarnessSession,
+  agent: AgentInfo,
+  generation: number,
+): Promise<void> {
+  const state = session.state;
+  if (
+    !session.adapter.inspectTerminalOverlay ||
+    session.isAborted ||
+    state.outcome !== "active" ||
+    agent.agent_status === "blocked"
+  ) {
+    return;
+  }
+  const shouldCheck =
+    state.terminalOverlay !== "closed" ||
+    session.deps.capabilities?.(agent.pane_id)?.requireRecognisedInputBox === true;
+  if (!shouldCheck) return;
+  const observed = await inspectOverlayOnce(session, agent);
+  if (observed === null || !session.current(generation) || state.outcome !== "active") return;
+  if (observed === "open") {
+    applyTerminalOverlayState(session, "open");
+  } else if (observed === "closed") {
+    applyTerminalOverlayState(session, "closed");
+  } else if (state.terminalOverlay !== "closed") {
+    applyTerminalOverlayState(session, "unknown");
+  }
+}
+
+/** Clear any pending soft-slash settle timer for `session`. */
+export function clearSoftSlashTimer(session: MuxHarnessSession): void {
+  const timer = softSlashTimers.get(session);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    softSlashTimers.delete(session);
+  }
+}
+
+function armSoftSlashTimer(session: MuxHarnessSession, delayMs: number): void {
+  clearSoftSlashTimer(session);
+  if (session.isAborted || session.state.outcome !== "active") return;
+  const timer = setTimeout(() => {
+    softSlashTimers.delete(session);
+    if (session.isAborted || session.state.outcome !== "active") return;
+    void session.live.reconcile();
+  }, Math.max(delayMs, 0));
+  timer.unref?.();
+  softSlashTimers.set(session, timer);
+}
+
+function emitLocalCommandRow(session: MuxHarnessSession, commandLabel: string): void {
+  if (session.isAborted) return;
+  session.emit({
+    type: "timeline.item",
+    sessionId: session.sessionId,
+    item: {
+      type: "notification",
+      id: `local-cmd:${randomUUID()}`,
+      level: "info",
+      message: `Ran ${commandLabel} in the terminal`,
+    },
+  });
+}
+
+/**
+ * Evaluate a soft-reserved unknown slash command during reconcile:
+ * - Graduates to a real turn as soon as backend reports `working`/`blocked`, `workingSeen`, or a new `user_message`.
+ * - Settles silently as local once `softSlashSettleMs` elapses while idle/done, then inspects terminal overlay once.
+ * Returns `true` when it settled and already ran `inspectTerminalOverlay`.
+ */
+export async function checkSoftSlashSettle(
+  session: MuxHarnessSession,
+  agent: AgentInfo,
+  generation: number,
+): Promise<boolean> {
+  const state = session.state;
+  const pending = state.pending;
+  const soft = pending?.softSlashCommand;
+  if (!soft || !state.tracker.isActive || session.isAborted || state.outcome !== "active") {
+    clearSoftSlashTimer(session);
+    return false;
+  }
+  const hasNewUserRow = Boolean(
+    state.snapshot?.items.some(
+      (item) => item.type === "user_message" && !pending.previousUserIds.has(item.id),
+    ),
+  );
+  if (
+    agent.agent_status === "working" ||
+    agent.agent_status === "blocked" ||
+    state.status === "working" ||
+    state.status === "blocked" ||
+    state.workingSeen ||
+    hasNewUserRow
+  ) {
+    pending.softSlashCommand = undefined;
+    clearSoftSlashTimer(session);
+    return false;
+  }
+  if (state.status !== "idle" && state.status !== "done") {
+    clearSoftSlashTimer(session);
+    return false;
+  }
+  const settleMs = Math.max(0, session.deps.softSlashSettleMs ?? DEFAULT_SOFT_SLASH_SETTLE_MS);
+  const remaining = settleMs - (session.now() - soft.startedAtMs);
+  if (remaining > 0) {
+    armSoftSlashTimer(session, remaining);
+    return false;
+  }
+  clearSoftSlashTimer(session);
+  const { commandLabel } = soft;
+  if (!state.tracker.settleSoftLocal()) return false;
+  state.pending = null;
+  state.workingSeen = false;
+  emitLocalCommandRow(session, commandLabel);
+  await inspectOverlayAfterLocalCommand(session, agent, generation);
+  return true;
+}
+
+type SubmitTarget = InputTarget & { instanceId: string; paneId: string; terminalId: string };
+type FailFn = (message: string, code?: PromptErrorCode, reason?: string, backendErrorCode?: string) => void;
+type EmitResultFn = (clientMessageId: string, result: PromptResult, meta?: EmitPromptResultMeta) => void;
+
+function settleNonAcceptedDelivery(
+  outcome: Exclude<PromptDelivery, { type: "accepted" }>,
+  fail: FailFn,
+): void {
+  if (outcome.type === "rejected") {
+    fail(outcome.message, "not_written", "adapter_rejected");
+  } else if (outcome.type === "written_not_submitted") {
+    fail(outcome.message, "written_not_submitted", "adapter_written_not_submitted");
+  } else {
+    fail(outcome.message, "delivery_uncertain", "adapter_uncertain");
+  }
+}
+
+/** Deliver an idle `local` slash command without reserving a turn or adding to `pendingSteers`. */
+export async function deliverLocalSlashCommand(params: {
+  session: MuxHarnessSession;
+  generation: number;
+  clientMessageId: string;
+  commandLabel: string;
+  activeAgent: AgentInfo;
+  target: SubmitTarget;
+  text: string;
+  ctx: PromptDeliveryContext;
+  progress: { deliveryStarted: boolean };
+  fail: FailFn;
+  emitResult: EmitResultFn;
+}): Promise<void> {
+  const { session, generation, clientMessageId, commandLabel, activeAgent, target, text, ctx, progress, fail, emitResult } = params;
+  progress.deliveryStarted = true;
+  const outcome = await session.adapter.submitPrompt(target, text, ctx);
+  if (!session.current(generation)) {
+    if (!session.isAborted) {
+      if (outcome.type === "accepted") {
+        fail("The conversation changed while the command was being delivered", "delivery_uncertain", "conversation_changed");
+      } else {
+        settleNonAcceptedDelivery(outcome, fail);
+      }
+    }
+    return;
+  }
+  if (outcome.type !== "accepted") {
+    settleNonAcceptedDelivery(outcome, fail);
+    return;
+  }
+  emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
+  emitLocalCommandRow(session, commandLabel);
+  await inspectOverlayAfterLocalCommand(session, activeAgent, generation);
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function verifySameOccupantPid(
+  session: MuxHarnessSession,
+  updated: AgentInfo,
+  expectedPid: number,
+  newRef: AgentSessionRef | null,
+): Promise<{ ok: true; refreshedInstanceId?: string } | { ok: false; changed?: boolean }> {
+  const paneId = updated.pane_id;
+  let rawProc: unknown;
+  try {
+    rawProc = await session.deps.request("pane.process_info", { pane_id: paneId }, { signal: session.signal });
+  } catch {
+    return { ok: false };
+  }
+  const parsed = PaneProcessInfoResultSchema.safeParse(rawProc);
+  if (!parsed.success || parsed.data.process_info.foreground_unknown) return { ok: false };
+  const liveProc = parsed.data.process_info;
+  if (
+    liveProc.pane_id !== paneId ||
+    !liveProc.foreground_process_group_id ||
+    liveProc.foreground_process_group_id !== expectedPid ||
+    !session.adapter.isOccupant(liveProc)
+  ) {
+    return { ok: false, changed: true };
+  }
+
+  const occupant = session.state.binding.occupant;
+  const oldInstanceId = occupant?.instanceId ?? "";
+  if (!oldInstanceId) return { ok: false, changed: true };
+  const oldTty = occupant?.tty ?? null;
+  const liveTty = liveProc.tty?.trim() || null;
+  if (oldTty !== null && liveTty !== null && oldTty !== liveTty) {
+    return { ok: false, changed: true };
+  }
+
+  const isRemote =
+    remoteHostOf(paneId) !== null ||
+    remoteHostOf(updated.terminal_id) !== null ||
+    remoteHostOf(session.state.binding.terminalId) !== null;
+  const caps = session.deps.capabilities?.(paneId);
+
+  if (isRemote) {
+    if (caps?.processIdentity.remote) {
+      let rawIdentity: unknown;
+      try {
+        rawIdentity = await session.deps.request("pane.process_identity", { pane_id: paneId }, { signal: session.signal });
+      } catch {
+        return { ok: false };
+      }
+      const parsedIdentity = PaneProcessIdentityResultSchema.safeParse(rawIdentity);
+      if (
+        !parsedIdentity.success ||
+        !parsedIdentity.data.supported ||
+        !parsedIdentity.data.remote ||
+        !parsedIdentity.data.instanceId
+      ) {
+        return { ok: false };
+      }
+      const idTty = parsedIdentity.data.tty?.trim() || null;
+      if (oldTty !== null && idTty !== null && oldTty !== idTty) {
+        return { ok: false, changed: true };
+      }
+      if (parsedIdentity.data.pid !== expectedPid) {
+        return { ok: false, changed: true };
+      }
+      const expectedRemoteId = oldInstanceId.startsWith("backend:")
+        ? oldInstanceId.slice("backend:".length)
+        : oldInstanceId;
+      if (parsedIdentity.data.instanceId !== expectedRemoteId) {
+        return { ok: false, changed: true };
+      }
+    }
+    return { ok: true };
+  }
+
+  const readInstanceId =
+    session.deps.readProcessInstanceId ??
+    ((pid: number, opts?: ProcessIdentityReadOptions) => processInstanceId(pid, opts));
+  let liveProcessId: string;
+  try {
+    liveProcessId = await readInstanceId(expectedPid, { fresh: true });
+  } catch {
+    return { ok: false };
+  }
+
+  const isCompanionOwned = oldInstanceId.startsWith("companion:") || oldInstanceId.includes("|");
+  if (isCompanionOwned) {
+    if (oldInstanceId.includes("|")) {
+      const oldProcessPart = oldInstanceId.slice(0, oldInstanceId.lastIndexOf("|"));
+      if (liveProcessId !== oldProcessPart) {
+        return { ok: false, changed: true };
+      }
+    }
+    if (typeof session.adapter.inspectInput === "function") {
+      let inspected: { pid: number; instanceId: string };
+      try {
+        inspected = await session.adapter.inspectInput(
+          {
+            pid: expectedPid,
+            ref: newRef,
+            pane: { paneId, terminalId: updated.terminal_id, process: liveProc },
+            ...(caps ? { capabilities: caps } : {}),
+          },
+          session.signal,
+        );
+      } catch {
+        return { ok: false };
+      }
+      if (inspected.pid !== expectedPid) {
+        return { ok: false, changed: true };
+      }
+      if (inspected.instanceId.includes("|")) {
+        const inspectedProcessPart = inspected.instanceId.slice(0, inspected.instanceId.lastIndexOf("|"));
+        if (inspectedProcessPart !== liveProcessId) {
+          return { ok: false, changed: true };
+        }
+      }
+      return { ok: true, refreshedInstanceId: inspected.instanceId };
+    }
+    return { ok: true };
+  }
+
+  if (oldInstanceId.startsWith("backend:")) {
+    const expectedProcessId = oldInstanceId.slice("backend:".length);
+    if (liveProcessId !== expectedProcessId) {
+      return { ok: false, changed: true };
+    }
+    return { ok: true, refreshedInstanceId: oldInstanceId };
+  }
+
+  if (liveProcessId !== oldInstanceId) {
+    return { ok: false, changed: true };
+  }
+  return { ok: true, refreshedInstanceId: liveProcessId };
+}
+
+/**
+ * Deliver an idle `session` slash command (`/clear`, `/new`, `/resume <id>`), poll for session ref change
+ * on the same process instance (e.g. OSC 7577), and rebind in place without freezing.
+ */
+export async function deliverSessionSlashCommand(params: {
+  session: MuxHarnessSession;
+  generation: number;
+  clientMessageId: string;
+  commandLabel: string;
+  occupantPid: number;
+  target: SubmitTarget;
+  rawText: string;
+  text: string;
+  ctx: PromptDeliveryContext;
+  progress: { deliveryStarted: boolean };
+  fail: FailFn;
+  emitResult: EmitResultFn;
+}): Promise<void> {
+  const {
+    session,
+    generation,
+    clientMessageId,
+    commandLabel,
+    occupantPid,
+    target,
+    rawText,
+    text,
+    ctx,
+    progress,
+    fail,
+    emitResult,
+  } = params;
+  const state = session.state;
+  const oldRef = state.binding.sessionRef;
+  const trimmedLower = rawText.trim().toLowerCase();
+  const matchesResetCmd = Boolean(
+    session.adapter.inProcessResetCommand &&
+      trimmedLower === session.adapter.inProcessResetCommand.toLowerCase(),
+  );
+
+  if (matchesResetCmd) {
+    const checkInput =
+      session.adapter.checkResetInput?.bind(session.adapter) ??
+      (session.adapter.checkPromptInput
+        ? (t: SubmitTarget, c: PromptDeliveryContext) => session.adapter.checkPromptInput!(t, rawText, c)
+        : null);
+    if (checkInput) {
+      const preCheck = await checkInput(target, ctx);
+      if (!session.current(generation) || !state.connected || state.outcome !== "active") {
+        if (!session.isAborted) {
+          fail("The conversation changed before delivery; input was not sent", "not_written", "conversation_changed");
+        }
+        return;
+      }
+      if (preCheck) {
+        fail(preCheck.message, "not_written", "pre_send_check_rejected");
+        return;
+      }
+    }
+  }
+
+  const failInterrupted = (): void => {
+    if (!session.isAborted) {
+      fail(
+        "The conversation changed while switching sessions; check the terminal.",
+        "delivery_uncertain",
+        "session_switch_interrupted",
+      );
+    }
+  };
+
+  state.switchingSession = true;
+  try {
+    await session.live.drain();
+    if (!session.current(generation) || !state.connected || state.outcome !== "active") {
+      if (!session.isAborted) {
+        fail("The conversation changed before delivery; input was not sent", "not_written", "conversation_changed");
+      }
+      return;
+    }
+
+    progress.deliveryStarted = true;
+    const resetTarget = { ...target, ref: null };
+    const outcome =
+      matchesResetCmd && session.adapter.submitInProcessReset
+        ? await session.adapter.submitInProcessReset(target, ctx)
+        : await session.adapter.submitPrompt(resetTarget, text, ctx);
+    if (!session.current(generation) || state.outcome !== "active") {
+      if (!session.isAborted) {
+        if (outcome.type === "accepted") {
+          fail("The conversation changed while the command was being delivered", "delivery_uncertain", "conversation_changed");
+        } else {
+          settleNonAcceptedDelivery(outcome, fail);
+        }
+      }
+      return;
+    }
+    if (outcome.type !== "accepted") {
+      settleNonAcceptedDelivery(outcome, fail);
+      return;
+    }
+
+    const timeoutMs = Math.max(0, session.deps.sessionSwitchTimeoutMs ?? DEFAULT_SESSION_SWITCH_TIMEOUT_MS);
+    const pollMs = Math.min(SESSION_SWITCH_POLL_MS, Math.max(10, timeoutMs));
+    const maxPolls = Math.max(1, Math.ceil(timeoutMs / pollMs) + 2);
+    const deadline = session.now() + timeoutMs;
+    let confirmed: { kind: "rebind"; ref: AgentSessionRef | null; refreshedInstanceId?: string } | null = null;
+
+    for (let attempt = 0; attempt < maxPolls; attempt++) {
+      if (!session.current(generation) || state.outcome !== "active") {
+        failInterrupted();
+        return;
+      }
+      const agents = await session.deps
+        .listAgents(session.signal, state.binding.terminalId || undefined)
+        .catch(() => [] as AgentInfo[]);
+      if (!session.current(generation) || state.outcome !== "active") {
+        failInterrupted();
+        return;
+      }
+      const updated = agents.find((candidate) => candidate.terminal_id === state.binding.terminalId);
+      if (updated && adapterAcceptsKind(session.adapter, updated.agent)) {
+        const newRef = sessionRefOf(updated);
+        const switchedToNewRef = newRef !== null && !sameRef(newRef, oldRef);
+        const clearedLazyRef = newRef === null && oldRef !== null && session.lazySessionRef;
+        if (switchedToNewRef || clearedLazyRef) {
+          const pidCheck = await verifySameOccupantPid(session, updated, occupantPid, newRef);
+          if (!session.current(generation) || state.outcome !== "active") {
+            failInterrupted();
+            return;
+          }
+          if (pidCheck.ok) {
+            confirmed = {
+              kind: "rebind",
+              ref: newRef,
+              ...(pidCheck.refreshedInstanceId ? { refreshedInstanceId: pidCheck.refreshedInstanceId } : {}),
+            };
+            break;
+          }
+          if (pidCheck.changed) break;
+        }
+      }
+      const remaining = deadline - session.now();
+      if (remaining <= 0) break;
+      await sleepAbortable(Math.min(pollMs, remaining), session.signal);
+    }
+
+    if (!session.current(generation) || state.outcome !== "active") {
+      failInterrupted();
+      return;
+    }
+    if (confirmed) {
+      await session.rebindSessionRef(confirmed.ref, confirmed.refreshedInstanceId);
+      if (!session.current(generation) || state.outcome !== "active") {
+        failInterrupted();
+        return;
+      }
+      emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
+      emitLocalCommandRow(session, commandLabel);
+      return;
+    }
+    emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
+    session.emit({
+      type: "session.notice",
+      sessionId: session.sessionId,
+      notice: {
+        id: "session-switch-unconfirmed",
+        severity: "info",
+        title: "Session switch unconfirmed",
+        description: `Sent ${commandLabel} to the terminal; session switch could not be confirmed automatically. Check the terminal or use Sync status.`,
+      },
+    });
+  } finally {
+    state.switchingSession = false;
+  }
+}
+
+/**
+ * Handle Stop while a terminal overlay is open (or unknown):
+ * re-verifies live foreground PID/shell/occupant, sends `["escape"]` with `expected_pid`,
+ * never calls `tracker.interruptRequested()` or ends any active turn, and re-inspects overlay once.
+ */
+export async function closeTerminalOverlayOnStop(
+  session: MuxHarnessSession,
+  agent: AgentInfo,
+  generation: number,
+  onPhase?: (phase: "process_info" | "send_keys") => void,
+): Promise<void> {
+  const state = session.state;
+  const expectedPid = state.binding.occupant?.pid ?? state.process?.foreground_process_group_id ?? undefined;
+  onPhase?.("process_info");
+  const rawProc = await session.deps.request(
+    "pane.process_info",
+    { pane_id: agent.pane_id },
+    { signal: session.signal },
+  );
+  if (!session.current(generation)) return;
+  const parsedProc = PaneProcessInfoResultSchema.safeParse(rawProc);
+  if (!parsedProc.success) {
+    throw new BackendError("unavailable", "Could not verify the foreground process before closing panel");
+  }
+  const liveProc = parsedProc.data.process_info;
+  if (liveProc.foreground_unknown) {
+    throw new BackendError("unavailable", "Could not verify the foreground process before closing panel");
+  }
+  if (
+    liveProc.pane_id !== agent.pane_id ||
+    !liveProc.foreground_process_group_id ||
+    (typeof expectedPid === "number" &&
+      Number.isFinite(expectedPid) &&
+      expectedPid > 0 &&
+      liveProc.foreground_process_group_id !== expectedPid) ||
+    isPlainShellForeground(liveProc) ||
+    !session.adapter.isOccupant(liveProc)
+  ) {
+    throw new BackendError("process_changed", "The foreground process in the terminal changed");
+  }
+  onPhase?.("send_keys");
+  await session.deps.request(
+    "pane.send_keys",
+    {
+      pane_id: agent.pane_id,
+      keys: ["escape"],
+      check_writable: true,
+      expected_pid: liveProc.foreground_process_group_id,
+    },
+    { signal: session.signal },
+  );
+  if (!session.current(generation)) return;
+  overlayCloseNoticeEmitted.add(session);
+  session.emit({
+    type: "session.notice",
+    sessionId: session.sessionId,
+    notice: {
+      id: "terminal-overlay-close",
+      severity: "info",
+      title: "Close panel",
+      description: "Sent Esc to close the panel in the terminal.",
+    },
+  });
+  const observed = await inspectOverlayOnce(session, agent);
+  if (!session.current(generation) || state.outcome !== "active") return;
+  if (observed !== null) {
+    applyTerminalOverlayState(session, observed);
+  } else {
+    applyTerminalOverlayState(session, "unknown");
+  }
+}

@@ -18,7 +18,7 @@ import type {
   TranscriptSnapshot,
 } from "../types.js";
 import { foldClaudeTranscriptLines } from "./activity.js";
-import { listClaudeCommands, type ClaudeCommand } from "./commands.js";
+import { classifyClaudeSlashInput, listClaudeCommands, type ClaudeCommand } from "./commands.js";
 import { lstat } from "node:fs/promises";
 import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
 import {
@@ -371,6 +371,7 @@ export const claudeAdapter: ClaudeAdapter = {
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
   listCommands: ({ cwd, host }) => listClaudeCommands({ cwd, home: host?.home, env: host?.env }),
+  classifySlashInput: classifyClaudeSlashInput,
   quotaCache: {
     path: claudeQuotaCachePath,
     read: readClaudeQuotaCache,
