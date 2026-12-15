@@ -417,6 +417,18 @@ export type PromptDelivery =
   | { type: "rejected"; message: string }
   | { type: "written_not_submitted"; message: string }
   | { type: "uncertain"; message: string };
+/**
+ * Outcome of `HarnessAdapter.confirmInProcessReset`:
+ * - `absent`: no reset picker on screen (not drawn yet, or the agent needs none); nothing was sent.
+ * - `confirmed`: the keep-working-directory choice was written and accepted by the backend guard.
+ * - `refused`: a picker is (or may be) open but was not recognised exactly, or the guard refused; nothing was sent.
+ * - `uncertain`: the write failed after it may have begun; never resend.
+ */
+export type InProcessResetConfirmation =
+  | { type: "absent" }
+  | { type: "confirmed" }
+  | { type: "refused"; reason: string }
+  | { type: "uncertain"; message: string };
 /** "unknown" = the harness could not tell (transport failure, identity mismatch, unrecognized reply). */
 export type RestoredPromptOutcome = "cleared" | "kept" | "unknown" | "unsupported";
 export interface InputTarget {
@@ -523,6 +535,17 @@ export interface HarnessAdapter {
     target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
     ctx: PromptDeliveryContext,
   ): Promise<PromptDelivery>;
+  /**
+   * Optional: answer a picker the agent opens for its own `inProcessResetCommand` (e.g. Codex `/new` asking where
+   * the new conversation should run) with the option that keeps the current working directory. Called while the
+   * reset waits for the session to switch. Sends keys only through `pane.guarded_send_keys`, pinned to the screen
+   * it parsed and to `target.pid`, and only when that picker is recognised exactly with the cursor on that option;
+   * anything else sends nothing.
+   */
+  confirmInProcessReset?(
+    target: { pid: number; paneId: string },
+    ctx: PromptDeliveryContext,
+  ): Promise<InProcessResetConfirmation>;
   /** Optional: allowlisted CLI version probe surfaced in `mux.diagnostics`. */
   readonly cliVersion?: CliVersionProbeSpec;
   /** How sessions bind to their agent: a native session ref, or the pane itself. */

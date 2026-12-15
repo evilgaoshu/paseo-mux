@@ -10,8 +10,8 @@ import {
   isLaunchConfigUnchangedForInProcessReset,
   planInPaneResetConfig,
   sameStringArray,
-  stripClearedConfigFlagsFromArgv,
 } from "../server/reset-config.js";
+import { stripSessionArgsFromArgv } from "../server/backend/session-ref.js";
 
 const BASE_CONFIG: ProviderSessionConfig = {
   cwd: "/repo",
@@ -112,52 +112,27 @@ describe("isLaunchConfigUnchangedForInProcessReset", () => {
     }
   });
 
-  it("handles native-default with legacy origin (no origin.model) by checking leaderArgv for active model flags", () => {
-    const legacyOrigin = { terminalId: "hc:t1" };
+  it("treats native-default without origin.model as unchanged whatever flags the running agent was started with", () => {
+    // A pane bound from Paseo is created as `native-default`, and its muxOrigin carries no model until the
+    // transcript reports one: a /clear then must not restart the agent or drop the user's own --model / -m.
+    const originWithoutModel = { terminalId: "hc:t1" };
     const nativeCfg = { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL };
-
-    // Clean argv with no model flag -> unchanged.
-    expect(isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, nativeCfg, legacyOrigin, ["claude"])).toBe(true);
-    expect(
-      isLaunchConfigUnchangedForInProcessReset(
-        claudeLaunchArgs,
-        nativeCfg,
-        legacyOrigin,
-        ["claude", "--dangerously-skip-permissions"],
-      ),
-    ).toBe(true);
-    expect(
-      isLaunchConfigUnchangedForInProcessReset(
-        claudeLaunchArgs,
-        nativeCfg,
-        legacyOrigin,
-        ["claude", "--", "--model", "opus"],
-      ),
-    ).toBe(true);
-
-    // Active --model or -m flag -> changed (must restart without model flag).
-    expect(
-      isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, nativeCfg, legacyOrigin, ["claude", "--model", "opus"]),
-    ).toBe(false);
-    expect(
-      isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, nativeCfg, legacyOrigin, ["claude", "--model=opus"]),
-    ).toBe(false);
-    expect(
-      isLaunchConfigUnchangedForInProcessReset(codexLaunchArgs, nativeCfg, legacyOrigin, ["codex", "-m", "gpt-5.4"]),
-    ).toBe(false);
-    expect(
-      isLaunchConfigUnchangedForInProcessReset(
-        codexLaunchArgs,
-        nativeCfg,
-        legacyOrigin,
-        ["node", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js", "-m", "gpt-5.4"],
-      ),
-    ).toBe(false);
-
-    // Unreadable/missing argv fails closed (cannot prove no --model flag was passed).
-    expect(isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, nativeCfg, legacyOrigin, undefined)).toBe(false);
-    expect(isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, nativeCfg, legacyOrigin, null)).toBe(false);
-    expect(isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, nativeCfg, legacyOrigin, [])).toBe(false);
+    for (const [launchArgs, argv] of [
+      [claudeLaunchArgs, ["claude"]],
+      [claudeLaunchArgs, ["claude", "--model", "opus"]],
+      [claudeLaunchArgs, ["claude", "--model=opus"]],
+      [codexLaunchArgs, ["codex", "-m", "gpt-5.4"]],
+      [codexLaunchArgs, ["node", "/usr/local/lib/node_modules/@openai/codex/bin/codex.js", "-m", "gpt-5.4"]],
+      [claudeLaunchArgs, undefined],
+      [claudeLaunchArgs, null],
+    ] as const) {
+      expect(
+        isLaunchConfigUnchangedForInProcessReset(launchArgs, nativeCfg, originWithoutModel, argv),
+        JSON.stringify(argv),
+      ).toBe(true);
+      const plan = planInPaneResetConfig(launchArgs, nativeCfg, originWithoutModel, argv);
+      expect(plan.clearArgv, JSON.stringify(argv)).toEqual({ model: false, thinking: false });
+    }
   });
 
   it("treats switching to a thinking option that produces empty launch args (Claude off) as changed when origin/argv had effort", () => {
@@ -191,17 +166,23 @@ describe("isLaunchConfigUnchangedForInProcessReset", () => {
       ),
     ).toBe(true);
 
-    // Legacy origin without thinkingOption: check leaderArgv for active effort/thinking flags.
-    const legacy = { terminalId: "hc:t1" };
+    // Origin without thinkingOption: a value with no launch flag is not a change, whatever the argv says.
+    const noThinkingOrigin = { terminalId: "hc:t1" };
     const offCfg = { ...BASE_CONFIG, thinkingOption: "off" };
+    for (const argv of [["claude", "--effort", "high"], ["claude", "--effort=high"], ["claude"], undefined]) {
+      expect(
+        isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, offCfg, noThinkingOrigin, argv),
+        JSON.stringify(argv),
+      ).toBe(true);
+    }
+    // ...while one with a flag is checked against the flags the agent was started with.
+    const highCfg = { ...BASE_CONFIG, thinkingOption: "high" };
     expect(
-      isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, offCfg, legacy, ["claude", "--effort", "high"]),
-    ).toBe(false);
+      isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, highCfg, noThinkingOrigin, ["claude", "--effort", "high"]),
+    ).toBe(true);
     expect(
-      isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, offCfg, legacy, ["claude", "--effort=high"]),
+      isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, highCfg, noThinkingOrigin, ["claude", "--effort", "low"]),
     ).toBe(false);
-    expect(isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, offCfg, legacy, ["claude"])).toBe(true);
-    expect(isLaunchConfigUnchangedForInProcessReset(claudeLaunchArgs, offCfg, legacy, undefined)).toBe(false);
 
     // Codex `off` maps to `-c model_reasoning_effort=none`.
     expect(
@@ -252,27 +233,73 @@ describe("isLaunchConfigUnchangedForInProcessReset", () => {
   });
 });
 
-describe("stripClearedConfigFlagsFromArgv & planInPaneResetConfig", () => {
-  it("strips prior model/effort flags when explicitly switching to native-default or empty-arg thinking", () => {
+describe("planInPaneResetConfig", () => {
+  it("clears a launch flag on restart only when the replacement explicitly leaves an origin value that had one", () => {
+    const toDefault = planInPaneResetConfig(
+      claudeLaunchArgs,
+      { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "off" },
+      { terminalId: "hc:t1", model: "opus", thinkingOption: "high" },
+      ["claude", "--model", "opus", "--effort", "high"],
+    );
+    expect(toDefault.unchanged).toBe(false);
+    expect(toDefault.clearArgv).toEqual({ model: true, thinking: true });
+
+    const modelOnly = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "high" },
+      { terminalId: "hc:c1", model: "gpt-5.4", thinkingOption: "high" },
+      ["codex", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high"],
+    );
+    expect(modelOnly.clearArgv).toEqual({ model: true, thinking: false });
+
+    // Switching between two explicit values overrides the flag instead of clearing it.
+    const toOther = planInPaneResetConfig(
+      claudeLaunchArgs,
+      { ...BASE_CONFIG, model: "sonnet" },
+      { terminalId: "hc:t1", model: "opus" },
+      ["claude", "--model", "opus"],
+    );
+    expect(toOther.unchanged).toBe(false);
+    expect(toOther.clearArgv).toEqual({ model: false, thinking: false });
+
+    // Unspecified config clears nothing.
     expect(
-      stripClearedConfigFlagsFromArgv(
-        claudeLaunchArgs,
-        { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "off" },
+      planInPaneResetConfig(claudeLaunchArgs, BASE_CONFIG, { terminalId: "hc:t1", model: "opus" }, ["claude"]).clearArgv,
+    ).toEqual({ model: false, thinking: false });
+  });
+
+  it("drops the cleared model/thinking flags per agent in stripSessionArgsFromArgv", () => {
+    expect(
+      stripSessionArgsFromArgv(
+        "claude",
         ["claude", "--dangerously-skip-permissions", "--model", "opus", "--effort=high", "--", "--model", "keep"],
+        [],
+        { model: true, thinking: true },
       ),
-    ).toEqual(["claude", "--dangerously-skip-permissions", "--", "--model", "keep"]);
-
+    ).toEqual(["--dangerously-skip-permissions", "--", "--model", "keep"]);
     expect(
-      stripClearedConfigFlagsFromArgv(
-        codexLaunchArgs,
-        { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL },
+      stripSessionArgsFromArgv(
+        "codex",
         ["codex", "--full-auto", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high"],
+        [],
+        { model: true },
       ),
-    ).toEqual(["codex", "--full-auto", "-c", "model_reasoning_effort=high"]);
-
-    // Unspecified config leaves argv untouched.
-    const argv = ["claude", "--model", "opus", "--effort", "high"];
-    expect(stripClearedConfigFlagsFromArgv(claudeLaunchArgs, BASE_CONFIG, argv)).toBe(argv);
+    ).toEqual(["--full-auto", "-c", "model_reasoning_effort=high"]);
+    expect(
+      stripSessionArgsFromArgv("codex", ["codex", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high"], [], {
+        thinking: true,
+      }),
+    ).toEqual(["-m", "gpt-5.4"]);
+    expect(
+      stripSessionArgsFromArgv("pi", ["pi", "--model", "a/b", "--thinking", "high"], [], { model: true, thinking: true }),
+    ).toEqual([]);
+    // Without `clear`, the flags stay.
+    expect(stripSessionArgsFromArgv("claude", ["claude", "--model", "opus", "--effort", "high"])).toEqual([
+      "--model",
+      "opus",
+      "--effort",
+      "high",
+    ]);
   });
 
   it("plans safe configureChanges and stage2Config without ever leaking native-default", () => {

@@ -10,10 +10,6 @@ export interface ResetOrigin {
   readonly thinkingOption?: string;
 }
 
-const MODEL_FLAGS = new Set(["--model", "-m"]);
-const THINKING_FLAGS = new Set(["--effort", "--thinking"]);
-const REASONING_EFFORT_KEY = "model_reasoning_effort=";
-
 export function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((item, index) => item === b[index]);
 }
@@ -56,36 +52,67 @@ export function argvAlreadyHasFlagPairs(
   return true;
 }
 
-function argvHasActiveModelFlag(argv: readonly string[]): boolean {
-  for (let i = 1; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (token === "--") break;
-    if (MODEL_FLAGS.has(token) || token.startsWith("--model=") || token.startsWith("-m=")) {
-      return true;
-    }
-  }
-  return false;
+type LaunchArgsFn = (config: ProviderSessionConfig) => string[];
+
+function trimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-function argvHasActiveThinkingFlag(argv: readonly string[]): boolean {
-  for (let i = 1; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (token === "--") break;
-    if (THINKING_FLAGS.has(token) || token.startsWith("--effort=") || token.startsWith("--thinking=")) {
-      return true;
-    }
-    if (
-      (token === "-c" || token === "--config") &&
-      i + 1 < argv.length &&
-      argv[i + 1]!.startsWith(REASONING_EFFORT_KEY)
-    ) {
-      return true;
-    }
-    if (token.startsWith(`--config=${REASONING_EFFORT_KEY}`) || token.startsWith(`-c=${REASONING_EFFORT_KEY}`)) {
-      return true;
-    }
+/** What one config field (model or thinking) asks of an in-pane reset. */
+interface FieldPlan {
+  /** The running process already has what the replacement session asked for (or it asked for nothing). */
+  readonly unchanged: boolean;
+  /**
+   * The replacement asks to go back to the CLI default (a value with no launch flag, e.g. `native-default`)
+   * away from an explicit origin value that had one, so a restart must drop the old flag from the reused argv.
+   */
+  readonly clear: boolean;
+}
+
+/**
+ * Compare one requested field against the previous session's value from `muxOrigin`.
+ *
+ * `origin` records the effective model/thinking Paseo knew for the previous session. When it lacks the field,
+ * Paseo knew no explicit value (it showed the CLI default, e.g. a bound pane before its transcript reported a
+ * model) or the origin predates this field: then only an explicit request that maps to launch flags is checked,
+ * against the flags the running process was started with. A request without flags (`native-default`) is the
+ * same default Paseo already showed, so it never restarts the agent or strips the user's own launch flags.
+ */
+function planField(
+  requested: string,
+  origin: string,
+  argsOf: (value: string) => string[],
+  leaderArgv: readonly string[] | null | undefined,
+): FieldPlan {
+  if (!requested) return { unchanged: true, clear: false };
+  const requestedArgs = argsOf(requested);
+  if (origin) {
+    const unchanged = sameStringArray(requestedArgs, argsOf(origin));
+    return { unchanged, clear: !unchanged && requestedArgs.length === 0 };
   }
-  return false;
+  if (requestedArgs.length === 0) return { unchanged: true, clear: false };
+  return { unchanged: argvAlreadyHasFlagPairs(leaderArgv, requestedArgs), clear: false };
+}
+
+function planFields(
+  launchArgsFn: LaunchArgsFn,
+  config: ProviderSessionConfig,
+  origin: ResetOrigin,
+  leaderArgv: readonly string[] | null | undefined,
+): { model: FieldPlan; thinking: FieldPlan } {
+  const model = planField(
+    trimmedString(config.model),
+    trimmedString(origin.model),
+    (value) => (value === NATIVE_DEFAULT_MODEL ? [] : launchArgsFn({ ...config, model: value, thinkingOption: undefined })),
+    leaderArgv,
+  );
+  const thinking = planField(
+    trimmedString(config.thinkingOption),
+    trimmedString(origin.thinkingOption),
+    (value) => launchArgsFn({ ...config, model: undefined, thinkingOption: value }),
+    leaderArgv,
+  );
+  return { model, thinking };
 }
 
 /**
@@ -94,109 +121,13 @@ function argvHasActiveThinkingFlag(argv: readonly string[]): boolean {
  * killing and restarting the agent).
  */
 export function isLaunchConfigUnchangedForInProcessReset(
-  launchArgsFn: (config: ProviderSessionConfig) => string[],
+  launchArgsFn: LaunchArgsFn,
   config: ProviderSessionConfig,
   origin: ResetOrigin,
   leaderArgv: readonly string[] | null | undefined,
 ): boolean {
-  const requestedModel = typeof config.model === "string" ? config.model.trim() : "";
-  const originModel = typeof origin.model === "string" ? origin.model.trim() : "";
-
-  let modelUnchanged: boolean;
-  if (!requestedModel) {
-    modelUnchanged = true;
-  } else {
-    const requestedModelArgs =
-      requestedModel === NATIVE_DEFAULT_MODEL ? [] : launchArgsFn({ ...config, thinkingOption: undefined });
-    if (originModel) {
-      const originModelArgs =
-        originModel === NATIVE_DEFAULT_MODEL
-          ? []
-          : launchArgsFn({ ...config, model: originModel, thinkingOption: undefined });
-      modelUnchanged = sameStringArray(requestedModelArgs, originModelArgs);
-    } else if (requestedModelArgs.length > 0) {
-      modelUnchanged = argvAlreadyHasFlagPairs(leaderArgv, requestedModelArgs);
-    } else {
-      modelUnchanged = Boolean(leaderArgv && leaderArgv.length > 0 && !argvHasActiveModelFlag(leaderArgv));
-    }
-  }
-
-  const requestedThinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim() : "";
-  const originThinking = typeof origin.thinkingOption === "string" ? origin.thinkingOption.trim() : "";
-
-  let thinkingUnchanged: boolean;
-  if (!requestedThinking) {
-    thinkingUnchanged = true;
-  } else {
-    const requestedThinkingArgs = launchArgsFn({ ...config, model: undefined });
-    if (originThinking) {
-      const originThinkingArgs = launchArgsFn({ ...config, model: undefined, thinkingOption: originThinking });
-      thinkingUnchanged = sameStringArray(requestedThinkingArgs, originThinkingArgs);
-    } else if (requestedThinkingArgs.length > 0) {
-      thinkingUnchanged = argvAlreadyHasFlagPairs(leaderArgv, requestedThinkingArgs);
-    } else {
-      thinkingUnchanged = Boolean(leaderArgv && leaderArgv.length > 0 && !argvHasActiveThinkingFlag(leaderArgv));
-    }
-  }
-
-  return modelUnchanged && thinkingUnchanged;
-}
-
-/**
- * When a Stage 2 restart explicitly selects a model or thinking value that maps to empty launch args
- * (e.g. `native-default` or a thinking-off value without a CLI flag), strip the corresponding prior
- * override flags from `leaderArgv` so `stripSessionArgsFromArgv` does not carry the old override forward.
- */
-export function stripClearedConfigFlagsFromArgv(
-  launchArgsFn: (config: ProviderSessionConfig) => string[],
-  config: ProviderSessionConfig,
-  leaderArgv: readonly string[] | null | undefined,
-): readonly string[] | null | undefined {
-  if (!leaderArgv || leaderArgv.length < 2) return leaderArgv;
-  const requestedModel = typeof config.model === "string" ? config.model.trim() : "";
-  const requestedThinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim() : "";
-  const clearModel =
-    requestedModel.length > 0 &&
-    (requestedModel === NATIVE_DEFAULT_MODEL || launchArgsFn({ ...config, thinkingOption: undefined }).length === 0);
-  const clearThinking =
-    requestedThinking.length > 0 && launchArgsFn({ ...config, model: undefined }).length === 0;
-  if (!clearModel && !clearThinking) return leaderArgv;
-
-  const filtered: string[] = [leaderArgv[0]!];
-  for (let i = 1; i < leaderArgv.length; i++) {
-    const token = leaderArgv[i]!;
-    if (token === "--") {
-      for (let j = i; j < leaderArgv.length; j++) filtered.push(leaderArgv[j]!);
-      break;
-    }
-    if (clearModel) {
-      if (MODEL_FLAGS.has(token)) {
-        if (i + 1 < leaderArgv.length) i++;
-        continue;
-      }
-      if (token.startsWith("--model=") || token.startsWith("-m=")) continue;
-    }
-    if (clearThinking) {
-      if (THINKING_FLAGS.has(token)) {
-        if (i + 1 < leaderArgv.length) i++;
-        continue;
-      }
-      if (token.startsWith("--effort=") || token.startsWith("--thinking=")) continue;
-      if (
-        (token === "-c" || token === "--config") &&
-        i + 1 < leaderArgv.length &&
-        leaderArgv[i + 1]!.startsWith(REASONING_EFFORT_KEY)
-      ) {
-        i++;
-        continue;
-      }
-      if (token.startsWith(`--config=${REASONING_EFFORT_KEY}`) || token.startsWith(`-c=${REASONING_EFFORT_KEY}`)) {
-        continue;
-      }
-    }
-    filtered.push(token);
-  }
-  return filtered;
+  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv);
+  return model.unchanged && thinking.unchanged;
 }
 
 export interface InPaneResetConfigPlan {
@@ -204,6 +135,11 @@ export interface InPaneResetConfigPlan {
   readonly canUseLiveConfigure: boolean;
   readonly configureChanges: { model?: string; thinkingLevel?: string } | null;
   readonly stage2Config: ProviderSessionConfig;
+  /**
+   * Launch-flag kinds a Stage 2 restart must drop from the reused argv (passed to `stripSessionArgsFromArgv`,
+   * which knows each agent's flags) because the replacement explicitly went back to the CLI default.
+   */
+  readonly clearArgv: { readonly model: boolean; readonly thinking: boolean };
 }
 
 /**
@@ -211,19 +147,15 @@ export interface InPaneResetConfigPlan {
  * and sanitized Stage 2 launch config for an in-pane reset.
  */
 export function planInPaneResetConfig(
-  launchArgsFn: (config: ProviderSessionConfig) => string[],
+  launchArgsFn: LaunchArgsFn,
   config: ProviderSessionConfig,
   origin: ResetOrigin,
   leaderArgv: readonly string[] | null | undefined,
 ): InPaneResetConfigPlan {
-  const requestedModel = typeof config.model === "string" ? config.model.trim() : "";
+  const requestedModel = trimmedString(config.model);
   const configureModel = requestedModel && requestedModel !== NATIVE_DEFAULT_MODEL ? requestedModel : undefined;
-  const requestedThinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim() : "";
-  const configureThinking = requestedThinking || undefined;
-  const unchanged = isLaunchConfigUnchangedForInProcessReset(launchArgsFn, config, origin, leaderArgv);
-  const needsNativeDefaultModelRestart =
-    requestedModel === NATIVE_DEFAULT_MODEL &&
-    !isLaunchConfigUnchangedForInProcessReset(launchArgsFn, { ...config, thinkingOption: undefined }, origin, leaderArgv);
+  const configureThinking = trimmedString(config.thinkingOption) || undefined;
+  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv);
   const configureChanges =
     configureModel !== undefined || configureThinking !== undefined
       ? {
@@ -231,11 +163,12 @@ export function planInPaneResetConfig(
           ...(configureThinking !== undefined ? { thinkingLevel: configureThinking } : {}),
         }
       : null;
-  const stage2Config = requestedModel === NATIVE_DEFAULT_MODEL ? { ...config, model: undefined } : config;
   return {
-    unchanged,
-    canUseLiveConfigure: !needsNativeDefaultModelRestart,
+    unchanged: model.unchanged && thinking.unchanged,
+    // A live `configure` cannot select "the CLI default"; going back to it needs a restart.
+    canUseLiveConfigure: !(requestedModel === NATIVE_DEFAULT_MODEL && !model.unchanged),
     configureChanges,
-    stage2Config,
+    stage2Config: requestedModel === NATIVE_DEFAULT_MODEL ? { ...config, model: undefined } : config,
+    clearArgv: { model: model.clear, thinking: thinking.clear },
   };
 }

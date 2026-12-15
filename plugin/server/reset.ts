@@ -43,11 +43,7 @@ import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
 import { supportsConfigure } from "./config.js";
-import {
-  planInPaneResetConfig,
-  stripClearedConfigFlagsFromArgv,
-  type ResetOrigin,
-} from "./reset-config.js";
+import { planInPaneResetConfig, type ResetOrigin } from "./reset-config.js";
 
 export type { ResetOrigin };
 
@@ -385,10 +381,24 @@ export async function resetAgentInPane(
         if (signal.aborted) throw abortedError();
 
         if (delivery.type === "accepted" || delivery.type === "uncertain") {
-          const resetDeadline = now() + inProcessTimeoutMs;
+          let resetDeadline = now() + inProcessTimeoutMs;
+          // An agent may ask how to run the reset (Codex `/new` worktree picker). Answered at most once, with
+          // guarded keys only; an unrecognised picker gets no key and the reset falls back below once it times out.
+          let pickerPending = typeof adapter.confirmInProcessReset === "function";
           while (now() < resetDeadline) {
             await sleep(POLL_MS);
             if (signal.aborted) throw abortedError();
+            if (pickerPending) {
+              const answer = await adapter
+                .confirmInProcessReset!({ pid, paneId: target.paneId }, promptCtx)
+                .catch((error) => ({ type: "uncertain" as const, message: describe(error) }));
+              if (signal.aborted) throw abortedError();
+              if (answer.type === "confirmed" || answer.type === "uncertain") {
+                pickerPending = false;
+                // The new session starts only after the answer: give it the full wait from here.
+                resetDeadline = now() + inProcessTimeoutMs;
+              }
+            }
             const updated = (await listTargetedAgents().catch(() => [])).find(
               (candidate) => candidate.terminal_id === origin.terminalId,
             );
@@ -472,7 +482,7 @@ export async function resetAgentInPane(
           throw fail(
             "not_ready",
             preKillAgent && preKillAgent.agent === kind && preKillAgent.pane_id === target.paneId
-              ? `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session`
+              ? `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session${stage1Wrote ? stage2OutcomeSuffix : ""}`
               : `The agent in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`,
           );
         }
@@ -567,9 +577,8 @@ export async function resetAgentInPane(
   }
 
   // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
-  const { stage2Config } = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
-  const effectiveLeaderArgv = stripClearedConfigFlagsFromArgv(launch.args, config, leaderArgv);
-  const launchArgs = stripSessionArgsFromArgv(kind, effectiveLeaderArgv, launch.args(stage2Config));
+  const { stage2Config, clearArgv } = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
+  const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(stage2Config), clearArgv);
   let name = agentName ?? makeName();
   let namesUsed = 1;
   let startOk = false;

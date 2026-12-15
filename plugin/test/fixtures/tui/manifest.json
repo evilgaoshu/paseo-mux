@@ -535,6 +535,23 @@
       "metaFile": "agy/trust-prompt-nav-deny.meta.json",
       "stepCount": 4,
       "cliVersion": "1.5.29"
+    },
+    {
+      "agent": "codex",
+      "scenario": "new-worktree-picker-keep",
+      "metaFile": "codex/new-worktree-picker-keep.meta.json",
+      "stepCount": 4,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "new-worktree-picker-nav-back",
+      "metaFile": "codex/new-worktree-picker-nav-back.meta.json",
+      "stepCount": 5,
+      "cliVersion": "codex-cli 0.177.4"
     }
-  ]
+  ],
+  "cliVersions": {
+    "codex": "codex-cli 0.177.4"
+  }
 }
