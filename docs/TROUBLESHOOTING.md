@@ -197,7 +197,7 @@ Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and Rex (Exp
 | Saved alias for `<machine>` points to this host (`<serverId>`), which isn't allowed. … | A remote machine cannot be mapped to the current local Paseo host. Choose **Change Paseo host** or **Remove alias** in the pane's **⋯** sheet or in Mux settings. |
 | Multiple Paseo hosts match `<machine>`. … | Map `<machine>` to the intended Paseo host via **Map host** / **Map to Paseo host** (saved by `serverId`), or rename duplicate Paseo hosts so only one non-self host's label or `serverId` equals `<machine>`. |
 | Paseo host `<label>` is offline … | Bring that host online in Paseo. |
-| Paseo host `<label>` is online, but paseo-mux is not installed there yet. … | Install Paseo + `paseo-mux` on the remote machine (`npm install -g @getpaseo/cli && paseo plugin install git:evilgaoshu/paseo-mux:plugin`) and enable plugins there. |
+| Paseo host `<label>` is online, but paseo-mux is not installed there yet. … | Install Paseo + `paseo-mux` on the remote machine (`npm install -g @getpaseo/cli && paseo plugin install evilgaoshu/paseo-mux`) and enable plugins there. |
 | paseo-mux on Paseo host `<label>` has no terminal backend available … | Ensure `herdr-core`, `rex`, or `tmux` is running and reachable by the remote Paseo daemon's user. |
 | Chat attached on the other host. Its history can take a few seconds to appear. | Normal on the first cross-host attach: Paseo's cross-host client cannot call `mux.chat.ready` directly, so the remote daemon flushes replayed history after its 5 s fallback delay. |
 

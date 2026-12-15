@@ -190,10 +190,14 @@ For backend-specific delivery differences, draft-guard boundaries, and approval 
 ### 1. Install the plugin
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.5.0
+paseo plugin install evilgaoshu/paseo-mux
 ```
 
-`--ref` pins a release tag; without it, Paseo installs whatever is on `main` right now. Once Mux is listed in the [Paseo plugin registry](https://paseo.sh/plugins), you can install the reviewed release from its listing instead.
+This installs the release reviewed for the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux), pinned to its exact commit. To install from git instead, pin a release tag with `--ref`; without it, Paseo installs whatever is on `main` right now:
+
+```bash
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.5.0
+```
 
 ### 2. Disable Paseo's built-in usage polling
 
@@ -231,9 +235,9 @@ Or set it in `~/.paseo/config.json` and restart the daemon:
 <summary><strong>Update & Uninstall</strong></summary>
 
 ```bash
-# Review and apply available updates
+# Review and apply available updates (a registry install moves to the newest reviewed release)
 paseo plugin update paseo-mux
-# Move a git install to another release tag
+# Move a git install to another release tag (registry installs do not take --ref)
 paseo plugin update paseo-mux --ref v0.5.0
 
 # Remove plugin + all hooks, caches, and Pi companion it installed
