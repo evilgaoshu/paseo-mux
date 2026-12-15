@@ -141,15 +141,22 @@ jobs:
       - run: npm ci
       - run: npm run test:rex-smoke
 
-  e2e-daemon:
-    name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (ubuntu-latest)
+  # The daemon e2e runs as parallel shards (plugin/vitest.e2e-daemon.config.ts). Branch protection requires the
+  # e2e-daemon check name, so that job only reports whether every shard passed.
+  e2e-daemon-shard:
+    name: Daemon e2e shard ${{ matrix.shard }} (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [hook-approval, pi-core-catalog, lifecycle-backends]
     defaults:
       run:
         working-directory: plugin
     env:
       PASEO_MUX_E2E_REQUIRED: "1"
+      PASEO_MUX_E2E_DAEMON_SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -187,6 +194,16 @@ jobs:
           npm install -g "@getpaseo/cli@${PASEO_VERSION}" && paseo --version
       - run: npm ci
       - run: npm run test:e2e:daemon
+
+  e2e-daemon:
+    name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [e2e-daemon-shard]
+    if: ${{ always() }}
+    steps:
+      - name: Require every daemon e2e shard to pass
+        run: test "${{ needs.e2e-daemon-shard.result }}" = success
 
   e2e-frontend:
     name: Real Paseo frontend Playwright e2e (ubuntu-latest)
