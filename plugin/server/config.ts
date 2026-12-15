@@ -1,11 +1,11 @@
 import type {
-  ProviderCatalog, ProviderConfigChanges, ProviderConfigState, ProviderModel,
+  ProviderCatalog, ProviderConfigChanges, ProviderConfigState, ProviderModel, ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import { InputValidationFreezeError } from "./backend/types.js";
 import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { isNativeTurnSettled } from "./timeline.js";
-import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 
 /** Session config (model and thinking selection) needs both halves of the adapter contract. */
 export function supportsConfigure(adapter: HarnessAdapter): boolean {
@@ -204,10 +204,32 @@ export class ConfigController {
   private config: HarnessConfig | null = null;
   private selection: Selection | null = null;
   private emittedKey: string | null = null;
+  private initialModel: string | undefined;
+  private initialThinkingOption: string | undefined;
+  private publishedModel: string | undefined;
+  private publishedThinkingOption: string | undefined;
   private readonly answers = new Map<PendingRequest, (message: string, code: string) => void>();
 
   constructor(private readonly session: MuxHarnessSession) {
     this.cache = session.deps.modelCache ?? new ModelCache({ canLaunch: Boolean(session.adapter.launch) });
+  }
+
+  /** Record the initial Paseo session config so `muxOrigin` reflects what Paseo will clone on `/clear` or `/new`. */
+  seedInitialConfig(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): void {
+    const model = typeof config.model === "string" ? config.model.trim() : "";
+    this.initialModel = model && model !== NATIVE_DEFAULT_MODEL ? model : undefined;
+    const thinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim() : "";
+    this.initialThinkingOption = thinking || undefined;
+  }
+
+  /** Effective Paseo-side model and thinking selection currently known for this session. */
+  effectiveConfig(): { model?: string; thinkingOption?: string } {
+    const model = this.publishedModel ?? this.initialModel;
+    const thinkingOption = this.publishedThinkingOption ?? this.initialThinkingOption;
+    return {
+      ...(model ? { model } : {}),
+      ...(thinkingOption ? { thinkingOption } : {}),
+    };
   }
 
   private get adapter(): HarnessAdapter { return this.session.adapter; }
@@ -278,13 +300,37 @@ export class ConfigController {
   }
 
   /** Emit `session.config` for the current selection; `force` re-emits an unchanged one. */
-  private publish(force = false, providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>): boolean {
+  private publish(
+    force = false,
+    providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>,
+    options?: { authoritative?: boolean },
+  ): boolean {
     if (!this.selection) return false;
     const state = this.stateOf(this.selection, providerOptions);
     const key = JSON.stringify([state.model ?? null, state.thinkingOption ?? null]);
     if (!force && !providerOptions && key === this.emittedKey) return false;
     this.emittedKey = key;
-    this.session.emit({ type: "session.config", sessionId: this.session.sessionId, config: state });
+    if (options?.authoritative) {
+      this.publishedModel = state.model;
+      this.publishedThinkingOption = state.thinkingOption;
+      if (state.model === undefined) this.initialModel = undefined;
+      if (state.thinkingOption === undefined) this.initialThinkingOption = undefined;
+    } else {
+      if (state.model !== undefined) this.publishedModel = state.model;
+      if (state.thinkingOption !== undefined) this.publishedThinkingOption = state.thinkingOption;
+    }
+    const shouldRefreshOrigin =
+      providerOptions?.[MUX_ORIGIN_OPTION] !== null &&
+      (providerOptions?.[MUX_ORIGIN_OPTION] !== undefined || this.session.isOriginPublishable());
+    const nextOrigin = shouldRefreshOrigin ? this.session.originOptionValue() : null;
+    const nextProviderOptions =
+      nextOrigin !== null
+        ? { ...providerOptions, [MUX_ORIGIN_OPTION]: nextOrigin }
+        : providerOptions;
+    const nextState: ProviderConfigState = nextProviderOptions
+      ? { ...state, providerOptions: nextProviderOptions }
+      : state;
+    this.session.emit({ type: "session.config", sessionId: this.session.sessionId, config: nextState });
     return true;
   }
 
@@ -338,7 +384,7 @@ export class ConfigController {
       const config = await this.read(READ_TIMEOUT_MS);
       if (config) {
         this.adopt(config);
-        return this.publish(false, mergedPatch);
+        return this.publish(false, mergedPatch, { authoritative: true });
       }
       return false;
     }
@@ -445,7 +491,7 @@ export class ConfigController {
       if (result.type === "configured") {
         this.cache.update(result.config, { live: true });
         this.adopt(result.config);
-        this.publish(true);
+        this.publish(true, undefined, { authoritative: true });
         complete();
       } else if (result.type === "rejected") {
         fail(result.message, result.code);
@@ -453,7 +499,7 @@ export class ConfigController {
         // The change may have applied; settle the request first, then reconcile best-effort.
         fail(`${result.message} The change may have been applied; check the agent.`, "uncertain");
         const fresh = await this.read(READ_TIMEOUT_MS);
-        if (fresh) { this.adopt(fresh); this.publish(); }
+        if (fresh) { this.adopt(fresh); this.publish(false, undefined, { authoritative: true }); }
       }
     } catch (error) {
       if (error instanceof InputValidationFreezeError && !session.isAborted && state.outcome === "active") {

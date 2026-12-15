@@ -20,10 +20,18 @@ const OriginOptionSchema = z.object({
   terminalId: z.string().min(1),
   paneId: z.string().min(1).optional(),
   agentId: z.string().min(1),
+  model: z.string().nullable().optional(),
+  thinkingOption: z.string().nullable().optional(),
 });
 const MAX_CONSUMED_ORIGINS = 512;
 
-export type ParsedOrigin = z.infer<typeof OriginOptionSchema>;
+export interface ParsedOrigin {
+  readonly terminalId: string;
+  readonly paneId?: string;
+  readonly agentId: string;
+  readonly model?: string;
+  readonly thinkingOption?: string;
+}
 export type ResetInPaneFn = (
   config: Parameters<NonNullable<SessionDeps["launch"]>>[0],
   origin: ResetOrigin,
@@ -119,7 +127,19 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
     return null;
   }
 
-  const candidate = parsedOrigin.data;
+  const rawCandidate = parsedOrigin.data;
+  const originModel = typeof rawCandidate.model === "string" && rawCandidate.model.trim() ? rawCandidate.model.trim() : undefined;
+  const originThinking =
+    typeof rawCandidate.thinkingOption === "string" && rawCandidate.thinkingOption.trim()
+      ? rawCandidate.thinkingOption.trim()
+      : undefined;
+  const candidate: ParsedOrigin = {
+    terminalId: rawCandidate.terminalId,
+    ...(rawCandidate.paneId ? { paneId: rawCandidate.paneId } : {}),
+    agentId: rawCandidate.agentId,
+    ...(originModel ? { model: originModel } : {}),
+    ...(originThinking ? { thinkingOption: originThinking } : {}),
+  };
   let allowReuse = true;
   const paseo = hooks.getPaseo?.() ?? null;
   const knownArchived = hooks.isAgentArchived?.(candidate.agentId) === true;

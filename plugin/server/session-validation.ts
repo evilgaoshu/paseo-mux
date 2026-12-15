@@ -12,14 +12,14 @@ import { remoteHostOf } from "../shared/remote.js";
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
 import { sameRef, sessionRefOf, type Binding } from "./binding.js";
 import { MUX_ORIGIN_OPTION } from "../shared/model.js";
-import { messageOf } from "./session-types.js";
+import { messageOf, type MuxOriginOptionValue } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { createLogger, extractErrorCode } from "./log.js";
 
 const log = createLogger("session");
 
 export interface SessionValidatorHooks {
-  originOptionValue(): { terminalId: string; paneId?: string; agentId: string } | null;
+  originOptionValue(): MuxOriginOptionValue | null;
   syncAgentMetadata(): void;
 }
 
