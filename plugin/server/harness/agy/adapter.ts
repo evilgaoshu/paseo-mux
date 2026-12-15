@@ -10,6 +10,7 @@ import { agyCatalogCacheKey, agyLaunchArgs, readAgyCatalog } from "./models.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { listAgyCommands } from "./commands.js";
+import { describeAgyInterruptStillWorking } from "./interrupt-hint.js";
 import {
   agySessionRoots,
   agyTranscriptCandidates,
@@ -224,6 +225,7 @@ export const agyAdapter: AgyAdapter = {
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   ...createTuiPromptSupport({ harness: "agy", label: "Antigravity", nativeKind: "agy" }),
   interruptKeys: ["esc"],
+  describeInterruptStillWorking: describeAgyInterruptStillWorking,
   promptWhileWorking: "reject",
   supportsSteer: true,
   imagePasteMode: "bracketed-line",
