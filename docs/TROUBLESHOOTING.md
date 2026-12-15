@@ -61,7 +61,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | The conversation changed while steering was being delivered | The chat went read-only while a steer was being sent, so Mux can't tell whether it reached the agent. Check the terminal; nothing is resent (`delivery_uncertain`). To continue, see [A chat went read-only](#a-chat-went-read-only). |
 | This message was already handled and its turn failed / was canceled / ended with an unknown outcome… It was not sent again. | Paseo retried a message whose turn already ended without completing. Check the terminal and send a new message if needed; nothing is resent (`delivery_uncertain`). |
 | Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
-| Interrupt could not be delivered / has not ended the turn | Check the notice reason (for example copy-mode, dead pane, hidden password prompt, or foreground process changed); exit copy-mode or cancel the prompt and press `Esc` in the terminal |
+| Interrupt could not be delivered / has not ended the turn | Check the notice reason (for example copy-mode, dead pane, hidden password prompt, or foreground process changed); exit copy-mode or cancel the prompt and press `Esc` in the terminal. For Antigravity `/swarm` sessions, `Esc` only interrupts the coordinator's current turn — message the coordinator to stop or kill swarm workers, or check the attached terminal. |
 
 ## Allow or Deny was refused
 

@@ -17,6 +17,12 @@ const log = createLogger("prompt");
  */
 export const DEFAULT_FALLBACK_INTERRUPT_CONFIRM_MS = 3_000;
 export const DEFAULT_FALLBACK_INTERRUPT_POLL_MS = 500;
+/** Bounded budget (ms) for an optional read-only adapter hint when Stop leaves the agent still working. */
+export const DEFAULT_STILL_WORKING_HINT_TIMEOUT_MS = 1_500;
+
+function defaultStillWorkingDescription(keyLabel: string): string {
+  return `Sent ${keyLabel}, but the agent is still working; check the attached terminal.`;
+}
 
 export class PromptInterruptController {
   private interruptWatchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -30,6 +36,61 @@ export class PromptInterruptController {
     if (this.interruptWatchTimer !== null) {
       clearTimeout(this.interruptWatchTimer);
       this.interruptWatchTimer = null;
+    }
+  }
+
+  /**
+   * Ask the adapter (read-only, bounded timeout) for a more specific `still_working` hint,
+   * falling back to the standard message on absence, empty result, timeout, or error.
+   */
+  private async resolveStillWorkingDescription(paneId: string | null, keyLabel: string): Promise<string> {
+    const fallback = defaultStillWorkingDescription(keyLabel);
+    const describe = this.session.adapter.describeInterruptStillWorking;
+    if (!describe || !paneId || this.session.isAborted) return fallback;
+
+    const controller = new AbortController();
+    const onSessionAbort = () => controller.abort();
+    if (this.session.signal.aborted) {
+      controller.abort();
+    } else {
+      this.session.signal.addEventListener("abort", onSessionAbort, { once: true });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await new Promise<string | null | undefined>((resolve) => {
+        let settled = false;
+        const finish = (value: string | null | undefined) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        timer = setTimeout(() => {
+          controller.abort();
+          finish(undefined);
+        }, DEFAULT_STILL_WORKING_HINT_TIMEOUT_MS);
+        timer.unref?.();
+        Promise.resolve()
+          .then(() =>
+            describe({
+              paneId,
+              keyLabel,
+              snapshot: this.session.state.snapshot,
+              request: this.session.deps.request,
+              signal: controller.signal,
+            }),
+          )
+          .then(
+            (text) => finish(text),
+            () => finish(undefined),
+          );
+      });
+      const trimmed = typeof result === "string" ? result.trim() : "";
+      return trimmed.length > 0 ? trimmed : fallback;
+    } catch {
+      return fallback;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      this.session.signal.removeEventListener("abort", onSessionAbort);
     }
   }
 
@@ -88,6 +149,8 @@ export class PromptInterruptController {
       const elapsed = session.now() - startedAt;
       if (elapsed >= confirmMs) {
         if (state.status === "working" || state.status === "blocked") {
+          const description = await this.resolveStillWorkingDescription(state.paneId, keyLabel);
+          if (!active() || (state.status !== "working" && state.status !== "blocked")) return;
           log.warn("interrupt_still_working", {
             paneId: state.paneId ?? undefined,
             terminalId: state.binding.terminalId || undefined,
@@ -103,7 +166,7 @@ export class PromptInterruptController {
               id: "interrupt-pending",
               severity: "warning",
               title: "Interrupt has not ended the turn",
-              description: `Sent ${keyLabel}, but the agent is still working; check the attached terminal.`,
+              description,
             },
           });
           state.tracker.interruptRequested({ noticed: true });
@@ -269,6 +332,9 @@ export class PromptInterruptController {
             } });
             state.tracker.interruptRequested();
           } else if (parsed.data.outcome === "still_working") {
+            const keyLabel = parsed.data.key || "interrupt";
+            const description = await this.resolveStillWorkingDescription(agent.pane_id, keyLabel);
+            if (!session.current(generation) || !stoppable()) return;
             log.warn("interrupt_still_working", {
               paneId: agent.pane_id,
               terminalId: state.binding.terminalId || undefined,
@@ -277,7 +343,7 @@ export class PromptInterruptController {
             });
             session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
               id: "interrupt-pending", severity: "warning", title: "Interrupt has not ended the turn",
-              description: `Sent ${parsed.data.key || "interrupt"}, but the agent is still working; check the attached terminal.`,
+              description,
             } });
             state.tracker.interruptRequested({ noticed: true });
           } else {
