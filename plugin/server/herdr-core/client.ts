@@ -167,6 +167,7 @@ export class HerdrCoreClient implements PaneBackend {
       nativeInterrupt: true,
       // Local `herdr-core` persists OSC 7577 resume records to `terminals.json`; remote panes have no RPC resume channel.
       liveSessionRef: paneId ? !isRemoteHcAddress(paneId) : true,
+      requireRecognisedInputBox: true,
     };
   }
 

@@ -17,6 +17,7 @@ import { remoteHostOf } from "../shared/remote.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import type { SubmittedPrompt } from "./submitted-prompt.js";
+import type { StaleWorkingGuard } from "./busy-verdict.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
@@ -95,6 +96,10 @@ export const BIND_HISTORY_FALLBACK_MS = 5000;
 export interface PendingPrompt extends SubmittedPrompt {
   /** True once `TurnTracker` started a turn for this prompt (not a rejected or failed-uncertain send). */
   accepted?: boolean;
+  /** Transcript chain head observed when the prompt was reserved (guards `checkEarlyAbort`). */
+  baselineChainHead?: string | null;
+  /** Transcript turn state observed when the prompt was reserved (guards `checkEarlyAbort`). */
+  baselineTurnState?: TranscriptSnapshot["turnState"] | null;
 }
 
 /** An accepted prompt whose turn settled before its transcript user row was correlated. */
@@ -111,6 +116,8 @@ export interface PendingSteer extends SubmittedPrompt {
   queuedAt: string;
   /** Epoch ms when the session was first observed idle/done with no active turn while still unmatched. */
   idleSince: number | null;
+  /** Active turn id when this steer was queued. */
+  queuedTurnId?: string;
 }
 
 /** Placeholder binding for a session whose agent is still being launched. */
@@ -130,6 +137,8 @@ export interface SessionState {
   outcome: "active" | "readonly";
   connected: boolean;
   status: AgentStatus;
+  /** Backend epoch ms when `status` last changed, when reported (e.g. `herdr-core` `status_ms` or hook event timestamp). */
+  statusChangedMs?: number | null;
   generation: number;
   admitting: boolean;
   pending: PendingPrompt | null;
@@ -145,7 +154,7 @@ export interface SessionState {
    * within milliseconds). The backend's late `working` for that finished turn must not open a new turn: its end is already
    * consumed, so a phantom turn could never end.
    */
-  staleWorking: { endId: string | undefined; echoed: boolean } | null;
+  staleWorking: StaleWorkingGuard | null;
   /**
    * Transcript `chainHead` of an unanswered trailing user prompt whose turn was already settled via confirmed backend
    * idle/done (e.g. an early Stop before the harness wrote any assistant reply or turn-end record).

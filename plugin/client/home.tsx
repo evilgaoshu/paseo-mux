@@ -12,6 +12,7 @@ import {
   backendKindSchema,
   backendSupportsTerminalAttach,
   muxChatReconnectRpc,
+  muxChatResyncRpc,
   muxFoldersSuggestRpc,
   muxOverviewRpc,
   type BackendKind,
@@ -523,7 +524,8 @@ export function MuxTerminalPill({ agentId, workspaceId }: PluginComposerPillItem
 
 interface ReconnectUiState {
   readonly agentId: string;
-  readonly status: "idle" | "reconnecting" | "failed";
+  readonly mode: "reconnect" | "sync";
+  readonly status: "idle" | "reconnecting" | "syncing" | "failed";
   readonly reason: string | null;
 }
 
@@ -531,6 +533,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const detail = useMuxAgentDetail(agentId);
   const paseo = usePaseo();
   const reconnectRpc = useRpc(muxChatReconnectRpc);
+  const resyncRpc = useRpc(muxChatResyncRpc);
   const toast = useOptionalToast();
   const foreground = useAppForeground();
   const provider = detail?.provider ?? null;
@@ -548,6 +551,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const shouldShow = needsReconnect(detail);
   const [uiState, setUiState] = useState<ReconnectUiState>({
     agentId,
+    mode: "reconnect",
     status: "idle",
     reason: null,
   });
@@ -557,6 +561,8 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
   const toastRef = useRef<ToastApi | null>(toast);
   const prevForegroundRef = useRef(foreground);
   const lastAutoReconnectAtRef = useRef<number | null>(null);
+  const runReconnectRef = useRef<(force: boolean, options?: { readonly allowResyncFallback?: boolean }) => void>(() => {});
+  const runResyncRef = useRef<(options?: { readonly allowReconnectFallback?: boolean }) => void>(() => {});
   activeAgentRef.current = agentId;
   toastRef.current = toast;
 
@@ -571,17 +577,90 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
     if (!shouldShow) {
       autoTriggeredForRef.current = null;
       setUiState((prev) =>
-        prev.agentId === agentId && prev.status === "idle" && prev.reason === null
+        prev.agentId === agentId && prev.mode === "reconnect" && prev.status === "idle" && prev.reason === null
           ? prev
-          : { agentId, status: "idle", reason: null },
+          : { agentId, mode: "reconnect", status: "idle", reason: null },
       );
     }
   }, [agentId, shouldShow]);
 
+  const runResync = useCallback(
+    (options: { readonly allowReconnectFallback?: boolean } = {}) => {
+      const allowReconnectFallback = options.allowReconnectFallback ?? true;
+      if (typeof resyncRpc !== "function") {
+        const reason = formatReconnectSkipReason("already_connected");
+        setUiState({ agentId, mode: "reconnect", status: "failed", reason });
+        toastRef.current?.error?.(`Reconnect failed: ${reason}`);
+        return;
+      }
+      setUiState({ agentId, mode: "sync", status: "syncing", reason: null });
+      let pending: Promise<unknown>;
+      try {
+        pending = resyncRpc({ agentId });
+      } catch (error) {
+        pending = Promise.reject(error);
+      }
+      void Promise.resolve(pending).then(
+        (result) => {
+          if (!mountedRef.current || activeAgentRef.current !== agentId) return;
+          const payload =
+            result && typeof result === "object"
+              ? (result as { synced?: unknown; status?: unknown; reason?: unknown })
+              : null;
+          const status = typeof payload?.status === "string" ? payload.status : null;
+          if (status === "disconnected") {
+            if (allowReconnectFallback) {
+              runReconnectRef.current(true, { allowResyncFallback: false });
+            } else {
+              setUiState({ agentId, mode: "reconnect", status: "idle", reason: null });
+            }
+            return;
+          }
+          if (status === "unknown") {
+            const detailReason = typeof payload?.reason === "string" ? payload.reason : "unknown";
+            console.warn(`[mux] Sync status unknown for ${agentId}: ${detailReason}`);
+            setUiState({ agentId, mode: "sync", status: "failed", reason: "unknown" });
+            toastRef.current?.error?.("Sync status failed: turn state is still unknown; check the terminal.");
+            return;
+          }
+          if (status === "readonly") {
+            console.warn(`[mux] Sync status failed for ${agentId}: readonly`);
+            setUiState({ agentId, mode: "sync", status: "failed", reason: "chat is read-only" });
+            toastRef.current?.error?.("Sync status failed: chat is read-only.");
+            return;
+          }
+          if (status === "stopped") {
+            console.warn(`[mux] Sync status failed for ${agentId}: stopped`);
+            setUiState({ agentId, mode: "sync", status: "failed", reason: "Mux plugin is stopping" });
+            toastRef.current?.error?.("Sync status failed: Mux plugin is stopping.");
+            return;
+          }
+          if (payload?.synced === true && (status === "idle" || status === "busy")) {
+            setUiState({ agentId, mode: "sync", status: "idle", reason: null });
+            return;
+          }
+          const reason = typeof payload?.reason === "string" && payload.reason ? payload.reason : "unexpected response";
+          console.warn(`[mux] Sync status failed for ${agentId}: ${reason}`);
+          setUiState({ agentId, mode: "sync", status: "failed", reason });
+          toastRef.current?.error?.(`Sync status failed: ${reason}`);
+        },
+        (error) => {
+          if (!mountedRef.current || activeAgentRef.current !== agentId) return;
+          const reason = errorMessage(error);
+          console.warn(`[mux] Sync status failed for ${agentId}: ${reason}`);
+          setUiState({ agentId, mode: "sync", status: "failed", reason });
+          toastRef.current?.error?.(`Sync status failed: ${reason}`);
+        },
+      );
+    },
+    [agentId, resyncRpc],
+  );
+
   const runReconnect = useCallback(
-    (force: boolean) => {
+    (force: boolean, options: { readonly allowResyncFallback?: boolean } = {}) => {
+      const allowResyncFallback = options.allowResyncFallback ?? true;
       if (force) {
-        setUiState({ agentId, status: "reconnecting", reason: null });
+        setUiState({ agentId, mode: "reconnect", status: "reconnecting", reason: null });
       }
       let pending: Promise<unknown> | null = null;
       try {
@@ -597,7 +676,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
       const reportFailure = (reason: string) => {
         console.warn(`[mux] Reconnect failed for ${agentId}: ${reason}`);
         if (force && mountedRef.current && activeAgentRef.current === agentId) {
-          setUiState({ agentId, status: "failed", reason });
+          setUiState({ agentId, mode: "reconnect", status: "failed", reason });
           toastRef.current?.error?.(`Reconnect failed: ${reason}`);
         }
       };
@@ -607,22 +686,39 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
       }
       void Promise.resolve(pending).then(
         (result) => {
-          if (!force || !mountedRef.current || activeAgentRef.current !== agentId) return;
+          if (!mountedRef.current || activeAgentRef.current !== agentId) return;
           const payload =
             result && typeof result === "object"
               ? (result as { reconnected?: unknown; skipped?: unknown; skipReasons?: unknown })
               : null;
           const reconnected = Boolean(Array.isArray(payload?.reconnected) && payload.reconnected.includes(agentId));
           const skipped = Boolean(Array.isArray(payload?.skipped) && payload.skipped.includes(agentId));
+          const rawSkipReason =
+            payload?.skipReasons && typeof payload.skipReasons === "object" && !Array.isArray(payload.skipReasons)
+              ? (payload.skipReasons as Record<string, unknown>)[agentId]
+              : undefined;
+          if (skipped && !reconnected && rawSkipReason === "already_connected") {
+            if (typeof resyncRpc === "function") {
+              if (force && allowResyncFallback) {
+                runResyncRef.current({ allowReconnectFallback: false });
+              } else {
+                setUiState((prev) =>
+                  !force && prev.agentId === agentId && (prev.status === "reconnecting" || prev.status === "syncing")
+                    ? prev
+                    : { agentId, mode: "sync", status: "idle", reason: null },
+                );
+              }
+              return;
+            }
+            if (force) reportFailure(formatReconnectSkipReason(rawSkipReason));
+            return;
+          }
+          if (!force) return;
           if (skipped && !reconnected) {
-            const rawSkipReason =
-              payload?.skipReasons && typeof payload.skipReasons === "object" && !Array.isArray(payload.skipReasons)
-                ? (payload.skipReasons as Record<string, unknown>)[agentId]
-                : undefined;
             reportFailure(formatReconnectSkipReason(rawSkipReason));
             return;
           }
-          setUiState({ agentId, status: "idle", reason: null });
+          setUiState({ agentId, mode: "reconnect", status: "idle", reason: null });
         },
         (error) => {
           if (!mountedRef.current || activeAgentRef.current !== agentId) return;
@@ -630,8 +726,10 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
         },
       );
     },
-    [agentId, paseo, reconnectRpc],
+    [agentId, paseo, reconnectRpc, resyncRpc],
   );
+  runReconnectRef.current = runReconnect;
+  runResyncRef.current = runResync;
 
   // Trigger one non-forced reconnect when a visible Mux chat enters error / closed-with-lastError
   // while in the foreground, or once on returning to the foreground (guarded by cooldown) if still disconnected.
@@ -657,32 +755,52 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
     }
   }, [agentId, foreground, shouldShow, runReconnect]);
 
+  const current =
+    uiState.agentId === agentId
+      ? uiState
+      : { agentId, mode: "reconnect" as const, status: "idle" as const, reason: null };
+
   const handlePress = useCallback(() => {
-    runReconnect(true);
-  }, [runReconnect]);
+    if (current.mode === "sync") {
+      runResync({ allowReconnectFallback: true });
+    } else {
+      runReconnect(true, { allowResyncFallback: true });
+    }
+  }, [current.mode, runReconnect, runResync]);
 
   if (!shouldShow) return null;
 
-  const current = uiState.agentId === agentId ? uiState : { agentId, status: "idle" as const, reason: null };
   const label =
-    current.status === "reconnecting"
-      ? "Reconnecting…"
-      : current.status === "failed"
-        ? "Reconnect failed"
-        : "Reconnect";
+    current.mode === "sync"
+      ? current.status === "syncing"
+        ? "Syncing…"
+        : "Sync status"
+      : current.status === "reconnecting"
+        ? "Reconnecting…"
+        : current.status === "failed"
+          ? "Reconnect failed"
+          : "Reconnect";
   const title =
-    current.status === "reconnecting"
-      ? "Reconnecting Mux chat…"
-      : current.status === "failed"
-        ? `Reconnect failed: ${current.reason ?? "Something went wrong"}. Tap to retry.`
-        : "Reconnect Mux chat";
+    current.mode === "sync"
+      ? current.status === "syncing"
+        ? "Syncing chat status with the terminal…"
+        : current.status === "failed"
+          ? current.reason === "unknown"
+            ? "Turn state is still unknown; check the terminal, then tap Sync status to retry."
+            : `Sync status failed: ${current.reason ?? "Something went wrong"}. Tap Sync status to retry.`
+          : "Sync chat status with the terminal"
+      : current.status === "reconnecting"
+        ? "Reconnecting Mux chat…"
+        : current.status === "failed"
+          ? `Reconnect failed: ${current.reason ?? "Something went wrong"}. Tap to retry.`
+          : "Reconnect Mux chat";
 
   return (
     <ComposerPill
       icon="RefreshCw"
       label={label}
       title={title}
-      disabled={current.status === "reconnecting"}
+      disabled={current.status === "reconnecting" || current.status === "syncing"}
       onPress={handlePress}
     />
   );

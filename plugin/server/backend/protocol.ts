@@ -38,6 +38,7 @@ export const AgentInfoSchema = z.object({
   terminal_title_stripped: z.string().nullish(),
   display_agent: z.string().nullish(),
   agent_status: agentStatusSchema,
+  status_changed_ms: z.number().int().nonnegative().nullish(),
   screen_detection_skipped: z.boolean().default(false),
   state_labels: z.record(z.string(), z.string()).default({}),
   tokens: z.record(z.string(), z.string()).default({}),

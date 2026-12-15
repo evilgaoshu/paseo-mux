@@ -388,6 +388,17 @@ export type InterruptResult =
   | { type: "stopped" | "requested" | "idle" }
   | { type: "fallback"; keys: readonly string[] }
   | { type: "rejected" | "uncertain"; message: string };
+/** Read-only context passed when Stop left the agent working and the adapter may explain why. */
+export interface InterruptStillWorkingContext {
+  readonly paneId: string;
+  /** Key label that was sent (e.g. `"esc"` or `"interrupt"`). */
+  readonly keyLabel: string;
+  /** Latest transcript snapshot, when available. */
+  readonly snapshot: TranscriptSnapshot | null;
+  /** Read-only backend RPC function (e.g. `pane.read`) for best-effort live screen inspection. */
+  readonly request: BackendRequestFn;
+  readonly signal: AbortSignal;
+}
 /**
  * Delivery-safety classification for `ProviderError.code` on failed `session.prompt_result` events
  * (always paired with a self-explanatory `message`):
@@ -617,6 +628,14 @@ export interface HarnessAdapter {
    * for this adapter's agents (a shell binding keeps its keys). One attempt, never retried.
    */
   interrupt?(target: InputTarget & { instanceId: string }, signal?: AbortSignal): Promise<InterruptResult>;
+  /**
+   * Optional: explain why a sent interrupt key left the agent still working (for example background workers that the
+   * interrupt key does not cancel). Called only on the `still_working` warning path; must stay read-only, never send
+   * keys, and return `null`/`undefined` to keep the default warning description.
+   */
+  describeInterruptStillWorking?(
+    ctx: InterruptStillWorkingContext,
+  ): Promise<string | null | undefined> | string | null | undefined;
   readonly promptWhileWorking: "reject";
   /** True when the harness accepts mid-turn steering (`delivery: "steer"`) while actively working (never while blocked or in a shell). */
   readonly supportsSteer?: boolean;

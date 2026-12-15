@@ -539,6 +539,9 @@ export class HerdrCoreSnapshots {
       : null;
 
     let status: AgentStatus = fallbackStatus;
+    const validTs = (value: unknown): number | null =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+    let statusChangedMs: number | null = validTs(term.status_ms);
     let stateChangeSeq = turn;
     let completionSeq: number | null = (status === "idle" || status === "done") && turn > 0 ? turn : null;
     let revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
@@ -589,6 +592,9 @@ export class HerdrCoreSnapshots {
         this.hookResolution.recordOutcome(outcome);
         observeHookStatusDecision(hookDecisionCtx, outcome, fallbackStatus, hookResult.hook);
         status = outcome.status;
+        if (outcome.source === "hook") {
+          statusChangedMs = validTs(hookResult.hook?.latestEventTs);
+        }
         const tracked = this.addresses.observeStatus(term.address, status, turn, { fallbackStatus });
         stateChangeSeq = tracked.stateChangeSeq;
         completionSeq = tracked.completionSeq;
@@ -657,6 +663,7 @@ export class HerdrCoreSnapshots {
           terminal_title_stripped: term.title ?? null,
           display_agent: agentKind,
           agent_status: status,
+          status_changed_ms: statusChangedMs,
           screen_detection_skipped: term.reported === true,
           state_labels: {},
           tokens: {},
@@ -683,6 +690,7 @@ export class HerdrCoreSnapshots {
             terminal_title_stripped: term.title ?? null,
             display_agent: pendingLaunch.kind,
             agent_status: "unknown",
+            status_changed_ms: null,
             screen_detection_skipped: false,
             state_labels: {},
             tokens: {},

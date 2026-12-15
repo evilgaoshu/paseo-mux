@@ -857,3 +857,5 @@ export const muxRexStatusRpc = defineRpc({
   input: z.object({}),
   output: rexStatusSchema,
 });
+
+export * from "./resync.js";

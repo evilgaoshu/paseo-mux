@@ -243,6 +243,13 @@ export interface BackendCapabilities {
    * unknown); `undefined` means unknown.
    */
   readonly liveSessionRef?: boolean;
+  /**
+   * Backend submits directly (without ANSI split paste-verify-Enter) and requires a recognised
+   * TUI input box before writing (`herdr-core` `terminal.send`). When true, an unrecognised
+   * screen (no input-box chrome) or failed screen read refuses with `not_written` instead of
+   * typing into an open TUI panel or dialog.
+   */
+  readonly requireRecognisedInputBox?: boolean;
 }
 
 /**
