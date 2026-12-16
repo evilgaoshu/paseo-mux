@@ -152,6 +152,20 @@ npm run test:e2e:real-cli
   5. **Drift check**: runs `capture-tui-fixtures.mjs --diff` against checked-in fixtures (must exit `0`) and against a perturbed fixture copy (must exit `1` with unified diff).
 - **Drift troubleshooting**: if `capture-tui-fixtures.mjs --diff` exits non-zero, inspect the printed unified diff to check whether an upstream CLI changed its prompt wording, cursor glyph, or layout; update parser logic in `plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` (or `plugin/server/tmux/detect.ts`) if needed, then refresh fixtures from the repo root with `node scripts/capture-tui-fixtures.mjs --scenarios <name>` and re-run `npm test && npm run test:tmux-smoke && npm run test:e2e:real-cli` from `plugin/`.
 
+## Real-CLI Slash Delivery on `herdr-core` (`npm run test:e2e:real-cli-slash`)
+
+An opt-in end-to-end suite (`plugin/test/real-cli-slash-herdr-core.integration.ts`) exercises slash-command, composer-guard, draft, and terminal-panel delivery across real `claude`, `codex`, `agy`, and `pi` CLIs hosted inside an isolated `herdr-core` server and isolated `paseo daemon`.
+
+- **Opt-in & spends LLM tokens**: gated behind `PASEO_MUX_REAL_CLI_PROMPTS=1` (skips cleanly when unset) because it sends real one-line prompts using the cheapest verified model per agent. Intentionally **not** wired into per-PR CI and **not** run by `npm test`.
+- **Run locally**:
+
+```bash
+cd plugin
+PASEO_MUX_REAL_CLI_PROMPTS=1 npm run test:e2e:real-cli-slash
+```
+
+- **Isolation**: runs under a short `/tmp/pmx-slash-*` root with an isolated `herdr-core` server (`HC_SOCKET`), isolated `paseo daemon`, stubbed `rex`, and isolated CLI config directories seeded with host auth (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`; `agy` uses host profile with session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` and verifies host `~/.gemini/antigravity-cli/settings.json` stays untouched). Teardown kills every started server even on failure.
+
 ## Nightly Real-CLI TUI Drift Check (CI)
 
 `.github/workflows/ci-nightly-compat.yml` runs an independent, non-blocking `real-cli` job (`ubuntu-latest`, `permissions: contents: read`, zero secrets, zero LLM calls) that installs the latest `claude`, `codex`, `pi`, and `agy` CLIs and evaluates fresh captures with `scripts/nightly-real-cli-check.mjs`:
