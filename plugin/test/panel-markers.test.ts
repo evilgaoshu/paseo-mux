@@ -196,7 +196,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns closed (or unknown for Pi working) on every working*, idle*, and draft* fixture", async () => {
+  it("inspectTerminalOverlay returns closed on every working*, idle*, and draft* fixture", async () => {
     const manifest = await loadManifest();
     let checked = 0;
 
@@ -212,9 +212,8 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       checked++;
       const adapter = ADAPTERS[entry.agent];
       const screen = await readFixtureScreen(entry.screenFile);
-      const expected: TerminalOverlayState = entry.agent === "pi" && isWorking ? "unknown" : "closed";
-      expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe(expected);
-      expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe(expected);
+      expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("closed");
+      expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("closed");
     }
     expect(checked).toBeGreaterThanOrEqual(25);
   });

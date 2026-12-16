@@ -64,9 +64,32 @@ function bottomNonEmptyLines(text: string, count: number): string[] {
     .slice(-count);
 }
 
-const BRAILLE_SPINNER_RE = /^(?:─+\s+)?[\u2801-\u28FF]\s+[^\s\u2800-\u28FF]/;
+const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]\s+[^\s\u2800-\u28FF]/;
+const PI_BORDER_RULE_RE = /^[─━═]{8,}$|^[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}$/;
+const PI_BORDER_BRAILLE_SPINNER_RE =
+  /^[─━═]{2,}\s+[\u2801-\u28FF](?:\s+[^\s\u2800-\u28FF].*?)?\s+[─━═]{3,}$|^[─━═]{1,3}[\u2801-\u28FF][─━═]{4,}$/;
 const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
+
+/**
+ * Pi 1.10.0 embeds its working spinner into the editor's top horizontal border (`── ⠼ Working ────…`).
+ * Only treat it as live when at most one horizontal border rule sits beneath it (the editor's bottom
+ * border), so a quoted working border in scrollback above an idle two-border editor stays `idle`.
+ */
+function hasPiWorkingBorder(lines: readonly string[]): boolean {
+  let rulesBelow = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (PI_BORDER_BRAILLE_SPINNER_RE.test(line)) {
+      return rulesBelow <= 1;
+    }
+    if (PI_BORDER_RULE_RE.test(line)) {
+      rulesBelow++;
+      if (rulesBelow >= 2) return false;
+    }
+  }
+  return false;
+}
 
 /**
  * Wording-independent fallback: a selection cursor on one of at least two numbered options is an
@@ -173,6 +196,9 @@ export function classifyTmuxScreenStatus(
     return { status: "working", rule: "esc_cancel_footer" };
   }
   if (bottom12Lines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
+    return { status: "working", rule: "braille_spinner" };
+  }
+  if (kind === "pi" && hasPiWorkingBorder(bottomNonEmptyLines(clean, 20))) {
     return { status: "working", rule: "braille_spinner" };
   }
   if (

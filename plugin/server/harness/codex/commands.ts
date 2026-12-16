@@ -12,41 +12,71 @@ const SAFE_COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 export const CODEX_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
   { name: "compact", description: "Compact conversation context to free up space", kind: "command", effect: "turn" },
   { name: "review", description: "Review code changes in the current repository", argumentHint: "[instructions]", kind: "command", effect: "turn" },
-  { name: "diff", description: "Show git diff of current working tree changes", kind: "command", effect: "local" },
-  { name: "plan", description: "Plan an approach before making edits", argumentHint: "[task]", kind: "command", effect: "turn" },
-  { name: "status", description: "Show session status, active model, and workspace details", kind: "command", effect: "local" },
+  { name: "diff", description: "Show git diff of current working tree changes", kind: "command", effect: "panel" },
+  { name: "plan", description: "Toggle plan mode or plan an approach before making edits", argumentHint: "[task]", kind: "command", effect: "local" },
+  { name: "status", description: "Show session status, active model, and workspace details", kind: "command", effect: "panel" },
   { name: "init", description: "Create an AGENTS.md guide for this repository", kind: "command", effect: "turn" },
   { name: "mention", description: "Attach a file or directory reference to your prompt", argumentHint: "<path>", kind: "command", effect: "panel" },
 ];
 
+// Verified against codex-cli 0.177.4 (PR #417 / test/fixtures/slash-effects/observed.json).
 const CODEX_SLASH_RULES: SlashClassifyTable = {
-  // Interactive panels
-  permissions: "panel",
-  config: "panel",
-  mcp: "panel",
+  // Interactive panels (and state-dependent panels)
   agents: "panel",
-  usage: "panel",
-  help: "panel",
+  archive: "panel",
+  btw: "panel", // alias of /side; opens right-hand sidebar (requires 2 Esc)
+  config: "panel",
+  delete: "panel",
+  diff: "panel",
   experimental: "panel",
+  export: "panel",
+  fork: "panel",
+  hooks: "panel",
+  keymap: "panel",
+  // State-dependent: kept restrictive as panel.
+  mcp: "panel",
+  memories: "panel",
+  // State-dependent: opens a worktree picker in Git repos instead of resetting directly.
+  new: "panel",
+  permissions: "panel",
+  pets: "panel",
+  plugins: "panel",
+  presets: "panel",
+  rename: "panel",
+  side: "panel",
   skills: "panel",
-  ps: "panel",
+  status: "panel",
+  statusline: "panel",
+  subagents: "panel", // state-dependent: opens picker when main thread is initialized
   theme: "panel",
-  model: { noArgs: "panel", withArgs: "local" },
-  approvals: { noArgs: "panel", withArgs: "local" },
-  personality: { noArgs: "panel", withArgs: "local" },
-  resume: { noArgs: "panel", withArgs: "session" },
+  title: "panel",
+  tui: "panel",
+  usage: "panel",
+  warnings: "panel",
+  worktree: "panel",
+  // Argument-dependent commands
   mention: { noArgs: "panel", withArgs: "turn" },
+  model: { noArgs: "panel", withArgs: "local" },
+  plan: { noArgs: "local", withArgs: "turn" },
+  resume: { noArgs: "panel", withArgs: "session" },
   // Local commands
-  diff: "local",
-  status: "local",
+  approve: "local",
+  cd: "local",
+  copy: "local",
+  fast: "local",
+  ps: "local",
+  pwd: "local",
+  raw: "local",
+  stop: "local",
+  vim: "local",
   // Session resets / switches
-  new: "session",
   clear: "session",
   // Built-in turn commands
   compact: "turn",
-  review: "turn",
-  plan: "turn",
   init: "turn",
+  // Prints an inline notice on an empty session, summarizes via model turn when history exists.
+  recap: "turn",
+  review: "turn",
 };
 
 /** Classify a Codex CLI slash command into its behavioral effect, or `null` for non-slash input. */
