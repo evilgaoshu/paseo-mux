@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { BackendCapabilities, BackendRequestFn } from "../../backend/pane-backend.js";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
@@ -10,7 +11,7 @@ import { classifyPiSlashInput, listPiCommands } from "./commands.js";
 import { hasPiPanelMarker } from "./panel-markers.js";
 import { piCatalogCacheKey, piLaunchArgs, readPiCatalog } from "./models.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
-import { defaultSocketBases, discoverPiSessionRef, inspectPiInput, probePiCompanion, procEnvironSocketBases } from "./input.js";
+import { defaultSocketBases, discoverPiSessionRef, inspectPiInput, probePiCompanion, procEnvironSocketBases, type PiInputDeps } from "./input.js";
 import {
   checkPiResetInput,
   configurePiPane,
@@ -120,6 +121,58 @@ function cachedPaneLeaf(pane: PaneObservation, ref: AgentSessionRef, ttlMs: numb
   };
 }
 
+/**
+ * Inspect whether Pi is currently showing an interactive terminal overlay/panel.
+ *
+ * When a local Pi companion is reachable:
+ * - `dialogActive: true` is authoritative for extension-created dialogs -> `"open"`.
+ * - `dialogActive: false` does not cover Pi's built-in `showSelector` panels (`/settings`, `/model`,
+ *   `/thinking`, `/resume`, etc.), because Pi's extension API does not emit `ui_prompt_start` or
+ *   expose `activeSelectorToken` for built-in selectors. Read the visible screen and return `"open"`
+ *   when `hasPiPanelMarker` matches; any failed or unparseable read keeps the companion's `"closed"`.
+ *
+ * When no companion is reachable (remote panes or degraded fallback), fall back to `pane.read` +
+ * `hasPiPanelMarker` / `detectPiScreenDraft`.
+ */
+export async function inspectPiTerminalOverlay(
+  target: { paneId: string; terminalId: string; pid?: number },
+  ctx: {
+    request: BackendRequestFn;
+    signal: AbortSignal;
+    capabilities?: (paneId?: string) => BackendCapabilities;
+  },
+  opts?: { inputDeps?: PiInputDeps },
+): Promise<TerminalOverlayState> {
+  if (ctx.signal.aborted) return "unknown";
+  const isRemote = [target.terminalId, target.paneId].some((id) => remoteHostOf(id) !== null);
+  let companionClosed = false;
+  if (!isRemote && typeof target.pid === "number" && Number.isSafeInteger(target.pid) && target.pid > 0) {
+    const probe = await probePiCompanion(target.pid, null, ctx.signal, opts?.inputDeps);
+    if (ctx.signal.aborted) return "unknown";
+    if (probe.reachable && typeof probe.dialogActive === "boolean") {
+      if (probe.dialogActive) return "open";
+      companionClosed = true;
+    }
+  }
+  try {
+    const raw = await ctx.request(
+      "pane.read",
+      { pane_id: target.paneId, source: "visible", lines: 25, strip_ansi: true },
+      { signal: ctx.signal },
+    );
+    if (ctx.signal.aborted) return "unknown";
+    const parsed = PaneReadResultSchema.safeParse(raw);
+    if (!parsed.success) return companionClosed ? "closed" : "unknown";
+    if (hasPiPanelMarker(parsed.data.read.text)) return "open";
+    if (companionClosed) return "closed";
+    const screenState = detectPiScreenDraft(parsed.data.read.text);
+    return screenState === "empty" || screenState === "draft" ? "closed" : "unknown";
+  } catch {
+    if (ctx.signal.aborted) return "unknown";
+    return companionClosed ? "closed" : "unknown";
+  }
+}
+
 type PiAdapter = HarnessAdapter & {
   matches(agent: { agent?: string | null }): boolean;
   resolveTranscript(ref: PiSessionRef | null, context: PiPathContext & { pane?: PaneObservation }): Promise<PiTranscriptLocator | null>;
@@ -190,32 +243,7 @@ export const piAdapter: PiAdapter = {
   listCommands: listPiCommands,
   classifySlashInput: classifyPiSlashInput,
   detectTerminalPanelMarker: hasPiPanelMarker,
-  async inspectTerminalOverlay(target, ctx): Promise<TerminalOverlayState> {
-    if (ctx.signal.aborted) return "unknown";
-    const isRemote = [target.terminalId, target.paneId].some((id) => remoteHostOf(id) !== null);
-    if (!isRemote && typeof target.pid === "number" && Number.isSafeInteger(target.pid) && target.pid > 0) {
-      const probe = await probePiCompanion(target.pid, null, ctx.signal);
-      if (ctx.signal.aborted) return "unknown";
-      if (probe.reachable && typeof probe.dialogActive === "boolean") {
-        return probe.dialogActive ? "open" : "closed";
-      }
-    }
-    try {
-      const raw = await ctx.request(
-        "pane.read",
-        { pane_id: target.paneId, source: "visible", lines: 25, strip_ansi: true },
-        { signal: ctx.signal },
-      );
-      if (ctx.signal.aborted) return "unknown";
-      const parsed = PaneReadResultSchema.safeParse(raw);
-      if (!parsed.success) return "unknown";
-      if (hasPiPanelMarker(parsed.data.read.text)) return "open";
-      const screenState = detectPiScreenDraft(parsed.data.read.text);
-      return screenState === "empty" || screenState === "draft" ? "closed" : "unknown";
-    } catch {
-      return "unknown";
-    }
-  },
+  inspectTerminalOverlay: inspectPiTerminalOverlay,
   resumeArgs,
   inputReachable: piInputMode,
   isOccupantInputModeCompatible: isPiOccupantInputModeCompatible,

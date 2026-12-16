@@ -32,6 +32,7 @@ import {
   type PiCompanionProbe,
   type PiInputDeps,
 } from "./input.js";
+import { hasPiPanelMarker } from "./panel-markers.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 
 export { detectPiScreenDraft };
@@ -131,22 +132,56 @@ function extractPiEditorBoxForSubmit(screenText: string): { ok: true; candidates
   return { ok: true, candidates: [joinedNoSpace, joinedWithSpace] };
 }
 
-async function checkFallbackScreenDraft(
+const PI_PANEL_OPEN_MESSAGE = "A panel or dialog is open in the terminal; close it there, then send again.";
+
+function piPanelOpenRejection(): { type: "rejected"; message: string } {
+  return {
+    type: "rejected",
+    message: PI_PANEL_OPEN_MESSAGE,
+  };
+}
+
+async function readPiVisibleScreenText(
   request: BackendRequestFn,
   paneId: string,
   signal: AbortSignal,
-): Promise<"draft" | "empty" | "unknown"> {
-  if (signal.aborted) return "unknown";
+): Promise<string | null> {
+  if (signal.aborted) return null;
   try {
     const readSignal = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
     const parsed = PaneReadResultSchema.safeParse(
       await request("pane.read", { pane_id: paneId, source: "visible", lines: 25, strip_ansi: true }, { signal: readSignal }),
     );
-    if (!parsed.success) return "unknown";
-    return detectPiScreenDraft(parsed.data.read.text);
+    if (!parsed.success || signal.aborted) return null;
+    return parsed.data.read.text;
   } catch {
-    return "unknown";
+    return null;
   }
+}
+
+/**
+ * Best-effort screen check for Pi's built-in `showSelector` panels (`/settings`, `/model`, `/thinking`,
+ * `/resume`) which Pi's extension API does not report via `ui_prompt_start`. A failed/unparseable
+ * screen read returns `false` so the companion stays authoritative when no panel can be proven open.
+ */
+async function hasVisiblePiPanelMarker(
+  request: BackendRequestFn,
+  paneId: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const text = await readPiVisibleScreenText(request, paneId, signal);
+  return text !== null && hasPiPanelMarker(text);
+}
+
+async function checkFallbackScreenState(
+  request: BackendRequestFn,
+  paneId: string,
+  signal: AbortSignal,
+): Promise<"panel" | "draft" | "empty" | "unknown"> {
+  const text = await readPiVisibleScreenText(request, paneId, signal);
+  if (text === null) return "unknown";
+  if (hasPiPanelMarker(text)) return "panel";
+  return detectPiScreenDraft(text);
 }
 
 const PI_RELOAD_POLL_MS = 150;
@@ -193,9 +228,15 @@ export async function reloadPiCompanion(
     if (initial.hasDraft === true) return { status: "skipped", reason: "Pi has an unsent draft in its terminal." };
     if (initial.dialogActive === true) return { status: "skipped", reason: "Pi is showing a dialog in its terminal." };
     if (initial.idle === false || initial.hasPendingMessages === true) return { status: "skipped", reason: "Pi is busy." };
+    if (await hasVisiblePiPanelMarker(ctx.request, target.paneId, ctx.signal)) {
+      return { status: "skipped", reason: "Pi is showing a panel in its terminal." };
+    }
   } else {
-    const draftCheck = await checkFallbackScreenDraft(ctx.request, target.paneId, ctx.signal);
-    if (draftCheck === "draft") {
+    const screenCheck = await checkFallbackScreenState(ctx.request, target.paneId, ctx.signal);
+    if (screenCheck === "panel") {
+      return { status: "skipped", reason: "Pi is showing a panel in its terminal." };
+    }
+    if (screenCheck === "draft") {
       return { status: "skipped", reason: "Pi has an unsent draft in its terminal." };
     }
   }
@@ -290,34 +331,51 @@ export async function checkPiResetInput(
   }
   const inputDeps = opts?.inputDeps;
   if (!isRemotePane(target) && !isBackendInstance(target.instanceId) && (await piInputReachable(target.pid, inputDeps))) {
+    let companionState: {
+      idle: boolean;
+      hasDraft?: boolean | null;
+      dialogActive?: boolean;
+      hasPendingMessages?: boolean;
+    } | null = null;
     if (target.ref) {
-      const live = await inspectPiInput(target.pid, target.ref, signal, inputDeps).catch(() => null);
-      if (live) {
-        return checkPiCompanionLiveState(live);
-      }
+      companionState = await inspectPiInput(target.pid, target.ref, signal, inputDeps).catch(() => null);
     } else {
       const probe = await probePiCompanion(target.pid, null, signal, inputDeps);
       if (probe.reachable && probe.current) {
-        return checkPiCompanionLiveState({
+        companionState = {
           idle: probe.idle === true,
           hasDraft: probe.hasDraft,
           dialogActive: probe.dialogActive,
           hasPendingMessages: probe.hasPendingMessages,
-        });
+        };
       }
+    }
+    if (companionState) {
+      const companionRefusal = checkPiCompanionLiveState(companionState);
+      if (companionRefusal) return companionRefusal;
+      if (await hasVisiblePiPanelMarker(request, target.paneId, signal)) {
+        return piPanelOpenRejection();
+      }
+      if (signal.aborted) {
+        return { type: "rejected", message: "Command was aborted before input was sent." };
+      }
+      return null;
     }
   }
   if (signal.aborted) {
     return { type: "rejected", message: "Command was aborted before input was sent." };
   }
-  const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
-  if (draftCheck === "draft") {
+  const screenCheck = await checkFallbackScreenState(request, target.paneId, signal);
+  if (screenCheck === "panel") {
+    return piPanelOpenRejection();
+  }
+  if (screenCheck === "draft") {
     return {
       type: "rejected",
       message: "Pi appears to have an unsent draft in its terminal editor. Send or clear the draft in the terminal first.",
     };
   }
-  if (draftCheck === "unknown") {
+  if (screenCheck === "unknown") {
     return {
       type: "rejected",
       message: "Could not verify that Pi's terminal editor is empty; check the terminal before sending this command.",
@@ -714,8 +772,11 @@ export async function submitPiPrompt(
     isBackendInstance(target.instanceId) ||
     (canFallback && (isRemotePane(target) || !(await piInputReachable(target.pid, inputDeps))))
   ) {
-    const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
-    if (draftCheck === "draft") {
+    const screenCheck = await checkFallbackScreenState(request, target.paneId, signal);
+    if (screenCheck === "panel") {
+      return piPanelOpenRejection();
+    }
+    if (screenCheck === "draft") {
       return {
         type: "rejected",
         message:
@@ -724,6 +785,12 @@ export async function submitPiPrompt(
       };
     }
     return submitPiViaBackendPrompt(target, text, { signal, request, delivery }, target.ref);
+  }
+  if (await hasVisiblePiPanelMarker(request, target.paneId, signal)) {
+    return piPanelOpenRejection();
+  }
+  if (signal.aborted) {
+    return { type: "rejected", message: "Prompt delivery was aborted before input was sent." };
   }
   if (delivery === "steer") {
     return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal, inputDeps);
