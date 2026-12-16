@@ -7,6 +7,12 @@ export const COMPLETION_HINT_RE =
   /(?:\btab\s+to\s+(?:auto)?complete\b|\benter\/tab\s+insert\b|\besc\s+close\b|\bselect\s+(?:a\s+)?(?:file|command|item)\b|↑\s*\/\s*↓|↑↓)/i;
 
 /**
+ * Explicit empty-state body line shown inside a completion popup when zero candidates match
+ * (e.g. real Antigravity `agy 1.5.32`: `   No matches`).
+ */
+const EMPTY_COMPLETION_BODY_RE = /^no\s+matches\.?$/i;
+
+/**
  * Slash command completion candidate row, including real Claude Code alias syntax
  * (e.g. `  ❯ /usage (cost)   Show session cost…`, `  /compact   Compact conversation`, `› /status  show…`).
  */
@@ -110,6 +116,8 @@ export function detectCompletionOverlayBelow(
   let fileRows = 0;
   let cursorRows = 0;
   let candidateRows = 0;
+  let noMatchesRows = 0;
+  let otherBodyRows = 0;
   let hasHint = false;
 
   for (const line of nonEmpty) {
@@ -143,7 +151,13 @@ export function detectCompletionOverlayBelow(
     if (hasSlashTrigger && /^\/[A-Za-z0-9:_-]+/.test(trimmed)) {
       slashRows++;
       candidateRows++;
+      continue;
     }
+    if (EMPTY_COMPLETION_BODY_RE.test(trimmed)) {
+      noMatchesRows++;
+      continue;
+    }
+    otherBodyRows++;
   }
 
   // With an EMPTY box there is no `/` or `@` trigger that could have opened a menu, so a lone `/word`,
@@ -154,6 +168,12 @@ export function detectCompletionOverlayBelow(
     boxText.trim() === "" &&
     !(candidateRows >= 2 && (hasHint || cursorRows >= 1 || slashRows >= 2 || fileRows >= 2))
   ) {
+    return null;
+  }
+
+  // A popup whose body is exclusively `No matches` (zero candidate rows and no other body lines)
+  // cannot substitute the typed text on Enter. Any candidate or unrecognised body line still fails closed.
+  if (candidateRows === 0 && noMatchesRows > 0 && otherBodyRows === 0) {
     return null;
   }
 
@@ -217,6 +237,8 @@ export function detectCompletionOverlayAbove(
   let fileRows = 0;
   let plusFileRows = 0;
   let cursorRows = 0;
+  let noMatchesRows = 0;
+  let otherBodyRows = 0;
   let hasHint = false;
 
   for (const line of rawAbove) {
@@ -233,13 +255,25 @@ export function detectCompletionOverlayAbove(
     if (footer && (footer.isExplicitFooter(trimmed) || footer.isStatusBar(trimmed))) {
       continue;
     }
+    let matchedCandidate = false;
     if (isClaudeFilePlusRow(line)) {
       plusFileRows++;
       fileRows++;
+      matchedCandidate = true;
     } else if (isFileOrMentionCandidateLine(line)) {
       fileRows++;
+      matchedCandidate = true;
     }
-    if (COMPLETION_CURSOR_ROW_RE.test(line)) cursorRows++;
+    if (COMPLETION_CURSOR_ROW_RE.test(line)) {
+      cursorRows++;
+      matchedCandidate = true;
+    }
+    if (matchedCandidate) continue;
+    if (EMPTY_COMPLETION_BODY_RE.test(trimmed)) {
+      noMatchesRows++;
+      continue;
+    }
+    otherBodyRows++;
   }
 
   // Above the box is normally assistant output, so with an empty box (no trigger) require a multi-row
@@ -249,6 +283,12 @@ export function detectCompletionOverlayAbove(
     boxText.trim() === "" &&
     !(slashRows + fileRows >= 2 && (hasHint || cursorRows >= 1 || insidePopupBox))
   ) {
+    return null;
+  }
+
+  // Mirror `detectCompletionOverlayBelow`: an empty `No matches` popup with zero candidate rows and no
+  // other body rows cannot substitute the typed text on Enter.
+  if (slashRows === 0 && fileRows === 0 && cursorRows === 0 && noMatchesRows > 0 && otherBodyRows === 0) {
     return null;
   }
 

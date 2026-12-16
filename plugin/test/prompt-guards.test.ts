@@ -1468,6 +1468,94 @@ describe("verifyPastedInput", () => {
       ok: false,
       reason: "completion_menu",
     });
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-no-matches-ansi"), "/zzqnotacommand")).toEqual({
+      ok: true,
+    });
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-cmd-args-no-matches-ansi"), "/model zzqnotamodel")).toEqual({
+      ok: true,
+    });
+  });
+
+  it("allows Enter only for zero-candidate `No matches` popups and keeps refusing any candidate or unrecognised body row", () => {
+    // Empty `No matches` popup above the box (e.g. flipped/boxed) also has zero candidates to substitute.
+    const aboveNoMatches = [
+      boxed(["   No matches", "  ↑/↓ Navigate · enter Select · tab Complete"]),
+      boxed(["> /zzqnotacommand"], ["  auto · Gemini 4 Neon · high"]),
+    ].join("\n");
+    expect(verifyPastedInput("agy", aboveNoMatches, "/zzqnotacommand")).toEqual({ ok: true });
+    expect(verifyPastedInput("agy", aboveNoMatches, "/other")).toEqual({ ok: false, reason: "mismatch" });
+
+    // A popup with a candidate row alongside `No matches` or without `No matches` MUST stay `completion_menu`.
+    const singleModelCandidate = claudeRuled(
+      ["> /model gemini-4-neon-high"],
+      [
+        "> Gemini 4 Neon (High)  gemini-4-neon-high",
+        "",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "esc to cancel   auto · Gemini 4 Carbon · low",
+      ],
+    );
+    expect(verifyPastedInput("agy", singleModelCandidate, "/model gemini-4-neon-high")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // Cursor-less candidate rows (e.g. ANSI reverse-video highlight stripped on a plain-text backend) + hint MUST fail closed.
+    const cursorlessCandidates = claudeRuled(
+      ["> /model foo"],
+      [
+        "  Gemini 4 Neon (High)   gemini-4-neon-high",
+        "  Gemini 4 Carbon (Low)  gemini-4-carbon-low",
+        "",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "  auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", cursorlessCandidates, "/model foo")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // Extra unrecognised body row alongside `No matches` + hint MUST still fail closed.
+    const noMatchesPlusExtra = claudeRuled(
+      ["> /zzqnotacommand"],
+      [
+        "   No matches",
+        "  Unexpected candidate entry",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "esc to cancel   auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", noMatchesPlusExtra, "/zzqnotacommand")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // Sibling Claude: `No commands match "/zzqnotacommand"` has no hint row and verifies cleanly.
+    const claudeNoMatch = claudeRuled(["❯\u00a0/zzqnotacommand"], ['  No commands match "/zzqnotacommand"']);
+    expect(verifyPastedInput("claude", claudeNoMatch, "/zzqnotacommand")).toEqual({ ok: true });
+
+    // Sibling Codex: `@` Mentions modal with `no matches` + `esc close` hint stays `completion_menu`.
+    const codexEmptyMentions = [
+      "  Mentions",
+      "  Files, directories, plugins, skills and tasks",
+      "",
+      "   All Results   Filesystem Only   Plugins",
+      "",
+      "  zzqnotamatch",
+      "",
+      "  no matches",
+      "",
+      "  enter/tab insert · esc close · ↑/↓ select · ←/→ filter",
+      "────────────────────────────────────────────────────────────────────────",
+      "› look at @zzqnotamatch",
+      "────────────────────────────────────────────────────────────────────────",
+      "  GPT-6.3-Astra default · /tmp/pmx-workspace",
+    ].join("\n");
+    expect(verifyPastedInput("codex", codexEmptyMentions, "look at @zzqnotamatch")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
   });
 
   it("supports allowLeadingAttachments strictly (only attachment chips / expected paths, never leftover drafts)", () => {

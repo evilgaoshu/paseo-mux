@@ -2142,6 +2142,44 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           },
         ),
         agyAnsiScenario(
+          "slash-no-matches-ansi",
+          "Unknown slash command (`/zzqnotacommand`) showing an empty `No matches` popup and navigation hint (capture-pane -e; never submitted)",
+          {
+            expectedInputBox: { kind: "draft", text: "/zzqnotacommand" },
+            expectedVerifyPasted: { text: "/zzqnotacommand", ok: true, stripAnsi: false },
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/zzqnotacommand");
+              return waitForAgyPlain(
+                capture,
+                (plain) =>
+                  plain.includes("> /zzqnotacommand") &&
+                  plain.includes("No matches") &&
+                  plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "slash-cmd-args-no-matches-ansi",
+          "Slash command with an unmatched argument (`/model zzqnotamodel`) showing an empty `No matches` popup and navigation hint (capture-pane -e; never submitted)",
+          {
+            expectedInputBox: { kind: "draft", text: "/model zzqnotamodel" },
+            expectedVerifyPasted: { text: "/model zzqnotamodel", ok: true, stripAnsi: false },
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/model zzqnotamodel");
+              return waitForAgyPlain(
+                capture,
+                (plain) =>
+                  plain.includes("> /model zzqnotamodel") &&
+                  plain.includes("No matches") &&
+                  plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
           "bash-mode-ansi",
           "Shell/bash mode activated by leading `!` (`! git status`) with bold-blue `!` prompt glyph and bash-mode footer (capture-pane -e; never submitted)",
           {

@@ -887,6 +887,34 @@ describe("real captured TUI screen fixtures", () => {
       expect(verifyPastedInput("agy", screen, "/model gemini")).toEqual({ ok: false, reason: "completion_menu" });
     });
 
+    it("treats empty `No matches` slash popup (/zzqnotacommand) with zero candidates as draft so exact submission passes", () => {
+      const { screen } = findAgyAnsi("slash-no-matches-ansi");
+      const plain = stripAnsi(screen);
+      expect(plain).toContain("No matches");
+      expect(plain).toContain("↑/↓ Navigate");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "draft",
+        text: "/zzqnotacommand",
+      });
+      expect(verifyPastedInput("agy", screen, "/zzqnotacommand")).toEqual({ ok: true });
+      expect(verifyPastedInput("agy", plain, "/zzqnotacommand")).toEqual({ ok: true });
+      expect(verifyPastedInput("agy", plain, "/other")).toEqual({ ok: false, reason: "mismatch" });
+    });
+
+    it("treats empty `No matches` argument popup (/model zzqnotamodel) with zero candidates as draft so exact submission passes", () => {
+      const { screen } = findAgyAnsi("slash-cmd-args-no-matches-ansi");
+      const plain = stripAnsi(screen);
+      expect(plain).toContain("No matches");
+      expect(plain).toContain("↑/↓ Navigate");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "draft",
+        text: "/model zzqnotamodel",
+      });
+      expect(verifyPastedInput("agy", screen, "/model zzqnotamodel")).toEqual({ ok: true });
+      expect(verifyPastedInput("agy", plain, "/model zzqnotamodel")).toEqual({ ok: true });
+      expect(verifyPastedInput("agy", plain, "/model other")).toEqual({ ok: false, reason: "mismatch" });
+    });
+
     it("detects real agy bash mode (! git status) and blocks submission", () => {
       const { screen } = findAgyAnsi("bash-mode-ansi");
       expect(parseInputBox("agy", screen)).toEqual({
@@ -1126,6 +1154,8 @@ describe("capture-tui-fixtures script helpers", () => {
         "slash-bare-ansi",
         "slash-cmd-args-ansi",
         "slash-cmd-args-popup-ansi",
+        "slash-no-matches-ansi",
+        "slash-cmd-args-no-matches-ansi",
         "bash-mode-ansi",
       ]),
     );

@@ -52,6 +52,8 @@ Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40`
 | `agy` | `1.5.28` | `slash-bare-ansi` | `idle` | `completion_menu` (`slash`, `/compact`, highlighted `["/compact"]`) / `verifyPastedInput` allows exact bare match |
 | `agy` | `1.5.28` | `slash-cmd-args-ansi` | `idle` | `draft` (`/compact keep summary`, popup & hint row dismissed) / `verifyPastedInput` passes |
 | `agy` | `1.5.28` | `slash-cmd-args-popup-ansi` | `idle` | `completion_menu` (`slash`, `/model gemini`, live model picker + hint row open) / `verifyPastedInput` blocks (`completion_menu`) |
+| `agy` | `1.5.32` | `slash-no-matches-ansi` | `idle` | `draft` (`/zzqnotacommand`, empty `No matches` popup + hint row, zero candidates) / `verifyPastedInput` passes |
+| `agy` | `1.5.32` | `slash-cmd-args-no-matches-ansi` | `idle` | `draft` (`/model zzqnotamodel`, empty `No matches` popup + hint row, zero candidates) / `verifyPastedInput` passes |
 | `agy` | `1.5.28` | `bash-mode-ansi` | `idle` | `bash_mode` (`git status`, bold-blue `!` + `activated bash mode · esc to cancel`) / `verifyPastedInput` blocks (`bash_mode`) |
 
 ## Claude Code and Codex Prompt-Box Screens (`capture-pane -e -p`, Safe Mode — No LLM Calls)
