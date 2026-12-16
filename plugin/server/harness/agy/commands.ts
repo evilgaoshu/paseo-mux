@@ -40,31 +40,55 @@ export const AGY_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
   { name: "teamwork", description: "Collaborate across specialized agents on a task", kind: "command", effect: "turn" },
 ];
 
+// Verified against agy 1.5.31 (PR #417 / test/fixtures/slash-effects/observed.json).
 const AGY_SLASH_RULES: SlashClassifyTable = {
-  // Interactive panels
-  usage: "panel",
-  config: "panel",
-  settings: "panel",
-  mcp: "panel",
+  // Interactive panels (and external-editor / prefix-trap panels)
   agents: "panel",
-  permissions: "panel",
-  hooks: "panel",
+  artifact: "panel",
+  changelog: "panel",
+  config: "panel",
+  context: "panel",
+  credits: "panel",
+  diff: "panel",
   help: "panel",
-  theme: "panel",
-  memory: "panel",
+  hooks: "panel",
+  keybindings: "panel", // spawns external editor (vi) that Esc cannot close
+  mcp: "panel",
+  permissions: "panel",
+  plugin: "panel",
+  projects: "panel",
+  quota: "panel", // alias of /usage
+  rewind: "panel",
+  settings: "panel", // alias of /config
+  skills: "panel",
+  // Removed from agy 1.5.31 popup, but prefix-matches `/statusline`! Pressing Enter autocompletes to
+  // `/statusline` which toggles a persistent host setting, so keep refused as `panel` (not in AGY_BUILTIN_COMMANDS).
   status: "panel",
+  switch: "panel", // alias of /resume
+  tasks: "panel",
+  theme: "panel",
+  undo: "panel", // alias of /rewind
+  usage: "panel",
+  // Argument-dependent commands
+  btw: { noArgs: "local", withArgs: "panel" },
+  effort: { noArgs: "panel", withArgs: "local" },
   model: { noArgs: "panel", withArgs: "local" },
   resume: { noArgs: "panel", withArgs: "session" },
   // Local commands
-  effort: "local",
-  fast: "local",
-  verbose: "local",
+  "add-dir": "local",
+  copy: "local",
+  open: "local",
+  rename: "local",
   // Session resets / switches
+  // State-dependent: prints error on an empty conversation, branches to a new session when active.
+  branch: "session", // alias of /fork
   clear: "session",
-  new: "session",
+  fork: "session",
+  new: "session", // alias of /clear
   // Built-in turn commands
   plan: "turn",
   compact: "turn",
+  // State-dependent: `/swarm board` prints inline without an active swarm, opens the board panel when one exists.
   swarm: (args) => (args.split(/\s+/, 1)[0]?.toLowerCase() === "board" ? "panel" : "turn"),
   goal: "turn",
   "grill-me": "turn",

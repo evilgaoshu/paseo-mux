@@ -19,33 +19,38 @@ export const PI_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
   { name: "scoped-models", description: "Manage models available for quick cycling", kind: "command", effect: "panel" },
 ];
 
+// Verified against Pi 1.10.0 (PR #417 / test/fixtures/slash-effects/observed.json).
 const PI_SLASH_RULES: SlashClassifyTable = {
-  // Interactive panels
-  tree: "panel",
-  settings: "panel",
-  "scoped-models": "panel",
-  config: "panel",
-  mcp: "panel",
-  agents: "panel",
-  permissions: "panel",
-  usage: "panel",
+  // Interactive panels (and state-dependent panels)
+  // State-dependent: prints inline on an empty session, opens Fork picker once messages exist.
+  fork: "panel",
   login: "panel",
   logout: "panel",
-  fork: "panel",
+  mcp: "panel",
+  "scoped-models": "panel",
+  settings: "panel",
   share: "panel",
-  session: "panel",
-  help: "panel",
+  tree: "panel",
+  trust: "panel",
+  // Argument-dependent commands
+  import: { noArgs: "local", withArgs: "session" },
   model: { noArgs: "panel", withArgs: "local" },
-  resume: { noArgs: "panel", withArgs: "session" },
+  // In Pi 1.10.0 `/resume` takes no arguments; `/resume <arg>` is sent verbatim to the model as a prompt.
+  resume: { noArgs: "panel", withArgs: "turn" },
+  thinking: { noArgs: "panel", withArgs: "local" },
   // Local commands
-  reload: "local",
-  name: "local",
-  export: "local",
+  changelog: "local",
   copy: "local",
+  export: "local",
   hotkeys: "local",
+  llama: "local",
+  name: "local",
+  reload: "local",
+  session: "local",
   // Session resets / switches
+  // State-dependent: prints an error on an empty unsaved session, clones to a new session file when active.
+  clone: "session",
   new: "session",
-  clear: "session",
   // Built-in turn commands
   compact: "turn",
 };

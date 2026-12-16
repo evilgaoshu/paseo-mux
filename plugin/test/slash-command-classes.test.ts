@@ -944,10 +944,19 @@ describe("slash-command classes and terminal overlay", () => {
     });
   });
 
-  it("Pi submitPiPrompt routes local (/reload) and session (/resume abc) via agent.prompt instead of companion sendUserMessage", async () => {
+  it("Pi submitPiPrompt routes local (/reload) and session (/clone) via agent.prompt after checking the editor", async () => {
     const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const emptyPiScreen = [
+      "────────────────────────────────────────────────────────────────",
+      "",
+      "────────────────────────────────────────────────────────────────",
+      "/tmp/pmx-workspace",
+    ].join("\n");
     const request = mockBackendRequest(async (method, params) => {
       calls.push({ method, params });
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "hc:pi-1", text: emptyPiScreen } };
+      }
       return {
         type: "agent_prompted",
         agent: makeAgent({
@@ -968,7 +977,7 @@ describe("slash-command classes and terminal overlay", () => {
     };
     const controller = new AbortController();
 
-    // Local command `/reload` bypasses companion socket and uses agent.prompt with expected_pid
+    // Local command `/reload` checks the editor first, then uses agent.prompt with expected_pid
     const localTarget = { ...target, ref: { kind: "path" as const, value: "/sessions/switched.jsonl" } };
     const reloadRes = await submitPiPrompt(localTarget, "/reload", {
       clientMessageId: "pi-reload",
@@ -978,18 +987,19 @@ describe("slash-command classes and terminal overlay", () => {
     });
     expect(reloadRes).toEqual({ type: "accepted" });
 
-    // Session command `/resume abc` bypasses companion socket, uses agent.prompt with expected_pid, and tolerates ref switch
-    const resumeRes = await submitPiPrompt(target, "/resume abc", {
-      clientMessageId: "pi-resume",
+    // Session command `/clone` checks the editor first, uses agent.prompt with expected_pid, and tolerates ref switch
+    const cloneRes = await submitPiPrompt(target, "/clone", {
+      clientMessageId: "pi-clone",
       delivery: "auto",
       request,
       signal: controller.signal,
     });
-    expect(resumeRes).toEqual({ type: "accepted" });
+    expect(cloneRes).toEqual({ type: "accepted" });
 
-    expect(calls).toEqual([
+    expect(calls.filter((call) => call.method === "pane.read")).toHaveLength(2);
+    expect(calls.filter((call) => call.method === "agent.prompt")).toEqual([
       { method: "agent.prompt", params: { target: "hc:pi-1", text: "/reload", expected_pid: 4242 } },
-      { method: "agent.prompt", params: { target: "hc:pi-1", text: "/resume abc", expected_pid: 4242 } },
+      { method: "agent.prompt", params: { target: "hc:pi-1", text: "/clone", expected_pid: 4242 } },
     ]);
   });
 });
