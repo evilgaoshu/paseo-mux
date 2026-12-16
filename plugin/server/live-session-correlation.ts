@@ -496,8 +496,8 @@ export async function executeLiveResync(session: MuxHarnessSession, hooks: Resyn
     state.tracker.setEvidenceMode(session.adapter.turnEvidence);
   }
   hooks.restoreConnected(wasConnected);
-  if (agent.agent_status !== "blocked") {
-    await reconcileTerminalOverlay(session, agent, generation);
+  if (agent.agent_status === "idle" || agent.agent_status === "done") {
+    await reconcileTerminalOverlay(session, agent, generation, { manualResync: true });
     if (!session.current(generation) || state.outcome !== "active") {
       return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
     }

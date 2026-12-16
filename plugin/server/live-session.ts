@@ -27,7 +27,13 @@ import {
 } from "./live-session-correlation.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
-import { checkSoftSlashSettle, clearSoftSlashTimer, reconcileTerminalOverlay } from "./slash-commands.js";
+import {
+  checkSoftSlashSettle,
+  clearSoftSlashTimer,
+  clearWorkingPulseTimer,
+  reconcileTerminalOverlay,
+  shouldDeferWorkingPulse,
+} from "./slash-commands.js";
 
 export { PENDING_STEER_IDLE_EXPIRE_MS, UNCORRELATED_PROMPT_IDLE_EXPIRE_MS };
 
@@ -87,6 +93,7 @@ export class LiveSession {
     } else if (state === "completed" || state === "failed" || state === "canceled") {
       this.screenTurn = turnId;
       clearSoftSlashTimer(this.session);
+    clearWorkingPulseTimer(this.session);
       if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
       dropUnmatchedSlashSteers(this.session, turnId);
       this.reconcileQueuedPromptExpiry();
@@ -197,6 +204,7 @@ export class LiveSession {
     this.unknownNoticeReason = null;
     clearTimeout(this.earlyAbortTimer);
     clearSoftSlashTimer(this.session);
+    clearWorkingPulseTimer(this.session);
     this.forks.stop();
   }
   paneChanged(): void { if (this.running) this.subscribePane(); }
@@ -455,7 +463,7 @@ export class LiveSession {
       state.staleWorking = null;
     }
     state.tracker.observeStatus(agent.agent_status);
-    if (state.tracker.activeTurn && (working || blocked)) state.workingSeen = true;
+    if (state.tracker.activeTurn && (blocked || (working && !state.pending?.softSlashCommand))) state.workingSeen = true;
     if (!wasActive && state.tracker.isActive) this.activeCompletionBaseline = agent.completion_seq ?? null;
     if (!state.tracker.isActive || working || blocked) {
       this.clearTranscriptSettle();
@@ -496,11 +504,15 @@ export class LiveSession {
         const agent = await session.validateAgent();
         if (!agent || !session.current(generation)) return;
         const state = session.state;
+        const softBefore = Boolean(state.pending?.softSlashCommand);
+        const deferPulse = !softBefore && shouldDeferWorkingPulse(session, agent);
         if (this.statusEvidence) {
-          // Status evidence: the tracker owns turn starts and ends from the backend's counters alone; the transcript
-          // echo bookkeeping (turn baseline, staleWorking, workingSeen) below is transcript-mode machinery.
-          state.tracker.observeStatusEvidence({ status: agent.agent_status, stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null });
-        } else {
+          // Status evidence: the tracker owns turn starts and ends from the backend's counters alone; while a
+          // soft-slash command is settling or a fresh status_ms working pulse is dwelling, hold turn updates.
+          if (!softBefore && !deferPulse) {
+            state.tracker.observeStatusEvidence({ status: agent.agent_status, stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null });
+          }
+        } else if (!deferPulse) {
           this.driveTranscriptStatus(agent, true);
         }
         session.approvals.observeStatus(agent.agent_status);
@@ -510,10 +522,13 @@ export class LiveSession {
         if (!session.current(generation) || state.outcome !== "active") return;
         const overlayChecked = await checkSoftSlashSettle(session, agent, generation);
         if (!session.current(generation) || state.outcome !== "active") return;
+        if (this.statusEvidence && softBefore && !state.pending?.softSlashCommand && state.tracker.isActive) {
+          state.tracker.observeStatusEvidence({ status: agent.agent_status, stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null });
+        }
         // Transcript-mode idle-settle safety valve: if the backend is idle/done after observed work (or completion_seq
         // advanced) and the transcript ended on a tool/GENERIC entry without a fresh lastTurnEndId, settle cleanly
         // after `transcriptIdleSettleMs` instead of spinning forever.
-        if (!this.statusEvidence) {
+        if (!this.statusEvidence && !state.pending?.softSlashCommand) {
           this.checkTranscriptIdleSettle(agent.completion_seq ?? null, generation);
         }
         // Deferred until after doReadTranscript so a lazy-ref Turn 1 that settles in the same tick as its transcript

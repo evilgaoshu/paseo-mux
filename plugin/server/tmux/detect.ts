@@ -103,6 +103,8 @@ export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean 
   );
 }
 const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cancel|interrupt))/i;
+const CODEX_WORKING_RE = /^•\s+\S.*\besc to interrupt\)/i;
+const CLAUDE_SPINNER_RE = /^[·✢✳✶✻✽]\s+[A-Z][A-Za-z0-9\s-]{1,40}…(?:\s*\(|$)/;
 
 export interface TmuxStatusClassification {
   status: AgentStatus;
@@ -111,6 +113,7 @@ export interface TmuxStatusClassification {
     | "selection_menu"
     | "esc_cancel_footer"
     | "braille_spinner"
+    | "working_indicator"
     | "screen_changed"
     | "idle_prompt"
     | "idle_default";
@@ -197,6 +200,12 @@ export function classifyTmuxScreenStatus(
   }
   if (kind === "pi" && hasPiWorkingBorder(bottomNonEmptyLines(clean, 20))) {
     return { status: "working", rule: "braille_spinner" };
+  }
+  if (
+    (kind === "codex" && bottom12Lines.some((line) => CODEX_WORKING_RE.test(line))) ||
+    (kind === "claude" && bottom12Lines.some((line) => CLAUDE_SPINNER_RE.test(line)))
+  ) {
+    return { status: "working", rule: "working_indicator" };
   }
   const looksIdle = bottom2.includes("? for shortcuts") || /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "");
   if (options.changedSinceLastSample) {

@@ -93,6 +93,10 @@ export interface SessionDeps {
   host?: HarnessHostContext;
   /** Tests: override idle settle delay for unknown slash commands before treating them as local (default 1500ms). */
   softSlashSettleMs?: number;
+  /** Tests: override pulse-coalescing delay for transient `working` status events (default 100ms). */
+  workingPulseSettleMs?: number;
+  /** Tests: override dwell time required for bare `working` to graduate an unknown soft-slash command (default 200ms). */
+  softSlashWorkingConfirmMs?: number;
   /** Tests: override timeout when waiting for a session-switching slash command to confirm ref change (default 2500ms). */
   sessionSwitchTimeoutMs?: number;
   /** Tests: override live local process identity reader (default `processInstanceId`). */
@@ -115,7 +119,7 @@ export interface PendingPrompt extends SubmittedPrompt {
   /** Transcript turn state observed when the prompt was reserved (guards `checkEarlyAbort`). */
   baselineTurnState?: TranscriptSnapshot["turnState"] | null;
   /** Set for unknown slash commands started as a normal send so they can settle silently as local if no turn starts. */
-  softSlashCommand?: { readonly commandLabel: string; readonly startedAtMs: number };
+  softSlashCommand?: { readonly commandLabel: string; readonly startedAtMs: number; workingSinceMs?: number };
 }
 
 /** An accepted prompt whose turn settled before its transcript user row was correlated. */

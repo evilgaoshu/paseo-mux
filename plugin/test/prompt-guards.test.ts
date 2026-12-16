@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { stripAnsi } from "../server/backend/shell-quote.js";
 import { parseInputBox } from "../server/harness/prompt-guard-parsers.js";
 import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";
 import {
@@ -1436,9 +1437,34 @@ describe("verifyPastedInput", () => {
     });
     expect(verifyPastedInput("claude", highlighted("/model", modelLabel), "/model")).toEqual({ ok: true });
 
-    // Source tags like `(project)` are labels too.
+    // Source tags like `(project)` and status labels like `(removed)` are labels too.
     const projectTag = "  ❯ /deploy (project)            Deploy the app";
     expect(verifyPastedInput("claude", highlighted("/project", projectTag), "/project")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    const removedTag = "  ❯ /agents (removed)            Manage subagents";
+    expect(verifyPastedInput("claude", highlighted("/removed", removedTag), "/removed")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+    expect(verifyPastedInput("claude", highlighted("/agents", removedTag), "/agents")).toEqual({ ok: true });
+  });
+
+  it("verifies real Antigravity slash fixtures identically after stripping ANSI (herdr-core plain-text parity)", () => {
+    const loadPlainAgy = (scenario: string): string =>
+      stripAnsi(fs.readFileSync(path.join(FIXTURES_DIR, "agy", `${scenario}.screen.txt`), "utf8"));
+
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-popup-ansi"), "/co")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-bare-ansi"), "/compact")).toEqual({ ok: true });
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-cmd-args-ansi"), "/compact keep summary")).toEqual({
+      ok: true,
+    });
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-cmd-args-popup-ansi"), "/model gemini")).toEqual({
       ok: false,
       reason: "completion_menu",
     });
