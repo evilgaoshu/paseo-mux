@@ -21,12 +21,75 @@ import { isPlainShellForeground } from "./shell.js";
 
 /** Default idle settle window for unknown slash commands before treating them as local. */
 export const DEFAULT_SOFT_SLASH_SETTLE_MS = 1_500;
+/** Default dwell time bare `working` must persist before graduating a soft-reserved unknown slash command. */
+export const DEFAULT_SOFT_SLASH_WORKING_CONFIRM_MS = 200;
+/** Default dwell time a fresh `status_changed_ms`-stamped idle->working pulse must persist before opening a terminal turn. */
+export const DEFAULT_WORKING_PULSE_SETTLE_MS = 100;
 /** Default timeout when polling for a session-switching slash command to confirm its new session ref. */
 export const DEFAULT_SESSION_SWITCH_TIMEOUT_MS = 2_500;
 const SESSION_SWITCH_POLL_MS = 100;
 
 const softSlashTimers = new WeakMap<MuxHarnessSession, NodeJS.Timeout>();
+const workingPulseStates = new WeakMap<
+  MuxHarnessSession,
+  { statusMs: number; seenAtMs: number; timer?: NodeJS.Timeout }
+>();
 const overlayCloseNoticeEmitted = new WeakSet<MuxHarnessSession>();
+
+/** Clear any pending working-pulse dwell timer/state for `session`. */
+export function clearWorkingPulseTimer(session: MuxHarnessSession): void {
+  const existing = workingPulseStates.get(session);
+  if (existing?.timer !== undefined) clearTimeout(existing.timer);
+  workingPulseStates.delete(session);
+}
+
+/**
+ * Guard passive idle->working detection against brief OSC 7501 `working -> idle` pulses (~7 ms on local/panel
+ * commands that bump `status_changed_ms` without running a turn). While `agent.status_changed_ms` is present and
+ * fresher than `workingPulseSettleMs`, defer opening a terminal-origin turn and re-reconcile after the dwell window.
+ */
+export function shouldDeferWorkingPulse(session: MuxHarnessSession, agent: AgentInfo): boolean {
+  const state = session.state;
+  if (
+    state.tracker.activeTurn !== null ||
+    state.staleWorking !== null ||
+    agent.agent_status !== "working" ||
+    typeof agent.status_changed_ms !== "number" ||
+    !Number.isFinite(agent.status_changed_ms)
+  ) {
+    clearWorkingPulseTimer(session);
+    return false;
+  }
+  const settleMs = Math.max(0, session.deps.workingPulseSettleMs ?? DEFAULT_WORKING_PULSE_SETTLE_MS);
+  if (settleMs === 0) {
+    clearWorkingPulseTimer(session);
+    return false;
+  }
+  const now = session.now();
+  let entry = workingPulseStates.get(session);
+  if (!entry || entry.statusMs !== agent.status_changed_ms) {
+    if (entry?.timer !== undefined) clearTimeout(entry.timer);
+    entry = { statusMs: agent.status_changed_ms, seenAtMs: now };
+    workingPulseStates.set(session, entry);
+  }
+  const dwellMs = Math.max(Math.max(0, now - agent.status_changed_ms), Math.max(0, now - entry.seenAtMs));
+  const remaining = settleMs - dwellMs;
+  if (remaining <= 0) {
+    clearWorkingPulseTimer(session);
+    return false;
+  }
+  if (entry.timer === undefined && !session.isAborted && state.outcome === "active") {
+    const timer = setTimeout(() => {
+      const current = workingPulseStates.get(session);
+      if (current) current.timer = undefined;
+      if (session.isAborted || session.state.outcome !== "active") return;
+      void session.live.reconcile();
+    }, remaining);
+    timer.unref?.();
+    entry.timer = timer;
+  }
+  return true;
+}
 
 export interface ClassifiedSlashInput {
   readonly effect: SlashCommandEffect;
@@ -177,29 +240,44 @@ export async function inspectOverlayAfterLocalCommand(
   session: MuxHarnessSession,
   agent: Pick<AgentInfo, "pane_id" | "terminal_id">,
   generation: number,
+  options?: { requirePanelMarkers?: boolean },
 ): Promise<void> {
   const observed = await inspectOverlayOnce(session, agent);
-  if (observed === null || !session.current(generation) || session.state.outcome !== "active") return;
+  if (!session.current(generation) || session.state.outcome !== "active") return;
+  if (options?.requirePanelMarkers) {
+    if (observed === "open") {
+      applyTerminalOverlayState(session, "open");
+    } else if (observed === "closed" && typeof session.adapter.detectTerminalPanelMarker === "function") {
+      applyTerminalOverlayState(session, "closed");
+    } else {
+      applyTerminalOverlayState(session, "unknown");
+    }
+    return;
+  }
+  if (observed === null) return;
   applyTerminalOverlayState(session, observed);
 }
 
 /**
- * Reconcile non-blocking terminal overlay state during `LiveSession.reconcile()`.
- * Skipped while `blocked` so approval dialogs are never mistaken for non-blocking panels.
- * Never transitions `"open"` to `"closed"` on an unreadable (`"unknown"`) screen.
+ * Reconcile non-blocking terminal overlay state during `LiveSession.reconcile()` / `resync()`.
+ * Runs only while `idle`/`done` so active turns (`working`), approvals (`blocked`), and `unknown`
+ * status screens are never mistaken for non-blocking panels.
+ * Never transitions `"open"` to `"closed"` on an unreadable (`"unknown"`) screen, and never lets
+ * passive reconcile silently clear `"unknown"` on an adapter without panel markers (`manualResync` does).
  */
 export async function reconcileTerminalOverlay(
   session: MuxHarnessSession,
   agent: AgentInfo,
   generation: number,
+  options?: { manualResync?: boolean },
 ): Promise<void> {
   const state = session.state;
-  if (
-    !session.adapter.inspectTerminalOverlay ||
-    session.isAborted ||
-    state.outcome !== "active" ||
-    agent.agent_status === "blocked"
-  ) {
+  if (session.isAborted || state.outcome !== "active") return;
+  if (agent.agent_status !== "idle" && agent.agent_status !== "done") return;
+  if (!session.adapter.inspectTerminalOverlay) {
+    if (options?.manualResync && state.terminalOverlay === "unknown") {
+      applyTerminalOverlayState(session, "closed");
+    }
     return;
   }
   const shouldCheck =
@@ -211,6 +289,13 @@ export async function reconcileTerminalOverlay(
   if (observed === "open") {
     applyTerminalOverlayState(session, "open");
   } else if (observed === "closed") {
+    if (
+      !options?.manualResync &&
+      state.terminalOverlay === "unknown" &&
+      typeof session.adapter.detectTerminalPanelMarker !== "function"
+    ) {
+      return;
+    }
     applyTerminalOverlayState(session, "closed");
   } else if (state.terminalOverlay !== "closed") {
     applyTerminalOverlayState(session, "unknown");
@@ -276,17 +361,33 @@ export async function checkSoftSlashSettle(
     ),
   );
   if (
-    agent.agent_status === "working" ||
     agent.agent_status === "blocked" ||
-    state.status === "working" ||
     state.status === "blocked" ||
     state.workingSeen ||
     hasNewUserRow
   ) {
     pending.softSlashCommand = undefined;
+    if (agent.agent_status === "blocked" || state.status === "blocked") {
+      state.workingSeen = true;
+    }
     clearSoftSlashTimer(session);
     return false;
   }
+  if (agent.agent_status === "working" || state.status === "working") {
+    const confirmMs = Math.max(0, session.deps.softSlashWorkingConfirmMs ?? DEFAULT_SOFT_SLASH_WORKING_CONFIRM_MS);
+    const now = session.now();
+    soft.workingSinceMs ??= now;
+    const remaining = confirmMs - (now - soft.workingSinceMs);
+    if (remaining > 0) {
+      armSoftSlashTimer(session, remaining);
+      return false;
+    }
+    pending.softSlashCommand = undefined;
+    state.workingSeen = true;
+    clearSoftSlashTimer(session);
+    return false;
+  }
+  soft.workingSinceMs = undefined;
   if (state.status !== "idle" && state.status !== "done") {
     clearSoftSlashTimer(session);
     return false;
@@ -303,7 +404,7 @@ export async function checkSoftSlashSettle(
   state.pending = null;
   state.workingSeen = false;
   emitLocalCommandRow(session, commandLabel);
-  await inspectOverlayAfterLocalCommand(session, agent, generation);
+  await inspectOverlayAfterLocalCommand(session, agent, generation, { requirePanelMarkers: true });
   return true;
 }
 
@@ -755,6 +856,8 @@ export async function closeTerminalOverlayOnStop(
   if (!session.current(generation) || state.outcome !== "active") return;
   if (observed !== null) {
     applyTerminalOverlayState(session, observed);
+  } else if (state.terminalOverlay === "unknown") {
+    applyTerminalOverlayState(session, "closed");
   } else {
     applyTerminalOverlayState(session, "unknown");
   }

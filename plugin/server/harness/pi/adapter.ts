@@ -7,6 +7,7 @@ import type { HarnessAdapter, PaneObservation, TerminalOverlayState } from "../t
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { awaitPiLaunchedInput } from "./launch-input.js";
 import { classifyPiSlashInput, listPiCommands } from "./commands.js";
+import { hasPiPanelMarker } from "./panel-markers.js";
 import { piCatalogCacheKey, piLaunchArgs, readPiCatalog } from "./models.js";
 import { findPiForks, type PiForkContext } from "./forks.js";
 import { defaultSocketBases, discoverPiSessionRef, inspectPiInput, probePiCompanion, procEnvironSocketBases } from "./input.js";
@@ -188,6 +189,7 @@ export const piAdapter: PiAdapter = {
   configure: configurePiPane,
   listCommands: listPiCommands,
   classifySlashInput: classifyPiSlashInput,
+  detectTerminalPanelMarker: hasPiPanelMarker,
   async inspectTerminalOverlay(target, ctx): Promise<TerminalOverlayState> {
     if (ctx.signal.aborted) return "unknown";
     const isRemote = [target.terminalId, target.paneId].some((id) => remoteHostOf(id) !== null);
@@ -207,6 +209,7 @@ export const piAdapter: PiAdapter = {
       if (ctx.signal.aborted) return "unknown";
       const parsed = PaneReadResultSchema.safeParse(raw);
       if (!parsed.success) return "unknown";
+      if (hasPiPanelMarker(parsed.data.read.text)) return "open";
       const screenState = detectPiScreenDraft(parsed.data.read.text);
       return screenState === "empty" || screenState === "draft" ? "closed" : "unknown";
     } catch {

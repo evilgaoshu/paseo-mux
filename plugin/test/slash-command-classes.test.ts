@@ -2,6 +2,7 @@ import type { ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getp
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
+import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
 import { submitPiPrompt } from "../server/harness/pi/input-routing.js";
 import type {
@@ -112,7 +113,8 @@ afterEach(() => {
 
 interface RigOptions {
   classifySlashInput?: HarnessAdapter["classifySlashInput"];
-  inspectTerminalOverlay?: () => Promise<TerminalOverlayState> | TerminalOverlayState;
+  inspectTerminalOverlay?: (() => Promise<TerminalOverlayState> | TerminalOverlayState) | null;
+  detectTerminalPanelMarker?: HarnessAdapter["detectTerminalPanelMarker"] | null;
   inspectInput?: HarnessAdapter["inspectInput"];
   listCommands?: readonly HarnessCommand[];
   submitPrompt?: HarnessAdapter["submitPrompt"];
@@ -121,10 +123,13 @@ interface RigOptions {
   submitInProcessReset?: HarnessAdapter["submitInProcessReset"];
   interruptPendingHookApprovals?: () => Promise<HookInterruptResult>;
   sessionRefTiming?: "immediate" | "lazy";
+  initialSessionRef?: AgentInfo["agent_session"];
   capabilities?: Partial<BackendCapabilities>;
   config?: FakeConfig;
   adapterInterrupt?: HarnessAdapter["interrupt"];
   softSlashSettleMs?: number;
+  softSlashWorkingConfirmMs?: number;
+  workingPulseSettleMs?: number;
   sessionSwitchTimeoutMs?: number;
   now?: () => number;
   readProcessInstanceId?: (pid: number) => Promise<string>;
@@ -156,7 +161,10 @@ async function setupRig(opts: RigOptions = {}) {
     "fake-session-1": defaultTranscript,
     ...opts.transcriptsBySessionId,
   };
-  let agent = makeAgent({ agent_status: "idle" });
+  let agent = makeAgent({
+    agent_status: "idle",
+    ...(opts.initialSessionRef !== undefined ? { agent_session: opts.initialSessionRef } : {}),
+  });
   let proc: { pid: number; name: string; argv?: string[] } = { pid: 100, name: "fake" };
   let procStartToken = "start-1";
   let overlayState: TerminalOverlayState = "closed";
@@ -164,6 +172,10 @@ async function setupRig(opts: RigOptions = {}) {
   const submissions: Array<{ text: string; delivery?: string; viaReset?: boolean; ref?: InputTarget["ref"] }> = [];
   const sentReqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const events: ProviderEvent[] = [];
+  const subListeners = new Set<(event: SubscriptionEventEnvelope) => void>();
+  const pushEvent = (event: SubscriptionEventEnvelope): void => {
+    for (const listener of subListeners) listener(event);
+  };
 
   const base = makeFakeAdapter(defaultTranscript, { config: opts.config });
   const adapter: HarnessAdapter = {
@@ -187,11 +199,18 @@ async function setupRig(opts: RigOptions = {}) {
     ...(opts.listCommands ? { listCommands: async () => opts.listCommands! } : {}),
     inspectInput: opts.inspectInput ?? (async ({ pid }) => ({ pid, instanceId: `${pid}@${procStartToken}` })),
     classifySlashInput: opts.classifySlashInput ?? defaultClassifier,
-    inspectTerminalOverlay: async () => {
-      overlayInspectCalls++;
-      if (opts.inspectTerminalOverlay) return opts.inspectTerminalOverlay();
-      return overlayState;
-    },
+    ...(opts.detectTerminalPanelMarker === null
+      ? {}
+      : { detectTerminalPanelMarker: opts.detectTerminalPanelMarker ?? (() => false) }),
+    ...(opts.inspectTerminalOverlay === null
+      ? {}
+      : {
+          inspectTerminalOverlay: async () => {
+            overlayInspectCalls++;
+            if (opts.inspectTerminalOverlay) return opts.inspectTerminalOverlay();
+            return overlayState;
+          },
+        }),
     openTranscript: (locator) => {
       const store = transcriptsById[locator.nativeSessionKey] ?? defaultTranscript;
       return makeFakeAdapter(store).openTranscript(locator);
@@ -224,6 +243,8 @@ async function setupRig(opts: RigOptions = {}) {
     adapter,
     capabilities: () => caps,
     ...(opts.softSlashSettleMs !== undefined ? { softSlashSettleMs: opts.softSlashSettleMs } : {}),
+    ...(opts.softSlashWorkingConfirmMs !== undefined ? { softSlashWorkingConfirmMs: opts.softSlashWorkingConfirmMs } : {}),
+    ...(opts.workingPulseSettleMs !== undefined ? { workingPulseSettleMs: opts.workingPulseSettleMs } : {}),
     ...(opts.sessionSwitchTimeoutMs !== undefined ? { sessionSwitchTimeoutMs: opts.sessionSwitchTimeoutMs } : {}),
     ...(opts.now ? { now: opts.now } : {}),
     readProcessInstanceId: opts.readProcessInstanceId ?? (async (pid) => `${pid}@${procStartToken}`),
@@ -243,7 +264,42 @@ async function setupRig(opts: RigOptions = {}) {
       }
       return { type: "ok" };
     }),
-    subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+    subscribe: async (_subs, subOpts) => {
+      const queue: SubscriptionEventEnvelope[] = [];
+      let wake: (() => void) | null = null;
+      let closed = Boolean(subOpts?.signal?.aborted);
+      const onEvent = (ev: SubscriptionEventEnvelope) => {
+        if (closed) return;
+        queue.push(ev);
+        wake?.();
+        wake = null;
+      };
+      subListeners.add(onEvent);
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        subListeners.delete(onEvent);
+        wake?.();
+        wake = null;
+      };
+      subOpts?.signal?.addEventListener("abort", close, { once: true });
+      return {
+        async *[Symbol.asyncIterator]() {
+          try {
+            while (!closed) {
+              while (queue.length > 0) {
+                yield queue.shift()!;
+              }
+              if (closed) break;
+              await new Promise<void>((resolve) => { wake = resolve; });
+            }
+          } finally {
+            close();
+          }
+        },
+        close,
+      };
+    },
     emit: (e) => events.push(e),
   });
   sessions.push(session);
@@ -259,6 +315,7 @@ async function setupRig(opts: RigOptions = {}) {
     events,
     submissions,
     sentReqs,
+    pushEvent,
     getOverlayInspectCalls: () => overlayInspectCalls,
     setOverlay: (next: TerminalOverlayState) => { overlayState = next; },
     setAgent: (patch: Partial<AgentInfo>) => { agent = { ...agent, ...patch }; },
@@ -468,9 +525,12 @@ describe("slash-command classes and terminal overlay", () => {
 
     // Case 2: Active turn with overlay open -> sends Esc WITHOUT calling interruptRequested() or ending the turn
     await rig.session.prompt(textPrompt("active-turn-1", "long task"));
+    // Open overlay while still idle (passive reconcile skips overlay inspection during working)
+    rig.setOverlay("open");
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("open");
     rig.setStatus("working");
     rig.transcript.append({ id: "u1", kind: "user", text: "long task" });
-    rig.setOverlay("open");
     await rig.session.live.reconcile();
     const activeTurnId = rig.session.state.tracker.activeTurn;
     expect(activeTurnId).toBeTruthy();
@@ -991,5 +1051,253 @@ describe("slash-command classes and terminal overlay", () => {
       { method: "agent.prompt", params: { target: "hc:pi-1", text: "/reload", expected_pid: 4242 } },
       { method: "agent.prompt", params: { target: "hc:pi-1", text: "/resume abc", expected_pid: 4242 } },
     ]);
+  });
+
+  it("Part 2: markerless adapter enters unknown on unknown slash settle, blocks sends, keeps unknown on passive reconcile, and clears via Sync status or Stop", async () => {
+    let fakeNow = 20_000;
+    const rig = await setupRig({
+      now: () => fakeNow,
+      softSlashSettleMs: 1_500,
+      detectTerminalPanelMarker: null,
+      listCommands: [{ name: "custom-skill", description: "Run custom skill", kind: "skill" }],
+    });
+
+    // Discovered custom commands remain classified as "turn" and are never blocked by markerless unknown logic.
+    await rig.session.prompt(textPrompt("skill-turn", "/custom-skill"));
+    expect(rig.session.state.pending?.softSlashCommand).toBeUndefined();
+    expect(rig.session.state.tracker.isActive).toBe(true);
+    rig.setStatus("working");
+    rig.transcript.append({ id: "u-skill", kind: "user", text: "/custom-skill" });
+    await rig.session.live.reconcile();
+    rig.transcript.append({ id: "a-skill", kind: "assistant", text: "skill done" });
+    rig.setStatus("idle");
+    await rig.session.live.reconcile();
+    expect(rig.session.state.tracker.activeTurn).toBeNull();
+
+    // Unknown slash command on markerless adapter: even when inspectTerminalOverlay returns "closed", enters "unknown".
+    rig.setOverlay("closed");
+    await rig.session.prompt(textPrompt("unk-markerless-1", "/mystery"));
+    fakeNow += 1_600;
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("unknown");
+
+    // Subsequent prompt is refused with the existing unknown-overlay message.
+    await rig.session.prompt(textPrompt("blocked-by-unknown", "hello"));
+    expect(promptResultsOf(rig.events, "blocked-by-unknown")[0]!.result).toEqual({
+      type: "failed",
+      error: {
+        message: "A panel may still be open in the terminal (the screen could not be read); check the terminal before sending.",
+        code: "not_written",
+      },
+    });
+
+    // Passive reconcile must NOT silently clear "unknown" on a markerless adapter.
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("unknown");
+
+    // Manual resync (Sync status) DOES clear "unknown" -> "closed".
+    await rig.session.live.resync();
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+
+    // Stop (Esc) also clears "unknown" -> "closed" (both with inspectTerminalOverlay and without).
+    await rig.session.prompt(textPrompt("unk-markerless-2", "/mystery2"));
+    fakeNow += 1_600;
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("unknown");
+    await rig.session.interrupt("stop-unknown-1");
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+
+    // Markerless adapter with NO inspectTerminalOverlay at all: enters "unknown", stays "unknown" passively, clears on resync and Stop.
+    const noInspectRig = await setupRig({
+      now: () => fakeNow,
+      softSlashSettleMs: 1_500,
+      detectTerminalPanelMarker: null,
+      inspectTerminalOverlay: null,
+    });
+    await noInspectRig.session.prompt(textPrompt("unk-no-inspect-1", "/mystery3"));
+    fakeNow += 1_600;
+    await noInspectRig.session.live.reconcile();
+    expect(noInspectRig.session.state.terminalOverlay).toBe("unknown");
+    await noInspectRig.session.live.reconcile();
+    expect(noInspectRig.session.state.terminalOverlay).toBe("unknown");
+    await noInspectRig.session.live.resync();
+    expect(noInspectRig.session.state.terminalOverlay).toBe("closed");
+
+    await noInspectRig.session.prompt(textPrompt("unk-no-inspect-2", "/mystery4"));
+    fakeNow += 1_600;
+    await noInspectRig.session.live.reconcile();
+    expect(noInspectRig.session.state.terminalOverlay).toBe("unknown");
+    await noInspectRig.session.interrupt("stop-unknown-no-inspect");
+    expect(noInspectRig.session.state.terminalOverlay).toBe("closed");
+  });
+
+  it("Part 3: passive reconcileTerminalOverlay skips overlay inspection while working and resumes once idle/done", async () => {
+    const rig = await setupRig({ capabilities: { requireRecognisedInputBox: true } });
+    expect(rig.getOverlayInspectCalls()).toBe(0);
+
+    // While working, even with requireRecognisedInputBox: true and overlay returning "open", zero inspections occur.
+    rig.setStatus("working");
+    rig.setOverlay("open");
+    await rig.session.live.reconcile();
+    expect(rig.getOverlayInspectCalls()).toBe(0);
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+
+    // Once idle, passive reconcile resumes checking and detects the open overlay.
+    rig.setStatus("idle");
+    await rig.session.live.reconcile();
+    expect(rig.getOverlayInspectCalls()).toBe(1);
+    expect(rig.session.state.terminalOverlay).toBe("open");
+
+    // Returning to done also allows overlay reconciliation to clear it.
+    rig.setStatus("done");
+    rig.setOverlay("closed");
+    await rig.session.live.reconcile();
+    expect(rig.getOverlayInspectCalls()).toBe(2);
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+  });
+
+  it("Part 4a: Claude OSC 7501 ~7ms working->idle pulse opens zero phantom turns, preserves soft-slash settle in transcript and lazy-ref status mode, and still graduates sustained working", async () => {
+    // 1. Idle session receiving subscription working + idle pulse at +7ms (observed.json status_ms_changed: true) emits zero turns;
+    //    a genuine terminal turn persisting >= workingPulseSettleMs still opens normally.
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const idleRig = await setupRig({ workingPulseSettleMs: 100 });
+    idleRig.setAgent({ agent_status: "working", status_changed_ms: 1_700_000_000_000 });
+    idleRig.pushEvent({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "hc:t1", agent_status: "working" },
+    });
+    await vi.advanceTimersByTimeAsync(7);
+    expect(turnsOf(idleRig.events)).toEqual([]);
+    idleRig.setAgent({ agent_status: "idle", status_changed_ms: 1_700_000_000_007 });
+    idleRig.pushEvent({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "hc:t1", agent_status: "idle" },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(turnsOf(idleRig.events)).toEqual([]);
+    expect(idleRig.session.state.tracker.activeTurn).toBeNull();
+
+    // Sustained terminal working (>= 100ms) opens a real terminal turn after the dwell window.
+    await vi.advanceTimersByTimeAsync(300);
+    const realStart = Date.now();
+    idleRig.setAgent({ agent_status: "working", status_changed_ms: realStart });
+    idleRig.pushEvent({
+      event: "pane.agent_status_changed",
+      data: { pane_id: "hc:t1", agent_status: "working" },
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(idleRig.session.state.tracker.activeTurn).toBeNull();
+    await vi.advanceTimersByTimeAsync(60);
+    expect(idleRig.session.state.tracker.activeTurn).not.toBeNull();
+    vi.useRealTimers();
+
+    // 2. Transcript mode: soft-slash /diff & /color with reconcile landing inside the +7ms working pulse then idle settles cleanly as local.
+    let fakeNow = 50_000;
+    const txRig = await setupRig({
+      now: () => fakeNow,
+      softSlashSettleMs: 1_500,
+      softSlashWorkingConfirmMs: 200,
+    });
+    for (const [id, cmd, overlayAfter] of [
+      ["pulse-diff", "/diff-panel", "open"],
+      ["pulse-color", "/color", "closed"],
+    ] as const) {
+      txRig.setOverlay("closed");
+      txRig.setAgent({ agent_status: "idle", status_changed_ms: fakeNow });
+      await txRig.session.prompt(textPrompt(id, cmd));
+      expect(txRig.session.state.pending?.softSlashCommand?.commandLabel).toBe(cmd);
+
+      // Reconcile lands right inside the ~7ms working pulse (status_ms_changed: true, transcript_turn: false).
+      fakeNow += 2;
+      txRig.setAgent({ agent_status: "working", status_changed_ms: fakeNow });
+      await txRig.session.live.reconcile();
+      expect(txRig.session.state.pending?.softSlashCommand?.commandLabel).toBe(cmd);
+      expect(txRig.session.state.workingSeen).toBe(false);
+
+      // 7ms later Claude returns to idle with new status_ms.
+      fakeNow += 7;
+      txRig.setAgent({ agent_status: "idle", status_changed_ms: fakeNow });
+      txRig.setOverlay(overlayAfter);
+      await txRig.session.live.reconcile();
+      expect(txRig.session.state.pending?.softSlashCommand?.commandLabel).toBe(cmd);
+
+      // After 1.5s settle window: settles silently as local (canceled, no error), never completed, no restored-prompt notice.
+      fakeNow += 1_600;
+      await txRig.session.live.reconcile();
+      expect(txRig.session.state.tracker.activeTurn).toBeNull();
+      expect(txRig.session.state.pending).toBeNull();
+      expect(turnsOf(txRig.events).at(-1)).toMatchObject({ state: "canceled" });
+      expect(turnsOf(txRig.events).at(-1)?.error).toBeUndefined();
+      expect(turnsOf(txRig.events).some((t) => t.state === "completed")).toBe(false);
+      expect(noticesOf(txRig.events, "restored-prompt")).toEqual([]);
+      expect(notificationRowsOf(txRig.events)).toContain(`Ran ${cmd} in the terminal`);
+      expect(txRig.session.state.terminalOverlay).toBe(overlayAfter);
+
+      // Clean up overlay before next iteration
+      if (overlayAfter === "open") {
+        txRig.setOverlay("closed");
+        await txRig.session.live.reconcile();
+      }
+    }
+
+    // 3. Lazy-ref status mode (Turn 1 before sessionRef resolves): +7ms pulse that even bumps completion_seq still settles as local.
+    let statusNow = 80_000;
+    const statusRig = await setupRig({
+      now: () => statusNow,
+      sessionRefTiming: "lazy",
+      initialSessionRef: null,
+      softSlashSettleMs: 1_500,
+      softSlashWorkingConfirmMs: 200,
+    });
+    expect(statusRig.session.state.tracker.evidenceMode).toBe("status");
+    statusRig.setAgent({ agent_status: "idle", state_change_seq: 1, completion_seq: 1, status_changed_ms: statusNow });
+    await statusRig.session.prompt(textPrompt("lazy-pulse", "/color"));
+    expect(statusRig.session.state.pending?.softSlashCommand?.commandLabel).toBe("/color");
+
+    statusNow += 2;
+    statusRig.setAgent({ agent_status: "working", state_change_seq: 2, completion_seq: 1, status_changed_ms: statusNow });
+    await statusRig.session.live.reconcile();
+    expect(statusRig.session.state.pending?.softSlashCommand?.commandLabel).toBe("/color");
+
+    // Returns to idle at +7ms with bumped completion_seq: must NOT falsely complete as a turn.
+    statusNow += 7;
+    statusRig.setAgent({ agent_status: "idle", state_change_seq: 3, completion_seq: 3, status_changed_ms: statusNow });
+    await statusRig.session.live.reconcile();
+    expect(statusRig.session.state.pending?.softSlashCommand?.commandLabel).toBe("/color");
+    expect(turnsOf(statusRig.events).some((t) => t.state === "completed")).toBe(false);
+
+    statusNow += 1_600;
+    await statusRig.session.live.reconcile();
+    expect(statusRig.session.state.tracker.activeTurn).toBeNull();
+    expect(turnsOf(statusRig.events).at(-1)).toMatchObject({ state: "canceled" });
+    expect(turnsOf(statusRig.events).some((t) => t.state === "completed")).toBe(false);
+    expect(notificationRowsOf(statusRig.events)).toContain("Ran /color in the terminal");
+
+    // 4. Sustained working >= 200ms (like /doctor) still graduates to a real turn in both transcript and status mode.
+    await txRig.session.prompt(textPrompt("real-doctor", "/doctor"));
+    expect(txRig.session.state.pending?.softSlashCommand?.commandLabel).toBe("/doctor");
+    fakeNow += 10;
+    txRig.setAgent({ agent_status: "working", status_changed_ms: fakeNow });
+    await txRig.session.live.reconcile();
+    expect(txRig.session.state.pending?.softSlashCommand?.commandLabel).toBe("/doctor");
+    fakeNow += 210;
+    await txRig.session.live.reconcile();
+    expect(txRig.session.state.pending?.softSlashCommand).toBeUndefined();
+    expect(txRig.session.state.workingSeen).toBe(true);
+    expect(txRig.session.state.tracker.isActive).toBe(true);
+
+    statusNow += 100;
+    statusRig.setAgent({ agent_status: "idle", state_change_seq: 3, completion_seq: 3, status_changed_ms: statusNow });
+    await statusRig.session.prompt(textPrompt("lazy-doctor", "/doctor"));
+    statusNow += 10;
+    statusRig.setAgent({ agent_status: "working", state_change_seq: 4, completion_seq: 3, status_changed_ms: statusNow });
+    await statusRig.session.live.reconcile();
+    expect(statusRig.session.state.pending?.softSlashCommand?.commandLabel).toBe("/doctor");
+    statusNow += 210;
+    await statusRig.session.live.reconcile();
+    expect(statusRig.session.state.pending?.softSlashCommand).toBeUndefined();
+    expect(statusRig.session.state.workingSeen).toBe(true);
+    expect(statusRig.session.state.tracker.isActive).toBe(true);
   });
 });

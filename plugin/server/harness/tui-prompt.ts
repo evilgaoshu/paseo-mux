@@ -34,8 +34,10 @@ export interface TuiPromptOptions {
   readonly harness: GuardedPromptHarnessId;
   readonly label: string;
   readonly nativeKind: string;
-  /** Settle delay between pasting text and re-reading the visible screen before Enter on ANSI-capable backends (default 120ms). */
+  /** Settle delay between pasting text and re-reading the visible screen before Enter on split-verify backends (default 120ms). */
   readonly defaultSettleMs?: number;
+  /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
+  readonly detectPanelMarker?: (screenText: string) => boolean;
 }
 
 async function readVisibleScreen(
@@ -220,31 +222,36 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
  *     `/command` prompts stay allowed.
  * (c) Pre-write occupant check (backends whose capabilities declare `ansiScreenRead` + `guardedWrite`,
- *     i.e. tmux and Rex, before either the split path or the `agent.prompt` fallback): re-verifies
+ *     i.e. tmux and Rex, before either the split path or the `agent.prompt` fallback — and on any
+ *     `guardedWrite !== "none"` backend before the slash-command split path): re-verifies
  *     `agent.get` (not blocked / `launch_pending` and still `nativeKind`) and live `pane.process_info`
  *     (foreground process group still `target.pid`), refusing without writing (`rejected`, or
  *     `written_not_submitted` when images were already pasted).
- * (d) Split paste -> verify -> guarded Enter (backends with `ansiScreenRead` + `guardedWrite` for
- *     non-steer prompts when the input box was recognised): writes text without Enter, settles, re-reads
- *     and verifies the input box holds the exact text (allowing only image attachment chips/paths as
- *     prefixes after image paste, and allowing a bare `/command` slash menu only when the uniquely
- *     highlighted row matches that exact command or its alias) with no other completion menu and no
- *     bash/shell mode active, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste
- *     screen hash and foreground PID (marking the prompt submitted on `ok`). When box chrome is recognised
- *     on an unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
+ * (d) Split paste -> verify -> guarded Enter (backends with `ansiScreenRead` + `guardedWrite`, AND
+ *     any `guardedWrite !== "none"` backend such as `herdr-core` for slash inputs starting with `/`,
+ *     for non-steer prompts when the input box was recognised): writes text without Enter, settles,
+ *     re-reads (`strip_ansi: true`) and verifies the input box holds the exact text (allowing only
+ *     image attachment chips/paths as prefixes after image paste, and allowing a bare `/command` slash
+ *     menu only when the uniquely highlighted row matches that exact command or its alias, refusing
+ *     Enter on prefix autocomplete substitution) with no other completion menu and no bash/shell mode
+ *     active, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste screen hash and
+ *     foreground PID (marking the prompt submitted on `ok`). When box chrome is recognised on an
+ *     unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
  *     and submitted while real drafts fail with `written_not_submitted`. Any post-paste, post-attachment
  *     fallback, or guarded-Enter refusal returns `written_not_submitted` without pressing Enter. Mid-turn
  *     `steer` (which runs while the screen is actively streaming) and prompts with an unrecognised box run
- *     (a), (b), and (c), then delegate to `agent.prompt`; non-ANSI backends such as `herdr-core`
- *     (`ansiScreenRead: false`, atomic `terminal.send`) run (a) and (b), then `agent.prompt` with
- *     `expected_pid`.
+ *     (a), (b), and (c) (when ANSI-capable), then delegate to `agent.prompt`; non-ANSI backends such as
+ *     `herdr-core` (`ansiScreenRead: false`, atomic `terminal.send`) keep (a) and (b), then `agent.prompt`
+ *     with `expected_pid` for non-slash prompts.
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,
-): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay"> {
+): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
 
   return {
+    ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
+
     async inspectTerminalOverlay(target, ctx): Promise<TerminalOverlayState> {
       if (ctx.signal.aborted) return "unknown";
       const screen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false, {
@@ -252,6 +259,7 @@ export function createTuiPromptSupport(
         adapter: options.harness,
       });
       if (screen === null || ctx.signal.aborted) return "unknown";
+      if (options.detectPanelMarker?.(screen)) return "open";
       const parsed = parseInputBox(options.harness, screen);
       if (parsed.kind === "unknown" && !parsed.boxRecognised) return "open";
       return "closed";
@@ -281,6 +289,18 @@ export function createTuiPromptSupport(
       });
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+      }
+      if (screen !== null && options.detectPanelMarker?.(screen)) {
+        log.warn("pre_send_guard_rejected", {
+          paneId: target.paneId,
+          adapter: options.harness,
+          phase: "check_input",
+          preParsedKind: "panel_marker",
+        });
+        return {
+          type: "rejected",
+          message: UNRECOGNISED_SCREEN_MESSAGE,
+        };
       }
       const parsed: ParsedInputBox = screen !== null ? parseInputBox(options.harness, screen) : { kind: "unknown" };
       if (caps?.requireRecognisedInputBox === true && parsed.kind === "unknown" && !parsed.boxRecognised) {
@@ -334,12 +354,15 @@ export function createTuiPromptSupport(
     async submitPrompt(target, text, ctx): Promise<PromptDelivery> {
       const caps = ctx.capabilities?.(target.paneId);
       const supportsSplitVerify = Boolean(caps?.ansiScreenRead && caps.guardedWrite !== "none");
+      const supportsSlashSplitVerify = Boolean(
+        caps && caps.guardedWrite !== "none" && text.trimStart().startsWith("/"),
+      );
       const isSteer = ctx.delivery === "steer";
       const hasAttachments = ctx.hasPastedAttachments === true;
       // Mid-turn `steer` runs while the TUI is actively streaming/animating spinners above the input box,
       // so full-screen-hash `pane.guarded_send_keys` causes false `screen_changed` refusals; route steer
       // through (a) + (b) + `agent.prompt({ allowWorking: true, expected_pid })` instead.
-      const usesSplitVerify = supportsSplitVerify && !isSteer;
+      const usesSplitVerify = (supportsSplitVerify || supportsSlashSplitVerify) && !isSteer;
 
       if (ctx.signal.aborted) {
         return hasAttachments
@@ -387,6 +410,19 @@ export function createTuiPromptSupport(
               message: formatWrittenNotSubmitted("unavailable", "delivery aborted", "images"),
             };
           }
+          if (preScreen !== null && options.detectPanelMarker?.(preScreen)) {
+            log.warn("pre_send_guard_rejected", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              phase: "pre_send_attachments",
+              preParsedKind: "panel_marker",
+              hasAttachments: true,
+            });
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unrecognised", undefined, "images"),
+            };
+          }
           const preParsed: ParsedInputBox =
             preScreen !== null
               ? parseInputBox(options.harness, preScreen, { allowUnstyledSingleLineDraft: true })
@@ -417,6 +453,19 @@ export function createTuiPromptSupport(
         });
         if (ctx.signal.aborted) {
           return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+        }
+        if (preScreen !== null && options.detectPanelMarker?.(preScreen)) {
+          log.warn("pre_send_guard_rejected", {
+            paneId: target.paneId,
+            adapter: options.harness,
+            phase: "pre_send",
+            preParsedKind: "panel_marker",
+            hasAttachments: false,
+          });
+          return {
+            type: "rejected",
+            message: UNRECOGNISED_SCREEN_MESSAGE,
+          };
         }
         const preParsed: ParsedInputBox =
           preScreen !== null ? parseInputBox(options.harness, preScreen) : { kind: "unknown" };
@@ -477,8 +526,9 @@ export function createTuiPromptSupport(
           (preParsed.kind === "empty" || (preParsed.kind === "unknown" && preParsed.boxRecognised === true));
       }
 
-      // (c) Pre-write occupant check on split-verify-capable backends (both split path and `agent.prompt` fallback for steer / unrecognised box).
-      if (supportsSplitVerify) {
+      // (c) Pre-write occupant check on ANSI split-verify backends (both split path and `agent.prompt` fallback
+      //     for steer / unrecognised box) and whenever the slash-command split path will run.
+      if (supportsSplitVerify || shouldRunSplitVerify) {
         if (ctx.signal.aborted) {
           return hasAttachments
             ? {

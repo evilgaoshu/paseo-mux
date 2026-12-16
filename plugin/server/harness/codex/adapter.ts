@@ -13,6 +13,7 @@ import { confirmCodexNewConversation } from "./reset-picker.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
 import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
+import { hasCodexPanelMarker } from "./panel-markers.js";
 import {
   codexSessionRoots,
   findCodexRolloutFile,
@@ -163,7 +164,12 @@ export const codexAdapter: CodexAdapter = {
   resolveTranscript: (ref, ctx) => resolveCodexTranscript(ref, ctx),
   openTranscript: (locator: CodexTranscriptLocator) => openCodexTranscript(locator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  ...createTuiPromptSupport({ harness: "codex", label: "Codex", nativeKind: "codex" }),
+  ...createTuiPromptSupport({
+    harness: "codex",
+    label: "Codex",
+    nativeKind: "codex",
+    detectPanelMarker: hasCodexPanelMarker,
+  }),
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,

@@ -701,6 +701,13 @@ export interface HarnessAdapter {
       capabilities?: (paneId?: string) => BackendCapabilities;
     },
   ): Promise<TerminalOverlayState>;
+  /**
+   * Optional: pure screen-text check for adapter-specific interactive panel/modal markers
+   * (footers, floating frames, split sidebars, pickers) that can coexist with a visible input box.
+   * Its presence also declares that this adapter can distinguish open panels from an idle composer
+   * when verifying unknown slash commands.
+   */
+  detectTerminalPanelMarker?(screenText: string): boolean;
   /** Optional: local quota cache path and safe passive reader owned by this harness. */
   readonly quotaCache?: QuotaCacheCapability;
   /** Optional: passive subscription quota windows (5h / weekly) surfaced inside Paseo's Context Window (`session.metrics`). */

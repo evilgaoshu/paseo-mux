@@ -11,6 +11,7 @@ import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../typ
 import { foldAgyTranscriptLines } from "./activity.js";
 import { classifyAgySlashInput, listAgyCommands } from "./commands.js";
 import { describeAgyInterruptStillWorking } from "./interrupt-hint.js";
+import { hasAgyPanelMarker } from "./panel-markers.js";
 import {
   agySessionRoots,
   agyTranscriptCandidates,
@@ -223,7 +224,12 @@ export const agyAdapter: AgyAdapter = {
   },
   openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  ...createTuiPromptSupport({ harness: "agy", label: "Antigravity", nativeKind: "agy" }),
+  ...createTuiPromptSupport({
+    harness: "agy",
+    label: "Antigravity",
+    nativeKind: "agy",
+    detectPanelMarker: hasAgyPanelMarker,
+  }),
   interruptKeys: ["esc"],
   describeInterruptStillWorking: describeAgyInterruptStillWorking,
   promptWhileWorking: "reject",

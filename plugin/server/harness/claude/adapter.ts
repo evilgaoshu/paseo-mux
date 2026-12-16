@@ -19,6 +19,7 @@ import type {
 } from "../types.js";
 import { foldClaudeTranscriptLines } from "./activity.js";
 import { classifyClaudeSlashInput, listClaudeCommands, type ClaudeCommand } from "./commands.js";
+import { hasClaudePanelMarker } from "./panel-markers.js";
 import { lstat } from "node:fs/promises";
 import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
 import {
@@ -364,7 +365,12 @@ export const claudeAdapter: ClaudeAdapter = {
   },
   openTranscript: (locator) => openClaudeTranscript(locator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  ...createTuiPromptSupport({ harness: "claude", label: "Claude Code", nativeKind: "claude" }),
+  ...createTuiPromptSupport({
+    harness: "claude",
+    label: "Claude Code",
+    nativeKind: "claude",
+    detectPanelMarker: hasClaudePanelMarker,
+  }),
   unwrapRecordedPrompt: unwrapClaudePrompt,
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",

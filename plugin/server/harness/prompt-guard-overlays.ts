@@ -25,7 +25,7 @@ const HIGHLIGHTED_SLASH_ROW_RE =
 const SLASH_ALIAS_TOKEN_SRC = String.raw`\/?[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*`;
 const SLASH_ALIAS_LIST_RE = new RegExp(String.raw`^\s*${SLASH_ALIAS_TOKEN_SRC}(?:\s*,\s*${SLASH_ALIAS_TOKEN_SRC})*\s*$`);
 /** Source/status tags Claude Code and others render in parentheses next to a command name; never aliases. */
-const SLASH_LABEL_WORDS = new Set(["user", "project", "local", "mcp", "plugin", "builtin", "beta", "experimental", "deprecated"]);
+const SLASH_LABEL_WORDS = new Set(["user", "project", "local", "mcp", "plugin", "builtin", "beta", "experimental", "deprecated", "removed"]);
 
 /** Real Claude Code `@file` completion row rendered above the input box (`    + path/to/file.ts`). */
 const CLAUDE_FILE_PLUS_ROW_RE = /^\s*(?:[❯›>▶]\s+)?\+\s+(\S.*)$/;

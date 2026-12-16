@@ -1,17 +1,20 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCompositeBackend } from "../server/backend/composite.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
+import { stripAnsi } from "../server/backend/shell-quote.js";
 import { BackendError } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { createTuiPromptSupport } from "../server/harness/tui-prompt.js";
 import type { HarnessAdapter, PromptDelivery, PromptDeliveryContext } from "../server/harness/types.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient } from "../server/rex/client.js";
@@ -2986,5 +2989,333 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
     } finally {
       session.close();
     }
+  });
+});
+
+describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectPanelMarker", () => {
+  const TUI_FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
+  const HC_PLAIN_CAPS: BackendCapabilities = {
+    ...HC_CAPABILITIES,
+    requireRecognisedInputBox: true,
+  };
+  const NO_GUARDED_WRITE_CAPS: BackendCapabilities = {
+    ...HC_PLAIN_CAPS,
+    guardedWrite: "none",
+  };
+  const ADAPTER_BY_KIND = {
+    claude: claudeAdapter,
+    codex: codexAdapter,
+    agy: agyAdapter,
+  } as const;
+
+  async function loadPlainFixture(agent: keyof typeof ADAPTER_BY_KIND, scenario: string): Promise<string> {
+    const raw = await fs.readFile(path.join(TUI_FIXTURES_DIR, agent, `${scenario}.screen.txt`), "utf8");
+    return stripAnsi(raw);
+  }
+
+  it.each([
+    {
+      harness: "agy" as const,
+      preScenario: "idle-ansi",
+      postScenario: "slash-popup-ansi",
+      text: "/co",
+      label: "agy /co highlighting /config",
+    },
+    {
+      harness: "claude" as const,
+      preScenario: "input-placeholder",
+      postScenario: "input-slash-filtered",
+      text: "/eff",
+      label: "claude /eff highlighting /effort",
+    },
+    {
+      harness: "codex" as const,
+      preScenario: "input-placeholder",
+      postScenario: "input-slash-filtered",
+      text: "/mo",
+      label: "codex /mo highlighting /model",
+    },
+  ])(
+    "refuses Enter (written_not_submitted) on herdr-core plain-text screens when highlighted slash completion != typed command: $label",
+    async ({ harness, preScenario, postScenario, text }) => {
+      const preScreen = await loadPlainFixture(harness, preScenario);
+      const postScreen = await loadPlainFixture(harness, postScenario);
+      const paneId = `hc:${harness}-1`;
+      let readCount = 0;
+      const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+
+      const result = await ADAPTER_BY_KIND[harness].submitPrompt(
+        makeTarget({ paneId, terminalId: paneId, agentKind: harness, pid: 5151 }),
+        text,
+        {
+          signal: new AbortController().signal,
+          capabilities: () => HC_PLAIN_CAPS,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method, params) => {
+            calls.push({ method, params });
+            if (method === "agent.get") {
+              return { type: "agent_info", agent: makeAgent({ pane_id: paneId, terminal_id: paneId, agent: harness }) };
+            }
+            if (method === "pane.process_info") {
+              return {
+                type: "pane_process_info",
+                process_info: {
+                  pane_id: paneId,
+                  foreground_process_group_id: 5151,
+                  tty: "/dev/pts/1",
+                  foreground_processes: [{ pid: 5151, name: harness }],
+                },
+              };
+            }
+            if (method === "pane.read") {
+              readCount += 1;
+              return { type: "pane_read", read: { pane_id: paneId, text: readCount === 1 ? preScreen : postScreen } };
+            }
+            if (method === "pane.send_text") return { type: "ok" };
+            throw new Error(`Enter must not be sent on non-exact slash completion: ${method}`);
+          }),
+        },
+      );
+
+      expect(result).toEqual({
+        type: "written_not_submitted",
+        message:
+          "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
+      });
+      expect(calls.map((c) => c.method)).toEqual([
+        "pane.read",
+        "agent.get",
+        "pane.process_info",
+        "pane.send_text",
+        "pane.read",
+      ]);
+      expect(calls.some((c) => c.method === "pane.guarded_send_keys" || c.method === "agent.prompt")).toBe(false);
+    },
+  );
+
+  it.each([
+    {
+      harness: "agy" as const,
+      preScenario: "idle-ansi",
+      postScenario: "slash-bare-ansi",
+      text: "/compact",
+      label: "agy /compact highlighting /compact",
+    },
+    {
+      harness: "codex" as const,
+      preScenario: "idle",
+      postScenario: "new-worktree-picker-keep.01-after-type-new",
+      text: "/new",
+      label: "codex /new highlighting /new",
+    },
+  ])(
+    "submits guarded Enter on herdr-core plain-text screens when highlighted slash completion matches exactly: $label",
+    async ({ harness, preScenario, postScenario, text }) => {
+      const preScreen = await loadPlainFixture(harness, preScenario);
+      const postScreen = await loadPlainFixture(harness, postScenario);
+      const paneId = `hc:${harness}-2`;
+      let readCount = 0;
+      const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+
+      const result = await ADAPTER_BY_KIND[harness].submitPrompt(
+        makeTarget({ paneId, terminalId: paneId, agentKind: harness, pid: 5252 }),
+        text,
+        {
+          signal: new AbortController().signal,
+          capabilities: () => HC_PLAIN_CAPS,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method, params) => {
+            calls.push({ method, params });
+            if (method === "agent.get") {
+              return { type: "agent_info", agent: makeAgent({ pane_id: paneId, terminal_id: paneId, agent: harness }) };
+            }
+            if (method === "pane.process_info") {
+              return {
+                type: "pane_process_info",
+                process_info: {
+                  pane_id: paneId,
+                  foreground_process_group_id: 5252,
+                  tty: "/dev/pts/1",
+                  foreground_processes: [{ pid: 5252, name: harness }],
+                },
+              };
+            }
+            if (method === "pane.read") {
+              readCount += 1;
+              return { type: "pane_read", read: { pane_id: paneId, text: readCount === 1 ? preScreen : postScreen } };
+            }
+            if (method === "pane.send_text") return { type: "ok" };
+            if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+            throw new Error(`unexpected call: ${method}`);
+          }),
+        },
+      );
+
+      expect(result).toEqual({ type: "accepted" });
+      expect(calls).toEqual([
+        { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: false } },
+        { method: "agent.get", params: { target: paneId } },
+        { method: "pane.process_info", params: { pane_id: paneId } },
+        { method: "pane.send_text", params: { pane_id: paneId, text, bracketed: false, expected_pid: 5252 } },
+        { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: true } },
+        {
+          method: "pane.guarded_send_keys",
+          params: {
+            pane_id: paneId,
+            keys: ["enter"],
+            expected_screen_hash: hashGuardedScreen(postScreen),
+            expected_pid: 5252,
+            screen: { source: "visible", strip_ansi: true },
+            mark_prompt_submitted: true,
+          },
+        },
+      ]);
+    },
+  );
+
+  it("keeps agent.prompt for non-slash prompts on herdr-core and for slash commands when guardedWrite is none", async () => {
+    const agyIdle = await loadPlainFixture("agy", "idle-ansi");
+
+    // 1. Non-slash prompt on herdr-core (ansiScreenRead: false) still uses agent.prompt.
+    const nonSlashCalls: string[] = [];
+    const nonSlashRes = await agyAdapter.submitPrompt(
+      makeTarget({ paneId: "hc:agy-3", terminalId: "hc:agy-3", agentKind: "agy", pid: 5353 }),
+      "summarize the diff",
+      {
+        signal: new AbortController().signal,
+        capabilities: () => HC_PLAIN_CAPS,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          nonSlashCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:agy-3", text: agyIdle } };
+          if (method === "agent.prompt") {
+            return {
+              type: "agent_prompted",
+              agent: makeAgent({
+                pane_id: "hc:agy-3",
+                terminal_id: "hc:agy-3",
+                agent: "agy",
+                agent_session: {
+                  source: "herdr:agy",
+                  agent: "agy",
+                  kind: "id",
+                  value: "12345678-1234-1234-1234-1234567890ab",
+                },
+              }),
+            };
+          }
+          throw new Error(`unexpected non-slash hc call: ${method}`);
+        }),
+      },
+    );
+    expect(nonSlashRes).toEqual({ type: "accepted" });
+    expect(nonSlashCalls).toEqual(["pane.read", "agent.prompt"]);
+
+    // 2. Slash command when guardedWrite === "none" falls back to agent.prompt.
+    const noGuardCalls: string[] = [];
+    const noGuardRes = await agyAdapter.submitPrompt(
+      makeTarget({ paneId: "hc:agy-4", terminalId: "hc:agy-4", agentKind: "agy", pid: 5454 }),
+      "/compact",
+      {
+        signal: new AbortController().signal,
+        capabilities: () => NO_GUARDED_WRITE_CAPS,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method) => {
+          noGuardCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:agy-4", text: agyIdle } };
+          if (method === "agent.prompt") {
+            return {
+              type: "agent_prompted",
+              agent: makeAgent({
+                pane_id: "hc:agy-4",
+                terminal_id: "hc:agy-4",
+                agent: "agy",
+                agent_session: {
+                  source: "herdr:agy",
+                  agent: "agy",
+                  kind: "id",
+                  value: "12345678-1234-1234-1234-1234567890ab",
+                },
+              }),
+            };
+          }
+          throw new Error(`unexpected guardedWrite=none call: ${method}`);
+        }),
+      },
+    );
+    expect(noGuardRes).toEqual({ type: "accepted" });
+    expect(noGuardCalls).toEqual(["pane.read", "agent.prompt"]);
+  });
+
+  it("refuses checkPromptInput and submitPrompt with zero writes (and flags inspectTerminalOverlay open) when detectPanelMarker matches", async () => {
+    const panelScreen = `${CLAUDE_EMPTY_SCREEN}\n  PANEL_OPEN_MARKER`;
+    const support = createTuiPromptSupport({
+      harness: "claude",
+      label: "Claude Code",
+      nativeKind: "claude",
+      detectPanelMarker: (screen) => screen.includes("PANEL_OPEN_MARKER"),
+    });
+    const target = makeTarget({ paneId: "tmux:%8", terminalId: "tmux:%8", agentKind: "claude", pid: 6161 });
+    const expectedMsg = "A panel or dialog is open in the terminal; close it there, then send again.";
+
+    expect(support.detectTerminalPanelMarker?.(panelScreen)).toBe(true);
+    expect(support.detectTerminalPanelMarker?.(CLAUDE_EMPTY_SCREEN)).toBe(false);
+
+    const makePanelRequest = (calls: string[]) =>
+      mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%8", text: panelScreen } };
+        throw new Error(`must not write when panel marker matches: ${method}`);
+      });
+
+    // inspectTerminalOverlay returns "open" even though the composer box is recognised as empty.
+    const overlayCalls: string[] = [];
+    expect(
+      await support.inspectTerminalOverlay!(
+        { paneId: "tmux:%8", terminalId: "tmux:%8" },
+        { request: makePanelRequest(overlayCalls), signal: new AbortController().signal, capabilities: tmuxCaps },
+      ),
+    ).toBe("open");
+    expect(overlayCalls).toEqual(["pane.read"]);
+
+    // checkPromptInput refuses with zero writes.
+    const checkCalls: string[] = [];
+    expect(
+      await support.checkPromptInput!(target, "hello", {
+        request: makePanelRequest(checkCalls),
+        signal: new AbortController().signal,
+        capabilities: tmuxCaps,
+      }),
+    ).toEqual({ type: "rejected", message: expectedMsg });
+    expect(checkCalls).toEqual(["pane.read"]);
+
+    // submitPrompt (!hasAttachments) refuses with zero writes on both tmux and herdr-core.
+    for (const caps of [TMUX_CAPABILITIES, HC_PLAIN_CAPS]) {
+      const submitCalls: string[] = [];
+      expect(
+        await support.submitPrompt(target, "hello", {
+          request: makePanelRequest(submitCalls),
+          signal: new AbortController().signal,
+          capabilities: () => caps,
+        }),
+      ).toEqual({ type: "rejected", message: expectedMsg });
+      expect(submitCalls).toEqual(["pane.read"]);
+    }
+
+    // submitPrompt (hasAttachments) returns written_not_submitted with zero writes.
+    const attachCalls: string[] = [];
+    expect(
+      await support.submitPrompt(target, "describe image", {
+        request: makePanelRequest(attachCalls),
+        signal: new AbortController().signal,
+        capabilities: tmuxCaps,
+        hasPastedAttachments: true,
+      }),
+    ).toEqual({
+      type: "written_not_submitted",
+      message:
+        "Attached images are sitting in the terminal input, unsent — Paseo could not verify the input box after pasting. Submit or clear them in the terminal.",
+    });
+    expect(attachCalls).toEqual(["pane.read"]);
   });
 });

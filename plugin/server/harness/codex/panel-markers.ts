@@ -1,0 +1,30 @@
+import { createPanelMarkerDetector } from "../kit/panel-markers.js";
+
+/** Composer horizontal rule terminated by a right-hand split sidebar divider (`───────────│`, e.g. `/diff`, `/btw`, `/side`). */
+const CODEX_SPLIT_SIDEBAR_RULE_RE = /^\s*[─━═]{20,}│/;
+
+/** Panel footer containing `esc close` (e.g. `/diff`, `/status`, `/hooks`), strictly excluding `@` mention popups (`enter/tab insert`). */
+const CODEX_ESC_CLOSE_FOOTER_RE = /(?:^|│|\s·)\s*esc\s+close(?:\s*·|\s*$)/i;
+const CODEX_MENTION_POPUP_HINT_RE = /\benter\/tab\s+insert\b/i;
+
+/**
+ * Panel action + `· esc back|cancel|exit|close` footer (e.g. `/new` worktree picker, `/btw`, `/agents`,
+ * `/usage`, `/experimental`, `/resume`, `/rename`, `/statusline`, `/title`, `/worktree`).
+ * Excludes approval (`Press enter to confirm or esc to cancel`) and trust prompt (`enter continue · esc back`).
+ */
+const CODEX_PANEL_ACTION_ESC_FOOTER_RE =
+  /(?:^|│)\s*(?:enter\s+(?:select|open|retry|submit|resume|details)|space\s+toggle|\?\s*help)[^\n]*·\s*esc\s+(?:back|cancel|exit|close)(?:\s*·|\s*$)/i;
+
+/** Tabbed Session status panel footer (`←/→ tabs · ...`, e.g. `/status`). */
+const CODEX_TABBED_STATUS_FOOTER_RE = /^\s*←\/→\s+tabs\s*·/i;
+
+/**
+ * Detect interactive Codex TUI panels, pickers, and split sidebars from real screen chrome and footers,
+ * including right-hand sidebars drawn beside an intact composer (such as `/diff` and `/btw`).
+ */
+export const hasCodexPanelMarker: (screenText: string) => boolean = createPanelMarkerDetector([
+  (line) => CODEX_SPLIT_SIDEBAR_RULE_RE.test(line),
+  (line) => !CODEX_MENTION_POPUP_HINT_RE.test(line) && CODEX_ESC_CLOSE_FOOTER_RE.test(line),
+  (line) => CODEX_PANEL_ACTION_ESC_FOOTER_RE.test(line),
+  (line) => CODEX_TABBED_STATUS_FOOTER_RE.test(line),
+]);
