@@ -75,6 +75,10 @@ async function readVisibleScreen(
   }
 }
 
+function isSlashInput(text: string): boolean {
+  return text.trimStart().startsWith("/");
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -213,11 +217,14 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     attributes preserved (`strip_ansi: false`, e.g. `tmux capture-pane -p -e` / `rex capture --format=vt`,
  *     tracking SGR state across lines) so dim placeholder suggestions are distinguished from real user
  *     drafts; refuses with `rejected` when a leftover draft, bash/shell mode, or open completion menu is
- *     visible. `herdr-core` `terminal.read` returns plain text without ANSI attributes, so unstyled
- *     single-line text yields `unknown` with `boxRecognised: true` (never blocking blindly on dynamic
- *     placeholders; multi-line drafts, bash mode, and open menus are still rejected). On backends
- *     declaring `requireRecognisedInputBox`, bare `unknown` (no input-box chrome or failed screen read)
- *     also refuses with `rejected` instead of typing into an open TUI panel or dialog.
+ *     visible. `herdr-core` `terminal.read` returns plain text without ANSI attributes, so for plain
+ *     prompts unstyled single-line text yields `unknown` with `boxRecognised: true` (never blocking blindly
+ *     on dynamic placeholders; multi-line drafts, bash mode, and open menus are still rejected). For slash
+ *     inputs (`/...`) on backends without `ansiScreenRead`, unrecognised single-line text that is not a
+ *     known static placeholder is treated as a draft and refused with zero writes so slash commands are
+ *     never pasted onto a terminal draft. On backends declaring `requireRecognisedInputBox`, bare `unknown`
+ *     (no input-box chrome or failed screen read) also refuses with `rejected` instead of typing into an
+ *     open TUI panel or dialog.
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
  *     or starting with `!` (for adapters that treat them specially) before writing a single byte;
  *     `/command` prompts stay allowed.
@@ -303,7 +310,10 @@ export function createTuiPromptSupport(
           reason: "terminal_panel_open",
         };
       }
-      const parsed: ParsedInputBox = screen !== null ? parseInputBox(options.harness, screen) : { kind: "unknown" };
+      const parseOptions =
+        caps?.ansiScreenRead === false && isSlashInput(text) ? { allowUnstyledSingleLineDraft: true } : undefined;
+      const parsed: ParsedInputBox =
+        screen !== null ? parseInputBox(options.harness, screen, parseOptions) : { kind: "unknown" };
       if (caps?.requireRecognisedInputBox === true && parsed.kind === "unknown" && !parsed.boxRecognised) {
         log.warn("pre_send_guard_rejected", {
           paneId: target.paneId,
@@ -355,10 +365,9 @@ export function createTuiPromptSupport(
 
     async submitPrompt(target, text, ctx): Promise<PromptDelivery> {
       const caps = ctx.capabilities?.(target.paneId);
+      const slashInput = isSlashInput(text);
       const supportsSplitVerify = Boolean(caps?.ansiScreenRead && caps.guardedWrite !== "none");
-      const supportsSlashSplitVerify = Boolean(
-        caps && caps.guardedWrite !== "none" && text.trimStart().startsWith("/"),
-      );
+      const supportsSlashSplitVerify = Boolean(caps && caps.guardedWrite !== "none" && slashInput);
       const isSteer = ctx.delivery === "steer";
       const hasAttachments = ctx.hasPastedAttachments === true;
       // Mid-turn `steer` runs while the TUI is actively streaming/animating spinners above the input box,
@@ -471,8 +480,10 @@ export function createTuiPromptSupport(
             reason: "terminal_panel_open",
           };
         }
+        const preParseOptions =
+          caps?.ansiScreenRead === false && slashInput ? { allowUnstyledSingleLineDraft: true } : undefined;
         const preParsed: ParsedInputBox =
-          preScreen !== null ? parseInputBox(options.harness, preScreen) : { kind: "unknown" };
+          preScreen !== null ? parseInputBox(options.harness, preScreen, preParseOptions) : { kind: "unknown" };
         if (caps?.requireRecognisedInputBox === true && preParsed.kind === "unknown" && !preParsed.boxRecognised) {
           log.warn("pre_send_guard_rejected", {
             paneId: target.paneId,
