@@ -1468,11 +1468,143 @@ describe("verifyPastedInput", () => {
       ok: false,
       reason: "completion_menu",
     });
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-cmd-args-exact-ansi"), "/model gemini-4-neon-high")).toEqual({
+      ok: true,
+    });
+    expect(verifyPastedInput("agy", loadPlainAgy("slash-cmd-args-ambiguous-ansi"), "/model gemini-4-carbon")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
     expect(verifyPastedInput("agy", loadPlainAgy("slash-no-matches-ansi"), "/zzqnotacommand")).toEqual({
       ok: true,
     });
     expect(verifyPastedInput("agy", loadPlainAgy("slash-cmd-args-no-matches-ansi"), "/model zzqnotamodel")).toEqual({
       ok: true,
+    });
+  });
+
+  it("allows Enter for `/cmd <arg>` ONLY when a uniquely highlighted candidate arg token matches verbatim", () => {
+    // Single-column exact argument match (case-insensitive against candidate label) -> allowed.
+    const singleColExact = claudeRuled(
+      ["> /effort high"],
+      ["> high", "  low", "  ↑/↓ Navigate · enter Select · tab Complete", "  auto · Gemini 4 Neon · high"],
+    );
+    expect(verifyPastedInput("agy", singleColExact, "/effort high")).toEqual({ ok: true });
+    const singleColCaseInsensitive = claudeRuled(
+      ["> /effort HIGH"],
+      ["> high", "  low", "  ↑/↓ Navigate · enter Select · tab Complete", "  auto · Gemini 4 Neon · high"],
+    );
+    expect(verifyPastedInput("agy", singleColCaseInsensitive, "/effort HIGH")).toEqual({ ok: true });
+    expect(verifyPastedInput("agy", singleColExact, "/effort hi")).toEqual({ ok: false, reason: "completion_menu" });
+
+    // Two-column `arg   multi-word description` -> matches `arg`, never description words.
+    const twoColDesc = claudeRuled(
+      ["> /effort high"],
+      [
+        "> high   Deeper reasoning for complex problems",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "  auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", twoColDesc, "/effort high")).toEqual({ ok: true });
+
+    // Two-column `arg   SingleWordLabel` -> matches `arg`, never a generic single-word status/label column.
+    const twoColStatusWord = claudeRuled(
+      ["> /model default"],
+      ["> sonnet   Default", "  ↑/↓ Navigate · enter Select · tab Complete", "  auto · Gemini 4 Neon · high"],
+    );
+    expect(verifyPastedInput("agy", twoColStatusWord, "/model default")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+    // Multi-word display label + plain alpha status word in col 2 (`Default`) MUST also fail closed.
+    const multiWordLabelStatusCol = claudeRuled(
+      ["> /model default"],
+      [
+        "> Gemini 4 Neon (High)  Default",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "  auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", multiWordLabelStatusCol, "/model default")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+    expect(
+      verifyPastedInput(
+        "agy",
+        claudeRuled(
+          ["> /model sonnet"],
+          ["> sonnet   Default", "  ↑/↓ Navigate · enter Select · tab Complete", "  auto · Gemini 4 Neon · high"],
+        ),
+        "/model sonnet",
+      ),
+    ).toEqual({ ok: true });
+
+    // Truncated arg ID (`…` or `...`) -> fail closed.
+    const truncatedArg = claudeRuled(
+      ["> /model gemini-4-neon-hi…"],
+      [
+        "> Gemini 4 Neon (High)  gemini-4-neon-hi…",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "  auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", truncatedArg, "/model gemini-4-neon-hi…")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // Multiple highlighted cursor rows -> ambiguous -> fail closed (including when a second cursor row contains `·`).
+    const multiCursor = claudeRuled(
+      ["> /model gemini-4-neon-high"],
+      [
+        "> Gemini 4 Neon (High)   gemini-4-neon-high",
+        "> Gemini 4 Carbon (Low)  gemini-4-carbon-low",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "  auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", multiCursor, "/model gemini-4-neon-high")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+    const multiCursorWithMiddleDot = claudeRuled(
+      ["> /model gemini-4-neon-high"],
+      [
+        "> Gemini 4 Neon (High)       gemini-4-neon-high",
+        "> Gemini 4 Carbon · medium   gemini-4-carbon-medium",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "  auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", multiCursorWithMiddleDot, "/model gemini-4-neon-high")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // Highlighted slash command row (`> /model   ...`) must NEVER match as an argument token.
+    const cmdRowNotArg = claudeRuled(
+      ["> /model foo"],
+      ["> /model   foo", "  ↑/↓ Navigate · enter Select · tab Complete", "  auto · Gemini 4 Neon · high"],
+    );
+    expect(verifyPastedInput("agy", cmdRowNotArg, "/model foo")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // Multi-word arguments with an open popup still refuse (`completion_menu`).
+    const multiWordArg = claudeRuled(
+      ["> /model gemini-4-neon-high extra"],
+      [
+        "> Gemini 4 Neon (High)  gemini-4-neon-high",
+        "  ↑/↓ Navigate · enter Select · tab Complete",
+        "  auto · Gemini 4 Neon · high",
+      ],
+    );
+    expect(verifyPastedInput("agy", multiWordArg, "/model gemini-4-neon-high extra")).toEqual({
+      ok: false,
+      reason: "completion_menu",
     });
   });
 
@@ -1485,17 +1617,17 @@ describe("verifyPastedInput", () => {
     expect(verifyPastedInput("agy", aboveNoMatches, "/zzqnotacommand")).toEqual({ ok: true });
     expect(verifyPastedInput("agy", aboveNoMatches, "/other")).toEqual({ ok: false, reason: "mismatch" });
 
-    // A popup with a candidate row alongside `No matches` or without `No matches` MUST stay `completion_menu`.
-    const singleModelCandidate = claudeRuled(
-      ["> /model gemini-4-neon-high"],
+    // A popup with a non-matching candidate row MUST stay `completion_menu`.
+    const nonMatchingModelCandidate = claudeRuled(
+      ["> /model gemini-4-carbon"],
       [
-        "> Gemini 4 Neon (High)  gemini-4-neon-high",
+        "> Gemini 4 Carbon (Medium)  gemini-4-carbon-medium",
         "",
         "  ↑/↓ Navigate · enter Select · tab Complete",
         "esc to cancel   auto · Gemini 4 Carbon · low",
       ],
     );
-    expect(verifyPastedInput("agy", singleModelCandidate, "/model gemini-4-neon-high")).toEqual({
+    expect(verifyPastedInput("agy", nonMatchingModelCandidate, "/model gemini-4-carbon")).toEqual({
       ok: false,
       reason: "completion_menu",
     });

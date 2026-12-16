@@ -8,6 +8,8 @@ import type {
 
 /** Bare slash command prompt with no arguments (e.g. `/cost`, `/status`, `/compact`). */
 const BARE_SLASH_COMMAND_RE = /^\/[A-Za-z][A-Za-z0-9:_-]*$/;
+/** Slash command with a single non-whitespace argument (e.g. `/model gemini-4-neon-high`). */
+const SLASH_COMMAND_WITH_SINGLE_ARG_RE = /^(\/[A-Za-z][A-Za-z0-9:_-]*)\s+(\S+)$/;
 
 /** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`) and Codex (`[Pasted Content 1234 chars]`). */
 const CLAUDE_PASTED_BADGE_RE = /^\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
@@ -226,11 +228,25 @@ export function verifyPastedInput(
       // while typed; Enter executes the highlighted row. Allow submission ONLY when the uniquely
       // cursor-highlighted slash row matches the exact command we typed (primary or explicit alias)
       // so partial prefixes like `/clea` never accidentally execute `/clear`.
-      const trimmedCmd = expectedText.trim().toLowerCase();
+      const trimmed = expectedText.trim();
+      const trimmedCmd = trimmed.toLowerCase();
       if (
         parsed.menuKind === "slash" &&
-        isBareSlashCommand(expectedText) &&
+        isBareSlashCommand(trimmed) &&
         parsed.highlightedSlashCommands?.includes(trimmedCmd) === true &&
+        matchesExpectedBoxText(harness, parsed.text, expectedText, options)
+      ) {
+        return { ok: true };
+      }
+      // Slash commands with a single argument (e.g. `agy` `/model gemini-4-neon-high`) can also keep
+      // a live argument picker open; Enter executes the highlighted candidate. Allow submission ONLY
+      // when the uniquely cursor-highlighted candidate row's exact argument token equals the typed
+      // argument so ambiguous prefixes like `/model gemini` or `/model gemini-4-carbon` stay refused.
+      const singleArgMatch = trimmed.match(SLASH_COMMAND_WITH_SINGLE_ARG_RE);
+      if (
+        parsed.menuKind === "slash" &&
+        singleArgMatch &&
+        parsed.highlightedArgTokens?.includes(singleArgMatch[2]!.toLowerCase()) === true &&
         matchesExpectedBoxText(harness, parsed.text, expectedText, options)
       ) {
         return { ok: true };

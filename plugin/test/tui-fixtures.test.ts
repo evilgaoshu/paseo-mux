@@ -883,8 +883,44 @@ describe("real captured TUI screen fixtures", () => {
         kind: "completion_menu",
         menuKind: "slash",
         text: "/model gemini",
+        highlightedArgTokens: ["gemini-4-neon-high"],
       });
       expect(verifyPastedInput("agy", screen, "/model gemini")).toEqual({ ok: false, reason: "completion_menu" });
+    });
+
+    it("allows exact highlighted argument match (/model gemini-4-neon-high) while popup is open", () => {
+      const { screen } = findAgyAnsi("slash-cmd-args-exact-ansi");
+      const plain = stripAnsi(screen);
+      expect(plain).toContain("↑/↓ Navigate");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "completion_menu",
+        menuKind: "slash",
+        text: "/model gemini-4-neon-high",
+        highlightedArgTokens: ["gemini-4-neon-high"],
+      });
+      expect(verifyPastedInput("agy", screen, "/model gemini-4-neon-high")).toEqual({ ok: true });
+      expect(verifyPastedInput("agy", plain, "/model gemini-4-neon-high")).toEqual({ ok: true });
+      expect(verifyPastedInput("agy", plain, "/model gemini-4-neon")).toEqual({ ok: false, reason: "completion_menu" });
+    });
+
+    it("refuses ambiguous highlighted argument prefix (/model gemini-4-carbon -> gemini-4-carbon-medium)", () => {
+      const { screen } = findAgyAnsi("slash-cmd-args-ambiguous-ansi");
+      const plain = stripAnsi(screen);
+      expect(plain).toContain("↑/↓ Navigate");
+      expect(parseInputBox("agy", screen)).toEqual({
+        kind: "completion_menu",
+        menuKind: "slash",
+        text: "/model gemini-4-carbon",
+        highlightedArgTokens: ["gemini-4-carbon-medium"],
+      });
+      expect(verifyPastedInput("agy", screen, "/model gemini-4-carbon")).toEqual({
+        ok: false,
+        reason: "completion_menu",
+      });
+      expect(verifyPastedInput("agy", plain, "/model gemini-4-carbon")).toEqual({
+        ok: false,
+        reason: "completion_menu",
+      });
     });
 
     it("treats empty `No matches` slash popup (/zzqnotacommand) with zero candidates as draft so exact submission passes", () => {
@@ -1154,6 +1190,8 @@ describe("capture-tui-fixtures script helpers", () => {
         "slash-bare-ansi",
         "slash-cmd-args-ansi",
         "slash-cmd-args-popup-ansi",
+        "slash-cmd-args-exact-ansi",
+        "slash-cmd-args-ambiguous-ansi",
         "slash-no-matches-ansi",
         "slash-cmd-args-no-matches-ansi",
         "bash-mode-ansi",

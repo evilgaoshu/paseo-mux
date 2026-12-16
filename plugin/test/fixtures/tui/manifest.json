@@ -943,6 +943,24 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "1.5.32"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-cmd-args-exact-ansi",
+      "screenFile": "agy/slash-cmd-args-exact-ansi.screen.txt",
+      "metaFile": "agy/slash-cmd-args-exact-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.32"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-cmd-args-ambiguous-ansi",
+      "screenFile": "agy/slash-cmd-args-ambiguous-ansi.screen.txt",
+      "metaFile": "agy/slash-cmd-args-ambiguous-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.32"
     }
   ],
   "sequences": [

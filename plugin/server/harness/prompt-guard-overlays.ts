@@ -38,6 +38,17 @@ const CLAUDE_FILE_PLUS_ROW_RE = /^\s*(?:[❯›>▶]\s+)?\+\s+(\S.*)$/;
 
 /** Selection cursor on a completion candidate row (strictly excludes `>>` mode banners). */
 export const COMPLETION_CURSOR_ROW_RE = /^\s*(?:[❯›▶]\s+|>(?!>)\s+)\S/;
+const HIGHLIGHTED_ROW_BODY_RE = /^\s*(?:[❯›▶]\s+|>(?!>)\s+)(\S.*)$/;
+/** Single non-whitespace argument token (no spaces, parens, quotes, or ellipsis). */
+const HIGHLIGHTED_ARG_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]*$/;
+const TRAILING_ELLIPSIS_RE = /(?:\.{2,}|…)$/;
+const NUMBERED_ROW_PREFIX_RE = /^\d+[.)]\s/;
+/** Distinguish structured arg identifiers (`claude-sonnet-5-5`, `google/gemini-4`) from plain label words (`Default`). */
+const STRUCTURED_ID_CHAR_RE = /[-/:0-9]/;
+
+function isValidArgToken(token: string): boolean {
+  return HIGHLIGHTED_ARG_TOKEN_RE.test(token) && !TRAILING_ELLIPSIS_RE.test(token);
+}
 
 /** File path or `@` mention candidate token (relative path, filename with extension, dotfile, or `@mention`). */
 const FILE_OR_MENTION_TOKEN_RE =
@@ -69,6 +80,8 @@ export interface DetectedOverlay {
   kind: CompletionMenuKind;
   /** Lowercased commands matched by the uniquely cursor-highlighted slash row (empty if none or ambiguous). */
   highlightedSlashCommands?: readonly string[];
+  /** Lowercased exact argument token(s) matched by a uniquely cursor-highlighted slash-argument row. */
+  highlightedArgTokens?: readonly string[];
 }
 
 /**
@@ -95,6 +108,61 @@ export function extractHighlightedSlashCommands(lines: readonly string[]): strin
     matched = cmds;
   }
   return matched ?? [];
+}
+
+/**
+ * Extract the exact argument token(s) accepted by a uniquely cursor-highlighted slash-argument row
+ * (e.g. `> Gemini 4 Neon (High)  gemini-4-neon-high` -> `["gemini-4-neon-high"]`,
+ * `> high  Deeper reasoning` -> `["high"]`, `> high` -> `["high"]`).
+ * Returns `[]` if zero or multiple cursor rows are visible, or the row is a `/cmd` row, `+` file row,
+ * numbered option, truncated (`…`/`...`), or > 2 columns (fail-closed).
+ */
+export function extractHighlightedArgTokens(lines: readonly string[]): string[] {
+  let matched: string[] | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || COMPLETION_HINT_RE.test(trimmed)) continue;
+    const m = line.match(HIGHLIGHTED_ROW_BODY_RE);
+    if (!m) continue;
+    if (matched !== null) {
+      return [];
+    }
+    const body = m[1]!.trim();
+    if (body.startsWith("/") || body.startsWith("+ ") || NUMBERED_ROW_PREFIX_RE.test(body)) {
+      matched = [];
+      continue;
+    }
+    const cols = body
+      .split(/\s{2,}/)
+      .map((c) => c.trim())
+      .filter((c) => c.length > 0);
+    if (cols.length === 1) {
+      matched = isValidArgToken(cols[0]!) ? [cols[0]!.toLowerCase()] : [];
+    } else if (cols.length === 2) {
+      const tokens: string[] = [];
+      if (isValidArgToken(cols[0]!)) tokens.push(cols[0]!.toLowerCase());
+      // Column 2 is accepted only when it is a structured identifier (e.g. `gemini-4-neon-high`,
+      // `google/gemini-4`), never a plain alpha status/label word like `Default` or `Recommended`.
+      if (isValidArgToken(cols[1]!) && STRUCTURED_ID_CHAR_RE.test(cols[1]!)) {
+        const c1 = cols[1]!.toLowerCase();
+        if (!tokens.includes(c1)) tokens.push(c1);
+      }
+      matched = tokens;
+    } else {
+      matched = [];
+    }
+  }
+  return matched ?? [];
+}
+
+export function buildSlashOverlay(lines: readonly string[]): DetectedOverlay {
+  const highlightedSlashCommands = extractHighlightedSlashCommands(lines);
+  const highlightedArgTokens = highlightedSlashCommands.length === 0 ? extractHighlightedArgTokens(lines) : [];
+  return {
+    kind: "slash",
+    ...(highlightedSlashCommands.length > 0 ? { highlightedSlashCommands } : {}),
+    ...(highlightedArgTokens.length > 0 ? { highlightedArgTokens } : {}),
+  };
 }
 
 /**
@@ -181,13 +249,14 @@ export function detectCompletionOverlayBelow(
     return { kind: "mention" };
   }
   if (slashRows > 0) {
-    const highlighted = extractHighlightedSlashCommands(nonEmpty);
-    return { kind: "slash", ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
+    return buildSlashOverlay(nonEmpty);
   }
   if (cursorRows > 0 || hasHint) {
     const kind = hasAtTrigger ? "mention" : hasSlashTrigger ? "slash" : "other";
-    const highlighted = kind === "slash" ? extractHighlightedSlashCommands(nonEmpty) : [];
-    return { kind, ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
+    if (kind === "slash") {
+      return buildSlashOverlay(nonEmpty);
+    }
+    return { kind };
   }
   return null;
 }
@@ -292,10 +361,7 @@ export function detectCompletionOverlayAbove(
     return null;
   }
 
-  const slashOverlay = (): DetectedOverlay => {
-    const highlighted = extractHighlightedSlashCommands(rawAbove);
-    return { kind: "slash", ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}) };
-  };
+  const slashOverlay = (): DetectedOverlay => buildSlashOverlay(rawAbove);
 
   if (hasHint) {
     if (fileRows > 0 || hasAtTrigger) return { kind: "mention" };
@@ -328,6 +394,9 @@ export function formatCompletionMenu(text: string, overlay: DetectedOverlay): Pa
     menuKind: overlay.kind,
     ...(overlay.highlightedSlashCommands?.length
       ? { highlightedSlashCommands: overlay.highlightedSlashCommands }
+      : {}),
+    ...(overlay.highlightedArgTokens?.length
+      ? { highlightedArgTokens: overlay.highlightedArgTokens }
       : {}),
   };
 }

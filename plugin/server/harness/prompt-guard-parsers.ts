@@ -21,9 +21,9 @@ import {
   COMPLETION_CURSOR_ROW_RE,
   COMPLETION_HINT_RE,
   SLASH_COMPLETION_ROW_RE,
+  buildSlashOverlay,
   detectCompletionOverlayAbove,
   detectCompletionOverlayBelow,
-  extractHighlightedSlashCommands,
   formatCompletionMenu,
   isFileOrMentionCandidateLine,
   type DetectedOverlay,
@@ -373,12 +373,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   const aboveOverlay = detectCompletionOverlayAbove(lines, aboveTopIdx, effectiveText, CODEX_FOOTER_MATCHER);
   let overlay: DetectedOverlay | null = aboveOverlay;
   if (!overlay && belowOverlay && middleNonEmpty.length > 0) {
-    const highlighted =
-      belowOverlay === "slash" ? extractHighlightedSlashCommands(middleLines.slice(completionStartIdx)) : [];
-    overlay = {
-      kind: belowOverlay,
-      ...(highlighted.length > 0 ? { highlightedSlashCommands: highlighted } : {}),
-    };
+    overlay = belowOverlay === "slash" ? buildSlashOverlay(middleLines.slice(completionStartIdx)) : { kind: belowOverlay };
   }
   if (overlay) {
     return formatCompletionMenu(effectiveText, overlay);

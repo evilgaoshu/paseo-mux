@@ -2142,6 +2142,44 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           },
         ),
         agyAnsiScenario(
+          "slash-cmd-args-exact-ansi",
+          "Slash command with exact argument match (`/model gemini-4-neon-high`): argument picker highlights exact `gemini-4-neon-high` candidate (capture-pane -e; never submitted)",
+          {
+            expectedInputBox: { kind: "completion_menu", menuKind: "slash", text: "/model gemini-4-neon-high" },
+            expectedVerifyPasted: { text: "/model gemini-4-neon-high", ok: true, stripAnsi: false },
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/model gemini-4-neon-high");
+              return waitForAgyPlain(
+                capture,
+                (plain) =>
+                  plain.includes("> /model gemini-4-neon-high") &&
+                  /^>\s+.*\bgemini-4-neon-high\b/m.test(plain) &&
+                  plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "slash-cmd-args-ambiguous-ansi",
+          "Slash command with ambiguous argument prefix (`/model gemini-4-carbon`): argument picker highlights `gemini-4-carbon-medium` so Enter stays withheld (capture-pane -e; never submitted)",
+          {
+            expectedInputBox: { kind: "completion_menu", menuKind: "slash", text: "/model gemini-4-carbon" },
+            expectedVerifyPasted: { text: "/model gemini-4-carbon", ok: false, reason: "completion_menu", stripAnsi: false },
+            interact: async ({ sendText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await sendText("/model gemini-4-carbon");
+              return waitForAgyPlain(
+                capture,
+                (plain) =>
+                  plain.includes("> /model gemini-4-carbon") &&
+                  plain.includes("gemini-4-carbon-medium") &&
+                  plain.includes("↑/↓ Navigate"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
           "slash-no-matches-ansi",
           "Unknown slash command (`/zzqnotacommand`) showing an empty `No matches` popup and navigation hint (capture-pane -e; never submitted)",
           {
