@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-output-style-5.0s",
+  "description": "Claude /output-style (no args) prints styles inline and returns to composer (mismatch: table=panel, observed=local)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "api_key",
+  "captureOffsetMs": 5000,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/output-style + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "11f53c939f9c7d252383ef588f1f3c219d4614b44a50733d8df993ab2dffe4d8"
+}

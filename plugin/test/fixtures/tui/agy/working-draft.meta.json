@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "working-draft",
+  "description": "Mid-turn working screen with unsent draft 'follow-up note' in tmux (ANSI; preserves spinner + esc to cancel)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "backend": "tmux",
+  "auth": "google_oauth",
+  "captureOffsetMs": 5500,
+  "cliVersion": "1.5.31",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "follow-up note (typed mid-turn without Enter)",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "d3dfb0a5be7cdebcf3dd4f92c0e3953d34dd536d9d1dfae19e9fb7eafffaba0e"
+}

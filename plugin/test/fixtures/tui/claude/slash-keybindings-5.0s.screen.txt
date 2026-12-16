@@ -1,0 +1,40 @@
+{
+  "$schema": "https://www.schemastore.org/claude-code-keybindings.json",
+  "$docs": "https://code.claude.com/docs/en/keybindings",
+  "bindings": [
+    {
+      "context": "Global",
+      "bindings": {
+        "ctrl+t": "app:toggleTodos",
+        "ctrl+o": "app:toggleTranscript",
+        "ctrl+shift+b": "app:toggleBrief",
+        "ctrl+r": "history:search",
+        "ctrl+up": "app:diffFileListUp",
+        "ctrl+down": "app:diffFileListDown",
+        "meta+up": "app:diffFileListUp",
+        "meta+down": "app:diffFileListDown",
+        "ctrl+]": "app:openArtifact"
+      }
+    },
+    {
+      "context": "DiffPanel",
+      "bindings": {
+        "ctrl+x b": "app:cycleDiffBase"
+      }
+    },
+    {
+      "context": "Chat",
+      "bindings": {
+        "escape": "chat:cancel",
+        "ctrl+l": "chat:clearInput",
+        "cmd+k": "chat:clearScreen",
+        "ctrl+x ctrl+k": "chat:killAgents",
+        "shift+tab": "chat:cycleMode",
+        "meta+p": "chat:modelPicker",
+        "meta+o": "chat:fastMode",
+        "ctrl+y": "chat:defaultToNewerModel",
+        "meta+t": "chat:thinkingToggle",
+        "meta+w": "chat:workflowKeywordToggle",
+        "enter": "chat:submit",
+        "ctrl+x enter": "chat:queueSubmit",
+"/tmp/pmx-workspace/keybindings.json" 362L, 10266B

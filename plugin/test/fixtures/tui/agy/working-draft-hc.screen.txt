@@ -1,0 +1,16 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.31
+     ▀▀▀▀▀▀       user@example.test (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
+   ▄▀▀    ▀▀▄     /tmp/pmx-workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> list the files in this directory with a shell command, then count from 1 to 40, one number per line.
+⣟  Directory listing required alongside a sequence of numbers up to forty. Executing the directory inspection first b...
+└ Tip: Use /settings to configure your environment.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> follow-up note
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                                auto · Gemini 4 Neon · high
+

@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "working-hc",
+  "description": "Mid-turn working screen at ~2s in herdr-core (plain terminal.read; OSC 7501 working)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "herdr-core",
+  "auth": "google-ai-ultra",
+  "captureOffsetMs": 2000,
+  "cliVersion": "1.10.0",
+  "herdrCoreVersion": "hc 0.1.23",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "List the files in this directory with a shell command, then count from 1 to 40, one number per line.",
+  "captureArgs": [
+    "terminal.read",
+    "--lines",
+    "0"
+  ],
+  "argv": [
+    "pi",
+    "--model",
+    "google-ai-ultra/gemini-3.5-flash-lite",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-mcp",
+    "--no-context-files",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "1326c5f76176fbdc5c39d7ce374596255c9db872c9a3fdbc455db835919e63cd"
+}

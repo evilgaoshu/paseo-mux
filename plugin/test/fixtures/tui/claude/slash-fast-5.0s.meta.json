@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-fast-5.0s",
+  "description": "Claude /fast opens interactive Fast Mode panel (mismatch: table=local, observed=panel)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "api_key",
+  "captureOffsetMs": 5000,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/fast + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "d67bcc638f025b6cee6994a8d577e3ab27bdcd2d6402cd2a9f6ce1f564815111"
+}

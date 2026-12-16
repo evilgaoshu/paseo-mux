@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-btw-1.5s",
+  "description": "Codex /btw opens side-chat sidebar requiring 2 Esc presses to dismiss (missing from table)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "chatgpt",
+  "captureOffsetMs": 1500,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/btw + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-16T02:31:10.412Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "ac42ff9e79ded75071e3903e379e21b2a7a8d4c466270306fcc60d1c84246d65"
+}

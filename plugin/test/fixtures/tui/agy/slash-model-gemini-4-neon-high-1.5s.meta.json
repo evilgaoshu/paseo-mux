@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "slash-model-gemini-4-neon-high-1.5s",
+  "description": "Agy /model <arg> submits on 1 Enter and switches model locally",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "backend": "tmux",
+  "auth": "google_oauth",
+  "captureOffsetMs": 1500,
+  "cliVersion": "1.5.31",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model gemini-4-neon-high + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "ea6116cb3956950e8d3e14f3ad13b6c01cacb3475e64086fd21143e1ffe23e83"
+}

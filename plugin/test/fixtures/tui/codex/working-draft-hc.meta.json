@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "working-draft-hc",
+  "description": "Mid-turn working screen with unsent draft 'follow-up note' in herdr-core (plain terminal.read; OSC 7501 working)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "herdr-core",
+  "auth": "chatgpt",
+  "captureOffsetMs": 5500,
+  "cliVersion": "codex-cli 0.177.4",
+  "herdrCoreVersion": "hc 0.1.23",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "follow-up note (typed mid-turn without Enter)",
+  "captureArgs": [
+    "terminal.read",
+    "--lines",
+    "0"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon",
+    "-m",
+    "gpt-6-luna",
+    "--ask-for-approval",
+    "on-request",
+    "--sandbox",
+    "read-only"
+  ],
+  "capturedAt": "2026-12-16T02:31:10.412Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "3e8ec33fbbb55f8aa2585969ca3dc03ecf6d35f936df642ffdb2b93512ff0e61"
+}

@@ -93,11 +93,21 @@ Codex rotates its refresh token whenever it refreshes an expired access token. I
 
 `--scenarios` captures only the named scenarios and merges them into the existing `manifest.json`: other entries and the header of the last full capture stay as they are.
 
+### Working-State & Slash-Command Evidence Captures (`--include-prompts`, tmux `3.8a` + herdr-core `hc 0.1.23`)
+
+Captured on `darwin` at `120x40` across both isolated `tmux` (`capture-pane -e -p`) and isolated `herdr-core` (`terminal.read --lines 0`, plus OSC 7501 `hc events`). Full per-command measurements (inventory, table vs observed effects, Esc counts, OSC 7501 transitions, transcript checks) live in [`../slash-effects/observed.json`](../slash-effects/observed.json). Claude Code ran under API-key style auth (`auth: "api_key"`, `--model haiku`), Codex under ChatGPT login (`chatgpt`, `gpt-6-luna`), Antigravity under host Google OAuth (`google_oauth`, session-only `--settings`), and Pi under isolated `--agent-dir` (`google-ai-ultra`, `gemini-3.5-flash-lite`).
+
+| Agent | CLI Version | Working-State Scenarios (`tmux` ANSI & `herdr-core` plain) | Slash-Command Evidence Scenarios (`tmux` ANSI) |
+| --- | --- | --- | --- |
+| `claude` | `2.1.345 (Claude Code)` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-cost-5.0s`, `slash-doctor-5.0s`, `slash-export-5.0s`, `slash-fast-5.0s`, `slash-plan-5.0s`, `slash-output-style-5.0s`, `slash-agents-5.0s`, `slash-mcp-5.0s`, `slash-diff-5.0s`, `slash-keybindings-5.0s` |
+| `codex` | `codex-cli 0.177.4` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-diff-1.5s`, `slash-status-1.5s`, `slash-mcp-1.5s`, `slash-ps-1.5s`, `slash-plan-1.5s`, `slash-new-1.5s`, `slash-help-1.5s`, `slash-btw-1.5s`, `slash-model-gpt-6-luna-1.5s` |
+| `agy` | `1.5.31` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-effort-1.5s`, `slash-swarm-board-1.5s`, `slash-usage-1.5s`, `slash-status-1.5s`, `slash-model-1.5s`, `slash-model-gemini-4-neon-high-1.5s`, `slash-keybindings-1.5s` |
+| `pi` | `1.10.0` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-session-1.5s`, `slash-clear-1.5s`, `slash-help-1.5s`, `slash-resume-arg-1.5s`, `slash-model-1.5s`, `slash-model-arg-1.5s`, `slash-thinking-1.5s` |
+
 ## States Still Requiring Live Model Turns
 
 These states are not captured yet. Triggering them needs authenticated live LLM API calls (spending tokens) or accepting workspace trust against an authenticated profile:
 
-- **Mid-turn `working` screens** (live streaming / Braille spinner / `esc to interrupt` footers during real model generation).
 - **Remaining tool-approval option sets** (Codex command approval with `don't ask again`, Antigravity `Requesting permission for:` / `tab Amend` dialogs, Pi inline `[y/n]` prompts).
 
 To capture opt-in interactive LLM-backed screens locally when you have valid auth and explicitly want to spend tokens:

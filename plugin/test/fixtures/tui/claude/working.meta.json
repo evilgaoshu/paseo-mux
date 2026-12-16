@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "working",
+  "description": "Mid-turn working screen at ~2s in tmux (ANSI; isolated CLAUDE_CONFIG_DIR, --model haiku)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "api_key",
+  "captureOffsetMs": 2031,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "Read README.md and src/app.ts, then count from 1 to 40, one number per line.",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku",
+    "--permission-mode",
+    "auto"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "8e0f58abe3ee1a33543c28d59598423c2241562e3237bddc440a2579979a6340"
+}

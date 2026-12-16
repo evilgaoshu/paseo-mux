@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "slash-model-arg-1.5s",
+  "description": "Pi /model <arg> on 1 Enter only accepts argument autocomplete popup, leaving command unsubmitted (needs 2nd Enter)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "google-ai-ultra",
+  "captureOffsetMs": 1500,
+  "cliVersion": "1.10.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model google-ai-ultra/gemini-4-carbon + Enter (1x)",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--model",
+    "google-ai-ultra/gemini-3.5-flash-lite",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "0966949a5a8d0aa001e703ce1b243b18d671efde22465d6c766b7bf1b40091e1"
+}

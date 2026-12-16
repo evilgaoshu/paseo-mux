@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "working-draft",
+  "description": "Mid-turn working screen with unsent draft 'follow-up note' in tmux (ANSI; footer hides 'esc to interrupt')",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "api_key",
+  "captureOffsetMs": 2200,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "follow-up note (typed mid-turn without Enter)",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku",
+    "--permission-mode",
+    "auto"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "08ae451fe2c5cddfcc3c7d563cc35abec57a7923a74559361c73b710ce021916"
+}

@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-status-1.5s",
+  "description": "Codex /status opens tabbed Session status panel (mismatch: table=local, observed=panel)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "chatgpt",
+  "captureOffsetMs": 1500,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/status + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-16T02:31:10.412Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "8bf5021599d2a0210b92ce3bdf53f94555420bcc535a578f3ab2b898595e267e"
+}
