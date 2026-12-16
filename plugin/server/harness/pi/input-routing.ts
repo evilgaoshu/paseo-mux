@@ -17,6 +17,7 @@ import {
   type InterruptResult,
   type PromptDelivery,
   type PromptDeliveryContext,
+  type PromptRejection,
 } from "../types.js";
 import { classifyPiSlashInput } from "./commands.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
@@ -134,10 +135,11 @@ function extractPiEditorBoxForSubmit(screenText: string): { ok: true; candidates
 
 const PI_PANEL_OPEN_MESSAGE = "A panel or dialog is open in the terminal; close it there, then send again.";
 
-function piPanelOpenRejection(): { type: "rejected"; message: string } {
+function piPanelOpenRejection(): PromptRejection {
   return {
     type: "rejected",
     message: PI_PANEL_OPEN_MESSAGE,
+    reason: "terminal_panel_open",
   };
 }
 
@@ -293,7 +295,7 @@ function checkPiCompanionLiveState(live: {
   hasDraft?: boolean | null;
   dialogActive?: boolean;
   hasPendingMessages?: boolean;
-}): { type: "rejected"; message: string } | null {
+}): PromptRejection | null {
   if (live.hasDraft === true) {
     return {
       type: "rejected",
@@ -310,6 +312,7 @@ function checkPiCompanionLiveState(live: {
     return {
       type: "rejected",
       message: "Pi is showing a dialog; answer it in the terminal first.",
+      reason: "terminal_panel_open",
     };
   }
   if (!live.idle || live.hasPendingMessages === true) {
@@ -325,7 +328,7 @@ export async function checkPiResetInput(
   target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
   { signal, request }: Pick<PromptDeliveryContext, "signal" | "request">,
   opts?: { inputDeps?: PiInputDeps },
-): Promise<{ type: "rejected"; message: string } | null> {
+): Promise<PromptRejection | null> {
   if (signal.aborted) {
     return { type: "rejected", message: "Command was aborted before input was sent." };
   }
@@ -405,7 +408,13 @@ async function submitPiConfigureSlashCommand(
       signal,
       inputDeps,
     );
-    return result.type === "configured" ? { type: "accepted" } : { type: result.type, message: result.message };
+    return result.type === "configured"
+      ? { type: "accepted" }
+      : {
+          type: result.type,
+          message: result.message,
+          ...(result.type === "rejected" && result.code === "dialog_active" ? { reason: "terminal_panel_open" as const } : {}),
+        };
   }
 
   if (/\s/.test(command.arg)) {
@@ -453,7 +462,13 @@ async function submitPiConfigureSlashCommand(
     signal,
     inputDeps,
   );
-  return result.type === "configured" ? { type: "accepted" } : { type: result.type, message: result.message };
+  return result.type === "configured"
+    ? { type: "accepted" }
+    : {
+        type: result.type,
+        message: result.message,
+        ...(result.type === "rejected" && result.code === "dialog_active" ? { reason: "terminal_panel_open" as const } : {}),
+      };
 }
 
 async function submitPiTwoEnterViaBackend(

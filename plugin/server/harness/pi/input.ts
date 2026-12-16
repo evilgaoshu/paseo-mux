@@ -485,7 +485,11 @@ export async function submitPiInput(pid: number, ref: AgentSessionRef, instanceI
       wrote: true,
       outcome: "rejected",
     });
-    return { type: "rejected", message: refused.message };
+    return {
+      type: "rejected",
+      message: refused.message,
+      ...(refused.code === "dialog_active" ? { reason: "terminal_panel_open" as const } : {}),
+    };
   }
   log.warn("pi_companion_uncertain", {
     adapter: "pi",
@@ -532,7 +536,11 @@ export async function steerPiInput(pid: number, ref: AgentSessionRef, instanceId
       wrote: true,
       outcome: "rejected",
     });
-    return { type: "rejected", message: refused.message };
+    return {
+      type: "rejected",
+      message: refused.message,
+      ...(refused.code === "dialog_active" ? { reason: "terminal_panel_open" as const } : {}),
+    };
   }
   log.warn("pi_companion_uncertain", {
     adapter: "pi",

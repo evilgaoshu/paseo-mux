@@ -1,13 +1,21 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
 import { stripAnsi } from "../server/backend/shell-quote.js";
 import { BackendError } from "../server/backend/types.js";
+import { bindingOf } from "../server/binding.js";
 import { inspectPiTerminalOverlay, piAdapter } from "../server/harness/pi/adapter.js";
+import { steerPiInput, submitPiInput } from "../server/harness/pi/input.js";
 import { checkPiResetInput, reloadPiCompanion, submitPiPrompt } from "../server/harness/pi/input-routing.js";
+import { hasPiPanelMarker } from "../server/harness/pi/panel-markers.js";
+import type { HarnessAdapter } from "../server/harness/types.js";
+import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { cleanupPi, REF, startPi } from "./pi-fake.js";
 
 const FIXTURES_DIR = fileURLToPath(new URL("./fixtures/tui/pi", import.meta.url));
@@ -29,7 +37,12 @@ const GUARDED_CAPS: BackendCapabilities = {
   requireRecognisedInputBox: false,
 };
 
-afterEach(cleanupPi);
+const openSessions: MuxHarnessSession[] = [];
+
+afterEach(() => {
+  for (const session of openSessions.splice(0)) session.close();
+  cleanupPi();
+});
 
 describe("Bug C: Pi companion built-in panel detection and send guards", () => {
   it("piAdapter.inspectTerminalOverlay delegates to inspectPiTerminalOverlay and keeps fallback read failure as unknown", async () => {
@@ -174,6 +187,7 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
       expect(promptRes, `${label} prompt`).toEqual({
         type: "rejected",
         message: expect.stringMatching(/panel|dialog/i),
+        reason: "terminal_panel_open",
       });
       expect(started.pi.sent, `${label} prompt companion untouched`).toEqual([]);
 
@@ -188,6 +202,7 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
       expect(steerRes, `${label} steer`).toEqual({
         type: "rejected",
         message: expect.stringMatching(/panel|dialog/i),
+        reason: "terminal_panel_open",
       });
       expect(started.pi.sent, `${label} steer companion untouched`).toEqual([]);
       started.pi.idle = true;
@@ -201,6 +216,7 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
       expect(resetRefRes, `${label} checkPiResetInput(ref)`).toEqual({
         type: "rejected",
         message: expect.stringMatching(/panel|dialog/i),
+        reason: "terminal_panel_open",
       });
 
       const resetNullRefRes = await checkPiResetInput(
@@ -211,6 +227,7 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
       expect(resetNullRefRes, `${label} checkPiResetInput(null)`).toEqual({
         type: "rejected",
         message: expect.stringMatching(/panel|dialog/i),
+        reason: "terminal_panel_open",
       });
 
       // 4. Local slash /model <arg> refused before companion configurePi runs.
@@ -224,6 +241,7 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
       expect(slashModelRes, `${label} /model <arg>`).toEqual({
         type: "rejected",
         message: expect.stringMatching(/panel|dialog/i),
+        reason: "terminal_panel_open",
       });
       expect(started.pi.setModelCalls, `${label} setModel untouched`).toBe(setModelBefore);
 
@@ -237,6 +255,7 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
       expect(fallbackRes, `${label} fallback prompt`).toEqual({
         type: "rejected",
         message: expect.stringMatching(/panel|dialog/i),
+        reason: "terminal_panel_open",
       });
 
       // Zero terminal write RPCs across all 6 checks — only read-only pane.read.
@@ -334,5 +353,198 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
 
     expect(result).toEqual({ status: "skipped", reason: "Pi is showing a panel in its terminal." });
     expect(calls).toEqual(["pane.read"]);
+  });
+
+  it("submitPiInput and steerPiInput attach reason='terminal_panel_open' when companion refuses with dialog_active", async () => {
+    const started = await startPi();
+    const live = await started.connect();
+
+    started.pi.emit("ui_prompt_start");
+    const submitRes = await submitPiInput(process.pid, REF, live.instanceId, "hello", undefined, started.deps);
+    expect(submitRes).toEqual({
+      type: "rejected",
+      message: expect.stringMatching(/dialog/i),
+      reason: "terminal_panel_open",
+    });
+
+    started.pi.idle = false;
+    const steerRes = await steerPiInput(process.pid, REF, live.instanceId, "adjust", undefined, started.deps);
+    expect(steerRes).toEqual({
+      type: "rejected",
+      message: expect.stringMatching(/dialog/i),
+      reason: "terminal_panel_open",
+    });
+    started.pi.idle = true;
+    started.pi.emit("ui_prompt_end");
+  });
+
+  it("Bug B + C integration: Pi companion built-in panel refusal sets terminalOverlay='open' via PromptController so immediate Stop sends Esc", async () => {
+    const started = await startPi();
+    const live = await started.connect();
+
+    let currentScreen = IDLE_SCREEN;
+    const sentReqs: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const events: ProviderEvent[] = [];
+
+    const agent: AgentInfo = {
+      terminal_id: "hc:pi-1",
+      pane_id: "hc:pi-1",
+      agent: FAKE_HARNESS_ID,
+      name: "pi",
+      cwd: "/work",
+      foreground_cwd: "/work",
+      title: null,
+      terminal_title: null,
+      terminal_title_stripped: null,
+      display_agent: "pi",
+      agent_status: "idle",
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: REF.kind, value: REF.value },
+      workspace_id: "hc:ws:1",
+      tab_id: "hc:tab:1",
+      focused: true,
+      launch_pending: false,
+      interactive_ready: true,
+      state_change_seq: 1,
+      completion_seq: 0,
+      revision: 1,
+    };
+
+    const transcript = new FakeTranscript();
+    transcript.set([
+      { id: "u0", kind: "user", text: "init" },
+      { id: "a0", kind: "assistant", text: "ready" },
+    ]);
+    const base = makeFakeAdapter(transcript);
+    const adapter: HarnessAdapter = {
+      ...base,
+      supportsSteer: true,
+      resolveTranscript: async () => ({
+        path: REF.value,
+        nativeSessionKey: transcript.nativeSessionKey,
+      }),
+      detectTerminalPanelMarker: hasPiPanelMarker,
+      inspectInput: async () => ({ pid: process.pid, instanceId: live.instanceId }),
+      inspectTerminalOverlay: (
+        target: Parameters<typeof inspectPiTerminalOverlay>[0],
+        ctx: Parameters<typeof inspectPiTerminalOverlay>[1],
+      ) => inspectPiTerminalOverlay(target, ctx, { inputDeps: started.deps }),
+      submitPrompt: (
+        target: Parameters<typeof submitPiPrompt>[0],
+        text: string,
+        ctx: Parameters<typeof submitPiPrompt>[2],
+      ) => submitPiPrompt(target, text, ctx, { inputDeps: started.deps }),
+      checkResetInput: (
+        target: Parameters<typeof checkPiResetInput>[0],
+        ctx: Parameters<typeof checkPiResetInput>[1],
+      ) => checkPiResetInput(target, ctx, { inputDeps: started.deps }),
+    };
+
+    const request = mockBackendRequest(async (method, params) => {
+      sentReqs.push({ method, params });
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "hc:pi-1", text: currentScreen } };
+      }
+      if (method === "pane.send_keys") {
+        currentScreen = IDLE_SCREEN;
+        return { type: "pane_keys_sent", pane_id: "hc:pi-1" };
+      }
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "hc:pi-1",
+            foreground_process_group_id: process.pid,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: process.pid, name: "pi", argv: ["pi"] }],
+          },
+        };
+      }
+      if (method === "agent.get") {
+        return { type: "agent_info", agent: structuredClone(agent) };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const config: ProviderSessionConfig = {
+      cwd: "/work",
+      env: { PASEO_AGENT_ID: "agent-pi-panel" },
+      mcpServers: {},
+      settings: {},
+      persist: true,
+    };
+
+    const session = new MuxHarnessSession(
+      "s-pi-panel",
+      bindingOf(agent, adapter),
+      {
+        adapter,
+        capabilities: () => GUARDED_CAPS,
+        listAgents: async () => [structuredClone(agent)],
+        request,
+        subscribe: async (_subs, subOpts) => {
+          let closed = Boolean(subOpts?.signal?.aborted);
+          let wake: (() => void) | null = null;
+          const close = () => {
+            closed = true;
+            wake?.();
+            wake = null;
+          };
+          subOpts?.signal?.addEventListener("abort", close, { once: true });
+          return {
+            async *[Symbol.asyncIterator]() {
+              while (!closed) {
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+              }
+            },
+            close,
+          };
+        },
+        emit: (e) => events.push(e),
+        readProcessInstanceId: async (pid) => `${pid}@start-1`,
+      },
+    );
+    openSessions.push(session);
+    await session.open(config, "skip");
+    await session.live.reconcile();
+    events.length = 0;
+    sentReqs.length = 0;
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.terminalOverlay).toBe("closed");
+
+    // Companion still reports dialogActive:false, while a built-in /model panel is open on screen.
+    currentScreen = SLASH_MODEL_PANEL_SCREEN;
+    await session.prompt({
+      clientMessageId: "pi-panel-prompt",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "hello pi" }] },
+    });
+
+    const promptRes = events.find(
+      (e) => e.type === "session.prompt_result" && e.clientMessageId === "pi-panel-prompt",
+    );
+    expect(promptRes).toMatchObject({
+      type: "session.prompt_result",
+      result: { type: "failed", error: { code: "not_written" } },
+    });
+    expect(started.pi.sent).toEqual([]);
+    expect(session.state.terminalOverlay).toBe("open");
+
+    // Immediate Stop sends Esc to close the built-in panel (never pane.interrupt) and clears overlay to "closed".
+    sentReqs.length = 0;
+    await session.interrupt("stop-pi-panel");
+    expect(sentReqs.some((r) => r.method === "pane.interrupt")).toBe(false);
+    expect(sentReqs.find((r) => r.method === "pane.send_keys")?.params).toMatchObject({
+      pane_id: "hc:pi-1",
+      keys: ["escape"],
+      check_writable: true,
+      expected_pid: process.pid,
+    });
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.terminalOverlay).toBe("closed");
   });
 });

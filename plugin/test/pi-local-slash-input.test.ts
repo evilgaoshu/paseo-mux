@@ -122,12 +122,12 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
   });
 
   it("refuses /reload on real Pi panel/dialog/unrecognised screens (zero bytes written)", async () => {
-    for (const [label, screen, expectedMessage] of [
-      ["slash-model-1.5s panel", SLASH_MODEL_PANEL_SCREEN, /panel or dialog is open/i],
-      ["slash-thinking-1.5s panel", SLASH_THINKING_PANEL_SCREEN, /panel or dialog is open/i],
-      ["trust-prompt dialog", TRUST_PROMPT_SCREEN, /could not verify.*empty/i],
-      ["blank screen", "\n\n", /could not verify.*empty/i],
-      ["shell prompt / unknown text", "some random terminal output", /could not verify.*empty/i],
+    for (const [label, screen, expectedMessage, expectedReason] of [
+      ["slash-model-1.5s panel", SLASH_MODEL_PANEL_SCREEN, /panel or dialog is open/i, "terminal_panel_open"],
+      ["slash-thinking-1.5s panel", SLASH_THINKING_PANEL_SCREEN, /panel or dialog is open/i, "terminal_panel_open"],
+      ["trust-prompt dialog", TRUST_PROMPT_SCREEN, /could not verify.*empty/i, undefined],
+      ["blank screen", "\n\n", /could not verify.*empty/i, undefined],
+      ["shell prompt / unknown text", "some random terminal output", /could not verify.*empty/i, undefined],
     ] as const) {
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       const request = mockBackendRequest(async (method, params) => {
@@ -157,6 +157,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
       expect(result, label).toEqual({
         type: "rejected",
         message: expect.stringMatching(expectedMessage),
+        ...(expectedReason ? { reason: expectedReason } : {}),
       });
       expect(calls.map((c) => c.method), label).toEqual(["pane.read"]);
     }
@@ -322,6 +323,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     expect(dialogRes).toEqual({
       type: "rejected",
       message: "Pi is showing a dialog; answer it in the terminal first.",
+      reason: "terminal_panel_open",
     });
     expect(calls).toEqual([]);
     started.pi.emit("ui_prompt_end");
