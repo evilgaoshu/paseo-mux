@@ -38,6 +38,7 @@
     "test:rex-smoke": "vitest run -c vitest.rex-smoke.config.ts",
     "test:e2e:daemon": "vitest run -c vitest.e2e-daemon.config.ts",
     "test:e2e:real-cli": "vitest run -c vitest.e2e-real-cli.config.ts",
+    "test:e2e:real-cli-slash": "vitest run -c vitest.e2e-real-cli-slash.config.ts",
     "test:e2e:frontend": "vitest run -c vitest.e2e-frontend.config.ts",
     "install:pi-companion": "node scripts/install-pi-companion.mjs",
     "sync:companion-source": "node ../scripts/sync-companion-source.mjs"
