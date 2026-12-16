@@ -6,7 +6,11 @@
  * - Short sandbox root under `/tmp/pmx-slash-*` (macOS 104-byte Unix socket limit).
  * - Isolated `herdr-core` server (`HC_SOCKET` + `HC_SESSION` + `XDG_CONFIG_HOME/herdr-core/config.toml`).
  * - Isolated `paseo daemon` (`PASEO_HOME`, `PASEO_LISTEN`, `HOME`, `XDG_*`, stubbed `rex`, `backendMode: "herdr-core"`).
- * - Auth seeded into isolated config dirs (Claude env token, Codex `auth.json` with refresh writeback, Pi `auth.json`).
+ * - Auth seeded into isolated config dirs (Claude env token, Codex `auth.json`, Pi `auth.json`).
+ * - **Deliberate host write (Codex `auth.json` only):** Codex rotates its OAuth refresh token whenever it refreshes an
+ *   expired access token. If Codex modifies the isolated `CODEX_HOME/auth.json` mid-run, teardown atomically writes the
+ *   refreshed file back to host `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`) — **only** if the host file is still
+ *   byte-for-byte unchanged since sandbox startup — so the host login is not invalidated. No other host file is written.
  * - `agy` runs with host `HOME` only for its own process + session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'`;
  *   host `~/.gemini/antigravity-cli/settings.json` mtime/size is verified unchanged in teardown.
  * - Teardown kills every server/terminal even on failure.

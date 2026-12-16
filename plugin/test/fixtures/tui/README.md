@@ -169,6 +169,7 @@ PASEO_MUX_REAL_CLI_PROMPTS=1 npm run test:e2e:real-cli-slash
 ```
 
 - **Isolation**: runs under a short `/tmp/pmx-slash-*` root with an isolated `herdr-core` server (`HC_SOCKET`), isolated `paseo daemon`, stubbed `rex`, and isolated CLI config directories seeded with host auth (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`; `agy` uses host profile with session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` and verifies host `~/.gemini/antigravity-cli/settings.json` stays untouched). Teardown kills every started server even on failure.
+- **One deliberate host write (`~/.codex/auth.json`)**: Codex rotates its OAuth refresh token whenever it refreshes an expired access token. If Codex refreshes `auth.json` inside the isolated `CODEX_HOME` during a run, teardown atomically writes the refreshed file back to host `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`) — **only** if the host file is still unchanged since it was copied — so the host login stays valid. No other host file is modified.
 
 ## Nightly Real-CLI TUI Drift Check (CI)
 

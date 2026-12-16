@@ -402,7 +402,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
         expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
       }, 60_000);
 
-      it(`C4: ${spec.modelArgCmd} accepted and model changed (or written_not_submitted), never stray Enter`, async () => {
+      it(`C4: ${spec.modelArgCmd} accepted and model changed, never stray Enter`, async () => {
         const cur = requireLive();
         const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
         const res = await sb.sendViaPaseo(cur.agentId, spec.modelArgCmd);
@@ -415,15 +415,11 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
         await recordCaseDiagnostics(spec.id, "C4", cur, res, after, screen);
 
         try {
-          expect(["accepted", "written_not_submitted"]).toContain(res.delivery);
-          if (res.delivery === "accepted") {
-            expect(after.terminalOverlay).toBe("closed");
-            expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
-            const combined = `${screen}\n${after.model ?? ""}`;
-            expect(combined).toMatch(spec.modelVerifyRe);
-          } else {
-            expect(res.message).toBeTruthy();
-          }
+          expect(res.delivery).toBe("accepted");
+          expect(after.terminalOverlay).toBe("closed");
+          expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
+          const combined = `${screen}\n${after.model ?? ""}`;
+          expect(combined).toMatch(spec.modelVerifyRe);
         } finally {
           if (res.delivery === "written_not_submitted") {
             await restartFresh();
@@ -525,11 +521,34 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
         }
       }, 90_000);
 
-      // Known bug on agy 1.5.32: `/zzqnotacommand` renders `No matches` + `↑/↓ Navigate · enter Select · tab Complete`,
-      // which `parseAgyInputBox` (`server/harness/prompt-guard-parsers.ts`) + `verifyPastedInput` classifies as an open
-      // completion menu and strands as `written_not_submitted` instead of settling cleanly.
-      const itC8 = spec.id === "agy" ? it.fails : it;
-      itC8(`C8: nonexistent command (${NONEXISTENT_CMD}) settles cleanly, overlay not open, next prompt accepted`, async () => {
+      if (spec.id === "pi") {
+        it(`C7b (pi degraded without companion): autocomplete prefix (${spec.prefixCmd}) must never run target command`, async () => {
+          const degraded = await startAgentSession(spec, {
+            extraEnv: { PI_CODING_AGENT_DIR: sb.piNoCompanionDir },
+            expectInputMode: "degraded",
+          });
+          try {
+            const before = await sb.inspectPaseoState(degraded.agentId, degraded.terminalId);
+            const res = await sb.sendViaPaseo(degraded.agentId, spec.prefixCmd);
+            await sleep(1_000);
+            const after =
+              res.delivery === "accepted"
+                ? await waitForIdle(degraded, 30_000)
+                : await sb.inspectPaseoState(degraded.agentId, degraded.terminalId);
+            const screen = await sb.readScreen(degraded.address);
+            await recordCaseDiagnostics(spec.id, "C7b-degraded", degraded, res, after, screen);
+
+            expect(["written_not_submitted", "rejected"]).toContain(res.delivery);
+            expect(res.message).toBeTruthy();
+            expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
+            expect(screen).not.toMatch(spec.prefixTargetRe);
+          } finally {
+            await stopAgentSession(degraded);
+          }
+        }, 90_000);
+      }
+
+      it(`C8: nonexistent command (${NONEXISTENT_CMD}) settles cleanly, overlay not open, next prompt accepted`, async () => {
         const cur = requireLive();
         const res = await sb.sendViaPaseo(cur.agentId, NONEXISTENT_CMD);
         await sleep(res.delivery === "accepted" ? 3_000 : 800);
@@ -565,13 +584,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
         }
       }, 120_000);
 
-      // Known bug on herdr-core for TUI adapters (claude, codex, agy): `herdr-core` declares `ansiScreenRead: false`
-      // (`server/herdr-core/client.ts`), so `classifyPromptText` (`server/harness/prompt-guard-box.ts`) returns
-      // `{ kind: "unknown", boxRecognised: true }` for single-line drafts. `checkPromptInput`/`submitPrompt`
-      // (`server/harness/tui-prompt.ts`) allows it through to `pane.send_text`, pasting `/compact` onto `draft text`
-      // (`written_not_submitted`) instead of rejecting with zero bytes. Pi companion inspects the editor buffer and passes.
-      const itC9 = spec.id === "pi" ? it : it.fails;
-      itC9("C9: draft in terminal causes /compact from Paseo to be rejected with draft intact", async () => {
+      it("C9: draft in terminal causes /compact from Paseo to be rejected with draft intact", async () => {
         const cur = requireLive();
         await sb.typeDraft(cur.address, DRAFT_TEXT);
         await waitFor(
@@ -630,15 +643,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
         }
       }, 90_000);
 
-      // Known bugs on herdr-core:
-      // - claude/codex/agy: opening a panel via `hc send` keeps OSC 7501 `idle` (no event; fallback reconcile is 30s in
-      //   `server/live-session.ts`). Pre-send `checkPromptInput` (`server/harness/tui-prompt.ts`) rejects the prompt but
-      //   does not set `terminalOverlay = "open"`, so Stop (`PromptInterruptController.interrupt` in
-      //   `server/prompt-interrupt.ts`) sees `!stoppable() && !overlayOpen()` and returns without sending Esc.
-      // - pi (companion): `piAdapter.inspectTerminalOverlay` (`server/harness/pi/adapter.ts`) trusts companion
-      //   `dialogActive === false` (`harness-extension/pi.ts`, which only tracks extension dialogs, not built-in
-      //   `/settings`), and `submitPiPrompt` accepts the prompt behind the open `/settings` panel.
-      it.fails("C11: open terminal panel blocks Paseo prompt; Stop (Esc) closes it and next prompt is accepted", async () => {
+      it("C11: open terminal panel blocks Paseo prompt; Stop (Esc) closes it and next prompt is accepted", async () => {
         const cur = requireLive();
         await sb.sendHcLine(cur.address, spec.panelCmd);
         await waitFor(
@@ -663,6 +668,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
 
         expect(blockedRes.delivery).toBe("rejected");
         expect(blockedRes.message).toMatch(/panel|overlay|menu|composer|terminal/i);
+        expect(afterBlocked.terminalOverlay).toBe("open");
         expect(countRealAssistantRows(afterBlocked.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
         expect(normalizeScreenForDiff(screenAfterBlocked)).toBe(normalizeScreenForDiff(screenWhileOpen));
 
