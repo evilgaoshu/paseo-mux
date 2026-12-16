@@ -268,11 +268,12 @@ describe("real captured TUI screen fixtures", () => {
 
   it("classifies every checked-in real fixture accurately with detectTmuxScreenStatus", () => {
     // The tmux snapshot reads `capture-pane -p`, so ANSI (`-e`) fixtures are classified on their visible text.
-    // Observational working-state / slash-command evidence captures (and herdr-core plain captures) document
-    // current upstream screens for follow-up parser & classification fixes without locking in wrong behaviour.
+    // Observational slash-command captures, herdr-core plain captures, and non-Pi working captures stay
+    // excluded here for their own parser fixes; Pi working captures are enforced.
     for (const { meta, screen, screenFile } of items) {
       if (meta.backend === "herdr-core") continue;
-      if (meta.scenario.startsWith("working") || meta.scenario.startsWith("slash-")) continue;
+      if (meta.scenario.startsWith("slash-")) continue;
+      if (meta.scenario.startsWith("working") && meta.agent !== "pi") continue;
       const visible = meta.captureArgs.includes("-e") ? stripAnsi(screen) : screen;
       expect(detectTmuxScreenStatus(meta.agent, visible), `${screenFile} (${meta.cliVersion})`).toBe(meta.expectedStatus);
     }

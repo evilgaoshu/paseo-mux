@@ -54,30 +54,45 @@ describe("kit/slash-classify", () => {
 describe("per-adapter slash command classification", () => {
   const allAdapters: readonly HarnessAdapter[] = [claudeAdapter, codexAdapter, agyAdapter, piAdapter];
 
-  it("declares expected built-in effects across all 4 adapters", () => {
+  it("declares expected built-in effects across all 4 adapters and agrees with classifySlashInput", () => {
+    const adapterBuiltins: ReadonlyArray<{ adapter: HarnessAdapter; builtins: readonly HarnessCommand[] }> = [
+      { adapter: claudeAdapter, builtins: CLAUDE_BUILTIN_COMMANDS },
+      { adapter: codexAdapter, builtins: CODEX_BUILTIN_COMMANDS },
+      { adapter: agyAdapter, builtins: AGY_BUILTIN_COMMANDS },
+      { adapter: piAdapter, builtins: PI_BUILTIN_COMMANDS },
+    ];
+    for (const { adapter, builtins } of adapterBuiltins) {
+      for (const cmd of builtins) {
+        expect(cmd.effect, `${adapter.id} built-in ${cmd.name} effect`).toBe(
+          adapter.classifySlashInput!(`/${cmd.name}`),
+        );
+      }
+    }
+
     for (const cmd of AGY_BUILTIN_COMMANDS) {
       expect(cmd.effect, `agy built-in ${cmd.name}`).toBe("turn");
     }
+    expect(AGY_BUILTIN_COMMANDS.some((c) => c.name === "status")).toBe(false);
 
     const claudeByName = new Map(CLAUDE_BUILTIN_COMMANDS.map((c) => [c.name, c.effect]));
     expect(claudeByName.get("compact")).toBe("turn");
-    expect(claudeByName.get("plan")).toBe("turn");
+    expect(claudeByName.get("plan")).toBe("local");
     expect(claudeByName.get("review")).toBe("turn");
     expect(claudeByName.get("init")).toBe("turn");
     expect(claudeByName.get("pr-comments")).toBe("turn");
     expect(claudeByName.get("security-review")).toBe("turn");
-    expect(claudeByName.get("cost")).toBe("local");
+    expect(claudeByName.get("cost")).toBe("panel");
     expect(claudeByName.get("context")).toBe("local");
-    expect(claudeByName.get("doctor")).toBe("local");
+    expect(claudeByName.get("doctor")).toBe("turn");
     expect(claudeByName.get("memory")).toBe("panel");
 
     const codexByName = new Map(CODEX_BUILTIN_COMMANDS.map((c) => [c.name, c.effect]));
     expect(codexByName.get("compact")).toBe("turn");
     expect(codexByName.get("review")).toBe("turn");
-    expect(codexByName.get("plan")).toBe("turn");
+    expect(codexByName.get("plan")).toBe("local");
     expect(codexByName.get("init")).toBe("turn");
-    expect(codexByName.get("diff")).toBe("local");
-    expect(codexByName.get("status")).toBe("local");
+    expect(codexByName.get("diff")).toBe("panel");
+    expect(codexByName.get("status")).toBe("panel");
     expect(codexByName.get("mention")).toBe("panel");
 
     const piByName = new Map(PI_BUILTIN_COMMANDS.map((c) => [c.name, c.effect]));
@@ -86,9 +101,10 @@ describe("per-adapter slash command classification", () => {
     expect(piByName.get("tree")).toBe("panel");
     expect(piByName.get("settings")).toBe("panel");
     expect(piByName.get("scoped-models")).toBe("panel");
+    expect(piByName.has("clear")).toBe(false);
   });
 
-  it("classifies shared session, model, resume, unknown, plain text, and path inputs across all 4 adapters", () => {
+  it("classifies shared model, resume, unknown, plain text, and path inputs across all 4 adapters", () => {
     for (const adapter of allAdapters) {
       const classify = adapter.classifySlashInput!;
       expect(typeof classify).toBe("function");
@@ -96,9 +112,6 @@ describe("per-adapter slash command classification", () => {
       expect(classify("/model"), `${adapter.id} /model`).toBe("panel");
       expect(classify("/model opus"), `${adapter.id} /model opus`).toBe("local");
       expect(classify("/resume"), `${adapter.id} /resume`).toBe("panel");
-      expect(classify("/resume abc-123"), `${adapter.id} /resume abc-123`).toBe("session");
-      expect(classify("/clear"), `${adapter.id} /clear`).toBe("session");
-      expect(classify("/new"), `${adapter.id} /new`).toBe("session");
       expect(classify("/my-custom-thing"), `${adapter.id} unknown`).toBe("unknown");
       expect(classify("/constructor"), `${adapter.id} Object.prototype key`).toBe("unknown");
       expect(classify("/toString"), `${adapter.id} Object.prototype key`).toBe("unknown");
@@ -108,9 +121,26 @@ describe("per-adapter slash command classification", () => {
       expect(classify("/Users/yue/file.ts"), `${adapter.id} macOS path`).toBeNull();
       expect(classify("/tmp/file.txt"), `${adapter.id} tmp path`).toBeNull();
     }
+
+    // Per-CLI /clear, /new, and /resume <arg> differences verified in observed.json
+    expect(claudeAdapter.classifySlashInput!("/clear")).toBe("session");
+    expect(claudeAdapter.classifySlashInput!("/new")).toBe("session");
+    expect(claudeAdapter.classifySlashInput!("/resume abc-123")).toBe("session");
+
+    expect(codexAdapter.classifySlashInput!("/clear")).toBe("session");
+    expect(codexAdapter.classifySlashInput!("/new")).toBe("panel");
+    expect(codexAdapter.classifySlashInput!("/resume abc-123")).toBe("session");
+
+    expect(agyAdapter.classifySlashInput!("/clear")).toBe("session");
+    expect(agyAdapter.classifySlashInput!("/new")).toBe("session");
+    expect(agyAdapter.classifySlashInput!("/resume abc-123")).toBe("session");
+
+    expect(piAdapter.classifySlashInput!("/new")).toBe("session");
+    expect(piAdapter.classifySlashInput!("/clear")).toBe("unknown");
+    expect(piAdapter.classifySlashInput!("/resume abc-123")).toBe("turn");
   });
 
-  it("classifies Antigravity (agy) commands, /swarm board, and discovered skills/workflows", () => {
+  it("classifies Antigravity (agy) commands, /status prefix-trap, /effort, /swarm board, and discovered skills/workflows", () => {
     const discovered: HarnessCommand[] = [
       ...AGY_BUILTIN_COMMANDS,
       { name: "deploy-flow", description: "Workflow", kind: "command", effect: "turn" },
@@ -124,12 +154,52 @@ describe("per-adapter slash command classification", () => {
     expect(classify("/swarm fix tests")).toBe("turn");
     expect(classify("/swarm")).toBe("turn");
 
-    for (const cmd of ["usage", "config", "settings", "mcp", "agents", "permissions", "hooks", "help", "theme", "memory", "status"]) {
+    // Prefix-trap: /status is gone from agy 1.5.31, but Enter autocompletes it to /statusline.
+    expect(classify("/status")).toBe("panel");
+    expect(classify("/STATUS")).toBe("panel");
+
+    for (const cmd of [
+      "agents",
+      "artifact",
+      "changelog",
+      "config",
+      "context",
+      "credits",
+      "diff",
+      "help",
+      "hooks",
+      "keybindings",
+      "mcp",
+      "permissions",
+      "plugin",
+      "projects",
+      "quota",
+      "rewind",
+      "settings",
+      "skills",
+      "status",
+      "switch",
+      "tasks",
+      "theme",
+      "undo",
+      "usage",
+    ]) {
       expect(classify(`/${cmd}`), `agy /${cmd}`).toBe("panel");
     }
+    expect(classify("/effort")).toBe("panel");
     expect(classify("/effort high")).toBe("local");
-    expect(classify("/fast")).toBe("local");
-    expect(classify("/verbose")).toBe("local");
+    expect(classify("/btw")).toBe("local");
+    expect(classify("/btw quick question")).toBe("panel");
+    for (const cmd of ["add-dir", "copy", "open", "rename"]) {
+      expect(classify(`/${cmd}`), `agy /${cmd}`).toBe("local");
+    }
+    for (const cmd of ["clear", "new", "fork", "branch"]) {
+      expect(classify(`/${cmd}`), `agy /${cmd}`).toBe("session");
+    }
+    // Removed from agy 1.5.31 without autocomplete hazards -> unknown
+    for (const cmd of ["fast", "memory", "verbose"]) {
+      expect(classify(`/${cmd}`), `agy removed /${cmd}`).toBe("unknown");
+    }
 
     for (const cmd of ["plan", "compact", "goal", "grill-me", "boost", "learn", "schedule", "browser", "teamwork"]) {
       expect(classify(`/${cmd} do it`), `agy /${cmd}`).toBe("turn");
@@ -138,7 +208,7 @@ describe("per-adapter slash command classification", () => {
     expect(classify("/TRIAGE-SKILL issue-42")).toBe("turn");
   });
 
-  it("classifies Claude Code commands, /output-style, and discovered skills/commands", () => {
+  it("classifies Claude Code commands, argument-dependent rules, and discovered skills/commands", () => {
     const discovered: HarnessCommand[] = [
       ...CLAUDE_BUILTIN_COMMANDS,
       { name: "git:commit", description: "Commit helper", kind: "command", effect: "turn" },
@@ -146,40 +216,72 @@ describe("per-adapter slash command classification", () => {
     ];
     const classify = (text: string) => claudeAdapter.classifySlashInput!(text, { discoveredCommands: discovered });
 
-    for (const cmd of ["cost", "context", "doctor", "fast", "vim", "export", "copy"]) {
+    for (const cmd of [
+      "cd",
+      "color",
+      "context",
+      "copy",
+      "focus",
+      "list-agents",
+      "output-style",
+      "reload-plugins",
+      "reload-skills",
+      "rename",
+      "tui",
+    ]) {
       expect(classify(`/${cmd}`), `claude /${cmd}`).toBe("local");
     }
     for (const cmd of [
-      "memory",
+      "add-dir",
+      "autocompact",
+      "changelog",
+      "chrome",
       "config",
-      "settings",
-      "mcp",
-      "agents",
-      "permissions",
-      "hooks",
-      "usage",
+      "cost",
+      "diff",
+      "effort",
+      "fast",
       "help",
-      "status",
-      "theme",
-      "tasks",
+      "hooks",
+      "ide",
+      "keybindings",
+      "mcp",
+      "memory",
+      "permissions",
       "plugin",
       "plugins",
       "rewind",
-      "chrome",
-      "ide",
-      "keybindings",
+      "sandbox",
+      "settings",
+      "skills",
       "stats",
+      "status",
+      "tasks",
+      "theme",
+      "usage",
+      "workflows",
     ]) {
       expect(classify(`/${cmd}`), `claude /${cmd}`).toBe("panel");
     }
-    expect(classify("/output-style")).toBe("panel");
+    expect(classify("/effort low")).toBe("panel");
+    expect(classify("/output-style")).toBe("local");
     expect(classify("/output-style concise")).toBe("local");
+    expect(classify("/export")).toBe("panel");
+    expect(classify("/export transcript.md")).toBe("local");
+    expect(classify("/plan")).toBe("local");
+    expect(classify("/plan refactor auth")).toBe("turn");
+    expect(classify("/btw")).toBe("local");
+    expect(classify("/btw quick check")).toBe("panel");
+    expect(classify("/branch")).toBe("session");
+    expect(classify("/doctor")).toBe("turn");
     expect(classify("/compact focus on tests")).toBe("turn");
+    expect(classify("/agents")).toBe("unknown");
+    expect(classify("/vim")).toBe("unknown");
     expect(classify("/git:commit")).toBe("turn");
     expect(classify("/BUG-TRIAGE")).toBe("turn");
   });
 
-  it("classifies Codex commands, /mention with vs without args, and discovered skills/prompts", () => {
+  it("classifies Codex commands, argument-dependent rules, and discovered skills/prompts", () => {
     const discovered: HarnessCommand[] = [
       ...CODEX_BUILTIN_COMMANDS,
       { name: "ops:deploy", description: "Prompt", kind: "command", effect: "turn" },
@@ -187,26 +289,60 @@ describe("per-adapter slash command classification", () => {
     ];
     const classify = (text: string) => codexAdapter.classifySlashInput!(text, { discoveredCommands: discovered });
 
-    expect(classify("/diff")).toBe("local");
-    expect(classify("/status")).toBe("local");
+    for (const cmd of ["approve", "cd", "copy", "fast", "ps", "pwd", "raw", "stop", "vim"]) {
+      expect(classify(`/${cmd}`), `codex /${cmd}`).toBe("local");
+    }
     expect(classify("/mention")).toBe("panel");
     expect(classify("/mention src/app.ts")).toBe("turn");
-    expect(classify("/approvals")).toBe("panel");
-    expect(classify("/approvals auto")).toBe("local");
-    expect(classify("/personality")).toBe("panel");
-    expect(classify("/personality terse")).toBe("local");
+    expect(classify("/plan")).toBe("local");
+    expect(classify("/plan design cache")).toBe("turn");
 
-    for (const cmd of ["permissions", "config", "mcp", "agents", "usage", "help", "experimental", "skills", "ps", "theme"]) {
+    for (const cmd of [
+      "agents",
+      "archive",
+      "btw",
+      "config",
+      "delete",
+      "diff",
+      "experimental",
+      "export",
+      "fork",
+      "hooks",
+      "keymap",
+      "mcp",
+      "memories",
+      "new",
+      "permissions",
+      "pets",
+      "plugins",
+      "presets",
+      "rename",
+      "side",
+      "skills",
+      "status",
+      "statusline",
+      "subagents",
+      "theme",
+      "title",
+      "tui",
+      "usage",
+      "warnings",
+      "worktree",
+    ]) {
       expect(classify(`/${cmd}`), `codex /${cmd}`).toBe("panel");
     }
-    for (const cmd of ["compact", "review", "plan", "init"]) {
+    for (const cmd of ["compact", "review", "init", "recap"]) {
       expect(classify(`/${cmd}`), `codex /${cmd}`).toBe("turn");
+    }
+    // Removed from codex-cli 0.177.4
+    for (const cmd of ["help", "approvals", "personality"]) {
+      expect(classify(`/${cmd}`), `codex removed /${cmd}`).toBe("unknown");
     }
     expect(classify("/ops:deploy prod")).toBe("turn");
     expect(classify("/REPO-CHECK")).toBe("turn");
   });
 
-  it("classifies Pi commands with case-sensitive matching and slash-containing discovered names", () => {
+  it("classifies Pi commands with case-sensitive matching, /clear & /resume <arg> fixes, and slash-containing discovered names", () => {
     const discovered: HarnessCommand[] = [
       ...PI_BUILTIN_COMMANDS,
       { name: "ns/subcmd", description: "Namespaced prompt", kind: "command", effect: "turn" },
@@ -214,29 +350,25 @@ describe("per-adapter slash command classification", () => {
     ];
     const classify = (text: string) => piAdapter.classifySlashInput!(text, { discoveredCommands: discovered });
 
-    expect(classify("/reload")).toBe("local");
+    for (const cmd of ["changelog", "copy", "export", "hotkeys", "llama", "name", "reload", "session"]) {
+      expect(classify(`/${cmd}`), `pi /${cmd}`).toBe("local");
+    }
     expect(classify("/name sprint-1")).toBe("local");
-    expect(classify("/export")).toBe("local");
-    expect(classify("/copy")).toBe("local");
-    expect(classify("/hotkeys")).toBe("local");
+    expect(classify("/thinking")).toBe("panel");
+    expect(classify("/thinking low")).toBe("local");
+    expect(classify("/import")).toBe("local");
+    expect(classify("/import /tmp/session.jsonl")).toBe("session");
+    expect(classify("/resume")).toBe("panel");
+    expect(classify("/resume some-session-id")).toBe("turn");
+    expect(classify("/clone")).toBe("session");
+    expect(classify("/new")).toBe("session");
 
-    for (const cmd of [
-      "tree",
-      "settings",
-      "scoped-models",
-      "config",
-      "mcp",
-      "agents",
-      "permissions",
-      "usage",
-      "login",
-      "logout",
-      "fork",
-      "share",
-      "session",
-      "help",
-    ]) {
+    for (const cmd of ["fork", "login", "logout", "mcp", "scoped-models", "settings", "share", "tree", "trust"]) {
       expect(classify(`/${cmd}`), `pi /${cmd}`).toBe("panel");
+    }
+    // Not Pi 1.10.0 built-ins (sent verbatim to LLM as prompts) -> unknown, never session/panel
+    for (const cmd of ["clear", "config", "agents", "permissions", "usage", "help"]) {
+      expect(classify(`/${cmd}`), `pi removed /${cmd}`).toBe("unknown");
     }
     expect(classify("/compact")).toBe("turn");
     expect(classify("/Compact")).toBe("unknown");
@@ -246,6 +378,111 @@ describe("per-adapter slash command classification", () => {
     expect(classify("/ns/subcmd arg")).toBe("turn");
     expect(classify("/NS/subcmd")).toBeNull();
     expect(classify("/Users/yue/file.ts")).toBeNull();
+  });
+
+  it("matches every executed command in fixtures/slash-effects/observed.json across all 4 CLIs", async () => {
+    interface ObservedCommandRow {
+      command: string;
+      args?: string;
+      executed: boolean;
+      observed_effect: string;
+    }
+    interface ObservedCatalog {
+      agents: Record<string, { commands: ObservedCommandRow[] }>;
+    }
+
+    const observedPath = fileURLToPath(new URL("./fixtures/slash-effects/observed.json", import.meta.url));
+    const observed = JSON.parse(await readFile(observedPath, "utf8")) as ObservedCatalog;
+
+    // Deliberate overrides where empty/idle/unauthenticated state observed a looser effect than active state,
+    // or where a removed command is a dangerous autocomplete prefix trap.
+    const stateDependentOverrides: Record<string, Record<string, { expected: string; reason: string }>> = {
+      claude: {
+        mcp: { expected: "panel", reason: "local with 0 MCP servers, panel when MCP servers are configured" },
+        chrome: { expected: "panel", reason: "prints auth notice under api_key, opens panel under Claude OAuth" },
+        branch: { expected: "session", reason: "local error on empty session, branches session when history exists" },
+      },
+      codex: {
+        mcp: { expected: "panel", reason: "kept restrictive as panel for state-dependent MCP view" },
+        recap: { expected: "turn", reason: "local notice on empty session, model summary turn when history exists" },
+      },
+      agy: {
+        status: { expected: "panel", reason: "removed from CLI 1.5.31 but Enter autocompletes to /statusline" },
+        "swarm board": { expected: "panel", reason: "local with no swarm, opens board panel when a swarm is active" },
+        fork: { expected: "session", reason: "local error on empty conversation, branches session when active" },
+        branch: { expected: "session", reason: "alias of /fork" },
+      },
+      pi: {
+        fork: { expected: "panel", reason: "local on empty session, panel once messages exist" },
+        clone: { expected: "session", reason: "local error on empty unsaved session, clones session when active" },
+        compact: { expected: "turn", reason: "local error on too-small session, compaction turn otherwise" },
+      },
+    };
+
+    // Commands verified absent from the CLI popup and safe to drop (zero autocomplete prefix traps).
+    const removedCommands: Record<string, readonly string[]> = {
+      claude: ["agents", "vim"],
+      codex: ["help", "approvals", "personality"],
+      agy: ["fast", "memory", "verbose"],
+      pi: ["agents", "clear", "config", "help", "permissions", "usage"],
+    };
+
+    const byAgent: Record<string, { adapter: HarnessAdapter; builtins: readonly HarnessCommand[] }> = {
+      claude: { adapter: claudeAdapter, builtins: CLAUDE_BUILTIN_COMMANDS },
+      codex: { adapter: codexAdapter, builtins: CODEX_BUILTIN_COMMANDS },
+      agy: { adapter: agyAdapter, builtins: AGY_BUILTIN_COMMANDS },
+      pi: { adapter: piAdapter, builtins: PI_BUILTIN_COMMANDS },
+    };
+
+    for (const [agentId, entry] of Object.entries(byAgent)) {
+      const rows = observed.agents[agentId]?.commands ?? [];
+      const executedRows = rows.filter((row) => row.executed);
+      expect(executedRows.length, `${agentId} executed rows`).toBeGreaterThan(0);
+
+      const overrides = stateDependentOverrides[agentId] ?? {};
+      const removed = new Set(removedCommands[agentId] ?? []);
+      const usedOverrides = new Set<string>();
+      const observedDifferedFromOverride = new Set<string>();
+      const usedRemoved = new Set<string>();
+
+      // Removed commands must not be advertised in *_BUILTIN_COMMANDS.
+      for (const name of removed) {
+        expect(
+          entry.builtins.some((b) => b.name.toLowerCase() === name.toLowerCase()),
+          `${agentId} removed /${name} must not appear in built-ins`,
+        ).toBe(false);
+      }
+
+      for (const row of executedRows) {
+        const key = row.args ? `${row.command} ${row.args}` : row.command;
+        const input = `/${key}`;
+        const actual = entry.adapter.classifySlashInput!(input);
+
+        if (removed.has(row.command)) {
+          usedRemoved.add(row.command);
+          expect(actual, `${agentId} removed ${input} should classify as unknown`).toBe("unknown");
+          continue;
+        }
+
+        const override = Object.hasOwn(overrides, key) ? overrides[key] : undefined;
+        if (override) {
+          usedOverrides.add(key);
+          if (row.observed_effect !== override.expected) {
+            observedDifferedFromOverride.add(key);
+          }
+          expect(actual, `${agentId} ${input} (${override.reason})`).toBe(override.expected);
+        } else {
+          expect(actual, `${agentId} ${input} should match observed.json`).toBe(row.observed_effect);
+        }
+      }
+
+      // Guard against stale or redundant override / removed entries.
+      expect([...usedOverrides].sort(), `${agentId} unused overrides`).toEqual(Object.keys(overrides).sort());
+      expect([...observedDifferedFromOverride].sort(), `${agentId} redundant overrides`).toEqual(
+        Object.keys(overrides).sort(),
+      );
+      expect([...usedRemoved].sort(), `${agentId} unused removed entries`).toEqual([...removed].sort());
+    }
   });
 });
 

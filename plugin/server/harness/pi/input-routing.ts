@@ -1,5 +1,8 @@
-import { PaneReadResultSchema, type AgentSessionRef } from "../../backend/protocol.js";
+import { hashGuardedScreen } from "../../backend/guarded-write.js";
+import { GuardedSendKeysResultSchema, PaneReadResultSchema, type AgentSessionRef } from "../../backend/protocol.js";
 import type { BackendCapabilities, BackendRequestFn } from "../../backend/pane-backend.js";
+import { stripAnsi } from "../../backend/shell-quote.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../../backend/types.js";
 import { classifyPromptDelivery } from "../../prompt.js";
 import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
 import { remoteHostOf } from "../../../shared/remote.js";
@@ -27,7 +30,11 @@ import {
   steerPiInput,
   submitPiInput,
   type PiCompanionProbe,
+  type PiInputDeps,
 } from "./input.js";
+import { detectPiScreenDraft } from "./screen-draft.js";
+
+export { detectPiScreenDraft };
 
 const BACKEND_INSTANCE_PREFIX = "backend:";
 
@@ -52,55 +59,76 @@ function isBackendInstance(instanceId: string | undefined): boolean {
   return Boolean(instanceId?.startsWith(BACKEND_INSTANCE_PREFIX));
 }
 
-function stripAnsi(text: string): string {
-  return text
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\u001b[@-_]/g, "");
+const PI_PLAIN_OR_OVERFLOW_RULE_RE = /^[─━═]{8,}$|^[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}$/;
+const PI_POPUP_OR_PANEL_BELOW_RE = /^[→›❯]|^\/[a-z0-9:_-]+\s{2,}\S|(?:enter\s+to\s+select|escape\/ctrl\+c|esc\s+to\s+cancel)/i;
+const PI_TRAILING_CURSOR_RE = /[█▏▎▍▌▋▊▉\s]+$/u;
+const PI_POST_ENTER_SCREEN = { source: "visible", strip_ansi: true } as const;
+const PI_AUTOCOMPLETE_SETTLE_MS = 150;
+
+interface PiTwoEnterSlashCommand {
+  readonly kind: "model" | "thinking";
+  readonly arg: string;
+  readonly normalizedCommand: string;
 }
 
-const PI_EDITOR_RULE_RE = /^[─━═]{8,}$|^[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}$/;
-const CURSOR_ONLY_RE = /^[█▏▎▍▌▋▊▉\s]*$/;
-const EMPTY_PROMPT_RE = /^(?:pi>|[❯›>])\s*[█▏▎▍▌▋▊▉\s]*$/;
-const DRAFT_PROMPT_RE = /^(?:pi>|[❯›])\s+\S/;
+/**
+ * Pi 1.10.0 opens an argument-autocomplete popup for `/model <arg>` and `/thinking <arg>` where
+ * Enter #1 only accepts the completion and leaves the command unsubmitted in the editor.
+ */
+function parsePiTwoEnterSlashCommand(text: string): PiTwoEnterSlashCommand | null {
+  const trimmed = text.trim();
+  if (/[\r\n]/.test(trimmed)) return null;
+  const match = /^\/(model|thinking)\s+(.+)$/.exec(trimmed);
+  if (!match) return null;
+  const kind = match[1] as "model" | "thinking";
+  const arg = match[2]!.trim();
+  if (!arg) return null;
+  return { kind, arg, normalizedCommand: `/${kind} ${arg}` };
+}
 
 /**
- * Best-effort draft check over a visible Pi TUI screen when running in degraded backend fallback
- * (without the Pi input companion). Returns `"draft"` when unsent text is visible in Pi's editor
- * box or prompt line, `"empty"` when the editor box is clearly empty, or `"unknown"` otherwise.
+ * Extract the exact text sitting inside Pi's idle editor box after Enter #1, refusing whenever
+ * an autocomplete popup or panel hint is still visible below the editor border.
  */
-export function detectPiScreenDraft(screenText: string): "draft" | "empty" | "unknown" {
+function extractPiEditorBoxForSubmit(screenText: string): { ok: true; candidates: readonly string[] } | { ok: false } {
   const rawLines = stripAnsi(screenText).split(/\r?\n/);
   while (rawLines.length > 0 && rawLines[rawLines.length - 1]!.trim() === "") {
     rawLines.pop();
   }
-  if (rawLines.length === 0) return "unknown";
+  if (rawLines.length === 0) return { ok: false };
 
   const tailStart = Math.max(0, rawLines.length - 25);
   const ruleIndices: number[] = [];
   for (let i = tailStart; i < rawLines.length; i++) {
-    if (PI_EDITOR_RULE_RE.test(rawLines[i]!.trim())) {
+    if (PI_PLAIN_OR_OVERFLOW_RULE_RE.test(rawLines[i]!.trim())) {
       ruleIndices.push(i);
     }
   }
-  if (ruleIndices.length >= 2) {
-    const bottomIdx = ruleIndices[ruleIndices.length - 1]!;
-    const topIdx = ruleIndices[ruleIndices.length - 2]!;
-    // No limit on lines below the box: Pi draws slash/@file autocomplete under the editor, above the footer.
-    if (bottomIdx - topIdx >= 2 && bottomIdx - topIdx <= 16) {
-      const interior = rawLines.slice(topIdx + 1, bottomIdx);
-      const hasDraft = interior.some((line) => {
-        const trimmed = line.trim();
-        return trimmed.length > 0 && !CURSOR_ONLY_RE.test(trimmed) && !EMPTY_PROMPT_RE.test(trimmed);
-      });
-      return hasDraft ? "draft" : "empty";
-    }
+  if (ruleIndices.length < 2) return { ok: false };
+  const bottomIdx = ruleIndices[ruleIndices.length - 1]!;
+  const topIdx = ruleIndices[ruleIndices.length - 2]!;
+  if (bottomIdx - topIdx < 2 || bottomIdx - topIdx > 16) return { ok: false };
+
+  const below = rawLines
+    .slice(bottomIdx + 1)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (below.length > 3 || below.some((line) => PI_POPUP_OR_PANEL_BELOW_RE.test(line))) {
+    return { ok: false };
   }
 
-  const lastLine = rawLines[rawLines.length - 1]!.trim();
-  if (DRAFT_PROMPT_RE.test(lastLine)) return "draft";
-  if (EMPTY_PROMPT_RE.test(lastLine)) return "empty";
-  return "unknown";
+  const nonEmpty = rawLines
+    .slice(topIdx + 1, bottomIdx)
+    .map((line) => line.replace(PI_TRAILING_CURSOR_RE, ""))
+    .filter((line) => line.trim().length > 0);
+  if (nonEmpty.length === 0) return { ok: false };
+
+  if (nonEmpty.length === 1) {
+    return { ok: true, candidates: [nonEmpty[0]!.trim()] };
+  }
+  const joinedNoSpace = nonEmpty.map((line, index) => (index === 0 ? line.trimStart() : line)).join("");
+  const joinedWithSpace = nonEmpty.map((line) => line.trim()).join(" ");
+  return { ok: true, candidates: [joinedNoSpace, joinedWithSpace] };
 }
 
 async function checkFallbackScreenDraft(
@@ -219,33 +247,68 @@ function requireRef(ref: AgentSessionRef | null): AgentSessionRef {
   return ref;
 }
 
+function checkPiCompanionLiveState(live: {
+  idle: boolean;
+  hasDraft?: boolean | null;
+  dialogActive?: boolean;
+  hasPendingMessages?: boolean;
+}): { type: "rejected"; message: string } | null {
+  if (live.hasDraft === true) {
+    return {
+      type: "rejected",
+      message: "Pi has a terminal draft. Send or remove it in the terminal first; it has not been changed.",
+    };
+  }
+  if (live.hasDraft !== false) {
+    return {
+      type: "rejected",
+      message: "Pi's editor state is unavailable; the terminal draft has not been changed.",
+    };
+  }
+  if (live.dialogActive === true) {
+    return {
+      type: "rejected",
+      message: "Pi is showing a dialog; answer it in the terminal first.",
+    };
+  }
+  if (!live.idle || live.hasPendingMessages === true) {
+    return {
+      type: "rejected",
+      message: "Pi is working; wait until it is idle.",
+    };
+  }
+  return null;
+}
+
 export async function checkPiResetInput(
   target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
-  { signal, request }: PromptDeliveryContext,
+  { signal, request }: Pick<PromptDeliveryContext, "signal" | "request">,
+  opts?: { inputDeps?: PiInputDeps },
 ): Promise<{ type: "rejected"; message: string } | null> {
-  if (!isRemotePane(target) && target.ref && (await piInputReachable(target.pid))) {
-    const live = await inspectPiInput(target.pid, target.ref, signal).catch(() => null);
-    if (live) {
-      if (live.hasDraft === true) {
-        return {
-          type: "rejected",
-          message: "Pi has a terminal draft. Send or remove it in the terminal first; it has not been changed.",
-        };
+  if (signal.aborted) {
+    return { type: "rejected", message: "Command was aborted before input was sent." };
+  }
+  const inputDeps = opts?.inputDeps;
+  if (!isRemotePane(target) && !isBackendInstance(target.instanceId) && (await piInputReachable(target.pid, inputDeps))) {
+    if (target.ref) {
+      const live = await inspectPiInput(target.pid, target.ref, signal, inputDeps).catch(() => null);
+      if (live) {
+        return checkPiCompanionLiveState(live);
       }
-      if (live.dialogActive === true) {
-        return {
-          type: "rejected",
-          message: "Pi is showing a dialog; answer it in the terminal first.",
-        };
+    } else {
+      const probe = await probePiCompanion(target.pid, null, signal, inputDeps);
+      if (probe.reachable && probe.current) {
+        return checkPiCompanionLiveState({
+          idle: probe.idle === true,
+          hasDraft: probe.hasDraft,
+          dialogActive: probe.dialogActive,
+          hasPendingMessages: probe.hasPendingMessages,
+        });
       }
-      if (!live.idle || live.hasPendingMessages === true) {
-        return {
-          type: "rejected",
-          message: "Pi is working; wait until it is idle.",
-        };
-      }
-      return null;
     }
+  }
+  if (signal.aborted) {
+    return { type: "rejected", message: "Command was aborted before input was sent." };
   }
   const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
   if (draftCheck === "draft") {
@@ -254,7 +317,226 @@ export async function checkPiResetInput(
       message: "Pi appears to have an unsent draft in its terminal editor. Send or clear the draft in the terminal first.",
     };
   }
+  if (draftCheck === "unknown") {
+    return {
+      type: "rejected",
+      message: "Could not verify that Pi's terminal editor is empty; check the terminal before sending this command.",
+    };
+  }
   return null;
+}
+
+async function submitPiConfigureSlashCommand(
+  target: InputTarget & { instanceId: string; paneId: string; terminalId: string; ref: AgentSessionRef },
+  command: PiTwoEnterSlashCommand,
+  signal: AbortSignal,
+  inputDeps?: PiInputDeps,
+): Promise<PromptDelivery> {
+  if (command.kind === "thinking") {
+    if (/\s/.test(command.arg)) {
+      return {
+        type: "rejected",
+        message: `Invalid thinking level "${command.arg}". Specify a single thinking level (for example /thinking low).`,
+      };
+    }
+    const result = await configurePi(
+      target.pid,
+      target.ref,
+      target.instanceId,
+      { thinkingLevel: command.arg.toLowerCase() },
+      signal,
+      inputDeps,
+    );
+    return result.type === "configured" ? { type: "accepted" } : { type: result.type, message: result.message };
+  }
+
+  if (/\s/.test(command.arg)) {
+    return {
+      type: "rejected",
+      message: `Invalid model "${command.arg}". Specify provider/model (for example /model provider/model-id) without spaces.`,
+    };
+  }
+
+  let resolvedModel = command.arg;
+  if (!command.arg.includes("/")) {
+    let config: HarnessConfig;
+    try {
+      config = await readPiConfig(target.pid, target.ref, target.instanceId, signal, inputDeps);
+    } catch (error) {
+      return {
+        type: "rejected",
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+    const matches = config.models.filter((model) => {
+      if (model.id === command.arg) return true;
+      const slashIdx = model.id.indexOf("/");
+      return slashIdx >= 0 && model.id.slice(slashIdx + 1) === command.arg;
+    });
+    if (matches.length === 0) {
+      return { type: "rejected", message: `Pi has no available model ${command.arg}.` };
+    }
+    if (matches.length > 1) {
+      const shown = matches.slice(0, 4).map((model) => model.id).join(", ");
+      const suffix = matches.length > 4 ? ", …" : "";
+      return {
+        type: "rejected",
+        message: `Multiple providers offer "${command.arg}" (${shown}${suffix}). Specify provider/model (for example /model ${matches[0]!.id}).`,
+      };
+    }
+    resolvedModel = matches[0]!.id;
+  }
+
+  const result = await configurePi(
+    target.pid,
+    target.ref,
+    target.instanceId,
+    { model: resolvedModel },
+    signal,
+    inputDeps,
+  );
+  return result.type === "configured" ? { type: "accepted" } : { type: result.type, message: result.message };
+}
+
+async function submitPiTwoEnterViaBackend(
+  target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
+  command: PiTwoEnterSlashCommand,
+  {
+    signal,
+    request,
+    capabilities,
+    promptSettleMs,
+  }: Pick<PromptDeliveryContext, "signal" | "request" | "capabilities" | "promptSettleMs">,
+): Promise<PromptDelivery> {
+  const firstWrite = await submitPiViaBackendPrompt(
+    target,
+    command.normalizedCommand,
+    { signal, request, delivery: "auto" },
+    target.ref,
+  );
+  if (firstWrite.type !== "accepted") {
+    return firstWrite;
+  }
+
+  const settleMs = promptSettleMs ?? PI_AUTOCOMPLETE_SETTLE_MS;
+  await sleepWithSignal(settleMs, signal);
+  if (signal.aborted) {
+    return {
+      type: "uncertain",
+      message: `Sent ${command.normalizedCommand} to Pi, but delivery was aborted before confirming execution; check the terminal.`,
+    };
+  }
+
+  let postScreen: string;
+  try {
+    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(1500)]);
+    const parsed = PaneReadResultSchema.safeParse(
+      await request("pane.read", { pane_id: target.paneId, ...PI_POST_ENTER_SCREEN }, { signal: readSignal }),
+    );
+    if (!parsed.success) {
+      return {
+        type: "uncertain",
+        message: `Sent ${command.normalizedCommand} to Pi, but could not read the terminal screen to confirm execution; check the terminal.`,
+      };
+    }
+    postScreen = parsed.data.read.text;
+  } catch {
+    return {
+      type: "uncertain",
+      message: `Sent ${command.normalizedCommand} to Pi, but could not read the terminal screen to confirm execution; check the terminal.`,
+    };
+  }
+
+  const screenState = detectPiScreenDraft(postScreen);
+  if (screenState === "empty") {
+    return { type: "accepted" };
+  }
+  if (screenState !== "draft") {
+    return {
+      type: "uncertain",
+      message: `Sent ${command.normalizedCommand} to Pi, but could not verify whether it executed; check the terminal.`,
+    };
+  }
+
+  const box = extractPiEditorBoxForSubmit(postScreen);
+  if (!box.ok || !box.candidates.includes(command.normalizedCommand)) {
+    return {
+      type: "written_not_submitted",
+      message: `${command.normalizedCommand} is sitting in Pi's terminal input, unsent — autocomplete did not match the exact command. Submit or clear it in the terminal.`,
+    };
+  }
+
+  const caps = capabilities?.(target.paneId) ?? target.capabilities;
+  if (caps !== undefined && caps.guardedWrite === "none") {
+    return {
+      type: "written_not_submitted",
+      message: `${command.normalizedCommand} is sitting in Pi's terminal input, unsent — Paseo cannot send a guarded second Enter on this backend. Submit or clear it in the terminal.`,
+    };
+  }
+
+  const expectedScreenHash = hashGuardedScreen(postScreen);
+  try {
+    const rawWrite = await request(
+      "pane.guarded_send_keys",
+      {
+        pane_id: target.paneId,
+        keys: ["enter"],
+        expected_screen_hash: expectedScreenHash,
+        ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
+        screen: PI_POST_ENTER_SCREEN,
+      },
+      { signal },
+    );
+    const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
+    if (!parsedWrite.success) {
+      return {
+        type: "uncertain",
+        message: `${command.normalizedCommand} was typed into Pi, but confirming the second Enter failed: unexpected pane.guarded_send_keys reply. Check the terminal.`,
+      };
+    }
+    if (parsedWrite.data.type === "rejected") {
+      const detail = parsedWrite.data.message || "the terminal changed before the second Enter could be sent";
+      return {
+        type: "written_not_submitted",
+        message: `${command.normalizedCommand} is sitting in Pi's terminal input, unsent — ${detail}. Submit or clear it in the terminal.`,
+      };
+    }
+    return { type: "accepted" };
+  } catch (error) {
+    if (error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code)) {
+      return {
+        type: "written_not_submitted",
+        message: `${command.normalizedCommand} is sitting in Pi's terminal input, unsent — ${error.message}. Submit or clear it in the terminal.`,
+      };
+    }
+    return {
+      type: "uncertain",
+      message: `${command.normalizedCommand} was typed into Pi, but confirming the second Enter failed: ${error instanceof Error ? error.message : String(error)}. Check the terminal.`,
+    };
+  }
+}
+
+async function submitPiTwoEnterSlashCommand(
+  target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
+  command: PiTwoEnterSlashCommand,
+  ctx: Pick<PromptDeliveryContext, "signal" | "request" | "capabilities" | "promptSettleMs">,
+  opts?: { inputDeps?: PiInputDeps },
+): Promise<PromptDelivery> {
+  const inputDeps = opts?.inputDeps;
+  if (
+    !isRemotePane(target) &&
+    !isBackendInstance(target.instanceId) &&
+    target.ref !== null &&
+    (await piInputReachable(target.pid, inputDeps))
+  ) {
+    return submitPiConfigureSlashCommand(
+      { ...target, ref: target.ref },
+      command,
+      ctx.signal,
+      inputDeps,
+    );
+  }
+  return submitPiTwoEnterViaBackend(target, command, ctx);
 }
 
 async function submitPiViaBackendPrompt(
@@ -401,10 +683,25 @@ export async function inspectPiPaneInput(
 export async function submitPiPrompt(
   target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
   text: string,
-  { signal, request, delivery, capabilities }: PromptDeliveryContext,
+  { signal, request, delivery, capabilities, promptSettleMs }: PromptDeliveryContext,
+  opts?: { inputDeps?: PiInputDeps },
 ): Promise<PromptDelivery> {
+  const inputDeps = opts?.inputDeps;
   const slashEffect = classifyPiSlashInput(text);
   if (slashEffect === "local" || slashEffect === "session") {
+    const preCheck = await checkPiResetInput(target, { signal, request }, opts);
+    if (preCheck) return preCheck;
+    if (slashEffect === "local") {
+      const twoEnter = parsePiTwoEnterSlashCommand(text);
+      if (twoEnter) {
+        return submitPiTwoEnterSlashCommand(
+          target,
+          twoEnter,
+          { signal, request, capabilities, promptSettleMs },
+          opts,
+        );
+      }
+    }
     return submitPiViaBackendPrompt(
       target,
       text,
@@ -415,7 +712,7 @@ export async function submitPiPrompt(
   const canFallback = supportsBackendFallback(capabilities?.(target.paneId) ?? target.capabilities);
   if (
     isBackendInstance(target.instanceId) ||
-    (canFallback && (isRemotePane(target) || !(await piInputReachable(target.pid))))
+    (canFallback && (isRemotePane(target) || !(await piInputReachable(target.pid, inputDeps))))
   ) {
     const draftCheck = await checkFallbackScreenDraft(request, target.paneId, signal);
     if (draftCheck === "draft") {
@@ -429,9 +726,9 @@ export async function submitPiPrompt(
     return submitPiViaBackendPrompt(target, text, { signal, request, delivery }, target.ref);
   }
   if (delivery === "steer") {
-    return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal);
+    return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal, inputDeps);
   }
-  return submitPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal);
+  return submitPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal, inputDeps);
 }
 
 export async function interruptPi(

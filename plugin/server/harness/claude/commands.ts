@@ -41,58 +41,80 @@ const CLAUDE_BODY_FALLBACK: BodyDescriptionOptions = {
 
 export const CLAUDE_BUILTIN_COMMANDS: readonly ClaudeCommand[] = [
   { name: "compact", description: "Compact conversation history to free up context", argumentHint: "[focus instructions]", kind: "command", effect: "turn" },
-  { name: "plan", description: "Enter plan mode to design before editing", kind: "command", effect: "turn" },
+  { name: "plan", description: "Toggle plan mode or design before editing", argumentHint: "[prompt]", kind: "command", effect: "local" },
   { name: "review", description: "Review pull request or local changes", argumentHint: "[PR number or scope]", kind: "command", effect: "turn" },
-  { name: "cost", description: "Show token usage and session cost", kind: "command", effect: "local" },
+  { name: "cost", description: "Show token usage and session cost", kind: "command", effect: "panel" },
   { name: "context", description: "Inspect current context window usage", kind: "command", effect: "local" },
   { name: "memory", description: "Inspect or edit CLAUDE.md memory files", kind: "command", effect: "panel" },
-  { name: "doctor", description: "Check Claude Code installation and configuration health", kind: "command", effect: "local" },
+  { name: "doctor", description: "Check Claude Code installation and configuration health", kind: "command", effect: "turn" },
   { name: "init", description: "Initialize a CLAUDE.md project guide", kind: "command", effect: "turn" },
   { name: "pr-comments", description: "Fetch and review GitHub pull request comments", argumentHint: "[PR number]", kind: "command", effect: "turn" },
   { name: "security-review", description: "Run a security review of pending changes", kind: "command", effect: "turn" },
 ];
 
+// Verified against Claude Code 2.1.345 (PR #417 / test/fixtures/slash-effects/observed.json).
 const CLAUDE_SLASH_RULES: SlashClassifyTable = {
-  // Interactive panels
-  memory: "panel",
-  config: "panel",
-  settings: "panel",
-  mcp: "panel",
-  agents: "panel",
-  permissions: "panel",
-  hooks: "panel",
-  usage: "panel",
-  help: "panel",
-  status: "panel",
-  theme: "panel",
-  tasks: "panel",
-  plugin: "panel",
-  plugins: "panel",
-  rewind: "panel",
+  // Interactive panels (and external-editor / state-dependent panels)
+  "add-dir": "panel",
+  autocompact: "panel",
+  changelog: "panel",
+  // Subscription-gated: prints an auth notice under API key auth, opens panel under Claude OAuth.
   chrome: "panel",
+  config: "panel",
+  cost: "panel", // hidden CLI alias for /usage
+  diff: "panel",
+  // Both bare /effort (slider panel) and /effort <arg> (cache-invalidation confirm panel after a turn) open panels.
+  effort: "panel",
+  fast: "panel",
+  help: "panel",
+  hooks: "panel",
   ide: "panel",
-  keybindings: "panel",
-  stats: "panel",
+  keybindings: "panel", // spawns external editor (vi) that Esc cannot close
+  // State-dependent: prints inline when 0 MCP servers are configured, opens MCP panel otherwise.
+  mcp: "panel",
+  memory: "panel",
+  permissions: "panel",
+  plugin: "panel",
+  plugins: "panel", // hidden CLI alias for /plugin
+  rewind: "panel",
+  sandbox: "panel",
+  settings: "panel", // hidden CLI alias for /config
+  skills: "panel",
+  stats: "panel", // hidden CLI alias for /usage
+  status: "panel",
+  tasks: "panel",
+  theme: "panel",
+  usage: "panel",
+  workflows: "panel",
+  // Argument-dependent commands
+  btw: { noArgs: "local", withArgs: "panel" },
+  export: { noArgs: "panel", withArgs: "local" },
   model: { noArgs: "panel", withArgs: "local" },
+  plan: { noArgs: "local", withArgs: "turn" },
   resume: { noArgs: "panel", withArgs: "session" },
-  "output-style": { noArgs: "panel", withArgs: "local" },
   // Local commands
-  cost: "local",
+  cd: "local",
+  color: "local",
   context: "local",
-  doctor: "local",
-  fast: "local",
-  vim: "local",
-  export: "local",
   copy: "local",
+  focus: "local",
+  "list-agents": "local",
+  "output-style": "local",
+  "reload-plugins": "local",
+  "reload-skills": "local",
+  rename: "local",
+  tui: "local",
   // Session resets / switches
+  // State-dependent: prints an error on an empty session, branches to a new session when history exists.
+  branch: "session",
   clear: "session",
-  new: "session",
+  new: "session", // hidden CLI alias for /clear
   // Built-in turn commands
   compact: "turn",
-  plan: "turn",
-  review: "turn",
+  doctor: "turn",
   init: "turn",
   "pr-comments": "turn",
+  review: "turn",
   "security-review": "turn",
 };
 
