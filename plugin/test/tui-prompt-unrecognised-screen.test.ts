@@ -211,7 +211,11 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
           "hello world",
           makeCtx(checkBackend.request, HC_CAPABILITIES),
         );
-        expect(checkResult).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        expect(checkResult).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(checkBackend.calls)).toEqual([]);
 
         // submitPrompt (auto)
@@ -221,7 +225,11 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
           "hello world",
           makeCtx(submitBackend.request, HC_CAPABILITIES, { delivery: "auto" }),
         );
-        expect(submitResult).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        expect(submitResult).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(submitBackend.calls)).toEqual([]);
 
         // submitPrompt (steer)
@@ -231,7 +239,11 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
           "change direction",
           makeCtx(steerBackend.request, HC_CAPABILITIES, { delivery: "steer" }),
         );
-        expect(steerResult).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        expect(steerResult).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(steerBackend.calls)).toEqual([]);
       },
     );
@@ -260,13 +272,21 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
         const checkBackend = makeHarnessBackend({ harness, readResult: plain });
         expect(
           await adapter.checkPromptInput!(target, "hello", makeCtx(checkBackend.request, HC_CAPABILITIES)),
-        ).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        ).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(checkBackend.calls)).toEqual([]);
 
         const submitBackend = makeHarnessBackend({ harness, readResult: plain });
         expect(
           await adapter.submitPrompt(target, "hello", makeCtx(submitBackend.request, HC_CAPABILITIES)),
-        ).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        ).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(submitBackend.calls)).toEqual([]);
       },
     );
@@ -286,7 +306,11 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
           "hello",
           makeCtx(checkBackend.request, HC_CAPABILITIES),
         );
-        expect(checkResult).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        expect(checkResult).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(checkBackend.calls)).toEqual([]);
 
         const submitBackend = makeHarnessBackend({ harness, readResult: failingRead });
@@ -295,7 +319,11 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
           "hello",
           makeCtx(submitBackend.request, HC_CAPABILITIES),
         );
-        expect(submitResult).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        expect(submitResult).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(submitBackend.calls)).toEqual([]);
 
         const steerBackend = makeHarnessBackend({ harness, readResult: failingRead });
@@ -304,7 +332,11 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
           "steer text",
           makeCtx(steerBackend.request, HC_CAPABILITIES, { delivery: "steer" }),
         );
-        expect(steerResult).toEqual({ type: "rejected", message: EXPECTED_REJECTION_MESSAGE });
+        expect(steerResult).toEqual({
+          type: "rejected",
+          message: EXPECTED_REJECTION_MESSAGE,
+          reason: "terminal_screen_unrecognised",
+        });
         expect(writeCallsOf(steerBackend.calls)).toEqual([]);
       },
     );

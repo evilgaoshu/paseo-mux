@@ -1,10 +1,17 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
+import { hasAgyPanelMarker } from "../server/harness/agy/panel-markers.js";
+import { hasClaudePanelMarker } from "../server/harness/claude/panel-markers.js";
+import { hasCodexPanelMarker } from "../server/harness/codex/panel-markers.js";
 import { submitPiPrompt } from "../server/harness/pi/input-routing.js";
+import { createTuiPromptSupport } from "../server/harness/tui-prompt.js";
 import type {
   HarnessAdapter,
   HarnessCommand,
@@ -117,7 +124,11 @@ interface RigOptions {
   detectTerminalPanelMarker?: HarnessAdapter["detectTerminalPanelMarker"] | null;
   inspectInput?: HarnessAdapter["inspectInput"];
   listCommands?: readonly HarnessCommand[];
+  checkPromptInput?: HarnessAdapter["checkPromptInput"];
+  imagePasteMode?: HarnessAdapter["imagePasteMode"];
   submitPrompt?: HarnessAdapter["submitPrompt"];
+  tuiSupport?: Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker">;
+  onPaneRead?: () => Promise<string> | string;
   inProcessResetCommand?: "/clear" | "/new";
   checkResetInput?: HarnessAdapter["checkResetInput"];
   submitInProcessReset?: HarnessAdapter["submitInProcessReset"];
@@ -181,8 +192,10 @@ async function setupRig(opts: RigOptions = {}) {
   const adapter: HarnessAdapter = {
     ...base,
     supportsSteer: true,
+    ...(opts.imagePasteMode ? { imagePasteMode: opts.imagePasteMode } : {}),
     ...(opts.sessionRefTiming ? { sessionRefTiming: opts.sessionRefTiming } : {}),
     ...(opts.inProcessResetCommand ? { inProcessResetCommand: opts.inProcessResetCommand } : {}),
+    ...(opts.checkPromptInput ? { checkPromptInput: opts.checkPromptInput } : {}),
     ...(opts.checkResetInput ? { checkResetInput: opts.checkResetInput } : {}),
     ...(opts.submitInProcessReset
       ? {
@@ -199,31 +212,35 @@ async function setupRig(opts: RigOptions = {}) {
     ...(opts.listCommands ? { listCommands: async () => opts.listCommands! } : {}),
     inspectInput: opts.inspectInput ?? (async ({ pid }) => ({ pid, instanceId: `${pid}@${procStartToken}` })),
     classifySlashInput: opts.classifySlashInput ?? defaultClassifier,
-    ...(opts.detectTerminalPanelMarker === null
-      ? {}
-      : { detectTerminalPanelMarker: opts.detectTerminalPanelMarker ?? (() => false) }),
-    ...(opts.inspectTerminalOverlay === null
-      ? {}
+    ...(opts.tuiSupport
+      ? opts.tuiSupport
       : {
-          inspectTerminalOverlay: async () => {
-            overlayInspectCalls++;
-            if (opts.inspectTerminalOverlay) return opts.inspectTerminalOverlay();
-            return overlayState;
-          },
+          ...(opts.detectTerminalPanelMarker === null
+            ? {}
+            : { detectTerminalPanelMarker: opts.detectTerminalPanelMarker ?? (() => false) }),
+          ...(opts.inspectTerminalOverlay === null
+            ? {}
+            : {
+                inspectTerminalOverlay: async () => {
+                  overlayInspectCalls++;
+                  if (opts.inspectTerminalOverlay) return opts.inspectTerminalOverlay();
+                  return overlayState;
+                },
+              }),
+          submitPrompt: opts.submitPrompt
+            ? async (target, text, ctx) => {
+                submissions.push({ text, delivery: ctx.delivery, ref: target.ref });
+                return opts.submitPrompt!(target, text, ctx);
+              }
+            : async (target, text, ctx): Promise<PromptDelivery> => {
+                submissions.push({ text, delivery: ctx.delivery, ref: target.ref });
+                return { type: "accepted" };
+              },
         }),
     openTranscript: (locator) => {
       const store = transcriptsById[locator.nativeSessionKey] ?? defaultTranscript;
       return makeFakeAdapter(store).openTranscript(locator);
     },
-    submitPrompt: opts.submitPrompt
-      ? async (target, text, ctx) => {
-          submissions.push({ text, delivery: ctx.delivery, ref: target.ref });
-          return opts.submitPrompt!(target, text, ctx);
-        }
-      : async (target, text, ctx): Promise<PromptDelivery> => {
-          submissions.push({ text, delivery: ctx.delivery, ref: target.ref });
-          return { type: "accepted" };
-        },
     isOccupant: (info) => info.foreground_processes.some((p) => p.name === "fake"),
   };
 
@@ -251,6 +268,16 @@ async function setupRig(opts: RigOptions = {}) {
     listAgents: async () => [structuredClone(agent)],
     request: mockBackendRequest(async (method, params) => {
       sentReqs.push({ method, params });
+      if (method === "pane.read" && opts.onPaneRead) {
+        const text = await opts.onPaneRead();
+        return { type: "pane_read", read: { pane_id: agent.pane_id, text } };
+      }
+      if (method === "agent.get") {
+        return { type: "agent_info", agent: structuredClone(agent) };
+      }
+      if (method === "agent.prompt") {
+        return { type: "agent_prompted", agent: structuredClone(agent) };
+      }
       if (method === "pane.process_info") {
         return {
           type: "pane_process_info",
@@ -1309,5 +1336,241 @@ describe("slash-command classes and terminal overlay", () => {
     expect(statusRig.session.state.pending?.softSlashCommand).toBeUndefined();
     expect(statusRig.session.state.workingSeen).toBe(true);
     expect(statusRig.session.state.tracker.isActive).toBe(true);
+  });
+
+  it("Bug B: pre-send panel marker refusal sets terminalOverlay='open' and immediate Stop sends Esc to close it across claude/codex/agy and backends", async () => {
+    const fixturesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
+    const cases = [
+      {
+        harness: "claude" as const,
+        label: "Claude Code",
+        detectPanelMarker: hasClaudePanelMarker,
+        panelFile: "claude/slash-diff-5.0s.screen.txt",
+        idleFile: "claude/idle.screen.txt",
+        requireRecognisedInputBox: false, // tmux-like: passive reconcile would otherwise skip overlay checks
+      },
+      {
+        harness: "codex" as const,
+        label: "Codex",
+        detectPanelMarker: hasCodexPanelMarker,
+        panelFile: "codex/slash-diff-1.5s.screen.txt",
+        idleFile: "codex/idle.screen.txt",
+        requireRecognisedInputBox: true, // herdr-core-like
+      },
+      {
+        harness: "agy" as const,
+        label: "Antigravity",
+        detectPanelMarker: hasAgyPanelMarker,
+        panelFile: "agy/slash-effort-1.5s.screen.txt",
+        idleFile: "agy/idle-ansi.screen.txt",
+        requireRecognisedInputBox: true,
+      },
+    ];
+
+    for (const c of cases) {
+      const panelScreen = await readFile(path.join(fixturesDir, c.panelFile), "utf8");
+      const idleScreen = await readFile(path.join(fixturesDir, c.idleFile), "utf8");
+      let currentScreen = idleScreen;
+      const tuiSupport = createTuiPromptSupport({
+        harness: c.harness,
+        label: c.label,
+        nativeKind: FAKE_HARNESS_ID,
+        detectPanelMarker: c.detectPanelMarker,
+      });
+
+      const rig = await setupRig({
+        tuiSupport,
+        onPaneRead: () => currentScreen,
+        capabilities: {
+          ansiScreenRead: !c.requireRecognisedInputBox,
+          requireRecognisedInputBox: c.requireRecognisedInputBox,
+          nativeInterrupt: c.requireRecognisedInputBox,
+        },
+      });
+      expect(rig.session.state.terminalOverlay).toBe("closed");
+
+      // Open panel directly in terminal (no backend status event / no 30s fallback reconcile yet).
+      currentScreen = panelScreen;
+      await rig.session.prompt(textPrompt(`panel-${c.harness}`, "hello"));
+
+      const res = promptResultsOf(rig.events, `panel-${c.harness}`)[0]?.result;
+      expect(res, c.harness).toMatchObject({ type: "failed", error: { code: "not_written" } });
+      expect(
+        rig.sentReqs.some((r) => r.method === "agent.prompt" || r.method === "pane.send_text" || r.method === "pane.send_keys"),
+        `${c.harness} must write zero bytes`,
+      ).toBe(false);
+      expect(rig.session.state.terminalOverlay, c.harness).toBe("open");
+      expect(noticesOf(rig.events, "terminal-overlay").at(-1)?.notice.title, c.harness).toBe(
+        "A panel is open in the terminal",
+      );
+
+      // Immediate Stop closes the panel by sending Esc (never pane.interrupt), and transitions back to "closed".
+      rig.sentReqs.length = 0;
+      const origRead = currentScreen;
+      // Esc closes the panel before closeTerminalOverlayOnStop re-inspects the screen.
+      let escSent = false;
+      const wrappedSession = rig.session;
+      const origRequest = wrappedSession.deps.request;
+      wrappedSession.deps.request = mockBackendRequest(async (method, params, reqOpts) => {
+        if (method === "pane.send_keys") {
+          escSent = true;
+          currentScreen = idleScreen;
+        }
+        return origRequest(method, params, reqOpts);
+      });
+      expect(origRead).toBe(panelScreen);
+
+      await rig.session.interrupt(`stop-${c.harness}`);
+      expect(escSent, `${c.harness} Stop must send Esc`).toBe(true);
+      expect(rig.sentReqs.some((r) => r.method === "pane.interrupt"), c.harness).toBe(false);
+      const escReq = rig.sentReqs.find((r) => r.method === "pane.send_keys");
+      expect(escReq?.params, c.harness).toMatchObject({
+        pane_id: "hc:t1",
+        keys: ["escape"],
+        check_writable: true,
+        expected_pid: 100,
+      });
+      expect(rig.session.state.terminalOverlay, c.harness).toBe("closed");
+      expect(noticesOf(rig.events, "terminal-overlay").at(-1)?.notice.dismissed, c.harness).toBe(true);
+    }
+  });
+
+  it("Bug B: overlay-unrecognised refusal on requireRecognisedInputBox sets terminalOverlay='unknown' and Stop closes it", async () => {
+    const fixturesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
+    const idleScreen = await readFile(path.join(fixturesDir, "claude/idle.screen.txt"), "utf8");
+    const unrecognisedScreen = "Custom modal without box chrome\nNo known footer marker";
+
+    for (const mode of ["unrecognised_screen", "read_failed"] as const) {
+      let screenMode: "idle" | "unrecognised" | "fail" = "idle";
+      const tuiSupport = createTuiPromptSupport({
+        harness: "claude",
+        label: "Claude Code",
+        nativeKind: FAKE_HARNESS_ID,
+        detectPanelMarker: hasClaudePanelMarker,
+      });
+      const rig = await setupRig({
+        tuiSupport,
+        onPaneRead: () => {
+          if (screenMode === "fail") throw new Error("pane.read failed");
+          return screenMode === "unrecognised" ? unrecognisedScreen : idleScreen;
+        },
+        capabilities: {
+          ansiScreenRead: false,
+          requireRecognisedInputBox: true,
+          nativeInterrupt: true,
+        },
+      });
+      expect(rig.session.state.terminalOverlay).toBe("closed");
+
+      screenMode = mode === "read_failed" ? "fail" : "unrecognised";
+      await rig.session.prompt(textPrompt(`unk-${mode}`, "hello"));
+
+      const res = promptResultsOf(rig.events, `unk-${mode}`)[0]?.result;
+      expect(res, mode).toMatchObject({ type: "failed", error: { code: "not_written" } });
+      expect(rig.session.state.terminalOverlay, mode).toBe("unknown");
+      const notice = noticesOf(rig.events, "terminal-overlay").at(-1);
+      expect(notice?.notice.title, mode).toBe("A panel may be open in the terminal");
+      expect(notice?.notice.dismissed, mode).toBeUndefined();
+
+      // Immediate Stop sends Esc via closeTerminalOverlayOnStop and returns to "closed" once idle screen returns.
+      rig.sentReqs.length = 0;
+      const origRequest = rig.session.deps.request;
+      rig.session.deps.request = mockBackendRequest(async (method, params, reqOpts) => {
+        if (method === "pane.send_keys") {
+          screenMode = "idle";
+        }
+        return origRequest(method, params, reqOpts);
+      });
+
+      await rig.session.interrupt(`stop-unk-${mode}`);
+      expect(rig.sentReqs.some((r) => r.method === "pane.interrupt"), mode).toBe(false);
+      const escReq = rig.sentReqs.find((r) => r.method === "pane.send_keys");
+      expect(escReq?.params, mode).toMatchObject({
+        pane_id: "hc:t1",
+        keys: ["escape"],
+        check_writable: true,
+        expected_pid: 100,
+      });
+      expect(rig.session.state.terminalOverlay, mode).toBe("closed");
+      expect(noticesOf(rig.events, "terminal-overlay").at(-1)?.notice.dismissed, mode).toBe(true);
+    }
+  });
+
+  it("Bug B: updates terminalOverlay strictly from machine-readable reason across checkPromptInput, local/session slash, and steer — never from message text", async () => {
+    // 1. Message text mentioning "panel" without machine-readable reason must NOT flip terminalOverlay.
+    const noReasonRig = await setupRig({
+      submitPrompt: async () => ({
+        type: "rejected",
+        message: "A panel or dialog is open in the terminal; close it there, then send again.",
+      }),
+    });
+    await noReasonRig.session.prompt(textPrompt("no-reason", "hello"));
+    expect(noReasonRig.session.state.terminalOverlay).toBe("closed");
+
+    // 2. Local slash refusal with reason="terminal_panel_open" sets "open".
+    const localRig = await setupRig({
+      submitPrompt: async () => ({
+        type: "rejected",
+        message: "refused",
+        reason: "terminal_panel_open",
+      }),
+    });
+    await localRig.session.prompt(textPrompt("local-panel", "/cost"));
+    expect(localRig.session.state.terminalOverlay).toBe("open");
+
+    // 3. Session slash checkResetInput refusal with reason="terminal_screen_unrecognised" sets "unknown".
+    const resetRig = await setupRig({
+      inProcessResetCommand: "/clear",
+      checkResetInput: async () => ({
+        type: "rejected",
+        message: "unrecognised",
+        reason: "terminal_screen_unrecognised",
+      }),
+    });
+    await resetRig.session.prompt(textPrompt("reset-unk", "/clear"));
+    expect(resetRig.session.state.terminalOverlay).toBe("unknown");
+
+    // 4. Image-paste checkPromptInput refusal with reason="terminal_panel_open" sets "open".
+    const imageRig = await setupRig({
+      imagePasteMode: "bracketed-each",
+      checkPromptInput: async () => ({
+        type: "rejected",
+        message: "panel open",
+        reason: "terminal_panel_open",
+      }),
+    });
+    await imageRig.session.prompt({
+      clientMessageId: "img-panel",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", mimeType: "image/png" },
+          { type: "text", text: "describe" },
+        ],
+      },
+    });
+    expect(imageRig.session.state.terminalOverlay).toBe("open");
+
+    // 5. Mid-turn steer refusal with reason="terminal_panel_open" sets "open".
+    let allowFirst = true;
+    const steerRig = await setupRig({
+      submitPrompt: async () => {
+        if (allowFirst) {
+          allowFirst = false;
+          return { type: "accepted" };
+        }
+        return {
+          type: "rejected",
+          message: "panel open during steer",
+          reason: "terminal_panel_open",
+        };
+      },
+    });
+    await steerRig.session.prompt(textPrompt("turn-1", "start work"));
+    steerRig.setStatus("working");
+    await steerRig.session.live.reconcile();
+    await steerRig.session.prompt(textPrompt("steer-panel", "adjust", "steer"));
+    expect(steerRig.session.state.terminalOverlay).toBe("open");
   });
 });

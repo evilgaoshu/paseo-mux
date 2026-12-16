@@ -21,9 +21,14 @@ const AGY_SCROLLABLE_VIEWER_FOOTER_RE = /^\s*↑\/↓\s+Scroll\s*·\s*pgup\/pgdo
  * Detect interactive Antigravity (`agy`) TUI panels drawn below or replacing the composer
  * (such as `/effort`, `/model`, `/usage`), without false-positiving on normal `esc to cancel` footers.
  */
-export const hasAgyPanelMarker: (screenText: string) => boolean = createPanelMarkerDetector([
-  (line) => AGY_KEYBOARD_ESC_FOOTER_RE.test(line),
-  (line) => AGY_ESC_PANEL_ACTION_FOOTER_RE.test(line),
-  (line) => AGY_EFFORT_SLIDER_RE.test(line),
-  (line) => AGY_SCROLLABLE_VIEWER_FOOTER_RE.test(line),
-]);
+export const hasAgyPanelMarker: (screenText: string) => boolean = createPanelMarkerDetector(
+  [
+    (line) => AGY_KEYBOARD_ESC_FOOTER_RE.test(line),
+    (line) => AGY_ESC_PANEL_ACTION_FOOTER_RE.test(line),
+    (line) => AGY_EFFORT_SLIDER_RE.test(line),
+    (line) => AGY_SCROLLABLE_VIEWER_FOOTER_RE.test(line),
+  ],
+  {
+    excludeComposerInterior: true,
+  },
+);

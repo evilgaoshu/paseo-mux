@@ -217,4 +217,115 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
     expect(checked).toBeGreaterThanOrEqual(25);
   });
+
+  it("ignores transcript lines (and composer drafts) quoting panel marker phrases above the composer while still detecting all real panels", async () => {
+    const claudeIdle = stripAnsi(await readFixtureScreen("claude/idle.screen.txt"));
+    const codexIdle = stripAnsi(await readFixtureScreen("codex/idle.screen.txt"));
+    const agyIdle = stripAnsi(await readFixtureScreen("agy/idle-ansi.screen.txt"));
+    const piIdle = stripAnsi(await readFixtureScreen("pi/idle.screen.txt"));
+
+    const insertAboveFirstRule = (idleScreen: string, quotedLines: readonly string[]): string => {
+      const rows = idleScreen.split(/\r?\n/);
+      const ruleIdx = rows.findIndex((line) => /^\s*[─━═]{8,}\s*$/.test(line));
+      expect(ruleIdx).toBeGreaterThan(0);
+      return [...rows.slice(0, ruleIdx), ...quotedLines, ...rows.slice(ruleIdx)].join("\n");
+    };
+
+    // 1. Claude: verbatim panel markers in transcript immediately above the composer must NOT false-positive.
+    const claudeQuoted = insertAboveFirstRule(claudeIdle, [
+      "● Here are the footer strings from the docs:",
+      "  esc to close",
+      "  ←/→ to switch · esc to close",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+      "  esc to cancel",
+      "  Settings  Status   Config   Usage   Stats",
+    ]);
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeQuoted)).toBe(false);
+    expect(await inspectOverlayOnScreen(claudeAdapter, claudeQuoted)).toBe("closed");
+
+    // Claude: multiline draft quoting `esc to close` inside composer must NOT trigger panel marker.
+    const claudeDraftQuotingMarker = [
+      "────────────────────────────────────────────────────────────────────────",
+      "❯ Explain what this footer means:",
+      "  esc to close",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ? for shortcuts",
+    ].join("\n");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeDraftQuotingMarker)).toBe(false);
+
+    // Claude: floating /diff panel with transcript above it STILL detects, and standalone floating box STILL detects.
+    const claudeDiffWithTranscript = [
+      "● Previous assistant reply mentioning esc to close",
+      await readFixtureScreen("claude/slash-diff-5.0s.screen.txt"),
+    ].join("\n");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeDiffWithTranscript)).toBe(true);
+    const claudeStandaloneFloating = [
+      "╭──────────────────────────────────────────────────────────────────✕─╮",
+      "│ Uncommitted changes                                                │",
+      "│ ↑/↓ to select · enter to view · esc to close                       │",
+      "╰────────────────────────────────────────────────────────────────────╯",
+    ].join("\n");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeStandaloneFloating)).toBe(true);
+
+    // 2. Codex: verbatim panel markers in transcript above bordered OR unbordered composer (including below a markdown rule).
+    const codexQuoted = insertAboveFirstRule(codexIdle, [
+      "Here are the Codex key hints:",
+      "  esc close",
+      "  enter select · esc back",
+      "  ←/→ tabs · ↑/↓/j/k select · esc close",
+    ]);
+    expect(codexAdapter.detectTerminalPanelMarker!(codexQuoted)).toBe(false);
+    expect(await inspectOverlayOnScreen(codexAdapter, codexQuoted)).toBe("closed");
+
+    const codexUnborderedWithTranscript = [
+      "Codex reply:",
+      "────────────────────────────────────────────────────────",
+      "  enter select · esc back",
+      "  ←/→ tabs · ↑/↓/j/k select · esc close",
+      "  esc close",
+      "› Ask Codex to do anything",
+      "  ? for shortcuts · 95% context left",
+    ].join("\n");
+    expect(codexAdapter.detectTerminalPanelMarker!(codexUnborderedWithTranscript)).toBe(false);
+
+    // 3. Antigravity (agy): verbatim panel markers in transcript above composer (plain rule or rounded box) or inside draft.
+    const agyQuoted = insertAboveFirstRule(agyIdle, [
+      "Panel controls documented here:",
+      "  Keyboard: ←/→ Effort  enter Select  esc Go Back",
+      "  ↑/↓ Scroll · pgup/pgdown Page · esc Close",
+      "  ◂      ●━━━━━━━━━━●━━━━━━━━━━◉──────────○      ▸",
+    ]);
+    expect(agyAdapter.detectTerminalPanelMarker!(agyQuoted)).toBe(false);
+    expect(await inspectOverlayOnScreen(agyAdapter, agyQuoted)).toBe("closed");
+
+    const agyRoundedBoxWithTranscript = [
+      "Keyboard: ←/→ Effort  enter Select  esc Go Back",
+      "╭────────────────────────────────────────────────────────────────────────╮",
+      "│ > explain esc Close                                                    │",
+      "╰────────────────────────────────────────────────────────────────────────╯",
+      "  ? for shortcuts",
+    ].join("\n");
+    expect(agyAdapter.detectTerminalPanelMarker!(agyRoundedBoxWithTranscript)).toBe(false);
+
+    // 4. Pi: verbatim panel markers in transcript immediately above Pi's idle composer must NOT false-positive.
+    const piQuoted = insertAboveFirstRule(piIdle, [
+      "Pi selector footer strings:",
+      "  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel",
+      "  Type to search · enter/space to change",
+      "  tab scope · ctrl+s sort",
+      "  escape/ctrl+c close",
+    ]);
+    expect(piAdapter.detectTerminalPanelMarker!(piQuoted)).toBe(false);
+
+    // Pi: tall selector panel whose top horizontal rule scrolled off-screen STILL detects.
+    const piTallSettingsPanelScrolledOffTop = [
+      "  Auto-compact               on",
+      "  Show thinking              on",
+      "  Type to search · enter/space to change · escape/ctrl+c cancel",
+      "────────────────────────────────────────────────────────────────────────",
+      "/tmp/pmx-workspace (master)",
+      "$0.000 (sub) 0.0%/1.0M (auto)",
+    ].join("\n");
+    expect(piAdapter.detectTerminalPanelMarker!(piTallSettingsPanelScrolledOffTop)).toBe(true);
+  });
 });

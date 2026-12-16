@@ -300,6 +300,7 @@ export function createTuiPromptSupport(
         return {
           type: "rejected",
           message: UNRECOGNISED_SCREEN_MESSAGE,
+          reason: "terminal_panel_open",
         };
       }
       const parsed: ParsedInputBox = screen !== null ? parseInputBox(options.harness, screen) : { kind: "unknown" };
@@ -313,6 +314,7 @@ export function createTuiPromptSupport(
         return {
           type: "rejected",
           message: UNRECOGNISED_SCREEN_MESSAGE,
+          reason: "terminal_screen_unrecognised",
         };
       }
       if (
@@ -421,6 +423,7 @@ export function createTuiPromptSupport(
             return {
               type: "written_not_submitted",
               message: formatWrittenNotSubmitted("unrecognised", undefined, "images"),
+              reason: "terminal_panel_open",
             };
           }
           const preParsed: ParsedInputBox =
@@ -465,6 +468,7 @@ export function createTuiPromptSupport(
           return {
             type: "rejected",
             message: UNRECOGNISED_SCREEN_MESSAGE,
+            reason: "terminal_panel_open",
           };
         }
         const preParsed: ParsedInputBox =
@@ -480,6 +484,7 @@ export function createTuiPromptSupport(
           return {
             type: "rejected",
             message: UNRECOGNISED_SCREEN_MESSAGE,
+            reason: "terminal_screen_unrecognised",
           };
         }
         if (

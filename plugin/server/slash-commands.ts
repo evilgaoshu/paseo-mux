@@ -11,6 +11,7 @@ import type {
   PromptDelivery,
   PromptDeliveryContext,
   PromptErrorCode,
+  PromptRejectionReason,
   SlashCommandEffect,
   TerminalOverlayState,
 } from "./harness/types.js";
@@ -204,6 +205,22 @@ export function applyTerminalOverlayState(session: MuxHarnessSession, next: Term
       });
     }
   }
+}
+
+/** Apply `terminalOverlay` state from a machine-readable panel/unrecognised-screen refusal reason. */
+export function applyTerminalOverlayFromRejection(
+  session: MuxHarnessSession,
+  rejection: { readonly reason?: PromptRejectionReason },
+): boolean {
+  if (rejection.reason === "terminal_panel_open") {
+    applyTerminalOverlayState(session, "open");
+    return true;
+  }
+  if (rejection.reason === "terminal_screen_unrecognised") {
+    applyTerminalOverlayState(session, "unknown");
+    return true;
+  }
+  return false;
 }
 
 async function inspectOverlayOnce(
@@ -453,6 +470,9 @@ export async function deliverLocalSlashCommand(params: {
     return;
   }
   if (outcome.type !== "accepted") {
+    if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
+      applyTerminalOverlayFromRejection(session, outcome);
+    }
     settleNonAcceptedDelivery(outcome, fail);
     return;
   }
@@ -667,6 +687,7 @@ export async function deliverSessionSlashCommand(params: {
         return;
       }
       if (preCheck) {
+        applyTerminalOverlayFromRejection(session, preCheck);
         fail(preCheck.message, "not_written", "pre_send_check_rejected");
         return;
       }
@@ -710,6 +731,9 @@ export async function deliverSessionSlashCommand(params: {
       return;
     }
     if (outcome.type !== "accepted") {
+      if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
+        applyTerminalOverlayFromRejection(session, outcome);
+      }
       settleNonAcceptedDelivery(outcome, fail);
       return;
     }

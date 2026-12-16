@@ -93,7 +93,7 @@ export class LiveSession {
     } else if (state === "completed" || state === "failed" || state === "canceled") {
       this.screenTurn = turnId;
       clearSoftSlashTimer(this.session);
-    clearWorkingPulseTimer(this.session);
+      clearWorkingPulseTimer(this.session);
       if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
       dropUnmatchedSlashSteers(this.session, turnId);
       this.reconcileQueuedPromptExpiry();
@@ -492,8 +492,9 @@ export class LiveSession {
    * At most one reconcile waits behind the running work. It reads the state when it starts, so a caller that joins it
    * observes state at least as new as its own call: the latest state wins and a burst never grows the queue.
    */
-  reconcile(): Promise<void> {
+  reconcile(options?: { skipOverlay?: boolean }): Promise<void> {
     if (this.queuedReconcile) return this.queuedReconcile;
+    const skipOverlay = options?.skipOverlay === true;
     const next = this.serialize(async () => {
       this.queuedReconcile = null;
       const session = this.session;
@@ -564,7 +565,7 @@ export class LiveSession {
         if (this.statusEvidence) this.armDeadline();
         else this.checkEarlyAbort(generation);
         this.updateUnknownNotice(this.evaluateVerdict(agent.agent_status));
-        if (!overlayChecked) await reconcileTerminalOverlay(session, agent, generation);
+        if (!overlayChecked && !skipOverlay) await reconcileTerminalOverlay(session, agent, generation);
         if (!session.current(generation) || state.outcome !== "active") return;
         await session.completeInitialValidation(generation);
       } catch (error) {
