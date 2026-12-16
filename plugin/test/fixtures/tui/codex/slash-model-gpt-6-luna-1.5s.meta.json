@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-model-gpt-6-luna-1.5s",
+  "description": "Codex /model <arg> switches model locally without opening a panel",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "chatgpt",
+  "captureOffsetMs": 1500,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model gpt-6-luna + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-16T02:31:10.412Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "9aa54248d4de62767f84c444db6a3daaf57ebde98f070d00cce8bd7088b23e62"
+}

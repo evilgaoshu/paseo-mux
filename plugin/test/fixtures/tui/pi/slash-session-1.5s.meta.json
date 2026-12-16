@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "slash-session-1.5s",
+  "description": "Pi /session prints Session Info inline without opening a panel (mismatch: table=panel, observed=local)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "google-ai-ultra",
+  "captureOffsetMs": 1500,
+  "cliVersion": "1.10.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/session + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--model",
+    "google-ai-ultra/gemini-3.5-flash-lite",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "edb7eea9b1c47ca185d5cecf892f120219070341c7e8af44672af1620d8790ea"
+}

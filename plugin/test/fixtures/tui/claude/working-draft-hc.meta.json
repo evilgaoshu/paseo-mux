@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "working-draft-hc",
+  "description": "Mid-turn working screen with unsent draft 'follow-up note' in herdr-core (plain terminal.read; OSC 7501 working)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "herdr-core",
+  "auth": "api_key",
+  "captureOffsetMs": 2200,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "herdrCoreVersion": "hc 0.1.23",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "follow-up note (typed mid-turn without Enter)",
+  "captureArgs": [
+    "terminal.read",
+    "--lines",
+    "0"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku",
+    "--permission-mode",
+    "auto"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "64f691dc8800b3351dd6587ed9075f65009351f20a93e6d420b02f36d1022f4a"
+}

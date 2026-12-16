@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-diff-5.0s",
+  "description": "Claude /diff opens floating box above composer (missing from table; inspectTerminalOverlay falsely returns closed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "api_key",
+  "captureOffsetMs": 5000,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/diff + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "91ec60e66fb58e46ae9fd0747fa0eff3da801902213acaac81f3918535491059"
+}

@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "slash-thinking-1.5s",
+  "description": "Pi /thinking opens Thinking Level picker (missing from table; fallback overlay=closed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "google-ai-ultra",
+  "captureOffsetMs": 1500,
+  "cliVersion": "1.10.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/thinking + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--model",
+    "google-ai-ultra/gemini-3.5-flash-lite",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "86c5a3bef9877105cfedf1ab948554116b12f93fba8e9288a470b76e10ed308f"
+}

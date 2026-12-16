@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "working-draft",
+  "description": "Mid-turn working screen with unsent draft 'follow-up note' in tmux (ANSI; keeps Working + esc to interrupt)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "chatgpt",
+  "captureOffsetMs": 5500,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "follow-up note (typed mid-turn without Enter)",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon",
+    "-m",
+    "gpt-6-luna",
+    "--ask-for-approval",
+    "on-request",
+    "--sandbox",
+    "read-only"
+  ],
+  "capturedAt": "2026-12-16T02:31:10.412Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "5f1e61aaec43ccdad4aa939ccb6223e4e3439c25efa739f74f4ad4f5325abab3"
+}

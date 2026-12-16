@@ -1,0 +1,41 @@
+
+ [38;5;3mWarning: tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf
+[39m [38;5;3mand restart tmux.[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;4m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[39mThinking Level
+
+Shift+Tab cycles thinking levels in-session
+
+> [7m [0m
+
+[38;5;5m→ ✓ minimal   Very brief reasoning (~1k tokens)[39m
+    low[2m       Light reasoning (~2k tokens)[0m
+    medium[2m    Moderate reasoning (~8k tokens)[0m
+    high[2m      Deep reasoning (~16k tokens)[0m
+
+[2m  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel[0m
+[38;5;4m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[2m[39m/tmp/pmx-workspace (master)[0m
+[2m$0.000 (sub) 0.0%/1.0M (auto)                                                            gemini-3.5-flash-lite • minimal
+

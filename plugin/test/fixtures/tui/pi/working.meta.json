@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "working",
+  "description": "Mid-turn working screen at ~2s in tmux (ANSI; top border shows '── ⠼ Working ──')",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "google-ai-ultra",
+  "captureOffsetMs": 2000,
+  "cliVersion": "1.10.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "List the files in this directory with a shell command, then count from 1 to 40, one number per line.",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--model",
+    "google-ai-ultra/gemini-3.5-flash-lite",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-mcp",
+    "--no-context-files",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "27ab5af52a859ee10acccc4ad45f2147b0b14c64e04ff99896c389de164ef962"
+}

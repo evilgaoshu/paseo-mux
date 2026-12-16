@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-doctor-5.0s",
+  "description": "Claude /doctor triggers an agentic turn running diagnostics (mismatch: table=local, observed=turn)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "api_key",
+  "captureOffsetMs": 5000,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/doctor + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "9b986bada1a1b2569a9578e3a8fd2f9cb345e1799d5e2717da0891d72850e372"
+}

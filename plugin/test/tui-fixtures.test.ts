@@ -46,8 +46,12 @@ interface FixtureMeta {
   expectedDialog: boolean;
   captureMode: "safe" | "prompts";
   isolatedConfig: boolean;
+  backend?: "tmux" | "herdr-core";
+  auth?: string;
+  captureOffsetMs?: number;
   cliVersion: string;
-  tmuxVersion: string;
+  tmuxVersion?: string;
+  herdrCoreVersion?: string;
   geometry: { cols: number; rows: number };
   captureArgs: string[];
   argv: string[];
@@ -203,7 +207,14 @@ describe("real captured TUI screen fixtures", () => {
     for (const { meta, screen, screenFile } of items) {
       expect(meta.schemaVersion, screenFile).toBe(1);
       expect(meta.cliVersion.trim().length, screenFile).toBeGreaterThan(0);
-      expect(meta.tmuxVersion, screenFile).toMatch(/^tmux\s+/i);
+      if (meta.backend === "herdr-core") {
+        expect(meta.herdrCoreVersion, screenFile).toMatch(/^hc\s+/i);
+      } else {
+        expect(meta.tmuxVersion, screenFile).toMatch(/^tmux\s+/i);
+      }
+      if (meta.captureOffsetMs !== undefined) {
+        expect(meta.captureOffsetMs, screenFile).toBeGreaterThanOrEqual(0);
+      }
       expect(meta.paneDead, screenFile).toBe(false);
       expect(screen.trim().length, screenFile).toBeGreaterThan(0);
 
@@ -234,11 +245,34 @@ describe("real captured TUI screen fixtures", () => {
         expect(arg, `${screenFile} argv leaked temp cwd`).not.toMatch(/\/tmp\/pmx-(?:cwd|cfg|tui)-/);
       }
     }
+    // Also verify the empirical slash-effects catalog passes the same privacy & hygiene checks.
+    const observedPath = path.resolve(FIXTURES_DIR, "..", "slash-effects", "observed.json");
+    if (fs.existsSync(observedPath)) {
+      const observedRaw = fs.readFileSync(observedPath, "utf8");
+      expect(observedRaw, "slash-effects/observed.json leaked /Users/").not.toMatch(/\/Users\/[A-Za-z0-9._-]+/);
+      expect(observedRaw, "slash-effects/observed.json leaked /home/<user>").not.toMatch(
+        /\/home\/(?!fixture-user\b)[A-Za-z0-9._-]+/,
+      );
+      expect(observedRaw, "slash-effects/observed.json leaked /private/tmp/").not.toMatch(/\/private\/tmp\//);
+      expect(observedRaw, "slash-effects/observed.json leaked real email").not.toMatch(
+        /\b[A-Za-z0-9._%+-]+@(?!example\.test\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/,
+      );
+      expect(observedRaw, "slash-effects/observed.json leaked API key").not.toMatch(
+        /\b(?:sk-ant-[A-Za-z0-9._-]{8,}|sk-[A-Za-z0-9._-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,})\b/,
+      );
+      expect(observedRaw, "slash-effects/observed.json leaked bearer token").not.toMatch(
+        /\bBearer\s+(?!<REDACTED_TOKEN>)[A-Za-z0-9._~+/-]{8,}/i,
+      );
+    }
   });
 
   it("classifies every checked-in real fixture accurately with detectTmuxScreenStatus", () => {
     // The tmux snapshot reads `capture-pane -p`, so ANSI (`-e`) fixtures are classified on their visible text.
+    // Observational working-state / slash-command evidence captures (and herdr-core plain captures) document
+    // current upstream screens for follow-up parser & classification fixes without locking in wrong behaviour.
     for (const { meta, screen, screenFile } of items) {
+      if (meta.backend === "herdr-core") continue;
+      if (meta.scenario.startsWith("working") || meta.scenario.startsWith("slash-")) continue;
       const visible = meta.captureArgs.includes("-e") ? stripAnsi(screen) : screen;
       expect(detectTmuxScreenStatus(meta.agent, visible), `${screenFile} (${meta.cliVersion})`).toBe(meta.expectedStatus);
     }

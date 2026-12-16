@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "working-draft-hc",
+  "description": "Mid-turn working screen with unsent draft 'follow-up note' in herdr-core (plain terminal.read; OSC 7501 working)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "backend": "herdr-core",
+  "auth": "google_oauth",
+  "captureOffsetMs": 5500,
+  "cliVersion": "1.5.31",
+  "herdrCoreVersion": "hc 0.1.23",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "follow-up note (typed mid-turn without Enter)",
+  "captureArgs": [
+    "terminal.read",
+    "--lines",
+    "0"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "87030a3d7900b9e9dd5b71e8f4cd5d1a9164ca5a9ab7a5057bac8af51020e67a"
+}

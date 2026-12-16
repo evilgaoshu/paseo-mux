@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "slash-model-1.5s",
+  "description": "Agy /model (no args) opens model+effort picker; parseInputBox falsely matches '>' cursor as empty composer (overlay=closed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "backend": "tmux",
+  "auth": "google_oauth",
+  "captureOffsetMs": 1500,
+  "cliVersion": "1.5.31",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "907f32eb65f1ff3f4ded7ae9afc6c02f5b963a377f460fe5d59899a71cfbf9f4"
+}

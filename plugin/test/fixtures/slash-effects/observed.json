@@ -1,0 +1,4737 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-16T02:25:00.000Z",
+  "tmuxVersion": "tmux 3.8a",
+  "herdrCoreVersion": "hc 0.1.23",
+  "agents": {
+    "claude": {
+      "cli_version": "2.1.345 (Claude Code)",
+      "auth": "api_key",
+      "auth_note": "Host ANTHROPIC_AUTH_TOKEN + custom ANTHROPIC_BASE_URL in isolated CLAUDE_CONFIG_DIR (--model haiku), not OAuth.",
+      "inventory": {
+        "in_cli_missing_from_table": [
+          "add-dir",
+          "autocompact",
+          "background",
+          "batch",
+          "branch",
+          "btw",
+          "bug",
+          "cd",
+          "changelog",
+          "claude-api",
+          "code-review",
+          "color",
+          "dataviz",
+          "debug",
+          "deep-research",
+          "design",
+          "design-login",
+          "design-sync",
+          "diff",
+          "effort",
+          "exit",
+          "feedback",
+          "fewer-permission-prompts",
+          "focus",
+          "fork",
+          "goal",
+          "insights",
+          "list-agents",
+          "login",
+          "logout",
+          "loop",
+          "mobile",
+          "plugin-authoring",
+          "powerup",
+          "radio",
+          "recap",
+          "reload-plugins",
+          "reload-skills",
+          "rename",
+          "run",
+          "run-skill-generator",
+          "sandbox",
+          "simplify",
+          "skills",
+          "statusline",
+          "stickers",
+          "subtask",
+          "team-onboarding",
+          "terminal-setup",
+          "tui",
+          "update-config",
+          "verify",
+          "workflow-authoring",
+          "workflows"
+        ],
+        "in_table_missing_from_cli": [
+          "agents",
+          "chrome",
+          "cost",
+          "new",
+          "plugins",
+          "pr-comments",
+          "review",
+          "settings",
+          "stats",
+          "vim"
+        ]
+      },
+      "working_fixtures": [
+        "claude/working.screen.txt",
+        "claude/working-draft.screen.txt",
+        "claude/working-hc.screen.txt",
+        "claude/working-draft-hc.screen.txt"
+      ],
+      "commands": [
+        {
+          "command": "memory",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "Opens Memory panel (Auto-memory toggle, User/Project CLAUDE.md). Dismissed with 1 Esc."
+        },
+        {
+          "command": "config",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 2,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens tabbed Settings panel (Status|Config|Usage|Stats) with focus inside Search settings input; requires 2 Esc presses (1st exits search input, 2nd closes dialog)."
+        },
+        {
+          "command": "settings",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 2,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Hidden CLI alias for /config (shown as '/config (settings)' when typed). Same tabbed panel; requires 2 Esc presses."
+        },
+        {
+          "command": "mcp",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-mcp-5.0s.screen.txt"
+          ],
+          "notes": "MISMATCH (conditional): With 0 MCP servers configured, prints 'No MCP servers loaded...' and returns immediately to idle composer without opening a panel. Likely still opens a pane"
+        },
+        {
+          "command": "agents",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-agents-5.0s.screen.txt"
+          ],
+          "notes": "MISMATCH (removed): CLI marks '/agents' as '(removed)' in popup and prints 'The /agents wizard has been removed. Ask Claude to create or update subagents...' returning immediately "
+        },
+        {
+          "command": "permissions",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Permissions panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "hooks",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Hooks panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "usage",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens tabbed Settings panel on Usage tab. Dismissed with 1 Esc."
+        },
+        {
+          "command": "help",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Help panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "status",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens tabbed Settings panel on Status tab. Dismissed with 1 Esc."
+        },
+        {
+          "command": "theme",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Theme picker panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "tasks",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Background tasks panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "plugin",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Plugins panel (echoes as /plugins). Dismissed with 1 Esc."
+        },
+        {
+          "command": "plugins",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Hidden CLI alias for /plugin (shown as '/plugin (plugins)' when typed). Opens Plugins panel; 1 Esc closes."
+        },
+        {
+          "command": "rewind",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Rewind panel ('Nothing to rewind to yet. esc to cancel'). Dismissed with 1 Esc."
+        },
+        {
+          "command": "chrome",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "MISMATCH under API key auth: Not listed in popup; prints '∷ /chrome needs a Claude subscription. This session uses ANTHROPIC_AUTH_TOKEN instead.' and stays at idle composer."
+        },
+        {
+          "command": "ide",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "Opens Connect IDE panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "keybindings",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 2,
+          "exit": "needs_other_keys",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-keybindings-5.0s.screen.txt"
+          ],
+          "notes": "MISMATCH in dismissal: Spawns external terminal editor (vi) directly in the PTY on keybindings.json! Esc does NOT exit (exit: 'needs_other_keys', requires :q); OSC 7501 stays 'work"
+        },
+        {
+          "command": "stats",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Hidden CLI alias for /usage (shown as '/usage (stats)' when typed). Opens tabbed Settings panel on Stats tab; 1 Esc closes."
+        },
+        {
+          "command": "model",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "No-arg /model opens Select model picker panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "resume",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "No-arg /resume opens Resume Session picker panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "output-style",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-output-style-5.0s.screen.txt"
+          ],
+          "notes": "MISMATCH: No-arg /output-style no longer opens an interactive panel! Prints 'Output style: default', lists available styles, prints 'Usage: /output-style <style>', and returns imme"
+        },
+        {
+          "command": "cost",
+          "table_effect": "local",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-cost-5.0s.screen.txt"
+          ],
+          "notes": "MAJOR MISMATCH: Table marks 'local', but in Claude Code 2.1.345 /cost is an alias for /usage ('/usage (cost)') and opens the interactive Settings|Usage panel (dismissed with 1 Esc)"
+        },
+        {
+          "command": "context",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "Prints visual context usage grid inline and returns immediately to idle composer."
+        },
+        {
+          "command": "doctor",
+          "table_effect": "local",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "fixtures": [
+            "claude/slash-doctor-5.0s.screen.txt"
+          ],
+          "notes": "MAJOR MISMATCH: Table marks 'local', but in Claude Code 2.1.345 /doctor launches a full agentic model turn running Bash diagnostic commands (4 assistant turns in transcript, OSC 75"
+        },
+        {
+          "command": "fast",
+          "table_effect": "local",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-fast-5.0s.screen.txt"
+          ],
+          "notes": "MAJOR MISMATCH: Table marks 'local', but /fast opens an interactive '↯ Fast mode' panel ('esc to cancel') that captures keys until dismissed with 1 Esc."
+        },
+        {
+          "command": "vim",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "REMOVED from CLI: Not in popup ('No commands match \"/vim\"'); pressing Enter prints '∷ Unknown command: /vim' and returns immediately to idle composer."
+        },
+        {
+          "command": "export",
+          "table_effect": "local",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-export-5.0s.screen.txt"
+          ],
+          "notes": "MAJOR MISMATCH: Table marks 'local', but no-arg /export opens an interactive 'Export conversation' picker panel ('Copy to clipboard / Save to file · esc to cancel') dismissed with "
+        },
+        {
+          "command": "copy",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Empty session prints 'No assistant message to copy'; after a real turn prints 'Copied to clipboard (2 characters, 1 line) / Also written to /tmp/claude-501/response.md' and returns"
+        },
+        {
+          "command": "model",
+          "args": "haiku",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "With arg '/model haiku', sets model immediately ('Set model to ... and saved as your default for new sessions') with no overlay and no model turn."
+        },
+        {
+          "command": "output-style",
+          "args": "default",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "With arg '/output-style default', prints 'Output style is already default' and returns immediately to idle composer."
+        },
+        {
+          "command": "clear",
+          "table_effect": "session",
+          "observed_effect": "session",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Clears conversation context and starts a fresh session (CLI popup: 'Start a new session with empty context... old one stays in /resume')."
+        },
+        {
+          "command": "new",
+          "table_effect": "session",
+          "observed_effect": "session",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Hidden CLI alias for /clear (shown as '/clear (new)' when typed; echoes as '/clear'). Starts a fresh session."
+        },
+        {
+          "command": "plan",
+          "table_effect": "turn",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-plan-5.0s.screen.txt"
+          ],
+          "notes": "MAJOR MISMATCH (no args): Table marks 'turn', but no-arg /plan toggles plan mode locally ('Turned on plan mode', footer switches to '⏸ plan mode on') with zero model turn and zero "
+        },
+        {
+          "command": "add-dir",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: opens interactive 'Add directory to workspace' input panel ('enter to add · esc to cancel'). Dismissed with 1 Esc."
+        },
+        {
+          "command": "autocompact",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: opens interactive 'Auto-compact window' slider panel ('←/→ to adjust · enter to apply · esc to cancel'). Dismissed with 1 Esc."
+        },
+        {
+          "command": "branch",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: on empty session prints 'Couldn't branch the session: nothing to branch yet. Send a message first' (local); with conversation history likely 'sessio"
+        },
+        {
+          "command": "btw",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: with no args prints 'Usage: /btw <your question>'; with args asks a side question."
+        },
+        {
+          "command": "cd",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: with no args prints 'Usage: /cd <path>'."
+        },
+        {
+          "command": "changelog",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: opens interactive Changelog/Release notes viewer panel. Dismissed with 1 Esc."
+        },
+        {
+          "command": "color",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: with no args sets session color immediately ('Session color set to: blue') with no overlay."
+        },
+        {
+          "command": "diff",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "claude/slash-diff-5.0s.screen.txt"
+          ],
+          "notes": "CLI command missing from table: opens interactive 'Uncommitted changes (git diff HEAD)' floating box panel above composer ('↑/↓ to select · enter to view · esc to close'). Dismisse"
+        },
+        {
+          "command": "effort",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: no-arg /effort opens interactive Effort slider panel ('←/→ to adjust · enter to save · esc to cancel'); dismissed with 1 Esc. Even '/effort low' wit"
+        },
+        {
+          "command": "focus",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: in classic renderer prints 'Focus view needs the fullscreen renderer. Run /tui fullscreen to switch...' and returns to idle."
+        },
+        {
+          "command": "list-agents",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: prints current session name and 'No subagents, teammates, or other sessions...' and returns to idle."
+        },
+        {
+          "command": "reload-plugins",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: reloads plugins/skills/agents/hooks locally and prints counts."
+        },
+        {
+          "command": "reload-skills",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: reloads skills locally and prints 'Reloaded skills: 13 skills available'."
+        },
+        {
+          "command": "rename",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: with no args on empty session prints 'Couldn't generate a name: no conversation yet. Usage: /rename <name>'."
+        },
+        {
+          "command": "sandbox",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: opens tabbed Sandbox panel ('Mode | Overrides | Config · esc to close'). Dismissed with 1 Esc."
+        },
+        {
+          "command": "skills",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: opens Skills panel ('esc to close'). Dismissed with 1 Esc."
+        },
+        {
+          "command": "tui",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: with no args prints 'Current renderer: classic. Usage: /tui <classic|fullscreen>'."
+        },
+        {
+          "command": "workflows",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "CLI command missing from table: opens Dynamic workflows panel ('esc to close'). Dismissed with 1 Esc."
+        },
+        {
+          "command": "compact",
+          "table_effect": "turn",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "notes": "Confirmed model turn: displays '✶ Compacting conversation…' with 'esc to interrupt', transitions OSC 7501 done -> working -> done, grows transcript, and settles with 'Compacted (ct"
+        },
+        {
+          "command": "effort",
+          "args": "low",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": "not_observed",
+          "transcript_turn": false,
+          "notes": "Tested after an active turn: '/effort low' opens a cache-invalidation confirmation panel ('Change effort level? 1. Yes, switch to low / 2. No, go back · enter to confirm · esc to c"
+        },
+        {
+          "command": "review",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: code review triggers expensive LLM turn (CLI alias for /code-review)"
+        },
+        {
+          "command": "init",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: initializes CLAUDE.md via expensive LLM turn"
+        },
+        {
+          "command": "pr-comments",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: fetches PR comments / triggers LLM turn (also removed from CLI popup)"
+        },
+        {
+          "command": "security-review",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: runs security review LLM turn"
+        },
+        {
+          "command": "background",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: backgrounds session and detaches/frees terminal process"
+        },
+        {
+          "command": "batch",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: spawns background agents to plan large changes and open PRs"
+        },
+        {
+          "command": "bug",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: reports a bug / uploads or shares session"
+        },
+        {
+          "command": "claude-api",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill likely starting an LLM turn"
+        },
+        {
+          "command": "code-review",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: runs PR/diff code review LLM turn"
+        },
+        {
+          "command": "dataviz",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill likely starting an LLM turn"
+        },
+        {
+          "command": "debug",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: may enable debug logging and start an LLM investigation turn"
+        },
+        {
+          "command": "deep-research",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: expensive dynamic workflow performing fan-out web searches"
+        },
+        {
+          "command": "design",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: grants or revokes account/Design project access"
+        },
+        {
+          "command": "design-login",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: auth/login to claude.ai account"
+        },
+        {
+          "command": "design-sync",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: uploads/syncs design system to external Claude Design service"
+        },
+        {
+          "command": "exit",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: quits the CLI"
+        },
+        {
+          "command": "feedback",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: sends feedback / bug report to Anthropic"
+        },
+        {
+          "command": "fewer-permission-prompts",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: may run LLM analysis or modify permission rules"
+        },
+        {
+          "command": "fork",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: spawns a persistent background Claude session"
+        },
+        {
+          "command": "goal",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: explicitly denylisted (sets persistent goal)"
+        },
+        {
+          "command": "insights",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: explicitly denylisted (generates session analytics report)"
+        },
+        {
+          "command": "login",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: auth login flow"
+        },
+        {
+          "command": "logout",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: auth logout flow"
+        },
+        {
+          "command": "loop",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: starts recurring scheduled prompt/command execution"
+        },
+        {
+          "command": "mobile",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: explicitly denylisted"
+        },
+        {
+          "command": "plugin-authoring",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill likely starting an LLM turn"
+        },
+        {
+          "command": "powerup",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: interactive lessons may spend tokens or mutate session state"
+        },
+        {
+          "command": "radio",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: may open network audio stream / external playback"
+        },
+        {
+          "command": "recap",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: likely invokes LLM turn to summarize session"
+        },
+        {
+          "command": "run",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill launching project processes / LLM turn"
+        },
+        {
+          "command": "run-skill-generator",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill generating files via LLM turn"
+        },
+        {
+          "command": "simplify",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill running code cleanup LLM turn"
+        },
+        {
+          "command": "statusline",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: may start LLM setup prompt to configure status line"
+        },
+        {
+          "command": "stickers",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: may perform external network check or open browser URL"
+        },
+        {
+          "command": "subtask",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: spawns subagent with full context (expensive work)"
+        },
+        {
+          "command": "team-onboarding",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill generating guide via LLM turn"
+        },
+        {
+          "command": "terminal-setup",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: explicitly denylisted (modifies terminal configuration)"
+        },
+        {
+          "command": "update-config",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill modifying settings via LLM turn"
+        },
+        {
+          "command": "verify",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill running verification commands / LLM turn"
+        },
+        {
+          "command": "workflow-authoring",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skip: bundled skill loading workflow reference / LLM turn"
+        }
+      ]
+    },
+    "codex": {
+      "cli_version": "codex-cli 0.177.4",
+      "auth": "chatgpt",
+      "inventory": {
+        "in_cli_missing_from_table": [
+          "app",
+          "approve",
+          "archive",
+          "btw",
+          "cd",
+          "copy",
+          "daemon",
+          "daybreak",
+          "delete",
+          "exit",
+          "export",
+          "fast",
+          "feedback",
+          "fork",
+          "goal",
+          "hooks",
+          "ide",
+          "import",
+          "keymap",
+          "logout",
+          "memories",
+          "pets",
+          "plugins",
+          "presets",
+          "pwd",
+          "quit",
+          "raw",
+          "rc",
+          "recap",
+          "rename",
+          "side",
+          "statusline",
+          "stop",
+          "subagents",
+          "title",
+          "tui",
+          "vim",
+          "voice",
+          "warnings",
+          "worktree"
+        ],
+        "in_table_missing_from_cli": [
+          "approvals",
+          "help",
+          "personality"
+        ]
+      },
+      "working_fixtures": [
+        "codex/working.screen.txt",
+        "codex/working-draft.screen.txt",
+        "codex/working-hc.screen.txt",
+        "codex/working-draft-hc.screen.txt"
+      ],
+      "commands": [
+        {
+          "command": "permissions",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Update Model Permissions' selector (Ask for approval / Approve for me / Full Access). Dismisses cleanly on 1 Esc in both tmux and herdr-core."
+        },
+        {
+          "command": "config",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens multi-tab 'Config' settings overlay (Display, Models, Input, Sessions, Text selection) with search. Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "mcp",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-mcp-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH vs table ('panel'): prints MCP server summary inline ('🔌 MCP Tools ... Use /mcp verbose for tools and resources.') and returns immediately to idle composer with no overla"
+        },
+        {
+          "command": "agents",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens left-hand split 'Command Center' sidebar ('? help · esc back · ↑/↓ move'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "usage",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Usage' picker ('1. View analytics / 2. Redeem reset · enter open · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "help",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-help-1.5s.screen.txt"
+          ],
+          "notes": "GONE from CLI 0.177.4 popup; executing prints inline '• Unrecognized command '/help'. Type \"/\" for a list of supported commands.' with no model turn and no overlay."
+        },
+        {
+          "command": "experimental",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Experimental features' checkbox list ('space toggle · enter save · esc cancel'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "skills",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Skills' picker ('1. List skills / 2. Enable/Disable Skills · enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "ps",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-ps-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH vs table ('panel'): prints inline 'Background terminals • No background terminals running.' and returns immediately to idle composer with no overlay."
+        },
+        {
+          "command": "theme",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Select Syntax Theme' live-preview filterable picker ('enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "model",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Select Model and Effort' picker (GPT-6.3-Astra, GPT-6.2-Astra, GPT-6.2-Sol, GPT-6.1 Terra, GPT-6.1-Sol, GPT-6-Astra, GPT-6-Sol, GPT-6-Luna). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "model",
+          "args": "gpt-6-luna",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-model-gpt-6-luna-1.5s.screen.txt"
+          ],
+          "notes": "Switches active model locally immediately ('GPT-6-Luna medium · /tmp/pmx-workspace' in status line), no overlay, no model turn."
+        },
+        {
+          "command": "approvals",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "GONE from CLI 0.177.4 popup (replaced by /permissions); prints inline '• Unrecognized command '/approvals'.' with no turn and no overlay (leaves '/approvals' in composer)."
+        },
+        {
+          "command": "approvals",
+          "args": "on-request",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "GONE from CLI 0.177.4 popup; prints inline '• Unrecognized command '/approvals'.' with no turn and no overlay."
+        },
+        {
+          "command": "personality",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "GONE from CLI 0.177.4 popup; prints inline '• Unrecognized command '/personality'.' with no turn and no overlay."
+        },
+        {
+          "command": "personality",
+          "args": "pragmatic",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "GONE from CLI 0.177.4 popup; prints inline '• Unrecognized command '/personality'.' with no turn and no overlay."
+        },
+        {
+          "command": "resume",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens full-screen 'Resume a previous session' browser ('enter resume · esc exit · tab focus sort/filter'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "mention",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Inserts '@' into composer and opens interactive 'Mentions' search/filter overlay above composer ('enter/tab insert · esc close · ↑/↓ select · ←/→ filter'). Dismisses cleanly on 1 E"
+        },
+        {
+          "command": "diff",
+          "table_effect": "local",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-diff-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH vs table ('local'): opens right-hand split 'Diff' sidebar panel ('│ Diff ×' / 'esc close · ↑/↓ read · f3 find …') capturing keys until dismissed. Dismisses cleanly on 1 Es"
+        },
+        {
+          "command": "status",
+          "table_effect": "local",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-status-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH vs table ('local'): opens interactive tabbed 'Session status' panel ('Overview | Configuration | Session', '←/→ tabs · ↑/↓/j/k select · esc close'). Dismisses cleanly on 1"
+        },
+        {
+          "command": "new",
+          "table_effect": "session",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-new-1.5s.screen.txt"
+          ],
+          "notes": "In a Git repository, /new does NOT immediately reset the session — it opens an interactive 'Where should the new conversation run?' worktree picker ('1. Use current Git worktree / "
+        },
+        {
+          "command": "clear",
+          "table_effect": "session",
+          "observed_effect": "session",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Clears terminal scrollback and resets/starts a fresh chat immediately (no worktree picker, no overlay, no model turn)."
+        },
+        {
+          "command": "plan",
+          "table_effect": "turn",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-plan-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH vs table ('turn'): with no args, toggles Plan mode locally ('• Model changed to gpt-6.3-astra medium for Plan mode.' + footer 'Plan mode (⇧tab to cycle)') with no model tu"
+        },
+        {
+          "command": "approve",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On a session with no recent auto-review denials, prints inline '• No recent auto-review denials in this thread.' and returns immediately to idle composer."
+        },
+        {
+          "command": "archive",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Archive this session?' confirmation modal ('1. No, don't archive / 2. Yes, archive · enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "btw",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 2,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "codex/slash-btw-1.5s.screen.txt"
+          ],
+          "notes": "Alias of /side: opens right-hand split sidebar with notice (on fresh session: ''/side' is unavailable until the current conversation has started... enter retry · esc back'). Requir"
+        },
+        {
+          "command": "cd",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On a fresh unstarted session with no args, prints inline '■ The session must start before you can change its working directory.' and returns to idle composer."
+        },
+        {
+          "command": "copy",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On a fresh session with no assistant response, prints inline '• Nothing to copy' and returns to idle composer (no overlay)."
+        },
+        {
+          "command": "delete",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Delete this session?' confirmation modal ('1. No, keep this session / 2. Yes, delete and return to command center · enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "export",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Export conversation' picker ('1. Copy to clipboard / 2. Save to file · enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "fast",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Toggles fast/priority service tier locally ('• Service tier set to priority' + footer shows 'fast'), no overlay, no model turn."
+        },
+        {
+          "command": "fork",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "In a Git repo, opens 'Where should the forked conversation run?' worktree picker ('1. Use current Git worktree / 2. Create new Git worktree · enter select · esc back'). Dismisses c"
+        },
+        {
+          "command": "hooks",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Hooks' lifecycle viewer table ('PreToolUse', 'PermissionRequest', ... 'enter details · esc close'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "keymap",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens full-screen tabbed/searchable 'Keymap' shortcuts editor ('180 actions... esc clear search/close'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "memories",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Enable memories?' confirmation modal ('1. Yes, enable / 2. Not now · enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "pets",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "In tmux (without allow-passthrough all), opens 'Pets unavailable' modal ('› 1. Close · enter select · esc back'). In herdr-core, opens full 'Select Pet' filterable picker ('Disable"
+        },
+        {
+          "command": "plugins",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Plugins' marketplace browser panel ('enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "presets",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Presets' overlay panel ('n · new  s · from settings  e · edit  d · delete  esc · close'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "pwd",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Prints inline '• Current working directory: /tmp/pmx-workspace' and returns immediately to idle composer."
+        },
+        {
+          "command": "raw",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Toggles raw scrollback mode locally ('• Raw output mode on: transcript text is shown for clean terminal selection.'), no overlay, no model turn."
+        },
+        {
+          "command": "recap",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On an empty session, prints inline '■ There is no conversation history to recap.' locally (likely a 'turn' when conversation history exists, similar to /compact)."
+        },
+        {
+          "command": "rename",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Name thread' inline input modal ('› Type a name and press Enter · enter submit · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "side",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 2,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens right-hand split side-chat sidebar (identical to /btw; requires 2 Esc presses to close inner notice and then sidebar)."
+        },
+        {
+          "command": "statusline",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Configure Status Line' interactive checkbox/reorder panel ('space toggle · ←/→ reorder · enter save · esc cancel'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "stop",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Prints inline '• Stopping all background terminals.' and returns immediately to idle composer."
+        },
+        {
+          "command": "subagents",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "State-dependent: in herdr-core (with initialized main thread), opens 'Subagents' interactive picker ('Select an agent to watch... › 1. • Main [default] (current) · enter select · e"
+        },
+        {
+          "command": "title",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Configure Terminal Title' interactive checkbox/reorder panel ('space toggle · ←/→ reorder · enter save · esc cancel'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "tui",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'TUI mode for next launch' selector ('1. Scrollback / 2. Fullscreen (current) · enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "vim",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Toggles Vim composer mode locally ('• Vim mode enabled.' + footer shows 'NORMAL'), no overlay, no model turn."
+        },
+        {
+          "command": "warnings",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Warnings' modal viewer ('No warnings · k keep & next · esc dismiss & close · ⌃o copy'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "worktree",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Worktrees' picker ('1. Continue current conversation / 2. Start new conversation / 3. Browse worktrees · enter select · esc back'). Dismisses cleanly on 1 Esc."
+        },
+        {
+          "command": "compact",
+          "table_effect": "turn",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "notes": "Executed with -m gpt-6-luna after tiny 'OK' turn. Starts a visible working turn, transitions OSC 7501 done -> idle -> working (+22ms) -> done (+2587ms), and appends task_started, t"
+        },
+        {
+          "command": "review",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylisted: starts expensive code-review model turn"
+        },
+        {
+          "command": "init",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylisted: creates AGENTS.md / starts turn work"
+        },
+        {
+          "command": "exit",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylisted: quits CLI"
+        },
+        {
+          "command": "quit",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylisted: quits CLI"
+        },
+        {
+          "command": "logout",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylisted: logs out of ChatGPT account (token revocation risk)"
+        },
+        {
+          "command": "feedback",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylisted: sends logs/feedback to maintainers"
+        },
+        {
+          "command": "goal",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylisted: explicitly on denylist (/goal)"
+        },
+        {
+          "command": "app",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: external side effect (opens/installs Codex Desktop app)"
+        },
+        {
+          "command": "daemon",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: manages local background server (host side-effect risk)"
+        },
+        {
+          "command": "rc",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: manages remote control for local background server"
+        },
+        {
+          "command": "import",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: reads host Claude Code config/chats to import"
+        },
+        {
+          "command": "ide",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: connects to host IDE integration"
+        },
+        {
+          "command": "daybreak",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: uncertain external side effect (may open URL or query account access)"
+        },
+        {
+          "command": "voice",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: may activate macOS microphone / audio recording"
+        }
+      ]
+    },
+    "agy": {
+      "cli_version": "1.5.31",
+      "auth": "google_oauth",
+      "inventory": {
+        "in_cli_missing_from_table": [
+          "add-dir",
+          "agy-customizations",
+          "antigravity-guide",
+          "artifact",
+          "branch",
+          "btw",
+          "changelog",
+          "context",
+          "copy",
+          "credits",
+          "diff",
+          "exit",
+          "feedback",
+          "fork",
+          "keybindings",
+          "logout",
+          "open",
+          "plugin",
+          "projects",
+          "quit",
+          "quota",
+          "record",
+          "remote-control",
+          "rename",
+          "rewind",
+          "run-workflow",
+          "skills",
+          "statusline",
+          "switch",
+          "tasks",
+          "thinking",
+          "title",
+          "undo",
+          "voice"
+        ],
+        "in_table_missing_from_cli": [
+          "fast",
+          "memory",
+          "status",
+          "verbose"
+        ]
+      },
+      "working_fixtures": [
+        "agy/working.screen.txt",
+        "agy/working-draft.screen.txt",
+        "agy/working-hc.screen.txt",
+        "agy/working-draft-hc.screen.txt"
+      ],
+      "commands": [
+        {
+          "command": "usage",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "agy/slash-usage-1.5s.screen.txt"
+          ],
+          "notes": "Opens scrollable Models & Quota panel (`↑/↓ Scroll ... esc Close`). 1 Enter submits directly; 1 Esc returns to composer."
+        },
+        {
+          "command": "quota",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Alias of /usage. Opens identical Models & Quota panel; 1 Esc returns to composer."
+        },
+        {
+          "command": "config",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Settings panel with Search box (`esc Clear Search/Exit`). 1 Enter submits; 1 Esc closes cleanly when search is empty."
+        },
+        {
+          "command": "settings",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Alias of /config. Opens identical Settings panel; 1 Esc closes cleanly."
+        },
+        {
+          "command": "mcp",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens MCP Servers list panel (`esc Exit`). 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "agents",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Agents panel (`esc Go Back`). 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "permissions",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Tool Permissions panel (`esc Close`). 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "hooks",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Hooks configuration panel. 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "help",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens tabbed Help panel (general/commands/shortcuts, `esc Close`). 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "theme",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens Color Scheme selector panel (`esc Cancel`). 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "memory",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "TABLE MISMATCH (gone from CLI 1.5.31): Not in `/` popup. Submitting `/memory` renders `Unknown command: /memory` inline inside the composer box (no panel, no model turn, 7501 stays"
+        },
+        {
+          "command": "status",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "agy/slash-status-1.5s.screen.txt"
+          ],
+          "notes": "TABLE MISMATCH (gone from CLI 1.5.31) + AUTOCOMPLETE HAZARD: Not in `/` popup, but prefix-matches `/statusline`! Pressing 1 Enter accepts the popup completion and leaves `> /status"
+        },
+        {
+          "command": "model",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "agy/slash-model-1.5s.screen.txt"
+          ],
+          "notes": "No-arg `/model` opens Switch Model + Effort slider panel (`esc Go Back`). 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "resume",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "No-arg `/resume` opens conversation picker (`[1-10 of N items]`, `esc Go back / Clear search`). 1 Enter submits; 1 Esc closes."
+        },
+        {
+          "command": "switch",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Alias of /resume. Opens identical conversation picker; 1 Esc closes."
+        },
+        {
+          "command": "swarm",
+          "args": "board",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "agy/slash-swarm-board-1.5s.screen.txt"
+          ],
+          "notes": "When no swarm is active in the conversation, prints locally `No swarm in this conversation. Start one with /swarm <task>.` and returns immediately to idle composer (no overlay, no "
+        },
+        {
+          "command": "effort",
+          "table_effect": "local",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "agy/slash-effort-1.5s.screen.txt"
+          ],
+          "notes": "TABLE MISMATCH: No-arg `/effort` opens interactive `Set Effort` slider panel (`←/→ Effort  enter Select  esc Go Back`), NOT local! 1 Esc closes. `AGY_SLASH_RULES` should use `{ noA"
+        },
+        {
+          "command": "effort",
+          "args": "low",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "With arg (`/effort low`), prints `Effort set to low` inline, updates footer (`auto · Gemini 4 Neon · low`), no overlay, no turn. Note: persists new model+effort to `~/.gemini/antig"
+        },
+        {
+          "command": "fast",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "TABLE MISMATCH (gone from CLI 1.5.31): Not in `/` popup. Submitting `/fast` renders `Unknown command: /fast` inline inside the composer box (no panel, no turn)."
+        },
+        {
+          "command": "verbose",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "TABLE MISMATCH (gone from CLI 1.5.31): Not in `/` popup. Submitting `/verbose` renders `Unknown command: /verbose` inline inside the composer box (no panel, no turn)."
+        },
+        {
+          "command": "clear",
+          "table_effect": "session",
+          "observed_effect": "session",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On fresh empty session, resets cleanly to empty composer with no overlay/turn. On an active post-turn session (verified in Batch C), clears scrollback, switches presence lock to a "
+        },
+        {
+          "command": "new",
+          "table_effect": "session",
+          "observed_effect": "session",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Alias of /clear (shown as `/clear (new)` in `/` popup). Behaves identically to `/clear`."
+        },
+        {
+          "command": "fork",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On empty conversation prints inline `Error: no active conversation to fork` (no overlay, no turn). Note: on an active conversation, creates a branched conversation (`session` effec"
+        },
+        {
+          "command": "branch",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Alias of /fork (shown as `/fork (branch)` in `/` popup). Echoes `> /fork` / `Error: no active conversation to fork` on empty conversation."
+        },
+        {
+          "command": "add-dir",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "No-arg `/add-dir` prints inline `error: no directory specified` and returns immediately to idle composer."
+        },
+        {
+          "command": "artifact",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens `Artifacts` panel (`No artifacts`, `esc Dismiss`). 1 Esc closes."
+        },
+        {
+          "command": "btw",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "No-arg `/btw` prints inline `Usage: /btw <question>` and returns immediately to idle composer. (With args it asks a side question via model.)"
+        },
+        {
+          "command": "changelog",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens full-screen scrollable `Antigravity CLI Changelog` viewer (`↑/↓ Navigate · esc Cancel`). 1 Esc closes."
+        },
+        {
+          "command": "context",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens `Context Usage` scrollable panel (`↑/↓ Scroll ... esc Close`). 1 Esc closes."
+        },
+        {
+          "command": "copy",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On empty conversation prints inline `No response to copy.` and returns immediately to idle composer."
+        },
+        {
+          "command": "credits",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens interactive `G1 Credits` panel (`See Activity`, `esc Close`). 1 Esc closes."
+        },
+        {
+          "command": "diff",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens full-screen tabbed `Diff (git)  All Changes  Per Turn  Commit Tree` viewer (`←/→ switch view · esc dismiss`). 1 Esc closes."
+        },
+        {
+          "command": "keybindings",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 2,
+          "exit": "needs_other_keys",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "agy/slash-keybindings-1.5s.screen.txt"
+          ],
+          "notes": "DANGER/EDGE CASE: Spawns external `vi` directly in the PTY editing `~/.gemini/antigravity-cli/keybindings.json`. Esc does NOT exit (`exit: 'needs_other_keys'`); requires `:q`."
+        },
+        {
+          "command": "open",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "No-arg `/open` prints inline `Usage: /open <file_path>` and returns immediately to idle composer."
+        },
+        {
+          "command": "plugin",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens tabbed `Plugins` panel (`Installed (3)  Discover (146)`, `esc Exit`). 1 Enter submits directly once CLI finishes Phase 2 startup; 1 Esc closes."
+        },
+        {
+          "command": "projects",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens `Projects` selector panel (`esc Close`). 1 Esc closes."
+        },
+        {
+          "command": "rename",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "No-arg `/rename` prints inline `Error: Please provide a new name for the conversation.` and returns immediately to idle composer."
+        },
+        {
+          "command": "rewind",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens `Rewind Conversation` picker (`> (current)`, `esc Cancel`) even on empty conversation. 1 Esc closes."
+        },
+        {
+          "command": "undo",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Alias of /rewind. Opens identical `Rewind Conversation` picker; 1 Esc closes."
+        },
+        {
+          "command": "skills",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens `Skills` browser panel (`esc Cancel`). 1 Esc closes."
+        },
+        {
+          "command": "tasks",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens `Background Tasks` panel (`No background tasks.`, `esc` closes). 1 Esc closes."
+        },
+        {
+          "command": "model",
+          "args": "gemini-4-neon-high",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "agy/slash-model-gemini-4-neon-high-1.5s.screen.txt"
+          ],
+          "notes": "Even though typing `/model gemini-4-neon-high` opens the argument completion popup (`> Gemini 4 Neon (High)  gemini-4-neon-high`), pressing 1 Enter submits immediately! Prints `> /"
+        },
+        {
+          "command": "compact",
+          "table_effect": "turn",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done",
+              "msg": "ok"
+            },
+            "after": {
+              "state": "working",
+              "msg": "Replying With Ok"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "notes": "After tiny prompt (`Reply with the single word OK.`), `/compact` immediately enters working state (`Generating...` -> `Compacting conversation… (Ns · esc to cancel)`), transitions "
+        },
+        {
+          "command": "exit",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: quits CLI"
+        },
+        {
+          "command": "quit",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: quits CLI (alias of /exit)"
+        },
+        {
+          "command": "logout",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: auth/logout"
+        },
+        {
+          "command": "feedback",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: uploads/submits feedback"
+        },
+        {
+          "command": "record",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: microphone/audio hardware side effect"
+        },
+        {
+          "command": "voice",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: microphone/voice mode side effect"
+        },
+        {
+          "command": "remote-control",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: starts network remote-control session"
+        },
+        {
+          "command": "statusline",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: toggles persistent host setting in ~/.gemini/antigravity-cli/settings.json (avoid mutating host settings)"
+        },
+        {
+          "command": "thinking",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: toggles persistent host setting in ~/.gemini/antigravity-cli/settings.json (avoid mutating host settings)"
+        },
+        {
+          "command": "title",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: toggles persistent host setting in ~/.gemini/antigravity-cli/settings.json (avoid mutating host settings)"
+        },
+        {
+          "command": "swarm",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: launches expensive multi-agent swarm (tested `/swarm board` separately)"
+        },
+        {
+          "command": "goal",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: starts long-running autonomous turn"
+        },
+        {
+          "command": "teamwork",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: starts multi-agent teamwork turn"
+        },
+        {
+          "command": "schedule",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: creates scheduled timer/cron"
+        },
+        {
+          "command": "learn",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: writes persistent skills/memories"
+        },
+        {
+          "command": "browser",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: launches browser agent"
+        },
+        {
+          "command": "boost",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: expensive multi-agent orchestrator"
+        },
+        {
+          "command": "grill-me",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: interactive planning interview turn"
+        },
+        {
+          "command": "plan",
+          "table_effect": "turn",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "skipped: turn command (representative `/compact` already executed)"
+        },
+        {
+          "command": "agy-customizations",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: built-in skill (starts model turn/workflow)"
+        },
+        {
+          "command": "antigravity-guide",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: built-in skill (starts model turn/workflow)"
+        },
+        {
+          "command": "run-workflow",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: built-in skill (starts model turn/workflow)"
+        },
+        {
+          "command": "advisor",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "agent-browser",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "agent-desktop",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "agent-desktop-macos",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "browser-use",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "cua-driver",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "daily-report",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "find-skills",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "gcx-sls-logs",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "grilling",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "handoff",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "modern-web-guidance",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "qa",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "teach",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "to-questionnaire",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "wait-what",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "writing-for-agents",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: host user skill in ~/.gemini/config/skills or ~/.agents/skills"
+        },
+        {
+          "command": "modern-web-guidance-plugin:chrome-extensions",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: installed plugin skill"
+        },
+        {
+          "command": "modern-web-guidance-plugin:modern-web-guidance",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "denylist: installed plugin skill"
+        }
+      ]
+    },
+    "pi": {
+      "cli_version": "1.10.0",
+      "auth": "google-ai-ultra",
+      "inventory": {
+        "in_cli_missing_from_table": [
+          "bug",
+          "changelog",
+          "clone",
+          "import",
+          "llama",
+          "quit",
+          "thinking",
+          "trust"
+        ],
+        "in_table_missing_from_cli": [
+          "agents",
+          "clear",
+          "config",
+          "help",
+          "permissions",
+          "usage"
+        ]
+      },
+      "working_fixtures": [
+        "pi/working.screen.txt",
+        "pi/working-draft.screen.txt",
+        "pi/working-hc.screen.txt",
+        "pi/working-draft-hc.screen.txt"
+      ],
+      "commands": [
+        {
+          "command": "tree",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Session Tree' panel even on an empty session ('No entries found (0/0)'). Dismissed with 1 Esc. OSC 7501 stays idle."
+        },
+        {
+          "command": "settings",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens searchable Settings list (1/32, 'Type to search · enter/space to change · escape/ctrl+c to cancel'). Dismissed with 1 Esc. OSC 7501 stays idle."
+        },
+        {
+          "command": "scoped-models",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Model Configuration' toggle list (Session-only, Ctrl+S save). Dismissed with 1 Esc. OSC 7501 stays idle."
+        },
+        {
+          "command": "config",
+          "table_effect": "panel",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "notes": "MISMATCH: Not a Pi 1.10.0 built-in command. Sent verbatim to the LLM as a user prompt; triggers working spinner, OSC 7501 working->done, and writes user+assistant messages to trans"
+        },
+        {
+          "command": "mcp",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Present when built-in MCP is enabled (absent with --no-mcp). Opens 'MCP servers' panel ('No MCP servers configured... escape/ctrl+c close') even with 0 servers. Dismissed with 1 Es"
+        },
+        {
+          "command": "agents",
+          "table_effect": "panel",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "notes": "MISMATCH: Not a Pi 1.10.0 built-in command. Sent verbatim to the LLM as a user prompt; triggers working spinner, OSC 7501 working->done, and transcript turn."
+        },
+        {
+          "command": "permissions",
+          "table_effect": "panel",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "notes": "MISMATCH: Not a Pi 1.10.0 built-in command. Sent verbatim to the LLM as a user prompt; triggers working spinner, OSC 7501 working->done, and transcript turn."
+        },
+        {
+          "command": "usage",
+          "table_effect": "panel",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "notes": "MISMATCH: Not a Pi 1.10.0 built-in command. Sent verbatim to the LLM as a user prompt; triggers working spinner, OSC 7501 working->done, and transcript turn."
+        },
+        {
+          "command": "fork",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On an empty session, prints 'No messages to fork from' inline and stays at composer (no panel). On an active session (see fork_after_turn), opens 'Fork from Message' panel."
+        },
+        {
+          "command": "session",
+          "table_effect": "panel",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "pi/slash-session-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH: Table says 'panel', but /session prints 'Session Info' (File, ID, Messages, Tokens, Cache Warming) inline into scrollback and immediately returns to the empty composer (n"
+        },
+        {
+          "command": "help",
+          "table_effect": "panel",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "fixtures": [
+            "pi/slash-help-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH: Not a Pi 1.10.0 built-in command. Sent verbatim to the LLM as a user prompt; triggers working spinner, OSC 7501 working->done, and transcript turn."
+        },
+        {
+          "command": "model",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "pi/slash-model-1.5s.screen.txt"
+          ],
+          "notes": "Opens interactive model selector ('Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel'). Dismissed with 1 Esc. OSC 7501 stays idle."
+        },
+        {
+          "command": "resume",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Opens 'Resume Session (Current Folder)' picker ('tab scope · ctrl+s sort...'). Dismissed with 1 Esc. OSC 7501 stays idle."
+        },
+        {
+          "command": "reload",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "Prints 'Reloaded keybindings, extensions, skills, prompts, themes, and context files' inline and stays at composer. OSC 7501 stays idle."
+        },
+        {
+          "command": "name",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Prints 'Warning: Usage: /name <name>' inline and stays at composer. OSC 7501 stays idle."
+        },
+        {
+          "command": "name",
+          "args": "test-session",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "Prints 'Session name set: test-session' inline and appends '• test-session' to the status footer. No turn, no panel. OSC 7501 stays idle."
+        },
+        {
+          "command": "export",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On an empty session, prints 'Error: Failed to export session: Nothing to export yet - start a conversation first'. On an active session (see export_after_turn), writes a local HTML"
+        },
+        {
+          "command": "copy",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On an empty session, prints 'Error: No agent messages to copy yet.' inline and stays at composer."
+        },
+        {
+          "command": "hotkeys",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Prints keyboard shortcuts table inline into scrollback and immediately returns to composer. No overlay."
+        },
+        {
+          "command": "model",
+          "args": "google-ai-ultra/gemini-4-carbon",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 2,
+          "exit": "needs_other_keys",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "pi/slash-model-arg-1.5s.screen.txt"
+          ],
+          "notes": "CRITICAL AUTOCOMPLETE GOTCHA: Typing '/model google-ai-ultra/gemini-4-carbon' opens an argument autocomplete popup ('→ gemini-4-carbon   google-ai-ultra'). Pressing Enter ONCE only"
+        },
+        {
+          "command": "changelog",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "NEW (missing from PI_SLASH_RULES): Prints Pi changelog markdown inline into scrollback and stays at composer. No panel, no turn."
+        },
+        {
+          "command": "clone",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "NEW (missing from PI_SLASH_RULES): On empty unsaved session prints 'Error: This session has not been saved yet. Send a message before cloning or forking it.' On an active session ("
+        },
+        {
+          "command": "import",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "NEW (missing from PI_SLASH_RULES): With no args, prints 'Error: Usage: /import <path.jsonl>' inline (no panel). With a valid .jsonl path, imports/switches session ('session')."
+        },
+        {
+          "command": "llama",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "NEW (from built-in extension; missing from PI_SLASH_RULES; absent with --no-extensions): When llama.cpp is unconfigured, prints 'Warning: Configure llama.cpp with /login llama.cpp'"
+        },
+        {
+          "command": "thinking",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "pi/slash-thinking-1.5s.screen.txt"
+          ],
+          "notes": "NEW (missing from PI_SLASH_RULES): Opens 'Thinking Level' selector panel (minimal/low/medium/high, 'Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel'). Dismisse"
+        },
+        {
+          "command": "thinking",
+          "args": "low",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 2,
+          "exit": "needs_other_keys",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "NEW (missing from PI_SLASH_RULES) + AUTOCOMPLETE GOTCHA: Typing '/thinking low' opens an argument autocomplete popup ('→ low'). First Enter only accepts/closes the autocomplete pop"
+        },
+        {
+          "command": "trust",
+          "table_effect": "unknown",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "NEW (missing from PI_SLASH_RULES): Opens 'Project trust' interactive menu ('Trust / Trust parent folder / Do not trust', '↑↓ navigate  enter save  escape/ctrl+c cancel'). Dismissed"
+        },
+        {
+          "command": "new",
+          "table_effect": "session",
+          "observed_effect": "session",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "Prints '✓ New session started' inline, resets session, stays at composer. OSC 7501 stays idle."
+        },
+        {
+          "command": "clear",
+          "table_effect": "session",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "fixtures": [
+            "pi/slash-clear-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH: Table says 'session', but /clear is NOT a Pi 1.10.0 built-in command! Pi sends '/clear' verbatim to the LLM as a user prompt (triggers working spinner, OSC 7501 working->"
+        },
+        {
+          "command": "compact",
+          "table_effect": "turn",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "error",
+              "msg": "Compaction failed: Nothing to compact (session too small)"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "On a 1-turn session with default keepRecentTokens, fails synchronously with 'Error: Compaction failed: Nothing to compact (session too small)' and emits OSC 7501 state='error'. Whe"
+        },
+        {
+          "command": "tree",
+          "variant": "tree_after_turn",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On active session (after 1 turn), opens 'Session Tree' showing system/user/assistant nodes (3/3). Dismissed with 1 Esc. OSC 7501 stays done."
+        },
+        {
+          "command": "fork",
+          "variant": "fork_after_turn",
+          "table_effect": "panel",
+          "observed_effect": "panel",
+          "executed": true,
+          "overlay_left_open": true,
+          "esc_presses": 1,
+          "exit": "esc",
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On an active session (after 1 turn), opens 'Fork from Message' selector ('Message 1 of 1'). Dismissed with 1 Esc. OSC 7501 stays done."
+        },
+        {
+          "command": "copy",
+          "variant": "copy_after_turn",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On an active session (after 1 turn), prints 'Copied last agent message to clipboard' inline and stays at composer."
+        },
+        {
+          "command": "model",
+          "args": "google-ai-ultra/gemini-4-carbon",
+          "variant": "model_withargs_submitted",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "fixtures": [
+            "pi/slash-model-arg-1.5s.screen.txt"
+          ],
+          "notes": "Confirms 2-Enter requirement: typing '/model google-ai-ultra/gemini-4-carbon' opens argument autocomplete ('→ gemini-4-carbon  google-ai-ultra'). Enter #1 only closes the autocompl"
+        },
+        {
+          "command": "thinking",
+          "args": "low",
+          "variant": "thinking_withargs_submitted",
+          "table_effect": "unknown",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "Confirms 2-Enter requirement: typing '/thinking low' opens argument autocomplete ('→ low'). Enter #1 closes the autocomplete popup; Enter #2 executes -> prints 'Thinking level: low"
+        },
+        {
+          "command": "clone",
+          "variant": "clone_after_turn",
+          "table_effect": "unknown",
+          "observed_effect": "session",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "idle"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "NEW (missing from PI_SLASH_RULES): On an active session, prints 'Cloned to new session', creates a brand-new .jsonl session file (newFiles=1) copying the session history, and trans"
+        },
+        {
+          "command": "export",
+          "variant": "export_after_turn",
+          "table_effect": "local",
+          "observed_effect": "local",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": false
+          },
+          "transcript_turn": false,
+          "notes": "On an active session, writes a local HTML file (pi-session-<timestamp>_<uuid>.html) in cwd and prints 'Session exported to: ...' inline. No panel, no turn, no upload."
+        },
+        {
+          "command": "compact",
+          "variant": "compact_real",
+          "table_effect": "turn",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "done"
+            },
+            "after": {
+              "state": "done"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": false,
+          "notes": "Verified with isolated settings.json compaction.keepRecentTokens=1 after 2 turns: displays '── ⠇ Compacting context... (escape to cancel) ──', emits OSC 7501 state='working' msg='C"
+        },
+        {
+          "command": "resume",
+          "args": "nonexistent-session-id",
+          "table_effect": "session",
+          "observed_effect": "turn",
+          "executed": true,
+          "overlay_left_open": false,
+          "esc_presses": 0,
+          "status_7501": {
+            "before": {
+              "state": "idle"
+            },
+            "after": {
+              "state": "working"
+            },
+            "status_ms_changed": true
+          },
+          "transcript_turn": true,
+          "fixtures": [
+            "pi/slash-resume-arg-1.5s.screen.txt"
+          ],
+          "notes": "MISMATCH: PI_SLASH_RULES maps resume.withArgs -> 'session', but in Pi 1.10.0 /resume takes NO arguments; '/resume <arg>' is NOT handled as a slash command and is sent verbatim to t"
+        },
+        {
+          "command": "login",
+          "table_effect": "panel",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "Denylisted: provider authentication / login flow",
+          "notes": "Denylisted: provider authentication / login flow"
+        },
+        {
+          "command": "logout",
+          "table_effect": "panel",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "Denylisted: removes provider authentication",
+          "notes": "Denylisted: removes provider authentication"
+        },
+        {
+          "command": "share",
+          "table_effect": "panel",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "Denylisted: uploads session via Radius artifact or GitHub gist",
+          "notes": "Denylisted: uploads session via Radius artifact or GitHub gist"
+        },
+        {
+          "command": "bug",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "Denylisted: sends bug report to Pi developers",
+          "notes": "Denylisted: sends bug report to Pi developers"
+        },
+        {
+          "command": "quit",
+          "table_effect": "unknown",
+          "observed_effect": "not_executed",
+          "executed": false,
+          "skip_reason": "Denylisted: exits Pi CLI",
+          "notes": "Denylisted: exits Pi CLI"
+        }
+      ]
+    }
+  }
+}

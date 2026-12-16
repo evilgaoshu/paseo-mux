@@ -6,6 +6,8 @@ import { harnesses } from "../server/harness/registry.js";
 
 /** Maximum allowed size in bytes for any checked-in fixture file under `test/fixtures/`. */
 const MAX_FIXTURE_FILE_BYTES = 32 * 1024;
+/** Multi-agent empirical slash-command catalog (`slash-effects/observed.json`) aggregates ~288 command rows across 4 CLIs. */
+const MAX_OBSERVED_CATALOG_BYTES = 256 * 1024;
 /** Maximum allowed non-empty JSONL lines per fixture file (prevents raw multi-turn transcript dumps). */
 const MAX_JSONL_FIXTURE_LINES = 64;
 /** Maximum allowed lines per `.screen.txt` fixture file (prevents accidental scrollback dumps). */
@@ -142,8 +144,10 @@ describe("fixture gate (Issue #151 Phase 5)", () => {
 
     for (const file of allFixtures) {
       if (file.size <= 0) empty.push(file.relPosix);
-      if (file.size > MAX_FIXTURE_FILE_BYTES) {
-        oversized.push(`${file.relPosix} (${file.size} bytes > ${MAX_FIXTURE_FILE_BYTES})`);
+      const limit =
+        file.relPosix === "slash-effects/observed.json" ? MAX_OBSERVED_CATALOG_BYTES : MAX_FIXTURE_FILE_BYTES;
+      if (file.size > limit) {
+        oversized.push(`${file.relPosix} (${file.size} bytes > ${limit})`);
       }
     }
 

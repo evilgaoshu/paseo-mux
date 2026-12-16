@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "slash-help-1.5s",
+  "description": "Pi /help does not exist in 1.10.0 and becomes a live LLM turn (mismatch: table=panel, observed=turn)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "google-ai-ultra",
+  "captureOffsetMs": 1500,
+  "cliVersion": "1.10.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/help + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "pi",
+    "--model",
+    "google-ai-ultra/gemini-3.5-flash-lite",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "e6beba34edf7c3e93ba0f55e6b2401138b97596e732499d215a80e9b0759c500"
+}

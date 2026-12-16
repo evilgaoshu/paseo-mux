@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-keybindings-5.0s",
+  "description": "Claude /keybindings spawns external vi in the PTY; Esc cannot dismiss (exit: needs_other_keys)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "tmux",
+  "auth": "api_key",
+  "captureOffsetMs": 5000,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/keybindings + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--model",
+    "haiku"
+  ],
+  "capturedAt": "2026-12-16T02:17:07.904Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "91dce7be8ec816e04aaef960fb3777d96207ef1791d9b992f562b74d305866ec"
+}

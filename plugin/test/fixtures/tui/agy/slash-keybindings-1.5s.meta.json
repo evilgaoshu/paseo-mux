@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "slash-keybindings-1.5s",
+  "description": "Agy /keybindings spawns external vi in PTY; Esc cannot dismiss (missing from table; exit: needs_other_keys)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "backend": "tmux",
+  "auth": "google_oauth",
+  "captureOffsetMs": 1500,
+  "cliVersion": "1.5.31",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/keybindings + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "8dadff266d87e66d3dde124073219d73e235df8095887b731de343a336e4b991"
+}

@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "working",
+  "description": "Mid-turn working screen at ~2s in tmux (ANSI; session-only --settings workspace trust)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "backend": "tmux",
+  "auth": "google_oauth",
+  "captureOffsetMs": 2000,
+  "cliVersion": "1.5.31",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "List the files in this directory with a shell command, then count from 1 to 40, one number per line.",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "fd946df13681b02df08d9e71459dd810fe280214f7a05b5ecca189b88e9c0dfe"
+}

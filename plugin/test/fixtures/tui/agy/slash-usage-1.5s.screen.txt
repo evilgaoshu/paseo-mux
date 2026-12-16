@@ -1,0 +1,41 @@
+  [38;5;75m▄[38;5;79m[48;5;75m▀[38;5;75m[49m▀[39m      [38;5;69m▀[48;5;69m▀[49m▄[39m
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[37m└ Models & Quota[0m
+
+  Account: [94muser@example.test[39m
+
+[1mGEMINI MODELS[0m
+  [2mModels within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon
+
+[0m  [1mWeekly Limit Remaining[0m
+    [[32m███████████████████████████████[2m[39m░░░░░░░░░░░░░░░░░░░[0m][2m 62.62%[0m
+    [32mRefreshes in 3d 21h 15m[39m
+
+  [1mFive Hour Limit Remaining[0m
+    [[32m████████████████████████████████████████████████[2m[39m░░[0m][2m 96.81%[0m
+    [32mRefreshes in 2h 15m[39m
+
+
+[1mCLAUDE AND GPT MODELS[0m
+  [2mModels within this group: Claude Opus 5.5, Claude Sonnet 5.5[0m
+
+  [1mWeekly Limit Remaining[0m
+    [[31m█████[2m[39m░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░[0m][2m 9.69%[0m
+    [31mRefreshes in 2d 5h 24m[39m
+
+  [1mFive Hour Limit Remaining[0m
+    [[32m██████████████████████████████████████████████████[39m][2m 100.00%[0m
+    [32mQuota available[39m
+
+
+  [90m│[2m[39mWithin each group, models share a weekly limit and a 5-hour limit. Quota is[0m
+  [90m│[2m[39mconsumed proportionally to the cost of the tokens. Thus, limits will last[0m
+  [90m│[2m[39mlonger with shorter tasks or using more cost-effective models. The 5-hour[0m
+[2m  (1–27 of 30 lines)[0m
+
+  [1m[94m↑/↓[0m[90m Scroll · [1m[94mpgup/pgdown[0m[90m Page · [1m[94mctrl+end[0m[90m Bottom · [1m[94mctrl+home[0m[90m Top · [1m[94mesc[0m[90m Close[39m
+                                                                                                    [2mGemini 4 Neon · high
+

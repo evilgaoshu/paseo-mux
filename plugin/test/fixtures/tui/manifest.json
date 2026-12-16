@@ -484,6 +484,447 @@
       "expectedStatus": "blocked",
       "expectedDialog": true,
       "cliVersion": "2.1.332 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "working",
+      "screenFile": "claude/working.screen.txt",
+      "metaFile": "claude/working.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "working-draft",
+      "screenFile": "claude/working-draft.screen.txt",
+      "metaFile": "claude/working-draft.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "working-hc",
+      "screenFile": "claude/working-hc.screen.txt",
+      "metaFile": "claude/working-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "working-draft-hc",
+      "screenFile": "claude/working-draft-hc.screen.txt",
+      "metaFile": "claude/working-draft-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "working",
+      "screenFile": "codex/working.screen.txt",
+      "metaFile": "codex/working.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "working-draft",
+      "screenFile": "codex/working-draft.screen.txt",
+      "metaFile": "codex/working-draft.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "working-hc",
+      "screenFile": "codex/working-hc.screen.txt",
+      "metaFile": "codex/working-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "working-draft-hc",
+      "screenFile": "codex/working-draft-hc.screen.txt",
+      "metaFile": "codex/working-draft-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "working",
+      "screenFile": "agy/working.screen.txt",
+      "metaFile": "agy/working.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "working-draft",
+      "screenFile": "agy/working-draft.screen.txt",
+      "metaFile": "agy/working-draft.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "working-hc",
+      "screenFile": "agy/working-hc.screen.txt",
+      "metaFile": "agy/working-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "working-draft-hc",
+      "screenFile": "agy/working-draft-hc.screen.txt",
+      "metaFile": "agy/working-draft-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "pi",
+      "scenario": "working",
+      "screenFile": "pi/working.screen.txt",
+      "metaFile": "pi/working.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "working-draft",
+      "screenFile": "pi/working-draft.screen.txt",
+      "metaFile": "pi/working-draft.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "working-hc",
+      "screenFile": "pi/working-hc.screen.txt",
+      "metaFile": "pi/working-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "working-draft-hc",
+      "screenFile": "pi/working-draft-hc.screen.txt",
+      "metaFile": "pi/working-draft-hc.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-cost-5.0s",
+      "screenFile": "claude/slash-cost-5.0s.screen.txt",
+      "metaFile": "claude/slash-cost-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-doctor-5.0s",
+      "screenFile": "claude/slash-doctor-5.0s.screen.txt",
+      "metaFile": "claude/slash-doctor-5.0s.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-export-5.0s",
+      "screenFile": "claude/slash-export-5.0s.screen.txt",
+      "metaFile": "claude/slash-export-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-fast-5.0s",
+      "screenFile": "claude/slash-fast-5.0s.screen.txt",
+      "metaFile": "claude/slash-fast-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-plan-5.0s",
+      "screenFile": "claude/slash-plan-5.0s.screen.txt",
+      "metaFile": "claude/slash-plan-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-output-style-5.0s",
+      "screenFile": "claude/slash-output-style-5.0s.screen.txt",
+      "metaFile": "claude/slash-output-style-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-agents-5.0s",
+      "screenFile": "claude/slash-agents-5.0s.screen.txt",
+      "metaFile": "claude/slash-agents-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-mcp-5.0s",
+      "screenFile": "claude/slash-mcp-5.0s.screen.txt",
+      "metaFile": "claude/slash-mcp-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-diff-5.0s",
+      "screenFile": "claude/slash-diff-5.0s.screen.txt",
+      "metaFile": "claude/slash-diff-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-keybindings-5.0s",
+      "screenFile": "claude/slash-keybindings-5.0s.screen.txt",
+      "metaFile": "claude/slash-keybindings-5.0s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-diff-1.5s",
+      "screenFile": "codex/slash-diff-1.5s.screen.txt",
+      "metaFile": "codex/slash-diff-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-1.5s",
+      "screenFile": "codex/slash-status-1.5s.screen.txt",
+      "metaFile": "codex/slash-status-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-mcp-1.5s",
+      "screenFile": "codex/slash-mcp-1.5s.screen.txt",
+      "metaFile": "codex/slash-mcp-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-ps-1.5s",
+      "screenFile": "codex/slash-ps-1.5s.screen.txt",
+      "metaFile": "codex/slash-ps-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-plan-1.5s",
+      "screenFile": "codex/slash-plan-1.5s.screen.txt",
+      "metaFile": "codex/slash-plan-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-new-1.5s",
+      "screenFile": "codex/slash-new-1.5s.screen.txt",
+      "metaFile": "codex/slash-new-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-help-1.5s",
+      "screenFile": "codex/slash-help-1.5s.screen.txt",
+      "metaFile": "codex/slash-help-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-btw-1.5s",
+      "screenFile": "codex/slash-btw-1.5s.screen.txt",
+      "metaFile": "codex/slash-btw-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-model-gpt-6-luna-1.5s",
+      "screenFile": "codex/slash-model-gpt-6-luna-1.5s.screen.txt",
+      "metaFile": "codex/slash-model-gpt-6-luna-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-effort-1.5s",
+      "screenFile": "agy/slash-effort-1.5s.screen.txt",
+      "metaFile": "agy/slash-effort-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-swarm-board-1.5s",
+      "screenFile": "agy/slash-swarm-board-1.5s.screen.txt",
+      "metaFile": "agy/slash-swarm-board-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-usage-1.5s",
+      "screenFile": "agy/slash-usage-1.5s.screen.txt",
+      "metaFile": "agy/slash-usage-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-status-1.5s",
+      "screenFile": "agy/slash-status-1.5s.screen.txt",
+      "metaFile": "agy/slash-status-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-model-1.5s",
+      "screenFile": "agy/slash-model-1.5s.screen.txt",
+      "metaFile": "agy/slash-model-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-model-gemini-4-neon-high-1.5s",
+      "screenFile": "agy/slash-model-gemini-4-neon-high-1.5s.screen.txt",
+      "metaFile": "agy/slash-model-gemini-4-neon-high-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-keybindings-1.5s",
+      "screenFile": "agy/slash-keybindings-1.5s.screen.txt",
+      "metaFile": "agy/slash-keybindings-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.31"
+    },
+    {
+      "agent": "pi",
+      "scenario": "slash-session-1.5s",
+      "screenFile": "pi/slash-session-1.5s.screen.txt",
+      "metaFile": "pi/slash-session-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "slash-clear-1.5s",
+      "screenFile": "pi/slash-clear-1.5s.screen.txt",
+      "metaFile": "pi/slash-clear-1.5s.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "slash-help-1.5s",
+      "screenFile": "pi/slash-help-1.5s.screen.txt",
+      "metaFile": "pi/slash-help-1.5s.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "slash-resume-arg-1.5s",
+      "screenFile": "pi/slash-resume-arg-1.5s.screen.txt",
+      "metaFile": "pi/slash-resume-arg-1.5s.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "slash-model-1.5s",
+      "screenFile": "pi/slash-model-1.5s.screen.txt",
+      "metaFile": "pi/slash-model-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "slash-model-arg-1.5s",
+      "screenFile": "pi/slash-model-arg-1.5s.screen.txt",
+      "metaFile": "pi/slash-model-arg-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "pi",
+      "scenario": "slash-thinking-1.5s",
+      "screenFile": "pi/slash-thinking-1.5s.screen.txt",
+      "metaFile": "pi/slash-thinking-1.5s.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.10.0"
     }
   ],
   "sequences": [
@@ -552,6 +993,9 @@
     }
   ],
   "cliVersions": {
-    "codex": "codex-cli 0.177.4"
+    "claude": "2.1.345 (Claude Code)",
+    "codex": "codex-cli 0.177.4",
+    "agy": "1.5.31",
+    "pi": "1.10.0"
   }
 }

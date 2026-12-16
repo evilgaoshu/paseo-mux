@@ -93,6 +93,9 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   captureMode: "safe" | "prompts";
  *   captureAnsi?: boolean;
  *   isolatedConfig: boolean;
+ *   backend?: "tmux" | "herdr-core";
+ *   auth?: string;
+ *   captureOffsetMs?: number;
  *   gitInit?: boolean;
  *   cols?: number;
  *   rows?: number;
@@ -760,14 +763,46 @@ function collectCredentialStrings(value, out = []) {
  * `CLAUDE_CONFIG_DIR`: an `ANTHROPIC_API_KEY` from the environment, else a short-lived OAuth access token passed as
  * `CLAUDE_CODE_OAUTH_TOKEN` (from the environment or the host `.credentials.json`). The refresh token never leaves
  * the host config, so the isolated run cannot rotate it.
- * @returns {{ env: Record<string, string>; apiKey: string | null; secrets: string[] } | null}
+ * @returns {{ env: Record<string, string>; apiKey: string | null; auth: "api_key" | "oauth"; secrets: string[] } | null}
  */
 function resolveHostClaudeAuth() {
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (apiKey) return { env: { ANTHROPIC_API_KEY: apiKey }, apiKey, secrets: [apiKey] };
+  if (apiKey) return { env: { ANTHROPIC_API_KEY: apiKey }, apiKey, auth: "api_key", secrets: [apiKey] };
   const envToken = process.env.CLAUDE_CODE_OAUTH_TOKEN;
-  if (envToken) return { env: { CLAUDE_CODE_OAUTH_TOKEN: envToken }, apiKey: null, secrets: [envToken] };
+  if (envToken) return { env: { CLAUDE_CODE_OAUTH_TOKEN: envToken }, apiKey: null, auth: "oauth", secrets: [envToken] };
   const hostConfigDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(hostConfigDir, "settings.json"), "utf8"));
+    const sEnv = settings?.env;
+    if (sEnv && typeof sEnv === "object" && typeof sEnv.ANTHROPIC_AUTH_TOKEN === "string" && sEnv.ANTHROPIC_AUTH_TOKEN) {
+      /** @type {Record<string, string>} */
+      const env = { ANTHROPIC_AUTH_TOKEN: sEnv.ANTHROPIC_AUTH_TOKEN };
+      const secrets = [sEnv.ANTHROPIC_AUTH_TOKEN];
+      for (const k of [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+      ]) {
+        if (typeof sEnv[k] === "string" && sEnv[k]) {
+          env[k] = sEnv[k];
+          if (k === "ANTHROPIC_BASE_URL") {
+            secrets.push(sEnv[k]);
+            try {
+              const u = new URL(sEnv[k]);
+              if (u.hostname) secrets.push(u.hostname);
+            } catch {
+              // ignore invalid URL
+            }
+          }
+        }
+      }
+      return { env, apiKey: null, auth: "api_key", secrets };
+    }
+  } catch {
+    // No readable settings.json env token: fall through to OAuth credentials.
+  }
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(hostConfigDir, ".credentials.json"), "utf8"));
     const oauth = parsed?.claudeAiOauth;
@@ -775,7 +810,7 @@ function resolveHostClaudeAuth() {
     const expiresAt = typeof oauth?.expiresAt === "number" ? oauth.expiresAt : null;
     // Leave a margin so the token cannot expire mid-capture (the isolated run must never need to refresh it).
     if (token && (expiresAt === null || expiresAt > Date.now() + 5 * 60_000)) {
-      return { env: { CLAUDE_CODE_OAUTH_TOKEN: token }, apiKey: null, secrets: collectCredentialStrings(parsed) };
+      return { env: { CLAUDE_CODE_OAUTH_TOKEN: token }, apiKey: null, auth: "oauth", secrets: collectCredentialStrings(parsed) };
     }
   } catch {
     // No readable host credential file (e.g. macOS keychain): fall through.
@@ -1453,6 +1488,87 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             /do you want to (?:create|make this edit to) [^?\n]*\?/i,
           ),
         );
+        /**
+         * Opt-in live Claude working / slash-command capture in an isolated pre-trusted CLAUDE_CONFIG_DIR.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {string} commandText
+         * @param {number} offsetMs
+         * @param {{ expectedStatus?: "idle" | "working"; draft?: string; dismissEsc?: number }} [cfg]
+         * @returns {ScenarioSpec}
+         */
+        const claudeLiveScenario = (scenario, description, commandText, offsetMs, cfg = {}) => ({
+          agent: "claude",
+          scenario,
+          description,
+          expectedStatus: cfg.expectedStatus ?? "idle",
+          expectedDialog: false,
+          captureMode: "prompts",
+          captureAnsi: true,
+          isolatedConfig: true,
+          backend: "tmux",
+          auth: resolveHostClaudeAuth()?.auth ?? "api_key",
+          captureOffsetMs: offsetMs,
+          gitInit: true,
+          input: cfg.draft ? `${cfg.draft} (typed mid-turn without Enter)` : `${commandText} + Enter`,
+          argv: ["claude", "--model", "haiku", "--permission-mode", "auto"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ...(resolveHostClaudeAuth()?.env ?? {}),
+          }),
+          secrets: () => resolveHostClaudeAuth()?.secrets ?? [],
+          setup: async ({ cwd, configDir }) => {
+            const auth = resolveHostClaudeAuth();
+            if (!auth) throw new Error("no usable Claude auth found");
+            await seedDummyWorkspace(cwd);
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                ...(auth.apiKey ? { customApiKeyResponses: { approved: [auth.apiKey.slice(-20)], rejected: [] } } : {}),
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+          },
+          interact: async ({ sendText, sendKeys, sleep, waitFor, capture }) => {
+            if ((await waitFor(/Try "|^❯/m, 20_000)) === null) return null;
+            await sendText(commandText);
+            await sendKeys(["Enter"]);
+            await sleep(offsetMs);
+            if (cfg.draft) {
+              await sendText(cfg.draft);
+              await sleep(300);
+            }
+            const screen = await capture();
+            for (let i = 0; i < (cfg.dismissEsc ?? 0); i++) {
+              await sendKeys(["Escape"]);
+              await sleep(250);
+            }
+            return screen;
+          },
+        });
+        const claudeWorkingPrompt = "Read README.md and src/app.ts, then count from 1 to 40, one number per line.";
+        specs.push(
+          claudeLiveScenario("working", "Mid-turn working screen at ~2s in tmux (ANSI; --model haiku)", claudeWorkingPrompt, 2000, {
+            expectedStatus: "working",
+            dismissEsc: 1,
+          }),
+          claudeLiveScenario("working-draft", "Mid-turn working screen with unsent draft in tmux (ANSI)", claudeWorkingPrompt, 2000, {
+            expectedStatus: "working",
+            draft: "follow-up note",
+            dismissEsc: 1,
+          }),
+          claudeLiveScenario("slash-cost-5.0s", "Claude /cost under API-key auth opens Usage panel", "/cost", 5000, { dismissEsc: 1 }),
+          claudeLiveScenario("slash-doctor-5.0s", "Claude /doctor triggers an agentic turn", "/doctor", 5000, { expectedStatus: "working", dismissEsc: 1 }),
+          claudeLiveScenario("slash-export-5.0s", "Claude /export opens Export picker panel", "/export", 5000, { dismissEsc: 1 }),
+          claudeLiveScenario("slash-fast-5.0s", "Claude /fast opens Fast Mode panel", "/fast", 5000, { dismissEsc: 1 }),
+          claudeLiveScenario("slash-plan-5.0s", "Claude /plan (no args) toggles plan mode locally", "/plan", 5000),
+          claudeLiveScenario("slash-output-style-5.0s", "Claude /output-style (no args) prints styles inline", "/output-style", 5000),
+          claudeLiveScenario("slash-agents-5.0s", "Claude /agents prints removal notice inline", "/agents", 5000),
+          claudeLiveScenario("slash-mcp-5.0s", "Claude /mcp with 0 servers prints inline notice", "/mcp", 5000),
+          claudeLiveScenario("slash-diff-5.0s", "Claude /diff opens floating box above composer", "/diff", 5000, { dismissEsc: 1 }),
+          claudeLiveScenario("slash-keybindings-5.0s", "Claude /keybindings spawns external vi", "/keybindings", 5000),
+        );
       }
     } else if (agent === "codex") {
       specs.push({
@@ -1559,6 +1675,80 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             return screen;
           },
         });
+        /**
+         * Opt-in live Codex working / slash-command capture in an isolated pre-trusted CODEX_HOME.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {string} commandText
+         * @param {number} offsetMs
+         * @param {{ expectedStatus?: "idle" | "working"; draft?: string; dismissEsc?: number }} [cfg]
+         * @returns {ScenarioSpec}
+         */
+        const codexLiveScenario = (scenario, description, commandText, offsetMs, cfg = {}) => ({
+          agent: "codex",
+          scenario,
+          description,
+          expectedStatus: cfg.expectedStatus ?? "idle",
+          expectedDialog: false,
+          captureMode: "prompts",
+          captureAnsi: true,
+          isolatedConfig: true,
+          backend: "tmux",
+          auth: "chatgpt",
+          captureOffsetMs: offsetMs,
+          gitInit: true,
+          input: cfg.draft ? `${cfg.draft} (typed mid-turn without Enter)` : `${commandText} + Enter`,
+          argv: ["codex", "--no-daemon", "-m", "gpt-6-luna", "--ask-for-approval", "on-request", "--sandbox", "read-only"],
+          extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+          secrets: authSeed.secrets,
+          setup: async ({ cwd, configDir }) => {
+            await authSeed.setup({ configDir });
+            await seedDummyWorkspace(cwd);
+            await fsp.writeFile(
+              path.join(configDir, "config.toml"),
+              `check_for_update_on_startup = false\n\n[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"\n`,
+            );
+          },
+          teardown: authSeed.teardown,
+          interact: async ({ sendText, sendKeys, sleep, waitFor, capture }) => {
+            if ((await waitFor(/^›\s/m, 20_000)) === null) return null;
+            await sendText(commandText);
+            await sleep(250);
+            await sendKeys(["Enter"]);
+            await sleep(offsetMs);
+            if (cfg.draft) {
+              await sendText(cfg.draft);
+              await sleep(300);
+            }
+            const screen = await capture();
+            for (let i = 0; i < (cfg.dismissEsc ?? 0); i++) {
+              await sendKeys(["Escape"]);
+              await sleep(250);
+            }
+            return screen;
+          },
+        });
+        const codexWorkingPrompt = "List the files in this directory with a shell command, then count from 1 to 40, one number per line.";
+        specs.push(
+          codexLiveScenario("working", "Mid-turn working screen at ~2s in tmux (ANSI)", codexWorkingPrompt, 2000, {
+            expectedStatus: "working",
+            dismissEsc: 1,
+          }),
+          codexLiveScenario("working-draft", "Mid-turn working screen with unsent draft in tmux (ANSI)", codexWorkingPrompt, 5000, {
+            expectedStatus: "working",
+            draft: "follow-up note",
+            dismissEsc: 1,
+          }),
+          codexLiveScenario("slash-diff-1.5s", "Codex /diff opens split Diff sidebar panel", "/diff", 1500, { dismissEsc: 1 }),
+          codexLiveScenario("slash-status-1.5s", "Codex /status opens tabbed Session status panel", "/status", 1500, { dismissEsc: 1 }),
+          codexLiveScenario("slash-mcp-1.5s", "Codex /mcp prints MCP Tools inline", "/mcp", 1500),
+          codexLiveScenario("slash-ps-1.5s", "Codex /ps prints Background terminals inline", "/ps", 1500),
+          codexLiveScenario("slash-plan-1.5s", "Codex /plan (no args) toggles Plan mode locally", "/plan", 1500),
+          codexLiveScenario("slash-new-1.5s", "Codex /new in a Git repo opens worktree picker panel", "/new", 1500, { dismissEsc: 1 }),
+          codexLiveScenario("slash-help-1.5s", "Codex /help prints Unrecognized command inline", "/help", 1500),
+          codexLiveScenario("slash-btw-1.5s", "Codex /btw opens side-chat sidebar (2 Esc)", "/btw", 1500, { dismissEsc: 2 }),
+          codexLiveScenario("slash-model-gpt-6-luna-1.5s", "Codex /model <arg> switches model locally", "/model gpt-6-luna", 1500),
+        );
       }
     } else if (agent === "pi") {
       /** @param {string} configDir */
@@ -1613,31 +1803,98 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         },
       });
       if (includePrompts) {
-        specs.push({
+        const hostPiAuthPath = path.join(os.homedir(), ".pi", "agent", "auth.json");
+        /**
+         * Opt-in live Pi working / slash-command capture in an isolated `--agent-dir` seeded with host `auth.json`.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {string} commandText
+         * @param {number} offsetMs
+         * @param {{ expectedStatus?: "idle" | "working"; draft?: string; dismissEsc?: number }} [cfg]
+         * @returns {ScenarioSpec}
+         */
+        const piLiveScenario = (scenario, description, commandText, offsetMs, cfg = {}) => ({
           agent: "pi",
-          scenario: "working",
-          description: "Opt-in LLM-backed working spinner screen (requires valid Pi auth in host env)",
-          expectedStatus: "working",
+          scenario,
+          description,
+          expectedStatus: cfg.expectedStatus ?? "idle",
           expectedDialog: false,
           captureMode: "prompts",
-          isolatedConfig: false,
-          argv: ["pi", "--no-session"],
-          interact: async ({ sendText, sendKeys, waitStable, capture }) => {
-            await waitStable(4000);
-            await sendText("Count slowly from 1 to 20 with one sentence each.");
-            await sendKeys(["Enter"]);
-            const deadline = Date.now() + 10_000;
-            while (Date.now() < deadline) {
-              await new Promise((r) => setTimeout(r, 200));
-              const screen = await capture();
-              if (/[\u2801-\u28FF]/.test(screen) || /escape to cancel|esc to cancel/i.test(screen)) {
-                await sendKeys(["Escape"]);
-                return screen;
-              }
+          captureAnsi: true,
+          isolatedConfig: true,
+          backend: "tmux",
+          auth: "google-ai-ultra",
+          captureOffsetMs: offsetMs,
+          gitInit: true,
+          input: cfg.draft ? `${cfg.draft} (typed mid-turn without Enter)` : `${commandText} + Enter`,
+          argv: [
+            "pi",
+            "--model",
+            "google-ai-ultra/gemini-3.5-flash-lite",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-mcp",
+            "--no-context-files",
+            "--agent-dir",
+            "__CONFIG_DIR__",
+          ],
+          secrets: () => {
+            try {
+              return collectCredentialStrings(JSON.parse(fs.readFileSync(hostPiAuthPath, "utf8")));
+            } catch {
+              return [];
             }
-            return null;
+          },
+          setup: async ({ cwd, configDir }) => {
+            await seedDummyWorkspace(cwd);
+            if (!fs.existsSync(hostPiAuthPath)) throw new Error("no Pi auth.json found");
+            await fsp.writeFile(path.join(configDir, "auth.json"), await fsp.readFile(hostPiAuthPath, "utf8"), { mode: 0o600 });
+            await fsp.writeFile(path.join(configDir, "settings.json"), JSON.stringify({ quietStartup: true, radiusIntroShown: true }));
+          },
+          interact: async ({ sendText, sendKeys, sleep, waitStable, capture }) => {
+            await waitStable(3500);
+            await sendText(commandText);
+            await sleep(150);
+            await sendKeys(["Enter"]);
+            await sleep(offsetMs);
+            if (cfg.draft) {
+              await sendText(cfg.draft);
+              await sleep(300);
+            }
+            const screen = await capture();
+            for (let i = 0; i < (cfg.dismissEsc ?? 0); i++) {
+              await sendKeys(["Escape"]);
+              await sleep(250);
+            }
+            return screen;
           },
         });
+        const piWorkingPrompt = "List the files in this directory with a shell command, then count from 1 to 40, one number per line.";
+        specs.push(
+          piLiveScenario("working", "Opt-in LLM-backed Pi working spinner screen at ~2s (ANSI)", piWorkingPrompt, 2000, {
+            expectedStatus: "working",
+            dismissEsc: 1,
+          }),
+          piLiveScenario("working-draft", "Opt-in LLM-backed Pi working screen with unsent draft (ANSI)", piWorkingPrompt, 2000, {
+            expectedStatus: "working",
+            draft: "follow-up note",
+            dismissEsc: 1,
+          }),
+          piLiveScenario("slash-session-1.5s", "Pi /session prints Session Info inline", "/session", 1500),
+          piLiveScenario("slash-clear-1.5s", "Pi /clear becomes a live LLM turn", "/clear", 1500, { expectedStatus: "working", dismissEsc: 1 }),
+          piLiveScenario("slash-help-1.5s", "Pi /help becomes a live LLM turn", "/help", 1500, { expectedStatus: "working", dismissEsc: 1 }),
+          piLiveScenario("slash-resume-arg-1.5s", "Pi /resume <arg> becomes a live LLM turn", "/resume nonexistent-session-id", 1500, {
+            expectedStatus: "working",
+            dismissEsc: 1,
+          }),
+          piLiveScenario("slash-model-1.5s", "Pi /model opens selector panel", "/model", 1500, { dismissEsc: 1 }),
+          piLiveScenario("slash-model-arg-1.5s", "Pi /model <arg> 1-Enter accepts autocomplete popup", "/model google-ai-ultra/gemini-4-carbon", 1500, {
+            dismissEsc: 1,
+          }),
+          piLiveScenario("slash-thinking-1.5s", "Pi /thinking opens Thinking Level picker", "/thinking", 1500, { dismissEsc: 1 }),
+        );
       }
     } else if (agent === "agy") {
       specs.push({
@@ -1929,6 +2186,70 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             return null;
           },
         });
+        /**
+         * Opt-in live `agy` working / slash-command capture using session-only `--settings` workspace trust.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {string} commandText
+         * @param {number} offsetMs
+         * @param {{ expectedStatus?: "idle" | "working"; draft?: string; dismissEsc?: number }} [cfg]
+         * @returns {ScenarioSpec}
+         */
+        const agyLiveScenario = (scenario, description, commandText, offsetMs, cfg = {}) => ({
+          agent: "agy",
+          scenario,
+          description,
+          expectedStatus: cfg.expectedStatus ?? "idle",
+          expectedDialog: false,
+          captureMode: "prompts",
+          captureAnsi: true,
+          isolatedConfig: false,
+          backend: "tmux",
+          auth: "google_oauth",
+          captureOffsetMs: offsetMs,
+          gitInit: true,
+          input: cfg.draft ? `${cfg.draft} (typed mid-turn without Enter)` : `${commandText} + Enter`,
+          argv: ["agy", "--settings", '{"trustedWorkspaces":["__CWD__"]}'],
+          setup: async ({ cwd }) => {
+            await seedDummyWorkspace(cwd);
+          },
+          interact: async ({ sendText, sendKeys, sleep, capture }) => {
+            if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+            await sendText(commandText);
+            await sleep(150);
+            await sendKeys(["Enter"]);
+            await sleep(offsetMs);
+            if (cfg.draft) {
+              await sendText(cfg.draft);
+              await sleep(300);
+            }
+            const screen = await capture();
+            for (let i = 0; i < (cfg.dismissEsc ?? 0); i++) {
+              await sendKeys(["Escape"]);
+              await sleep(250);
+            }
+            return screen;
+          },
+        });
+        const agyWorkingPrompt = "List the files in this directory with a shell command, then count from 1 to 40, one number per line.";
+        specs.push(
+          agyLiveScenario("working", "Mid-turn working screen at ~2s in tmux (ANSI)", agyWorkingPrompt, 2000, {
+            expectedStatus: "working",
+            dismissEsc: 1,
+          }),
+          agyLiveScenario("working-draft", "Mid-turn working screen with unsent draft in tmux (ANSI)", agyWorkingPrompt, 5000, {
+            expectedStatus: "working",
+            draft: "follow-up note",
+            dismissEsc: 1,
+          }),
+          agyLiveScenario("slash-effort-1.5s", "Agy /effort (no args) opens Set Effort panel", "/effort", 1500, { dismissEsc: 1 }),
+          agyLiveScenario("slash-swarm-board-1.5s", "Agy /swarm board prints inline notice when no swarm is active", "/swarm board", 1500),
+          agyLiveScenario("slash-usage-1.5s", "Agy /usage opens Models & Quota panel", "/usage", 1500, { dismissEsc: 1 }),
+          agyLiveScenario("slash-status-1.5s", "Agy /status autocompletes /statusline on 1 Enter", "/status", 1500),
+          agyLiveScenario("slash-model-1.5s", "Agy /model (no args) opens model+effort picker", "/model", 1500, { dismissEsc: 1 }),
+          agyLiveScenario("slash-model-gemini-4-neon-high-1.5s", "Agy /model <arg> switches model locally on 1 Enter", "/model gemini-4-neon-high", 1500),
+          agyLiveScenario("slash-keybindings-1.5s", "Agy /keybindings spawns external vi", "/keybindings", 1500),
+        );
       }
     }
   }
@@ -2966,6 +3287,9 @@ export async function runCaptureToDir(opts, targetDir) {
         expectedDialog: spec.expectedDialog,
         captureMode: spec.captureMode,
         isolatedConfig: spec.isolatedConfig,
+        ...(spec.backend ? { backend: spec.backend } : {}),
+        ...(spec.auth ? { auth: spec.auth } : {}),
+        ...(spec.captureOffsetMs !== undefined ? { captureOffsetMs: spec.captureOffsetMs } : {}),
         cliVersion,
         tmuxVersion,
         geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },

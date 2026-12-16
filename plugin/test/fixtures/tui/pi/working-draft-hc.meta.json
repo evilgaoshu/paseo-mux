@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "agent": "pi",
+  "scenario": "working-draft-hc",
+  "description": "Mid-turn working screen with unsent draft 'follow-up note' in herdr-core (plain terminal.read; OSC 7501 working)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "backend": "herdr-core",
+  "auth": "google-ai-ultra",
+  "captureOffsetMs": 2500,
+  "cliVersion": "1.10.0",
+  "herdrCoreVersion": "hc 0.1.23",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "follow-up note (typed mid-turn without Enter)",
+  "captureArgs": [
+    "terminal.read",
+    "--lines",
+    "0"
+  ],
+  "argv": [
+    "pi",
+    "--model",
+    "google-ai-ultra/gemini-3.5-flash-lite",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-mcp",
+    "--no-context-files",
+    "--agent-dir",
+    "<CONFIG_DIR>"
+  ],
+  "capturedAt": "2026-12-16T02:20:00.000Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "4c700b26579090dd03a2fde6b5b741d7592021cf4f273473953090e2f2d1fe4d"
+}
