@@ -97,9 +97,9 @@ class Sim {
       return { type: "agent_started", agent: agent({ name: p.name, launch_pending: true }), argv: [] };
     });
     this.on("agent.get", (p, sim) => this.defaultGet(String(p.target), sim));
-    this.on("pane.process_info", () => ({
+    this.on("pane.process_info", (p) => ({
       type: "pane_process_info",
-      process_info: { pane_id: "p1", shell_pid: 100, foreground_process_group_id: 200, foreground_processes: [] },
+      process_info: { pane_id: String(p.pane_id ?? "p1"), shell_pid: 100, foreground_process_group_id: 200, foreground_processes: [] },
     }));
     this.on("pane.read", () => ({ type: "pane_read", read: { pane_id: "p1", text: "$ cmd\n\nerror: bad flag\n\n$ \n" } }));
     this.on("workspace.close", () => ({ type: "ok" }));
@@ -202,11 +202,14 @@ describe("launchAgent", () => {
     expect(sim.methods).not.toContain("tab.close");
   });
 
-  it("only queries pane.process_info while the launch is pending and the agent unset", async () => {
+  it("only queries pane.process_info during the ghost window and when verifying the ready occupant", async () => {
     const sim = new Sim();
     await run(sim);
     const detectedAt = sim.startedAt! + 500;
-    expect(sim.of("pane.process_info").every((c) => c.at < detectedAt + 100)).toBe(true);
+    const readyAt = sim.startedAt! + 3100;
+    const calls = sim.of("pane.process_info");
+    expect(calls.every((c) => c.at < detectedAt + 100 || c.at >= readyAt)).toBe(true);
+    expect(calls.some((c) => c.at >= readyAt)).toBe(true);
   });
 
   it("refuses an adapter that cannot launch before any backend request", async () => {
@@ -736,6 +739,10 @@ describe("launchAgent against the fake backend socket", () => {
           return;
         }
         stream.end(JSON.stringify({ id: request.id, result: { type: "agent_started", agent: agent({ name: request.params.name, launch_pending: true }) } }) + "\n");
+      })
+      .reply("pane.process_info", {
+        type: "pane_process_info",
+        process_info: { pane_id: "p1", shell_pid: 100, foreground_process_group_id: 200, foreground_processes: [] },
       })
       .handle("agent.get", (request, stream) => {
         stream.end(JSON.stringify({ id: request.id, result: { type: "agent_info", agent: agent({ name: request.params.target, ...READY }) } }) + "\n");

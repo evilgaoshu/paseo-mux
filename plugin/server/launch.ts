@@ -448,6 +448,32 @@ export async function launchAgent(
       return AgentInfoResultSchema.parse(reply).agent;
     };
 
+    // Verify the live foreground process matches the harness adapter before returning ready.
+    // Backends that parse status signals (e.g. OSC 7501) ahead of their foreground-process poll
+    // can otherwise report `interactive_ready` while `pane.process_info` still shows an exec/wrapper
+    // shim, causing `SessionValidator.validateOnOpen()` to immediately freeze the new session.
+    const occupantReady = async (): Promise<boolean> => {
+      let reply: unknown;
+      try {
+        reply = await call("pane.process_info", { pane_id: target.paneId });
+      } catch (error) {
+        if (signal.aborted) throw abortedError();
+        if (!(error instanceof BackendError)) noteTransportFailure(error);
+        else noteReply();
+        return false;
+      }
+      noteReply();
+      const parsed = PaneProcessInfoResultSchema.safeParse(reply);
+      if (!parsed.success) return false;
+      const info = parsed.data.process_info;
+      return (
+        info.pane_id === target.paneId &&
+        !info.foreground_unknown &&
+        Boolean(info.foreground_process_group_id) &&
+        adapter.isOccupant(info)
+      );
+    };
+
     for (;;) {
       if (signal.aborted) throw abortedError();
       const tick = now();
@@ -469,10 +495,13 @@ export async function launchAgent(
           throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
         }
         if (byName.agent_status === "blocked") {
-          if (allowBlocked && byName.agent === kind) return resultOf(byName);
-          throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
+          if (!allowBlocked || byName.agent !== kind) {
+            throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
+          }
+          if (await occupantReady()) return resultOf(byName);
+        } else if (readyOf(byName) && (await occupantReady())) {
+          return resultOf(byName);
         }
-        if (readyOf(byName)) return resultOf(byName);
 
         if (byName.launch_pending && !byName.agent && !agentEverSet) {
           // GHOST: the process exited before the backend ever detected it.
@@ -522,10 +551,13 @@ export async function launchAgent(
             }
             registered = true;
             agentEverSet = true;
-            if (readyOf(byPane)) return resultOf(byPane);
             if (byPane.agent_status === "blocked") {
-              if (allowBlocked) return resultOf(byPane);
-              throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
+              if (!allowBlocked) {
+                throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
+              }
+              if (await occupantReady()) return resultOf(byPane);
+            } else if (readyOf(byPane) && (await occupantReady())) {
+              return resultOf(byPane);
             }
           }
         }

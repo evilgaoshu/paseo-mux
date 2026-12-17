@@ -22,6 +22,7 @@ import type { z, ZodType } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MUX_BACKEND_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import {
+  type MuxOverview,
   muxOverviewRpc,
   muxPaneCloseRpc,
   muxPaneCreateRpc,
@@ -42,6 +43,11 @@ import {
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
+import {
+  collectHerdrCoreOverviewTimeoutDiagnostics,
+  type WaitForOptions,
+  waitForWithDiagnostics,
+} from "./support/e2e-timeout-diagnostics.js";
 
 const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
   allowlist: [
@@ -124,19 +130,13 @@ function sandboxEnv(root: string, paseoHome: string, socket: string, binDir: str
   };
 }
 
-async function waitFor<T>(label: string, probe: () => Promise<T | undefined> | T | undefined, timeoutMs = 30_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let lastError: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const value = await probe();
-      if (value !== undefined) return value;
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`Timed out waiting for ${label}${lastError ? `: ${String(lastError)}` : ""}`);
+function waitFor<T>(
+  label: string,
+  probe: () => Promise<T | undefined> | T | undefined,
+  timeoutMs = 30_000,
+  options?: WaitForOptions,
+): Promise<T> {
+  return waitForWithDiagnostics(label, probe, timeoutMs, options);
 }
 
 function groupAlive(pgid: number): boolean {
@@ -247,6 +247,40 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
       values: { ...read.values, ...patch },
     })) as { status: string };
     expect(saved.status).toBe("saved");
+  }
+
+  async function waitForOverview<T>(
+    label: string,
+    match: (overview: MuxOverview) => T | undefined,
+    context: { expectedAgentIds: readonly string[]; expectedWorkspaceId?: string },
+    timeoutMs = 30_000,
+  ): Promise<T> {
+    let lastOverview: MuxOverview | undefined;
+    return waitFor(
+      label,
+      async () => {
+        const overview = await call(muxOverviewRpc, {});
+        lastOverview = overview;
+        return match(overview);
+      },
+      timeoutMs,
+      {
+        onTimeout: (info) =>
+          collectHerdrCoreOverviewTimeoutDiagnostics({
+            info,
+            expectedAgentIds: context.expectedAgentIds,
+            expectedWorkspaceId: context.expectedWorkspaceId,
+            lastOverview,
+            fetchOverview: () => call(muxOverviewRpc, {}),
+            hc,
+            client,
+            pluginId: PLUGIN_ID,
+            paseoHome,
+            daemonLogPath: daemonLog,
+            sandboxRoot: root,
+          }),
+      },
+    );
   }
 
   beforeAll(async () => {
@@ -479,12 +513,16 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
     });
     expect(agent1.id).not.toBe(agent2.id);
 
-    const located = await waitFor("both herdr-core provider sessions in overview", async () => {
-      const overview = await call(muxOverviewRpc, {});
-      const first = findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === agent1.id);
-      const second = findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === agent2.id);
-      return first && second ? { overview, first, second } : undefined;
-    }, 30_000);
+    const located = await waitForOverview(
+      "both herdr-core provider sessions in overview",
+      (overview) => {
+        const first = findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === agent1.id);
+        const second = findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === agent2.id);
+        return first && second ? { overview, first, second } : undefined;
+      },
+      { expectedAgentIds: [agent1.id, agent2.id], expectedWorkspaceId: hcPrimaryWsId },
+      30_000,
+    );
 
     hcSession1 = {
       agentId: agent1.id,
@@ -606,10 +644,12 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
       cwd: workDir,
       providerOptions: { [MUX_BACKEND_OPTION]: "tmux" },
     });
-    const tmuxExplicitRow = await waitFor("explicit tmux provider session in overview", async () => {
-      const overview = await call(muxOverviewRpc, {});
-      return findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === tmuxExplicitAgent.id);
-    }, 30_000);
+    const tmuxExplicitRow = await waitForOverview(
+      "explicit tmux provider session in overview",
+      (overview) => findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === tmuxExplicitAgent.id),
+      { expectedAgentIds: [tmuxExplicitAgent.id] },
+      30_000,
+    );
     expect(tmuxExplicitRow.workspace.backend).toBe("tmux");
     expect(tmuxExplicitRow.agent.backend).toBe("tmux");
     expect(tmuxExplicitRow.agent.terminalId).toMatch(/^tmux:%\d+$/);
@@ -624,10 +664,12 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
       cwd: workDir2,
       providerOptions: { [MUX_WORKSPACE_OPTION]: tmuxWs.workspaceId },
     });
-    const tmuxWsRow = await waitFor("explicit tmux workspaceId provider session in overview", async () => {
-      const overview = await call(muxOverviewRpc, {});
-      return findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === tmuxWsAgent.id);
-    }, 30_000);
+    const tmuxWsRow = await waitForOverview(
+      "explicit tmux workspaceId provider session in overview",
+      (overview) => findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === tmuxWsAgent.id),
+      { expectedAgentIds: [tmuxWsAgent.id], expectedWorkspaceId: tmuxWs.workspaceId },
+      30_000,
+    );
     expect(tmuxWsRow.workspace.backend).toBe("tmux");
     expect(tmuxWsRow.workspace.workspaceId).toBe(tmuxWs.workspaceId);
     expect(tmuxWsRow.agent.terminalId).toMatch(/^tmux:%\d+$/);
@@ -643,10 +685,12 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
       cwd: workDirTmuxOnly,
       providerOptions: { [MUX_BACKEND_OPTION]: "herdr-core" },
     });
-    const hcExplicitRow = await waitFor("explicit herdr-core provider session in overview", async () => {
-      const overview = await call(muxOverviewRpc, {});
-      return findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === hcExplicitAgent.id);
-    }, 30_000);
+    const hcExplicitRow = await waitForOverview(
+      "explicit herdr-core provider session in overview",
+      (overview) => findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === hcExplicitAgent.id),
+      { expectedAgentIds: [hcExplicitAgent.id] },
+      30_000,
+    );
     expect(hcExplicitRow.workspace.backend).toBe("herdr-core");
     expect(hcExplicitRow.agent.backend).toBe("herdr-core");
     expect(hcExplicitRow.agent.terminalId).toMatch(/^hc:t\d+$/);
@@ -660,10 +704,12 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
       cwd: workDir2,
       providerOptions: { [MUX_WORKSPACE_OPTION]: hcSecondWsId },
     });
-    const hcWsRow = await waitFor("explicit herdr-core workspaceId provider session in overview", async () => {
-      const overview = await call(muxOverviewRpc, {});
-      return findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === hcWsAgent.id);
-    }, 30_000);
+    const hcWsRow = await waitForOverview(
+      "explicit herdr-core workspaceId provider session in overview",
+      (overview) => findAgentInOverview(overview.workspaces, (a) => a.paseoAgentId === hcWsAgent.id),
+      { expectedAgentIds: [hcWsAgent.id], expectedWorkspaceId: hcSecondWsId },
+      30_000,
+    );
     expect(hcWsRow.workspace.backend).toBe("herdr-core");
     expect(hcWsRow.workspace.workspaceId).toBe(hcSecondWsId);
     expect(hcWsRow.agent.terminalId).toMatch(/^hc:t\d+$/);
