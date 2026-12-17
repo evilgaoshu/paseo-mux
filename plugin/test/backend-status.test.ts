@@ -19,11 +19,14 @@ describe("checkBackendStatus", () => {
   it("stays available and explains an outdated or missing hook", async () => {
     expect(await checkBackendStatus(client([hook("outdated")], "rex"), "pi")).toEqual({
       available: true,
-      diagnostic: 'Optional rex session hook for "pi" is outdated; update with scripts/install-tmux-hooks.mjs',
+      diagnostic:
+        'Optional rex session hook for "pi" is outdated; update from Mux → Hooks or Settings → Plugins → Mux → Session hooks',
     });
     const missing = await checkBackendStatus(client([]), "pi");
     expect(missing.available).toBe(true);
-    expect(missing.diagnostic).toContain('Optional tmux session hook for "pi" is not installed');
+    expect(missing.diagnostic).toBe(
+      'Optional tmux session hook for "pi" is not installed (install from Mux → Hooks or Settings → Plugins → Mux → Session hooks for full JSONL transcript binding)',
+    );
   });
 
   it("stays available when the hook check itself fails", async () => {

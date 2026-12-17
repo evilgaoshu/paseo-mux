@@ -1087,7 +1087,7 @@ describe("MuxSettings on-demand Health Check", () => {
     };
   }
 
-  it("does not run on mount, runs on Run check click, renders all 4 groups, and copies session hook command with no hook install button", async () => {
+  it("does not run on mount, runs on Run check click, renders all 4 groups, and points to Session hooks UI with no hook install button or clone-only script path", async () => {
     const initialTree = await renderSettings();
     expect(mockRpcFn).not.toHaveBeenCalled();
 
@@ -1119,33 +1119,19 @@ describe("MuxSettings on-demand Health Check", () => {
     expect(txt).toContain("Version not detected");
     expect(txt).toContain("Optional hook not installed");
     expect(txt).toContain("Session hook outdated");
-    expect(txt).toContain("Install or update it from Settings → Plugins → Mux → Session hooks");
-    expect(txt).toContain("node plugin/scripts/install-tmux-hooks.mjs --optional");
+    expect(txt).toContain("Install or update it from Mux → Hooks or Settings → Plugins → Mux → Session hooks.");
+    expect(txt).not.toContain("plugin/scripts/");
+    expect(txt).not.toContain("install-tmux-hooks");
     expect(txt).toContain("Usage polling is disabled in ~/.paseo/config.json.");
 
-    // Hook controls are copy-only: never offer an install/update button for hooks.
+    // Health Check stays read-only for hooks: never offer an install/update button or broken copy command.
     const diagButtons = collectElements(
       checkedDiag,
       (el) => el.type === "Pressable" && el.props?.accessibilityRole === "button",
     );
-    const copyClaudeBtn = diagButtons.find(
-      (el) => el.props?.accessibilityLabel === "Copy session hook command for Claude Code",
-    );
-    expect(copyClaudeBtn).toBeDefined();
-    expect(textContent(copyClaudeBtn)).toBe("Copy command");
+    expect(diagButtons.some((el) => textContent(el) === "Copy command")).toBe(false);
     expect(diagButtons.some((el) => /install.*hook|update.*hook/i.test(String(el.props?.accessibilityLabel ?? "")))).toBe(false);
-
-    (copyClaudeBtn!.props!.onPress as () => void)();
-    await Promise.resolve();
-    expect(mockCopyText).toHaveBeenCalledExactlyOnceWith("node plugin/scripts/install-tmux-hooks.mjs --optional");
-
-    const afterCopyTree = await renderSettings();
-    const afterCopyDiag = collectElements(afterCopyTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
-    const copiedBtn = collectElements(
-      afterCopyDiag,
-      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Copy session hook command for Claude Code",
-    )[0];
-    expect(textContent(copiedBtn)).toBe("Copied");
+    expect(diagButtons.some((el) => /install.*hook|update.*hook/i.test(textContent(el)))).toBe(false);
   });
 
   it("supports companion Install, Update, and Replace-with-confirmation inside Health Check and refreshes diagnostics on success", async () => {
@@ -1224,7 +1210,7 @@ describe("MuxSettings on-demand Health Check", () => {
     expect(mockInstallState.mutate).toHaveBeenCalledWith("replace", expect.objectContaining({ onSuccess: expect.any(Function) }));
   });
 
-  it("renders Health Check cleanly in compact (390px) layout with stacked hook command box", async () => {
+  it("renders Health Check cleanly in compact (390px) layout with flush backend details and in-app hook hint", async () => {
     mockRpcFn.mockResolvedValueOnce(sampleDiagnostics());
     const initialTree = await renderSettings({ compact: true });
     const runAction = collectElements(initialTree, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
@@ -1232,21 +1218,29 @@ describe("MuxSettings on-demand Health Check", () => {
 
     const compactTree = await renderSettings({ compact: true });
     const diag = collectElements(compactTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
-    const codeBoxes = collectElements(
+    const headers = collectElements(
+      diag,
+      (el) => el.type === "Text" && el.props?.accessibilityRole === "header",
+    ).map(textContent);
+    expect(headers).toEqual(["ENVIRONMENT", "TERMINAL BACKENDS", "AGENTS", "CONFIGURATION"]);
+
+    const flushDetails = collectElements(
       diag,
       (el) =>
-        el.type === "View" &&
+        el.type === "Text" &&
         Array.isArray(el.props?.style) &&
         el.props.style.some(
           (entry) =>
             entry &&
             typeof entry === "object" &&
-            (entry as { flexDirection?: string }).flexDirection === "column" &&
-            (entry as { alignItems?: string }).alignItems === "stretch",
+            (entry as { paddingLeft?: number }).paddingLeft === 0,
         ),
     );
-    expect(codeBoxes.length).toBeGreaterThan(0);
-    expect(textContent(codeBoxes[0])).toContain("node plugin/scripts/install-tmux-hooks.mjs --optional");
+    expect(flushDetails.length).toBeGreaterThan(0);
+
+    const txt = textContent(diag);
+    expect(txt).toContain("Install or update it from Mux → Hooks or Settings → Plugins → Mux → Session hooks.");
+    expect(txt).not.toContain("plugin/scripts/");
   });
 
   it("labels Rex and Generic as Experimental in Settings selects, Rex binary path, and Health Check without changing option values", async () => {

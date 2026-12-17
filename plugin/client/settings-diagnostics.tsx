@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Text } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { copyText, SettingsAction, SettingsCard, SettingsSection } from "@getpaseo/plugin/client/ui";
@@ -20,26 +20,16 @@ export function CopyDiagnostics({ theme, compact }: { theme: PluginSurfaceProps[
   const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
   const [usageGuard, setUsageGuard] = useState<PaseoUsageGuard | undefined>(undefined);
   const [confirmReplaceAgent, setConfirmReplaceAgent] = useState<string | null>(null);
-  const [copiedHookAgent, setCopiedHookAgent] = useState<string | null>(null);
-  const [hookCopyError, setHookCopyError] = useState<string | null>(null);
   const palette = paletteFor(theme);
   const muted = useMemo(() => ({ color: theme.colors.foregroundMuted }), [theme]);
   const fg = useMemo(() => ({ color: theme.colors.foreground }), [theme]);
   const danger = useMemo(() => ({ color: palette.statusDanger }), [palette.statusDanger]);
   const warning = useMemo(() => ({ color: palette.statusWarning }), [palette.statusWarning]);
 
-  useEffect(() => {
-    if (!copiedHookAgent) return;
-    const timer = setTimeout(() => setCopiedHookAgent(null), 2000);
-    return () => clearTimeout(timer);
-  }, [copiedHookAgent]);
-
   const busy = state.status === "busy" || checkState.status === "busy";
 
   const runCheck = useCallback(async () => {
     setCheckState({ status: "busy" });
-    setHookCopyError(null);
-    setCopiedHookAgent(null);
     try {
       const result = await fetchDiagnostics({});
       setDiagnostics(result);
@@ -96,17 +86,6 @@ export function CopyDiagnostics({ theme, compact }: { theme: PluginSurfaceProps[
     });
   }, [install, refreshAfterCompanion]);
 
-  const onCopyHookCommand = useCallback((agentId: string, command: string) => {
-    setHookCopyError(null);
-    void copyText(command).then(
-      () => setCopiedHookAgent(agentId),
-      (error) => {
-        setCopiedHookAgent(null);
-        setHookCopyError(`Couldn't copy command (${errorMessage(error)}). Select the command and copy it manually.`);
-      },
-    );
-  }, []);
-
   const report = useMemo(() => (diagnostics ? buildHealthCheckReport(diagnostics) : null), [diagnostics]);
   const usageFix = useDisableUsagePolling({ configPath: usageGuard?.configPath, onUpdated: refreshAfterCompanion });
 
@@ -132,13 +111,10 @@ export function CopyDiagnostics({ theme, compact }: { theme: PluginSurfaceProps[
           installPending={install.isPending}
           installError={install.error}
           confirmReplaceAgent={confirmReplaceAgent}
-          copiedHookAgent={copiedHookAgent}
-          hookCopyError={hookCopyError}
           onInstallCompanion={onInstallCompanion}
           onStartReplace={setConfirmReplaceAgent}
           onConfirmReplace={onConfirmReplace}
           onCancelReplace={() => setConfirmReplaceAgent(null)}
-          onCopyHookCommand={onCopyHookCommand}
           usageFix={usageFix}
         />
       ) : null}

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { diagnosticsSchema, type Diagnostics } from "../shared/rpc.js";
 import { backendModeLabel, classifyBackendHealth, formatUnavailableBackendDetail } from "../client/backend-health.js";
-import { buildHealthCheckReport, SESSION_HOOK_INSTALL_COMMAND, SESSION_HOOK_INSTALL_HINT } from "../client/health-check.js";
+import { buildHealthCheckReport, SESSION_HOOK_INSTALL_HINT } from "../client/health-check.js";
 
 function baseDiagnostics(overrides: Partial<Diagnostics> = {}): Diagnostics {
   return diagnosticsSchema.parse({
@@ -411,11 +411,13 @@ describe("buildHealthCheckReport", () => {
       label: "Session hook installed",
       tone: "success",
       explanation: null,
-      command: null,
       restartNote: null,
       hint: null,
-      showCommand: false,
     });
+
+    expect(SESSION_HOOK_INSTALL_HINT).toContain("Mux → Hooks");
+    expect(SESSION_HOOK_INSTALL_HINT).toContain("Settings → Plugins → Mux → Session hooks");
+    expect(SESSION_HOOK_INSTALL_HINT).not.toContain("plugin/scripts/");
 
     const codex = report.agents.find((a) => a.id === "codex")!;
     expect(codex.sessionHook).toEqual({
@@ -423,10 +425,8 @@ describe("buildHealthCheckReport", () => {
       label: "Optional hook not installed",
       tone: "muted",
       explanation: expect.stringContaining("multiple agents share one folder"),
-      command: SESSION_HOOK_INSTALL_COMMAND,
       restartNote: "Restart the agent after installing. See Troubleshooting → Session hook missing or outdated.",
       hint: SESSION_HOOK_INSTALL_HINT,
-      showCommand: true,
     });
 
     const agy = report.agents.find((a) => a.id === "agy")!;
@@ -435,10 +435,8 @@ describe("buildHealthCheckReport", () => {
       label: "Session hook outdated",
       tone: "warning",
       explanation: expect.stringContaining("multiple agents share one folder"),
-      command: SESSION_HOOK_INSTALL_COMMAND,
       restartNote: "Restart the agent after updating. See Troubleshooting → Session hook missing or outdated.",
       hint: SESSION_HOOK_INSTALL_HINT,
-      showCommand: true,
     });
     expect(agy.tone).toBe("warning");
 
@@ -473,10 +471,8 @@ describe("buildHealthCheckReport", () => {
       label: "Couldn't check",
       tone: "warning",
       explanation: null,
-      command: null,
       restartNote: null,
       hint: "Couldn't read the session hook or config directory. Check permissions and see Troubleshooting.",
-      showCommand: false,
     });
     expect(unknownHook.label.toLowerCase()).not.toContain("not installed");
   });
