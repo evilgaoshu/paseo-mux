@@ -23,6 +23,7 @@ export interface HookConfirmationTracker {
   leftBlocked: boolean;
   turnBoundary?: HookTurnBoundary;
   earliestAmbiguousToolTs?: number;
+  sawCurrentTurnPrompt?: boolean;
 }
 
 function compareUnicodeCodePoints(a: string, b: string): number {
@@ -166,11 +167,31 @@ export function evaluateConfirmationTransition(
   const matchingPromptSubmitEvents = events.filter((ev) => isScopedPromptSubmitEvent(ev, tracker.agentId));
   const postWriteMinTs = Math.max(tracker.entryTs, tracker.writeStartedAt);
 
+  // `UserPromptSubmit` runs as an async hook while `PermissionRequest` runs synchronously, so
+  // Turn N's own `UserPromptSubmit` can stamp `ts_ms` slightly after `entryTs` under startup jitter.
+  // Only treat a pre-write `UserPromptSubmit` in `(entryTs, writeStartedAt)` as a next-turn prompt
+  // once Turn N's prompt is already accounted for (seen in `(lastPriorStopTs, entryTs]` or paired
+  // with a second prompt before `writeStartedAt`).
+  const lastPriorStopTs = matchingStopEvents.reduce<number | null>(
+    (latest, ev) => (ev.ts < tracker.entryTs && (latest === null || ev.ts > latest) ? ev.ts : latest),
+    null,
+  );
+  const hasCurrentTurnPrompt = matchingPromptSubmitEvents.some(
+    (ev) => ev.ts <= tracker.entryTs && (lastPriorStopTs === null || ev.ts > lastPriorStopTs),
+  );
+  if (hasCurrentTurnPrompt) tracker.sawCurrentTurnPrompt = true;
+  const preWritePromptsAfterEntry = matchingPromptSubmitEvents.filter(
+    (ev) => ev.ts > tracker.entryTs && ev.ts < tracker.writeStartedAt,
+  );
+  const hasNextTurnPromptBeforeWrite = tracker.sawCurrentTurnPrompt
+    ? preWritePromptsAfterEntry.length >= 1
+    : preWritePromptsAfterEntry.length >= 2;
+
   const resolvedBeforeWrite =
     tracker.terminalResolvedBeforeWrite ||
     matchingToolEvents.some((ev) => ev.ts >= tracker.entryTs && ev.ts < tracker.writeStartedAt) ||
     matchingStopEvents.some((ev) => ev.ts >= tracker.entryTs && ev.ts < tracker.writeStartedAt) ||
-    matchingPromptSubmitEvents.some((ev) => ev.ts > tracker.entryTs && ev.ts < tracker.writeStartedAt);
+    hasNextTurnPromptBeforeWrite;
 
   for (const ev of matchingStopEvents) {
     if (ev.ts >= postWriteMinTs) {

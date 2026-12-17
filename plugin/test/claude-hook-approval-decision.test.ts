@@ -2153,15 +2153,33 @@ describe("7. Decision confirmation state transitions (Req 5.5)", () => {
       }),
     ).toBe("unconfirmed");
 
-    // 7. UserPromptSubmit strictly between entryTs and writeStartedAt means turn already ended before write -> contradicted
-    expect(
-      evaluateConfirmationTransition(mkTracker("allow"), {
-        status: "working",
-        lifecycle: { readable: true, events: [mkEvent("UserPromptSubmit", 1_500)] },
-        nowMs: 3_000,
-        confirmWindowMs: 15_000,
-      }),
-    ).toBe("contradicted");
+    // 7. Next-turn UserPromptSubmit strictly between entryTs and writeStartedAt means turn already ended before write -> contradicted
+    //    (a) Turn N prompt (<= entryTs) + Turn N+1 prompt in (entryTs, writeStartedAt)
+    //    (b) Two prompts in (entryTs, writeStartedAt) (Turn N delayed + Turn N+1 before write)
+    for (const action of ["allow", "deny"] as const) {
+      expect(
+        evaluateConfirmationTransition(mkTracker(action), {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [mkEvent("UserPromptSubmit", 900), mkEvent("UserPromptSubmit", 1_500)],
+          },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("contradicted");
+      expect(
+        evaluateConfirmationTransition(mkTracker(action), {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [mkEvent("UserPromptSubmit", 1_050), mkEvent("UserPromptSubmit", 1_500)],
+          },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("contradicted");
+    }
 
     // 8. Missing toolName on in-turn PostToolUse is ambiguous -> unconfirmed (never confirmed or contradicted),
     // including across multi-poll disk eviction, while a Turn N+1 ambiguous PostToolUse does NOT downgrade Turn N
@@ -2850,6 +2868,334 @@ describe("7. Decision confirmation state transitions (Req 5.5)", () => {
       "terminal answered first",
     );
     await rigLegacy.cleanup();
+  });
+
+  it("does not misclassify a lone delayed Turn N UserPromptSubmit between entryTs and writeStartedAt as contradicted (#427)", () => {
+    const deniedHash = computeHookToolInputHash(VALID_SESSION_ID, "Bash", { command: "touch denied-427.txt" })!;
+    const otherHash = computeHookToolInputHash(VALID_SESSION_ID, "Bash", { command: "ls denied-427.txt" })!;
+
+    const mkTracker = (
+      action: "allow" | "deny",
+      overrides: Partial<HookConfirmationTracker> = {},
+    ): HookConfirmationTracker => ({
+      requestId: `hook-approval:427-${action}`,
+      action,
+      outcome: action === "allow" ? "approved" : "denied",
+      optionScope: action === "allow" ? "once" : "deny",
+      agentId: "",
+      toolName: "Bash",
+      toolInputHash: deniedHash,
+      entryTs: 1_000,
+      writeStartedAt: 2_000,
+      deliveredAt: 2_000,
+      terminalResolvedBeforeWrite: false,
+      leftBlocked: false,
+      ...overrides,
+    });
+
+    const mkEvent = (
+      event: HookEventRecord["event"],
+      ts: number,
+      opts: { toolName?: string; toolInputHash?: string } = {},
+    ): HookEventRecord => ({
+      v: 1,
+      id: TERMINAL_ID,
+      pid: HOOK_CHILD_PID,
+      event,
+      agent: "claude",
+      sessionId: VALID_SESSION_ID,
+      ts,
+      ...(opts.toolName ? { toolName: opts.toolName } : {}),
+      ...(opts.toolInputHash ? { toolInputHash: opts.toolInputHash } : {}),
+      ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+      fileName: `${event}-${ts}.json`,
+    });
+
+    const priorTurn = [mkEvent("UserPromptSubmit", 400), mkEvent("Stop", 500)];
+    const delayedCurrentPrompt = mkEvent("UserPromptSubmit", 1_050);
+
+    // 1. Prior turn [UPS(400), Stop(500)] + delayed Turn N UPS(1_050):
+    //    Deny + distinct-hash PostToolUseFailure(2_200) + Stop(2_400) -> stays null, settles to confirmed (7c)
+    const deny7c = mkTracker("deny");
+    const events7c = [
+      ...priorTurn,
+      delayedCurrentPrompt,
+      mkEvent("PostToolUseFailure", 2_200, { toolName: "Bash", toolInputHash: otherHash }),
+      mkEvent("Stop", 2_400),
+    ];
+    expect(
+      evaluateConfirmationTransition(deny7c, {
+        status: "working",
+        lifecycle: { readable: true, events: events7c },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(deny7c, {
+        status: "idle",
+        lifecycle: { readable: true, events: events7c },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 2. Prior turn [UPS(400), Stop(500)] + delayed Turn N UPS(1_050):
+    //    Deny + same-hash PostToolUseFailure(2_200) + Stop(2_400) -> stays null, settles to unconfirmed (7d)
+    const deny7d = mkTracker("deny");
+    const events7d = [
+      ...priorTurn,
+      delayedCurrentPrompt,
+      mkEvent("PostToolUseFailure", 2_200, { toolName: "Bash", toolInputHash: deniedHash }),
+      mkEvent("Stop", 2_400),
+    ];
+    expect(
+      evaluateConfirmationTransition(deny7d, {
+        status: "working",
+        lifecycle: { readable: true, events: events7d },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(deny7d, {
+        status: "idle",
+        lifecycle: { readable: true, events: events7d },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("unconfirmed");
+
+    // 3. Prior turn [UPS(400), Stop(500)] + delayed Turn N UPS(1_050):
+    //    Allow + matching PostToolUse(2_200) -> settles to confirmed
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow"), {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            ...priorTurn,
+            delayedCurrentPrompt,
+            mkEvent("PostToolUse", 2_200, { toolName: "Bash", toolInputHash: deniedHash }),
+          ],
+        },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 4. Turn 1 (no prior Stop) + lone delayed UPS(1_050) -> does NOT settle to contradicted
+    const denyTurn1 = mkTracker("deny");
+    expect(
+      evaluateConfirmationTransition(denyTurn1, {
+        status: "working",
+        lifecycle: { readable: true, events: [delayedCurrentPrompt] },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(denyTurn1, {
+        status: "idle",
+        lifecycle: { readable: true, events: [delayedCurrentPrompt, mkEvent("Stop", 2_400)] },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+    expect(
+      evaluateConfirmationTransition(mkTracker("allow"), {
+        status: "working",
+        lifecycle: {
+          readable: true,
+          events: [
+            delayedCurrentPrompt,
+            mkEvent("PostToolUse", 2_200, { toolName: "Bash", toolInputHash: deniedHash }),
+          ],
+        },
+        nowMs: 3_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 5. Delayed UPS_N(1_050) + Stop_N(2_500) + UPS_{N+1}(3_000) + PostToolUse(3_500) (7b) -> settles to confirmed
+    const deny7b = mkTracker("deny");
+    const events7b = [
+      ...priorTurn,
+      delayedCurrentPrompt,
+      mkEvent("Stop", 2_500),
+      mkEvent("UserPromptSubmit", 3_000),
+      mkEvent("PostToolUse", 3_500, { toolName: "Bash", toolInputHash: deniedHash }),
+    ];
+    expect(
+      evaluateConfirmationTransition(deny7b, {
+        status: "working",
+        lifecycle: { readable: true, events: events7b },
+        nowMs: 4_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBeNull();
+    expect(
+      evaluateConfirmationTransition(deny7b, {
+        status: "idle",
+        lifecycle: { readable: true, events: events7b },
+        nowMs: 17_000,
+        confirmWindowMs: 15_000,
+      }),
+    ).toBe("confirmed");
+
+    // 6. Latched sawCurrentTurnPrompt survives disk eviction:
+    //    Poll 1 sees UPS_N(900); Poll 2 has UPS_N evicted and sees UPS_{N+1}(1_500) -> still contradicted
+    for (const action of ["allow", "deny"] as const) {
+      const evictedTracker = mkTracker(action);
+      expect(
+        evaluateConfirmationTransition(evictedTracker, {
+          status: "working",
+          lifecycle: { readable: true, events: [mkEvent("UserPromptSubmit", 900)] },
+          nowMs: 2_500,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBeNull();
+      expect(
+        evaluateConfirmationTransition(evictedTracker, {
+          status: "working",
+          lifecycle: { readable: true, events: [mkEvent("UserPromptSubmit", 1_500)] },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("contradicted");
+    }
+
+    // 7. Safety invariant: real "terminal answered first" still -> contradicted even with a lone delayed UPS(1_050)
+    for (const action of ["allow", "deny"] as const) {
+      expect(
+        evaluateConfirmationTransition(mkTracker(action), {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [
+              ...priorTurn,
+              delayedCurrentPrompt,
+              mkEvent("PostToolUse", 1_500, { toolName: "Bash", toolInputHash: deniedHash }),
+            ],
+          },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("contradicted");
+      expect(
+        evaluateConfirmationTransition(mkTracker(action), {
+          status: "working",
+          lifecycle: {
+            readable: true,
+            events: [...priorTurn, delayedCurrentPrompt, mkEvent("Stop", 1_500)],
+          },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("contradicted");
+      expect(
+        evaluateConfirmationTransition(mkTracker(action, { terminalResolvedBeforeWrite: true }), {
+          status: "working",
+          lifecycle: { readable: true, events: [...priorTurn, delayedCurrentPrompt] },
+          nowMs: 3_000,
+          confirmWindowMs: 15_000,
+        }),
+      ).toBe("contradicted");
+    }
+  });
+
+  it("end-to-end rig: Deny with delayed Turn N UserPromptSubmit between entryTs and writeStartedAt settles to confirmed, not contradicted (#427)", async () => {
+    const reqCmd = { command: "touch denied-427.txt" };
+    const otherHash = computeHookToolInputHash(VALID_SESSION_ID, "Bash", { command: "ls denied-427.txt" })!;
+
+    const rig = await createRig({ status: "blocked", confirmWindowMs: 5_000 });
+    const conn = new FakeHookConnection("conf-427-delayed-ups");
+    await rig.runtime.handleRequest(makeWireRequest({ ts: BASE_NOW - 1_000, toolInput: reqCmd }), conn);
+    await vi.waitFor(() => expect(rig.permissions()).toHaveLength(1));
+    const card = rig.permissions()[0]!;
+
+    const preWriteEvents: HookEventRecord[] = [
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "UserPromptSubmit",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW - 16_000,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "ups-prior.json",
+      },
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "Stop",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW - 15_000,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "stop-prior.json",
+      },
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "UserPromptSubmit",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW - 950,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "ups-delayed-current.json",
+      },
+    ];
+    rig.state.hookEvents = preWriteEvents;
+
+    await rig.session.approvals.respond(card.id, { behavior: "deny" });
+    expect(conn.sent).toHaveLength(1);
+    expect(conn.sent[0]?.action).toBe("deny");
+
+    rig.session.state.status = "working";
+    rig.state.nowMs = BASE_NOW + 1_000;
+    rig.state.hookEvents = [
+      ...preWriteEvents,
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "PostToolUseFailure",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW + 500,
+        toolName: "Bash",
+        toolInputHash: otherHash,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "fail-other-427.json",
+      },
+      {
+        v: 1,
+        id: TERMINAL_ID,
+        pid: HOOK_CHILD_PID,
+        event: "Stop",
+        agent: "claude",
+        sessionId: VALID_SESSION_ID,
+        ts: BASE_NOW + 700,
+        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
+        fileName: "stop-427.json",
+      },
+    ];
+    rig.session.approvals.wake();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(rig.decisionRows().filter((r) => r.id === card.id).at(-1)?.data.confirmation).toBe("pending");
+
+    rig.session.state.status = "idle";
+    rig.state.nowMs = BASE_NOW + 6_000;
+    rig.session.approvals.wake();
+    await vi.waitFor(() => {
+      expect(rig.decisionRows().filter((r) => r.id === card.id).at(-1)?.data.confirmation).toBe("confirmed");
+    });
+    expect(describeDecision(rig.decisionRows().filter((r) => r.id === card.id).at(-1)!.data)).toBe("Denied in Paseo");
+    await rig.cleanup();
   });
 });
 
