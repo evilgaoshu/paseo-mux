@@ -3291,3 +3291,243 @@ describe("8. index.server.ts HookDecisionServer lifecycle wiring", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 9. Non-once allow fallback & isolation on hook-backed approvals (#440)
+// ---------------------------------------------------------------------------
+
+describe("9. Non-once allow fallback & isolation on hook-backed approvals (#440)", () => {
+  const makeTarget = (sessionId = VALID_SESSION_ID) => ({
+    pid: OCCUPANT_PID,
+    ref: { kind: "id" as const, value: sessionId },
+    instanceId: INSTANCE_ID_1,
+  });
+
+  it("falls back main-thread hook on session & persistent allow without ever calling broker.resolve or emitting allow/updatedPermissions, allowing screen takeover", async () => {
+    const rig = await createRig({ initialScreen: DIALOG_BASH_1 });
+    const ctx = { pane: rig.session.observation, status: "blocked" as const };
+    const resolveSpy = vi.spyOn(rig.broker, "resolve");
+
+    for (const option of [
+      { index: 1, label: "Yes, and switch to accept edits for this session", scope: "session" as const },
+      { index: 1, label: "Yes, and always allow access to /tmp/pmx-workspace from this project", scope: "persistent" as const },
+      { index: 0, label: "Yes, I trust this folder", scope: "once" as const, workspaceTrust: true },
+    ]) {
+      const conn = new FakeHookConnection(`nonce-${option.scope}-${option.workspaceTrust ? "trust" : "tool"}`);
+      await rig.runtime.handleRequest(makeWireRequest({ nonce: conn.nonce }), conn);
+      const pending = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID });
+      expect(pending).toHaveLength(1);
+      const hookId = pending[0]!.requestId;
+
+      // While hook is active, snapshotApprovals suppresses the terminal screen card.
+      const beforeSnap = await rig.runtime.approvalSupport.snapshotApprovals!(makeTarget(), null, undefined, ctx);
+      expect(beforeSnap).not.toBe("unsupported");
+      if (beforeSnap !== "unsupported") {
+        expect(beforeSnap.pending.map((p) => p.id)).toEqual([hookId]);
+      }
+
+      const res = await rig.runtime.approvalSupport.resolveApproval!(
+        makeTarget(),
+        hookId,
+        { type: "allow", option },
+        undefined,
+        ctx,
+      );
+      expect(res).toEqual({
+        type: "rejected",
+        code: "unsafe_selection",
+        message: "Hook approvals only support one-time allow; falling back to the terminal dialog.",
+      });
+      expect(resolveSpy).not.toHaveBeenCalled();
+      expect(conn.sent).toEqual([{ action: "fallback", reason: "non_once_option" }]);
+      expect(JSON.stringify(conn.sent)).not.toContain("updatedPermissions");
+      expect(JSON.stringify(conn.sent)).not.toContain("updatedInput");
+      expect(rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID })).toEqual([]);
+
+      // Subsequent snapshotApprovals is no longer suppressed and surfaces the screen dialog.
+      const afterSnap = await rig.runtime.approvalSupport.snapshotApprovals!(makeTarget(), null, undefined, ctx);
+      expect(afterSnap).not.toBe("unsupported");
+      if (afterSnap !== "unsupported") {
+        expect(afterSnap.pending.some((p) => p.id.startsWith("tui-approval:") && p.kind === "tool" && p.transport === "screen")).toBe(true);
+      }
+    }
+
+    await rig.cleanup();
+  });
+
+  it("keeps explicit once allow and deny on hook-backed approvals working identically", async () => {
+    const rig = await createRig();
+    const ctx = { pane: rig.session.observation, status: "blocked" as const };
+
+    const connAllow = new FakeHookConnection("nonce-once-opt");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: connAllow.nonce }), connAllow);
+    const allowId = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID })[0]!.requestId;
+
+    const allowRes = await rig.runtime.approvalSupport.resolveApproval!(
+      makeTarget(),
+      allowId,
+      { type: "allow", option: { index: 0, label: "Yes", scope: "once" } },
+      undefined,
+      ctx,
+    );
+    expect(allowRes.type).toBe("resolved");
+    expect(connAllow.sent).toEqual([{ action: "allow", requestId: allowId }]);
+
+    const connDeny = new FakeHookConnection("nonce-deny-normal");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: connDeny.nonce }), connDeny);
+    const denyId = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID })[0]!.requestId;
+
+    const denyRes = await rig.runtime.approvalSupport.resolveApproval!(
+      makeTarget(),
+      denyId,
+      { type: "deny", feedback: "Not now" },
+      undefined,
+      ctx,
+    );
+    expect(denyRes.type).toBe("resolved");
+    expect(connDeny.sent).toEqual([{ action: "deny", requestId: denyId, message: "Not now" }]);
+
+    await rig.cleanup();
+  });
+
+  it("falls back only the targeted subagent hook without disturbing a waiting main-thread hook", async () => {
+    const rig = await createRig();
+    const ctx = { pane: rig.session.observation, status: "blocked" as const };
+
+    const connMain = new FakeHookConnection("nonce-main-keep");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: connMain.nonce }), connMain);
+    const mainId = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID, agentId: "" })[0]!.requestId;
+
+    const connSub = new FakeHookConnection("nonce-sub-fb");
+    await rig.runtime.handleRequest(
+      makeWireRequest({ nonce: connSub.nonce, agentId: "sub-agent-1", agentType: "Explore" }),
+      connSub,
+    );
+    const subId = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID, agentId: "sub-agent-1" })[0]!.requestId;
+
+    const res = await rig.runtime.approvalSupport.resolveApproval!(
+      makeTarget(),
+      subId,
+      { type: "allow", option: { index: 1, label: "Always allow", scope: "persistent" } },
+      undefined,
+      ctx,
+    );
+    expect(res).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+    expect(connSub.sent).toEqual([{ action: "fallback", reason: "non_once_option" }]);
+    expect(connMain.sent).toEqual([]);
+    expect(rig.broker.get(mainId)?.state).toBe("waiting");
+
+    await rig.cleanup();
+  });
+
+  it("handles missing, expired, already-resolved, cross-pane, wrong-session, and send-error edge cases with zero allow bytes", async () => {
+    const rig = await createRig();
+    const ctx = { pane: rig.session.observation, status: "blocked" as const };
+    const persistentDecision = {
+      type: "allow" as const,
+      option: { index: 1, label: "Always allow", scope: "persistent" as const },
+    };
+
+    // 1. Unknown / missing ID -> not_pending
+    expect(
+      await rig.runtime.approvalSupport.resolveApproval!(makeTarget(), `${HOOK_REQUEST_ID_PREFIX}missing`, persistentDecision, undefined, ctx),
+    ).toMatchObject({ type: "rejected", code: "not_pending" });
+
+    // 2. Expired / disconnected hook -> not_pending
+    const connGone = new FakeHookConnection("nonce-gone");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: connGone.nonce }), connGone);
+    const goneId = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID })[0]!.requestId;
+    connGone.simulateDisconnect();
+    expect(
+      await rig.runtime.approvalSupport.resolveApproval!(makeTarget(), goneId, persistentDecision, undefined, ctx),
+    ).toMatchObject({ type: "rejected", code: "not_pending" });
+    expect(connGone.sent).toEqual([]);
+
+    // 3. Already resolved hook -> already_resolved
+    const connDone = new FakeHookConnection("nonce-done");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: connDone.nonce }), connDone);
+    const doneId = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID })[0]!.requestId;
+    expect((await rig.runtime.approvalSupport.resolveApproval!(makeTarget(), doneId, { type: "allow" }, undefined, ctx)).type).toBe("resolved");
+    expect(
+      await rig.runtime.approvalSupport.resolveApproval!(makeTarget(), doneId, persistentDecision, undefined, ctx),
+    ).toMatchObject({ type: "rejected", code: "already_resolved" });
+    expect(connDone.sent).toEqual([{ action: "allow", requestId: doneId }]);
+
+    // 4. Cross-pane and wrong-session -> identity_mismatch without cancelling waiting hook
+    const connOwned = new FakeHookConnection("nonce-owned");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: connOwned.nonce }), connOwned);
+    const ownedId = rig.broker.listPending({ paneId: TERMINAL_ID, sessionId: VALID_SESSION_ID })[0]!.requestId;
+
+    const otherPaneCtx = {
+      ...ctx,
+      pane: { ...rig.session.observation, terminalId: "tmux:%999" },
+    };
+    expect(
+      await rig.runtime.approvalSupport.resolveApproval!(makeTarget(), ownedId, persistentDecision, undefined, otherPaneCtx),
+    ).toMatchObject({ type: "rejected", code: "identity_mismatch" });
+    expect(
+      await rig.runtime.approvalSupport.resolveApproval!(makeTarget(OTHER_SESSION_ID), ownedId, persistentDecision, undefined, ctx),
+    ).toMatchObject({ type: "rejected", code: "identity_mismatch" });
+    expect(connOwned.sent).toEqual([]);
+    expect(rig.broker.get(ownedId)?.state).toBe("waiting");
+
+    // 5. send("fallback") throws -> destroys socket, returns unsafe_selection, zero allow bytes
+    connOwned.failNextSendWith = new Error("EPIPE");
+    const errRes = await rig.runtime.approvalSupport.resolveApproval!(makeTarget(), ownedId, persistentDecision, undefined, ctx);
+    expect(errRes).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+    expect(connOwned.sent).toEqual([{ action: "fallback", reason: "non_once_option" }]);
+    expect(connOwned.isOpen).toBe(false);
+    expect(rig.broker.get(ownedId)?.state).toBe("cancelled");
+
+    await rig.cleanup();
+  });
+
+  it("withdraws the hook card cleanly via ApprovalController without falsifying confirmation and surfaces the screen card", async () => {
+    const rig = await createRig({ initialScreen: DIALOG_BASH_1 });
+    const conn = new FakeHookConnection("nonce-ctrl-non-once");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: conn.nonce }), conn);
+
+    await vi.waitFor(() => {
+      expect(rig.permissions().some((p) => p.id.startsWith(HOOK_REQUEST_ID_PREFIX))).toBe(true);
+    });
+    const hookCard = rig.permissions().find((p) => p.id.startsWith(HOOK_REQUEST_ID_PREFIX))!;
+
+    // Forward a non-once allow option through the real ApprovalController -> runtime.approvalSupport.resolveApproval path.
+    const realResolve = rig.session.adapter.resolveApproval!;
+    rig.session.adapter.resolveApproval = (target, id, decision, signal, ctx) =>
+      realResolve(
+        target,
+        id,
+        decision.type === "allow"
+          ? { type: "allow", option: { index: 1, label: "Yes, and always allow", scope: "persistent" } }
+          : decision,
+        signal,
+        ctx,
+      );
+
+    await rig.session.approvals.respond(hookCard.id, { behavior: "allow" });
+
+    // Hook received strictly fallback, never allow/updatedPermissions.
+    expect(conn.sent).toEqual([{ action: "fallback", reason: "non_once_option" }]);
+
+    // Hook card withdrawn cleanly (never re-emitted, never stuck, no pending/confirmed confirmation).
+    expect(rig.resolvedIds()).toContain(hookCard.id);
+    expect(rig.permissions().filter((p) => p.id === hookCard.id)).toHaveLength(1);
+    const hookRows = rig.decisionRows().filter((r) => r.id === hookCard.id);
+    expect(hookRows).toHaveLength(1);
+    expect(hookRows[0]!.data).toMatchObject({
+      outcome: "withdrawn",
+      source: "system",
+      transport: "hook",
+    });
+    expect(hookRows[0]!.data.confirmation).toBeUndefined();
+    expect(rig.notices().some((n) => n.id === "approval-not-sent" && !n.description?.includes("(unsafe_selection)"))).toBe(true);
+
+    // Wake triggered by fallback immediately surfaces the terminal screen card.
+    await vi.waitFor(() => {
+      expect(rig.permissions().some((p) => p.id.startsWith("tui-approval:"))).toBe(true);
+    });
+
+    await rig.cleanup();
+  });
+});
