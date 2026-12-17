@@ -391,9 +391,9 @@ function render() {
       DASHED_RULE,
       "",
       " Do you want to proceed?",
-      " ❯ 1. Yes",
-      "   2. Yes, and always allow similar commands in this project",
-      "   3. No",
+      `${(activeApproval.selectedOptionIdx ?? 0) === 0 ? " ❯" : "  "} 1. Yes`,
+      `${activeApproval.selectedOptionIdx === 1 ? " ❯" : "  "} 2. Yes, and always allow similar commands in this project`,
+      `${activeApproval.selectedOptionIdx === 2 ? " ❯" : "  "} 3. No`,
       "",
       " Esc to cancel",
     ];
@@ -558,6 +558,7 @@ function startApprovalTurn(promptText, trigger) {
     // main thread renders the terminal dialog concurrently with the hook;
     // subagents await the PermissionRequest hook before showing the dialog.
     dialogVisible: !trigger.isSubagent,
+    selectedOptionIdx: 0,
     resolved: false,
     hookProc: null,
     hookPid: null,
@@ -979,15 +980,22 @@ function processInputChunk(chunk) {
         changedDraft = false;
         // Mirror real Claude Code 2.1.332 (§2 Live verification 1c):
         // terminal Allow (`1. Yes` / Enter) does NOT kill the running PermissionRequest hook process.
+        const selectedOptionIndex = (approval.selectedOptionIdx ?? 0) + 1;
+        const isDenyOption = selectedOptionIndex === 3;
         logEvent({
           event: "terminal_dialog_answered",
-          answer: "allow",
+          answer: isDenyOption ? "deny" : "allow",
+          selectedOptionIndex,
           toolName: approval.toolName,
           command: approval.payload,
           hookPid: approval.hookPid,
           hookStillRunning: Boolean(approval.hookActive),
         });
-        completeApprovalAllow(approval, "terminal");
+        if (isDenyOption) {
+          completeApprovalDeny(approval, "terminal", false, "Denied in terminal.");
+        } else {
+          completeApprovalAllow(approval, "terminal");
+        }
         continue;
       }
       const line = draft;
@@ -1005,7 +1013,31 @@ function processInputChunk(chunk) {
     if (ch === "\x1b") {
       if (buf.startsWith("[")) {
         const m = /^\[[0-9;?]*[A-Za-z~]/.exec(buf);
-        if (m) buf = buf.slice(m[0].length);
+        if (m) {
+          const seq = m[0];
+          buf = buf.slice(seq.length);
+          if (activeApproval?.dialogVisible && !activeApproval.resolved) {
+            if (seq === "[B" && (activeApproval.selectedOptionIdx ?? 0) < 2) {
+              activeApproval.selectedOptionIdx = (activeApproval.selectedOptionIdx ?? 0) + 1;
+              render();
+            } else if (seq === "[A" && (activeApproval.selectedOptionIdx ?? 0) > 0) {
+              activeApproval.selectedOptionIdx = (activeApproval.selectedOptionIdx ?? 0) - 1;
+              render();
+            }
+          }
+        }
+      } else if (buf.startsWith("O") && buf.length >= 2) {
+        const seq = buf.slice(0, 2);
+        buf = buf.slice(2);
+        if (activeApproval?.dialogVisible && !activeApproval.resolved) {
+          if (seq === "OB" && (activeApproval.selectedOptionIdx ?? 0) < 2) {
+            activeApproval.selectedOptionIdx = (activeApproval.selectedOptionIdx ?? 0) + 1;
+            render();
+          } else if (seq === "OA" && (activeApproval.selectedOptionIdx ?? 0) > 0) {
+            activeApproval.selectedOptionIdx = (activeApproval.selectedOptionIdx ?? 0) - 1;
+            render();
+          }
+        }
       } else {
         handleStandaloneEsc();
       }
