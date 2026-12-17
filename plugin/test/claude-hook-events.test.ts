@@ -350,17 +350,19 @@ describe("Claude hook script execution: data minimization, multi-backend writes,
       agentId: "subagent-42",
       toolName: "Bash",
       toolInput: { command: "git status" },
+      toolInputHash: computeHookToolInputHash(SESSION_A, "Bash", { command: "git status" }),
     });
     expect(permRec.toolInputTruncated).toBeUndefined();
 
-    // 3. Oversized PermissionRequest tool_input (> 8192 bytes) MUST be marked truncated and NEVER silently truncated
+    // 3. Oversized PermissionRequest tool_input (> 8192 bytes) MUST be marked truncated, omit raw toolInput, and still record toolInputHash
+    const bigCommand = "x".repeat(9000);
     const bigRes = await runHookScript(
       scriptPath,
       JSON.stringify({
         hook_event_name: "PermissionRequest",
         session_id: SESSION_A,
         tool_name: "Bash",
-        tool_input: { command: "x".repeat(9000) },
+        tool_input: { command: bigCommand },
       }),
       env,
     );
@@ -374,8 +376,27 @@ describe("Claude hook script execution: data minimization, multi-backend writes,
     expect(bigPermRec.toolInputTruncated).toBe(true);
     expect(typeof bigPermRec.toolInputBytes).toBe("number");
     expect(bigPermRec.toolInputBytes as number).toBeGreaterThan(8192);
+    expect(bigPermRec.toolInputHash).toBe(computeHookToolInputHash(SESSION_A, "Bash", { command: bigCommand }));
 
-    // 4. PostToolUse for subagent-42 strips tool_input & tool_response and prunes ONLY subagent-42's PermissionRequest
+    // 4. PostToolUse for subagent-42 strips tool_input & tool_response, preserves mismatched perm, and prunes matching perm
+    const postSubMismatchRes = await runHookScript(
+      scriptPath,
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        session_id: SESSION_A,
+        agent_id: "subagent-42",
+        tool_name: "Bash",
+        tool_use_id: "toolu_sub_other",
+        tool_input: { command: "SECRET_TOOL_INPUT" },
+        tool_response: { stdout: "SECRET_TOOL_OUTPUT" },
+      }),
+      env,
+    );
+    expect(postSubMismatchRes.code).toBe(0);
+    expect(postSubMismatchRes.stdout).toBe("");
+    expect(existsSync(join(tmuxEvents, permFile!))).toBe(true); // different toolInputHash must NOT prune permFile!
+    expect(existsSync(join(tmuxEvents, bigPermFile))).toBe(true);
+
     const postSubRes = await runHookScript(
       scriptPath,
       JSON.stringify({
@@ -384,21 +405,38 @@ describe("Claude hook script execution: data minimization, multi-backend writes,
         agent_id: "subagent-42",
         tool_name: "Bash",
         tool_use_id: "toolu_sub1",
-        tool_input: { command: "SECRET_TOOL_INPUT" },
+        tool_input: { command: "git status" },
         tool_response: { stdout: "SECRET_TOOL_OUTPUT" },
       }),
       env,
     );
     expect(postSubRes.code).toBe(0);
     expect(postSubRes.stdout).toBe("");
-    expect(existsSync(join(tmuxEvents, permFile!))).toBe(false); // subagent-42 perm pruned!
+    expect(existsSync(join(tmuxEvents, permFile!))).toBe(false); // matching toolInputHash pruned subagent-42 perm!
     expect(existsSync(join(tmuxEvents, bigPermFile))).toBe(true); // main-agent perm still pending!
-    const postSubFile = (await readdir(tmuxEvents)).find((n) => !n.includes("-perm-") && n !== tmuxFiles1[0])!;
-    const postSubRaw = await readFile(join(tmuxEvents, postSubFile), "utf8");
-    expect(postSubRaw).not.toContain("SECRET_TOOL_INPUT");
-    expect(postSubRaw).not.toContain("SECRET_TOOL_OUTPUT");
+    for (const f of (await readdir(tmuxEvents)).filter((n) => !n.includes("-perm-") && n !== tmuxFiles1[0])) {
+      const postSubRaw = await readFile(join(tmuxEvents, f), "utf8");
+      expect(postSubRaw).not.toContain("SECRET_TOOL_INPUT");
+      expect(postSubRaw).not.toContain("SECRET_TOOL_OUTPUT");
+    }
 
-    // 5. PostToolUseFailure strips tool_input & error; Stop strips last_assistant_message and prunes remaining main perm
+    // 5. PostToolUseFailure strips tool_input & error, preserves mismatched truncated perm, and prunes on matching hash; Stop strips last_assistant_message
+    const failMismatchRes = await runHookScript(
+      scriptPath,
+      JSON.stringify({
+        hook_event_name: "PostToolUseFailure",
+        session_id: SESSION_A,
+        tool_name: "Bash",
+        tool_use_id: "toolu_fail_other",
+        tool_input: { command: "SECRET_FAIL_CMD" },
+        error: "SECRET_ERROR_BODY",
+      }),
+      env,
+    );
+    expect(failMismatchRes.code).toBe(0);
+    expect(failMismatchRes.stdout).toBe("");
+    expect(existsSync(join(tmuxEvents, bigPermFile))).toBe(true); // mismatched hash preserves truncated perm!
+
     const failRes = await runHookScript(
       scriptPath,
       JSON.stringify({
@@ -406,14 +444,14 @@ describe("Claude hook script execution: data minimization, multi-backend writes,
         session_id: SESSION_A,
         tool_name: "Bash",
         tool_use_id: "toolu_fail1",
-        tool_input: { command: "SECRET_FAIL_CMD" },
+        tool_input: { command: bigCommand },
         error: "SECRET_ERROR_BODY",
       }),
       env,
     );
     expect(failRes.code).toBe(0);
     expect(failRes.stdout).toBe("");
-    expect(existsSync(join(tmuxEvents, bigPermFile))).toBe(false); // main perm pruned by main PostToolUseFailure!
+    expect(existsSync(join(tmuxEvents, bigPermFile))).toBe(false); // matching hash pruned truncated main perm!
 
     const stopRes = await runHookScript(
       scriptPath,
@@ -1783,5 +1821,220 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
     const badEv = withBad.find((e) => e.toolUseId === "toolu_bad_hash");
     expect(badEv).toBeDefined();
     expect(badEv?.toolInputHash).toBeUndefined();
+  });
+
+  it("correlates parallel same-tool PermissionRequest and PostToolUse/PostToolUseFailure by toolInputHash while preserving legacy missing-hash fallback (#409)", async () => {
+    const hashA = computeHookToolInputHash(SESSION_A, "Bash", { command: "rm -rf /tmp/target" })!;
+    const hashB = computeHookToolInputHash(SESSION_A, "Bash", { command: "git status" })!;
+    const hashC = computeHookToolInputHash(SESSION_A, "Bash", { command: "npm test" })!;
+
+    const mk = (
+      event: HookEventRecord["event"],
+      ts: number,
+      extra: Partial<HookEventRecord> = {},
+    ): HookEventRecord => ({
+      v: 1,
+      id: "%7",
+      agent: "claude",
+      event,
+      sessionId: SESSION_A,
+      ts,
+      pid: 100,
+      ancestors: [100, 3000],
+      fileName: `pane-7-${ts}-${event === "PermissionRequest" ? "perm" : "ev"}-100-00000000.json`,
+      ...extra,
+    });
+
+    // 1. Parallel auto-approved Bash(git status) finishes while Bash(rm -rf /tmp/target) awaits approval:
+    //    distinct toolInputHash MUST NOT pop the pending PermissionRequest (status remains "blocked").
+    const parallelEvents = [
+      mk("UserPromptSubmit", 1000),
+      mk("PermissionRequest", 1100, { toolName: "Bash", toolInputHash: hashA, fileName: "pane-7-1100-perm-1-aaaaaaaa.json" }),
+      mk("PostToolUse", 1200, { toolName: "Bash", toolInputHash: hashB, toolUseId: "toolu_auto_1" }),
+      mk("PostToolUseFailure", 1250, { toolName: "Bash", toolInputHash: hashC, toolUseId: "toolu_auto_2" }),
+    ];
+    const pendingParallel = listPendingHookPermissions(parallelEvents);
+    expect(pendingParallel).toHaveLength(1);
+    expect(pendingParallel[0]?.toolInputHash).toBe(hashA);
+    expect(deriveHookStatus(parallelEvents)).toMatchObject({
+      status: "blocked",
+      latestEvent: "PermissionRequest",
+      latestEventTs: 1100,
+      hasData: true,
+    });
+
+    // 2. When two same-tool PermissionRequests are queued, PostToolUse pops ONLY the matching hash (even if second).
+    const twoQueued = [
+      mk("UserPromptSubmit", 1000),
+      mk("PermissionRequest", 1100, { toolName: "Bash", toolInputHash: hashA, fileName: "pane-7-1100-perm-1-aaaaaaaa.json" }),
+      mk("PermissionRequest", 1150, { toolName: "Bash", toolInputHash: hashB, fileName: "pane-7-1150-perm-2-bbbbbbbb.json" }),
+      mk("PostToolUse", 1200, { toolName: "Bash", toolInputHash: hashB, toolUseId: "toolu_b" }),
+    ];
+    const afterMatchB = listPendingHookPermissions(twoQueued);
+    expect(afterMatchB).toHaveLength(1);
+    expect(afterMatchB[0]?.toolInputHash).toBe(hashA);
+
+    // 3. Matching PostToolUse / PostToolUseFailure DOES pop the pending PermissionRequest -> back to "working".
+    const resolvedByMatch = [
+      ...parallelEvents,
+      mk("PostToolUse", 1300, { toolName: "Bash", toolInputHash: hashA, toolUseId: "toolu_a" }),
+    ];
+    expect(listPendingHookPermissions(resolvedByMatch)).toEqual([]);
+    expect(deriveHookStatus(resolvedByMatch)).toMatchObject({ status: "working", latestEvent: "PostToolUse" });
+
+    // 4. Legacy fallback: missing toolInputHash on either PermissionRequest or PostToolUse still pops by toolName.
+    expect(
+      listPendingHookPermissions([
+        mk("PermissionRequest", 1100, { toolName: "Bash" }),
+        mk("PostToolUse", 1200, { toolName: "Bash", toolInputHash: hashA }),
+      ]),
+    ).toEqual([]);
+    expect(
+      listPendingHookPermissions([
+        mk("PermissionRequest", 1100, { toolName: "Bash", toolInputHash: hashA }),
+        mk("PostToolUse", 1200, { toolName: "Bash" }),
+      ]),
+    ).toEqual([]);
+
+    // 5. End-to-end with hook script + readValidatedHookEvents:
+    //    - preserves waiting PermissionRequest across unrelated parallel same-tool PostToolUse
+    //    - preserves two distinct same-ms PermissionRequests without deduplicating them away
+    //    - unlinks only matching perm on disk when matching PostToolUse arrives
+    const scriptPath = join(dir, HOOK_SCRIPT_NAME);
+    await writeFile(
+      scriptPath,
+      buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      { mode: 0o755 },
+    );
+    const tmuxEvents = join(dir, "tmux-events-hash");
+    const env = {
+      HOME: dir,
+      TMUX_PANE: "%7",
+      PASEO_MUX_TMUX_EVENTS_DIR: tmuxEvents,
+      HERDR_ENV: "0",
+      HC_TERMINAL_ID: "",
+      REX_BLOCK: "",
+    };
+    const procStartMs = Date.now() - 10_000;
+
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PermissionRequest",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_input: { command: "rm -rf /tmp/target" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    const permAFile = (await readdir(tmuxEvents)).find((n) => n.includes("-perm-"))!;
+    expect(permAFile).toBeDefined();
+
+    // Parallel auto-approved Bash(git status) finishes -> must NOT unlink permAFile or set prunedPerm.
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_use_id: "toolu_auto_git",
+            tool_input: { command: "git status" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, permAFile))).toBe(true);
+    const postEvFile = (await readdir(tmuxEvents)).find((n) => !n.includes("-perm-"))!;
+    const postEvRec = JSON.parse(await readFile(join(tmuxEvents, postEvFile), "utf8")) as Record<string, unknown>;
+    expect(postEvRec.prunedPerm).toBeUndefined();
+
+    // Server reader parses toolInputHash on PermissionRequest and still reports status: "blocked"!
+    const readEvents = () =>
+      readValidatedHookEvents({
+        eventsDir: tmuxEvents,
+        filePrefix: "pane-7",
+        idField: "paneId",
+        expectedId: "%7",
+        expectedAgent: "claude",
+        expectedSessionId: SESSION_A,
+        livePids: new Set([process.pid]),
+        isLocal: true,
+        readProcessStartTimeMs: async () => procStartMs,
+      });
+    const eventsAfterOther = await readEvents();
+    const pendingAfterOther = listPendingHookPermissions(eventsAfterOther);
+    expect(pendingAfterOther).toHaveLength(1);
+    expect(pendingAfterOther[0]?.toolInputHash).toBe(hashA);
+    expect(deriveHookStatus(eventsAfterOther)).toMatchObject({ status: "blocked", latestEvent: "PermissionRequest" });
+
+    // Matching PostToolUse(Bash, rm -rf /tmp/target) unlinks permAFile and sets prunedPerm: true.
+    expect(
+      (
+        await runHookScript(
+          scriptPath,
+          JSON.stringify({
+            hook_event_name: "PostToolUse",
+            session_id: SESSION_A,
+            tool_name: "Bash",
+            tool_use_id: "toolu_match_rm",
+            tool_input: { command: "rm -rf /tmp/target" },
+          }),
+          env,
+        )
+      ).code,
+    ).toBe(0);
+    expect(existsSync(join(tmuxEvents, permAFile))).toBe(false);
+    expect(listPendingHookPermissions(await readEvents())).toEqual([]);
+
+    // Same-millisecond parallel PermissionRequests with different toolInputHash are NOT collapsed by dedup.
+    const sameMsDir = join(dir, "same-ms-events");
+    const sameTs = procStartMs + 2000;
+    await writeEventFile(sameMsDir, `pane-7-${sameTs}-perm-101-11111111.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "PermissionRequest",
+      sessionId: SESSION_A,
+      ts: sameTs,
+      pid: 101,
+      ancestors: [101, process.pid],
+      toolName: "Bash",
+      toolInputHash: hashA,
+      toolInput: { command: "rm -rf /tmp/target" },
+    });
+    await writeEventFile(sameMsDir, `pane-7-${sameTs}-perm-102-22222222.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "PermissionRequest",
+      sessionId: SESSION_A,
+      ts: sameTs,
+      pid: 102,
+      ancestors: [102, process.pid],
+      toolName: "Bash",
+      toolInputHash: hashB,
+      toolInput: { command: "git status" },
+    });
+    const sameMsParsed = await readValidatedHookEvents({
+      eventsDir: sameMsDir,
+      filePrefix: "pane-7",
+      idField: "paneId",
+      expectedId: "%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      livePids: new Set([process.pid]),
+      isLocal: true,
+      readProcessStartTimeMs: async () => procStartMs,
+      pruneStaleFiles: false,
+    });
+    expect(sameMsParsed).toHaveLength(2);
+    expect(sameMsParsed.map((e) => e.toolInputHash).sort()).toEqual([hashA, hashB].sort());
   });
 });

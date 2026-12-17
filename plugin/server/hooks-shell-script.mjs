@@ -247,10 +247,6 @@ if is_claude_lifecycle:
         tn = payload.get("tool_name")
         if isinstance(tn, str) and tn.strip():
             base_event["toolName"] = tn.strip()[:128]
-    if event_name in ("PostToolUse", "PostToolUseFailure"):
-        tid = payload.get("tool_use_id")
-        if isinstance(tid, str) and tid.strip():
-            base_event["toolUseId"] = tid.strip()[:128]
         if "toolName" in base_event and "tool_input" in payload and payload["tool_input"] is not None:
             def canonicalize_tool_input(obj):
                 if isinstance(obj, bool) or obj is None or isinstance(obj, str):
@@ -274,6 +270,10 @@ if is_claude_lifecycle:
                 base_event["toolInputHash"] = hashlib.sha256(digest_src).hexdigest()[:32]
             except Exception:
                 pass
+    if event_name in ("PostToolUse", "PostToolUseFailure"):
+        tid = payload.get("tool_use_id")
+        if isinstance(tid, str) and tid.strip():
+            base_event["toolUseId"] = tid.strip()[:128]
     # Data minimization: ONLY PermissionRequest may store tool_input; PostToolUse/PostToolUseFailure store at most a session-salted toolInputHash; never store prompt, tool_response, error, or last_assistant_message.
     if event_name == "PermissionRequest" and "tool_input" in payload and payload["tool_input"] is not None:
         try:
@@ -535,6 +535,11 @@ if is_claude_lifecycle:
     def norm_str(val):
         return val.strip() if isinstance(val, str) and val.strip() else ""
 
+    TOOL_INPUT_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
+
+    def norm_hash(val):
+        return val if isinstance(val, str) and TOOL_INPUT_HASH_RE.match(val) else ""
+
     def read_perm_record(path):
         try:
             if not os.path.islink(path) and os.path.isfile(path):
@@ -560,6 +565,7 @@ if is_claude_lifecycle:
         cutoff_ms = ts_ms - EVENT_TTL_MS
         cur_scope = norm_str(base_event.get("agentId"))
         cur_tool = norm_str(base_event.get("toolName"))
+        cur_hash = norm_hash(base_event.get("toolInputHash"))
         cur_sid = base_event["sessionId"]
         is_main_turn_boundary = (not cur_scope) and event_name in ("UserPromptSubmit", "Stop", "StopFailure", "Interrupt")
         is_subagent_stop = bool(cur_scope) and event_name in ("Stop", "StopFailure", "Interrupt")
@@ -595,13 +601,24 @@ if is_claude_lifecycle:
                 p_ts = perm_record_ts(prec, f_ts)
                 if p_ts < cutoff_ms or p_ts > ts_ms:
                     continue
-                scoped_perms.append((p_ts, name, full, norm_str(prec.get("toolName"))))
+                scoped_perms.append((p_ts, name, full, norm_str(prec.get("toolName")), norm_hash(prec.get("toolInputHash"))))
             scoped_perms.sort(key=lambda item: (item[0], item[1]))
-            for _, _, full, p_tool in scoped_perms:
-                if (not cur_tool) or (not p_tool) or (p_tool == cur_tool):
-                    if safe_unlink(full):
-                        rec["prunedPerm"] = True
-                        break
+            pruned = False
+            if cur_hash:
+                for _, _, full, p_tool, p_hash in scoped_perms:
+                    if ((not cur_tool) or (not p_tool) or (p_tool == cur_tool)) and p_hash == cur_hash:
+                        if safe_unlink(full):
+                            rec["prunedPerm"] = True
+                            pruned = True
+                            break
+            if not pruned:
+                for _, _, full, p_tool, p_hash in scoped_perms:
+                    if (not cur_tool) or (not p_tool) or (p_tool == cur_tool):
+                        if cur_hash and p_hash and p_hash != cur_hash:
+                            continue
+                        if safe_unlink(full):
+                            rec["prunedPerm"] = True
+                            break
 
         write_record(events_dir, filename, rec, tmp_prefix=".ev-")
         # Prune handled PermissionRequest files (deleting toolInput), expired files, and enforce count caps.

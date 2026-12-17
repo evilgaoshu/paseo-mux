@@ -587,6 +587,7 @@ export class HerdrCoreSnapshots {
           readProcessStartTimeMs: this.config.readProcessStartTimeMs,
           now: this.config.now,
           timeoutMs: this.config.hookStatusTimeoutMs,
+          getActiveHookPermission: this.config.getActiveHookPermission,
         });
         const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult);
         this.hookResolution.recordOutcome(outcome);

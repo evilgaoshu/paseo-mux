@@ -583,4 +583,126 @@ describe("HookDecisionBroker", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("getActivePermission reports waiting/verifying requests for exact (paneId, sessionId) and clears on delivering, resolve, cancel, disconnect, expiry, or stop (#409)", async () => {
+    let clockMs = 10_000;
+    const broker = new HookDecisionBroker({ defaultWaitMs: 5_000, now: () => clockMs });
+
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toBeNull();
+    expect(broker.getActivePermission("", "sess-1")).toBeNull();
+    expect(broker.getActivePermission("tmux:%1", "")).toBeNull();
+
+    const conn1 = new FakeHookConnection("n-1");
+    const a1 = broker.admit({
+      connection: conn1,
+      paneId: "tmux:%1",
+      sessionId: "sess-1",
+      toolName: "Bash",
+      ts: 9_900,
+      ancestors: [501, 3000],
+    });
+    expect(a1.admitted).toBe(true);
+    if (!a1.admitted) return;
+
+    // Exact match returns ts + ancestors; mismatched paneId or sessionId returns null.
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toEqual({ ts: 9_900, ancestors: [501, 3000] });
+    expect(broker.getActivePermission("tmux:%2", "sess-1")).toBeNull();
+    expect(broker.getActivePermission("tmux:%1", "sess-2")).toBeNull();
+
+    // Concurrent second request on same (paneId, sessionId) reports the newest ts.
+    const conn2 = new FakeHookConnection("n-2");
+    const a2 = broker.admit({
+      connection: conn2,
+      paneId: "tmux:%1",
+      sessionId: "sess-1",
+      agentId: "sub-1",
+      toolName: "Edit",
+      ts: 10_100,
+      ancestors: [502, 3000],
+    });
+    expect(a2.admitted).toBe(true);
+    if (!a2.admitted) return;
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toEqual({ ts: 10_100, ancestors: [502, 3000] });
+
+    // Cancelling the newer request falls back to the remaining active one.
+    expect(broker.cancel(a2.entry.requestId, "resolved_in_terminal")).toBe(true);
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toEqual({ ts: 9_900, ancestors: [501, 3000] });
+
+    // Remains active during "verifying", then clears once "delivering" / "resolved".
+    let releaseVerify!: () => void;
+    let releaseSend!: () => void;
+    let insideSend = false;
+    const origSend = conn1.send.bind(conn1);
+    conn1.send = async (reply) => {
+      insideSend = true;
+      await new Promise<void>((r) => {
+        releaseSend = r;
+      });
+      await origSend(reply);
+    };
+    const resolving = broker.resolve(
+      a1.entry.requestId,
+      { type: "allow" },
+      {
+        verify: async () => {
+          await new Promise<void>((r) => {
+            releaseVerify = r;
+          });
+          return { ok: true };
+        },
+      },
+    );
+    expect(broker.get(a1.entry.requestId)?.state).toBe("verifying");
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toEqual({ ts: 9_900, ancestors: [501, 3000] });
+
+    releaseVerify();
+    await vi.waitFor(() => expect(insideSend).toBe(true));
+    expect(broker.get(a1.entry.requestId)?.state).toBe("delivering");
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toBeNull();
+
+    releaseSend();
+    expect((await resolving).type).toBe("resolved");
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toBeNull();
+
+    // Clock-expired entry (even before timer fires) returns null.
+    const conn3 = new FakeHookConnection("n-3");
+    const a3 = broker.admit({
+      connection: conn3,
+      paneId: "hc:t1",
+      sessionId: "sess-hc",
+      toolName: "Bash",
+      ts: 10_200,
+      waitMs: 1_000,
+    });
+    expect(a3.admitted).toBe(true);
+    expect(broker.getActivePermission("hc:t1", "sess-hc")).toEqual({ ts: 10_200 });
+    clockMs = 11_000;
+    expect(broker.getActivePermission("hc:t1", "sess-hc")).toBeNull();
+
+    // Disconnected entry returns null.
+    clockMs = 10_300;
+    const conn4 = new FakeHookConnection("n-4");
+    broker.admit({
+      connection: conn4,
+      paneId: "hc:t2",
+      sessionId: "sess-hc2",
+      toolName: "Bash",
+      ts: 10_300,
+    });
+    expect(broker.getActivePermission("hc:t2", "sess-hc2")).toEqual({ ts: 10_300 });
+    conn4.simulateDisconnect();
+    expect(broker.getActivePermission("hc:t2", "sess-hc2")).toBeNull();
+
+    // Stopped broker returns null.
+    const conn5 = new FakeHookConnection("n-5");
+    broker.admit({
+      connection: conn5,
+      paneId: "hc:t3",
+      sessionId: "sess-hc3",
+      toolName: "Bash",
+      ts: 10_300,
+    });
+    await broker.stop();
+    expect(broker.getActivePermission("hc:t3", "sess-hc3")).toBeNull();
+  });
 });

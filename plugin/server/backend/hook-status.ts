@@ -11,6 +11,8 @@ import { observability } from "../observability.js";
 import { extractAgentRootPid } from "./blocking-subprocess-tree.js";
 import {
   deriveHookStatus,
+  HOOK_EVENT_MAX_FUTURE_SKEW_MS,
+  HOOK_EVENT_TTL_MS,
   listHookEventFiles,
   listHookEventFilesDetailed,
   readValidatedHookEventsDetailed,
@@ -19,6 +21,7 @@ import {
   type HookEventListingResult,
 } from "./hook-events.js";
 import { liveForegroundPids } from "./hook-store.js";
+import { readLocalProcessStartTimeMs } from "./process-start-time.js";
 import type { AgentStatus, PaneProcessInfo } from "./protocol.js";
 
 const log = createLogger("hook-status");
@@ -346,6 +349,91 @@ export async function listHookEventFilesBounded(
   }
 }
 
+/** Active synchronous hook permission wait snapshot returned by an agent-neutral broker lookup. */
+export interface ActiveHookPermission {
+  readonly ts: number;
+  readonly ancestors?: readonly number[];
+}
+
+/** Agent-neutral callback checking whether `(paneId, sessionId)` has an active live synchronous permission wait. */
+export type ActiveHookPermissionLookup = (paneId: string, sessionId: string) => ActiveHookPermission | null;
+
+export interface ApplyLiveBrokerPermissionParams {
+  derived: HookDerivedStatus;
+  paneId: string;
+  expectedSessionId: string | null | undefined;
+  proc: PaneProcessInfo | null | undefined;
+  getActiveHookPermission?: ActiveHookPermissionLookup;
+  readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
+  now?: () => number;
+  ttlMs?: number;
+}
+
+/**
+ * Elevate a local pane's derived hook status to `"blocked"` (`PermissionRequest`, `liveBrokerPermission: true`)
+ * when an active synchronous hook decision wait matches `(paneId, expectedSessionId)`.
+ *
+ * Fail-closed guarantees:
+ * - Remote panes, missing/unknown foreground processes, missing/blank `expectedSessionId`, invalid/expired/
+ *   future-skewed timestamps, mismatched `ancestors` (when provided), or `ts <= processStartMs` all return
+ *   `derived` unchanged.
+ */
+export async function applyLiveBrokerPermission(
+  params: ApplyLiveBrokerPermissionParams,
+): Promise<HookDerivedStatus> {
+  if (!params.getActiveHookPermission) return params.derived;
+  if (!params.paneId || remoteHostOf(params.paneId) !== null) return params.derived;
+  if (!params.proc || params.proc.foreground_unknown) return params.derived;
+  const livePids = liveForegroundPids(params.proc);
+  if (!livePids) return params.derived;
+  const expectedSessionId = typeof params.expectedSessionId === "string" ? params.expectedSessionId.trim() : "";
+  if (!expectedSessionId) return params.derived;
+
+  let active: ActiveHookPermission | null = null;
+  try {
+    active = params.getActiveHookPermission(params.paneId, expectedSessionId);
+  } catch {
+    return params.derived;
+  }
+  if (!active || typeof active.ts !== "number" || !Number.isSafeInteger(active.ts) || active.ts <= 0) {
+    return params.derived;
+  }
+
+  const nowMs = (params.now ?? Date.now)();
+  const ttlMs = params.ttlMs ?? HOOK_EVENT_TTL_MS;
+  if (nowMs - active.ts > ttlMs || active.ts > nowMs + HOOK_EVENT_MAX_FUTURE_SKEW_MS) {
+    return params.derived;
+  }
+
+  if (Array.isArray(active.ancestors) && active.ancestors.length > 0) {
+    if (!active.ancestors.some((pid) => livePids.has(pid))) {
+      return params.derived;
+    }
+  }
+
+  const agentRootPid = extractAgentRootPid(params.proc);
+  const checkPid = agentRootPid && livePids.has(agentRootPid) ? agentRootPid : [...livePids][0]!;
+  const readStartTime = params.readProcessStartTimeMs ?? readLocalProcessStartTimeMs;
+  let startMs: number | null;
+  try {
+    startMs = await readStartTime(checkPid);
+  } catch {
+    return params.derived;
+  }
+  if (startMs === null || active.ts <= startMs) {
+    return params.derived;
+  }
+
+  return {
+    status: "blocked",
+    latestEvent: "PermissionRequest",
+    latestEventTs: Math.max(params.derived.latestEventTs ?? 0, active.ts),
+    hasData: true,
+    activePermission: params.derived.activePermission,
+    liveBrokerPermission: true,
+  };
+}
+
 export interface ReadLocalPaneHookStatusParams {
   /** Namespaced backend pane ID (`tmux:%N`, local `hc:<addr>`, or local `rex:block:<uuid>`). */
   paneId: string;
@@ -375,6 +463,8 @@ export interface ReadLocalPaneHookStatusParams {
   pruneStaleFiles?: boolean;
   /** Bounded read timeout in ms (defaults to `DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS`; `0` disables timeout). */
   timeoutMs?: number;
+  /** Optional agent-neutral lookup for live in-memory synchronous hook permission waits. */
+  getActiveHookPermission?: ActiveHookPermissionLookup;
 }
 
 /**
@@ -416,44 +506,98 @@ export async function readLocalPaneHookStatusDetailed(
   if (!expectedSessionId) {
     return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "missingSessionId" };
   }
-  if (params.dirListing && !params.dirListing.ok) {
-    return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: params.dirListing.reason };
+  const failedDirListingReason = params.dirListing && !params.dirListing.ok ? params.dirListing.reason : null;
+  if (failedDirListingReason !== null) {
+    if (!params.getActiveHookPermission) {
+      return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: failedDirListingReason };
+    }
+    let hasLiveCandidate = false;
+    try {
+      hasLiveCandidate = params.getActiveHookPermission(params.paneId, expectedSessionId) !== null;
+    } catch {
+      hasLiveCandidate = false;
+    }
+    if (!hasLiveCandidate) {
+      return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: failedDirListingReason };
+    }
   }
 
   const agentRootPid = extractAgentRootPid(params.proc);
   const eventsDir = params.eventsDir || target.eventsDir;
   const dirEntries = params.dirListing?.ok ? params.dirListing.entries : params.dirEntries;
+  const rawReadStartTime = params.readProcessStartTimeMs ?? readLocalProcessStartTimeMs;
+  const startTimeCache = new Map<number, number | null>();
+  const readStartTimeCached = async (pid: number): Promise<number | null> => {
+    if (startTimeCache.has(pid)) return startTimeCache.get(pid) ?? null;
+    const ms = await rawReadStartTime(pid);
+    startTimeCache.set(pid, ms);
+    return ms;
+  };
 
   let settled = false;
   let readPromise: Promise<HookStatusReadResult>;
   try {
-    readPromise = readValidatedHookEventsDetailed({
-      eventsDir,
-      dirEntries,
-      filePrefix: target.filePrefix,
-      idField: target.idField,
-      expectedId: target.expectedId,
-      expectedAgent: params.expectedAgent,
-      expectedSessionId,
-      livePids,
-      agentRootPid,
-      isLocal: true,
-      readProcessStartTimeMs: params.readProcessStartTimeMs,
-      now: params.now,
-      ttlMs: params.ttlMs,
-      pruneStaleFiles: params.pruneStaleFiles,
-      paneId: params.paneId,
-    })
-      .then((res): HookStatusReadResult => {
-        settled = true;
-        if (res.events.length === 0) {
-          return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: res.emptyReason ?? "noEvents" };
+    const runRead = async (): Promise<HookStatusReadResult> => {
+      if (failedDirListingReason !== null) {
+        const elevated = await applyLiveBrokerPermission({
+          derived: UNKNOWN_HOOK_STATUS,
+          paneId: params.paneId,
+          expectedSessionId,
+          proc: params.proc,
+          getActiveHookPermission: params.getActiveHookPermission,
+          readProcessStartTimeMs: readStartTimeCached,
+          now: params.now,
+          ttlMs: params.ttlMs,
+        });
+        if (elevated.liveBrokerPermission) {
+          return { hook: elevated, fallbackReason: null };
         }
-        const hook = deriveHookStatus(res.events);
-        if (!hook.hasData || hook.status === "unknown") {
-          return { hook, fallbackReason: "derivedUnknown" };
-        }
+        return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: failedDirListingReason };
+      }
+
+      const res = await readValidatedHookEventsDetailed({
+        eventsDir,
+        dirEntries,
+        filePrefix: target.filePrefix,
+        idField: target.idField,
+        expectedId: target.expectedId,
+        expectedAgent: params.expectedAgent,
+        expectedSessionId,
+        livePids,
+        agentRootPid,
+        isLocal: true,
+        readProcessStartTimeMs: readStartTimeCached,
+        now: params.now,
+        ttlMs: params.ttlMs,
+        pruneStaleFiles: params.pruneStaleFiles,
+        paneId: params.paneId,
+      });
+      const baseHook = res.events.length === 0 ? UNKNOWN_HOOK_STATUS : deriveHookStatus(res.events);
+      const hook = await applyLiveBrokerPermission({
+        derived: baseHook,
+        paneId: params.paneId,
+        expectedSessionId,
+        proc: params.proc,
+        getActiveHookPermission: params.getActiveHookPermission,
+        readProcessStartTimeMs: readStartTimeCached,
+        now: params.now,
+        ttlMs: params.ttlMs,
+      });
+      if (hook.liveBrokerPermission) {
         return { hook, fallbackReason: null };
+      }
+      if (res.events.length === 0) {
+        return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: res.emptyReason ?? "noEvents" };
+      }
+      if (!hook.hasData || hook.status === "unknown") {
+        return { hook, fallbackReason: "derivedUnknown" };
+      }
+      return { hook, fallbackReason: null };
+    };
+    readPromise = runRead()
+      .then((result): HookStatusReadResult => {
+        settled = true;
+        return result;
       })
       .catch((err): HookStatusReadResult => {
         if (!settled) {
