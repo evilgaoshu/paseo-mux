@@ -468,6 +468,7 @@ export class HerdrCoreSnapshots {
           this.addresses.pendingLaunches.delete(key);
         }
       }
+      this.addresses.pruneHookSettle(liveAddrs);
     }
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
@@ -555,6 +556,7 @@ export class HerdrCoreSnapshots {
         fallbackSource: "osc" as const,
       };
       if (isRemote || remoteHostOf(paneId) !== null) {
+        this.addresses.clearHookSettleState(term.address);
         this.hookResolution.recordFallback("remotePane");
         observeHookStatusDecision(
           hookDecisionCtx,
@@ -562,6 +564,7 @@ export class HerdrCoreSnapshots {
           fallbackStatus,
         );
       } else if (proc.foreground_unknown) {
+        this.addresses.clearHookSettleState(term.address);
         this.hookResolution.recordFallback("foregroundUnknown");
         observeHookStatusDecision(
           hookDecisionCtx,
@@ -589,7 +592,19 @@ export class HerdrCoreSnapshots {
           timeoutMs: this.config.hookStatusTimeoutMs,
           getActiveHookPermission: this.config.getActiveHookPermission,
         });
-        const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult);
+        const fallbackPositiveIdle = this.addresses.evaluateFallbackPositiveIdle(
+          term.address,
+          hookResult.hook,
+          fallbackStatus,
+          turn,
+          statusChangedMs,
+        );
+        const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult, {
+          settleTracker: this.addresses.hookStaleSettle,
+          paneId,
+          fallbackPositiveIdle,
+          nowMs: this.config.now(),
+        });
         this.hookResolution.recordOutcome(outcome);
         observeHookStatusDecision(hookDecisionCtx, outcome, fallbackStatus, hookResult.hook);
         status = outcome.status;
@@ -605,6 +620,7 @@ export class HerdrCoreSnapshots {
         }
       }
     } else if (agentKind !== null) {
+      this.addresses.clearHookSettleState(term.address);
       // If hook-first status was previously active on this terminal and toggled back OFF, floor seqs so they never
       // regress and sync tracked status to `fallbackStatus` so re-enabling cannot spuriously bump `completion_seq`.
       const floored = this.addresses.syncFallbackStatus(term.address, fallbackStatus, turn);
@@ -612,6 +628,8 @@ export class HerdrCoreSnapshots {
         stateChangeSeq = floored.stateChangeSeq;
         completionSeq = floored.completionSeq;
       }
+    } else {
+      this.addresses.clearHookSettleState(term.address);
     }
 
     const name = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;

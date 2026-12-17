@@ -21,8 +21,27 @@ import {
   type HookEventListingResult,
 } from "./hook-events.js";
 import { liveForegroundPids } from "./hook-store.js";
+import {
+  DEFAULT_HOOK_STALE_GRACE_MS,
+  DEFAULT_HOOK_STALE_MIN_SAMPLES,
+  DEFAULT_HOOK_STALE_SETTLE_MS,
+  HookStaleStatusSettleTracker,
+  type HookStaleFallbackReason,
+  type HookStaleStatusObserveInput,
+  type HookStaleStatusSettleOptions,
+} from "./hook-status-settle.js";
 import { readLocalProcessStartTimeMs } from "./process-start-time.js";
 import type { AgentStatus, PaneProcessInfo } from "./protocol.js";
+
+export {
+  DEFAULT_HOOK_STALE_GRACE_MS,
+  DEFAULT_HOOK_STALE_MIN_SAMPLES,
+  DEFAULT_HOOK_STALE_SETTLE_MS,
+  HookStaleStatusSettleTracker,
+  type HookStaleFallbackReason,
+  type HookStaleStatusObserveInput,
+  type HookStaleStatusSettleOptions,
+};
 
 const log = createLogger("hook-status");
 const HOOK_DECISION_RATE_WINDOW_MS = 60_000;
@@ -39,6 +58,8 @@ const WARN_FALLBACK_REASONS: ReadonlySet<HookStatusFallbackReason> = new Set<Hoo
   "parseOrReadError",
   "timeout",
   "fallbackBlockedGuard",
+  "staleWorkingFallbackIdle",
+  "staleBlockedFallbackIdle",
   "foregroundUnknown",
   "sessionMismatch",
   "ancestorsMismatch",
@@ -164,18 +185,37 @@ export interface HookStatusResolutionOutcome {
   readonly fallbackReason: HookStatusFallbackReason | null;
 }
 
+/** Optional fail-closed stale-hook settle inputs for `resolveHookFirstStatusWithOutcome`. */
+export interface ResolveHookFirstStatusOptions {
+  /** Per-pane tracker bounding stale disk-backed `"working"` / `"blocked"` hooks on sustained positive idle. */
+  settleTracker?: HookStaleStatusSettleTracker;
+  /** Pane ID for per-pane stale-hook settle tracking (required when `settleTracker` is supplied). */
+  paneId?: string;
+  /** Caller-verified positive idle proof (strictly `false` on unknown, unreadable, changed, or unproven idle). */
+  fallbackPositiveIdle?: boolean;
+  /** Current wall-clock time in ms (defaults to `Date.now()`). */
+  nowMs?: number;
+}
+
 /**
  * Resolve the effective agent status and path outcome when hook-first status detection is enabled.
- * Safety invariant: hook `idle` or `working` never downgrades a fallback `"blocked"` status
- * (hook `"blocked"` may still upgrade `idle`/`working`). Falls back to `fallbackStatus` whenever
- * hook data is absent or `"unknown"` — never infers `idle`, `done`, or `gone`.
+ * Safety invariants:
+ * - Hook `idle` or `working` never downgrades a fallback `"blocked"` status (`fallbackBlockedGuard`).
+ * - Falls back to `fallbackStatus` whenever hook data is absent or `"unknown"` — never infers `idle`, `done`, or `gone`.
+ * - When `options.settleTracker` is supplied, bounds stale disk-backed `"working"` / `"blocked"` hooks only after
+ *   sustained positive `idle`/`done` proof (`staleWorkingFallbackIdle` / `staleBlockedFallbackIdle`), never expiring
+ *   live broker permissions (`liveBrokerPermission === true`).
  */
 export function resolveHookFirstStatusWithOutcome(
   fallbackStatus: AgentStatus,
   result: HookStatusReadResult | null | undefined,
+  options?: ResolveHookFirstStatusOptions,
 ): HookStatusResolutionOutcome {
   const hook = result?.hook;
+  const settleTracker = options?.settleTracker;
+  const paneId = options?.paneId;
   if (fallbackStatus === "blocked") {
+    if (settleTracker && paneId) settleTracker.delete(paneId);
     if (hook?.hasData && hook.status === "blocked") {
       return { status: "blocked", source: "hook", fallbackReason: null };
     }
@@ -185,7 +225,20 @@ export function resolveHookFirstStatusWithOutcome(
     return { status: "blocked", source: "fallback", fallbackReason: result?.fallbackReason ?? "noEvents" };
   }
   if (!hook?.hasData || hook.status === "unknown") {
+    if (settleTracker && paneId) settleTracker.delete(paneId);
     return { status: fallbackStatus, source: "fallback", fallbackReason: result?.fallbackReason ?? "noEvents" };
+  }
+  if (settleTracker && paneId) {
+    const staleReason = settleTracker.observe({
+      paneId,
+      nowMs: options.nowMs ?? Date.now(),
+      fallbackStatus,
+      fallbackPositiveIdle: options.fallbackPositiveIdle === true,
+      hook,
+    });
+    if (staleReason !== null) {
+      return { status: fallbackStatus, source: "fallback", fallbackReason: staleReason };
+    }
   }
   return { status: hook.status, source: "hook", fallbackReason: null };
 }
@@ -676,6 +729,8 @@ export function emptyHookStatusFallbackReasons(): HookStatusFallbackReasons {
     stalePane: 0,
     remotePane: 0,
     fallbackBlockedGuard: 0,
+    staleWorkingFallbackIdle: 0,
+    staleBlockedFallbackIdle: 0,
     derivedUnknown: 0,
   };
 }

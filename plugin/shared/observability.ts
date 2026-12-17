@@ -167,6 +167,8 @@ export const HOOK_STATUS_FALLBACK_REASONS = [
   "stalePane",
   "remotePane",
   "fallbackBlockedGuard",
+  "staleWorkingFallbackIdle",
+  "staleBlockedFallbackIdle",
   "derivedUnknown",
 ] as const;
 
@@ -186,6 +188,8 @@ export const hookStatusFallbackReasonsSchema = z.object({
   stalePane: nonNegInt(),
   remotePane: nonNegInt(),
   fallbackBlockedGuard: nonNegInt(),
+  staleWorkingFallbackIdle: nonNegInt(),
+  staleBlockedFallbackIdle: nonNegInt(),
   derivedUnknown: nonNegInt(),
 });
 export type HookStatusFallbackReasons = z.infer<typeof hookStatusFallbackReasonsSchema>;

@@ -1,12 +1,15 @@
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { homedir } from "node:os";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import type { HookDerivedStatus } from "../backend/hook-events.js";
 import {
+  HookStaleStatusSettleTracker,
   isPreferHookStatusEnabled,
   type ActiveHookPermissionLookup,
   type PreferHookStatusSetting,
 } from "../backend/hook-status.js";
 import type { AgentStatus } from "../backend/protocol.js";
+import { toHcPaneId } from "./ids.js";
 import type { HcSessionResolveOptions } from "./session-resolve.js";
 import {
   DEFAULT_HC_MAX_BUFFER_BYTES,
@@ -128,18 +131,90 @@ export interface TrackedHcStatusState {
   completionSeq: number | null;
 }
 
+interface HcHookFallbackProgress {
+  hookStatus: "working" | "blocked";
+  hookEventTs: number;
+  initialTurn: number;
+  sawActive: boolean;
+}
+
 /** Per-terminal-address bookkeeping: revisions, pending launches, hook-first status counters, and the last resolved TTY. */
 export class HcAddressState {
   readonly revisionByAddr = new Map<string, number>();
   readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
   readonly lastTtyByAddr = new Map<string, { pid: number; tty: string }>();
   readonly statusByAddr = new Map<string, TrackedHcStatusState>();
+  readonly hookStaleSettle = new HookStaleStatusSettleTracker();
+  private readonly hookProgressByAddr = new Map<string, HcHookFallbackProgress>();
+
+  clearHookSettleState(addr: string): void {
+    this.hookProgressByAddr.delete(addr);
+    this.hookStaleSettle.delete(toHcPaneId(addr));
+  }
+
+  pruneHookSettle(liveAddrs: ReadonlySet<string>): void {
+    for (const key of this.hookProgressByAddr.keys()) {
+      if (!liveAddrs.has(key)) this.hookProgressByAddr.delete(key);
+    }
+    const livePaneIds = new Set<string>();
+    for (const addr of liveAddrs) livePaneIds.add(toHcPaneId(addr));
+    this.hookStaleSettle.prune(livePaneIds);
+  }
+
+  /**
+   * Fail-closed positive post-hook idle proof for local `herdr-core` terminals.
+   * Returns `true` ONLY when `fallbackStatus` is `"idle"` or `"done"` AND either:
+   * 1. Primary (timestamp proof): `statusMs > hook.latestEventTs` on the same local host clock, OR
+   * 2. Secondary (older `herdr-core` without `status_ms`): for the same `(hook.status, hook.latestEventTs)`,
+   *    `herdr-core` previously observed an active fallback state (`"working"`, or `"blocked"` for disk-backed
+   *    hook `"blocked"`) or `turn` advanced above the initial `turn` recorded when that hook event was first seen.
+   */
+  evaluateFallbackPositiveIdle(
+    address: string,
+    hook: HookDerivedStatus | null | undefined,
+    fallbackStatus: AgentStatus,
+    turn: number,
+    statusMs: number | null,
+  ): boolean {
+    if (!hook?.hasData || hook.liveBrokerPermission === true) {
+      this.hookProgressByAddr.delete(address);
+      return false;
+    }
+    const hookStatus = hook.status === "working" || hook.status === "blocked" ? hook.status : null;
+    const hookEventTs =
+      typeof hook.latestEventTs === "number" && Number.isSafeInteger(hook.latestEventTs) && hook.latestEventTs > 0
+        ? hook.latestEventTs
+        : null;
+    if (hookStatus === null || hookEventTs === null) {
+      this.hookProgressByAddr.delete(address);
+      return false;
+    }
+
+    const isActiveFallback =
+      fallbackStatus === "working" || (hookStatus === "blocked" && fallbackStatus === "blocked");
+    let entry = this.hookProgressByAddr.get(address);
+    if (!entry || entry.hookStatus !== hookStatus || entry.hookEventTs !== hookEventTs) {
+      entry = { hookStatus, hookEventTs, initialTurn: turn, sawActive: isActiveFallback };
+      this.hookProgressByAddr.set(address, entry);
+    } else if (isActiveFallback) {
+      entry.sawActive = true;
+    }
+
+    if (fallbackStatus !== "idle" && fallbackStatus !== "done") {
+      return false;
+    }
+    if (statusMs !== null && statusMs > hookEventTs) {
+      return true;
+    }
+    return entry.sawActive || turn > entry.initialTurn;
+  }
 
   prune(addr: string): void {
     this.revisionByAddr.delete(addr);
     this.pendingLaunches.delete(addr);
     this.lastTtyByAddr.delete(addr);
     this.statusByAddr.delete(addr);
+    this.clearHookSettleState(addr);
   }
 
   /**
@@ -242,5 +317,7 @@ export class HcAddressState {
     this.pendingLaunches.clear();
     this.lastTtyByAddr.clear();
     this.statusByAddr.clear();
+    this.hookProgressByAddr.clear();
+    this.hookStaleSettle.clear();
   }
 }
