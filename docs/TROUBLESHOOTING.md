@@ -67,6 +67,22 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
 | Interrupt could not be delivered / has not ended the turn | Check the notice reason (for example copy-mode, dead pane, hidden password prompt, or foreground process changed); exit copy-mode or cancel the prompt and press `Esc` in the terminal. For Antigravity `/swarm` sessions, `Esc` only interrupts the coordinator's current turn — message the coordinator to stop or kill swarm workers, or check the attached terminal. |
 
+## A mid-turn message appears before the rest of the current turn
+
+> Tip: Set Paseo Settings → Send behavior to Queue (or press Cmd/Ctrl+Enter) to queue messages in Paseo instead.
+
+With Paseo's default **Steer** send behavior, sending a follow-up message while an agent is already working delivers it to the terminal immediately, shows a **`Queued (…)`** composer pill while the agent has not yet consumed it, and writes your user bubble into Paseo's chat timeline right away.
+
+Harnesses that buffer steered input until later keep streaming output from the active turn after your bubble is already recorded:
+
+- **Antigravity (`agy`)** is the most visible case: it typically finishes the entire current turn (including later tool calls and approval cards) before consuming the queued message in the next turn, leaving the bubble before the rest of the previous turn's output.
+- **Claude Code**, **Codex**, and **Pi** can show the same ordering to a lesser extent when the current step or tool call has not finished yet when you steer.
+- **Generic (Experimental)** does not support mid-turn steering and is unaffected.
+
+Once Paseo persists a steered bubble in its append-only timeline, later transcript echoes attach the provider message ID without moving the existing row (Mux cannot reorder or delete recorded timeline rows).
+
+For harnesses that queue steered input until the turn finishes — especially Antigravity — set **Settings → Send behavior** to **Queue** (shown in the **`Queued (…)`** popover tip above) so Paseo holds follow-up messages until the active turn ends and each bubble lands right before the turn that answers it, or press `Cmd/Ctrl+Enter` to queue a single message in Paseo without changing the default.
+
 ## Allow or Deny was refused
 
 Approval cards label the exact scope of Allow: **`Allow once`** (one-time confirmation), **`Trust folder`** (persistent workspace trust, prefaced with `This choice is saved for this folder and is not a one-time approval.`), or **`Deny`** only when the blocked screen is unrecognised, cut off above the visible terminal screen or truncated to fit the card, or offers no one-time allow or workspace-trust option (for example only session/persistent/deny options). Cards also show their delivery channel: synchronous hook approvals note `Via hook · one-time allow only · falls back to terminal in … (or decide in the terminal).` (or `Via hook (subagent) · one-time allow only · falls back to terminal in …`), while screen-keystroke cards note `Via screen · sends a guarded terminal keystroke.`. A Deny-only card is prefaced with `Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below.` — or, for incomplete/truncated cards, `Incomplete dialog: part of this request is cut off in the terminal. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.` / `Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.` (without `(use Terminal from the chat input)` on backends without terminal attach such as Rex). Once an unrecognised, cut-off, or Deny-only dialog becomes fully visible and confirmable — or changes between one-time and workspace trust — Mux withdraws the old card (`Replaced by a card with full dialog details`) and shows a fresh card with **`Allow once`** or **`Trust folder`**.
