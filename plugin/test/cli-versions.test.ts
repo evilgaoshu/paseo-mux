@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,6 +6,7 @@ import {
   clearCliVersionsCache,
   execCliVersion,
   probeCliVersions,
+  probeRexBinaryStatus,
   sanitizeCliVersion,
   setDefaultCliVersionRunner,
   type AgentCliVersionTarget,
@@ -232,44 +233,187 @@ describe("probeCliVersions", () => {
     expect(c.backends.herdrCore).toBe("hc 0.1.1");
     expect(c.paseo).toBeNull();
 
-    // Different rexBin or PATH uses a separate cache key.
+    // Different rexBin re-probes only rex (primary + fallback = 2 calls), reusing cached paseo/herdrCore/tmux/pi.
     await probeCliVersions({ ...opts, rexBin: "/opt/rex" });
-    expect(calls).toBe(12);
+    expect(calls).toBe(8);
+
+    // Different PATH isolates cache keys for every target (all 6 runner calls).
+    await probeCliVersions({ ...opts, env: { PATH: "/opt/alt/bin" } });
+    expect(calls).toBe(14);
 
     // Advancing within TTL still hits cache.
     clock += 59_999;
     versionNum = 2;
     const withinTtl = await probeCliVersions(opts);
-    expect(calls).toBe(12);
+    expect(calls).toBe(14);
     expect(withinTtl.backends.herdrCore).toBe("hc 0.1.1");
 
     // Advancing past TTL triggers a fresh probe.
     clock += 1;
     const expired = await probeCliVersions(opts);
-    expect(calls).toBe(18);
+    expect(calls).toBe(20);
     expect(expired.backends.herdrCore).toBe("hc 0.1.2");
 
     // force: true bypasses and refreshes cache.
     versionNum = 3;
     const forced = await probeCliVersions({ ...opts, force: true });
-    expect(calls).toBe(24);
+    expect(calls).toBe(26);
     expect(forced.backends.herdrCore).toBe("hc 0.1.3");
     const afterForce = await probeCliVersions(opts);
-    expect(calls).toBe(24);
+    expect(calls).toBe(26);
     expect(afterForce.backends.herdrCore).toBe("hc 0.1.3");
 
     // clearCliVersionsCache resets cache immediately.
     versionNum = 4;
     clearCliVersionsCache();
     const afterClear = await probeCliVersions(opts);
-    expect(calls).toBe(30);
+    expect(calls).toBe(32);
     expect(afterClear.backends.herdrCore).toBe("hc 0.1.4");
 
     // ttlMs: 0 bypasses cache every time.
     versionNum = 5;
     const uncached = await probeCliVersions({ ...opts, ttlMs: 0 });
-    expect(calls).toBe(36);
+    expect(calls).toBe(38);
     expect(uncached.backends.herdrCore).toBe("hc 0.1.5");
+  });
+
+  it("agentsOnly skips paseo and backend CLIs and shares per-target cache without poisoning backends (#393)", async () => {
+    const clock = 10_000;
+    const seen: string[] = [];
+    const run: CliVersionRunner = async (target) => {
+      seen.push(target.id);
+      await new Promise((r) => setTimeout(r, 5));
+      return `${target.id} 1.0.0`;
+    };
+    const agents: readonly AgentCliVersionTarget[] = [
+      { id: "claude", command: "claude", args: ["--version"] },
+      { id: "pi", command: "pi", args: ["--version"] },
+    ];
+
+    const agentsOnlyRes = await probeCliVersions({
+      env: { PATH: "/usr/bin" },
+      home: "/Users/bob",
+      agents,
+      agentsOnly: true,
+      ttlMs: 60_000,
+      now: () => clock,
+      run,
+    });
+    expect(seen).toEqual(["claude", "pi"]);
+    expect(agentsOnlyRes).toEqual({
+      paseo: null,
+      backends: { herdrCore: null, rex: null, tmux: null },
+      agents: { claude: "claude 1.0.0", pi: "pi 1.0.0" },
+    });
+
+    // A subsequent full probe (even with an explicit rexBin) reuses cached agent entries and probes only backends + paseo.
+    seen.length = 0;
+    const fullRes = await probeCliVersions({
+      env: { PATH: "/usr/bin" },
+      home: "/Users/bob",
+      rexBin: "/opt/rex",
+      agents,
+      ttlMs: 60_000,
+      now: () => clock,
+      run,
+    });
+    expect(seen).toEqual(["paseo", "herdrCore", "rex", "tmux"]);
+    expect(fullRes).toEqual({
+      paseo: "paseo 1.0.0",
+      backends: { herdrCore: "herdrCore 1.0.0", rex: "rex 1.0.0", tmux: "tmux 1.0.0" },
+      agents: { claude: "claude 1.0.0", pi: "pi 1.0.0" },
+    });
+
+    // A follow-up agentsOnly call hits the shared per-target cache with zero runner invocations.
+    seen.length = 0;
+    const cachedAgents = await probeCliVersions({
+      env: { PATH: "/usr/bin" },
+      home: "/Users/bob",
+      agents: [{ id: "claude", command: "claude", args: ["--version"] }],
+      agentsOnly: true,
+      ttlMs: 60_000,
+      now: () => clock,
+      run,
+    });
+    expect(seen).toEqual([]);
+    expect(cachedAgents.agents).toEqual({ claude: "claude 1.0.0" });
+
+    // Concurrent agentsOnly + full probes coalesce in-flight agent probes instead of spawning duplicates.
+    clearCliVersionsCache();
+    seen.length = 0;
+    const [concurrentAgents, concurrentFull] = await Promise.all([
+      probeCliVersions({
+        env: { PATH: "/usr/bin" },
+        home: "/Users/bob",
+        agents,
+        agentsOnly: true,
+        ttlMs: 60_000,
+        now: () => clock,
+        run,
+      }),
+      probeCliVersions({
+        env: { PATH: "/usr/bin" },
+        home: "/Users/bob",
+        agents,
+        ttlMs: 60_000,
+        now: () => clock,
+        run,
+      }),
+    ]);
+    expect(seen.sort()).toEqual(["claude", "herdrCore", "paseo", "pi", "rex", "tmux"]);
+    expect(concurrentAgents.agents).toEqual({ claude: "claude 1.0.0", pi: "pi 1.0.0" });
+    expect(concurrentFull.agents).toEqual({ claude: "claude 1.0.0", pi: "pi 1.0.0" });
+    expect(concurrentFull.backends.rex).toBe("rex 1.0.0");
+  });
+
+  it("skips fallbackArgs on ENOENT or timeout/signal errors from runner, while keeping fallback on non-zero exit (#393)", async () => {
+    const enoentAttempts: (readonly string[])[] = [];
+    const enoentRes = await probeCliVersions({
+      env: { PATH: "/usr/bin" },
+      home: "/Users/bob",
+      agents: [{ id: "tool", command: "tool", args: ["version"], fallbackArgs: [["--version"]] }],
+      agentsOnly: true,
+      ttlMs: 0,
+      run: async (target) => {
+        enoentAttempts.push(target.args);
+        throw Object.assign(new Error("spawn tool ENOENT"), { code: "ENOENT" });
+      },
+    });
+    expect(enoentAttempts).toEqual([["version"]]);
+    expect(enoentRes.agents.tool).toBeNull();
+
+    const timeoutAttempts: (readonly string[])[] = [];
+    const timeoutRes = await probeCliVersions({
+      env: { PATH: "/usr/bin" },
+      home: "/Users/bob",
+      agents: [{ id: "tool", command: "tool", args: ["version"], fallbackArgs: [["--version"]] }],
+      agentsOnly: true,
+      ttlMs: 0,
+      run: async (target) => {
+        timeoutAttempts.push(target.args);
+        throw Object.assign(new Error("Command timed out"), { code: null, killed: true, signal: "SIGTERM" });
+      },
+    });
+    expect(timeoutAttempts).toEqual([["version"]]);
+    expect(timeoutRes.agents.tool).toBeNull();
+
+    const exit2Attempts: (readonly string[])[] = [];
+    const exit2Res = await probeCliVersions({
+      env: { PATH: "/usr/bin" },
+      home: "/Users/bob",
+      agents: [{ id: "tool", command: "tool", args: ["version"], fallbackArgs: [["--version"]] }],
+      agentsOnly: true,
+      ttlMs: 0,
+      run: async (target) => {
+        exit2Attempts.push(target.args);
+        if (target.args[0] === "version") {
+          throw Object.assign(new Error("unknown flag"), { code: 2, killed: false, signal: null });
+        }
+        return "tool 2.0.0";
+      },
+    });
+    expect(exit2Attempts).toEqual([["version"], ["--version"]]);
+    expect(exit2Res.agents.tool).toBe("tool 2.0.0");
   });
 
   it("falls back to rex --version only when rex version fails", async () => {
@@ -388,10 +532,11 @@ describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
 
   it("falls back to --version when a stub rex binary rejects 'version'", async () => {
     const binDir = await makeTempDir();
+    const logFile = join(binDir, "rex-calls.log");
     await writeExecScript(
       binDir,
       "rex",
-      'if [ "$1" = "--autostart=false" ] && [ "$2" = "--version" ]; then printf "rex 0.9.0\\n"; exit 0; fi; exit 2',
+      `printf "%s\\n" "$*" >> "${logFile}"\nif [ "$1" = "--autostart=false" ] && [ "$2" = "--version" ]; then printf "rex 0.9.0\\n"; exit 0; fi; exit 2`,
     );
 
     const res = await probeCliVersions({
@@ -402,6 +547,55 @@ describe("execCliVersion (real subprocesses via temp stub scripts)", () => {
       run: execCliVersion,
     });
     expect(res.backends.rex).toBe("rex 0.9.0");
+    const logged = (await readFile(logFile, "utf8")).trim().split("\n");
+    expect(logged).toEqual(["--autostart=false version", "--autostart=false --version"]);
+  });
+
+  it("skips fallbackArgs after a primary timeout instead of doubling timeout latency (#393)", async () => {
+    const binDir = await makeTempDir();
+    const rexLog = join(binDir, "hang-rex.log");
+    const hangRex = await writeExecScript(
+      binDir,
+      "hang-rex",
+      `printf "%s\\n" "$*" >> "${rexLog}"\nexec "${process.execPath}" -e "setTimeout(() => process.stdout.write('late\\n'), 5000)"`,
+    );
+    const agentLog = join(binDir, "hang-agent.log");
+    const hangAgent = await writeExecScript(
+      binDir,
+      "hang-agent",
+      `printf "%s\\n" "$*" >> "${agentLog}"\nexec "${process.execPath}" -e "setTimeout(() => process.stdout.write('late\\n'), 5000)"`,
+    );
+
+    const res = await probeCliVersions({
+      env: { PATH: binDir, HOME: binDir },
+      home: binDir,
+      rexBin: hangRex,
+      agents: [{ id: "hang", command: hangAgent, args: ["version"], fallbackArgs: [["--version"], ["-v"]] }],
+      timeoutMs: 500,
+      ttlMs: 0,
+      run: execCliVersion,
+    });
+    expect(res.backends.rex).toBeNull();
+    expect(res.agents.hang).toBeNull();
+    expect((await readFile(rexLog, "utf8")).trim().split("\n")).toEqual(["--autostart=false version"]);
+    expect((await readFile(agentLog, "utf8")).trim().split("\n")).toEqual(["version"]);
+
+    // probeRexBinaryStatus uses the same non-retryable fallback guard.
+    const statusLog = join(binDir, "status-rex.log");
+    const statusRex = await writeExecScript(
+      binDir,
+      "status-rex",
+      `printf "%s\\n" "$*" >> "${statusLog}"\nexec "${process.execPath}" -e "setTimeout(() => process.stdout.write('late\\n'), 5000)"`,
+    );
+    const rexStatus = await probeRexBinaryStatus({
+      env: { PATH: binDir },
+      home: binDir,
+      rexBin: statusRex,
+      timeoutMs: 500,
+      run: execCliVersion,
+    });
+    expect(rexStatus).toEqual({ resolvedPath: null, version: null });
+    expect((await readFile(statusLog, "utf8")).trim().split("\n")).toEqual(["--autostart=false version"]);
   });
 
   it("returns null on non-zero exit, missing binary, timeout, and maxBuffer overflow", async () => {

@@ -43,6 +43,7 @@ async function resolveAgentCliVersions(ctx: HooksRpcContext): Promise<Record<str
     env: ctx.deps.env,
     home: ctx.home(),
     agents,
+    agentsOnly: true,
     now: ctx.now,
   }).catch(() => null);
   return probed?.agents ? { ...probed.agents } : {};

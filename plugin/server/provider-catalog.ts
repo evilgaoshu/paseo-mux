@@ -66,6 +66,7 @@ export function buildProviderInstallation(
                         ...(cliVersion.fallbackArgs ? { fallbackArgs: cliVersion.fallbackArgs } : {}),
                       },
                     ],
+                    agentsOnly: true,
                     force: true,
                   }).then((result) => result.agents[adapter.id] ?? null),
                   context.signal,

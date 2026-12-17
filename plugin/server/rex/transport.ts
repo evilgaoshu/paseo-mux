@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { access, constants, readFile } from "node:fs/promises";
+import { access, constants, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import {
   lookupPsTableEntryByPid,
   resolveLocalProcessTty,
@@ -55,12 +55,20 @@ export type RexExecFn = (
   },
 ) => Promise<{ stdout: string; stderr: string }>;
 
+export interface RexBinFs {
+  access: (path: string, mode?: number) => Promise<void>;
+  stat: (path: string) => Promise<{ isFile(): boolean }>;
+  readdir: (path: string) => Promise<string[]>;
+}
+
 export interface ResolveRexBinOptions {
   rexBin?: string;
   home?: string;
   env?: Readonly<Record<string, string | undefined>>;
   platform?: NodeJS.Platform;
   isExecutable?: (candidate: string) => Promise<boolean>;
+  /** Optional filesystem overrides for testing executable and case-sensitivity checks without host I/O. */
+  fs?: Partial<RexBinFs>;
 }
 
 function isAbortError(error: unknown): boolean {
@@ -118,8 +126,12 @@ export function expandHomePath(value: string, home: string): string {
 
 /**
  * Standard installation locations for the Superlogical `rex` binary when it is not on `PATH`
- * (notably macOS `Rex.app`, which bundles `rex` inside `~/Library/Application Support/com.superlogical.rex/RexServer/...`,
+ * (notably macOS `Rex.app`, which extracts its `rex` CLI under `~/Library/Application Support/com.superlogical.rex/RexServer/...`,
  * and Linux/macOS user installs in `~/.local/bin/rex`).
+ *
+ * Do NOT list `/Applications/Rex.app/Contents/MacOS/rex`: that directory only contains the GUI app
+ * executable `Rex` (`CFBundleExecutable`), which `access(..., X_OK)` matches on case-insensitive APFS
+ * and hangs when invoked with CLI flags.
  */
 export function defaultRexCandidatePaths(home: string, platform: NodeJS.Platform = process.platform): string[] {
   const candidates: string[] = [];
@@ -139,7 +151,6 @@ export function defaultRexCandidatePaths(home: string, platform: NodeJS.Platform
         "MacOS",
         "rex",
       ),
-      "/Applications/Rex.app/Contents/MacOS/rex",
     );
   }
   candidates.push(join(home, ".local", "bin", "rex"));
@@ -150,8 +161,28 @@ export function defaultRexCandidatePaths(home: string, platform: NodeJS.Platform
   return candidates;
 }
 
-async function defaultIsExecutable(candidate: string): Promise<boolean> {
-  return access(candidate, constants.X_OK).then(() => true, () => false);
+async function defaultIsExecutable(
+  candidate: string,
+  platform: NodeJS.Platform,
+  fsOverrides?: Partial<RexBinFs>,
+): Promise<boolean> {
+  const accessFn = fsOverrides?.access ?? ((p: string, mode?: number) => access(p, mode));
+  const statFn = fsOverrides?.stat ?? ((p: string) => stat(p));
+  const readdirFn = fsOverrides?.readdir ?? ((p: string) => readdir(p));
+  try {
+    await accessFn(candidate, constants.X_OK);
+    const info = await statFn(candidate);
+    if (!info.isFile()) return false;
+    if (platform === "darwin") {
+      // macOS APFS is case-insensitive by default; verify the on-disk directory entry matches the
+      // exact filename so a differently-cased binary (e.g. GUI `Rex`) is never resolved as `rex`.
+      const entries = await readdirFn(dirname(candidate));
+      if (!entries.includes(basename(candidate))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -167,7 +198,8 @@ export async function resolveRexBin(options: ResolveRexBinOptions = {}): Promise
 
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const isExec = options.isExecutable ?? defaultIsExecutable;
+  const isExec =
+    options.isExecutable ?? ((candidate: string) => defaultIsExecutable(candidate, platform, options.fs));
 
   const seen = new Set<string>();
   const candidates: string[] = [];

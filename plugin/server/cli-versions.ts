@@ -12,7 +12,7 @@ export const DEFAULT_CLI_VERSION_TIMEOUT_MS = 2_000;
 export const DEFAULT_CLI_VERSION_MAX_BUFFER_BYTES = 64 * 1024;
 /** Default TTL (ms) for caching CLI version probe results (5 minutes). */
 export const DEFAULT_CLI_VERSIONS_TTL_MS = 5 * 60_000;
-const CLI_VERSIONS_CACHE_MAX_ENTRIES = 32;
+const CLI_VERSIONS_CACHE_MAX_ENTRIES = 128;
 const SAFE_AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export const BACKEND_CLI_KEYS = ["herdrCore", "rex", "tmux"] as const;
@@ -66,6 +66,11 @@ export interface ProbeCliVersionsOptions {
    * Omit or pass empty to probe backend CLIs only.
    */
   agents?: readonly AgentCliVersionTarget[];
+  /**
+   * When `true`, probe only `agents` and skip `paseo` and backend CLIs (`herdrCore`, `rex`, `tmux`),
+   * returning `null` for those fields without spawning their binaries or touching their cache entries.
+   */
+  agentsOnly?: boolean;
   /** Cache TTL in ms (defaults to 5 minutes; `0` disables caching). */
   ttlMs?: number;
   /** Per-CLI subprocess timeout in ms (defaults to 2000ms). */
@@ -81,8 +86,23 @@ export interface ProbeCliVersionsOptions {
 }
 
 interface CacheEntry {
-  value: CliVersions;
+  value: string | null;
   fetchedAt: number;
+}
+
+interface CliVersionAttemptResult {
+  readonly version: string | null;
+  /** True on timeout/signal or missing executable (`ENOENT`), where retrying with `fallbackArgs` cannot help. */
+  readonly skipFallback: boolean;
+}
+
+function isNonRetryableExecError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; killed?: unknown; signal?: unknown };
+  if (err.code === "ENOENT" || err.code === "ETIMEDOUT") return true;
+  if (err.killed === true) return true;
+  if (typeof err.signal === "string" && err.signal.length > 0) return true;
+  return false;
 }
 
 function normalizeAgentTargets(agents: readonly AgentCliVersionTarget[] | undefined): AgentCliVersionTarget[] {
@@ -97,32 +117,32 @@ function normalizeAgentTargets(agents: readonly AgentCliVersionTarget[] | undefi
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function cloneCliVersions(value: CliVersions): CliVersions {
-  return {
-    ...(value.paseo !== undefined ? { paseo: value.paseo } : {}),
-    backends: { ...value.backends },
-    agents: { ...value.agents },
-  };
+function buildTargetCacheKey(
+  target: CliVersionTarget,
+  env: Readonly<Record<string, string | undefined>>,
+  home: string,
+): string {
+  const fallbackSig = target.fallbackArgs?.length ? JSON.stringify(target.fallbackArgs) : "";
+  const extraEnvSig = target.extraEnv
+    ? JSON.stringify(Object.entries(target.extraEnv).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    : "";
+  return `${env.PATH ?? ""}\0${home}\0${target.id}\0${target.command}\0${JSON.stringify(target.args)}\0${fallbackSig}\0${extraEnvSig}`;
 }
 
-/**
- * Execute one allowlisted CLI version probe via `execFile` with closed stdin, short timeout, and
- * bounded stdout/stderr. Never throws; returns `null` when missing, non-zero, timed out, or blank.
- */
-export async function execCliVersion(
+async function execCliVersionDetailed(
   target: CliVersionTarget,
   options: CliVersionRunOptions,
-): Promise<string | null> {
+): Promise<CliVersionAttemptResult> {
   try {
     let command = target.command;
     // For bare `rex`, also look in standard install locations (macOS Rex.app, ~/.local/bin/rex, etc.).
     if (target.id === "rex" && command === "rex") {
       const resolved = await resolveRexBin({ home: options.home, env: options.env });
-      if (!resolved) return null;
+      if (!resolved) return { version: null, skipFallback: true };
       command = resolved;
     }
     const env: NodeJS.ProcessEnv = { ...options.env, ...(target.extraEnv ?? {}) };
-    return await new Promise<string | null>((resolve) => {
+    return await new Promise<CliVersionAttemptResult>((resolve) => {
       const child = execFile(
         command,
         [...target.args],
@@ -135,29 +155,41 @@ export async function execCliVersion(
         },
         (error, stdout, stderr) => {
           if (error) {
-            resolve(null);
+            resolve({ version: null, skipFallback: isNonRetryableExecError(error) });
             return;
           }
           const fromStdout = sanitizeCliVersion(stdout, options.home);
           if (fromStdout !== null) {
-            resolve(fromStdout);
+            resolve({ version: fromStdout, skipFallback: false });
             return;
           }
-          resolve(sanitizeCliVersion(stderr, options.home));
+          resolve({ version: sanitizeCliVersion(stderr, options.home), skipFallback: false });
         },
       );
       // Close stdin immediately: some agent CLIs block waiting for EOF on piped stdin even for `--version`.
       child.stdin?.on("error", () => {});
       child.stdin?.end();
     });
-  } catch {
-    return null;
+  } catch (error) {
+    return { version: null, skipFallback: isNonRetryableExecError(error) };
   }
+}
+
+/**
+ * Execute one allowlisted CLI version probe via `execFile` with closed stdin, short timeout, and
+ * bounded stdout/stderr. Never throws; returns `null` when missing, non-zero, timed out, or blank.
+ */
+export async function execCliVersion(
+  target: CliVersionTarget,
+  options: CliVersionRunOptions,
+): Promise<string | null> {
+  const outcome = await execCliVersionDetailed(target, options);
+  return outcome.version;
 }
 
 let defaultRunner: CliVersionRunner = execCliVersion;
 let cachesByRunner = new WeakMap<CliVersionRunner, Map<string, CacheEntry>>();
-let inFlightByRunner = new WeakMap<CliVersionRunner, Map<string, Promise<CliVersions>>>();
+let inFlightByRunner = new WeakMap<CliVersionRunner, Map<string, Promise<string | null>>>();
 
 /**
  * Override the process-wide default CLI version runner (e.g. in test setup so unit tests never spawn
@@ -187,9 +219,9 @@ function getRunnerCache(
 }
 
 function getRunnerInFlight(
-  store: WeakMap<CliVersionRunner, Map<string, Promise<CliVersions>>>,
+  store: WeakMap<CliVersionRunner, Map<string, Promise<string | null>>>,
   runner: CliVersionRunner,
-): Map<string, Promise<CliVersions>> {
+): Map<string, Promise<string | null>> {
   let map = store.get(runner);
   if (!map) {
     map = new Map();
@@ -201,12 +233,12 @@ function getRunnerInFlight(
 function writeCacheEntry(
   cache: Map<string, CacheEntry>,
   key: string,
-  value: CliVersions,
+  value: string | null,
   ttlMs: number,
   clock: () => number,
 ): void {
   const currentNow = clock();
-  if (cache.size >= CLI_VERSIONS_CACHE_MAX_ENTRIES) {
+  if (cache.size >= CLI_VERSIONS_CACHE_MAX_ENTRIES && !cache.has(key)) {
     for (const [entryKey, entry] of cache) {
       const age = currentNow - entry.fetchedAt;
       if (age < 0 || age >= ttlMs) cache.delete(entryKey);
@@ -216,7 +248,8 @@ function writeCacheEntry(
       if (oldest !== undefined) cache.delete(oldest);
     }
   }
-  cache.set(key, { value: cloneCliVersions(value), fetchedAt: currentNow });
+  cache.delete(key);
+  cache.set(key, { value, fetchedAt: currentNow });
 }
 
 function buildRexVersionTarget(command: string): CliVersionTarget {
@@ -235,18 +268,27 @@ async function runCliTargetWithFallback(
   runner: CliVersionRunner,
   runOpts: CliVersionRunOptions,
 ): Promise<string | null> {
-  const attempt = async (args: readonly string[]): Promise<string | null> => {
+  const attempt = async (args: readonly string[]): Promise<CliVersionAttemptResult> => {
+    const attemptTarget: CliVersionTarget = { ...target, args };
+    if (runner === execCliVersion) {
+      return execCliVersionDetailed(attemptTarget, runOpts);
+    }
     try {
-      return sanitizeCliVersion(await runner({ ...target, args }, runOpts), runOpts.home);
-    } catch {
-      return null;
+      return {
+        version: sanitizeCliVersion(await runner(attemptTarget, runOpts), runOpts.home),
+        skipFallback: false,
+      };
+    } catch (error) {
+      return { version: null, skipFallback: isNonRetryableExecError(error) };
     }
   };
   const primary = await attempt(target.args);
-  if (primary !== null) return primary;
+  if (primary.version !== null) return primary.version;
+  if (primary.skipFallback) return null;
   for (const altArgs of target.fallbackArgs ?? []) {
     const fallback = await attempt(altArgs);
-    if (fallback !== null) return fallback;
+    if (fallback.version !== null) return fallback.version;
+    if (fallback.skipFallback) return null;
   }
   return null;
 }
@@ -290,7 +332,6 @@ export async function probeRexBinaryStatus(options: {
 export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): Promise<CliVersions> {
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
-  const explicitRex = options.rexBin?.trim() ? expandHomePath(options.rexBin.trim(), home) : "";
   const agentTargets = normalizeAgentTargets(options.agents);
   const ttlMs = Math.max(0, options.ttlMs ?? DEFAULT_CLI_VERSIONS_TTL_MS);
   const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_CLI_VERSION_TIMEOUT_MS);
@@ -298,67 +339,85 @@ export async function probeCliVersions(options: ProbeCliVersionsOptions = {}): P
   const clock = options.now ?? Date.now;
   const runner = options.run ?? defaultRunner;
   const force = Boolean(options.force);
+  const agentsOnly = Boolean(options.agentsOnly);
 
-  const agentSig = agentTargets.map((a) => `${a.id}:${a.command}:${a.args.join(" ")}`).join(",");
-  const cacheKey = `${env.PATH ?? ""}\0${home}\0${explicitRex}\0${agentSig}`;
   const activeCaches = cachesByRunner;
   const activeInFlight = inFlightByRunner;
+  const runOpts: CliVersionRunOptions = { env, home, timeoutMs, maxBufferBytes };
 
-  if (!force && ttlMs > 0) {
-    const cache = activeCaches.get(runner);
-    const cached = cache?.get(cacheKey);
-    if (cached) {
-      const age = clock() - cached.fetchedAt;
-      if (age >= 0 && age < ttlMs) return cloneCliVersions(cached.value);
-      cache?.delete(cacheKey);
+  const probeTarget = (target: CliVersionTarget): Promise<string | null> => {
+    const cacheKey = buildTargetCacheKey(target, env, home);
+    if (!force && ttlMs > 0) {
+      const cache = activeCaches.get(runner);
+      const cached = cache?.get(cacheKey);
+      if (cached) {
+        const age = clock() - cached.fetchedAt;
+        if (age >= 0 && age < ttlMs) return Promise.resolve(cached.value);
+        cache?.delete(cacheKey);
+      }
+      const pending = activeInFlight.get(runner)?.get(cacheKey);
+      if (pending) return pending;
     }
-    const pending = activeInFlight.get(runner)?.get(cacheKey);
-    if (pending) return pending.then(cloneCliVersions);
+
+    const runPromise = (async (): Promise<string | null> => {
+      const value = await runCliTargetWithFallback(target, runner, runOpts);
+      if (ttlMs > 0 && activeCaches === cachesByRunner) {
+        writeCacheEntry(getRunnerCache(activeCaches, runner), cacheKey, value, ttlMs, clock);
+      }
+      return value;
+    })();
+
+    if (!force && ttlMs > 0) {
+      const inFlightMap = getRunnerInFlight(activeInFlight, runner);
+      inFlightMap.set(cacheKey, runPromise);
+      return runPromise.finally(() => {
+        if (inFlightMap.get(cacheKey) === runPromise) inFlightMap.delete(cacheKey);
+      });
+    }
+    return runPromise;
+  };
+
+  if (agentsOnly) {
+    const agentVersions = await Promise.all(agentTargets.map(probeTarget));
+    const agents: Record<string, string | null> = {};
+    for (let i = 0; i < agentTargets.length; i++) {
+      agents[agentTargets[i]!.id] = agentVersions[i] ?? null;
+    }
+    return {
+      paseo: null,
+      backends: {
+        herdrCore: null,
+        rex: null,
+        tmux: null,
+      },
+      agents,
+    };
   }
 
+  const explicitRex = options.rexBin?.trim() ? expandHomePath(options.rexBin.trim(), home) : "";
   const paseoTarget: CliVersionTarget = { id: "paseo", command: "paseo", args: ["--version"] };
   const backendTargets: readonly CliVersionTarget[] = [
     { id: "herdrCore", command: "herdr-core", args: ["--version"] },
     buildRexVersionTarget(explicitRex || "rex"),
     { id: "tmux", command: "tmux", args: ["-V"] },
   ];
-  const runOpts: CliVersionRunOptions = { env, home, timeoutMs, maxBufferBytes };
-  const safeRun = (target: CliVersionTarget): Promise<string | null> =>
-    runCliTargetWithFallback(target, runner, runOpts);
 
-  const runPromise = (async (): Promise<CliVersions> => {
-    const [paseo, herdrCore, rex, tmux, ...agentVersions] = await Promise.all([
-      safeRun(paseoTarget),
-      ...backendTargets.map(safeRun),
-      ...agentTargets.map(safeRun),
-    ]);
-    const agents: Record<string, string | null> = {};
-    for (let i = 0; i < agentTargets.length; i++) {
-      agents[agentTargets[i]!.id] = agentVersions[i] ?? null;
-    }
-    const result: CliVersions = {
-      paseo: paseo ?? null,
-      backends: {
-        herdrCore: herdrCore ?? null,
-        rex: rex ?? null,
-        tmux: tmux ?? null,
-      },
-      agents,
-    };
-    if (ttlMs > 0 && activeCaches === cachesByRunner) {
-      writeCacheEntry(getRunnerCache(activeCaches, runner), cacheKey, result, ttlMs, clock);
-    }
-    return result;
-  })();
-
-  if (!force && ttlMs > 0) {
-    const inFlightMap = getRunnerInFlight(activeInFlight, runner);
-    inFlightMap.set(cacheKey, runPromise);
-    try {
-      return cloneCliVersions(await runPromise);
-    } finally {
-      if (inFlightMap.get(cacheKey) === runPromise) inFlightMap.delete(cacheKey);
-    }
+  const [paseo, herdrCore, rex, tmux, ...agentVersions] = await Promise.all([
+    probeTarget(paseoTarget),
+    ...backendTargets.map(probeTarget),
+    ...agentTargets.map(probeTarget),
+  ]);
+  const agents: Record<string, string | null> = {};
+  for (let i = 0; i < agentTargets.length; i++) {
+    agents[agentTargets[i]!.id] = agentVersions[i] ?? null;
   }
-  return cloneCliVersions(await runPromise);
+  return {
+    paseo: paseo ?? null,
+    backends: {
+      herdrCore: herdrCore ?? null,
+      rex: rex ?? null,
+      tmux: tmux ?? null,
+    },
+    agents,
+  };
 }
