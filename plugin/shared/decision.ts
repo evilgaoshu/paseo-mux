@@ -33,6 +33,8 @@ export interface ApprovalOptionDescriptor {
    * mobile Allow may still confirm, because an agent launched from Paseo can be stuck on it at startup.
    */
   workspaceTrust?: boolean;
+  /** True when the parsed option label shows evidence of TUI truncation/cut-off (must never be confirmed). */
+  truncated?: boolean;
 }
 
 export const DecisionRowSchema = z.object({

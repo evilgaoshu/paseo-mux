@@ -293,7 +293,8 @@ describe("createTuiApprovalSupport", () => {
       claudeDriver.advanceMs(150);
       expect(claudeDriver.currentStatus).toBe("idle");
 
-      // 2. Fail-closed: if the terminal drops Down on real Claude trust-prompt, Allow MUST NOT press Enter.
+      // 2. Fail-closed: if the terminal drops Down on real Claude trust-prompt, Allow MUST NOT press Enter
+      //    and MUST report `uncertain` because `down` was already written to the terminal.
       const claudeDropped = createDeterministicTuiReplayDriver(
         sequenceToReplayScript(CLAUDE_TRUST_ALLOW_SEQ, {
           1: { dropKeyCount: 1 },
@@ -301,8 +302,7 @@ describe("createTuiApprovalSupport", () => {
       );
       const droppedSnap = await claudeDropped.snap();
       expect(await claudeDropped.resolve(droppedSnap.pending[0]!.id, "allow")).toMatchObject({
-        type: "rejected",
-        code: "unsafe_selection",
+        type: "uncertain",
       });
       expect(claudeDropped.sentKeys).toEqual([["down"]]);
       expect(claudeDropped.stepIndex).toBe(0);
@@ -801,7 +801,7 @@ describe("createTuiApprovalSupport", () => {
     });
 
     it("refuses Allow (unsafe_selection, zero keys) when the options block is genuinely cut off while keeping Deny fail-safe (#154)", async () => {
-      const cutoffCases: Array<{ name: string; agent: ApprovalHarnessId; label: string; screen: string }> = [
+      const cutoffCases: Array<{ name: string; agent: ApprovalHarnessId; label: string; screen: string; expectedCode?: string }> = [
         {
           name: "codex: long diff pushes entire options block off-screen",
           agent: "codex",
@@ -835,6 +835,7 @@ describe("createTuiApprovalSupport", () => {
           name: "claude: options cut off before highlighted cursor row is visible",
           agent: "claude",
           label: "Claude Code",
+          expectedCode: "truncated_dialog",
           screen: [
             "────────────────────────────────────────",
             " Bash command",
@@ -860,7 +861,7 @@ describe("createTuiApprovalSupport", () => {
         expect(snap.pending, tc.name).toHaveLength(1);
         expect(await driver.resolve(snap.pending[0]!.id, "allow"), tc.name).toMatchObject({
           type: "rejected",
-          code: "unsafe_selection",
+          code: tc.expectedCode ?? "unsafe_selection",
         });
         expect(driver.sentKeys, tc.name).toEqual([]);
 
@@ -923,6 +924,7 @@ describe("createTuiApprovalSupport", () => {
         label: opts.label ?? "Claude Code",
         ...(opts.harness ? { harness: opts.harness } : {}),
         sleep: async () => {},
+        readProcessInstanceId: async (pid) => `${pid}@1`,
       });
       const ctx = (): ApprovalContext => ({ pane, status: state.status });
       const snap = async () => {
@@ -1263,7 +1265,7 @@ describe("createTuiApprovalSupport", () => {
       });
       expect(agyMovedUp.sentKeys).toEqual([["up"], ["enter"]]);
 
-      // Dialog replaced after Down -> abort with dialog_changed without pressing Enter.
+      // Dialog replaced after Down -> abort with uncertain (never rejected after a key was sent) without pressing Enter.
       const swapped = harness(claudeTrustNoFirst, {
         label: "Claude Code",
         harness: "claude",
@@ -1273,12 +1275,12 @@ describe("createTuiApprovalSupport", () => {
       });
       const [swappedCard] = await swapped.snap();
       expect(await swapped.resolve(swappedCard!.id, "allow")).toMatchObject({
-        type: "rejected",
-        code: "dialog_changed",
+        type: "uncertain",
       });
       expect(swapped.sentKeys).toEqual([["down"]]);
 
-      // Unexpected landing option (real Pi trust prompt moved to parent-folder persistent option) -> fail closed without Enter.
+      // Unexpected landing option (real Pi trust prompt moved to parent-folder persistent option after 1st Up)
+      // -> abort immediately with zero further keys and uncertain (never Enter).
       const piTrustDoNotTrust = PI_TRUST_PROMPT.replace(" → Trust\n", "   Trust\n").replace(
         "   Do not trust\n",
         " → Do not trust\n",
@@ -1296,10 +1298,9 @@ describe("createTuiApprovalSupport", () => {
       });
       const [piWrongCard] = await piWrongLanding.snap();
       expect(await piWrongLanding.resolve(piWrongCard!.id, "allow")).toMatchObject({
-        type: "rejected",
-        code: "unsafe_selection",
+        type: "uncertain",
       });
-      expect(piWrongLanding.sentKeys).toEqual([["up", "up", "up"]]);
+      expect(piWrongLanding.sentKeys).toEqual([["up"]]);
 
       // Cursor intentionally on a wider trust option (Trust parent folder) -> refuse immediately with zero keys.
       const piParentHighlighted = harness(piTrustParent, { label: "Pi", harness: "pi" });
@@ -1454,7 +1455,10 @@ describe("createTuiApprovalSupport", () => {
         signal: controller.signal,
       };
       const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-9" }, instanceId: `${PID}@1` };
-      const support = createTuiApprovalSupport({ label: "Claude Code" });
+      const support = createTuiApprovalSupport({
+        label: "Claude Code",
+        readProcessInstanceId: async (pid) => `${pid}@1`,
+      });
       const ctx: ApprovalContext = { pane, status: "blocked" };
 
       const snap = await support.snapshotApprovals!(target, null, controller.signal, ctx);
@@ -1684,7 +1688,12 @@ describe("createTuiApprovalSupport", () => {
             signal: controller.signal,
           };
           const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: `s-${harnessId}` }, instanceId: `${PID}@1` };
-          const support = createTuiApprovalSupport({ label, harness: harnessId, sleep: async () => {} });
+          const support = createTuiApprovalSupport({
+            label,
+            harness: harnessId,
+            sleep: async () => {},
+            readProcessInstanceId: async (pid) => `${pid}@1`,
+          });
           const ctx: ApprovalContext = { pane, status: "blocked" };
 
           for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {
@@ -1767,7 +1776,12 @@ describe("createTuiApprovalSupport", () => {
             signal: controller.signal,
           };
           const target: ConfigTarget = { pid: PID, ref: { kind: "id", value: "s-race" }, instanceId: `${PID}@1` };
-          const support = createTuiApprovalSupport({ label: "Claude Code", harness: "claude", sleep: async () => {} });
+          const support = createTuiApprovalSupport({
+            label: "Claude Code",
+            harness: "claude",
+            sleep: async () => {},
+            readProcessInstanceId: async (pid) => `${pid}@1`,
+          });
           const ctx: ApprovalContext = { pane, status: "blocked" };
 
           for (let i = 1; i < UNRECOGNIZED_BLIND_CARD_POLLS; i++) {

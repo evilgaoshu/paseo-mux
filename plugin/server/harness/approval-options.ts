@@ -25,6 +25,106 @@ export interface ParsedHarnessOptions {
   options: ApprovalOptionDescriptor[];
   highlightedOption: ApprovalOptionDescriptor | null;
   ambiguousCursor: boolean;
+  /** True when `options` came from an explicitly numbered menu (`1. ...` / `1) ...`). */
+  numbered?: boolean;
+  /** True when the last option sits on the last visible row with no footer/closing border and no deny option at the end. */
+  bottomCutOff?: boolean;
+}
+
+export type OptionsNavigabilityReason =
+  | "no_options"
+  | "ambiguous_cursor"
+  | "no_cursor"
+  | "non_contiguous_indices"
+  | "unnumbered_unrecognized_option"
+  | "bottom_cutoff";
+
+export interface OptionsNavigabilityResult {
+  readonly navigable: boolean;
+  readonly reason?: OptionsNavigabilityReason;
+}
+
+/** Trailing ellipsis (`…` or `...`), optionally followed by closing delimiters or a shortcut hint like `(p)`. */
+const TRAILING_ELLIPSIS_RE = /(?:…|\.{3,})(?:\s*["'`)\]]|\s*\([^)]+\))*\s*$/;
+
+/** True when `options` is non-empty and carries strictly contiguous 1-based indices `1..N`. */
+export function hasContiguousIndices(options: readonly ApprovalOptionDescriptor[]): boolean {
+  if (options.length === 0) return false;
+  for (let i = 0; i < options.length; i++) {
+    if (options[i]!.index !== i + 1) return false;
+  }
+  return true;
+}
+
+/**
+ * True when an individual TUI option label shows evidence of truncation or cut-off:
+ * trailing ellipsis (`…` / `...`), unclosed backticks/quotes, or unbalanced parentheses/brackets.
+ * Ignores word-internal apostrophes (e.g. `don't`).
+ */
+export function isOptionLabelTruncated(label: string): boolean {
+  const text = label.trim();
+  if (!text) return true;
+  if (TRAILING_ELLIPSIS_RE.test(text)) return true;
+
+  let backticks = 0;
+  let doubleQuotes = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "`") backticks += 1;
+    else if (ch === "\"") doubleQuotes += 1;
+    else if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth < 0) return true;
+    } else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") {
+      bracketDepth -= 1;
+      if (bracketDepth < 0) return true;
+    }
+  }
+  if (backticks % 2 !== 0 || doubleQuotes % 2 !== 0 || parenDepth !== 0 || bracketDepth !== 0) {
+    return true;
+  }
+
+  // Count paired single quotes while ignoring word-internal apostrophes (`don't`, `it's`, `user's`).
+  let singleQuotes = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "'") continue;
+    const prev = i > 0 ? text[i - 1]! : "";
+    const next = i + 1 < text.length ? text[i + 1]! : "";
+    if (/[\p{L}\p{N}]/u.test(prev) && /[\p{L}\p{N}]/u.test(next)) continue;
+    singleQuotes += 1;
+  }
+  return singleQuotes % 2 !== 0;
+}
+
+/**
+ * Structural navigability check for parsed TUI approval options:
+ * requires a unique cursor, strictly contiguous indices `1..N`, no unrecognised (`scope: null`)
+ * sibling lines in unnumbered menus (guards wrapped continuation shifts), and no bottom-edge cut-off.
+ */
+export function isDialogOptionsNavigable(parsed: {
+  readonly options: readonly ApprovalOptionDescriptor[];
+  readonly highlightedOption: ApprovalOptionDescriptor | null;
+  readonly ambiguousCursor?: boolean;
+  readonly numbered?: boolean;
+  readonly bottomCutOff?: boolean;
+}): OptionsNavigabilityResult {
+  if (parsed.options.length === 0) return { navigable: false, reason: "no_options" };
+  if (parsed.ambiguousCursor) return { navigable: false, reason: "ambiguous_cursor" };
+  if (!parsed.highlightedOption) return { navigable: false, reason: "no_cursor" };
+  if (!hasContiguousIndices(parsed.options)) return { navigable: false, reason: "non_contiguous_indices" };
+  if (!parsed.numbered && parsed.options.some((opt) => opt.scope === null)) {
+    return { navigable: false, reason: "unnumbered_unrecognized_option" };
+  }
+  if (parsed.bottomCutOff) return { navigable: false, reason: "bottom_cutoff" };
+  return { navigable: true };
 }
 
 export interface ParseHarnessOptionsContext {
@@ -98,6 +198,7 @@ interface ScannedRegion {
   entries: Array<{ line: string; afterBlank: boolean }>;
   totalCursorCount: number;
   ambiguousCursor: boolean;
+  hasClosingBorder: boolean;
 }
 
 interface Classified {
@@ -209,6 +310,7 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
     entries,
     totalCursorCount,
     ambiguousCursor: totalCursorCount > 1,
+    hasClosingBorder: boundaryIdx >= 0,
   };
 }
 
@@ -235,10 +337,11 @@ interface RawOption {
 function collectNumberedOptions(
   entries: ReadonlyArray<{ line: string; afterBlank: boolean }>,
   numberedRe: RegExp,
-): { raw: RawOption[]; lastNumberedIdx: number } {
+): { raw: RawOption[]; lastNumberedIdx: number; lastOptionEntryIdx: number } {
   let out: RawOption[] = [];
   let open: RawOption | null = null;
   let lastNumberedIdx = -1;
+  let lastOptionEntryIdx = -1;
   for (let i = 0; i < entries.length; i++) {
     const { line, afterBlank } = entries[i]!;
     const trimmed = line.trim();
@@ -259,6 +362,7 @@ function collectNumberedOptions(
         open = { index, label, hasCursor: Boolean(match[1]), numbered: true };
         out.push(open);
         lastNumberedIdx = i;
+        lastOptionEntryIdx = i;
       } else {
         open = null;
       }
@@ -266,11 +370,12 @@ function collectNumberedOptions(
     }
     if (open && !afterBlank && !ANY_CURSOR_MARKER_RE.test(line)) {
       open.label = `${open.label} ${trimmed}`;
+      lastOptionEntryIdx = i;
       continue;
     }
     open = null;
   }
-  return { raw: out, lastNumberedIdx };
+  return { raw: out, lastNumberedIdx, lastOptionEntryIdx };
 }
 
 interface DescriptorOptions {
@@ -289,17 +394,23 @@ function buildDescriptors(
   const classified = raw.map((item) => classify(item.label));
   const highlightedIdx = ambiguousCursor ? -1 : raw.findIndex((item) => item.hasCursor);
 
-  // Unnumbered menus cannot tell a wrapped label from the next sibling option. If the line right below the
-  // highlighted option is unrecognised it may be the rest of that label (e.g. "for the rest of this session"),
-  // so the highlighted option's scope is unknown: fail closed.
-  if (highlightedIdx >= 0 && !raw[highlightedIdx]!.numbered) {
-    const next = classified[highlightedIdx + 1];
-    if (next && next.scope === null) classified[highlightedIdx] = UNRECOGNIZED;
+  // Unnumbered menus cannot tell a wrapped label from the next sibling option. If the line right below an
+  // option is unrecognised it may be the rest of that label (e.g. "for the rest of this session" or "in this
+  // project"), so any highlighted, once, session, or workspace-trust option above it fails closed.
+  for (let i = 0; i < raw.length - 1; i++) {
+    if (raw[i]!.numbered) continue;
+    const next = classified[i + 1];
+    if (!next || next.scope !== null) continue;
+    const cur = classified[i]!;
+    if (i === highlightedIdx || cur.scope === "once" || cur.scope === "session" || cur.workspaceTrust) {
+      classified[i] = UNRECOGNIZED;
+    }
   }
 
   return raw.map((item, i) => {
     const { scope, workspaceTrust } = classified[i]!;
     const highlighted = i === highlightedIdx;
+    const truncated = isOptionLabelTruncated(item.label);
     let keySequence: readonly string[] | null;
     if (scope === null) {
       keySequence = null;
@@ -322,6 +433,7 @@ function buildDescriptors(
       highlighted,
       readOnly: isReadOnly(classified[i]!),
       ...(workspaceTrust ? { workspaceTrust: true } : {}),
+      ...(truncated ? { truncated: true } : {}),
     };
   });
 }
@@ -330,7 +442,7 @@ function collectUnnumberedSiblingCandidates(
   entries: ReadonlyArray<{ line: string; afterBlank: boolean }>,
   cursorRe: RegExp,
   classify: Classifier,
-): RawOption[] {
+): { raw: RawOption[]; lastOptionEntryIdx: number } {
   const toRaw = (items: Array<{ label: string; hasCursor: boolean }>): RawOption[] =>
     items.map((item, i) => ({ index: i + 1, label: item.label, hasCursor: item.hasCursor, numbered: false }));
 
@@ -350,6 +462,7 @@ function collectUnnumberedSiblingCandidates(
     }
 
     const fromCursor: Array<{ label: string; hasCursor: boolean }> = [];
+    let lastOptionEntryIdx = -1;
     for (let i = firstCursorIdx; i < entries.length; i++) {
       const { line, afterBlank } = entries[i]!;
       const trimmed = line.trim();
@@ -357,21 +470,27 @@ function collectUnnumberedSiblingCandidates(
       const cursorMatch = line.match(cursorRe);
       if (cursorMatch) {
         const label = cursorMatch[2]!.trim();
-        if (label) fromCursor.push({ label, hasCursor: true });
+        if (label) {
+          fromCursor.push({ label, hasCursor: true });
+          lastOptionEntryIdx = i;
+        }
         continue;
       }
       if (ANY_CURSOR_MARKER_RE.test(line)) continue;
       const scope = classify(trimmed).scope;
       if (afterBlank && scope === null) break;
       fromCursor.push({ label: trimmed, hasCursor: false });
+      lastOptionEntryIdx = i;
     }
 
-    return toRaw([...before, ...fromCursor]);
+    return { raw: toRaw([...before, ...fromCursor]), lastOptionEntryIdx };
   }
 
   // No cursor visible: only treat lines as an unnumbered option menu when at least 2 known options appear.
   const knownCandidates: Array<{ label: string; hasCursor: boolean }> = [];
-  for (const { line } of entries) {
+  let lastOptionEntryIdx = -1;
+  for (let i = 0; i < entries.length; i++) {
+    const { line } = entries[i]!;
     const trimmed = line.trim();
     if (!trimmed || FOOTER_OR_STATUS_LINE_RE.test(trimmed) || SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
       if (knownCandidates.length > 0) break;
@@ -380,11 +499,31 @@ function collectUnnumberedSiblingCandidates(
     if (ANY_CURSOR_MARKER_RE.test(line)) continue;
     if (classify(trimmed).scope !== null) {
       knownCandidates.push({ label: trimmed, hasCursor: false });
+      lastOptionEntryIdx = i;
     } else if (knownCandidates.length > 0) {
       break;
     }
   }
-  return knownCandidates.length >= 2 ? toRaw(knownCandidates) : [];
+  return knownCandidates.length >= 2
+    ? { raw: toRaw(knownCandidates), lastOptionEntryIdx }
+    : { raw: [], lastOptionEntryIdx: -1 };
+}
+
+function detectBottomEdgeOptionCutOff(
+  entries: ReadonlyArray<{ line: string; afterBlank: boolean }>,
+  lastOptionEntryIdx: number,
+  hasClosingBorder: boolean,
+  options: readonly ApprovalOptionDescriptor[],
+): boolean {
+  if (options.length === 0 || lastOptionEntryIdx < 0 || hasClosingBorder) return false;
+  for (let i = lastOptionEntryIdx + 1; i < entries.length; i++) {
+    const trimmed = entries[i]!.line.trim();
+    if (FOOTER_OR_STATUS_LINE_RE.test(trimmed) || SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
+      return false;
+    }
+  }
+  if (lastOptionEntryIdx !== entries.length - 1) return false;
+  return options[options.length - 1]!.scope !== "deny";
 }
 
 function shouldFallbackToUnnumbered(
@@ -400,13 +539,51 @@ function shouldFallbackToUnnumbered(
   return entries.some(({ line }, idx) => idx > lastNumberedIdx && cursorRe.test(line));
 }
 
+function collectMenuOptions(
+  entries: ReadonlyArray<{ line: string; afterBlank: boolean }>,
+  numberedRe: RegExp,
+  classify: Classifier,
+  unnumbered?: { readonly cursorRe: RegExp; readonly requireCursor?: boolean },
+): { raw: RawOption[]; lastOptionEntryIdx: number; numbered: boolean } {
+  const res = collectNumberedOptions(entries, numberedRe);
+  if (
+    unnumbered &&
+    shouldFallbackToUnnumbered(res.raw, res.lastNumberedIdx, entries, unnumbered.cursorRe) &&
+    (!unnumbered.requireCursor || entries.some(({ line }) => unnumbered.cursorRe.test(line)))
+  ) {
+    const fb = collectUnnumberedSiblingCandidates(entries, unnumbered.cursorRe, classify);
+    return { raw: fb.raw, lastOptionEntryIdx: fb.lastOptionEntryIdx, numbered: false };
+  }
+  return { raw: res.raw, lastOptionEntryIdx: res.lastOptionEntryIdx, numbered: res.raw.length > 0 };
+}
+
+function finishMenu(
+  harness: ApprovalHarnessId,
+  region: ScannedRegion,
+  menu: { readonly raw: RawOption[]; readonly lastOptionEntryIdx: number; readonly numbered: boolean },
+  classify: Classifier,
+  descriptorOptions: DescriptorOptions,
+): ParsedHarnessOptions {
+  const options = buildDescriptors(menu.raw, classify, region.ambiguousCursor, descriptorOptions);
+  const bottomCutOff = detectBottomEdgeOptionCutOff(region.entries, menu.lastOptionEntryIdx, region.hasClosingBorder, options);
+  return finish(harness, options, region.ambiguousCursor, { numbered: menu.numbered, bottomCutOff });
+}
+
 function finish(
   harness: ApprovalHarnessId,
   options: ApprovalOptionDescriptor[],
   ambiguousCursor: boolean,
+  meta?: { readonly numbered: boolean; readonly bottomCutOff: boolean },
 ): ParsedHarnessOptions {
   const highlightedOption = ambiguousCursor ? null : (options.find((opt) => opt.highlighted) ?? null);
-  return { harness, options, highlightedOption, ambiguousCursor };
+  return {
+    harness,
+    options,
+    highlightedOption,
+    ambiguousCursor,
+    ...(meta ? { numbered: meta.numbered } : {}),
+    ...(meta?.bottomCutOff ? { bottomCutOff: true } : {}),
+  };
 }
 
 /** Strict, case-insensitive mapping from harness display label or id to a supported parser id. */
@@ -435,20 +612,14 @@ export function parseClaudeApprovalOptions(
   lines: readonly string[],
   opts?: ParseHarnessOptionsContext,
 ): ParsedHarnessOptions {
-  const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
+  const region = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(CLAUDE_VOCABULARY, opts);
-
-  const numbered = collectNumberedOptions(entries, CLAUDE_NUMBERED_OPTION_RE);
-  let raw = numbered.raw;
   // Fallback for unnumbered Claude menus ONLY when Claude's strict `❯` cursor is explicitly present.
-  if (
-    shouldFallbackToUnnumbered(raw, numbered.lastNumberedIdx, entries, CLAUDE_CURSOR_RE) &&
-    entries.some(({ line }) => CLAUDE_CURSOR_RE.test(line))
-  ) {
-    raw = collectUnnumberedSiblingCandidates(entries, CLAUDE_CURSOR_RE, classify);
-  }
-  const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "digit", arrows: true });
-  return finish("claude", options, ambiguousCursor);
+  const menu = collectMenuOptions(region.entries, CLAUDE_NUMBERED_OPTION_RE, classify, {
+    cursorRe: CLAUDE_CURSOR_RE,
+    requireCursor: true,
+  });
+  return finishMenu("claude", region, menu, classify, { numberedDeny: "digit", arrows: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -466,11 +637,10 @@ export function parseCodexApprovalOptions(
   lines: readonly string[],
   opts?: ParseHarnessOptionsContext,
 ): ParsedHarnessOptions {
-  const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
+  const region = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(CODEX_VOCABULARY, opts);
-  const { raw } = collectNumberedOptions(entries, CODEX_NUMBERED_OPTION_RE);
-  const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "esc", arrows: false });
-  return finish("codex", options, ambiguousCursor);
+  const menu = collectMenuOptions(region.entries, CODEX_NUMBERED_OPTION_RE, classify);
+  return finishMenu("codex", region, menu, classify, { numberedDeny: "esc", arrows: false });
 }
 
 // ---------------------------------------------------------------------------
@@ -489,15 +659,10 @@ export function parseAgyApprovalOptions(
   lines: readonly string[],
   opts?: ParseHarnessOptionsContext,
 ): ParsedHarnessOptions {
-  const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
+  const region = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(AGY_VOCABULARY, opts);
-  const numbered = collectNumberedOptions(entries, AGY_NUMBERED_OPTION_RE);
-  let raw = numbered.raw;
-  if (shouldFallbackToUnnumbered(raw, numbered.lastNumberedIdx, entries, AGY_CURSOR_RE)) {
-    raw = collectUnnumberedSiblingCandidates(entries, AGY_CURSOR_RE, classify);
-  }
-  const options = buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "esc", arrows: true });
-  return finish("agy", options, ambiguousCursor);
+  const menu = collectMenuOptions(region.entries, AGY_NUMBERED_OPTION_RE, classify, { cursorRe: AGY_CURSOR_RE });
+  return finishMenu("agy", region, menu, classify, { numberedDeny: "esc", arrows: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -517,28 +682,23 @@ export function parsePiApprovalOptions(
   lines: readonly string[],
   opts?: ParseHarnessOptionsContext,
 ): ParsedHarnessOptions {
-  const { entries, ambiguousCursor } = scanRegion(lines, opts?.extraCursorCount);
+  const region = scanRegion(lines, opts?.extraCursorCount);
   const classify = classifierFor(PI_VOCABULARY, opts);
-
-  const numbered = collectNumberedOptions(entries, PI_NUMBERED_OPTION_RE);
-  let raw = numbered.raw;
-  if (shouldFallbackToUnnumbered(raw, numbered.lastNumberedIdx, entries, PI_CURSOR_RE)) {
-    raw = collectUnnumberedSiblingCandidates(entries, PI_CURSOR_RE, classify);
-  }
-  if (raw.length > 0) {
-    return finish("pi", buildDescriptors(raw, classify, ambiguousCursor, { numberedDeny: "esc", arrows: true }), ambiguousCursor);
+  const menu = collectMenuOptions(region.entries, PI_NUMBERED_OPTION_RE, classify, { cursorRe: PI_CURSOR_RE });
+  if (menu.raw.length > 0) {
+    return finishMenu("pi", region, menu, classify, { numberedDeny: "esc", arrows: true });
   }
 
   const hasInlineYn =
     (opts?.questionLine !== undefined && PI_YN_PROMPT_RE.test(opts.questionLine)) ||
-    entries.some(({ line }) => PI_YN_PROMPT_RE.test(line));
+    region.entries.some(({ line }) => PI_YN_PROMPT_RE.test(line));
   const options: ApprovalOptionDescriptor[] = hasInlineYn
     ? [
         { index: 1, scope: "once", label: "Yes", keySequence: ["y", "enter"], highlighted: false, readOnly: false },
         { index: 2, scope: "deny", label: "No", keySequence: ["n", "enter"], highlighted: false, readOnly: false },
       ]
     : [];
-  return finish("pi", options, ambiguousCursor);
+  return finish("pi", options, region.ambiguousCursor, { numbered: false, bottomCutOff: false });
 }
 
 // ---------------------------------------------------------------------------

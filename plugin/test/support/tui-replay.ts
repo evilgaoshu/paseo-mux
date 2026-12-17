@@ -11,6 +11,7 @@ import {
   type AgentStatus,
 } from "../../server/backend/protocol.js";
 import type { ApprovalHarnessId } from "../../server/harness/approval-options.js";
+import { processInstanceId } from "../../server/harness/process-identity.js";
 import { createTuiApprovalSupport } from "../../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, Decision, PaneObservation } from "../../server/harness/types.js";
 import type { TmuxClient } from "../../server/tmux/client.js";
@@ -202,6 +203,8 @@ export interface DeterministicReplayOptions {
   paneId?: string;
   /** Explicit initial status override; defaults to step[0].status or `detectTmuxScreenStatus`. */
   initialStatus?: AgentStatus;
+  /** Optional injectable local OS process identity reader override for tests. */
+  readProcessInstanceId?: (pid: number) => Promise<string>;
   /** Optional callback invoked right before each `pane.read` reply (e.g. for TOCTOU mutation tests). */
   onRead?: (readCount: number, api: { setScreen: (screen: string) => void; setStatus: (status: AgentStatus) => void }) => void;
   /** Optional callback invoked right before each `pane.guarded_send_keys` hash check (simulates live redraws/TOCTOU between read and write). */
@@ -421,11 +424,13 @@ export function createDeterministicTuiReplayDriver(script: ReplayScript, opts: D
     ref: { kind: "id", value: "s-replay" },
     instanceId: `${livePid}@1`,
   };
+  let liveInstanceId = target.instanceId;
 
   const support = createTuiApprovalSupport({
     label,
     harness: script.agent,
     sleep,
+    readProcessInstanceId: opts.readProcessInstanceId ?? (async () => liveInstanceId),
   });
 
   const ctx = (): ApprovalContext => ({ pane, status: currentStatus });
@@ -477,6 +482,9 @@ export function createDeterministicTuiReplayDriver(script: ReplayScript, opts: D
     },
     setPid(pid: number) {
       livePid = pid;
+    },
+    setInstanceId(instanceId: string) {
+      liveInstanceId = instanceId;
     },
   };
 }
@@ -578,7 +586,7 @@ export async function launchTmuxReplayPane(
     const target: ConfigTarget = {
       pid: fgPid,
       ref: { kind: "id", value: `replay:${paneId}` },
-      instanceId: `${fgPid}@replay`,
+      instanceId: await processInstanceId(fgPid, { fresh: true }),
     };
 
     return {

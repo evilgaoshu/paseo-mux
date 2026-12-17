@@ -947,7 +947,11 @@ describe("Area 6 observability: approvals & hook decision lifecycle (#304)", () 
       screenOnSnap: string,
       resolveHandler: (method: string, params: unknown) => Promise<unknown>,
     ) => {
-      const support = createTuiApprovalSupport({ label: "Claude Code", harness: "claude" });
+      const support = createTuiApprovalSupport({
+        label: "Claude Code",
+        harness: "claude",
+        readProcessInstanceId: async () => INSTANCE_ID,
+      });
       const snapCtx = makeScreenCtx(paneId, async (method) => {
         if (method === "pane.read") return { type: "pane_read", read: { pane_id: paneId, text: screenOnSnap } };
         return {};

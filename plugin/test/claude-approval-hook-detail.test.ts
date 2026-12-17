@@ -205,6 +205,7 @@ function makeApprovalHarness(opts: {
     ...(opts.hookDetailSource ? { hookDetailSource: opts.hookDetailSource } : {}),
     ...(opts.hookWaitDelaysMs ? { hookWaitDelaysMs: opts.hookWaitDelaysMs } : {}),
     ...(opts.sleep ? { sleep: opts.sleep } : {}),
+    readProcessInstanceId: async (livePid) => `local:${livePid}`,
   });
 
   return {
@@ -1029,6 +1030,7 @@ describe("privacy & overview isolation: hook command content NEVER leaks to over
         harness: "claude",
         hookDetailSource: hookSource,
         hookWaitDelaysMs: [],
+        readProcessInstanceId: async () => "fake-instance",
       });
       const transcript = new FakeTranscript();
       transcript.set([{ id: "u1", kind: "user", text: "run script" }]);

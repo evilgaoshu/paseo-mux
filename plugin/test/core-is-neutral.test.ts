@@ -27,6 +27,7 @@ const HARNESS_CORE_FILES = [
   "tui-approval-detail.ts",
   "tui-approval-dialog.ts",
   "tui-approval-hook.ts",
+  "tui-approval-nav.ts",
   "tui-approval-resolve.ts",
 ] as const;
 

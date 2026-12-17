@@ -102,6 +102,7 @@ import type { BackendCapabilities, BackendRequestFn } from "../backend/pane-back
 import type { OpenSessions } from "../bound-sessions.js";
 import type { HookDecisionBroker } from "../hook-decision-broker.js";
 import type { HookDecisionConnection, HookWireRequest } from "../hook-decision-protocol.js";
+import type { ProcessIdentityReadOptions } from "./process-identity.js";
 
 /**
  * Per-session pinned view of one backend pane. Never another daemon's: `request` is the connection the session
@@ -253,6 +254,14 @@ export interface ConfigTarget { pid: number; ref: AgentSessionRef; instanceId: s
 
 export type ApprovalAllowScope = "once" | "trust" | "none";
 
+export type ApprovalOptionTargetScope = "once" | "session" | "persistent";
+export interface ApprovalOptionTarget {
+  readonly index: number;
+  readonly label: string;
+  readonly scope: ApprovalOptionTargetScope;
+  readonly workspaceTrust?: boolean;
+}
+
 /** P3.6 approvals and questions (contract frozen 2026-10-14). Ids are opaque, harness-issued and never reused. */
 export interface PendingApproval {
   id: string;
@@ -277,6 +286,10 @@ export interface PendingApproval {
   approvalMode?: string;
   /** Structured TUI options observed for this approval, when available. */
   options?: readonly ApprovalOptionDescriptor[];
+  /** Cursor-stripped deterministic hash of `options`, when structured options were parsed. */
+  optionsKey?: string;
+  /** True when the observed TUI options passed structural navigability checks (contiguous indices, no ambiguous wrap or bottom cut-off). */
+  optionsNavigable?: boolean;
   /** What the Allow button on this card may confirm (`"none"` = Deny-only; absent = non-TUI approval). */
   allowScope?: ApprovalAllowScope;
   /** True when the dialog or command shown on this card is cut off on screen or truncated to fit the card (Allow must be refused). */
@@ -335,7 +348,7 @@ export interface ApprovalSnapshot {
   lost: boolean;
 }
 export type Decision =
-  | { type: "allow" }
+  | { type: "allow"; readonly actionId?: string; readonly option?: ApprovalOptionTarget }
   | { type: "deny"; feedback?: string }
   | { type: "answer"; answers: QuestionAnswer[] }
   | { type: "chat" };
@@ -378,6 +391,10 @@ export interface ApprovalContext {
   status: AgentStatus;
   /** Optional daemon host paths/env for local auxiliary readers (defaults to process host when omitted). */
   host?: HarnessHostContext;
+  /** Optional backend capabilities for the bound pane (used to gate remote process identity queries). */
+  capabilities?: BackendCapabilities;
+  /** Optional injectable local OS process identity reader (defaults to `processInstanceId`). */
+  readProcessInstanceId?: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
 }
 /** P3.5B: a sibling native session forked off ours by another process. */
 export interface NativeFork { path: string; sessionId: string; }

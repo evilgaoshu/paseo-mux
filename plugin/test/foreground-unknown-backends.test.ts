@@ -752,7 +752,11 @@ describe("shared write guards on foreground_unknown (#271)", () => {
   });
 
   it("tui-approvals rejects Allow with code: 'unavailable' without dropping active approval card, and succeeds once foreground recovers", async () => {
-    const support = createTuiApprovalSupport({ label: "Claude Code", harness: "claude" });
+    const support = createTuiApprovalSupport({
+      label: "Claude Code",
+      harness: "claude",
+      readProcessInstanceId: async () => "2000@t0",
+    });
     let fgUnknown = true;
     const sentKeys: string[][] = [];
 

@@ -3,13 +3,13 @@ import { liveForegroundPids } from "../backend/hook-store.js";
 import {
   AgentInfoSchema,
   GuardedSendKeysResultSchema,
-  PaneProcessInfoResultSchema,
   PaneReadResultSchema,
   type GuardedSendKeysResult,
 } from "../backend/protocol.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { observability } from "../observability.js";
 import type { ApprovalHarnessId } from "./approval-options.js";
+import type { ProcessIdentityReadOptions } from "./process-identity.js";
 import {
   computeAllowScope,
   findNavigableWorkspaceTrustTarget,
@@ -24,10 +24,17 @@ import {
   type HookApprovalDetailLookupResult,
   type TuiApprovalHookDetailSource,
 } from "./tui-approval-hook.js";
+import {
+  navigateAndConfirmOption,
+  verifyLiveApprovalProcessIdentity,
+  type GuardedKeyWriteAttempt,
+  type LiveBlockedCheckResult,
+} from "./tui-approval-nav.js";
 import type {
   ApprovalAllowScope,
   ApprovalContext,
   ApprovalOptionScope,
+  ApprovalOptionTarget,
   ConfigTarget,
   Decision,
   DecisionRecord,
@@ -36,8 +43,6 @@ import type {
 } from "./types.js";
 
 const MAX_RETAINED_OUTCOMES = 32;
-/** Poll intervals while verifying that arrow navigation moved the cursor to the workspace-trust option. */
-const WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS = [80, 120, 200, 300] as const;
 const approvalsLog = createLogger("approvals");
 
 export interface ActiveHookDetail {
@@ -48,6 +53,8 @@ export interface ActiveHookDetail {
 export interface ActiveTuiApproval {
   /** Identity of the dialog the card describes (`null` while only an unrecognised frame was seen). */
   key: string | null;
+  /** Cursor-stripped hash of the parsed options when the card was issued (`null` when unparsed). */
+  optionsKey: string | null;
   /** True when the dialog shown on this card was cut off on screen or truncated to fit the card. */
   truncated: boolean;
   truncationReason?: DialogTruncationReason;
@@ -73,6 +80,8 @@ export interface TuiApprovalResolveConfig {
   readonly denyKeys: readonly string[];
   readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly hookDetailSource?: TuiApprovalHookDetailSource;
+  readonly readProcessInstanceId?: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
+  readonly navSettleDelaysMs?: readonly number[];
 }
 
 function parseAgentInfo(raw: unknown) {
@@ -100,6 +109,7 @@ export async function resolveTuiApproval(
 ): Promise<ResolveResult> {
   const adapterId = config.harness ?? "unknown";
   const resolvedPaneId = () => ctx.pane.paneId() ?? ctx.pane.terminalId;
+  const readProcessInstanceId = ctx.readProcessInstanceId ?? config.readProcessInstanceId;
   const reject = (
     code: string,
     message: string,
@@ -132,6 +142,19 @@ export async function resolveTuiApproval(
       ...(extra.superseded ? { superseded: true } : {}),
     };
   };
+  const uncertain = (reason: string, message: string, errorCode?: string): ResolveResult => {
+    observability.recordApprovalScreenRefusal("uncertain");
+    approvalsLog.warn("screen_resolve_uncertain", {
+      paneId: resolvedPaneId(),
+      adapter: adapterId,
+      channel: "screen",
+      requestId: id,
+      action: decision.type,
+      reason,
+      ...(errorCode ? { errorCode } : {}),
+    });
+    return { type: "uncertain", message };
+  };
   const isStillActive = () => state.active?.pending.id === id;
   const clearIfActive = () => {
     if (state.active?.pending.id === id) state.active = null;
@@ -155,47 +178,52 @@ export async function resolveTuiApproval(
     return reject("unavailable", "The terminal pane is no longer available.", { reason: "no_pane_id" });
   }
 
+  const verifyLiveBlocked = async (): Promise<LiveBlockedCheckResult> => {
+    let liveAgent;
+    try {
+      liveAgent = parseAgentInfo(await ctx.pane.request("agent.get", { target: paneId }, { signal }));
+    } catch (error) {
+      return {
+        ok: false,
+        code: "unavailable",
+        reason: "agent_get_failed",
+        message: `Could not verify live terminal status before sending key: ${error instanceof Error ? error.message : String(error)}`,
+        errorCode: extractErrorCode(error),
+      };
+    }
+    if (!liveAgent) {
+      return { ok: false, code: "unavailable", reason: "agent_get_invalid", message: "Could not verify live agent status before sending key." };
+    }
+    if (liveAgent.agent_status !== "blocked") {
+      return { ok: false, code: "already_resolved", reason: "not_blocked", message: "The agent is no longer waiting for approval." };
+    }
+    return { ok: true };
+  };
+
   // Live pre-write safety check #1: confirm the agent is STILL blocked before sending any key.
-  let liveAgent;
-  try {
-    liveAgent = parseAgentInfo(await ctx.pane.request("agent.get", { target: paneId }, { signal }));
-  } catch (error) {
-    return reject(
-      "unavailable",
-      `Could not verify live terminal status before sending key: ${error instanceof Error ? error.message : String(error)}`,
-      { reason: "agent_get_failed", errorCode: extractErrorCode(error) },
-    );
-  }
+  const blockedCheck = await verifyLiveBlocked();
   if (!isStillActive()) return notPending();
-  if (!liveAgent) {
-    return reject("unavailable", "Could not verify live agent status before sending key.", { reason: "agent_get_invalid" });
-  }
-  if (liveAgent.agent_status !== "blocked") {
-    clearIfActive();
-    return reject("already_resolved", "The agent is no longer waiting for approval.", { reason: "not_blocked" });
+  if (!blockedCheck.ok) {
+    if (blockedCheck.code === "already_resolved") clearIfActive();
+    return reject(blockedCheck.code, blockedCheck.message, { reason: blockedCheck.reason, errorCode: blockedCheck.errorCode });
   }
 
-  // Live pre-write safety check #2: confirm the foreground process group PID still matches `target.pid`.
-  let procInfo;
-  try {
-    procInfo = PaneProcessInfoResultSchema.parse(
-      await ctx.pane.request("pane.process_info", { pane_id: paneId }, { signal }),
-    ).process_info;
-  } catch (error) {
-    return reject(
-      "unavailable",
-      `Could not verify terminal process identity: ${error instanceof Error ? error.message : String(error)}`,
-      { reason: "process_info_failed", errorCode: extractErrorCode(error) },
-    );
-  }
+  // Live pre-write safety check #2: confirm live foreground PID and process instance identity.
+  const identityCheck = await verifyLiveApprovalProcessIdentity({
+    paneId,
+    terminalId: ctx.pane.terminalId,
+    target,
+    request: ctx.pane.request,
+    capabilities: ctx.capabilities,
+    signal,
+    readProcessInstanceId,
+  });
   if (!isStillActive()) return notPending();
-  if (procInfo.foreground_unknown) {
-    return reject("unavailable", "Could not verify terminal process identity.", { reason: "foreground_unknown" });
+  if (!identityCheck.ok) {
+    if (identityCheck.code === "identity_mismatch") clearIfActive();
+    return reject(identityCheck.code, identityCheck.message, { reason: identityCheck.reason, errorCode: identityCheck.errorCode });
   }
-  if (procInfo.foreground_process_group_id !== target.pid) {
-    clearIfActive();
-    return reject("identity_mismatch", "The foreground process in the terminal changed.", { reason: "pid_mismatch" });
-  }
+  const procInfo = identityCheck.procInfo;
 
   // Live pre-write safety check #3: the dialog on screen must be the one the card showed.
   let liveScreenText: string;
@@ -286,8 +314,17 @@ export async function resolveTuiApproval(
   const sendGuardedKeys = async (
     keysToSend: readonly string[],
     screenSnapshot: string,
-  ): Promise<{ ok: true; result: Extract<GuardedSendKeysResult, { type: "ok" }> } | { ok: false; response: ResolveResult }> => {
-    if (!isStillActive()) return { ok: false, response: notPending() };
+    postWrite = false,
+  ): Promise<GuardedKeyWriteAttempt> => {
+    if (!isStillActive()) {
+      return postWrite
+        ? {
+            ok: false,
+            uncertain: true,
+            response: uncertain("nav_superseded", "This approval request changed after navigation started; check the terminal."),
+          }
+        : { ok: false, uncertain: false, response: notPending() };
+    }
     const expectedScreenHash = hashGuardedScreen(screenSnapshot, "approval_dialog");
     let writeResult: GuardedSendKeysResult;
     try {
@@ -305,117 +342,124 @@ export async function resolveTuiApproval(
       );
       const parsed = GuardedSendKeysResultSchema.safeParse(raw);
       if (!parsed.success) {
-        observability.recordApprovalScreenRefusal("uncertain");
-        approvalsLog.warn("screen_resolve_uncertain", {
-          paneId,
-          adapter: adapterId,
-          channel: "screen",
-          requestId: id,
-          action: decision.type,
-          reason: "malformed_guarded_reply",
-        });
-        return {
-          ok: false,
-          response: {
-            type: "uncertain",
-            message: "Unexpected pane.guarded_send_keys reply.",
-          },
-        };
+        return { ok: false, uncertain: true, response: uncertain("malformed_guarded_reply", "Unexpected pane.guarded_send_keys reply.") };
       }
       writeResult = parsed.data;
     } catch (error) {
-      observability.recordApprovalScreenRefusal("uncertain");
-      approvalsLog.warn("screen_resolve_uncertain", {
-        paneId,
-        adapter: adapterId,
-        channel: "screen",
-        requestId: id,
-        action: decision.type,
-        reason: "guarded_send_error",
-        errorCode: extractErrorCode(error),
-      });
       return {
         ok: false,
-        response: {
-          type: "uncertain",
-          message: error instanceof Error ? error.message : String(error),
-        },
+        uncertain: true,
+        response: uncertain("guarded_send_error", error instanceof Error ? error.message : String(error), extractErrorCode(error)),
       };
     }
     if (writeResult.type === "rejected") {
-      if (writeResult.code === "screen_changed") {
+      if (writeResult.code === "screen_changed" || writeResult.code === "process_changed") {
         clearIfActive();
+      }
+      if (postWrite) {
         return {
           ok: false,
-          response: reject(
-            "dialog_changed",
-            "The terminal screen changed before the key could be sent; review the new card or decide in the terminal.",
-            { guardedCode: "screen_changed", mode: writeResult.mode },
+          uncertain: true,
+          response: uncertain(
+            `nav_write_${writeResult.code}`,
+            writeResult.code === "process_changed"
+              ? "The foreground process in the terminal changed after navigation started; check the terminal."
+              : "The terminal changed before the next key could be sent; check the terminal.",
           ),
         };
       }
-      if (writeResult.code === "process_changed") {
-        clearIfActive();
+      if (writeResult.code === "screen_changed") {
         return {
           ok: false,
-          response: reject(
-            "identity_mismatch",
-            writeResult.message || "The foreground process in the terminal changed.",
-            { guardedCode: "process_changed", mode: writeResult.mode },
-          ),
+          uncertain: false,
+          response: reject("dialog_changed", "The terminal screen changed before the key could be sent; review the new card or decide in the terminal.", {
+            guardedCode: "screen_changed",
+            mode: writeResult.mode,
+          }),
+        };
+      }
+      if (writeResult.code === "process_changed") {
+        return {
+          ok: false,
+          uncertain: false,
+          response: reject("identity_mismatch", writeResult.message || "The foreground process in the terminal changed.", {
+            guardedCode: "process_changed",
+            mode: writeResult.mode,
+          }),
         };
       }
       return {
         ok: false,
-        response: reject(
-          "unavailable",
-          writeResult.message || "Could not verify the terminal before sending key.",
-          { guardedCode: "unavailable", mode: writeResult.mode },
-        ),
+        uncertain: false,
+        response: reject("unavailable", writeResult.message || "Could not verify the terminal before sending key.", {
+          guardedCode: "unavailable",
+          mode: writeResult.mode,
+        }),
       };
     }
     return { ok: true, result: writeResult };
   };
 
-  // Live pre-write safety check #4: Allow must match the scope advertised on the card (`"once"` vs `"trust"`)
-  // before sending ANY key (including arrow keys in workspace-trust navigation).
-  if (decision.type === "allow") {
+  const runVerifiedNav = (targetOption: ApprovalOptionTarget) =>
+    navigateAndConfirmOption({
+      activeKey: active.key!,
+      activeOptionsKey: active.optionsKey,
+      targetOption,
+      initialScreenText: liveScreenText,
+      initialDialog: live,
+      approveKeys: config.approveKeys,
+      paneId,
+      terminalId: ctx.pane.terminalId,
+      target,
+      request: ctx.pane.request,
+      capabilities: ctx.capabilities,
+      label: config.label,
+      harness: config.harness,
+      signal,
+      sleep: config.sleep,
+      settleDelaysMs: config.navSettleDelaysMs,
+      readProcessInstanceId,
+      readScreen: () => readVisibleScreen(ctx, paneId, signal),
+      isStillActive,
+      clearIfActive,
+      verifyLiveBlocked,
+      sendGuardedKeys,
+      onPreWriteReject: (code, message, reason) => reject(code, message, { reason }),
+      onUncertain: uncertain,
+    });
+
+  let navOptionTarget: ApprovalOptionTarget | null = decision.type === "allow" ? (decision.option ?? null) : null;
+
+  // Live pre-write safety check #4 (implicit Allow without explicit `decision.option`):
+  // Allow must match the scope advertised on the card (`"once"` vs `"trust"`) and NEVER auto-select
+  // `"session"` or non-trust `"persistent"` options.
+  if (decision.type === "allow" && navOptionTarget === null) {
     const cardScope: ApprovalAllowScope = active.pending.allowScope ?? "none";
     const liveScope = computeAllowScope(live);
 
     if (cardScope === "none") {
       if (active.key === null || liveScope !== "none") {
         clearIfActive();
-        return reject(
-          "dialog_changed",
-          "The terminal now shows a different request; review the new card or decide in the terminal.",
-          { reason: "scope_changed" },
-        );
-      }
-      return reject("unsafe_selection", "This prompt cannot be allowed from Paseo; decide in the terminal.", {
-        reason: "allow_scope_none",
-      });
-    }
-
-    if (cardScope === "once") {
-      if (liveScope === "trust") {
-        clearIfActive();
-        return reject("dialog_changed", "The terminal options changed; review the new card or decide in the terminal.", {
+        return reject("dialog_changed", "The terminal now shows a different request; review the new card or decide in the terminal.", {
           reason: "scope_changed",
         });
       }
-      const selected = live.highlightedOption;
-      if (!selected) {
-        return reject(
-          "unsafe_selection",
-          "Could not see which option is selected in the terminal; decide in the terminal.",
-          { reason: live.ambiguousCursor ? "ambiguous_cursor" : "no_selection" },
-        );
-      }
-      if (isWorkspaceTrustOption(selected)) {
+      return reject("unsafe_selection", "This prompt cannot be allowed from Paseo; decide in the terminal.", { reason: "allow_scope_none" });
+    }
+    if (live.options.length > 0 && active.optionsKey !== null && (live.optionsKey ?? null) !== active.optionsKey) {
+      clearIfActive();
+      return reject("dialog_changed", "The terminal options changed; review the new card or decide in the terminal.", { reason: "options_changed" });
+    }
+
+    const selected = live.highlightedOption;
+    if (cardScope === "once") {
+      if (liveScope === "trust" || isWorkspaceTrustOption(selected)) {
         clearIfActive();
-        return reject("dialog_changed", "The terminal options changed; review the new card or decide in the terminal.", {
-          reason: "scope_changed",
+        return reject("dialog_changed", "The terminal options changed; review the new card or decide in the terminal.", { reason: "scope_changed" });
+      }
+      if (!selected) {
+        return reject("unsafe_selection", "Could not see which option is selected in the terminal; decide in the terminal.", {
+          reason: live.ambiguousCursor ? "ambiguous_cursor" : "no_selection",
         });
       }
       if (selected.scope === "session" || selected.scope === "persistent") {
@@ -426,36 +470,21 @@ export async function resolveTuiApproval(
         );
       }
       if (!isConfirmableOnceOption(selected)) {
-        return reject(
-          "unsafe_selection",
-          `The terminal has "${selected.label.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`,
-          { reason: "not_once_option" },
-        );
+        return reject("unsafe_selection", `The terminal has "${selected.label.slice(0, 80)}" selected, not a one-time yes; decide in the terminal.`, {
+          reason: "not_once_option",
+        });
       }
     } else {
       // cardScope === "trust"
-      if (liveScope === "once") {
+      if (liveScope === "once" || isConfirmableOnceOption(selected)) {
         clearIfActive();
-        return reject("dialog_changed", "The terminal options changed; review the new card or decide in the terminal.", {
-          reason: "scope_changed",
-        });
+        return reject("dialog_changed", "The terminal options changed; review the new card or decide in the terminal.", { reason: "scope_changed" });
       }
-      const selected = live.highlightedOption;
       if (!selected) {
-        return reject(
-          "unsafe_selection",
-          "Could not see which option is selected in the terminal; decide in the terminal.",
-          { reason: live.ambiguousCursor ? "ambiguous_cursor" : "no_selection" },
-        );
-      }
-      if (isConfirmableOnceOption(selected)) {
-        clearIfActive();
-        return reject("dialog_changed", "The terminal options changed; review the new card or decide in the terminal.", {
-          reason: "scope_changed",
+        return reject("unsafe_selection", "Could not see which option is selected in the terminal; decide in the terminal.", {
+          reason: live.ambiguousCursor ? "ambiguous_cursor" : "no_selection",
         });
       }
-      // The one persistent answer mobile may confirm: "yes" on a workspace-trust dialog (an agent launched from
-      // Paseo can be stuck on it at startup). The card labels it persistent; the label must be the exact trust answer.
       const workspaceTrust = isWorkspaceTrustOption(selected);
       const navTarget = !workspaceTrust ? findNavigableWorkspaceTrustTarget(live.options, selected) : null;
       if (!workspaceTrust && !navTarget) {
@@ -466,97 +495,51 @@ export async function resolveTuiApproval(
             { reason: "grants_beyond_once" },
           );
         }
-        return reject(
-          "unsafe_selection",
-          `The terminal has "${selected.label.slice(0, 80)}" selected, not a workspace-trust option; decide in the terminal.`,
-          { reason: "not_trust_option" },
-        );
+        return reject("unsafe_selection", `The terminal has "${selected.label.slice(0, 80)}" selected, not a workspace-trust option; decide in the terminal.`, {
+          reason: "not_trust_option",
+        });
       }
       if (navTarget) {
-        // Two-step verified navigation: send only the arrow key(s) first, re-read the screen to prove the
-        // cursor actually landed on the workspace-trust option, and only then confirm with Enter.
-        // Never combine arrow + Enter in one write (e.g. Claude Code can drop early Down keys on render,
-        // which would confirm "No, exit" and terminate the session).
-        const navWrite = await sendGuardedKeys(navTarget.navKeys, liveScreenText);
-        if (!navWrite.ok) return navWrite.response;
-
-        let settled = false;
-        for (const delayMs of WORKSPACE_TRUST_NAV_SETTLE_DELAYS_MS) {
-          try {
-            await config.sleep(delayMs, signal);
-          } catch {
-            return reject("unavailable", "Approval was cancelled before confirming.", { reason: "nav_cancelled" });
-          }
-          if (signal?.aborted) {
-            return reject("unavailable", "Approval was cancelled before confirming.", { reason: "nav_cancelled" });
-          }
-          let nextScreenText: string;
-          try {
-            nextScreenText = await readVisibleScreen(ctx, paneId, signal);
-          } catch (error) {
-            return reject(
-              "unavailable",
-              `Could not verify terminal selection after moving cursor: ${error instanceof Error ? error.message : String(error)}`,
-              { reason: "nav_screen_read_failed", errorCode: extractErrorCode(error) },
-            );
-          }
-          if (!isStillActive()) return notPending();
-          const nextLive = parseDialog(nextScreenText, config.label, config.harness);
-          if (nextLive.key !== active.key || nextLive.truncated) {
-            clearIfActive();
-            return reject(
-              "dialog_changed",
-              "The terminal now shows a different request; review the new card or decide in the terminal.",
-              { reason: "nav_dialog_changed" },
-            );
-          }
-          const nextSelected = nextLive.highlightedOption;
-          if (nextSelected && isWorkspaceTrustOption(nextSelected) && nextSelected.label === navTarget.target.label) {
-            liveScreenText = nextScreenText;
-            live = nextLive;
-            settled = true;
-            break;
-          }
-          if (nextSelected && nextSelected.label !== selected.label) {
-            return reject(
-              "unsafe_selection",
-              `The terminal moved to "${nextSelected.label.slice(0, 80)}" instead of "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
-              { reason: "nav_wrong_option" },
-            );
-          }
-        }
-        if (!settled) {
-          return reject(
-            "unsafe_selection",
-            `Could not move the terminal selection to "${navTarget.target.label.slice(0, 80)}"; decide in the terminal.`,
-            { reason: "nav_not_settled" },
-          );
-        }
+        navOptionTarget = {
+          index: navTarget.target.index,
+          label: navTarget.target.label,
+          scope: "persistent",
+          workspaceTrust: true,
+        };
       }
     }
   }
 
-  const keys = decision.type === "allow" ? config.approveKeys : config.denyKeys;
-  const write = await sendGuardedKeys(keys, liveScreenText);
-  if (!write.ok) return write.response;
-  const writeResult = write.result;
-
+  let writeResult: Extract<GuardedSendKeysResult, { type: "ok" }>;
   let optionLabel: string | undefined;
   let optionScope: ApprovalOptionScope | undefined;
   let note: string | undefined;
-  if (decision.type === "allow") {
-    optionLabel = live.highlightedOption!.label;
-    optionScope = live.highlightedOption!.scope ?? "once";
+
+  if (navOptionTarget !== null) {
+    const navResult = await runVerifiedNav(navOptionTarget);
+    if (!navResult.ok) return navResult.response;
+    writeResult = navResult.result;
+    live = navResult.live;
+    optionLabel = navResult.matched.label;
+    optionScope = navResult.matched.scope ?? navOptionTarget.scope;
   } else {
-    const denyOpt =
-      live.highlightedOption?.scope === "deny"
-        ? live.highlightedOption
-        : live.options.find((opt) => opt.scope === "deny");
-    optionScope = "deny";
-    if (denyOpt) optionLabel = denyOpt.label;
-    const trimmedFeedback = decision.feedback?.trim();
-    if (trimmedFeedback) {
-      note = `Deny feedback (not sent to terminal): ${trimmedFeedback}`;
+    const keys = decision.type === "allow" ? config.approveKeys : config.denyKeys;
+    const write = await sendGuardedKeys(keys, liveScreenText);
+    if (!write.ok) return write.response;
+    writeResult = write.result;
+
+    if (decision.type === "allow") {
+      optionLabel = live.highlightedOption!.label;
+      optionScope = live.highlightedOption!.scope ?? "once";
+    } else {
+      const denyOpt =
+        live.highlightedOption?.scope === "deny"
+          ? live.highlightedOption
+          : live.options.find((opt) => opt.scope === "deny");
+      optionScope = "deny";
+      if (denyOpt) optionLabel = denyOpt.label;
+      const trimmedFeedback = decision.feedback?.trim();
+      if (trimmedFeedback) note = `Deny feedback (not sent to terminal): ${trimmedFeedback}`;
     }
   }
 
