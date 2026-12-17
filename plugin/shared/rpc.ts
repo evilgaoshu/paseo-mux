@@ -1,6 +1,7 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { hookStatusResolutionSchema, observabilityDiagnosticsSchema } from "./observability.js";
+import { TerminalOverlayStateSchema } from "./close-panel.js";
 import { USAGE_GUARD_DISABLE_RPC_NAME } from "./persisted-names.js";
 
 export * from "./observability.js";
@@ -254,6 +255,8 @@ export const overviewAgentSchema = z.object({
   tty: z.string().max(120).nullable().optional(),
   /** Local pane identity snapshot for live pre-close verification; omitted for remote panes and older daemons. */
   closeIdentity: paneCloseIdentitySchema.nullable().optional(),
+  /** Non-blocking interactive terminal panel/overlay state from an active connected session; omitted when closed or by older daemons. */
+  terminalOverlay: TerminalOverlayStateSchema.optional(),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 
@@ -859,3 +862,4 @@ export const muxRexStatusRpc = defineRpc({
 });
 
 export * from "./resync.js";
+export * from "./close-panel.js";

@@ -165,6 +165,7 @@ export default function contribute(server: PluginServerContext) {
       isAgentArchived: (agentId) => host.isArchived(agentId),
       onApprovalChange: notifyOverviewDirty,
       onSessionFreeze: notifyOverviewDirty,
+      onOverlayChange: notifyOverviewDirty,
     }));
   }
   const rpcServer: Pick<PluginServerContext, "handle"> = {

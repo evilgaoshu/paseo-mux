@@ -62,6 +62,8 @@ export const USAGE_GUARD_DISABLE_RPC_NAME = "mux.usage-guard.disable";
 export const SESSION_HOOKS_RPC_NAME = "mux.hooks";
 /** RPC name for resynchronizing a connected chat's live turn and error status (`mux.chat.resync`). */
 export const CHAT_RESYNC_RPC_NAME = "mux.chat.resync";
+/** RPC name for closing an interactive terminal panel/overlay via one guarded Esc (`mux.chat.close-panel`). */
+export const CHAT_CLOSE_PANEL_RPC_NAME = "mux.chat.close-panel";
 /** Filename prefix for backups created before updating Paseo's `config.json`. */
 export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
 /** Host-scoped settings id registered with Paseo (`settings.mux-connection.*`). Changing it orphans saved user settings. */

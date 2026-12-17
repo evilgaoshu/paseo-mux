@@ -1,8 +1,10 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  muxChatClosePanelRpc,
   muxChatReadyRpc,
   muxChatReconnectRpc,
   muxChatResyncRpc,
+  type ChatClosePanelOutput,
   type ChatResyncStatus,
   type ReconnectSkipReason,
 } from "../shared/rpc.js";
@@ -277,5 +279,32 @@ export function registerChatResyncRpc(
       reason: res.reason,
       errorCleared,
     };
+  });
+}
+
+export function registerChatClosePanelRpc(
+  server: Pick<PluginServerContext, "handle">,
+  ctx: ManagementContext,
+  options?: { isStopped?: () => boolean },
+): void {
+  const { deps } = ctx;
+  server.handle(muxChatClosePanelRpc, async ({ agentId }): Promise<ChatClosePanelOutput> => {
+    const stopped = options?.isStopped ? options.isStopped() : ctx.reconnects?.skipReason(agentId) === "stopped";
+    if (stopped) {
+      return { result: "refused", reason: "Mux plugin is stopping." };
+    }
+    const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
+    if (sessions.length === 0) {
+      return { result: "refused", reason: "This chat is not connected to a live terminal session." };
+    }
+    const activeSession = sessions.find((session) => session.state?.outcome !== "readonly");
+    if (!activeSession) {
+      return { result: "refused", reason: "This conversation is read-only." };
+    }
+    const res = await activeSession.closeTerminalOverlay();
+    if (res.result === "closed" || res.result === "still_open" || res.result === "unknown") {
+      ctx.notifyOverviewDirty();
+    }
+    return res;
   });
 }

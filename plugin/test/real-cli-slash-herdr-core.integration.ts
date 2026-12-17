@@ -14,7 +14,7 @@ import { hasAgyPanelMarker } from "../server/harness/agy/panel-markers.js";
 import { hasClaudePanelMarker } from "../server/harness/claude/panel-markers.js";
 import { hasCodexPanelMarker } from "../server/harness/codex/panel-markers.js";
 import { hasPiPanelMarker } from "../server/harness/pi/panel-markers.js";
-import { muxChatResyncRpc, muxCompanionRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { muxChatClosePanelRpc, muxChatResyncRpc, muxCompanionRpc, muxOverviewRpc } from "../shared/rpc.js";
 import {
   assertOnlyHostAgyModelChanged,
   createSlashSandbox,
@@ -783,8 +783,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
       // without forwarding `session.interrupt` to the plugin whenever `hasInFlightRun === false` (i.e. while the
       // chat is idle/error after a pre-send panel refusal). Bug B's `terminalOverlay = "open"` + `session.interrupt`
       // -> `closeTerminalOverlayOnStop` (Esc) path is verified in unit tests (`slash-command-classes.test.ts` and
-      // `pi-builtin-panel-guard.test.ts`); closing a terminal panel from Paseo while idle requires either upstream
-      // Paseo forwarding or a dedicated `mux.overlay.close` RPC/button in a follow-up PR.
+      // `pi-builtin-panel-guard.test.ts`); C11c exercises the dedicated `mux.chat.close-panel` RPC while idle.
       it.fails("C11b: Paseo Stop (cancelAgent) closes open terminal panel while idle", async () => {
         const cur = requireLive();
         try {
@@ -819,11 +818,109 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
           const sc = await sb.readScreen(cur.address).catch(() => "");
           if (spec.detectPanelMarker(sc)) {
             await sb.hc(["keys", cur.address, "esc"]).catch(() => undefined);
-            await sleep(500);
+            await waitFor(
+              `${spec.id} panel closed in C11b cleanup`,
+              async () => {
+                const s = await sb.readScreen(cur.address);
+                return !spec.detectPanelMarker(s) && spec.idleScreenRe.test(s) ? s : undefined;
+              },
+              10_000,
+              250,
+            ).catch(() => undefined);
             await sb.call(muxChatResyncRpc, { agentId: cur.agentId }).catch(() => undefined);
           }
         }
       }, 60_000);
+
+      it("C11c: Close panel RPC (mux.chat.close-panel) closes open terminal panel and next prompt is accepted", async () => {
+        const cur = requireLive();
+        try {
+          await sb.sendHcLine(cur.address, spec.panelCmd);
+          await waitFor(
+            `${spec.id} panel visible for C11c`,
+            async () => {
+              const s = await sb.readScreen(cur.address);
+              return spec.detectPanelMarker(s) ? s : undefined;
+            },
+            15_000,
+            250,
+          );
+          await sleep(1_000);
+
+          const screenWhileOpen = await sb.readScreen(cur.address);
+          const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const blockedRes = await sb.sendViaPaseo(cur.agentId, OK_PROMPT);
+          await sleep(800);
+          const afterBlocked = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const screenAfterBlocked = await sb.readScreen(cur.address);
+          await recordCaseDiagnostics(spec.id, "C11c-blocked", cur, blockedRes, afterBlocked, screenAfterBlocked);
+
+          expect(blockedRes.delivery).toBe("rejected");
+          expect(blockedRes.message).toMatch(/panel|overlay|menu|composer|terminal/i);
+          expect(afterBlocked.overviewAgent?.terminalOverlay).toBe("open");
+          expect(countRealAssistantRows(afterBlocked.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
+          expect(normalizeScreenForDiff(screenAfterBlocked)).toBe(normalizeScreenForDiff(screenWhileOpen));
+
+          // Close the panel via Paseo's Close panel RPC (supports two-Esc panels with a second call).
+          const firstClose = await sb.call(muxChatClosePanelRpc, { agentId: cur.agentId });
+          expect(["closed", "still_open"]).toContain(firstClose.result);
+          const finalClose =
+            firstClose.result === "still_open"
+              ? await sb.call(muxChatClosePanelRpc, { agentId: cur.agentId })
+              : firstClose;
+          console.log(
+            `[real-cli-slash] ${spec.id} C11c closePanel: first=${firstClose.result} final=${finalClose.result}` +
+              (finalClose.reason ? ` reason=${JSON.stringify(finalClose.reason)}` : ""),
+          );
+          expect(finalClose.result).toBe("closed");
+
+          await waitFor(
+            `${spec.id} panel closed on screen and overlay cleared after closePanel`,
+            async () => {
+              const [sc, st] = await Promise.all([
+                sb.readScreen(cur.address),
+                sb.inspectPaseoState(cur.agentId, cur.terminalId),
+              ]);
+              if (spec.detectPanelMarker(sc)) return undefined;
+              if (!spec.idleScreenRe.test(sc)) return undefined;
+              const liveOverlay = st.overviewAgent?.terminalOverlay ?? "closed";
+              if (liveOverlay !== "closed") return undefined;
+              return { sc, st };
+            },
+            15_000,
+            250,
+          );
+
+          const nextBefore = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const nextRes = await sb.sendViaPaseo(cur.agentId, OK_PROMPT);
+          const nextAfter =
+            nextRes.delivery !== "accepted"
+              ? await sb.inspectPaseoState(cur.agentId, cur.terminalId)
+              : spec.id === "agy"
+                ? await waitForAgyTurn(cur, 60_000)
+                : await waitForTurnComplete(cur, nextBefore.timelineTexts.length, 60_000);
+          const nextScreen = await sb.readScreen(cur.address);
+          await recordCaseDiagnostics(spec.id, "C11c-after-close-panel", cur, nextRes, nextAfter, nextScreen);
+
+          expect(nextRes.delivery).toBe("accepted");
+          expect(nextAfter.status).toBe("idle");
+          expect(nextAfter.overviewAgent?.terminalOverlay ?? "closed").toBe("closed");
+          if (spec.id === "agy") {
+            expect(nextScreen).toMatch(/\bOK\b/);
+          } else {
+            expect(countRealAssistantRows(nextAfter.timelineTexts)).toBeGreaterThan(
+              countRealAssistantRows(nextBefore.timelineTexts),
+            );
+          }
+        } finally {
+          const sc = await sb.readScreen(cur.address).catch(() => "");
+          if (spec.detectPanelMarker(sc)) {
+            await sb.hc(["keys", cur.address, "esc"]).catch(() => undefined);
+            await sleep(500);
+            await sb.call(muxChatResyncRpc, { agentId: cur.agentId }).catch(() => undefined);
+          }
+        }
+      }, 120_000);
     });
   }
 });

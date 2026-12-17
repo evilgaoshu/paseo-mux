@@ -77,6 +77,10 @@ export interface SessionDeps {
   onApprovalChange?: () => void;
   /** Optional callback fired when an open session transitions to read-only (`freeze`). */
   onSessionFreeze?: () => void;
+  /** Optional callback fired when a session's non-blocking terminal overlay state changes. */
+  onOverlayChange?: () => void;
+  /** Tests: override settle delay (ms) after Close panel sends Esc before re-inspecting overlay (default 250ms). */
+  closePanelSettleMs?: number;
   /** Tests: override how long a disconnect must persist before emitting a warning notice (default 5000ms). */
   connectivityNoticeDelayMs?: number;
   /** Tests: override minimum cooldown between repeated disconnect notices (default 5m). */
@@ -222,7 +226,7 @@ export function buildMuxAgentMetadata(
   binding: Pick<Binding, "harness" | "terminalId" | "sessionRef">,
   pane: Pick<AgentInfo, "pane_id" | "workspace_id"> | null,
   outcome: MuxAgentMetadata["outcome"],
-  options?: { canConfigureModel?: boolean },
+  options?: { canConfigureModel?: boolean; terminalOverlay?: TerminalOverlayState },
 ): MuxAgentMetadata | null {
   const backend = backendOfTerminalId(binding.terminalId);
   if (!backend) return null;
@@ -236,6 +240,7 @@ export function buildMuxAgentMetadata(
     outcome,
     sessionRef: binding.sessionRef ? { kind: binding.sessionRef.kind, value: binding.sessionRef.value } : null,
     ...(typeof options?.canConfigureModel === "boolean" ? { canConfigureModel: options.canConfigureModel } : {}),
+    ...(options?.terminalOverlay !== undefined ? { terminalOverlay: options.terminalOverlay } : {}),
   };
 }
 

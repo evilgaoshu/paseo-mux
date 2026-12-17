@@ -36,6 +36,12 @@ export const muxAgentMetadataSchema = z.object({
    * omitted by older servers).
    */
   canConfigureModel: z.boolean().optional(),
+  /**
+   * Optional: non-blocking interactive terminal panel/overlay state observed by this session
+   * (`"open"` when a panel/modal is detected, `"unknown"` when the screen could not be verified,
+   * `"closed"` when clear or readonly; omitted by older servers).
+   */
+  terminalOverlay: z.enum(["closed", "open", "unknown"]).optional(),
 });
 
 export type MuxAgentMetadata = z.infer<typeof muxAgentMetadataSchema>;

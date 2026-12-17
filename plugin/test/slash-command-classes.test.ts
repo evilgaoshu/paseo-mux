@@ -1090,7 +1090,7 @@ describe("slash-command classes and terminal overlay", () => {
     ]);
   });
 
-  it("Part 2: markerless adapter enters unknown on unknown slash settle, blocks sends, keeps unknown on passive reconcile, and clears via Sync status or Stop", async () => {
+  it("Part 2: markerless adapter enters unknown on unknown slash settle, blocks sends, keeps unknown on passive reconcile and on Stop without a closed re-read, and clears via Sync status", async () => {
     let fakeNow = 20_000;
     const rig = await setupRig({
       now: () => fakeNow,
@@ -1123,7 +1123,7 @@ describe("slash-command classes and terminal overlay", () => {
     expect(promptResultsOf(rig.events, "blocked-by-unknown")[0]!.result).toEqual({
       type: "failed",
       error: {
-        message: "A panel may still be open in the terminal (the screen could not be read); check the terminal before sending.",
+        message: "A panel may still be open in the terminal (the screen could not be read); click Close panel or check the terminal before sending.",
         code: "not_written",
       },
     });
@@ -1136,7 +1136,7 @@ describe("slash-command classes and terminal overlay", () => {
     await rig.session.live.resync();
     expect(rig.session.state.terminalOverlay).toBe("closed");
 
-    // Stop (Esc) also clears "unknown" -> "closed" (both with inspectTerminalOverlay and without).
+    // Stop (Esc) clears "unknown" -> "closed" only when the post-Esc re-inspection reads "closed".
     await rig.session.prompt(textPrompt("unk-markerless-2", "/mystery2"));
     fakeNow += 1_600;
     await rig.session.live.reconcile();
@@ -1144,7 +1144,8 @@ describe("slash-command classes and terminal overlay", () => {
     await rig.session.interrupt("stop-unknown-1");
     expect(rig.session.state.terminalOverlay).toBe("closed");
 
-    // Markerless adapter with NO inspectTerminalOverlay at all: enters "unknown", stays "unknown" passively, clears on resync and Stop.
+    // Markerless adapter with NO inspectTerminalOverlay at all: enters "unknown", stays "unknown" passively and
+    // after Stop (the screen cannot be re-read, so it is never marked "closed"), and clears only on resync.
     const noInspectRig = await setupRig({
       now: () => fakeNow,
       softSlashSettleMs: 1_500,
@@ -1165,6 +1166,8 @@ describe("slash-command classes and terminal overlay", () => {
     await noInspectRig.session.live.reconcile();
     expect(noInspectRig.session.state.terminalOverlay).toBe("unknown");
     await noInspectRig.session.interrupt("stop-unknown-no-inspect");
+    expect(noInspectRig.session.state.terminalOverlay).toBe("unknown");
+    await noInspectRig.session.live.resync();
     expect(noInspectRig.session.state.terminalOverlay).toBe("closed");
   });
 

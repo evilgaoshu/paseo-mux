@@ -15,8 +15,10 @@ import {
   muxChatResyncRpc,
   muxFoldersSuggestRpc,
   muxOverviewRpc,
+  TerminalOverlayStateSchema,
   type BackendKind,
   type ReconnectSkipReason,
+  type TerminalOverlayStateWire,
 } from "../shared/rpc.js";
 import { openMuxTerminal, type AttachSpec, type ResolveHome } from "./actions.js";
 import { backendLabel, errorMessage, localTerminalIdOnRemote, OVERVIEW_SCREEN_ID, remoteHostOf } from "./helpers.js";
@@ -36,7 +38,7 @@ export interface RuntimeModelInfo {
 }
 
 type UseToastFn = typeof PaseoUi.useToast;
-type ToastApi = ReturnType<UseToastFn>;
+export type ToastApi = ReturnType<UseToastFn>;
 
 function getUseToast(): UseToastFn | undefined {
   if (!("useToast" in PaseoUi)) return undefined;
@@ -46,7 +48,7 @@ function getUseToast(): UseToastFn | undefined {
 
 const noopUseToast = (): ToastApi | null => null;
 
-function useOptionalToast(): ToastApi | null {
+export function useOptionalToast(): ToastApi | null {
   const hook = getUseToast() ?? noopUseToast;
   return hook();
 }
@@ -82,7 +84,7 @@ export function needsReconnect(
  * Matches `MuxChatViewer` and `MuxPendingSteersPill`: only unarchived `mux-*` chats mount
  * active hooks or render pills, keeping zero overhead on native Paseo and archived chats.
  */
-const selectIsLiveMuxAgent = (agent: { readonly provider: string; readonly archivedAt?: string | null }): boolean =>
+export const selectIsLiveMuxAgent = (agent: { readonly provider: string; readonly archivedAt?: string | null }): boolean =>
   typeof agent.provider === "string" && agent.provider.startsWith("mux-") && !agent.archivedAt;
 
 export interface MuxBindingMeta {
@@ -91,6 +93,7 @@ export interface MuxBindingMeta {
   readonly paneId: string | null;
   readonly workspaceId: string | null;
   readonly canConfigureModel: boolean | null;
+  readonly terminalOverlay: TerminalOverlayStateWire | null;
 }
 
 interface AgentSnapshotLike {
@@ -105,7 +108,7 @@ interface AgentSnapshotLike {
   readonly metadata?: Readonly<Record<string, unknown>> | null;
 }
 
-interface MuxAgentDetail {
+export interface MuxAgentDetail {
   readonly agentId: string;
   readonly provider: string;
   readonly status: string | null;
@@ -156,15 +159,18 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     paneId?: unknown;
     workspaceId?: unknown;
     canConfigureModel?: unknown;
+    terminalOverlay?: unknown;
   };
   const parsedBackend = backendKindSchema.safeParse(record.backend);
   if (!parsedBackend.success || typeof record.terminalId !== "string" || !record.terminalId.trim()) return null;
+  const parsedOverlay = TerminalOverlayStateSchema.safeParse(record.terminalOverlay);
   return {
     backend: parsedBackend.data,
     terminalId: record.terminalId.trim(),
     paneId: typeof record.paneId === "string" && record.paneId.trim() ? record.paneId.trim() : null,
     workspaceId: typeof record.workspaceId === "string" && record.workspaceId.trim() ? record.workspaceId.trim() : null,
     canConfigureModel: typeof record.canConfigureModel === "boolean" ? record.canConfigureModel : null,
+    terminalOverlay: parsedOverlay.success ? parsedOverlay.data : null,
   };
 }
 
@@ -216,7 +222,8 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     (a.muxMeta?.terminalId ?? null) === (b.muxMeta?.terminalId ?? null) &&
     (a.muxMeta?.paneId ?? null) === (b.muxMeta?.paneId ?? null) &&
     (a.muxMeta?.workspaceId ?? null) === (b.muxMeta?.workspaceId ?? null) &&
-    (a.muxMeta?.canConfigureModel ?? null) === (b.muxMeta?.canConfigureModel ?? null)
+    (a.muxMeta?.canConfigureModel ?? null) === (b.muxMeta?.canConfigureModel ?? null) &&
+    (a.muxMeta?.terminalOverlay ?? null) === (b.muxMeta?.terminalOverlay ?? null)
   );
 }
 
@@ -361,12 +368,17 @@ function readAgentDetail(agentId: string): MuxAgentDetail | null {
   return entriesByAgent.get(agentId)?.detail ?? null;
 }
 
+/** Request an immediate single-agent detail refresh (e.g. after a user-initiated panel close). */
+export function refreshMuxAgentDetail(agentId: string, paseo: PluginPaseoApi | null): void {
+  requestAgentDetailRefresh(agentId, paseo, Symbol("manual-refresh"), { force: true });
+}
+
 /**
  * Live agent details for a visible Mux chat. Combines synchronous `useAgent` fields with a
  * deduplicated single-agent `paseo.agents.ref(agentId).refresh()` whenever the agent updates,
  * so `runtimeInfo` and `lastError` stay fresh without scanning `agents.list`.
  */
-function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
+export function useMuxAgentDetail(agentId: string): MuxAgentDetail | null {
   const snapshot = useAgent(agentId) as AgentSnapshotLike | null;
   const paseo = usePaseo();
   const foreground = useAppForeground();

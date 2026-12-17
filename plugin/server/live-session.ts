@@ -331,6 +331,7 @@ export class LiveSession {
     return next;
   }
   drain(): Promise<void> { return this.serialize(async () => {}); }
+  runSerialized<T>(work: () => Promise<T>): Promise<T> { return this.serialize(work); }
   readTranscript(): Promise<void> { return this.serialize(() => this.doReadTranscript()); }
 
   /** Immediately reconcile tracker state when a prompt gate sees live backend `working` with no active turn. */

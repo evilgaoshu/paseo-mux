@@ -251,6 +251,11 @@ export class PromptController {
     this.interrupts.cancelWatch();
   }
 
+  /** Wait for any currently admitting/delivering prompt to finish (never rejects). */
+  async waitForInFlight(): Promise<void> {
+    if (this.inFlight) await this.inFlight.catch(() => undefined);
+  }
+
   async prompt(prompt: ProviderPrompt): Promise<void> {
     const session = this.session;
     if (session.isAborted) return;

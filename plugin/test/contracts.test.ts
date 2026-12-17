@@ -28,12 +28,15 @@ describe("external plugin contracts", () => {
       "outcome",
       "sessionRef",
       "canConfigureModel",
+      "terminalOverlay",
     ]);
     expect(muxAgentMetadataSchema.shape.version.value).toBe(1);
     expect(muxAgentMetadataSchema.shape.backend.options).toEqual(["herdr-core", "rex", "tmux"]);
     expect(muxAgentMetadataSchema.shape.outcome.options).toEqual(["active", "readonly"]);
     expect(Object.keys(muxAgentMetadataSchema.shape.sessionRef.unwrap().shape)).toEqual(["kind", "value"]);
     expect(muxAgentMetadataSchema.shape.canConfigureModel.isOptional()).toBe(true);
+    expect(muxAgentMetadataSchema.shape.terminalOverlay.isOptional()).toBe(true);
+    expect(muxAgentMetadataSchema.shape.terminalOverlay.unwrap().options).toEqual(["closed", "open", "unknown"]);
   });
 
   it("accepts valid active and readonly payloads (including nullable and optional fields) and fits JsonValue", () => {
@@ -47,6 +50,7 @@ describe("external plugin contracts", () => {
       outcome: "active",
       sessionRef: { kind: "claude-session-id", value: "sess-123" },
       canConfigureModel: false,
+      terminalOverlay: "open",
     } as const satisfies MuxAgentMetadata;
     const activeLivePi = {
       version: 1,
@@ -80,6 +84,7 @@ describe("external plugin contracts", () => {
       outcome: "active",
       sessionRef: { kind: "codex-thread-id", value: "thr-9" },
       canConfigureModel: false,
+      terminalOverlay: "open",
     } as const satisfies MuxAgentMetadata;
 
     const jsonCheck: JsonValue = active;
@@ -114,6 +119,8 @@ describe("external plugin contracts", () => {
     expect(muxAgentMetadataSchema.safeParse({ ...base, sessionRef: "abc" }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureModel: "yes" }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureModel: null }).success).toBe(false);
+    expect(muxAgentMetadataSchema.safeParse({ ...base, terminalOverlay: "maybe" }).success).toBe(false);
+    expect(muxAgentMetadataSchema.safeParse({ ...base, terminalOverlay: null }).success).toBe(false);
     const { terminalId: _missing, ...withoutTerminalId } = base;
     expect(muxAgentMetadataSchema.safeParse(withoutTerminalId).success).toBe(false);
   });

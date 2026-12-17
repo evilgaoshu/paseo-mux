@@ -18,7 +18,7 @@ import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersS
 import { createStatusProbes } from "./rpc-probes.js";
 import { registerCompanionRpc, registerQuotaRefreshRpcs } from "./rpc-quota.js";
 import { registerHooksRpc } from "./rpc-hooks.js";
-import { createReconnector, registerChatReadyRpc, registerChatReconnectRpc, registerChatResyncRpc } from "./rpc-reconnect.js";
+import { createReconnector, registerChatClosePanelRpc, registerChatReadyRpc, registerChatReconnectRpc, registerChatResyncRpc } from "./rpc-reconnect.js";
 import { createStatePoller } from "./rpc-state-poll.js";
 import { checkDirectory } from "./rpc-support.js";
 
@@ -151,6 +151,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const stopPaneViewing = registerPaneSeenRpc(server, ctx, { isStopped });
   registerChatReconnectRpc(server, ctx);
   registerChatResyncRpc(server, ctx, { isStopped });
+  registerChatClosePanelRpc(server, ctx, { isStopped });
   registerWorkspaceCreateRpc(server, ctx);
   registerPaneCreateRpc(server, ctx);
   registerPaneCloseRpc(server, ctx);

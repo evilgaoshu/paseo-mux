@@ -505,7 +505,7 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
           };
         },
         emit: (e) => events.push(e),
-        readProcessInstanceId: async (pid) => `${pid}@start-1`,
+        readProcessInstanceId: started.deps.processIdentity,
       },
     );
     openSessions.push(session);
