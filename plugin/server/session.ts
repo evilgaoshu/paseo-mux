@@ -31,6 +31,8 @@ import { SessionTelemetry } from "./session-telemetry.js";
 import { SessionValidator } from "./session-validation.js";
 import { applyTurnEffect, discardRestoredPromptForSession } from "./session-effects.js";
 import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
+import { closeTerminalOverlayForSession } from "./close-panel.js";
+import type { ChatClosePanelOutput } from "../shared/close-panel.js";
 import { createLogger } from "./log.js";
 import { observability } from "./observability.js";
 
@@ -578,7 +580,9 @@ export class MuxHarnessSession {
   }
   /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
   promptFailed(prompt: ProviderPrompt, message: string): Promise<void> { return this.prompts.promptFailed(prompt, message); }
+  waitForInFlightPrompt(): Promise<void> { return this.prompts.waitForInFlight(); }
   interrupt(requestId: string): Promise<void> { return this.prompts.interrupt(requestId); }
+  closeTerminalOverlay(): Promise<ChatClosePanelOutput> { return closeTerminalOverlayForSession(this); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
   close(): void {
     this.controller.abort();
@@ -717,6 +721,12 @@ export class MuxHarnessSession {
     this.onSnapshot(null, snap);
   }
 
+  /** Mirror overlay changes into `agent.metadata.mux` and mark overview subscribers dirty. */
+  onTerminalOverlayChanged(): void {
+    this.syncAgentMetadata();
+    this.deps.onOverlayChange?.();
+  }
+
   /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */
   private syncAgentMetadata(): void {
     if (this.isAborted || !this.metadataArmed || !this.paseoAgentId) return;
@@ -731,6 +741,7 @@ export class MuxHarnessSession {
         adapter: this.adapter,
         degraded: this.validator.isDegraded,
       }),
+      terminalOverlay: this.state.outcome === "active" ? this.state.terminalOverlay : "closed",
     });
     if (payload) this.metadata.update(payload);
   }

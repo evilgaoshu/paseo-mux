@@ -80,6 +80,8 @@ export interface ProviderHooks {
   onApprovalChange?: () => void;
   /** Optional callback fired when an open session freezes read-only. */
   onSessionFreeze?: () => void;
+  /** Optional callback fired when a session's non-blocking terminal overlay state changes. */
+  onOverlayChange?: () => void;
   /** Optional override for inspecting a harness CLI version in `installation.inspect`. */
   inspectCliVersion?: (adapter: HarnessAdapter, signal: AbortSignal) => Promise<string | null>;
   /** Optional backend reference pin held for the lifetime of an open session; returns an idempotent release function. */
@@ -178,6 +180,7 @@ export function createMuxProvider(
             ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
             ...(hooks.onApprovalChange ? { onApprovalChange: hooks.onApprovalChange } : {}),
             ...(hooks.onSessionFreeze ? { onSessionFreeze: hooks.onSessionFreeze } : {}),
+            ...(hooks.onOverlayChange ? { onOverlayChange: hooks.onOverlayChange } : {}),
             routesNewWork: (kind) => resolver.select(kind) === adapter,
             ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
             // An adapter without a launch spec is import/bind only; `session.open` refuses to create.

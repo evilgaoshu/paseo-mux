@@ -298,6 +298,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           outcome: "active",
           sessionRef: { kind: "id", value: "fake-session-1" },
           canConfigureModel: false,
+          terminalOverlay: "closed",
         },
       },
     });
@@ -330,6 +331,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           outcome: "readonly",
           sessionRef: { kind: "id", value: "fake-session-1" },
           canConfigureModel: false,
+          terminalOverlay: "closed",
         },
       },
     });
@@ -354,6 +356,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           outcome: "readonly",
           sessionRef: { kind: "id", value: "fake-session-1" },
           canConfigureModel: false,
+          terminalOverlay: "closed",
         },
       },
     });
@@ -609,6 +612,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
             outcome: "active",
             sessionRef: { kind: "id", value: "fake-session-1" },
             canConfigureModel: false,
+            terminalOverlay: "closed",
           },
         },
       });

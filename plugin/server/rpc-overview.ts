@@ -376,7 +376,8 @@ export async function buildOverviewSnapshot(
             const isRemote = (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) !== null;
             const isLocal = !isRemote;
             let pendingDecision: OverviewAgent["pendingDecision"] = null;
-            if (!plain && !isRemote && agent.agent_status === "blocked" && bound && deps.openSessions) {
+            let terminalOverlay: OverviewAgent["terminalOverlay"];
+            if (!plain && bound && deps.openSessions) {
               const matching = deps.openSessions
                 .byAgentId(bound.owner.agentId)
                 .filter(
@@ -386,8 +387,17 @@ export async function buildOverviewSnapshot(
                     session.state.connected &&
                     session.state.binding.terminalId === agent.terminal_id,
                 );
-              const pending = matching.at(-1)?.approvals.currentPendingDecision() ?? null;
-              pendingDecision = pending ? summarizePendingDecision(pending) : null;
+              const activeMatch = matching.at(-1);
+              if (activeMatch) {
+                if (!isRemote && agent.agent_status === "blocked") {
+                  const pending = activeMatch.approvals.currentPendingDecision();
+                  pendingDecision = pending ? summarizePendingDecision(pending) : null;
+                }
+                const overlay = activeMatch.state.terminalOverlay;
+                if (overlay === "open" || overlay === "unknown") {
+                  terminalOverlay = overlay;
+                }
+              }
             }
             const lastReply: OverviewAgent["lastReply"] =
               !plain && !isRemote && fact.transcriptRead && fact.summary.lastAssistantExcerpt
@@ -476,6 +486,7 @@ export async function buildOverviewSnapshot(
               ...(sampledPid ? { pid: sampledPid } : {}),
               ...(sampledTty ? { tty: sampledTty } : {}),
               ...(closeIdentity ? { closeIdentity } : {}),
+              ...(terminalOverlay ? { terminalOverlay } : {}),
             };
           }),
         }));

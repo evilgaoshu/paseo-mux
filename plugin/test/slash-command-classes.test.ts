@@ -1123,7 +1123,7 @@ describe("slash-command classes and terminal overlay", () => {
     expect(promptResultsOf(rig.events, "blocked-by-unknown")[0]!.result).toEqual({
       type: "failed",
       error: {
-        message: "A panel may still be open in the terminal (the screen could not be read); check the terminal before sending.",
+        message: "A panel may still be open in the terminal (the screen could not be read); click Close panel or check the terminal before sending.",
         code: "not_written",
       },
     });

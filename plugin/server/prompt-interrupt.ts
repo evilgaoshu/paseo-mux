@@ -5,7 +5,7 @@ import {
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { isPlainShellForeground } from "./shell.js";
-import { closeTerminalOverlayOnStop } from "./slash-commands.js";
+import { closeTerminalOverlayOnStop } from "./close-panel.js";
 import type { MuxHarnessSession } from "./session.js";
 
 const log = createLogger("prompt");

@@ -3,7 +3,6 @@ import { remoteHostOf } from "../shared/remote.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema } from "./backend/protocol.js";
-import { BackendError } from "./backend/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type {
@@ -18,7 +17,6 @@ import type {
 import type { EmitPromptResultMeta } from "./prompt.js";
 import type { PromptResult } from "./prompt-idempotency.js";
 import type { MuxHarnessSession } from "./session.js";
-import { isPlainShellForeground } from "./shell.js";
 
 /** Default idle settle window for unknown slash commands before treating them as local. */
 export const DEFAULT_SOFT_SLASH_SETTLE_MS = 1_500;
@@ -36,6 +34,11 @@ const workingPulseStates = new WeakMap<
   { statusMs: number; seenAtMs: number; timer?: NodeJS.Timeout }
 >();
 const overlayCloseNoticeEmitted = new WeakSet<MuxHarnessSession>();
+
+/** Record that a `"terminal-overlay-close"` notice was emitted so clearing the overlay dismisses it. */
+export function markOverlayCloseNoticeEmitted(session: MuxHarnessSession): void {
+  overlayCloseNoticeEmitted.add(session);
+}
 
 /** Clear any pending working-pulse dwell timer/state for `session`. */
 export function clearWorkingPulseTimer(session: MuxHarnessSession): void {
@@ -126,10 +129,10 @@ export function classifySessionSlashInput(
 /** User-facing send-gate refusal message while a terminal overlay is open or unreadable, or `null` when closed. */
 export function terminalOverlayBlockMessage(overlay: TerminalOverlayState): string | null {
   if (overlay === "open") {
-    return "A panel is open in the terminal; close it there or press Stop to send Esc, then send again.";
+    return "A panel is open in the terminal; click Close panel or close it in the terminal, then send again.";
   }
   if (overlay === "unknown") {
-    return "A panel may still be open in the terminal (the screen could not be read); check the terminal before sending.";
+    return "A panel may still be open in the terminal (the screen could not be read); click Close panel or check the terminal before sending.";
   }
   return null;
 }
@@ -155,6 +158,7 @@ export function applyTerminalOverlayState(session: MuxHarnessSession, next: Term
   }
   session.state.terminalOverlay = next;
   if (session.isAborted) return;
+  session.onTerminalOverlayChanged();
   if (next === "open") {
     session.emit({
       type: "session.notice",
@@ -163,7 +167,7 @@ export function applyTerminalOverlayState(session: MuxHarnessSession, next: Term
         id: "terminal-overlay",
         severity: "info",
         title: "A panel is open in the terminal",
-        description: "Close the panel in the terminal or press Stop to send Esc.",
+        description: "Click Close panel to send Esc, or close the panel in the terminal.",
       },
     });
   } else if (next === "unknown") {
@@ -177,7 +181,7 @@ export function applyTerminalOverlayState(session: MuxHarnessSession, next: Term
           id: "terminal-overlay",
           severity: "info",
           title: "A panel may be open in the terminal",
-          description: "The terminal screen could not be read; check the terminal or press Stop to send Esc.",
+          description: "The terminal screen could not be read; click Close panel to send Esc or check the terminal.",
         },
       });
     }
@@ -223,7 +227,7 @@ export function applyTerminalOverlayFromRejection(
   return false;
 }
 
-async function inspectOverlayOnce(
+export async function inspectOverlayOnce(
   session: MuxHarnessSession,
   agent: Pick<AgentInfo, "pane_id" | "terminal_id">,
 ): Promise<TerminalOverlayState | null> {
@@ -810,79 +814,5 @@ export async function deliverSessionSlashCommand(params: {
     });
   } finally {
     state.switchingSession = false;
-  }
-}
-
-/**
- * Handle Stop while a terminal overlay is open (or unknown):
- * re-verifies live foreground PID/shell/occupant, sends `["escape"]` with `expected_pid`,
- * never calls `tracker.interruptRequested()` or ends any active turn, and re-inspects overlay once.
- */
-export async function closeTerminalOverlayOnStop(
-  session: MuxHarnessSession,
-  agent: AgentInfo,
-  generation: number,
-  onPhase?: (phase: "process_info" | "send_keys") => void,
-): Promise<void> {
-  const state = session.state;
-  const expectedPid = state.binding.occupant?.pid ?? state.process?.foreground_process_group_id ?? undefined;
-  onPhase?.("process_info");
-  const rawProc = await session.deps.request(
-    "pane.process_info",
-    { pane_id: agent.pane_id },
-    { signal: session.signal },
-  );
-  if (!session.current(generation)) return;
-  const parsedProc = PaneProcessInfoResultSchema.safeParse(rawProc);
-  if (!parsedProc.success) {
-    throw new BackendError("unavailable", "Could not verify the foreground process before closing panel");
-  }
-  const liveProc = parsedProc.data.process_info;
-  if (liveProc.foreground_unknown) {
-    throw new BackendError("unavailable", "Could not verify the foreground process before closing panel");
-  }
-  if (
-    liveProc.pane_id !== agent.pane_id ||
-    !liveProc.foreground_process_group_id ||
-    (typeof expectedPid === "number" &&
-      Number.isFinite(expectedPid) &&
-      expectedPid > 0 &&
-      liveProc.foreground_process_group_id !== expectedPid) ||
-    isPlainShellForeground(liveProc) ||
-    !session.adapter.isOccupant(liveProc)
-  ) {
-    throw new BackendError("process_changed", "The foreground process in the terminal changed");
-  }
-  onPhase?.("send_keys");
-  await session.deps.request(
-    "pane.send_keys",
-    {
-      pane_id: agent.pane_id,
-      keys: ["escape"],
-      check_writable: true,
-      expected_pid: liveProc.foreground_process_group_id,
-    },
-    { signal: session.signal },
-  );
-  if (!session.current(generation)) return;
-  overlayCloseNoticeEmitted.add(session);
-  session.emit({
-    type: "session.notice",
-    sessionId: session.sessionId,
-    notice: {
-      id: "terminal-overlay-close",
-      severity: "info",
-      title: "Close panel",
-      description: "Sent Esc to close the panel in the terminal.",
-    },
-  });
-  const observed = await inspectOverlayOnce(session, agent);
-  if (!session.current(generation) || state.outcome !== "active") return;
-  if (observed !== null) {
-    applyTerminalOverlayState(session, observed);
-  } else if (state.terminalOverlay === "unknown") {
-    applyTerminalOverlayState(session, "closed");
-  } else {
-    applyTerminalOverlayState(session, "unknown");
   }
 }

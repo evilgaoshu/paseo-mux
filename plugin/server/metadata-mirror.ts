@@ -15,6 +15,9 @@ function toMetadataPatchValue(payload: MuxAgentMetadata): AgentMetadataPatch[str
   if (payload.canConfigureModel !== undefined) {
     out.canConfigureModel = payload.canConfigureModel;
   }
+  if (payload.terminalOverlay !== undefined) {
+    out.terminalOverlay = payload.terminalOverlay;
+  }
   return out;
 }
 
