@@ -1616,10 +1616,31 @@ esac
     await sendBtn.waitFor({ state: "visible", timeout: 10_000 });
     await sendBtn.click();
 
-    // Wait for Paseo to replace the bound agent tab with a `/clear` draft (old tab detaches).
+    // Wait for Paseo to replace the bound agent tab with a `/clear` draft (old tab detaches)
+    // AND for the daemon to finish archiving the old chat before sending in the draft —
+    // Paseo's Web UI detaches the old tab optimistically while `archive_agent_request` runs
+    // asynchronously, and sending before archive completes looks like a live Fork on slower CI hosts.
     await desktopPage
       .getByTestId(`workspace-tab-agent_${fakeClaudeAgentId}`)
       .waitFor({ state: "detached", timeout: 15_000 });
+    await waitFor(
+      "old agent archived on daemon before sending in /clear draft",
+      async () => {
+        const snap = await client.fetchAgent(fakeClaudeAgentId).catch(() => null);
+        const rec = snap as {
+          agent?: { archivedAt?: string | null };
+          archivedAt?: string | null;
+        } | null;
+        const archivedAt = rec?.agent?.archivedAt ?? rec?.archivedAt;
+        if (!archivedAt) return undefined;
+        const overview = await call(muxOverviewRpc, {});
+        const row = overview.workspaces
+          .flatMap((w) => w.tabs.flatMap((t) => t.agents))
+          .find((a) => a.terminalId === fakeClaudePaneId);
+        return row?.paseoAgentId !== fakeClaudeAgentId ? true : undefined;
+      },
+      20_000,
+    );
     await composer.waitFor({ state: "visible", timeout: 15_000 });
 
     const postClearPrompt = "after-webui-clear-438";
@@ -1639,7 +1660,12 @@ esac
         const row = overview.workspaces
           .flatMap((w) => w.tabs.flatMap((t) => t.agents))
           .find((a) => a.terminalId === fakeClaudePaneId);
-        return row?.paseoAgentId && row.paseoAgentId !== fakeClaudeAgentId ? row.paseoAgentId : undefined;
+        if (row?.paseoAgentId && row.paseoAgentId !== fakeClaudeAgentId) return row.paseoAgentId;
+        throw new Error(
+          `oldAgentId=${fakeClaudeAgentId} pane=${fakeClaudePaneId} row=${JSON.stringify(
+            row ? { terminalId: row.terminalId, status: row.status, paseoAgentId: row.paseoAgentId } : null,
+          )}`,
+        );
       },
       25_000,
     );
