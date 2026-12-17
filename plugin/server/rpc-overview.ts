@@ -3,6 +3,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { muxDiagnosticsRpc, muxOverviewRpc, muxRexStatusRpc, muxUsageGuardDisableRpc, type BackendsHealth, type MuxOverview, type OverviewAgent, type OverviewTab, type OverviewWorkspace, type PaneCloseIdentity, type SessionHookStatus } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";
 import { sessionRefOf } from "./binding.js";
+import { displayTitle, isShellPs1Title } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeRexBinaryStatus } from "./cli-versions.js";
 import { buildDiagnostics, formatHookStatusComparisonSummary, formatHookStatusResolutionSummary, type DiagnosticsInput } from "./diagnostics.js";
@@ -65,7 +66,7 @@ export async function buildOverviewSnapshot(
   { paseo, noAutoStart, renewPollLease, lastRequiresAttention, runUnseenSync }: BuildOverviewSnapshotOptions,
 ): Promise<MuxOverview> {
   const {
-    deps, resolver, now, enabledMap, stamper, finishedUnseen, notifier, agentIdToTerminalId, terminalIdToAgentId,
+    deps, resolver, now, enabledMap, stamper, finishedUnseen, notifier, agentIdToTerminalId, terminalIdToAgentId, terminalIdToChatTitle,
     attach, statePoll, paneSeenCache, reconnects, probes,
   } = ctx;
 
@@ -265,8 +266,11 @@ export async function buildOverviewSnapshot(
         paneSeenCache.delete(chat.agentId);
       }
       terminalIdToAgentId.clear();
+      terminalIdToChatTitle.clear();
       for (const [terminalId, entry] of reconciled) {
         terminalIdToAgentId.set(terminalId, entry.owner.agentId);
+        const ownerTitle = entry.owner.title?.trim();
+        if (ownerTitle) terminalIdToChatTitle.set(terminalId, ownerTitle);
       }
     }
     if (!noAutoStart) {
@@ -299,7 +303,7 @@ export async function buildOverviewSnapshot(
             status: agent.agent_status,
             agentKind: agent.agent ?? null,
             harness: adapter?.label ?? agent.display_agent ?? null,
-            title: agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? null,
+            title: displayTitle(agent, bound?.owner.title),
             name: agent.name ?? null,
             cwd: agent.cwd ?? agent.foreground_cwd ?? null,
             paseoAgentId,
@@ -336,7 +340,12 @@ export async function buildOverviewSnapshot(
       if (runUnseenSync) runUnseenSync(observeAndPrune);
       else observeAndPrune();
     }
-    const paneLabel = new Map(panes.map((pane) => [pane.pane_id, pane.label?.trim() || null]));
+    const paneLabel = new Map(
+      panes.map((pane) => {
+        const trimmed = pane.label?.trim() || null;
+        return [pane.pane_id, trimmed && !isShellPs1Title(trimmed) ? trimmed : null];
+      }),
+    );
     // Pane numbers: the backend's own when it sends one, else the 1-based position among the tab's panes in list order.
     const paneNumber = new Map<string, number>();
     const perTab = new Map<string, number>();
@@ -438,7 +447,7 @@ export async function buildOverviewSnapshot(
               terminalId: agent.terminal_id,
               paneId: agent.pane_id,
               name: agent.name ?? null,
-              title: agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? null,
+              title: displayTitle(agent, bound?.owner.title),
               kind: agent.agent ?? null,
               // A plain pane has no harness and no chat; it can only be opened as a terminal.
               harness: plain ? null : adapter?.label ?? null,

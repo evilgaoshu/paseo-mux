@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import type { ProviderCommand, ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, TranscriptSnapshot } from "./harness/types.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
-import { chatTitle } from "../shared/labels.js";
+import { chatTitle, terminalTitleOf } from "../shared/labels.js";
 import { capSubmittedMessages, MAX_SUBMITTED_MESSAGES, persistenceOf, sameRef, type Binding } from "./binding.js";
 import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
 import { compactTimelineSnapshot } from "./compact-timeline.js";
@@ -526,7 +526,7 @@ export class MuxHarnessSession {
     // command-line arguments or secrets) are not persisted into durable chat history.
     const isShellPane = Boolean(agent && !agent.agent);
     const title = chatTitle({
-      terminalTitle: isShellPane ? undefined : (agent?.terminal_title_stripped ?? agent?.terminal_title),
+      terminalTitle: isShellPane ? undefined : terminalTitleOf(agent),
       transcriptTitle,
       agentName: agent?.name ?? agentName,
       harnessLabel: this.adapter.label,

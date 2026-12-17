@@ -24,6 +24,7 @@ import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { resolveLayeredSessionRef } from "../backend/session-ref.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { createLogger, extractErrorCode } from "../log.js";
+import { isShellPs1Title } from "../../shared/labels.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import type { HookStatusResolution } from "../../shared/observability.js";
 import type { HookStatusComparison } from "../../shared/rpc.js";
@@ -437,7 +438,13 @@ export class TmuxSnapshotStore {
       nowMs: this.now(),
     });
     const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
-    const title = raw.title || raw.windowName || null;
+    const rawTitle = raw.title || null;
+    const cleanPaneTitle = rawTitle && !isShellPs1Title(rawTitle) ? rawTitle : null;
+    const cleanWindowName = raw.windowName && !isShellPs1Title(raw.windowName) ? raw.windowName : null;
+    // When the pane carries a stale shell PS1 title, leave `title`/`label` null rather than falling back to
+    // `windowName` (e.g. "zsh"), so downstream consumers fall through to a bound Paseo chat title or agent name.
+    const title = cleanPaneTitle ?? (rawTitle ? null : cleanWindowName);
+    const terminalTitle = rawTitle ?? cleanWindowName;
 
     const pane: PaneInfo = {
       pane_id: nsPaneId,
@@ -449,11 +456,11 @@ export class TmuxSnapshotStore {
       cwd: raw.cwd || null,
       foreground_cwd: fgCwd,
       restore_error: null,
-      label: raw.title || raw.windowName || null,
+      label: title,
       agent: detectedKind,
       title,
-      terminal_title: title,
-      terminal_title_stripped: title,
+      terminal_title: terminalTitle,
+      terminal_title_stripped: terminalTitle,
       display_agent: detectedKind,
       agent_status: state.status,
       state_labels: {},
@@ -472,8 +479,8 @@ export class TmuxSnapshotStore {
       name: state.name ?? paneTitleName(raw.title),
       agent: detectedKind,
       title,
-      terminal_title: title,
-      terminal_title_stripped: title,
+      terminal_title: terminalTitle,
+      terminal_title_stripped: terminalTitle,
       display_agent: detectedKind ?? state.launchKind,
       agent_status: state.status,
       screen_detection_skipped: false,

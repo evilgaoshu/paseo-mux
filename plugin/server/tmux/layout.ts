@@ -1,5 +1,6 @@
 import { realpath as defaultRealpath } from "node:fs/promises";
 import { normalize, sep } from "node:path";
+import { isShellPs1Title } from "../../shared/labels.js";
 import { sleep as defaultSleep } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import type { ClosePaneOptions } from "../backend/pane-backend.js";
@@ -327,6 +328,8 @@ export class TmuxLayout {
       const raw = rawPanes.find((p) => p.id === rawPaneId);
       if (!raw) return { type: "pane_list", panes: [] };
       const nsPaneId = toTmuxPaneId(raw.id);
+      const rawTitle = raw.title || null;
+      const cleanPaneTitle = rawTitle && !isShellPs1Title(rawTitle) ? rawTitle : null;
       return {
         type: "pane_list",
         panes: [
@@ -339,11 +342,11 @@ export class TmuxLayout {
             cwd: raw.cwd,
             foreground_cwd: raw.cwd,
             restore_error: null,
-            label: raw.title || null,
+            label: cleanPaneTitle,
             agent: null,
-            title: raw.title || null,
-            terminal_title: raw.title || null,
-            terminal_title_stripped: raw.title || null,
+            title: cleanPaneTitle,
+            terminal_title: rawTitle,
+            terminal_title_stripped: rawTitle,
             display_agent: null,
             agent_status: "unknown",
             state_labels: {},
