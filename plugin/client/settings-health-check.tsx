@@ -22,13 +22,10 @@ export function HealthCheckResults({
   installPending,
   installError,
   confirmReplaceAgent,
-  copiedHookAgent,
-  hookCopyError,
   onInstallCompanion,
   onStartReplace,
   onConfirmReplace,
   onCancelReplace,
-  onCopyHookCommand,
   usageFix,
 }: {
   report: HealthCheckReport;
@@ -39,13 +36,10 @@ export function HealthCheckResults({
   installPending: boolean;
   installError: unknown;
   confirmReplaceAgent: string | null;
-  copiedHookAgent: string | null;
-  hookCopyError: string | null;
   onInstallCompanion(): void;
   onStartReplace(agentId: string): void;
   onConfirmReplace(): void;
   onCancelReplace(): void;
-  onCopyHookCommand(agentId: string, command: string): void;
   usageFix: UsageGuardFixController;
 }) {
   const rowPadding = { paddingHorizontal: SPACE.md, paddingVertical: SPACE.sm + 2, gap: SPACE.xs };
@@ -245,27 +239,6 @@ export function HealthCheckResults({
                           {hook.hint}
                         </Text>
                       ) : null}
-                      {hook.showCommand && hook.command ? (
-                        <View
-                          style={[
-                            styles.codeBox,
-                            compact
-                              ? { flexDirection: "column", alignItems: "stretch" }
-                              : { flexWrap: "wrap", justifyContent: "space-between" },
-                          ]}
-                        >
-                          <Text style={[styles.mono, styles.grow]} selectable>
-                            {hook.command}
-                          </Text>
-                          <Button
-                            kind="secondary"
-                            label={copiedHookAgent === agent.id ? "Copied" : "Copy command"}
-                            accessibilityLabel={`Copy session hook command for ${agent.label}`}
-                            onPress={() => onCopyHookCommand(agent.id, hook.command!)}
-                            styles={styles}
-                          />
-                        </View>
-                      ) : null}
                       {hook.restartNote ? (
                         <Text style={styles.small} selectable>
                           {hook.restartNote}
@@ -277,11 +250,6 @@ export function HealthCheckResults({
               );
             })}
           </View>
-          {hookCopyError ? (
-            <Text accessibilityRole="alert" style={dangerStyle}>
-              {hookCopyError}
-            </Text>
-          ) : null}
           {installError ? (
             <Text accessibilityRole="alert" style={dangerStyle}>
               {errorMessage(installError)}
