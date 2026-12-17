@@ -31,13 +31,40 @@ interface EmittedMirrorEvent {
   trimmedText: string;
 }
 
+export interface PendingCodexToolCall {
+  position: number;
+  name: string;
+  input: unknown;
+}
+
+/**
+ * Mark all remaining `running` tool calls in `pendingTools` as `"canceled"` and clear the map.
+ * Called on terminal turn-end events (`turn_aborted`, `error`, `task_complete`) so an orphaned
+ * tool call from an ended turn can neither stay spinning on the timeline nor leak
+ * `hasPendingToolCalls` into subsequent completed turns.
+ */
+export function cancelPendingCodexTools(
+  items: (ProviderTimelineItem | null)[],
+  pendingTools: Map<string, PendingCodexToolCall[]>,
+): void {
+  for (const stack of pendingTools.values()) {
+    for (const call of stack) {
+      const existing = items[call.position];
+      if (existing && existing.type === "tool_call" && existing.status === "running") {
+        items[call.position] = { ...existing, status: "canceled", error: null };
+      }
+    }
+  }
+  pendingTools.clear();
+}
+
 export interface CodexTimelineState {
   readonly namespace: string;
   turnIdx: number;
   items: (ProviderTimelineItem | null)[];
   tombstoneCount: number;
   timestamps: Record<string, string>;
-  pendingTools: Map<string, { position: number; name: string; input: unknown }[]>;
+  pendingTools: Map<string, PendingCodexToolCall[]>;
   responseUserByTurn: Map<number, Set<string>>;
   responseAssistantByTurn: Map<number, Set<string>>;
   responseReasoningByTurn: Map<number, Set<string>>;
@@ -261,20 +288,28 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           const { detail } = mapCodexToolDetail("shell", action);
           const statusRaw = nonEmptyString(payload.status);
           const status = statusRaw === "completed" ? "completed" : statusRaw === "failed" ? "failed" : "running";
+          const stack = status !== "running" ? pendingTools.get(callId) : undefined;
+          const existingCall = stack?.pop();
+          if (stack && !stack.length) pendingTools.delete(callId);
           if (status === "running") {
-            const stack = pendingTools.get(callId) ?? [];
-            stack.push({ position: items.length, name: "shell", input: action });
-            pendingTools.set(callId, stack);
+            const pendingStack = pendingTools.get(callId) ?? [];
+            pendingStack.push({ position: items.length, name: "shell", input: action });
+            pendingTools.set(callId, pendingStack);
           }
+          const resolvedId = existingCall ? items[existingCall.position]!.id : itemId;
           const baseShell = {
             type: "tool_call" as const,
-            id: itemId,
-            callId: itemId,
+            id: resolvedId,
+            callId: resolvedId,
             name: "shell",
             detail,
           };
-          if (status === "failed") emit({ ...baseShell, status: "failed", error: "Command failed." });
-          else emit({ ...baseShell, status, error: null });
+          const row: ToolItem =
+            status === "failed"
+              ? { ...baseShell, status: "failed", error: "Command failed." }
+              : { ...baseShell, status, error: null };
+          if (existingCall) items[existingCall.position] = row;
+          else emit(row);
           break;
         }
         case "web_search_call": {
@@ -327,15 +362,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           break;
         }
         case "turn_aborted": {
-          for (const stack of pendingTools.values()) {
-            for (const call of stack) {
-              const existing = items[call.position];
-              if (existing && existing.type === "tool_call" && existing.status === "running") {
-                items[call.position] = { ...existing, status: "canceled", error: null };
-              }
-            }
-          }
-          pendingTools.clear();
+          cancelPendingCodexTools(items, pendingTools);
           state.emittedTurnErrors.clear();
           break;
         }
@@ -349,6 +376,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
             state.emittedTurnErrors.add(message.trim());
             emit({ type: "error", id: makeId("error"), message });
           }
+          cancelPendingCodexTools(items, pendingTools);
           break;
         }
         case "task_complete": {
@@ -356,6 +384,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           if (message && !state.emittedTurnErrors.has(message.trim())) {
             emit({ type: "error", id: makeId("error"), message });
           }
+          cancelPendingCodexTools(items, pendingTools);
           state.emittedTurnErrors.clear();
           break;
         }
