@@ -111,6 +111,96 @@ export function trailingUnansweredUserItem(
 }
 
 /**
+ * Return the latest `user_message` item in `snapshot` whose id is not in `previousUserIds`
+ * (or the latest `user_message` when `previousUserIds` is omitted).
+ * Returns `null` when `transcriptReadFailed` is true or `snapshot` is absent, unreadable, or
+ * `turnState === "unknown"`, so failed/unknown transcript reads never count as confirmed delivery.
+ */
+export function latestNewUserItem(
+  snapshot: TranscriptSnapshot | null,
+  previousUserIds?: ReadonlySet<string>,
+  options?: { readonly transcriptReadFailed?: boolean },
+): Extract<ProviderTimelineItem, { type: "user_message" }> | null {
+  if (options?.transcriptReadFailed || !snapshot || snapshot.unreadable || snapshot.turnState === "unknown") {
+    return null;
+  }
+  for (let i = snapshot.items.length - 1; i >= 0; i--) {
+    const item = snapshot.items[i];
+    if (item?.type === "user_message" && !previousUserIds?.has(item.id)) {
+      return item;
+    }
+  }
+  return null;
+}
+
+export interface InterruptedSettleInput {
+  readonly snapshot: TranscriptSnapshot | null;
+  readonly transcriptReadFailed: boolean;
+  readonly hasPendingPrompt: boolean;
+  readonly previousUserIds: ReadonlySet<string> | undefined;
+  readonly adapterLabel: string;
+  readonly adapterCanDiscardRestoredPrompt: boolean;
+}
+
+export interface InterruptedSettleAction {
+  /** Info timeline notification to emit once (keyed by `id`), or `null` when none should be emitted. */
+  readonly notification: { readonly id: string; readonly message: string } | null;
+  /** Whether to invoke `discardRestoredPrompt` (which may emit `restored-prompt` notice). */
+  readonly discardRestoredPrompt: boolean;
+}
+
+/**
+ * Classify an interrupted transcript-mode turn settling without a native `aborted`/`CANCELED` record:
+ * 1. New trailing unanswered `user_message`: keep the existing pre-reply note; only call `discardRestoredPrompt`
+ *    when the adapter implements active draft-discard.
+ * 2. New `user_message` followed by thinking/tool/other rows (mid-turn cancel, or terminal-initiated turn with
+ *    a readable known snapshot): never call `discardRestoredPrompt` (no contradicting "may not have received"
+ *    notice) and emit one id-keyed info confirmation because Paseo renders nothing in the timeline for `turn_canceled`.
+ * 3. No new `user_message`, or transcript read failed / snapshot absent, unreadable, or `unknown`: keep honest
+ *    uncertainty (`discardRestoredPrompt` -> `restored-prompt` notice for Paseo prompts), never claim delivery.
+ */
+export function classifyInterruptedSettle(input: InterruptedSettleInput): InterruptedSettleAction {
+  const {
+    snapshot,
+    transcriptReadFailed,
+    hasPendingPrompt,
+    previousUserIds,
+    adapterLabel,
+    adapterCanDiscardRestoredPrompt,
+  } = input;
+
+  const newUser = latestNewUserItem(snapshot, previousUserIds, { transcriptReadFailed });
+  const unansweredUser = transcriptReadFailed ? null : trailingUnansweredUserItem(snapshot);
+  const isNewUnansweredUser = unansweredUser !== null && newUser?.id === unansweredUser.id;
+
+  if (isNewUnansweredUser) {
+    return {
+      notification: {
+        id: `${unansweredUser.id}:interrupted`,
+        message: `Stopped before ${adapterLabel} replied — this prompt was interrupted and may still be in the terminal input box.`,
+      },
+      discardRestoredPrompt: hasPendingPrompt && adapterCanDiscardRestoredPrompt,
+    };
+  }
+
+  if (newUser !== null) {
+    const anchorId = hasPendingPrompt ? newUser.id : (snapshot?.chainHead ?? newUser.id);
+    return {
+      notification: {
+        id: `${anchorId}:interrupted`,
+        message: `Stopped ${adapterLabel} — turn interrupted.`,
+      },
+      discardRestoredPrompt: false,
+    };
+  }
+
+  return {
+    notification: null,
+    discardRestoredPrompt: hasPendingPrompt,
+  };
+}
+
+/**
  * Whether `snapshot`'s `turnState === "working"` matches an already-settled unanswered trailing user turn.
  * Never returns `true` for `turnState === "unknown"` (failed/unreadable reads always stay fail-closed).
  */

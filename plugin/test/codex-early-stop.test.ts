@@ -596,4 +596,74 @@ describe("MuxHarnessSession + Codex end-to-end recovery (#395)", () => {
       "completed",
     ]);
   });
+
+  it("omits restored-prompt notice and emits a single cancel confirmation on mid-tool Stop without turn_aborted (#442)", async () => {
+    const sessionId = "01a272bb-e57e-75f0-b7b9-d8ec63dceb67";
+    const initial = [
+      line({ timestamp: "2026-12-14T12:00:00.000Z", ordinal: 0, type: "session_meta", payload: { id: sessionId } }),
+      line({ timestamp: "2026-12-14T12:00:01.000Z", ordinal: 1, type: "event_msg", payload: { type: "task_started", turn_id: "t1" } }),
+      line({
+        timestamp: "2026-12-14T12:00:01.100Z",
+        ordinal: 2,
+        type: "response_item",
+        payload: { type: "message", id: "u1", role: "user", content: [{ type: "input_text", text: "OK" }] },
+      }),
+      line({
+        timestamp: "2026-12-14T12:00:02.000Z",
+        ordinal: 3,
+        type: "response_item",
+        payload: { type: "message", id: "a1", role: "assistant", phase: "final_answer", status: "completed", content: [{ type: "output_text", text: "OK" }] },
+      }),
+      line({ timestamp: "2026-12-14T12:00:02.100Z", ordinal: 4, type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } }),
+    ];
+
+    const { session, file, events, setStatus } = await setupCodexSession(initial, {
+      transcriptIdleSettleMs: 30,
+    });
+
+    await session.prompt(promptOf("p2", "Run long command"));
+    await appendFile(
+      file,
+      `${[
+        line({ timestamp: "2026-12-14T12:01:00.000Z", ordinal: 5, type: "event_msg", payload: { type: "task_started", turn_id: "t2" } }),
+        line({
+          timestamp: "2026-12-14T12:01:00.100Z",
+          ordinal: 6,
+          type: "response_item",
+          payload: { type: "message", id: "u2", role: "user", content: [{ type: "input_text", text: "Run long command" }] },
+        }),
+        line({
+          timestamp: "2026-12-14T12:01:00.200Z",
+          ordinal: 7,
+          type: "response_item",
+          payload: { type: "function_call", call_id: "c2", name: "shell_command", arguments: '{"command":"sleep 60"}' },
+        }),
+      ].join("\n")}\n`,
+    );
+    setStatus("working");
+    await session.live.reconcile();
+
+    await session.interrupt("stop-mid-codex");
+    setStatus("idle");
+    await session.live.reconcile();
+    await new Promise((r) => setTimeout(r, 60));
+    await session.live.reconcile();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(session.state.tracker.activeTurn).toBeNull();
+    expect(events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
+    expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "restored-prompt")).toEqual([]);
+    expect(
+      events.flatMap((e) =>
+        e.type === "timeline.item" && e.item.type === "notification" ? [e.item] : [],
+      ),
+    ).toEqual([
+      {
+        type: "notification",
+        id: `codex:${sessionId}:[6,"user","u2"]:interrupted`,
+        level: "info",
+        message: "Stopped Codex — turn interrupted.",
+      },
+    ]);
+  });
 });

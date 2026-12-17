@@ -594,10 +594,24 @@ describe("Pi MuxHarnessSession early Stop via adapter.interrupt (#395)", () => {
     expect(session.state.workingSeen).toBe(true);
     await new Promise((r) => setTimeout(r, 80));
     await session.live.reconcile();
+    await new Promise((r) => setTimeout(r, 10));
 
     expect(turnStates(events)).toEqual(["started", "canceled"]);
     expect(session.state.tracker.activeTurn).toBeNull();
     expect(session.state.settledWorkingHead).toBe("tr2");
+    expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "restored-prompt")).toEqual([]);
+    expect(
+      events.flatMap((e) =>
+        e.type === "timeline.item" && e.item.type === "notification" ? [e.item] : [],
+      ),
+    ).toEqual([
+      {
+        type: "notification",
+        id: `pi:${file}:["u2","user",0]:interrupted`,
+        level: "info",
+        message: "Stopped Pi — turn interrupted.",
+      },
+    ]);
 
     await session.prompt(promptOf("p3", "After tool abort"));
     expect(promptResults(events)).toEqual(["p2:turn", "p3:turn"]);

@@ -10,8 +10,9 @@ import {
 } from "./busy-verdict.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
-import { diffTimeline, hashItem, trailingUnansweredUserItem, type TimelineEntry } from "./timeline.js";
+import { diffTimeline, latestNewUserItem, trailingUnansweredUserItem, type TimelineEntry } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
+import { settleTranscriptIdleTurn } from "./session-effects.js";
 import { ForkWatcher } from "./forks.js";
 import {
   attachDeferredTranscriptReader,
@@ -603,11 +604,14 @@ export class LiveSession {
       completionSeq !== null &&
       this.activeCompletionBaseline !== null &&
       completionSeq > this.activeCompletionBaseline;
-    const unansweredUser = trailingUnansweredUserItem(state.snapshot);
-    const isNewUnansweredUser =
-      unansweredUser !== null && !state.pending?.previousUserIds.has(unansweredUser.id);
-    const interruptedUnanswered = state.tracker.isInterrupted && isNewUnansweredUser;
-    if (!state.workingSeen && !completionAdvanced && !interruptedUnanswered) {
+    const newUser = latestNewUserItem(state.snapshot, state.pending?.previousUserIds, {
+      transcriptReadFailed: this.lastTranscriptReadFailed,
+    });
+    const unansweredUser = this.lastTranscriptReadFailed ? null : trailingUnansweredUserItem(state.snapshot);
+    const isNewUnansweredUser = unansweredUser !== null && newUser?.id === unansweredUser.id;
+    const interruptedWithNewUser =
+      state.tracker.isInterrupted && (isNewUnansweredUser || (state.pending !== null && newUser !== null));
+    if (!state.workingSeen && !completionAdvanced && !interruptedWithNewUser) {
       this.clearTranscriptSettle();
       return;
     }
@@ -616,32 +620,7 @@ export class LiveSession {
     const settleMs = this.session.deps.transcriptIdleSettleMs ?? DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS;
     const remaining = settleMs - (now - this.transcriptIdleSince);
     if (remaining <= 0) {
-      const wasInterrupted = state.tracker.isInterrupted;
-      const pendingText = state.pending?.text;
-      state.tracker.observeNativeTurnEnd(wasInterrupted ? "aborted" : "completed");
-      state.workingSeen = false;
-      retainUncorrelatedPending(this.session);
-      state.pending = null;
-      state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? state.turnBaselineEndId;
-      if (state.snapshot?.turnState === "working" && state.snapshot.chainHead !== null) {
-        state.settledWorkingHead = state.snapshot.chainHead;
-      }
-      if (unansweredUser !== null && isNewUnansweredUser && wasInterrupted) {
-        const noteId = `${unansweredUser.id}:interrupted`;
-        if (!state.timeline.has(noteId)) {
-          const noteItem = {
-            type: "notification" as const,
-            id: noteId,
-            level: "info" as const,
-            message: `Stopped before ${this.session.adapter.label} replied — this prompt was interrupted and may still be in the terminal input box.`,
-          };
-          state.timeline.set(noteId, { digest: hashItem(noteItem), item: noteItem });
-          this.session.emit({ type: "timeline.item", sessionId: this.session.sessionId, item: noteItem });
-        }
-      }
-      if (wasInterrupted && pendingText !== undefined && (!isNewUnansweredUser || this.session.adapter.discardRestoredPrompt)) {
-        void this.session.discardRestoredPrompt(pendingText, generation);
-      }
+      settleTranscriptIdleTurn(this.session, this.lastTranscriptReadFailed, generation);
       this.activeCompletionBaseline = null;
       this.clearTranscriptSettle();
       this.reconcileQueuedPromptExpiry();
@@ -695,7 +674,9 @@ export class LiveSession {
     });
     const entryMissing =
       transcriptSafe &&
-      !snap!.items.some((item) => item.type === "user_message" && !pending.previousUserIds.has(item.id));
+      latestNewUserItem(snap, pending.previousUserIds, {
+        transcriptReadFailed: this.lastTranscriptReadFailed,
+      }) === null;
     const label = session.adapter.label;
     const verdict = state.tracker.observeEarlyAbort({ status: state.status, entryMissing },
       `Stopped before ${label} started this turn; nothing was sent to the model.`);

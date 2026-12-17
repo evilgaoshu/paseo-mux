@@ -1,7 +1,9 @@
 import { connectivityTargetLabel, fillAttachPlaceholder } from "./backend/attach.js";
 import type { RestoredPromptOutcome } from "./harness/types.js";
+import { retainUncorrelatedPending } from "./live-session-correlation.js";
 import type { PromptResult } from "./prompt-idempotency.js";
 import type { MuxHarnessSession } from "./session.js";
+import { classifyInterruptedSettle, hashItem, type InterruptedSettleAction } from "./timeline.js";
 import type { TurnEffect } from "./turns.js";
 
 export interface TurnEffectHooks {
@@ -71,6 +73,67 @@ export function applyTurnEffect(session: MuxHarnessSession, effect: TurnEffect, 
 /** Resolve backend-aware attach instructions for the fallback blocked-approval notice. */
 function blockedDescription(session: MuxHarnessSession): string {
   return fillAttachPlaceholder(session.adapter.blockedHint, session.state.binding.terminalId);
+}
+
+/**
+ * Complete a transcript-mode idle-settle turn once `transcriptIdleSettleMs` has elapsed:
+ * closes the tracker turn, updates transcript baseline / `settledWorkingHead`, and — when
+ * interrupted — applies the notification and optional restored-prompt discard from `classifyInterruptedSettle`.
+ */
+export function settleTranscriptIdleTurn(
+  session: MuxHarnessSession,
+  transcriptReadFailed: boolean,
+  generation: number,
+): void {
+  const state = session.state;
+  const wasInterrupted = state.tracker.isInterrupted;
+  const pending = state.pending;
+  const action = wasInterrupted
+    ? classifyInterruptedSettle({
+        snapshot: state.snapshot,
+        transcriptReadFailed,
+        hasPendingPrompt: pending !== null,
+        previousUserIds: pending?.previousUserIds,
+        adapterLabel: session.adapter.label,
+        adapterCanDiscardRestoredPrompt: Boolean(session.adapter.discardRestoredPrompt),
+      })
+    : null;
+  state.tracker.observeNativeTurnEnd(wasInterrupted ? "aborted" : "completed");
+  state.workingSeen = false;
+  retainUncorrelatedPending(session);
+  state.pending = null;
+  state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? state.turnBaselineEndId;
+  if (state.snapshot?.turnState === "working" && state.snapshot.chainHead !== null) {
+    state.settledWorkingHead = state.snapshot.chainHead;
+  }
+  if (action) {
+    applyInterruptedSettleEffects(session, action, pending?.text, generation);
+  }
+}
+
+/**
+ * Apply the timeline notification and optional restored-prompt discard decided by `classifyInterruptedSettle`.
+ */
+export function applyInterruptedSettleEffects(
+  session: MuxHarnessSession,
+  action: InterruptedSettleAction,
+  pendingText: string | undefined,
+  generation: number,
+): void {
+  const { timeline } = session.state;
+  if (action.notification && !timeline.has(action.notification.id)) {
+    const noteItem = {
+      type: "notification" as const,
+      id: action.notification.id,
+      level: "info" as const,
+      message: action.notification.message,
+    };
+    timeline.set(noteItem.id, { digest: hashItem(noteItem), item: noteItem });
+    session.emit({ type: "timeline.item", sessionId: session.sessionId, item: noteItem });
+  }
+  if (action.discardRestoredPrompt && pendingText !== undefined) {
+    void session.discardRestoredPrompt(pendingText, generation);
+  }
 }
 
 /**

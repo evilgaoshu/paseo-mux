@@ -968,4 +968,62 @@ describe("MuxHarnessSession early-Stop recovery & safety invariants (#386)", () 
       },
     });
   });
+
+  it("omits restored-prompt notice and emits a single cancel confirmation on mid-tool Stop without native abort (#442)", async () => {
+    const sessionId = "66666666-6666-6666-6666-666666666666";
+    const { session, agent, file, events } = await setupClaudeSession({ sessionId });
+
+    await session.prompt(promptOf("m-mid-tool", "Run slow build"));
+    await appendFile(
+      file,
+      `${[
+        line({
+          type: "user",
+          uuid: "u-mid-tool",
+          parentUuid: "sys-dur-1",
+          timestamp: "2026-12-14T06:20:00.000Z",
+          message: { role: "user", content: "Run slow build" },
+        }),
+        line({
+          type: "assistant",
+          uuid: "a-mid-tool",
+          parentUuid: "u-mid-tool",
+          timestamp: "2026-12-14T06:20:01.000Z",
+          message: {
+            id: "msg-mid-tool",
+            role: "assistant",
+            content: [{ type: "tool_use", id: "toolu_mid_1", name: "Bash", input: { command: "sleep 60" } }],
+            stop_reason: "tool_use",
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    agent.agent_status = "working";
+    agent.state_change_seq = 2;
+    await session.live.reconcile();
+
+    await session.interrupt("stop-mid-tool");
+    agent.agent_status = "idle";
+    agent.state_change_seq = 3;
+    await session.live.reconcile();
+    await new Promise((r) => setTimeout(r, 70));
+    await session.live.reconcile();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(session.state.tracker.activeTurn).toBeNull();
+    expect(events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
+    expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "restored-prompt")).toEqual([]);
+    expect(
+      events.flatMap((e) =>
+        e.type === "timeline.item" && e.item.type === "notification" ? [e.item] : [],
+      ),
+    ).toEqual([
+      {
+        type: "notification",
+        id: `claude:${sessionId}:["u-mid-tool","user",0]:interrupted`,
+        level: "info",
+        message: "Stopped Claude Code — turn interrupted.",
+      },
+    ]);
+  });
 });
