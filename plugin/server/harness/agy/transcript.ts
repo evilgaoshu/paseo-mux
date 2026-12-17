@@ -2,7 +2,21 @@ import { cleanIso, cleanModel } from "../../activity.js";
 import { parseJsonlRecords } from "../jsonl-tail.js";
 import type { NativeTurnEnd, TranscriptSnapshot, TranscriptUsage } from "../types.js";
 
-export type AgyStatus = "DONE" | "RUNNING" | "ERROR" | string;
+export type AgyStatus = "DONE" | "RUNNING" | "ERROR" | "CANCELED" | "CANCELLED" | "INVALID" | string;
+
+export function isAgyCanceledStatus(status: string): boolean {
+  return status === "CANCELED" || status === "CANCELLED";
+}
+
+export function nextAgyStepOccurrence(counts: Map<number, number>, stepIndex: number): number {
+  const occurrence = counts.get(stepIndex) ?? 0;
+  counts.set(stepIndex, occurrence + 1);
+  return occurrence;
+}
+
+export function formatAgyStepId(stepIndex: number, occurrence: number): string {
+  return occurrence === 0 ? String(stepIndex) : `${stepIndex}#${occurrence}`;
+}
 
 export interface AgyToolCall {
   id?: string;
@@ -363,14 +377,22 @@ const TERMINAL_WAIT_TOOLS = new Set(["swarm_wait"]);
  *
  * `SYSTEM_MESSAGE` has already been removed by `parseAgyEntries`.
  * - `USER_INPUT` opens a turn (`working`).
- * - `PLANNER_RESPONSE` with `toolCalls.length > 0` keeps the turn `working` and queues `N` expected
- *   `GENERIC` tool results (matched by tool call ID when present, with FIFO fallback when IDs are absent).
- * - `GENERIC` resolves one expected tool result: if a terminal wait/park tool (e.g. `swarm_wait`)
- *   completed cleanly in the batch and no pending tools remain, the turn settles to `idle` + `completed`;
- *   otherwise the turn stays `working` while awaiting remaining tool results or the follow-up `PLANNER_RESPONSE`.
- * - `PLANNER_RESPONSE` with no tool calls settles the turn (`idle` + `completed`, or `idle` + `error`
- *   if `error` is present or `status === "ERROR"`).
+ * - `PLANNER_RESPONSE` with `status === "CANCELED"` / `"CANCELLED"` settles the turn immediately
+ *   (`idle` + `aborted`), even when `tool_calls` were already serialized on the canceled step.
+ * - `PLANNER_RESPONSE` with `error` or `status === "ERROR"` settles the turn (`idle` + `error`),
+ *   even when unexecuted `tool_calls` were serialized before the stream errored.
+ * - `PLANNER_RESPONSE` with `status === "DONE"` or `"RUNNING"` and `toolCalls.length > 0` keeps the
+ *   turn `working` and queues `N` expected `GENERIC` tool results (matched by tool call ID when
+ *   present, with FIFO fallback when IDs are absent).
+ * - `GENERIC` with `status === "CANCELED"` / `"CANCELLED"` clears pending tools and settles the turn
+ *   (`idle` + `aborted`); otherwise it resolves one expected tool result (if a terminal wait/park
+ *   tool such as `swarm_wait` completed cleanly in the batch and no pending tools remain, the turn
+ *   settles to `idle` + `completed`; otherwise the turn stays `working`).
+ * - `PLANNER_RESPONSE` with `status === "DONE"` and no tool calls settles the turn (`idle` +
+ *   `completed`); any unrecognized status stays fail-closed (`turnState: "unknown"`).
  * - `ERROR_MESSAGE` settles the turn with `idle` + `lastTurnEnd: "error"`.
+ * - Repeated `stepIndex` values (written when Antigravity rolls back its step counter after an
+ *   interrupt/cancel) receive deterministic `#<n>` suffixes so `lastTurnEndId` stays unique.
  */
 export interface AgyObservationState {
   model?: string;
@@ -382,6 +404,7 @@ export interface AgyObservationState {
   lastTurnEndId?: string;
   readonly pendingTools: PendingAgyToolQueue<string>;
   completedTerminalWaitInBatch: boolean;
+  readonly stepOccurrences: Map<number, number>;
 }
 
 export function createAgyObservationState(): AgyObservationState {
@@ -391,20 +414,23 @@ export function createAgyObservationState(): AgyObservationState {
     turnState: "idle",
     pendingTools: new PendingAgyToolQueue<string>(),
     completedTerminalWaitInBatch: false,
+    stepOccurrences: new Map(),
   };
 }
 
 export function foldAgyObservation(state: AgyObservationState, entries: readonly AgyEntry[]): void {
   const { pendingTools } = state;
   for (const entry of entries) {
-    const stepId = String(entry.stepIndex);
+    if (entry.type === "BACKGROUND_TASK_RESULT") continue;
+    const stepId = formatAgyStepId(entry.stepIndex, nextAgyStepOccurrence(state.stepOccurrences, entry.stepIndex));
     switch (entry.type) {
       case "USER_INPUT": {
         pendingTools.clear();
         state.completedTerminalWaitInBatch = false;
         state.turnState = "working";
         state.lastTurnEnd = undefined;
-        state.lastTurnEndId = undefined;        break;
+        state.lastTurnEndId = undefined;
+        break;
       }
       case "PLANNER_RESPONSE": {
         if (entry.model) state.model = entry.model;
@@ -424,27 +450,41 @@ export function foldAgyObservation(state: AgyObservationState, entries: readonly
           state.latestContextUsed = (entry.inputTokens ?? 0) + (entry.cacheReadTokens ?? 0);
         }
 
-        if (entry.toolCalls.length > 0) {
+        if (isAgyCanceledStatus(entry.status)) {
+          pendingTools.clear();
           state.completedTerminalWaitInBatch = false;
-          for (const call of entry.toolCalls) pendingTools.push(call.name, call.id);
-          state.turnState = "working";
-          state.lastTurnEnd = undefined;
-          state.lastTurnEndId = undefined;
+          state.turnState = "idle";
+          state.lastTurnEnd = "aborted";
+          state.lastTurnEndId = stepId;
         } else if (entry.error || entry.status === "ERROR") {
           pendingTools.clear();
           state.completedTerminalWaitInBatch = false;
           state.turnState = "idle";
           state.lastTurnEnd = "error";
-          state.lastTurnEndId = stepId;        } else if (entry.status === "RUNNING") {
+          state.lastTurnEndId = stepId;
+        } else if (entry.status === "RUNNING") {
+          if (entry.toolCalls.length > 0) {
+            state.completedTerminalWaitInBatch = false;
+            for (const call of entry.toolCalls) pendingTools.push(call.name, call.id);
+          }
           state.turnState = "working";
           state.lastTurnEnd = undefined;
           state.lastTurnEndId = undefined;
         } else if (entry.status === "DONE") {
-          pendingTools.clear();
-          state.completedTerminalWaitInBatch = false;
-          state.turnState = "idle";
-          state.lastTurnEnd = "completed";
-          state.lastTurnEndId = stepId;        } else {
+          if (entry.toolCalls.length > 0) {
+            state.completedTerminalWaitInBatch = false;
+            for (const call of entry.toolCalls) pendingTools.push(call.name, call.id);
+            state.turnState = "working";
+            state.lastTurnEnd = undefined;
+            state.lastTurnEndId = undefined;
+          } else {
+            pendingTools.clear();
+            state.completedTerminalWaitInBatch = false;
+            state.turnState = "idle";
+            state.lastTurnEnd = "completed";
+            state.lastTurnEndId = stepId;
+          }
+        } else {
           state.turnState = "unknown";
           state.lastTurnEnd = undefined;
           state.lastTurnEndId = undefined;
@@ -453,6 +493,14 @@ export function foldAgyObservation(state: AgyObservationState, entries: readonly
       }
       case "GENERIC": {
         const completedTool = pendingTools.take(entry.toolCallId);
+        if (isAgyCanceledStatus(entry.status)) {
+          pendingTools.clear();
+          state.completedTerminalWaitInBatch = false;
+          state.turnState = "idle";
+          state.lastTurnEnd = "aborted";
+          state.lastTurnEndId = stepId;
+          break;
+        }
         const isCleanDone = entry.status === "DONE" && !entry.error;
         if (completedTool !== undefined && TERMINAL_WAIT_TOOLS.has(completedTool) && isCleanDone) {
           state.completedTerminalWaitInBatch = true;
@@ -466,7 +514,8 @@ export function foldAgyObservation(state: AgyObservationState, entries: readonly
           if (pendingTools.size === 0) state.completedTerminalWaitInBatch = false;
           state.turnState = "working";
           state.lastTurnEnd = undefined;
-          state.lastTurnEndId = undefined;        }
+          state.lastTurnEndId = undefined;
+        }
         break;
       }
       case "ERROR_MESSAGE": {
@@ -474,10 +523,9 @@ export function foldAgyObservation(state: AgyObservationState, entries: readonly
         state.completedTerminalWaitInBatch = false;
         state.turnState = "idle";
         state.lastTurnEnd = "error";
-        state.lastTurnEndId = stepId;        break;
-      }
-      case "BACKGROUND_TASK_RESULT":
+        state.lastTurnEndId = stepId;
         break;
+      }
     }
   }
 }

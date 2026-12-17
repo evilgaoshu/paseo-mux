@@ -34,6 +34,7 @@ import {
   foldAgyObservation,
   observeAgyEntries,
   parseAgyEntries,
+  type AgyEntry,
   type AgyObservationState,
 } from "./transcript.js";
 
@@ -73,6 +74,20 @@ export interface AgyIncrementalState {
   readonly timeline: AgyTimelineState;
   readonly observation: AgyObservationState;
   readonly chainIds: string[];
+  readonly chainKeyOccurrences: Map<string, number>;
+}
+
+function appendAgyChainIds(
+  chainIds: string[],
+  occurrences: Map<string, number>,
+  entries: readonly AgyEntry[],
+): void {
+  for (const entry of entries) {
+    const base = `${entry.stepIndex}:${entry.type}`;
+    const count = occurrences.get(base) ?? 0;
+    occurrences.set(base, count + 1);
+    chainIds.push(count === 0 ? base : `${base}#${count}`);
+  }
 }
 
 export function parseAgySnapshot(
@@ -83,7 +98,8 @@ export function parseAgySnapshot(
   const entries = parseAgyEntries(lines);
   const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
   const observed = observeAgyEntries(entries);
-  const chainIds = entries.map((entry) => `${entry.stepIndex}:${entry.type}`);
+  const chainIds: string[] = [];
+  appendAgyChainIds(chainIds, new Map(), entries);
   return {
     items,
     timestamps,
@@ -105,15 +121,14 @@ export function createAgyIncrementalParser(namespace: string): IncrementalJsonlP
       timeline: createAgyTimelineState(namespace),
       observation: createAgyObservationState(),
       chainIds: [],
+      chainKeyOccurrences: new Map(),
     }),
     fold(state, newLines, startLineIndex) {
       const entries = parseAgyEntries(newLines, startLineIndex);
       if (!entries.length) return;
       foldAgyTimeline(state.timeline, entries);
       foldAgyObservation(state.observation, entries);
-      for (const entry of entries) {
-        state.chainIds.push(`${entry.stepIndex}:${entry.type}`);
-      }
+      appendAgyChainIds(state.chainIds, state.chainKeyOccurrences, entries);
     },
     chainGeneration: () => 0,
     toSnapshot(state, { updatedAt }) {
