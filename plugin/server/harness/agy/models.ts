@@ -8,7 +8,6 @@ import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
 import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../types.js";
 import { agyDataDir } from "./paths.js";
 import { buildAgyUsageEnv, resolveAgyBinary, type AgyExecFn } from "./quota.js";
-import { agyContextWindowMaxTokens } from "./transcript.js";
 
 const AGY_MODELS_TIMEOUT_MS = 15_000;
 const MAX_SETTINGS_BYTES = 128 * 1024;
@@ -47,6 +46,65 @@ interface GroupedAgyModel {
   rawLabels: Map<string, string>;
 }
 
+/** Resolve known context window size (in tokens) for an Antigravity model ID. */
+export function agyContextWindowMaxTokens(model: string | undefined): number | undefined {
+  if (!model) return undefined;
+  const normalized = model.trim().toLowerCase().replace(/^[^/]+\//, "");
+  if (normalized.startsWith("gemini-") || normalized === "gemini") return 1_000_000;
+  if (normalized.startsWith("claude-") || normalized === "claude") {
+    return /(?:^|[-_\s[])1m(?:\]|$)/.test(normalized) ? 1_000_000 : 200_000;
+  }
+  if (/^(?:gpt-|o3(?:\b|[-_])|o4(?:\b|[-_]))/.test(normalized)) return 200_000;
+  return undefined;
+}
+
+/**
+ * Split an effort-suffixed Antigravity model ID (e.g. `gemini-4-neon-high`) into its canonical
+ * base model ID (`gemini-4-neon`) and lowercase thinking level (`high`). Bare effort tokens
+ * (`high`) or provider-only prefixes (`provider/-high`) are left intact.
+ */
+export function splitAgyModelEffort(
+  rawModel: string | null | undefined,
+): { model?: string; thinkingLevel?: string } {
+  const trimmed = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (!trimmed) return {};
+  const match = EFFORT_ID_SUFFIX_RE.exec(trimmed);
+  if (match && !match[1]!.endsWith("/")) {
+    return { model: match[1]!, thinkingLevel: match[2]!.toLowerCase() };
+  }
+  return { model: trimmed };
+}
+
+/**
+ * Normalize an Antigravity model + thinkingOption pair into the canonical grouped catalog model ID
+ * and thinking level. Exact catalog matches are preserved; explicit `thinkingOption` wins over an
+ * inferred model suffix.
+ */
+export function normalizeAgyModelConfig(
+  selection: { model?: string | null; thinkingOption?: string | null },
+  catalogModels?: readonly HarnessModel[] | null,
+): { model?: string; thinkingOption?: string } {
+  const rawModel = typeof selection.model === "string" ? selection.model.trim() : "";
+  const rawThinking = typeof selection.thinkingOption === "string" ? selection.thinkingOption.trim() : "";
+  const explicitThinking = rawThinking || undefined;
+  if (!rawModel || rawModel === NATIVE_DEFAULT_MODEL) {
+    return explicitThinking ? { thinkingOption: explicitThinking } : {};
+  }
+  if (catalogModels?.some((candidate) => candidate.id === rawModel)) {
+    return {
+      model: rawModel,
+      ...(explicitThinking ? { thinkingOption: explicitThinking } : {}),
+    };
+  }
+  const split = splitAgyModelEffort(rawModel);
+  const model = split.model ?? rawModel;
+  const thinkingOption = explicitThinking ?? split.thinkingLevel;
+  return {
+    model,
+    ...(thinkingOption ? { thinkingOption } : {}),
+  };
+}
+
 /** Validate a model ID before passing it to `agy --model`. */
 export function isSafeAgyModelId(value: string): boolean {
   return SAFE_MODEL_ID_RE.test(value);
@@ -54,12 +112,13 @@ export function isSafeAgyModelId(value: string): boolean {
 
 /** Build `agy` launch CLI arguments from a Paseo session config. */
 export function agyLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): string[] {
+  const normalized = normalizeAgyModelConfig(config);
   const args: string[] = [];
-  const model = typeof config.model === "string" ? config.model.trim() : "";
+  const model = normalized.model ?? "";
   if (model && model !== NATIVE_DEFAULT_MODEL && isSafeAgyModelId(model)) {
     args.push("--model", model);
   }
-  const rawThinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim().toLowerCase() : "";
+  const rawThinking = (normalized.thinkingOption ?? "").trim().toLowerCase();
   const effort = rawThinking === "off" ? "none" : rawThinking;
   if (effort && AGY_LAUNCH_EFFORTS.has(effort)) {
     args.push("--effort", effort);
@@ -117,16 +176,17 @@ export function parseAgyModelsOutput(
   const orderedKeys: string[] = [];
 
   for (const row of rows) {
-    const idMatch = EFFORT_ID_SUFFIX_RE.exec(row.id);
+    const split = splitAgyModelEffort(row.id);
     const labelMatch = EFFORT_LABEL_SUFFIX_RE.exec(row.label);
     const isEffortVariant =
-      idMatch !== null &&
+      split.thinkingLevel !== undefined &&
+      split.model !== undefined &&
       labelMatch !== null &&
-      idMatch[2]!.toLowerCase() === labelMatch[2]!.toLowerCase();
+      split.thinkingLevel === labelMatch[2]!.toLowerCase();
 
-    const baseId = isEffortVariant ? idMatch[1]! : row.id;
+    const baseId = isEffortVariant ? split.model! : row.id;
     const baseLabel = isEffortVariant ? labelMatch[1]!.trim() || baseId : row.label;
-    const effort = isEffortVariant ? idMatch[2]!.toLowerCase() : null;
+    const effort = isEffortVariant ? split.thinkingLevel! : null;
 
     let group = groups.get(baseId);
     if (!group) {

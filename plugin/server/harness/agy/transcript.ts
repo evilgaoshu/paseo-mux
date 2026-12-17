@@ -1,6 +1,9 @@
 import { cleanIso, cleanModel } from "../../activity.js";
 import { parseJsonlRecords } from "../jsonl-tail.js";
 import type { NativeTurnEnd, TranscriptSnapshot, TranscriptUsage } from "../types.js";
+import { agyContextWindowMaxTokens, splitAgyModelEffort } from "./models.js";
+
+export { agyContextWindowMaxTokens };
 
 export type AgyStatus = "DONE" | "RUNNING" | "ERROR" | "CANCELED" | "CANCELLED" | "INVALID" | string;
 
@@ -99,25 +102,9 @@ export interface AgyObservation {
   lastTurnEndId?: string;
 }
 
-const THINKING_SUFFIX_RE = /(?:^|[-_:/])(minimal|low|medium|high|xhigh|max)$/i;
-
 /** Extract an effort/thinking suffix from an Antigravity model ID (e.g. `gemini-4-neon-high` -> `"high"`). */
 export function extractAgyThinkingLevel(model: string | undefined): string | undefined {
-  if (!model) return undefined;
-  const match = THINKING_SUFFIX_RE.exec(model.trim());
-  return match ? match[1]!.toLowerCase() : undefined;
-}
-
-/** Resolve known context window size (in tokens) for an Antigravity model ID. */
-export function agyContextWindowMaxTokens(model: string | undefined): number | undefined {
-  if (!model) return undefined;
-  const normalized = model.trim().toLowerCase().replace(/^[^/]+\//, "");
-  if (normalized.startsWith("gemini-") || normalized === "gemini") return 1_000_000;
-  if (normalized.startsWith("claude-") || normalized === "claude") {
-    return /(?:^|[-_\s[])1m(?:\]|$)/.test(normalized) ? 1_000_000 : 200_000;
-  }
-  if (/^(?:gpt-|o3(?:\b|[-_])|o4(?:\b|[-_]))/.test(normalized)) return 200_000;
-  return undefined;
+  return splitAgyModelEffort(model).thinkingLevel;
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -536,8 +523,10 @@ export function agyObservationFromState(state: AgyObservationState): AgyObservat
   const lastTurnEnd: NativeTurnEnd | undefined = hasPending ? undefined : state.lastTurnEnd;
   const lastTurnEndId: string | undefined = hasPending ? undefined : state.lastTurnEndId;
 
-  const thinkingLevel = extractAgyThinkingLevel(state.model);
-  const maxTokens = agyContextWindowMaxTokens(state.model);
+  const normalized = splitAgyModelEffort(state.model);
+  const model = normalized.model;
+  const thinkingLevel = normalized.thinkingLevel;
+  const maxTokens = agyContextWindowMaxTokens(model ?? state.model);
   const usage: AgyUsageTotals = { ...state.usage };
   const transcriptUsage: TranscriptUsage | undefined = state.sawUsage
     ? {
@@ -549,7 +538,7 @@ export function agyObservationFromState(state: AgyObservationState): AgyObservat
       }
     : undefined;
 
-  return { model: state.model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };
+  return { model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };
 }
 
 export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation {

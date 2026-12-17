@@ -283,6 +283,7 @@ interface FakeClaudeEvent {
   sessionId: string;
   event: string;
   text?: string;
+  command?: string;
   reason?: string;
   signal?: string;
   oldSessionId?: string | null;
@@ -543,6 +544,14 @@ describe.skipIf(!runnable)("real Paseo frontend Playwright E2E (test:e2e:fronten
     }
 
     await writeFile(join(root, "c", "herdr-core", "config.toml"), 'notes = false\nshell = ["/bin/sh"]\n', "utf8");
+
+    // Seed `~/.claude/settings.json` with a configured model so `mux-claude` exposes a concrete catalog
+    // (no `native-default` entry), matching real configured Claude / Codex / Pi / Agy catalogs (#438).
+    await writeFile(
+      join(root, "h", ".claude", "settings.json"),
+      JSON.stringify({ model: "claude-sonnet-4-5", effortLevel: "high" }),
+      "utf8",
+    );
 
     // Sanitized Codex model cache so Codex (Mux) exposes models + thinking levels in sandbox HOME (zero tokens).
     await writeFile(
@@ -1549,6 +1558,125 @@ esac
         return extractAgentStatus(await client.fetchAgent(reboundAgentId)) === "idle" ? true : undefined;
       },
       25_000,
+    );
+  }, 90_000);
+
+  it("preserves model and in-place pane reuse across real Paseo Web UI /clear on a bound chat (#438)", async () => {
+    const listTmuxPaneIds = async () => {
+      const { stdout } = await tmux(["list-panes", "-a", "-F", "#{pane_id}"]);
+      return stdout
+        .trim()
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+    };
+    const panesBefore = await listTmuxPaneIds();
+    const eventsBefore = await readFakeClaudeEvents(eventLogPath);
+    const initBefore = [...eventsBefore].reverse().find((e) => e.event === "session_init");
+    expect(initBefore).toBeDefined();
+    const pidBefore = initBefore!.pid;
+    const sessionIdBefore = initBefore!.newSessionId ?? initBefore!.sessionId;
+    const resetsBefore = eventsBefore.filter((e) => e.event === "reset_completed" && e.command === "/clear").length;
+
+    // 1. Confirm native composer model selector displays `claude-sonnet-4-5` on the rebound chat before `/clear`.
+    const modelSelector = desktopPage.locator("[data-testid='combined-model-selector']:visible").first();
+    await waitFor(
+      "model selector shows claude-sonnet-4-5 before /clear",
+      async () => {
+        if ((await modelSelector.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = (await modelSelector.innerText()).trim();
+        return text.includes("claude-sonnet-4-5") ? text : undefined;
+      },
+      15_000,
+    );
+
+    // 2. Empirically check `listProviderControls` response shape against Paseo daemon with carried-over `native-default`.
+    const beforeSnap = await client.fetchAgent(fakeClaudeAgentId);
+    const originBefore = (
+      (beforeSnap as { agent?: { options?: Record<string, unknown> }; options?: Record<string, unknown> }).agent
+        ?.options ?? (beforeSnap as { options?: Record<string, unknown> }).options
+    )?.muxOrigin;
+    expect(originBefore).toBeDefined();
+    const controlsRes = await client.listProviderControls({
+      provider: "mux-claude",
+      cwd: workDir,
+      model: "native-default",
+      providerOptions: { muxOrigin: originBefore as Record<string, unknown> },
+    });
+    expect(controlsRes.error ?? null).toBeNull();
+    expect(controlsRes.options?.muxOrigin).toEqual(originBefore);
+
+    // 3. Trigger real Paseo `/clear` in the Web UI composer.
+    const composer = desktopPage.locator("textarea:visible").first();
+    await composer.waitFor({ state: "visible", timeout: 15_000 });
+    await composer.click();
+    await composer.fill("/clear");
+    const sendBtn = desktopPage.getByRole("button", { name: "Send message", exact: true }).first();
+    await sendBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await sendBtn.click();
+
+    // Wait for Paseo to replace the bound agent tab with a `/clear` draft (old tab detaches).
+    await desktopPage
+      .getByTestId(`workspace-tab-agent_${fakeClaudeAgentId}`)
+      .waitFor({ state: "detached", timeout: 15_000 });
+    await composer.waitFor({ state: "visible", timeout: 15_000 });
+
+    const postClearPrompt = "after-webui-clear-438";
+    await composer.click();
+    await composer.fill(postClearPrompt);
+    await sendBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await sendBtn.click();
+
+    // 4. Verify in-place reuse of the exact same tmux pane (zero extra panes), Turn-1 completion,
+    //    and preserved `claude-sonnet-4-5` in the native Paseo composer model selector.
+    //    (Because the preceding `Restart agent` test relaunched fake-claude with `--resume`, this `/clear`
+    //    takes Stage 2 in-pane restart stripping `--resume`; both Stage 1 and Stage 2 reuse the same pane.)
+    const clearedAgentId = await waitFor(
+      "overview bound to new post-/clear agentId on the same pane",
+      async () => {
+        const overview = await call(muxOverviewRpc, {});
+        const row = overview.workspaces
+          .flatMap((w) => w.tabs.flatMap((t) => t.agents))
+          .find((a) => a.terminalId === fakeClaudePaneId);
+        return row?.paseoAgentId && row.paseoAgentId !== fakeClaudeAgentId ? row.paseoAgentId : undefined;
+      },
+      25_000,
+    );
+    fakeClaudeAgentId = clearedAgentId;
+
+    await waitFor(
+      "post-/clear prompt completed on the reused pane",
+      async () => {
+        const events = await readFakeClaudeEvents(eventLogPath);
+        const promptEvent = [...events].reverse().find((e) => e.event === "prompt_received" && e.text === postClearPrompt);
+        if (!promptEvent) return undefined;
+        const tl = await client.fetchAgentTimeline(clearedAgentId);
+        const hasReply = extractTimelineTexts(tl).some((t) => t.text.includes(`echo: ${postClearPrompt}`));
+        if (!hasReply) return undefined;
+        return extractAgentStatus(await client.fetchAgent(clearedAgentId)) === "idle" ? promptEvent.pid : undefined;
+      },
+      25_000,
+    );
+
+    expect(await listTmuxPaneIds()).toEqual(panesBefore);
+    const eventsAfter = await readFakeClaudeEvents(eventLogPath);
+    const handledAfter = [...eventsAfter].reverse().find((e) => e.event === "prompt_received" && e.text === postClearPrompt);
+    expect(handledAfter).toBeDefined();
+    expect(handledAfter!.sessionId).not.toBe(sessionIdBefore);
+    // Either Stage 1 kept pidBefore with `reset_completed`, or Stage 2 cleanly relaunched in the same pane.
+    const resetsAfter = eventsAfter.filter((e) => e.event === "reset_completed" && e.command === "/clear").length;
+    expect(resetsAfter > resetsBefore || handledAfter!.pid !== pidBefore).toBe(true);
+
+    await waitFor(
+      "native Paseo composer model selector shows claude-sonnet-4-5 after /clear",
+      async () => {
+        if ((await modelSelector.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = (await modelSelector.innerText()).trim();
+        return text.includes("claude-sonnet-4-5") ? text : undefined;
+      },
+      15_000,
     );
   }, 90_000);
 

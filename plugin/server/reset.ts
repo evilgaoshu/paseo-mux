@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { access, constants, realpath as defaultRealpath, stat } from "node:fs/promises";
 import { isAbsolute, normalize, sep } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { supportsApprovals } from "./approvals.js";
 import { sleep as defaultSleep } from "./backend/async.js";
@@ -38,7 +39,7 @@ import { BackendError } from "./backend/types.js";
 
 export { stripSessionArgsFromArgv };
 import { sameRef, sessionRefOf } from "./binding.js";
-import type { HarnessAdapter, PromptDeliveryContext } from "./harness/types.js";
+import type { HarnessAdapter, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
@@ -66,6 +67,10 @@ export interface ResetInPaneDeps {
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
   /** Live local process inspector for confirming a surviving parent shell (default: `readLiveLocalProcess`). */
   inspectLocalProcess?: (pid: number) => Promise<LiveLocalProcess>;
+  /** Whether `NATIVE_DEFAULT_MODEL` is a real selectable model in the provider catalog (default `true`). */
+  nativeDefaultSelectable?: boolean;
+  /** Optional catalog models used to normalize legacy/suffixed origin or config model IDs before planning. */
+  catalogModels?: readonly HarnessModel[] | null;
 }
 
 const START_TIMEOUT_MS = 30_000;
@@ -102,6 +107,45 @@ function isIdleShell(proc: PaneProcessInfo): boolean {
   return isPlainShellForeground(proc);
 }
 
+function normalizeResetInputs(
+  adapter: HarnessAdapter,
+  config: ProviderSessionConfig,
+  origin: ResetOrigin,
+  catalogModels?: readonly HarnessModel[] | null,
+): { config: ProviderSessionConfig; origin: ResetOrigin } {
+  if (typeof adapter.normalizeModelConfig !== "function") {
+    return { config, origin };
+  }
+  const normalizedOrigin = adapter.normalizeModelConfig(
+    { model: origin.model, thinkingOption: origin.thinkingOption },
+    catalogModels,
+  );
+  const nextOrigin: ResetOrigin = {
+    terminalId: origin.terminalId,
+    ...(origin.paneId ? { paneId: origin.paneId } : {}),
+    ...(normalizedOrigin.model ? { model: normalizedOrigin.model } : {}),
+    ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
+  };
+  const rawConfigModel = typeof config.model === "string" ? config.model.trim() : "";
+  const isNativeDefault = rawConfigModel === NATIVE_DEFAULT_MODEL;
+  const normalizedConfig = adapter.normalizeModelConfig(
+    { model: isNativeDefault ? undefined : config.model, thinkingOption: config.thinkingOption },
+    catalogModels,
+  );
+  const nextConfig: ProviderSessionConfig = {
+    ...config,
+    ...(isNativeDefault
+      ? { model: NATIVE_DEFAULT_MODEL }
+      : normalizedConfig.model !== undefined
+        ? { model: normalizedConfig.model }
+        : {}),
+    ...(normalizedConfig.thinkingOption !== undefined
+      ? { thinkingOption: normalizedConfig.thinkingOption }
+      : {}),
+  };
+  return { config: nextConfig, origin: nextOrigin };
+}
+
 /**
  * Reset or relaunch a coding agent in-place inside `origin.terminalId` when Paseo's `/clear` or `/new`
  * archived the previous chat and opened a fresh replacement session:
@@ -127,6 +171,16 @@ export async function resetAgentInPane(
   if (remoteHostOf(origin.terminalId) !== null || (origin.paneId && remoteHostOf(origin.paneId) !== null)) {
     return null;
   }
+  const { config: effectiveConfig, origin: effectiveOrigin } = normalizeResetInputs(
+    adapter,
+    config,
+    origin,
+    deps.catalogModels,
+  );
+  const planOptions =
+    deps.nativeDefaultSelectable !== undefined
+      ? { nativeDefaultSelectable: deps.nativeDefaultSelectable }
+      : undefined;
 
   const kind = launch.kind;
   const now = deps.now ?? Date.now;
@@ -346,7 +400,13 @@ export async function resetAgentInPane(
       // Stage 1: Try in-process native reset (`/clear` or `/new`) when `oldRef` is known and not pinned by CLI argv.
       const resetCmd = adapter.inProcessResetCommand;
       const hasArgvPinnedSession = extractSessionRefFromArgv(kind, leaderArgv) !== null;
-      const resetConfigPlan = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
+      const resetConfigPlan = planInPaneResetConfig(
+        launch.args,
+        effectiveConfig,
+        effectiveOrigin,
+        leaderArgv,
+        planOptions,
+      );
       let canApplyConfigInProcess = resetConfigPlan.unchanged;
       if (
         !canApplyConfigInProcess &&
@@ -577,7 +637,13 @@ export async function resetAgentInPane(
   }
 
   // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
-  const { stage2Config, clearArgv } = planInPaneResetConfig(launch.args, config, origin, leaderArgv);
+  const { stage2Config, clearArgv } = planInPaneResetConfig(
+    launch.args,
+    effectiveConfig,
+    effectiveOrigin,
+    leaderArgv,
+    planOptions,
+  );
   const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(stage2Config), clearArgv);
   let name = agentName ?? makeName();
   let namesUsed = 1;

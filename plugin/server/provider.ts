@@ -269,6 +269,7 @@ export function createMuxProvider(
         sessions,
         claims,
         consumedOrigins,
+        modelCache,
         hooks,
         isClosed,
         emit,

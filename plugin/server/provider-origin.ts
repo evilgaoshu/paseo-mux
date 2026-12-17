@@ -1,9 +1,10 @@
 import { z } from "zod";
 import type { ProviderInput } from "@getpaseo/plugin/server/provider";
-import type { HarnessAdapter } from "./harness/types.js";
+import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import type { AgentInfo } from "./backend/protocol.js";
+import type { ModelCache } from "./config.js";
 import type { LaunchResult } from "./launch.js";
 import { resetAgentInPane, type ResetOrigin } from "./reset.js";
 import { liveChat, muxChats, paneProcesses } from "./rpc-chats.js";
@@ -24,6 +25,7 @@ const OriginOptionSchema = z.object({
   thinkingOption: z.string().nullable().optional(),
 });
 const MAX_CONSUMED_ORIGINS = 512;
+const FAST_CATALOG_READ_TIMEOUT_MS = 500;
 
 export interface ParsedOrigin {
   readonly terminalId: string;
@@ -31,6 +33,87 @@ export interface ParsedOrigin {
   readonly agentId: string;
   readonly model?: string;
   readonly thinkingOption?: string;
+}
+
+/** Parse and normalize a raw `muxOrigin` provider option using the adapter's model normalizer when present. */
+export function parseOriginOption(
+  raw: unknown,
+  adapter: HarnessAdapter,
+  catalogModels?: readonly HarnessModel[] | null,
+): ParsedOrigin | null {
+  if (raw === undefined || raw === null) return null;
+  const parsed = OriginOptionSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const rawCandidate = parsed.data;
+  const rawModel =
+    typeof rawCandidate.model === "string" && rawCandidate.model.trim() ? rawCandidate.model.trim() : undefined;
+  const rawThinking =
+    typeof rawCandidate.thinkingOption === "string" && rawCandidate.thinkingOption.trim()
+      ? rawCandidate.thinkingOption.trim()
+      : undefined;
+  const normalized =
+    typeof adapter.normalizeModelConfig === "function"
+      ? adapter.normalizeModelConfig({ model: rawModel, thinkingOption: rawThinking }, catalogModels)
+      : {
+          ...(rawModel && rawModel !== NATIVE_DEFAULT_MODEL ? { model: rawModel } : {}),
+          ...(rawThinking ? { thinkingOption: rawThinking } : {}),
+        };
+  return {
+    terminalId: rawCandidate.terminalId,
+    ...(rawCandidate.paneId ? { paneId: rawCandidate.paneId } : {}),
+    agentId: rawCandidate.agentId,
+    ...(normalized.model ? { model: normalized.model } : {}),
+    ...(normalized.thinkingOption ? { thinkingOption: normalized.thinkingOption } : {}),
+  };
+}
+
+/**
+ * Determine whether `NATIVE_DEFAULT_MODEL` is a selectable model in this provider's catalog.
+ * Never spawns an `"on_demand"` catalog CLI probe on `/clear` or draft controls; performs at most
+ * a bounded local catalog read for fast file-backed catalogs when `allowFastRead` is set.
+ */
+export async function resolveNativeDefaultSelectable(
+  adapter: HarnessAdapter,
+  modelCache: ModelCache | undefined,
+  options?: { allowFastRead?: boolean; cwd?: string; signal?: AbortSignal },
+): Promise<boolean> {
+  if (modelCache && !modelCache.empty) {
+    return modelCache.hasNativeDefaultModel();
+  }
+  if (!adapter.readCatalog) {
+    return true;
+  }
+  if (adapter.catalogRefresh === "on_demand") {
+    return false;
+  }
+  if (!options?.allowFastRead || options.signal?.aborted) {
+    return true;
+  }
+  const ac = new AbortController();
+  const onParentAbort = () => ac.abort();
+  options.signal?.addEventListener("abort", onParentAbort, { once: true });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const catalog = await Promise.race([
+      adapter.readCatalog({ cwd: options.cwd, signal: ac.signal }),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          ac.abort();
+          resolve(null);
+        }, FAST_CATALOG_READ_TIMEOUT_MS);
+      }),
+    ]);
+    if (catalog && catalog.models.length > 0) {
+      modelCache?.update(catalog);
+      return catalog.models.some((model) => model.id === NATIVE_DEFAULT_MODEL);
+    }
+  } catch {
+    // Fail closed to `true` when fast local catalog discovery cannot confirm.
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onParentAbort);
+  }
+  return true;
 }
 export type ResetInPaneFn = (
   config: Parameters<NonNullable<SessionDeps["launch"]>>[0],
@@ -61,6 +144,7 @@ export function buildResetInPane(
   adapter: HarnessAdapter,
   deps: Pick<SessionDeps, "request" | "capabilities">,
   hooks: { launch?: SessionDeps["launch"]; resetInPane?: ResetInPaneFn },
+  options?: { getNativeDefaultSelectable?: () => boolean; modelCache?: ModelCache },
 ): ResetInPaneFn | null {
   return (
     hooks.resetInPane ??
@@ -70,6 +154,10 @@ export function buildResetInPane(
             {
               request: deps.request,
               ...(deps.capabilities ? { capabilities: deps.capabilities } : {}),
+              ...(options?.getNativeDefaultSelectable
+                ? { nativeDefaultSelectable: options.getNativeDefaultSelectable() }
+                : {}),
+              ...(options?.modelCache ? { catalogModels: options.modelCache.models } : {}),
             },
             adapter,
             cfg,
@@ -88,6 +176,7 @@ export interface ResolveEligibleOriginParams {
   hasWorkspaceOption: boolean;
   resetInPane: ResetInPaneFn | null;
   consumedOrigins: ConsumedOriginTracker;
+  modelCache?: ModelCache;
   hooks: {
     openSessions?: OpenSessions;
     getPaseo?: () => PaseoSessionApi | null;
@@ -98,10 +187,9 @@ export interface ResolveEligibleOriginParams {
 }
 
 export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams): Promise<ParsedOrigin | null> {
-  const { adapter, resolver, deps, inputConfig, hasWorkspaceOption, resetInPane, consumedOrigins, hooks, isClosed, reqSignal } = params;
+  const { adapter, resolver, deps, inputConfig, hasWorkspaceOption, resetInPane, consumedOrigins, modelCache, hooks, isClosed, reqSignal } = params;
   const originRaw = inputConfig.providerOptions?.[MUX_ORIGIN_OPTION];
-  const parsedOrigin =
-    originRaw !== undefined && originRaw !== null ? OriginOptionSchema.safeParse(originRaw) : null;
+  const parsedOrigin = parseOriginOption(originRaw, adapter, modelCache?.models);
   const explicitBackendOpt = inputConfig.providerOptions?.[MUX_BACKEND_OPTION];
   const explicitBackendKind =
     explicitBackendOpt === "herdr-core" || explicitBackendOpt === "rex" || explicitBackendOpt === "tmux"
@@ -110,36 +198,24 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
   const originMatchesExplicitTarget =
     !hasWorkspaceOption &&
     (!explicitBackendKind ||
-      !parsedOrigin?.success ||
-      backendKindOfBackendId(parsedOrigin.data.terminalId) === explicitBackendKind);
+      !parsedOrigin ||
+      backendKindOfBackendId(parsedOrigin.terminalId) === explicitBackendKind);
   const currentAgentId = inputConfig.env?.PASEO_AGENT_ID || null;
 
   if (
-    !parsedOrigin?.success ||
+    !parsedOrigin ||
     !originMatchesExplicitTarget ||
     resetInPane === null ||
-    parsedOrigin.data.agentId === currentAgentId ||
-    consumedOrigins.has(parsedOrigin.data.agentId) ||
-    remoteHostOf(parsedOrigin.data.terminalId) !== null ||
-    (parsedOrigin.data.paneId && remoteHostOf(parsedOrigin.data.paneId) !== null) ||
-    (hooks.openSessions?.byAgentId(parsedOrigin.data.agentId).length ?? 0) !== 0
+    parsedOrigin.agentId === currentAgentId ||
+    consumedOrigins.has(parsedOrigin.agentId) ||
+    remoteHostOf(parsedOrigin.terminalId) !== null ||
+    (parsedOrigin.paneId && remoteHostOf(parsedOrigin.paneId) !== null) ||
+    (hooks.openSessions?.byAgentId(parsedOrigin.agentId).length ?? 0) !== 0
   ) {
     return null;
   }
 
-  const rawCandidate = parsedOrigin.data;
-  const originModel = typeof rawCandidate.model === "string" && rawCandidate.model.trim() ? rawCandidate.model.trim() : undefined;
-  const originThinking =
-    typeof rawCandidate.thinkingOption === "string" && rawCandidate.thinkingOption.trim()
-      ? rawCandidate.thinkingOption.trim()
-      : undefined;
-  const candidate: ParsedOrigin = {
-    terminalId: rawCandidate.terminalId,
-    ...(rawCandidate.paneId ? { paneId: rawCandidate.paneId } : {}),
-    agentId: rawCandidate.agentId,
-    ...(originModel ? { model: originModel } : {}),
-    ...(originThinking ? { thinkingOption: originThinking } : {}),
-  };
+  const candidate: ParsedOrigin = parsedOrigin;
   let allowReuse = true;
   const paseo = hooks.getPaseo?.() ?? null;
   const knownArchived = hooks.isAgentArchived?.(candidate.agentId) === true;
@@ -197,7 +273,46 @@ export interface WrapLaunchWithOriginReuseParams {
   pendingSteers?: PendingSteerStore;
   /** Preserve an explicit `native-default` model choice into `resetInPane` without exposing it to `session.create()` or fallback `launch()`. */
   requestedNativeDefaultModel?: boolean;
+  /** Whether `NATIVE_DEFAULT_MODEL` is a selectable catalog entry (default `true`). */
+  nativeDefaultSelectable?: boolean;
+  modelCache?: ModelCache;
   isClosed: () => boolean;
+}
+
+function computeResetSeed(params: {
+  adapter: HarnessAdapter;
+  config: Parameters<NonNullable<SessionDeps["launch"]>>[0];
+  eligibleOrigin: ParsedOrigin;
+  requestedNativeDefaultModel: boolean;
+  nativeDefaultSelectable: boolean;
+  catalogModels?: readonly HarnessModel[] | null;
+}): { model?: string; thinkingOption?: string } | null {
+  const { adapter, config, eligibleOrigin, requestedNativeDefaultModel, nativeDefaultSelectable, catalogModels } = params;
+  const rawConfigModel = typeof config.model === "string" ? config.model.trim() : "";
+  const rawConfigThinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim() : "";
+  const normalizedConfig =
+    typeof adapter.normalizeModelConfig === "function"
+      ? adapter.normalizeModelConfig(
+          { model: rawConfigModel || undefined, thinkingOption: rawConfigThinking || undefined },
+          catalogModels,
+        )
+      : {
+          ...(rawConfigModel && rawConfigModel !== NATIVE_DEFAULT_MODEL ? { model: rawConfigModel } : {}),
+          ...(rawConfigThinking ? { thinkingOption: rawConfigThinking } : {}),
+        };
+  const explicitResetToDefault = requestedNativeDefaultModel && nativeDefaultSelectable;
+  const model = normalizedConfig.model ?? (explicitResetToDefault ? undefined : eligibleOrigin.model);
+  const sameAsOriginModel = Boolean(model && eligibleOrigin.model && model === eligibleOrigin.model);
+  const thinkingOption =
+    normalizedConfig.thinkingOption ??
+    (!explicitResetToDefault && (sameAsOriginModel || (!model && !eligibleOrigin.model))
+      ? eligibleOrigin.thinkingOption
+      : undefined);
+  if (!model && !thinkingOption) return null;
+  return {
+    ...(model ? { model } : {}),
+    ...(thinkingOption ? { thinkingOption } : {}),
+  };
 }
 
 export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParams): void {
@@ -212,6 +327,8 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
     consumedOrigins,
     pendingSteers,
     requestedNativeDefaultModel,
+    nativeDefaultSelectable,
+    modelCache,
     isClosed,
   } = params;
   const launch = deps.launch!;
@@ -232,6 +349,17 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
             if (!deps.claimPane?.(reused.terminalId)) {
               throw new Error(`This ${adapter.label} agent is already open in another conversation`);
             }
+          }
+          const seed = computeResetSeed({
+            adapter,
+            config,
+            eligibleOrigin,
+            requestedNativeDefaultModel: Boolean(requestedNativeDefaultModel),
+            nativeDefaultSelectable: nativeDefaultSelectable ?? true,
+            catalogModels: modelCache?.models ?? null,
+          });
+          if (seed) {
+            session.config.seedResetConfig(seed);
           }
           return reused;
         }

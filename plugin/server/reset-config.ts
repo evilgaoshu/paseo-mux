@@ -94,14 +94,29 @@ function planField(
   return { unchanged: argvAlreadyHasFlagPairs(leaderArgv, requestedArgs), clear: false };
 }
 
+export interface ResetConfigPlanOptions {
+  /**
+   * Whether `NATIVE_DEFAULT_MODEL` is a real selectable model in the provider catalog.
+   * Defaults to `true`; when `false`, an incoming `native-default` model on `/clear` / `/new`
+   * is treated as a carried-over placeholder rather than an explicit reset to CLI default.
+   */
+  readonly nativeDefaultSelectable?: boolean;
+}
+
 function planFields(
   launchArgsFn: LaunchArgsFn,
   config: ProviderSessionConfig,
   origin: ResetOrigin,
   leaderArgv: readonly string[] | null | undefined,
+  options?: ResetConfigPlanOptions,
 ): { model: FieldPlan; thinking: FieldPlan } {
+  const rawRequestedModel = trimmedString(config.model);
+  const requestedModel =
+    rawRequestedModel === NATIVE_DEFAULT_MODEL && options?.nativeDefaultSelectable === false
+      ? ""
+      : rawRequestedModel;
   const model = planField(
-    trimmedString(config.model),
+    requestedModel,
     trimmedString(origin.model),
     (value) => (value === NATIVE_DEFAULT_MODEL ? [] : launchArgsFn({ ...config, model: value, thinkingOption: undefined })),
     leaderArgv,
@@ -125,8 +140,9 @@ export function isLaunchConfigUnchangedForInProcessReset(
   config: ProviderSessionConfig,
   origin: ResetOrigin,
   leaderArgv: readonly string[] | null | undefined,
+  options?: ResetConfigPlanOptions,
 ): boolean {
-  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv);
+  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv, options);
   return model.unchanged && thinking.unchanged;
 }
 
@@ -151,11 +167,12 @@ export function planInPaneResetConfig(
   config: ProviderSessionConfig,
   origin: ResetOrigin,
   leaderArgv: readonly string[] | null | undefined,
+  options?: ResetConfigPlanOptions,
 ): InPaneResetConfigPlan {
   const requestedModel = trimmedString(config.model);
   const configureModel = requestedModel && requestedModel !== NATIVE_DEFAULT_MODEL ? requestedModel : undefined;
   const configureThinking = trimmedString(config.thinkingOption) || undefined;
-  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv);
+  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv, options);
   const configureChanges =
     configureModel !== undefined || configureThinking !== undefined
       ? {

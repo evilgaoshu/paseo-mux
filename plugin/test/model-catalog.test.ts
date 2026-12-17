@@ -6,7 +6,8 @@ import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/serv
 import { ModelCache } from "../server/config.js";
 import { stripSessionArgsFromArgv } from "../server/backend/session-ref.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
-import { agyLaunchArgs, parseAgyModelsOutput, readAgyCatalog } from "../server/harness/agy/models.js";
+import { agyLaunchArgs, normalizeAgyModelConfig, parseAgyModelsOutput, readAgyCatalog } from "../server/harness/agy/models.js";
+import { observeAgyEntries, parseAgyEntries } from "../server/harness/agy/transcript.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { buildClaudeCatalog, claudeLaunchArgs, readClaudeCatalog } from "../server/harness/claude/models.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -126,14 +127,56 @@ describe("Antigravity model catalog & launch args", () => {
       "xhigh",
     ]);
     expect(agyLaunchArgs({ model: NATIVE_DEFAULT_MODEL, thinkingOption: "off" })).toEqual(["--effort", "none"]);
+    expect(agyLaunchArgs({ model: "gemini-4-neon-high" })).toEqual(["--model", "gemini-4-neon", "--effort", "high"]);
+    expect(agyLaunchArgs({ model: "gemini-4-neon-high", thinkingOption: "low" })).toEqual([
+      "--model",
+      "gemini-4-neon",
+      "--effort",
+      "low",
+    ]);
     expect(agyLaunchArgs({ model: "--dangerously-skip-permissions", thinkingOption: "bogus" })).toEqual([]);
     expect(agyAdapter.catalogRefresh).toBe("on_demand");
+    expect(agyAdapter.normalizeModelConfig).toBe(normalizeAgyModelConfig);
     expect(agyAdapter.launch!.args({ ...BASE_CONFIG, model: "gemini-4-neon", thinkingOption: "high" })).toEqual([
       "--model",
       "gemini-4-neon",
       "--effort",
       "high",
     ]);
+  });
+
+  it("matches normalized agy transcript observations to the grouped ModelCache entry without creating an ad-hoc duplicate (#438)", () => {
+    const parsed = parseAgyModelsOutput(SAMPLE_AGY_MODELS);
+    expect(parsed).not.toBeNull();
+    const cache = new ModelCache();
+    expect(cache.hasNativeDefaultModel()).toBe(true);
+    cache.update(parsed!);
+    expect(cache.hasNativeDefaultModel()).toBe(false);
+
+    const observed = observeAgyEntries(
+      parseAgyEntries([
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "hi" }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-high", content: "ok" }),
+      ]),
+    );
+    expect(observed.model).toBe("gemini-4-neon");
+    expect(observed.thinkingLevel).toBe("high");
+
+    cache.observeRuntime(observed.model, observed.thinkingLevel);
+    const catalog = cache.catalog();
+    expect(catalog.models.some((m) => m.id === "gemini-4-neon-high")).toBe(false);
+    const neon = catalog.models.find((m) => m.id === "gemini-4-neon");
+    expect(neon?.thinkingOptions?.map((o) => o.id)).toEqual(["low", "medium", "high", "xhigh"]);
+  });
+
+  it("reports hasNativeDefaultModel() accurately for Claude default vs configured catalogs", () => {
+    const defaultCache = new ModelCache();
+    defaultCache.update(buildClaudeCatalog({}));
+    expect(defaultCache.hasNativeDefaultModel()).toBe(true);
+
+    const configuredCache = new ModelCache();
+    configuredCache.update(buildClaudeCatalog({ configuredModel: "opus" }));
+    expect(configuredCache.hasNativeDefaultModel()).toBe(false);
   });
 });
 

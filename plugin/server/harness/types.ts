@@ -702,6 +702,15 @@ export interface HarnessAdapter {
   }): Promise<string | undefined> | string | undefined;
   /** Optional Paseo catalog refresh policy (`"on_demand"` recommended when `readCatalog` spawns a CLI / network probe). */
   readonly catalogRefresh?: "background" | "on_demand";
+  /**
+   * Optional: normalize a harness-reported or inherited model + thinkingOption pair into the
+   * canonical catalog model ID and thinking level (e.g. splitting an effort-suffixed ID into
+   * base model + thinkingOption). Pure; never performs I/O.
+   */
+  normalizeModelConfig?(
+    selection: { model?: string | null; thinkingOption?: string | null },
+    catalogModels?: readonly HarnessModel[] | null,
+  ): { model?: string; thinkingOption?: string };
   /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */
   listCommands?(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
   /** Optional: classify a user-typed slash command into its behavioral effect, or `null` for non-slash input. */

@@ -9,6 +9,7 @@ import type { HarnessAdapter } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
 import { isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
 import { bindingOf, parseBinding, type Binding } from "./binding.js";
+import type { ModelCache } from "./config.js";
 import type { MuxHarnessSession } from "./session.js";
 import { pendingBinding, type SessionDeps } from "./session-types.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
@@ -16,13 +17,21 @@ import type { PendingSteerStore } from "./pending-steers.js";
 import type { PaseoSessionApi } from "./host.js";
 import {
   buildResetInPane,
+  parseOriginOption,
   resolveEligibleOrigin,
+  resolveNativeDefaultSelectable,
   wrapLaunchWithOriginReuse,
   type ConsumedOriginTracker,
   type ResetInPaneFn,
 } from "./provider-origin.js";
 import { formatBackendChoiceLabel } from "../shared/experimental.js";
-import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import {
+  MUX_BACKEND_OPTION,
+  MUX_BIND_OPTION,
+  MUX_ORIGIN_OPTION,
+  MUX_WORKSPACE_OPTION,
+  NATIVE_DEFAULT_MODEL,
+} from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { availableLaunchBackends, type BackendKind } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
@@ -61,6 +70,7 @@ export interface ProviderOpenContext {
   sessions: Map<string, MuxHarnessSession>;
   claims: Map<MuxHarnessSession, () => void>;
   consumedOrigins: ConsumedOriginTracker;
+  modelCache?: ModelCache;
   hooks: {
     createClient?: () => Promise<PaneBackendClient>;
     launch?: SessionDeps["launch"];
@@ -124,11 +134,76 @@ async function handleDraftControlsProbe(
   const clearOptions: Record<string, null> = {};
   if (flags.hasBindOption) clearOptions[MUX_BIND_OPTION] = null;
   if (flags.hasWorkspaceOption) clearOptions[MUX_WORKSPACE_OPTION] = null;
-  if (controls.length > 0 || Object.keys(clearOptions).length > 0) {
+
+  let probeModel: string | undefined;
+  let probeThinkingOption: string | undefined;
+  const origin = parseOriginOption(
+    input.config.providerOptions?.[MUX_ORIGIN_OPTION],
+    ctx.adapter,
+    ctx.modelCache?.models,
+  );
+  if (
+    origin?.model &&
+    !ctx.consumedOrigins.has(origin.agentId) &&
+    remoteHostOf(origin.terminalId) === null &&
+    (!origin.paneId || remoteHostOf(origin.paneId) === null)
+  ) {
+    const rawDraftModel = typeof input.config.model === "string" ? input.config.model.trim() : "";
+    const rawDraftThinking = typeof input.config.thinkingOption === "string" ? input.config.thinkingOption.trim() : "";
+    const draftIsNativeDefault = rawDraftModel === NATIVE_DEFAULT_MODEL;
+    let shouldEmitOriginConfig = !rawDraftModel;
+    if (!shouldEmitOriginConfig && draftIsNativeDefault) {
+      const nativeDefaultSelectable = await resolveNativeDefaultSelectable(ctx.adapter, ctx.modelCache, {
+        allowFastRead: true,
+        cwd: input.config.cwd,
+        signal: reqSignal,
+      });
+      if (ctx.isClosed() || reqSignal.aborted) return;
+      shouldEmitOriginConfig = !nativeDefaultSelectable;
+    }
+    let normalizedDraft: { model?: string; thinkingOption?: string } | null = null;
+    if (
+      !shouldEmitOriginConfig &&
+      rawDraftModel &&
+      !draftIsNativeDefault &&
+      typeof ctx.adapter.normalizeModelConfig === "function"
+    ) {
+      normalizedDraft = ctx.adapter.normalizeModelConfig(
+        { model: rawDraftModel, thinkingOption: rawDraftThinking || undefined },
+        ctx.modelCache?.models,
+      );
+      if (normalizedDraft.model && normalizedDraft.model !== rawDraftModel) {
+        shouldEmitOriginConfig = true;
+      }
+    }
+    if (shouldEmitOriginConfig) {
+      probeModel = normalizedDraft?.model ?? origin.model;
+      const candidateThinking =
+        normalizedDraft?.thinkingOption ??
+        (rawDraftThinking || (probeModel === origin.model ? origin.thinkingOption : undefined));
+      if (candidateThinking) {
+        const catalogModel = ctx.modelCache?.models?.find((model) => model.id === probeModel);
+        const validThinking =
+          !catalogModel ||
+          (catalogModel.thinkingLevels.length > 0 &&
+            (candidateThinking !== "off" || catalogModel.allowThinkingOff !== false));
+        if (validThinking) probeThinkingOption = candidateThinking;
+      }
+    }
+  }
+
+  if (
+    controls.length > 0 ||
+    Object.keys(clearOptions).length > 0 ||
+    probeModel !== undefined ||
+    probeThinkingOption !== undefined
+  ) {
     ctx.emit({
       type: "session.config",
       sessionId: input.sessionId,
       config: {
+        ...(probeModel !== undefined ? { model: probeModel } : {}),
+        ...(probeThinkingOption !== undefined ? { thinkingOption: probeThinkingOption } : {}),
         models: [],
         modes: [],
         thinkingOptions: [],
@@ -257,7 +332,11 @@ async function handleCreateSessionOpen(
   try {
     if (ctx.isClosed() || reqSignal.aborted) return;
     if (ctx.sessions.has(input.sessionId)) throw new Error("Session already open");
-    const resetInPane = buildResetInPane(ctx.adapter, deps, ctx.hooks);
+    let nativeDefaultSelectable = true;
+    const resetInPane = buildResetInPane(ctx.adapter, deps, ctx.hooks, {
+      getNativeDefaultSelectable: () => nativeDefaultSelectable,
+      modelCache: ctx.modelCache,
+    });
     const eligibleOrigin = await resolveEligibleOrigin({
       adapter: ctx.adapter,
       resolver: ctx.resolver,
@@ -266,11 +345,20 @@ async function handleCreateSessionOpen(
       hasWorkspaceOption,
       resetInPane,
       consumedOrigins: ctx.consumedOrigins,
+      modelCache: ctx.modelCache,
       hooks: ctx.hooks,
       isClosed: ctx.isClosed,
       reqSignal,
     });
     if (ctx.isClosed() || reqSignal.aborted) return;
+    if (eligibleOrigin) {
+      nativeDefaultSelectable = await resolveNativeDefaultSelectable(ctx.adapter, ctx.modelCache, {
+        allowFastRead: true,
+        cwd: input.config.cwd,
+        signal: reqSignal,
+      });
+      if (ctx.isClosed() || reqSignal.aborted) return;
+    }
     if (ctx.sessions.has(input.sessionId)) throw new Error("Session already open");
     const session = ctx.register(input.sessionId,
       pendingBinding(ctx.adapter, input.config.cwd), deps);
@@ -289,6 +377,8 @@ async function handleCreateSessionOpen(
       consumedOrigins: ctx.consumedOrigins,
       pendingSteers: ctx.hooks.pendingSteers,
       requestedNativeDefaultModel,
+      nativeDefaultSelectable,
+      modelCache: ctx.modelCache,
       isClosed: ctx.isClosed,
     });
     const onCancel = () => session.close();
