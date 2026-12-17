@@ -26,7 +26,7 @@ import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";
 import { computeAllowScope, parseDialog } from "../server/harness/tui-approval-dialog.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
-import { detectTmuxScreenStatus } from "../server/tmux/detect.js";
+import { classifyTmuxScreenStatus, detectTmuxScreenStatus } from "../server/tmux/detect.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import {
   createDeterministicTuiReplayDriver,
@@ -280,6 +280,100 @@ describe("real captured TUI screen fixtures", () => {
           `${screenFile} changed (${meta.cliVersion})`,
         ).toBe(meta.expectedStatus);
       }
+    }
+  });
+
+  it("classifies Claude auto/plan/manual/bash/paste idle chrome as idle_prompt while keeping working, blocked, non-composer, and Pi pickers accurate (#409)", () => {
+    const visibleOf = (agent: ApprovalHarnessId, scenario: string): string => {
+      const fixture = items.find((item) => item.meta.agent === agent && item.meta.scenario === scenario);
+      expect(fixture, `missing fixture ${agent}/${scenario}`).toBeDefined();
+      return fixture!.meta.captureArgs.includes("-e") ? stripAnsi(fixture!.screen) : fixture!.screen;
+    };
+
+    // Claude idle composer chrome fixtures -> positive idle_prompt (even on changedSinceLastSample, preventing false screen_changed working)
+    for (const scenario of [
+      "idle",
+      "input-placeholder",
+      "input-draft",
+      "input-bash-empty",
+      "input-bash-draft",
+      "input-paste-badge",
+      "slash-plan-5.0s",
+      "slash-mcp-5.0s",
+      "slash-agents-5.0s",
+      "slash-output-style-5.0s",
+      "slash-diff-5.0s",
+    ]) {
+      const screen = visibleOf("claude", scenario);
+      expect(classifyTmuxScreenStatus("claude", screen), `claude/${scenario}`).toEqual({
+        status: "idle",
+        rule: "idle_prompt",
+      });
+      expect(
+        classifyTmuxScreenStatus("claude", screen, { changedSinceLastSample: true }),
+        `claude/${scenario} changed`,
+      ).toEqual({
+        status: "idle",
+        rule: "idle_prompt",
+      });
+    }
+
+    // Non-composer Claude screens stay idle_default (must not claim positive idle_prompt)
+    for (const scenario of ["slash-cost-5.0s", "slash-keybindings-5.0s"]) {
+      expect(classifyTmuxScreenStatus("claude", visibleOf("claude", scenario)), `claude/${scenario}`).toEqual({
+        status: "idle",
+        rule: "idle_default",
+      });
+    }
+
+    // Claude working fixtures (including working-draft / working-draft-hc where esc to interrupt is hidden) stay working
+    for (const scenario of ["working", "working-hc", "working-draft", "working-draft-hc"]) {
+      const screen = visibleOf("claude", scenario);
+      expect(classifyTmuxScreenStatus("claude", screen).status, `claude/${scenario}`).toBe("working");
+      expect(
+        classifyTmuxScreenStatus("claude", screen, { changedSinceLastSample: true }).status,
+        `claude/${scenario} changed`,
+      ).toBe("working");
+    }
+
+    // Tall multiline draft pushing Claude spinner above bottom12 (into bottom20) still classifies as working
+    const tallDraftWorking = [
+      "✽ Composing…",
+      "─".repeat(80),
+      "❯ line 1",
+      ...Array.from({ length: 12 }, (_, idx) => `  draft line ${idx + 2}`),
+      "─".repeat(80),
+      "  ⏵⏵ auto mode on (shift+tab to cycle)   ● high · /effort",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", tallDraftWorking)).toEqual({
+      status: "working",
+      rule: "working_indicator",
+    });
+
+    // Multi-line custom statusLine / tmux warning pushing `esc to interrupt` above bottom2 still classifies as working
+    const statusLineBelowInterrupt = [
+      "─".repeat(80),
+      "❯ ",
+      "─".repeat(80),
+      "  ⏵⏵ auto mode on · esc to interrupt · ← for agents",
+      "  tmux focus-events off",
+      "  custom status line 2",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", statusLineBelowInterrupt)).toEqual({
+      status: "working",
+      rule: "esc_cancel_footer",
+    });
+
+    // Blocked fixtures remain blocked
+    for (const scenario of ["trust-prompt", "approval-bash", "approval-write", "approval-bash-cutoff"]) {
+      expect(classifyTmuxScreenStatus("claude", visibleOf("claude", scenario)).status, `claude/${scenario}`).toBe(
+        "blocked",
+      );
+    }
+
+    // Pi pickers have `Escape/Ctrl+C to cancel` on line -4 above the rule -> MUST stay idle (do not widen global bottom2)
+    for (const scenario of ["slash-model-1.5s", "slash-thinking-1.5s"]) {
+      expect(classifyTmuxScreenStatus("pi", visibleOf("pi", scenario)).status, `pi/${scenario}`).toBe("idle");
     }
   });
 

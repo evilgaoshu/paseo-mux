@@ -3,6 +3,7 @@ import type { DisposeScope } from "../backend/dispose-scope.js";
 import { deriveHookStatus, type HookDerivedStatus } from "../backend/hook-events.js";
 import {
   applyLiveBrokerPermission,
+  HookStaleStatusSettleTracker,
   HookStatusResolutionTracker,
   isPreferHookStatusEnabled,
   listHookEventFilesBoundedDetailed,
@@ -126,6 +127,7 @@ export class TmuxSnapshotStore {
   private readonly readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
   private readonly hookShadow: TmuxHookShadowTracker;
   private readonly hookResolution = new HookStatusResolutionTracker();
+  private readonly hookStaleSettle = new HookStaleStatusSettleTracker();
   private readonly preferHookStatus?: PreferHookStatusSetting;
   private readonly hookStatusTimeoutMs?: number;
   private readonly getActiveHookPermission?: ActiveHookPermissionLookup;
@@ -429,12 +431,11 @@ export class TmuxSnapshotStore {
   } {
     const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
     const nsTabId = toTmuxTabId(raw.windowId);
-    const { state, screenStatus, hookOutcome } = this.tracker.observe(
-      nsPaneId,
-      detectedKind,
-      screenText,
-      hookResult ? { hookStatusResult: hookResult } : undefined,
-    );
+    const { state, screenStatus, hookOutcome } = this.tracker.observe(nsPaneId, detectedKind, screenText, {
+      ...(hookResult ? { hookStatusResult: hookResult } : {}),
+      hookStaleSettle: this.hookStaleSettle,
+      nowMs: this.now(),
+    });
     const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
     const title = raw.title || raw.windowName || null;
 
@@ -500,6 +501,7 @@ export class TmuxSnapshotStore {
     const rawPanes = await safeRawListPanes(this.execTmux, options);
     const liveIds = new Set(rawPanes.map((p) => toTmuxPaneId(p.id)));
     this.tracker.prune(liveIds);
+    this.hookStaleSettle.prune(liveIds);
 
     const probes = this.getProbes();
 

@@ -921,6 +921,8 @@ const zeroResolutionReasons = (): HookStatusResolution["fallbackReasons"] => ({
   stalePane: 0,
   remotePane: 0,
   fallbackBlockedGuard: 0,
+  staleWorkingFallbackIdle: 0,
+  staleBlockedFallbackIdle: 0,
   derivedUnknown: 0,
 });
 

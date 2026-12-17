@@ -293,6 +293,8 @@ describe("observability privacy guarantees (#304)", () => {
           stalePane: 0,
           remotePane: 0,
           fallbackBlockedGuard: 0,
+          staleWorkingFallbackIdle: 0,
+          staleBlockedFallbackIdle: 0,
           derivedUnknown: 0,
           [SENTINELS.command]: 5,
           leakedScreen: SENTINELS.screen,
@@ -336,6 +338,8 @@ describe("observability privacy guarantees (#304)", () => {
         stalePane: 0,
         remotePane: 0,
         fallbackBlockedGuard: 0,
+        staleWorkingFallbackIdle: 0,
+        staleBlockedFallbackIdle: 0,
         derivedUnknown: 0,
       },
       byBackend: {

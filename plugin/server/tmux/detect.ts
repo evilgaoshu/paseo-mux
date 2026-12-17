@@ -4,6 +4,7 @@ import type { HookDerivedStatus } from "../backend/hook-events.js";
 import {
   resolveHookFirstStatus,
   resolveHookFirstStatusWithOutcome,
+  type HookStaleStatusSettleTracker,
   type HookStatusReadResult,
   type HookStatusResolutionOutcome,
 } from "../backend/hook-status.js";
@@ -105,6 +106,36 @@ export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean 
 const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cancel|interrupt))/i;
 const CODEX_WORKING_RE = /^•\s+\S.*\besc to interrupt\)/i;
 const CLAUDE_SPINNER_RE = /^[·✢✳✶✻✽]\s+[A-Z][A-Za-z0-9\s-]{1,40}…(?:\s*\(|$)/;
+const COMPOSER_RULE_RE = /^[─━═]{12,}$/;
+const COMPOSER_IDLE_FOOTER_RE =
+  /(?:\?\s*for shortcuts|(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypass permissions)\b|!\s*for shell mode|paste again to expand)/i;
+
+/**
+ * Extract the 1..3 non-empty footer lines directly below the bottom composer horizontal rule
+ * when prompt/rule composer chrome sits immediately above it.
+ */
+function findComposerFooterLines(bottomLines: readonly string[]): readonly string[] | null {
+  for (let i = bottomLines.length - 1; i >= 0; i--) {
+    if (!COMPOSER_RULE_RE.test(bottomLines[i]!)) continue;
+    const footerLines = bottomLines.slice(i + 1);
+    if (footerLines.length < 1 || footerLines.length > 3) return null;
+    const above = bottomLines.slice(Math.max(0, i - 8), i);
+    if (!above.some((line) => /^[❯!]\s*/.test(line) || COMPOSER_RULE_RE.test(line))) return null;
+    return footerLines;
+  }
+  return null;
+}
+
+/**
+ * Recognize positive idle composer footer chrome below the bottom horizontal rule (e.g. mode
+ * toggles, shell-mode hint, paste-badge hint, or `? for shortcuts`), rejecting any cancel/interrupt footer.
+ */
+function hasComposerIdlePrompt(footerLines: readonly string[] | null): boolean {
+  if (!footerLines || footerLines.length === 0) return false;
+  const footerText = footerLines.join("\n");
+  if (ESC_CANCEL_FOOTER_RE.test(footerText)) return false;
+  return COMPOSER_IDLE_FOOTER_RE.test(footerText);
+}
 
 export interface TmuxStatusClassification {
   status: AgentStatus;
@@ -135,7 +166,8 @@ export function classifyTmuxScreenStatus(
   const clean = stripAnsi(screenText);
   const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
   const bottom8 = bottomNonEmptyLines(clean, 8).join("\n").toLowerCase();
-  const bottom12Lines = bottomNonEmptyLines(clean, 12);
+  const bottom20Lines = bottomNonEmptyLines(clean, 20);
+  const bottom12Lines = bottom20Lines.slice(-12);
   const bottom12 = bottom12Lines.join("\n").toLowerCase();
 
   // 1. Blocked (approval / permission / trust / question dialogs)
@@ -192,22 +224,29 @@ export function classifyTmuxScreenStatus(
   const isAgyComposerEscHint =
     kind === "agy" &&
     (bottom2.includes("activated bash mode") || (bottom2.includes("navigate") && bottom2.includes("tab complete")));
-  if (ESC_CANCEL_FOOTER_RE.test(bottom2) && !isAgyComposerEscHint) {
+  const composerFooterLines = kind === "claude" ? findComposerFooterLines(bottom12Lines) : null;
+  if (
+    (ESC_CANCEL_FOOTER_RE.test(bottom2) && !isAgyComposerEscHint) ||
+    (composerFooterLines !== null && ESC_CANCEL_FOOTER_RE.test(composerFooterLines.join("\n")))
+  ) {
     return { status: "working", rule: "esc_cancel_footer" };
   }
   if (bottom12Lines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
     return { status: "working", rule: "braille_spinner" };
   }
-  if (kind === "pi" && hasPiWorkingBorder(bottomNonEmptyLines(clean, 20))) {
+  if (kind === "pi" && hasPiWorkingBorder(bottom20Lines)) {
     return { status: "working", rule: "braille_spinner" };
   }
   if (
     (kind === "codex" && bottom12Lines.some((line) => CODEX_WORKING_RE.test(line))) ||
-    (kind === "claude" && bottom12Lines.some((line) => CLAUDE_SPINNER_RE.test(line)))
+    (kind === "claude" && bottom20Lines.some((line) => CLAUDE_SPINNER_RE.test(line)))
   ) {
     return { status: "working", rule: "working_indicator" };
   }
-  const looksIdle = bottom2.includes("? for shortcuts") || /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "");
+  const looksIdle =
+    bottom2.includes("? for shortcuts") ||
+    /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "") ||
+    (kind === "claude" && hasComposerIdlePrompt(composerFooterLines));
   if (options.changedSinceLastSample) {
     // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
     if (!looksIdle) return { status: "working", rule: "screen_changed" };
@@ -306,7 +345,12 @@ export class TmuxStateTracker {
     paneId: string,
     agent: TmuxDetectedAgentKind | null,
     screenText: string | null,
-    options?: { hookStatus?: HookDerivedStatus; hookStatusResult?: HookStatusReadResult },
+    options?: {
+      hookStatus?: HookDerivedStatus;
+      hookStatusResult?: HookStatusReadResult;
+      hookStaleSettle?: HookStaleStatusSettleTracker;
+      nowMs?: number;
+    },
   ): {
     state: TrackedPaneState;
     screenStatus: AgentStatus;
@@ -356,12 +400,26 @@ export class TmuxStateTracker {
       const hookHasStatus =
         options.hookStatusResult.hook.hasData && options.hookStatusResult.hook.status !== "unknown";
       const baseStatus = hookHasStatus ? screenStatus : fallbackStatus;
-      hookOutcome = resolveHookFirstStatusWithOutcome(baseStatus, options.hookStatusResult);
+      const fallbackPositiveIdle =
+        screenText !== null && !changedSinceLastSample && screenStatus === "idle" && screenRule === "idle_prompt";
+      hookOutcome = resolveHookFirstStatusWithOutcome(
+        baseStatus,
+        options.hookStatusResult,
+        options.hookStaleSettle
+          ? {
+              settleTracker: options.hookStaleSettle,
+              paneId,
+              fallbackPositiveIdle,
+              nowMs: options.nowMs,
+            }
+          : undefined,
+      );
       status = hookOutcome.status;
       if (hookOutcome.source === "hook" && status !== baseStatus) {
         rule = "hook_first";
       }
     } else if (agent !== null && options?.hookStatus) {
+      options.hookStaleSettle?.delete(paneId);
       const hookHasStatus = options.hookStatus.hasData && options.hookStatus.status !== "unknown";
       const baseStatus = hookHasStatus ? screenStatus : fallbackStatus;
       status = resolveHookFirstStatus(baseStatus, options.hookStatus);
@@ -369,6 +427,7 @@ export class TmuxStateTracker {
         rule = "hook_first";
       }
     } else {
+      options?.hookStaleSettle?.delete(paneId);
       status = fallbackStatus;
     }
 
