@@ -2,12 +2,14 @@ import { mapConcurrent } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { deriveHookStatus, type HookDerivedStatus } from "../backend/hook-events.js";
 import {
+  applyLiveBrokerPermission,
   HookStatusResolutionTracker,
   isPreferHookStatusEnabled,
   listHookEventFilesBoundedDetailed,
   observeHookStatusDecision,
   readLocalPaneHookStatusDetailed,
   UNKNOWN_HOOK_STATUS,
+  type ActiveHookPermissionLookup,
   type HookEventDirListing,
   type HookStatusReadResult,
   type HookStatusResolutionOutcome,
@@ -104,6 +106,8 @@ export interface TmuxSnapshotStoreDeps {
   preferHookStatus?: PreferHookStatusSetting;
   /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
   hookStatusTimeoutMs?: number;
+  /** Optional agent-neutral lookup for active synchronous hook permission waits. */
+  getActiveHookPermission?: ActiveHookPermissionLookup;
 }
 
 /**
@@ -124,6 +128,7 @@ export class TmuxSnapshotStore {
   private readonly hookResolution = new HookStatusResolutionTracker();
   private readonly preferHookStatus?: PreferHookStatusSetting;
   private readonly hookStatusTimeoutMs?: number;
+  private readonly getActiveHookPermission?: ActiveHookPermissionLookup;
   private readonly cache: SnapshotCache<TmuxCachedSnapshot>;
   private readonly activityListeners = new Set<() => void>();
 
@@ -140,6 +145,7 @@ export class TmuxSnapshotStore {
     this.hookShadow = deps.hookShadow ?? new TmuxHookShadowTracker();
     this.preferHookStatus = deps.preferHookStatus;
     this.hookStatusTimeoutMs = deps.hookStatusTimeoutMs;
+    this.getActiveHookPermission = deps.getActiveHookPermission;
     this.cache = new SnapshotCache({
       ttlMs: deps.ttlMs,
       now: deps.now,
@@ -228,6 +234,7 @@ export class TmuxSnapshotStore {
       readProcessStartTimeMs: this.readProcessStartTimeMs,
       now: this.now,
       timeoutMs: this.hookStatusTimeoutMs,
+      getActiveHookPermission: this.getActiveHookPermission,
     });
   }
 
@@ -592,6 +599,15 @@ export class TmuxSnapshotStore {
               this.hookStore,
             );
             derived = deriveHookStatus(events);
+            derived = await applyLiveBrokerPermission({
+              derived,
+              paneId: entry.nsPaneId,
+              expectedSessionId: sessionId,
+              proc: entry.proc,
+              getActiveHookPermission: this.getActiveHookPermission,
+              readProcessStartTimeMs: this.readProcessStartTimeMs,
+              now: this.now,
+            });
           }
           this.hookShadow.observe(entry.nsPaneId, screenStatus, derived, observedAt);
         } catch {

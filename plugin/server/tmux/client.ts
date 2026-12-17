@@ -45,6 +45,7 @@ import type {
 import type { HookStatusResolution } from "../../shared/observability.js";
 import type { HookStatusComparison } from "../../shared/rpc.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import type { ActiveHookPermissionLookup } from "../backend/hook-status.js";
 import { TmuxStateTracker } from "./detect.js";
 import type { TmuxHookShadowTracker } from "./hook-shadow.js";
 import { listTmuxHookIntegrations, type TmuxHookStoreOptions } from "./hooks.js";
@@ -111,6 +112,8 @@ export interface TmuxClientOptions {
   preferHookStatus?: boolean | (() => boolean);
   /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
   hookStatusTimeoutMs?: number;
+  /** Optional agent-neutral lookup for active synchronous hook permission waits. */
+  getActiveHookPermission?: ActiveHookPermissionLookup;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
   processDeps?: Partial<ProcessInspectDeps>;
   /** Options for locating the tmux session hook state dir and agent config dirs. */
@@ -186,6 +189,7 @@ export class TmuxClient implements PaneBackend {
       hookShadow: options.hookShadow,
       preferHookStatus: options.preferHookStatus,
       hookStatusTimeoutMs: options.hookStatusTimeoutMs,
+      getActiveHookPermission: options.getActiveHookPermission,
     });
     this.processes = new TmuxPaneProcesses({
       execTmux: this.execTmux,

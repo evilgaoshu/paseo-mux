@@ -1,7 +1,11 @@
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { homedir } from "node:os";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
-import { isPreferHookStatusEnabled, type PreferHookStatusSetting } from "../backend/hook-status.js";
+import {
+  isPreferHookStatusEnabled,
+  type ActiveHookPermissionLookup,
+  type PreferHookStatusSetting,
+} from "../backend/hook-status.js";
 import type { AgentStatus } from "../backend/protocol.js";
 import type { HcSessionResolveOptions } from "./session-resolve.js";
 import {
@@ -40,6 +44,8 @@ export interface HerdrCoreClientOptions {
   preferHookStatus?: PreferHookStatusSetting;
   /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
   hookStatusTimeoutMs?: number;
+  /** Optional agent-neutral lookup for active synchronous hook permission waits. */
+  getActiveHookPermission?: ActiveHookPermissionLookup;
   /** TTL in ms for caching `buildSnapshot()` results (default 1200ms; `0` disables caching). */
   snapshotCacheTtlMs?: number;
   /** Clock in ms (for tests). Defaults to `Date.now`. */
@@ -64,6 +70,7 @@ export interface HerdrCoreConfig {
   readonly readProcessInstanceId?: LocalProcessIdentityReader;
   readonly readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
   readonly hookStatusTimeoutMs?: number;
+  readonly getActiveHookPermission?: ActiveHookPermissionLookup;
   readonly snapshotCacheTtlMs: number;
   readonly now: () => number;
   readonly reconnectBaseDelayMs: number;
@@ -103,6 +110,7 @@ export function resolveHerdrCoreConfig(options: HerdrCoreClientOptions = {}): He
     readProcessInstanceId: options.readProcessInstanceId,
     readProcessStartTimeMs: options.readProcessStartTimeMs,
     hookStatusTimeoutMs: options.hookStatusTimeoutMs,
+    getActiveHookPermission: options.getActiveHookPermission,
     snapshotCacheTtlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS),
     now: options.now ?? Date.now,
     reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS,

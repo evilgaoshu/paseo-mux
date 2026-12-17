@@ -681,6 +681,30 @@ export class HookDecisionBroker<TMeta = unknown> {
     return out;
   }
 
+  /**
+   * Return the latest active (`"waiting"` or `"verifying"`) synchronous permission wait for `(paneId, sessionId)`,
+   * or `null` when stopped, expired, disconnected, delivering, or absent.
+   */
+  getActivePermission(paneId: string, sessionId: string): { ts: number; ancestors?: readonly number[] } | null {
+    if (this.stopped || !paneId || !sessionId) return null;
+    const nowMs = this.now();
+    let bestTs: number | null = null;
+    let bestAncestors: readonly number[] | undefined;
+    for (const entry of this.active.values()) {
+      if (entry.paneId !== paneId || entry.sessionId !== sessionId) continue;
+      if (entry.state !== "waiting" && entry.state !== "verifying") continue;
+      if (!entry.connection.isOpen || entry.connection.hasReplied) continue;
+      if (nowMs >= entry.expiresAt) continue;
+      const ts = Number.isSafeInteger(entry.ts) && entry.ts > 0 ? entry.ts : entry.admittedAt;
+      if (bestTs === null || ts >= bestTs) {
+        bestTs = ts;
+        bestAncestors = entry.ancestors.length > 0 ? entry.ancestors : undefined;
+      }
+    }
+    if (bestTs === null) return null;
+    return bestAncestors ? { ts: bestTs, ancestors: bestAncestors } : { ts: bestTs };
+  }
+
   get(requestId: string): HookPendingEntry<TMeta> | undefined {
     const active = this.active.get(requestId);
     if (active) return snapshotOf(active);

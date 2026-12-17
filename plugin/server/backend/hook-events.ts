@@ -91,7 +91,7 @@ export interface HookEventRecord {
   agentId?: string;
   toolName?: string;
   toolUseId?: string;
-  /** Session-salted 32-char lowercase hex SHA-256 digest of canonical `tool_input` on `PostToolUse` / `PostToolUseFailure`. */
+  /** Session-salted 32-char lowercase hex SHA-256 digest of canonical `tool_input` on `PermissionRequest`, `PostToolUse`, and `PostToolUseFailure`. */
   toolInputHash?: string;
   /** Present ONLY on `PermissionRequest` when `tool_input` fit within the size cap. */
   toolInput?: unknown;
@@ -115,6 +115,8 @@ export interface HookDerivedStatus {
   hasData: boolean;
   /** Active unresolved `PermissionRequest` (including subagent approvals), if any. */
   activePermission: HookEventRecord | null;
+  /** True when `status: "blocked"` is backed by an active in-memory synchronous hook decision wait. */
+  liveBrokerPermission?: boolean;
 }
 
 export interface ReadHookEventsOptions {
@@ -562,6 +564,9 @@ export async function readValidatedHookEventsDetailed(
       }
     }
     if (eventName === "PermissionRequest") {
+      if (typeof rec.toolInputHash === "string" && TOOL_INPUT_HASH_RE.test(rec.toolInputHash)) {
+        parsed.toolInputHash = rec.toolInputHash;
+      }
       if (rec.toolInputTruncated === true) {
         parsed.toolInputTruncated = true;
         if (typeof rec.toolInputBytes === "number" && Number.isSafeInteger(rec.toolInputBytes) && rec.toolInputBytes >= 0) {
@@ -591,7 +596,7 @@ export async function readValidatedHookEventsDetailed(
   const deduped: HookEventRecord[] = [];
   const seen = new Set<string>();
   for (const ev of valid) {
-    const key = `${ev.event}|${ev.ts}|${ev.agentId ?? ""}|${ev.toolUseId ?? ""}|${ev.toolName ?? ""}`;
+    const key = `${ev.event}|${ev.ts}|${ev.agentId ?? ""}|${ev.toolUseId ?? ""}|${ev.toolName ?? ""}|${ev.toolInputHash ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(ev);
@@ -665,17 +670,24 @@ export function listPendingHookPermissions(events: readonly HookEventRecord[]): 
         const queue = pendingByScope.get(scopeKey);
         if (!queue || queue.length === 0) break;
         let removeIdx = -1;
+        const toolMatches = (item: HookEventRecord): boolean =>
+          !ev.toolName || !item.toolName || item.toolName === ev.toolName;
         if (ev.toolUseId) {
           removeIdx = queue.findIndex((item) => item.toolUseId === ev.toolUseId);
         }
+        if (removeIdx < 0 && ev.toolInputHash) {
+          // Prefer exact toolInputHash match within the same scope and compatible tool so parallel
+          // same-tool calls resolve their own PermissionRequest without popping a sibling.
+          removeIdx = queue.findIndex((item) => toolMatches(item) && item.toolInputHash === ev.toolInputHash);
+        }
         if (removeIdx < 0) {
-          if (ev.toolName) {
-            // Match the earliest queued permission for the same tool (or without a toolName);
-            // never let an unrelated auto-approved tool (e.g. Read) pop a live Bash PermissionRequest.
-            removeIdx = queue.findIndex((item) => !item.toolName || item.toolName === ev.toolName);
-          } else {
-            removeIdx = 0;
-          }
+          // Fallback for legacy records missing toolInputHash on either side; if BOTH carry distinct
+          // toolInputHash values, never pop a mismatched PermissionRequest.
+          removeIdx = queue.findIndex(
+            (item) =>
+              toolMatches(item) &&
+              !(ev.toolInputHash && item.toolInputHash && item.toolInputHash !== ev.toolInputHash),
+          );
         }
         if (removeIdx >= 0) {
           queue.splice(removeIdx, 1);

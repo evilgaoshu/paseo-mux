@@ -34,10 +34,12 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(muxSettings);
   const env = process.env;
   const home = homedir();
+  const hookBroker = new HookDecisionBroker();
   const registry = createBackendRegistry({
     settings,
     env,
     probes: defaultAgentProbes,
+    getActiveHookPermission: (paneId, sessionId) => hookBroker.getActivePermission(paneId, sessionId),
   });
   const readSettings = () => registry.readSettings();
   const socketPath = async () => MULTI_BACKEND_SCOPE;
@@ -51,7 +53,6 @@ export default function contribute(server: PluginServerContext) {
     finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
   );
   if (finishedUnseenFilePath) void finishedUnseen.load();
-  const hookBroker = new HookDecisionBroker();
   const hookRuntimes = new Map<string, HookApprovalRuntime>();
   const runtimeHost = { home, env };
   const runtimeHarnesses: HarnessAdapter[] = harnesses.map((adapter) => {

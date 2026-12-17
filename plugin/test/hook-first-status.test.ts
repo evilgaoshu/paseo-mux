@@ -30,6 +30,8 @@ import {
 } from "../server/backend/hook-status.js";
 import type { PaneProcessInfo } from "../server/backend/protocol.js";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
+import { HookDecisionBroker } from "../server/hook-decision-broker.js";
+import type { HookDecisionConnection, HookDecisionReply } from "../server/hook-decision-server.js";
 import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-core/client.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
 import { createRexClient, type RexClient, type RexExecFn, writeRexSessionHook } from "../server/rex/client.js";
@@ -3624,5 +3626,531 @@ describe("createBackendRegistry live preferHookStatus toggle", () => {
         rex: { hookHit: 1, fallback: 0 },
       },
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live broker PermissionRequest elevation & fallbackBlockedGuard regression (#409)
+// ---------------------------------------------------------------------------
+function makeFakeBrokerConnection(): HookDecisionConnection & { close(): void } {
+  let open = true;
+  let replied = false;
+  const listeners = new Set<() => void>();
+  return {
+    nonce: "test-nonce",
+    get isOpen() {
+      return open;
+    },
+    get hasReplied() {
+      return replied;
+    },
+    async send(_reply: HookDecisionReply) {
+      replied = true;
+      open = false;
+    },
+    onClose(listener: () => void) {
+      if (!open) {
+        queueMicrotask(listener);
+        return () => {};
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    destroy() {
+      this.close();
+    },
+    close() {
+      if (!open) return;
+      open = false;
+      for (const listener of [...listeners]) listener();
+      listeners.clear();
+    },
+  };
+}
+
+describe("issue #409: fallbackBlockedGuard and live broker PermissionRequest awareness", () => {
+  it("fallbackBlockedGuard: fallback 'blocked' ALWAYS wins over hook 'working' and hook 'idle' in helpers, tmux, and herdr-core", async () => {
+    // 1. Direct helper checks
+    for (const hookStatus of ["working", "idle"] as const) {
+      const hook = {
+        status: hookStatus,
+        latestEvent: hookStatus === "working" ? ("UserPromptSubmit" as const) : ("Stop" as const),
+        latestEventTs: BASE_NOW_MS - 100,
+        hasData: true,
+        activePermission: null,
+      };
+      expect(resolveHookFirstStatus("blocked", hook)).toBe("blocked");
+      expect(resolveHookFirstStatusWithOutcome("blocked", { hook, fallbackReason: null })).toEqual({
+        status: "blocked",
+        source: "fallback",
+        fallbackReason: "fallbackBlockedGuard",
+      });
+    }
+
+    // 2. tmux: screen shows a blocked dialog while disk hooks say working, then idle
+    const tmuxStateDir = join(dir, "guard-tmux-sessions");
+    const tmuxEventsDir = join(dir, "guard-tmux-events");
+    await writeTmuxSessionHook(
+      { paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4100 },
+      { stateDir: tmuxStateDir },
+    );
+    await writeEventFile(tmuxEventsDir, `pane-7-${BASE_NOW_MS - 500}-ev-500-11111111.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "UserPromptSubmit",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 500,
+      pid: 500,
+      ancestors: [500, 4100, 100],
+    });
+    const paneRow = [
+      "%7", "$0", "work", "@0", "main", "0", "1", "/work", "100", "/dev/ttys001", "claude", "0", "0", "0", "120", "40", "claude",
+    ].join(TMUX_FIELD_SEP);
+    const blockedScreen = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n";
+    const tmuxClient = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") return { stdout: `${paneRow}\n`, stderr: "" };
+        if (args[0] === "capture-pane") return { stdout: blockedScreen, stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async () => makeClaudeProc("tmux:%7", 4100),
+      hookStore: { stateDir: tmuxStateDir, eventsDir: tmuxEventsDir },
+      snapshotCacheTtlMs: 0,
+      preferHookStatus: true,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => BASE_NOW_MS,
+    });
+    cleanups.push(() => tmuxClient.dispose());
+
+    const tmuxWorkingHook = await tmuxClient.agentList();
+    expect(tmuxWorkingHook.agents[0]?.agent_status).toBe("blocked");
+    expect(tmuxClient.getHookStatusResolution()?.fallbackReasons.fallbackBlockedGuard).toBe(1);
+
+    // Add Stop (hook -> idle); screen blocked MUST still win
+    await writeEventFile(tmuxEventsDir, `pane-7-${BASE_NOW_MS - 100}-ev-501-22222222.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 501,
+      ancestors: [501, 4100, 100],
+    });
+    const tmuxIdleHook = await tmuxClient.agentList();
+    expect(tmuxIdleHook.agents[0]?.agent_status).toBe("blocked");
+    expect(tmuxClient.getHookStatusResolution()?.fallbackReasons.fallbackBlockedGuard).toBe(2);
+
+    // 3. herdr-core: OSC fallback is blocked ("waiting") while disk hooks say working, then idle
+    const hcServer = await FakeHcServer.create(dir, "guard-hc.sock");
+    cleanups.push(() => hcServer.close());
+    const hcStateDir = join(dir, "guard-hc-sessions");
+    const hcEventsDir = join(dir, "guard-hc-events");
+    await writeHcSessionHook(
+      { address: "t1", agent: "claude", kind: "id", value: SESSION_A, pid: 4200 },
+      { hookStateDir: hcStateDir },
+    );
+    await writeEventFile(hcEventsDir, `addr-t1-${BASE_NOW_MS - 500}-ev-510-33333333.json`, {
+      v: 1,
+      address: "t1",
+      agent: "claude",
+      event: "UserPromptSubmit",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 500,
+      pid: 510,
+      ancestors: [510, 4200, 100],
+    });
+    hcServer.on("terminal.list", () => ({
+      terminals: [
+        {
+          address: "t1",
+          app: "claude",
+          status: { state: "blocked", app: "claude" },
+          status_ms: BASE_NOW_MS - 200,
+          turn: 1,
+          pid: 100,
+          cwd: "/work",
+          foreground: { pid: 4200, name: "claude", argv: ["claude"], cwd: "/work" },
+          labels: {},
+        },
+      ],
+    }));
+    const hcClient = createHerdrCoreClient({
+      socketPath: hcServer.socketPath,
+      hookStateDir: hcStateDir,
+      hookEventsDir: hcEventsDir,
+      home: dir,
+      env: {},
+      snapshotCacheTtlMs: 0,
+      preferHookStatus: true,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => BASE_NOW_MS,
+    });
+    cleanups.push(() => hcClient.dispose());
+
+    const hcWorkingHook = await hcClient.agentList();
+    expect(hcWorkingHook.agents[0]?.agent_status).toBe("blocked");
+    expect(hcClient.getHookStatusResolution()?.fallbackReasons.fallbackBlockedGuard).toBe(1);
+
+    await writeEventFile(hcEventsDir, `addr-t1-${BASE_NOW_MS - 100}-ev-511-44444444.json`, {
+      v: 1,
+      address: "t1",
+      agent: "claude",
+      event: "Stop",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 100,
+      pid: 511,
+      ancestors: [511, 4200, 100],
+    });
+    const hcIdleHook = await hcClient.agentList();
+    expect(hcIdleHook.agents[0]?.agent_status).toBe("blocked");
+    expect(hcClient.getHookStatusResolution()?.fallbackReasons.fallbackBlockedGuard).toBe(2);
+  });
+
+  it("readLocalPaneHookStatusDetailed elevates disk 'working' AND empty/noEvents dirs to live broker 'blocked', while failing closed on PID/session/remote/start-time mismatches", async () => {
+    const eventsDir = join(dir, "live-broker-events");
+    await writeEventFile(eventsDir, `pane-7-${BASE_NOW_MS - 500}-ev-500-11111111.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "UserPromptSubmit",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 500,
+      pid: 500,
+      ancestors: [500, 4000, 100],
+    });
+
+    const clockMs = BASE_NOW_MS;
+    const broker = new HookDecisionBroker({ defaultWaitMs: 30_000, now: () => clockMs });
+    cleanups.push(() => broker.stop());
+    const lookup = (paneId: string, sessionId: string) => broker.getActivePermission(paneId, sessionId);
+    const proc = makeClaudeProc("tmux:%7", 4000);
+
+    // 1. Before admission: disk UserPromptSubmit -> working
+    const before = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc,
+      eventsDir,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(before).toEqual({
+      hook: {
+        status: "working",
+        latestEvent: "UserPromptSubmit",
+        latestEventTs: BASE_NOW_MS - 500,
+        hasData: true,
+        activePermission: null,
+      },
+      fallbackReason: null,
+    });
+
+    // 2. Active sync broker wait -> elevates to blocked with liveBrokerPermission: true
+    const conn = makeFakeBrokerConnection();
+    const admitted = broker.admit({
+      connection: conn,
+      paneId: "tmux:%7",
+      sessionId: SESSION_A,
+      toolName: "Bash",
+      ts: BASE_NOW_MS - 100,
+      ancestors: [505, 4000, 100],
+    });
+    if (!admitted.admitted) throw new Error("expected admit");
+
+    const elevated = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc,
+      eventsDir,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(elevated).toEqual({
+      hook: {
+        status: "blocked",
+        latestEvent: "PermissionRequest",
+        latestEventTs: BASE_NOW_MS - 100,
+        hasData: true,
+        activePermission: null,
+        liveBrokerPermission: true,
+      },
+      fallbackReason: null,
+    });
+
+    // 3. Even when eventsDir does not exist yet (dirListing: noEvents) -> STILL elevates after validation passes!
+    const noDisk = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc,
+      eventsDir: join(dir, "missing-events-dir"),
+      dirListing: { ok: false, reason: "noEvents" },
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(noDisk).toEqual({
+      hook: {
+        status: "blocked",
+        latestEvent: "PermissionRequest",
+        latestEventTs: BASE_NOW_MS - 100,
+        hasData: true,
+        activePermission: null,
+        liveBrokerPermission: true,
+      },
+      fallbackReason: null,
+    });
+
+    // 4. Fail-closed checks: wrong sessionId, wrong paneId, remote pane, foreground_unknown, mismatched PID, predates process start, null startMs
+    const wrongSession = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_B,
+      proc,
+      eventsDir: join(dir, "missing-events-dir"),
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(wrongSession.hook).toEqual(UNKNOWN_HOOK_STATUS);
+
+    const wrongPid = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc: makeClaudeProc("tmux:%7", 9999),
+      eventsDir: join(dir, "missing-events-dir"),
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(wrongPid.hook).toEqual(UNKNOWN_HOOK_STATUS);
+
+    const predatesStart = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc,
+      eventsDir: join(dir, "missing-events-dir"),
+      readProcessStartTimeMs: async () => BASE_NOW_MS - 50,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(predatesStart.hook).toEqual(UNKNOWN_HOOK_STATUS);
+
+    const unknownStart = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc,
+      eventsDir: join(dir, "missing-events-dir"),
+      readProcessStartTimeMs: async () => null,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(unknownStart.hook).toEqual(UNKNOWN_HOOK_STATUS);
+
+    const fgUnknown = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc: { ...proc, foreground_unknown: true },
+      eventsDir,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(fgUnknown).toEqual({ hook: UNKNOWN_HOOK_STATUS, fallbackReason: "foregroundUnknown" });
+
+    const remoteSpy = vi.fn(lookup);
+    const remoteRes = await readLocalPaneHookStatusDetailed({
+      paneId: "hc:mac/t1",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc: makeClaudeProc("hc:mac/t1", 4000),
+      eventsDir,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: remoteSpy,
+    });
+    expect(remoteRes).toEqual({ hook: UNKNOWN_HOOK_STATUS, fallbackReason: "remotePane" });
+    expect(remoteSpy).not.toHaveBeenCalled();
+
+    // 5. Once decided (resolved), elevation stops immediately -> back to disk working
+    const resolved = await broker.resolve(admitted.entry.requestId, { type: "allow" });
+    expect(resolved.type).toBe("resolved");
+    const afterResolve = await readLocalPaneHookStatusDetailed({
+      paneId: "tmux:%7",
+      expectedAgent: "claude",
+      expectedSessionId: SESSION_A,
+      proc,
+      eventsDir,
+      readProcessStartTimeMs: async () => PROC_START_MS,
+      now: () => clockMs,
+      getActiveHookPermission: lookup,
+    });
+    expect(afterResolve.hook).toMatchObject({ status: "working", latestEvent: "UserPromptSubmit" });
+    expect(afterResolve.hook.liveBrokerPermission).toBeUndefined();
+  });
+
+  it("tmux shadow comparison and hook-first status + herdr-core + backend-registry elevate live broker waits to blocked and clear on cancel/resolve/expiry (#409)", async () => {
+    // 1. Verify preferHookStatus stays off by default
+    expect(muxSettings.schema.parse({}).preferHookStatus).toBe(false);
+
+    let clockMs = BASE_NOW_MS;
+    const broker = new HookDecisionBroker({ defaultWaitMs: 10_000, now: () => clockMs });
+    cleanups.push(() => broker.stop());
+    const lookup = (paneId: string, sessionId: string) => broker.getActivePermission(paneId, sessionId);
+
+    // 2. tmux with preferHookStatus: false (default): observeHookShadow MUST see blocked agreement (0 hookWorkingScreenBlocked)
+    const tmuxStateDir = join(dir, "live-tmux-sessions");
+    const tmuxEventsDir = join(dir, "live-tmux-events");
+    await writeTmuxSessionHook(
+      { paneId: "%7", agent: "claude", kind: "id", value: SESSION_A, pid: 4300 },
+      { stateDir: tmuxStateDir },
+    );
+    await writeEventFile(tmuxEventsDir, `pane-7-${BASE_NOW_MS - 500}-ev-500-11111111.json`, {
+      v: 1,
+      paneId: "%7",
+      agent: "claude",
+      event: "UserPromptSubmit",
+      sessionId: SESSION_A,
+      ts: BASE_NOW_MS - 500,
+      pid: 500,
+      ancestors: [500, 4300, 100],
+    });
+    const paneRow = [
+      "%7", "$0", "work", "@0", "main", "0", "1", "/work", "100", "/dev/ttys001", "claude", "0", "0", "0", "120", "40", "claude",
+    ].join(TMUX_FIELD_SEP);
+    let currentScreen = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n";
+    let preferHook = false;
+
+    const settings = makeSubscribableSettings(muxSettings.schema.parse({ backendMode: "auto", preferHookStatus: false }));
+    let seenTmuxLookup = false;
+    let seenHcLookup = false;
+    const hcServer = await FakeHcServer.create(dir, "live-hc.sock");
+    cleanups.push(() => hcServer.close());
+    const hcStateDir = join(dir, "live-hc-sessions");
+    const hcEventsDir = join(dir, "live-hc-events");
+    await writeHcSessionHook(
+      { address: "t1", agent: "claude", kind: "id", value: SESSION_A, pid: 4400 },
+      { hookStateDir: hcStateDir },
+    );
+    hcServer.on("terminal.list", () => ({
+      terminals: [
+        {
+          address: "t1",
+          app: "claude",
+          status: { state: "working", app: "claude" },
+          status_ms: BASE_NOW_MS - 400,
+          turn: 1,
+          pid: 100,
+          cwd: "/work",
+          foreground: { pid: 4400, name: "claude", argv: ["claude"], cwd: "/work" },
+          labels: {},
+        },
+      ],
+    }));
+
+    const registry = createBackendRegistry({
+      settings: settings.source,
+      debounceMs: 0,
+      getActiveHookPermission: lookup,
+      createTmux: (runtime) => {
+        seenTmuxLookup = typeof runtime.getActiveHookPermission === "function";
+        return createTmuxClient({
+          execTmux: async (args) => {
+            if (args[0] === "list-panes") return { stdout: `${paneRow}\n`, stderr: "" };
+            if (args[0] === "capture-pane") return { stdout: currentScreen, stderr: "" };
+            return { stdout: "", stderr: "" };
+          },
+          inspectProcess: async () => makeClaudeProc("tmux:%7", 4300),
+          hookStore: { stateDir: tmuxStateDir, eventsDir: tmuxEventsDir },
+          snapshotCacheTtlMs: 0,
+          preferHookStatus: () => preferHook || runtime.preferHookStatus(),
+          readProcessStartTimeMs: async () => PROC_START_MS,
+          now: () => clockMs,
+          getActiveHookPermission: runtime.getActiveHookPermission,
+        });
+      },
+      createHerdrCore: (_socketPath, runtime) => {
+        seenHcLookup = typeof runtime.getActiveHookPermission === "function";
+        return createHerdrCoreClient({
+          socketPath: hcServer.socketPath,
+          hookStateDir: hcStateDir,
+          hookEventsDir: hcEventsDir,
+          home: dir,
+          env: {},
+          snapshotCacheTtlMs: 0,
+          preferHookStatus: runtime.preferHookStatus,
+          readProcessStartTimeMs: async () => PROC_START_MS,
+          now: () => clockMs,
+          getActiveHookPermission: runtime.getActiveHookPermission,
+        });
+      },
+    });
+    cleanups.push(() => registry.stop());
+
+    const tmuxClient = (await registry.getTmuxClient()) as TmuxClient;
+    expect(seenTmuxLookup).toBe(true);
+
+    // Admit sync permission on tmux:%7 while disk only has UserPromptSubmit and screen is blocked
+    const tmuxConn = makeFakeBrokerConnection();
+    const tmuxAdmit = broker.admit({
+      connection: tmuxConn,
+      paneId: "tmux:%7",
+      sessionId: SESSION_A,
+      toolName: "Bash",
+      ts: BASE_NOW_MS - 100,
+      ancestors: [505, 4300, 100],
+    });
+    if (!tmuxAdmit.admitted) throw new Error("expected admit");
+
+    // Two polls spanning >= 1500ms with preferHookStatus OFF: observeHookShadow sees agreement, ZERO hookWorkingScreenBlocked!
+    await tmuxClient.snapshotState();
+    clockMs += 2_000;
+    await tmuxClient.snapshotState();
+    const shadow = tmuxClient.getHookStatusComparison();
+    expect(shadow).toMatchObject({
+      agreements: 2,
+      disagreements: { total: 0, hookWorkingScreenBlocked: 0 },
+    });
+
+    // Flip preferHookStatus ON with working screen: tmux elevates to blocked while broker waits, then back to working on cancel
+    preferHook = true;
+    currentScreen = "⠋ Running tool...\nesc to interrupt\n";
+    expect((await tmuxClient.agentList()).agents[0]?.agent_status).toBe("blocked");
+    expect(broker.cancel(tmuxAdmit.entry.requestId, "resolved_in_terminal")).toBe(true);
+    expect((await tmuxClient.agentList()).agents[0]?.agent_status).toBe("working");
+
+    // 3. herdr-core with preferHookStatus ON and NO disk events yet: OSC says working, live broker elevates to blocked, expires back to working
+    settings.push(muxSettings.schema.parse({ backendMode: "auto", preferHookStatus: true }), "2");
+    const hcClient = (await registry.getHerdrCoreClient()) as HerdrCoreClient;
+    expect(seenHcLookup).toBe(true);
+
+    const hcConn = makeFakeBrokerConnection();
+    const hcAdmit = broker.admit({
+      connection: hcConn,
+      paneId: "hc:t1",
+      sessionId: SESSION_A,
+      toolName: "Bash",
+      ts: clockMs - 50,
+      waitMs: 5_000,
+      ancestors: [506, 4400, 100],
+    });
+    if (!hcAdmit.admitted) throw new Error("expected admit");
+    expect((await hcClient.agentList()).agents[0]?.agent_status).toBe("blocked");
+
+    // Advance past broker waitMs -> expires, herdr-core falls back to OSC "working"
+    clockMs += 5_000;
+    expect((await hcClient.agentList()).agents[0]?.agent_status).toBe("working");
   });
 });
