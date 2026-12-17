@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderPrompt } from "@getpaseo/plugin/server/provider";
 import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf } from "../server/binding.js";
-import type { RestoredPromptOutcome } from "../server/harness/types.js";
+import type { RestoredPromptOutcome, TranscriptSnapshot } from "../server/harness/types.js";
+import { classifyInterruptedSettle, latestNewUserItem } from "../server/timeline.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -302,5 +303,170 @@ describe("no-transcript abort (Stop before the harness recorded the prompt)", ()
     await observeIdle(session, [1200, 2400]);
     await flush();
     expect(noticeIds(events).filter((id) => id === "restored-prompt")).toHaveLength(1);
+  });
+});
+
+describe("interrupted idle-settle classification & failed transcript reads (#442)", () => {
+  const makeSnapshot = (overrides: Partial<TranscriptSnapshot> = {}): TranscriptSnapshot => ({
+    items: [
+      { type: "user_message", id: "u0", text: "old" },
+      { type: "assistant_message", id: "a0", text: "old reply" },
+    ],
+    timestamps: {},
+    turnState: "working",
+    chainHead: "t1",
+    chainIds: ["u0", "a0", "u1", "t1"],
+    extendsPrevious: () => true,
+    ...overrides,
+  });
+
+  it("classifies all four evidence states (mid-turn, unanswered, missing, failed/unknown) truthfully", () => {
+    const prev = new Set(["u0"]);
+    const midTurnSnap = makeSnapshot({
+      items: [
+        { type: "user_message", id: "u0", text: "old" },
+        { type: "user_message", id: "u1", text: "current" },
+        { type: "reasoning", id: "r1", text: "thinking" },
+      ],
+      chainHead: "r1",
+    });
+    expect(latestNewUserItem(midTurnSnap, prev)?.id).toBe("u1");
+    expect(
+      classifyInterruptedSettle({
+        snapshot: midTurnSnap,
+        transcriptReadFailed: false,
+        hasPendingPrompt: true,
+        previousUserIds: prev,
+        adapterLabel: "Fake",
+        adapterCanDiscardRestoredPrompt: false,
+      }),
+    ).toEqual({
+      notification: { id: "u1:interrupted", message: "Stopped Fake — turn interrupted." },
+      discardRestoredPrompt: false,
+    });
+    // Even if an adapter implements discardRestoredPrompt, a mid-turn cancel never touches the input box.
+    expect(
+      classifyInterruptedSettle({
+        snapshot: midTurnSnap,
+        transcriptReadFailed: false,
+        hasPendingPrompt: true,
+        previousUserIds: prev,
+        adapterLabel: "Fake",
+        adapterCanDiscardRestoredPrompt: true,
+      }).discardRestoredPrompt,
+    ).toBe(false);
+
+    // Trailing unanswered user row keeps pre-reply note and adapter-gated discard behavior.
+    const unansweredSnap = makeSnapshot({
+      items: [
+        { type: "user_message", id: "u0", text: "old" },
+        { type: "user_message", id: "u1", text: "current" },
+      ],
+      chainHead: "u1",
+    });
+    expect(
+      classifyInterruptedSettle({
+        snapshot: unansweredSnap,
+        transcriptReadFailed: false,
+        hasPendingPrompt: true,
+        previousUserIds: prev,
+        adapterLabel: "Fake",
+        adapterCanDiscardRestoredPrompt: false,
+      }),
+    ).toEqual({
+      notification: {
+        id: "u1:interrupted",
+        message: "Stopped before Fake replied — this prompt was interrupted and may still be in the terminal input box.",
+      },
+      discardRestoredPrompt: false,
+    });
+    expect(
+      classifyInterruptedSettle({
+        snapshot: unansweredSnap,
+        transcriptReadFailed: false,
+        hasPendingPrompt: true,
+        previousUserIds: prev,
+        adapterLabel: "Fake",
+        adapterCanDiscardRestoredPrompt: true,
+      }).discardRestoredPrompt,
+    ).toBe(true);
+
+    // No new user row -> honest uncertainty.
+    const missingSnap = makeSnapshot({ turnState: "idle", chainHead: "a0" });
+    expect(latestNewUserItem(missingSnap, prev)).toBeNull();
+    expect(
+      classifyInterruptedSettle({
+        snapshot: missingSnap,
+        transcriptReadFailed: false,
+        hasPendingPrompt: true,
+        previousUserIds: prev,
+        adapterLabel: "Fake",
+        adapterCanDiscardRestoredPrompt: false,
+      }),
+    ).toEqual({ notification: null, discardRestoredPrompt: true });
+
+    // Failed read / unreadable / unknown / null snapshot -> ALWAYS stays uncertain, never claims delivery.
+    for (const [snapshot, transcriptReadFailed] of [
+      [midTurnSnap, true],
+      [null, false],
+      [{ ...midTurnSnap, unreadable: "oversized" as const }, false],
+      [{ ...midTurnSnap, turnState: "unknown" as const }, false],
+    ] as const) {
+      expect(latestNewUserItem(snapshot, prev, { transcriptReadFailed })).toBeNull();
+      expect(
+        classifyInterruptedSettle({
+          snapshot,
+          transcriptReadFailed,
+          hasPendingPrompt: true,
+          previousUserIds: prev,
+          adapterLabel: "Fake",
+          adapterCanDiscardRestoredPrompt: false,
+        }),
+      ).toEqual({ notification: null, discardRestoredPrompt: true });
+    }
+  });
+
+  it("keeps the uncertain restored-prompt notice when a transcript read fails before idle-settle", async () => {
+    const { session, store, agent, events } = await setup();
+    await session.prompt(prompt("p-fail", "hello"));
+    store.append({ id: "u1", kind: "user", text: "hello" });
+    store.append({ id: "a1", kind: "assistant", text: "partial", end: "unknown" });
+    agent.agent_status = "working";
+    await session.live.reconcile();
+
+    await session.interrupt("stop-fail");
+    // Simulate a failed transcript read (reader throws -> resync marks transcriptReadFailed = true),
+    // then reader detaches while backend settles idle after transcriptIdleSettleMs.
+    const failingReader = {
+      snapshot: async () => {
+        throw new Error("EIO: transcript read failed");
+      },
+      subscribe: () => () => {},
+      close: () => {},
+    };
+    session.state.reader?.close();
+    session.state.reader = failingReader;
+    const resynced = await session.live.resync();
+    expect(resynced.status).toBe("unknown");
+    expect(session.live.transcriptReadFailed).toBe(true);
+
+    // Without a fresh successful read, settling the interrupted turn MUST keep honest uncertainty.
+    session.state.reader = null;
+    agent.agent_status = "idle";
+    await session.live.reconcile();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 3_500);
+      await session.live.reconcile();
+    } finally {
+      vi.useRealTimers();
+    }
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(turnStates(events)).toEqual(["started", "canceled"]);
+    expect(events.flatMap((e) => (e.type === "session.notice" && e.notice.id === "restored-prompt" ? [e.notice.title] : []))).toEqual([
+      "Fake may not have received your message",
+    ]);
+    expect(events.filter((e) => e.type === "timeline.item" && e.item.type === "notification")).toEqual([]);
   });
 });

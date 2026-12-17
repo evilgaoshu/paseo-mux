@@ -505,6 +505,11 @@ describe("MuxHarnessSession + agyAdapter early-stop & interrupt lifecycle (#395)
       expect(
         rig.events.some((e) => e.type === "session.notice" && e.notice.id === "turn-state-unknown" && !e.notice.dismissed),
       ).toBe(false);
+      // Native CANCELED settles immediately (not via idle-settle), so neither restored-prompt nor synthetic :interrupted is emitted.
+      expect(rig.events.filter((e) => e.type === "session.notice" && e.notice.id === "restored-prompt")).toEqual([]);
+      expect(
+        rig.events.filter((e) => e.type === "timeline.item" && e.item.type === "notification"),
+      ).toEqual([]);
 
       // Turn 2: follow-up from Paseo is admitted immediately (no agent_busy lock),
       // agy rolls back step_index to 0/1, correlates clientMessageId, and completes via native turn end.
@@ -691,6 +696,22 @@ describe("MuxHarnessSession + agyAdapter early-stop & interrupt lifecycle (#395)
       // Core settledWorkingHead settles non-user tail and releases nativeBusy.
       expect(rig.session.state.tracker.activeTurn).toBeNull();
       expect(rig.session.state.settledWorkingHead).toBe("2:GENERIC");
+      // Flush async discardRestoredPrompt microtasks and verify NO contradicting restored-prompt notice
+      // is emitted, and ONE explicit mid-turn cancel confirmation notification is emitted (#442).
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(rig.events.filter((e) => e.type === "session.notice" && e.notice.id === "restored-prompt")).toEqual([]);
+      expect(
+        rig.events.flatMap((e) =>
+          e.type === "timeline.item" && e.item.type === "notification" ? [e.item] : [],
+        ),
+      ).toEqual([
+        {
+          type: "notification",
+          id: `agy:${convId}:[0,"user"]:interrupted`,
+          level: "info",
+          message: "Stopped Antigravity — turn interrupted.",
+        },
+      ]);
 
       // Follow-up from Paseo is admitted; agy rolls back step_index to 0..3.
       await rig.session.prompt({
@@ -788,6 +809,95 @@ describe("MuxHarnessSession + agyAdapter early-stop & interrupt lifecycle (#395)
           (e) => e.type === "session.prompt_result" && e.clientMessageId === "cmsg-k2" && e.result.type === "failed",
         ),
       ).toBe(true);
+    } finally {
+      await rig.close();
+    }
+  });
+
+  it("keeps the uncertain restored-prompt notice when transcript state is unknown on mid-turn Stop (#442)", async () => {
+    const convId = "ffffffff-1111-2222-3333-444444444444";
+    const rig = await createAgySession(convId, [], { transcriptIdleSettleMs: 10 });
+    try {
+      await rig.session.prompt({
+        clientMessageId: "cmsg-unk-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Run check" }] },
+      });
+      await appendFile(
+        rig.fullPath,
+        jsonl([
+          { step_index: 0, type: "USER_INPUT", status: "DONE", content: "Run check" },
+          { step_index: 1, type: "PLANNER_RESPONSE", status: "PAUSED" },
+        ]),
+      );
+      rig.setAgent({ agent_status: "working", state_change_seq: 2 });
+      await rig.session.live.reconcile();
+      expect(rig.session.state.snapshot?.turnState).toBe("unknown");
+
+      await rig.session.interrupt("req-stop-unk");
+      rig.setAgent({ agent_status: "idle", state_change_seq: 3 });
+      await rig.session.live.reconcile();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      await rig.session.live.reconcile();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(rig.session.state.tracker.activeTurn).toBeNull();
+      expect(rig.events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
+      expect(
+        rig.events.flatMap((e) =>
+          e.type === "session.notice" && e.notice.id === "restored-prompt" ? [e.notice.title] : [],
+        ),
+      ).toEqual(["Antigravity may not have received your message"]);
+      expect(
+        rig.events.filter((e) => e.type === "timeline.item" && e.item.type === "notification"),
+      ).toEqual([]);
+    } finally {
+      await rig.close();
+    }
+  });
+
+  it("emits a single cancel confirmation without restored-prompt when a terminal-initiated turn is stopped mid-turn (#442)", async () => {
+    const convId = "99999999-1111-2222-3333-444444444444";
+    const rig = await createAgySession(convId, [], { transcriptIdleSettleMs: 10 });
+    try {
+      await appendFile(
+        rig.fullPath,
+        jsonl([
+          { step_index: 0, type: "USER_INPUT", status: "DONE", content: "Terminal prompt" },
+          {
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            tool_calls: [{ name: "run_command", args: { CommandLine: "sleep 30" } }],
+          },
+        ]),
+      );
+      rig.setAgent({ agent_status: "working", state_change_seq: 2 });
+      await rig.session.live.reconcile();
+      expect(rig.session.state.pending).toBeNull();
+
+      await rig.session.interrupt("req-stop-term");
+      rig.setAgent({ agent_status: "idle", state_change_seq: 3 });
+      await rig.session.live.reconcile();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      await rig.session.live.reconcile();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(rig.session.state.tracker.activeTurn).toBeNull();
+      expect(rig.events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
+      expect(rig.events.filter((e) => e.type === "session.notice" && e.notice.id === "restored-prompt")).toEqual([]);
+      expect(
+        rig.events.flatMap((e) =>
+          e.type === "timeline.item" && e.item.type === "notification" ? [e.item] : [],
+        ),
+      ).toEqual([
+        {
+          type: "notification",
+          id: "1:PLANNER_RESPONSE:interrupted",
+          level: "info",
+          message: "Stopped Antigravity — turn interrupted.",
+        },
+      ]);
     } finally {
       await rig.close();
     }
