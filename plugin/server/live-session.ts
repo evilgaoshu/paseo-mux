@@ -28,6 +28,12 @@ import {
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
 import {
+  RECONCILE_DISCONNECTED_BACKOFF_MS,
+  RECONCILE_DISCONNECTED_INTERVAL_MS,
+  RECONCILE_FALLBACK_INTERVAL_MS,
+  ReconnectScheduler,
+} from "./reconnect-backoff.js";
+import {
   checkSoftSlashSettle,
   clearSoftSlashTimer,
   clearWorkingPulseTimer,
@@ -35,7 +41,13 @@ import {
   shouldDeferWorkingPulse,
 } from "./slash-commands.js";
 
-export { PENDING_STEER_IDLE_EXPIRE_MS, UNCORRELATED_PROMPT_IDLE_EXPIRE_MS };
+export {
+  PENDING_STEER_IDLE_EXPIRE_MS,
+  RECONCILE_DISCONNECTED_BACKOFF_MS,
+  RECONCILE_DISCONNECTED_INTERVAL_MS,
+  RECONCILE_FALLBACK_INTERVAL_MS,
+  UNCORRELATED_PROMPT_IDLE_EXPIRE_MS,
+};
 
 const log = createLogger("session");
 
@@ -44,12 +56,6 @@ const log = createLogger("session");
  * pane cannot outrun validation plus transcript reads; the first notification after a quiet spell still runs at once.
  */
 const NOTIFY_MIN_INTERVAL_MS = 250;
-
-/** Fallback reconcile interval when healthy-connected and event streams/file watchers are quiet. */
-export const RECONCILE_FALLBACK_INTERVAL_MS = 30_000;
-
-/** Retry reconcile interval while disconnected from the backend. */
-export const RECONCILE_DISCONNECTED_INTERVAL_MS = 10_000;
 
 const DEFAULT_TRANSCRIPT_IDLE_SETTLE_MS = 3000;
 
@@ -94,13 +100,12 @@ export class LiveSession {
       this.screenTurn = turnId;
       clearSoftSlashTimer(this.session);
       clearWorkingPulseTimer(this.session);
-      if (this.connectivityNoticeTimer) this.scheduleConnectivityNotice();
+      if (this.connectivity.hasNoticeTimer) this.scheduleConnectivityNotice();
       dropUnmatchedSlashSteers(this.session, turnId);
       this.reconcileQueuedPromptExpiry();
     }
   }
 
-  private timer: NodeJS.Timeout | undefined;
   private readerUnsubscribe: (() => void) | null = null;
   private streamController: AbortController | null = null;
   private streamEpoch = 0;
@@ -111,8 +116,6 @@ export class LiveSession {
   private lastNotifyAt = 0;
   /** Status-evidence mode: one reconcile timer armed for the tracker's next deadline. */
   private deadlineTimer: NodeJS.Timeout | undefined;
-  /** Timer driving disconnect warning notices and in-flight turn give-up deadlines. */
-  private connectivityNoticeTimer: NodeJS.Timeout | undefined;
   /** Transcript-mode idle-settle safety valve: prevents an active turn from spinning forever if the backend is idle/done without a trailing text turn-end. */
   private transcriptIdleSince: number | null = null;
   private transcriptSettleTimer: NodeJS.Timeout | undefined;
@@ -122,9 +125,18 @@ export class LiveSession {
   private lastTelemetrySnapshot: TranscriptSnapshot | null = null;
   private lastTelemetryAt = 0;
   private readonly forks: ForkWatcher;
+  private readonly connectivity: ReconnectScheduler;
 
   constructor(private readonly session: MuxHarnessSession) {
     this.forks = new ForkWatcher(session);
+    this.connectivity = new ReconnectScheduler({
+      canRun: () => this.running && !this.session.isAborted,
+      canRunNotice: () => this.running && !this.session.isAborted && this.session.state.outcome === "active",
+      isConnected: () => this.session.state.connected,
+      nextNoticeDeadline: () => this.session.state.tracker.nextConnectivityNoticeDeadline,
+      onNoticeTick: () => this.session.state.tracker.tickConnectivity(),
+      runReconcile: () => this.reconcile(),
+    });
     // The session constructs the tracker before it is wired here; pin the adapter's evidence mode onto it.
     if (session.adapter.turnEvidence === "status") session.state.tracker.adoptEvidenceMode("status");
   }
@@ -132,26 +144,13 @@ export class LiveSession {
   private get statusEvidence(): boolean {
     return this.session.state.tracker.evidenceMode !== "transcript";
   }
-  private armFallbackTimer(): void {
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    if (!this.running || this.session.isAborted) return;
-    const delayMs = this.session.state.connected
-      ? RECONCILE_FALLBACK_INTERVAL_MS
-      : RECONCILE_DISCONNECTED_INTERVAL_MS;
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      if (!this.running || this.session.isAborted) return;
-      this.armFallbackTimer();
-      void this.reconcile();
-    }, delayMs);
-  }
   start(options?: { initialDisconnectReason?: string; initialDisconnectReasonCode?: string }): void {
     if (this.running || this.session.isAborted) return;
     this.running = true;
     this.readerUnsubscribe = this.session.state.reader?.subscribe(() => { this.notify(); }) ?? null;
     this.subscribePane();
-    this.armFallbackTimer();
+    this.connectivity.resetBackoff();
+    this.connectivity.armFallback();
     this.forks.start();
     if (!this.session.state.connected) {
       if (options?.initialDisconnectReasonCode) {
@@ -184,14 +183,11 @@ export class LiveSession {
     this.streamController = null;
     this.readerUnsubscribe?.();
     this.readerUnsubscribe = null;
-    clearTimeout(this.timer);
-    this.timer = undefined;
+    this.connectivity.stop();
     clearTimeout(this.notifyTimer);
     this.notifyTimer = undefined;
     clearTimeout(this.deadlineTimer);
     this.deadlineTimer = undefined;
-    clearTimeout(this.connectivityNoticeTimer);
-    this.connectivityNoticeTimer = undefined;
     clearTimeout(this.transcriptSettleTimer);
     this.transcriptSettleTimer = undefined;
     clearTimeout(this.pendingQueueExpireTimer);
@@ -256,19 +252,7 @@ export class LiveSession {
 
   /** Arm (or clear) the connectivity timer from the tracker's next disconnect deadline (notice or turn give-up). */
   scheduleConnectivityNotice(): void {
-    clearTimeout(this.connectivityNoticeTimer);
-    this.connectivityNoticeTimer = undefined;
-    if (!this.running || this.session.isAborted || this.session.state.outcome !== "active") return;
-    const deadline = this.session.state.tracker.nextConnectivityNoticeDeadline;
-    if (deadline === null) return;
-    const wait = Math.max(deadline - Date.now(), 0);
-    this.connectivityNoticeTimer = setTimeout(() => {
-      this.connectivityNoticeTimer = undefined;
-      if (!this.running || this.session.isAborted || this.session.state.outcome !== "active") return;
-      this.session.state.tracker.tickConnectivity();
-      this.scheduleConnectivityNotice();
-    }, wait);
-    this.connectivityNoticeTimer.unref?.();
+    this.connectivity.scheduleNotice();
   }
 
   /** Record a transient disconnect from validation (e.g. repeated pane move) without freezing. */
@@ -296,8 +280,7 @@ export class LiveSession {
       observability.recordTransientDisconnect();
     }
     this.session.state.tracker.observeConnectivityLost(reason);
-    this.scheduleConnectivityNotice();
-    if (wasConnected && this.running) this.armFallbackTimer();
+    this.connectivity.onDisconnected(wasConnected);
   }
 
   private async onEvent(event: SubscriptionEventEnvelope, subscribedPane: string): Promise<void> {
@@ -398,9 +381,7 @@ export class LiveSession {
         reconcileQueuedPromptExpiry: () => { this.reconcileQueuedPromptExpiry(); },
         restoreConnected: (wasConnected) => {
           this.session.state.connected = true;
-          if (!wasConnected && this.running) this.armFallbackTimer();
-          clearTimeout(this.connectivityNoticeTimer);
-          this.connectivityNoticeTimer = undefined;
+          this.connectivity.onConnected(wasConnected);
           this.session.state.tracker.observeConnectivityRestored();
           if (!wasConnected) this.session.approvals.connectivityRestored();
         },
@@ -556,10 +537,8 @@ export class LiveSession {
             terminalId,
             adapter: session.adapter.id,
           });
-          if (this.running) this.armFallbackTimer();
         }
-        clearTimeout(this.connectivityNoticeTimer);
-        this.connectivityNoticeTimer = undefined;
+        this.connectivity.onConnected(wasConnected);
         state.tracker.observeConnectivityRestored();
         if (!wasConnected) session.approvals.connectivityRestored();
         // Early abort is a transcript-evidence heuristic; in status mode the tracker's own end rules apply.

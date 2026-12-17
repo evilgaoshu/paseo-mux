@@ -12,7 +12,11 @@ import type { AgentInfo } from "../server/backend/protocol.js";
 import type { BackendSubscription, SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
-import { RECONCILE_DISCONNECTED_INTERVAL_MS, RECONCILE_FALLBACK_INTERVAL_MS } from "../server/live-session.js";
+import {
+  RECONCILE_DISCONNECTED_BACKOFF_MS,
+  RECONCILE_DISCONNECTED_INTERVAL_MS,
+  RECONCILE_FALLBACK_INTERVAL_MS,
+} from "../server/live-session.js";
 import { createRexClient } from "../server/rex/client.js";
 import type { RexChildProcess } from "../server/rex/observer.js";
 import { MuxHarnessSession } from "../server/session.js";
@@ -675,8 +679,9 @@ describe("SharedObserverHub (#18-5)", () => {
     expect(spawnedRex[0]!.killed).toBe(true);
   });
 
-  it("LiveSession uses 30s healthy fallback, immediate event-driven validateAgent, 10s disconnected retry, and preserves live pre-prompt validateAgent", async () => {
+  it("LiveSession uses 30s healthy fallback, immediate event-driven validateAgent, fast backoff -> 10s disconnected retry, and preserves live pre-prompt validateAgent", async () => {
     expect(RECONCILE_FALLBACK_INTERVAL_MS).toBe(30_000);
+    expect(RECONCILE_DISCONNECTED_BACKOFF_MS).toEqual([1_000, 2_000, 4_000]);
     expect(RECONCILE_DISCONNECTED_INTERVAL_MS).toBe(10_000);
 
     vi.useFakeTimers();
@@ -798,13 +803,21 @@ describe("SharedObserverHub (#18-5)", () => {
     expect(submitPrompt).toHaveBeenCalledTimes(1);
     expect(validateSpy.mock.invocationCallOrder[0]!).toBeLessThan(submitPrompt.mock.invocationCallOrder[0]!);
 
-    // 4. Disconnected fallback cadence stays responsive at 10s (RECONCILE_DISCONNECTED_INTERVAL_MS).
+    // 4. Disconnected fallback retries quickly (1s -> 2s -> 4s), then settles onto 10s (RECONCILE_DISCONNECTED_INTERVAL_MS).
     failBackend = true;
     await session.live.reconcile();
     expect(session.state.connected).toBe(false);
     validateSpy.mockClear();
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(validateSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(validateSpy).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(validateSpy).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(validateSpy).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(validateSpy).toHaveBeenCalledTimes(4);
     failBackend = false;
   });
 });

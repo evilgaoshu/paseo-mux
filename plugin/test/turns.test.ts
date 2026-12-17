@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TurnEvidence } from "../server/harness/types.js";
-import { TurnTracker, type TurnEffect, type TurnTrackerThresholds } from "../server/turns.js";
+import { DEFAULT_TURN_THRESHOLDS, TurnTracker, type TurnEffect, type TurnTrackerThresholds } from "../server/turns.js";
 
 function makeTracker(options: { thresholds?: Partial<TurnTrackerThresholds>; mode?: TurnEvidence } = {}) {
   const effects: TurnEffect[] = [];
@@ -342,12 +342,17 @@ describe("TurnTracker", () => {
   });
 
   it("keeps a turn open across disconnect and reconcile, but fails after the give-up window", () => {
+    expect(DEFAULT_TURN_THRESHOLDS.connectivityNoticeDelayMs).toBe(15_000);
+    expect(DEFAULT_TURN_THRESHOLDS.reconnectGiveUpMs).toBe(60_000);
     const { tracker, effects, advance } = makeTracker({ thresholds: { reconnectGiveUpMs: 60_000 } });
     tracker.observeStatus("working");
     tracker.observeConnectivityLost();
-    // Transient blips within the grace period stay silent.
+    // Transient blips within the 15s grace period stay silent.
     expect(effects.some((e) => e.type === "notice" && e.id === "connectivity")).toBe(false);
     advance(5_000);
+    tracker.tickConnectivity();
+    expect(effects.some((e) => e.type === "notice" && e.id === "connectivity")).toBe(false);
+    advance(10_000);
     tracker.tickConnectivity();
     expect(effects.some((e) => e.type === "notice" && e.id === "connectivity" && !e.dismissed)).toBe(true);
     advance(5_000);
@@ -364,10 +369,10 @@ describe("TurnTracker", () => {
   it("emits the connectivity notice once per sustained loss, not on every failed reconcile", () => {
     const { tracker, effects, advance } = makeTracker();
     tracker.observeConnectivityLost("socket closed");
-    advance(2_000);
+    advance(5_000);
     tracker.observeConnectivityLost("socket closed");
     expect(effects.filter((e) => e.type === "notice" && e.id === "connectivity")).toHaveLength(0);
-    advance(3_000);
+    advance(10_000);
     tracker.tickConnectivity();
     tracker.observeConnectivityLost("socket closed");
     tracker.observeConnectivityLost("socket closed");
@@ -435,7 +440,7 @@ describe("TurnTracker", () => {
   it("dismisses an active connectivity notice on binding loss", () => {
     const { tracker, effects, advance } = makeTracker();
     tracker.observeConnectivityLost();
-    advance(5_000);
+    advance(15_000);
     tracker.tickConnectivity();
     tracker.bindingLost("gone");
     const notices = effects.filter((e) => e.type === "notice" && e.id === "connectivity");

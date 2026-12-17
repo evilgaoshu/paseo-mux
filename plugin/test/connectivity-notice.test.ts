@@ -7,6 +7,11 @@ import type { AgentInfo } from "../server/backend/protocol.js";
 import { listPaneTargets } from "../server/backend/targets.js";
 import type { BackendSubscription, SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
+import {
+  RECONCILE_DISCONNECTED_BACKOFF_MS,
+  RECONCILE_DISCONNECTED_INTERVAL_MS,
+} from "../server/live-session.js";
+import { createReconnectBackoff } from "../server/reconnect-backoff.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { summarizeDisconnectReason } from "../server/session-effects.js";
 import type { SessionDeps } from "../server/session-types.js";
@@ -259,13 +264,18 @@ describe("session connectivity notice lifecycle", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(session.state.connected).toBe(false);
 
-    // At 5s: connectivity notice fires, turn remains active.
+    // At 5s: still within the 15s grace period — no connectivity notice yet.
     await vi.advanceTimersByTimeAsync(5_000);
+    expect(connectivityNotices(events)).toEqual([]);
+    expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
+
+    // At 15s: connectivity notice fires, turn remains active.
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(connectivityNotices(events)).toHaveLength(1);
     expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
 
     // At 59s: still not failed.
-    await vi.advanceTimersByTimeAsync(54_000);
+    await vi.advanceTimersByTimeAsync(44_000);
     expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
 
     // At 60s (and past 61s): LiveSession's connectivity timer fires and proactively fails the turn without reconnecting.
@@ -365,6 +375,320 @@ describe("session connectivity notice lifecycle", () => {
     expect(session.state.connected).toBe(true);
     expect(turnEvents().map((e) => e.state)).toEqual(["started"]);
     expect(session.state.tracker.isActive).toBe(true);
+  });
+});
+
+describe("fast reconnect backoff and 15s disconnect grace (#442)", () => {
+  it("createReconnectBackoff steps 1s -> 2s -> 4s -> steady 10s and resets cleanly", () => {
+    expect(RECONCILE_DISCONNECTED_BACKOFF_MS).toEqual([1_000, 2_000, 4_000]);
+    expect(RECONCILE_DISCONNECTED_INTERVAL_MS).toBe(10_000);
+
+    const backoff = createReconnectBackoff();
+    expect(backoff.attempts).toBe(0);
+    expect(backoff.nextDelayMs()).toBe(1_000);
+    expect(backoff.nextDelayMs()).toBe(2_000);
+    expect(backoff.nextDelayMs()).toBe(4_000);
+    expect(backoff.nextDelayMs()).toBe(10_000);
+    expect(backoff.nextDelayMs()).toBe(10_000);
+    expect(backoff.attempts).toBe(5);
+
+    backoff.reset();
+    expect(backoff.attempts).toBe(0);
+    expect(backoff.nextDelayMs()).toBe(1_000);
+    expect(backoff.nextDelayMs()).toBe(2_000);
+  });
+
+  it("retries at 1s -> 2s -> 4s -> 10s on disconnect, emits notice only at 15s, and resets backoff on recovery", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent({ terminal_id: "hc:t42", pane_id: "hc:t42" });
+    let failBackend = false;
+    const retryOffsets: number[] = [];
+    let disconnectStart = 0;
+
+    const { session, events } = await openSession({
+      agent,
+      overrides: {
+        listAgents: async () => {
+          if (disconnectStart > 0) retryOffsets.push(Date.now() - disconnectStart);
+          if (failBackend) throw new Error("herdr-core request timed out after 5000 ms (terminal.list)");
+          return [agent];
+        },
+      },
+    });
+
+    // Trigger disconnect #1 at t = 0.
+    failBackend = true;
+    await session.live.reconcile();
+    expect(session.state.connected).toBe(false);
+    disconnectStart = Date.now();
+    retryOffsets.length = 0;
+
+    // Fast backoff retries fire at +1s, +3s (+2s), +7s (+4s); no notice before 15s.
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(retryOffsets).toEqual([1_000, 3_000, 7_000]);
+    expect(connectivityNotices(events)).toEqual([]);
+
+    // At exactly 15s: notice emits once after 3 fast retries already ran.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(connectivityNotices(events)).toHaveLength(1);
+    expect(connectivityNotices(events)[0]).toMatchObject({
+      id: "connectivity",
+      title: "Disconnected from herdr-core",
+    });
+
+    // Steady-state 10s retries follow at +17s (+10s) and +27s (+10s).
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(retryOffsets).toEqual([1_000, 3_000, 7_000, 17_000, 27_000]);
+
+    // Recover connectivity -> backoff resets and notice dismisses.
+    failBackend = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(session.state.connected).toBe(true);
+    expect(connectivityNotices(events)).toHaveLength(2);
+    expect(connectivityNotices(events)[1]?.dismissed).toBe(true);
+
+    // Disconnect #2 must start fresh at 1s -> 2s -> 4s (not stuck at 10s).
+    failBackend = true;
+    disconnectStart = 0;
+    await session.live.reconcile();
+    expect(session.state.connected).toBe(false);
+    disconnectStart = Date.now();
+    retryOffsets.length = 0;
+
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(retryOffsets).toEqual([1_000, 3_000, 7_000]);
+  });
+
+  it("recovers from a transient timeout before 15s without firing a notice while immediately pausing input with zero bytes written", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent({ terminal_id: "hc:t43", pane_id: "hc:t43" });
+    const store = new FakeTranscript();
+    store.set([{ id: "u1", kind: "user", text: "hi" }, { id: "a1", kind: "assistant", text: "hello" }]);
+    const submitPrompt = vi.fn(async () => ({ type: "accepted" as const }));
+    const adapter = { ...makeFakeAdapter(store), submitPrompt };
+    const events: ProviderEvent[] = [];
+    const stream = controlledStream();
+    let remainingFailures = 0;
+    let listCalls = 0;
+
+    const session = new MuxHarnessSession("sess-transient-ok", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => {
+        listCalls += 1;
+        if (remainingFailures > 0) {
+          remainingFailures -= 1;
+          throw new Error("herdr-core request timed out after 5000 ms (terminal.list)");
+        }
+        return [agent];
+      },
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: async () => stream.subscription,
+      emit: (event) => events.push(event),
+    });
+    sessions.push(session);
+    await session.open(baseConfig, "skip");
+    await session.live.reconcile();
+
+    // Simulate one transient timeout plus one failing fast retry; the 2nd retry (+3s) recovers.
+    remainingFailures = 2;
+    listCalls = 0;
+    await session.live.reconcile();
+    expect(session.state.connected).toBe(false);
+
+    // Safety invariant: while disconnected, prompts are immediately refused with zero bytes written.
+    await session.prompt({
+      clientMessageId: "prompt-while-disconnected",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "must not send" }] },
+    });
+    expect(submitPrompt).not.toHaveBeenCalled();
+    expect(
+      events.some(
+        (ev) =>
+          ev.type === "session.prompt_result" &&
+          ev.clientMessageId === "prompt-while-disconnected" &&
+          ev.result.type === "failed",
+      ),
+    ).toBe(true);
+
+    // At +1s: retry 1 fails (remainingFailures 1 -> 0); still disconnected, still no notice.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(listCalls).toBe(2);
+    expect(session.state.connected).toBe(false);
+    expect(connectivityNotices(events)).toEqual([]);
+
+    // At +3s (+2s): retry 2 succeeds -> reconnected well before 15s, zero notices emitted.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listCalls).toBe(3);
+    expect(session.state.connected).toBe(true);
+    expect(connectivityNotices(events)).toEqual([]);
+
+    // Even past 15s after recovery, no stale notice ever fires and prompts work again.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(connectivityNotices(events)).toEqual([]);
+    await session.prompt({
+      clientMessageId: "prompt-after-recovery",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "works again" }] },
+    });
+    expect(submitPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets reconnect backoff when manual resync restores connectivity", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent({ terminal_id: "tmux:%7", pane_id: "tmux:%7" });
+    let failBackend = false;
+    const retryOffsets: number[] = [];
+    let disconnectStart = 0;
+
+    const { session } = await openSession({
+      agent,
+      overrides: {
+        listAgents: async () => {
+          if (disconnectStart > 0) retryOffsets.push(Date.now() - disconnectStart);
+          if (failBackend) throw new Error("tmux command timed out");
+          return [agent];
+        },
+      },
+    });
+
+    // Exhaust fast backoff into steady-state 10s.
+    failBackend = true;
+    await session.live.reconcile();
+    await vi.advanceTimersByTimeAsync(17_000);
+    expect(session.state.connected).toBe(false);
+
+    // Manual resync restores connectivity and resets backoff.
+    failBackend = false;
+    const res = await session.live.resync();
+    expect(res.status).toBe("idle");
+    expect(session.state.connected).toBe(true);
+
+    // Next disconnect starts back at 1s -> 2s -> 4s.
+    failBackend = true;
+    await session.live.reconcile();
+    expect(session.state.connected).toBe(false);
+    disconnectStart = Date.now();
+    retryOffsets.length = 0;
+
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(retryOffsets).toEqual([1_000, 3_000, 7_000]);
+  });
+
+  it("waits for a slow retry attempt to settle before arming the next backoff delay", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent({ terminal_id: "hc:t44", pane_id: "hc:t44" });
+    let slowFail = false;
+    const retryStarts: number[] = [];
+    let disconnectStart = 0;
+
+    const { session, events } = await openSession({
+      agent,
+      overrides: {
+        listAgents: async () => {
+          if (!slowFail) return [agent];
+          if (disconnectStart > 0) retryStarts.push(Date.now() - disconnectStart);
+          await new Promise<void>((_, reject) => {
+            setTimeout(() => reject(new Error("herdr-core request timed out after 5000 ms (terminal.list)")), 5_000);
+          });
+          return [agent];
+        },
+      },
+    });
+
+    // Initial failure via observer disconnect at t = 0, then backend RPCs take 5s to time out.
+    slowFail = true;
+    disconnectStart = Date.now();
+    session.live.noteDisconnected("herdr-core request timed out after 5000 ms (terminal.list)", "timeout");
+    expect(session.state.connected).toBe(false);
+
+    // +1s: retry 1 starts (runs 1s..6s). At +3s it is still in flight, so retry 2 must NOT pile up at +3s.
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(retryStarts).toEqual([1_000]);
+
+    // +6s: retry 1 times out, arming the 2s backoff -> retry 2 starts at +8s (runs 8s..13s).
+    await vi.advanceTimersByTimeAsync(4_500); // t = 8s
+    expect(retryStarts).toEqual([1_000, 8_000]);
+    expect(connectivityNotices(events)).toEqual([]);
+
+    // +13s: retry 2 times out, arming the 4s backoff -> notice fires at +15s, retry 3 starts at +17s.
+    await vi.advanceTimersByTimeAsync(7_000); // t = 15s
+    expect(connectivityNotices(events)).toHaveLength(1);
+    expect(retryStarts).toEqual([1_000, 8_000]);
+
+    await vi.advanceTimersByTimeAsync(2_000); // t = 17s
+    expect(retryStarts).toEqual([1_000, 8_000, 17_000]);
+  });
+
+  it("uses fast backoff when open() starts disconnected and recovers before 15s without firing a notice", async () => {
+    vi.useFakeTimers();
+    const agent = makeAgent({ terminal_id: "hc:t45", pane_id: "hc:t45" });
+    const store = new FakeTranscript();
+    store.set([{ id: "u1", kind: "user", text: "hi" }]);
+    const adapter = makeFakeAdapter(store);
+    const events: ProviderEvent[] = [];
+    const stream = controlledStream();
+    let remainingFailures = 2; // initial validateOnOpen fails, 1s retry fails, 3s retry succeeds
+
+    const session = new MuxHarnessSession("sess-open-disconnected", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => {
+        if (remainingFailures > 0) {
+          remainingFailures -= 1;
+          throw new Error("herdr-core request timed out after 5000 ms (terminal.list)");
+        }
+        return [agent];
+      },
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 100,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 100, name: "fake" }],
+            },
+          };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: async () => stream.subscription,
+      emit: (event) => events.push(event),
+    });
+    sessions.push(session);
+
+    await session.open(baseConfig, "skip");
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.connected).toBe(false);
+    expect(connectivityNotices(events)).toEqual([]);
+
+    // +1s: retry 1 fails (remainingFailures 1 -> 0).
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(session.state.connected).toBe(false);
+    expect(connectivityNotices(events)).toEqual([]);
+
+    // +3s (+2s): retry 2 succeeds -> connected silently, zero notices.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(session.state.connected).toBe(true);
+    expect(connectivityNotices(events)).toEqual([]);
+
+    // Past 15s: still zero notices.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(connectivityNotices(events)).toEqual([]);
   });
 });
 
