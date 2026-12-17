@@ -12,7 +12,7 @@ The Mux screen or a provider status lists each enabled backend with its error, f
 | Rex | Experimental. `rex --autostart=false server status` succeeds. Mux never starts Rex. |
 | tmux | `tmux ls` works and `tmux` is on the daemon's `PATH` |
 
-The daemon uses its own environment, not your shell's. "Disconnected from …" (for example `Disconnected from herdr-core`, `Disconnected from Rex`, `Disconnected from tmux`, or `Disconnected from terminal backend`) in a chat is not a freeze — including when a backend, process-check, or companion timeout happens while opening a chat: input is paused with nothing sent and resumes automatically when the backend answers.
+The daemon uses its own environment, not your shell's. "Disconnected from …" (for example `Disconnected from herdr-core`, `Disconnected from Rex`, `Disconnected from tmux`, or `Disconnected from terminal backend`) in a chat is not a freeze — including when a backend, process-check, or companion timeout happens while opening a chat: input is paused with nothing sent while Mux retries automatically (backing off 1 s, 2 s, 4 s, then every 10 s), the warning only appears if the outage lasts 15 s or longer, and the chat resumes automatically when the backend answers.
 
 ## A chat went read-only
 

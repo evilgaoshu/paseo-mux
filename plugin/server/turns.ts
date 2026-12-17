@@ -76,7 +76,7 @@ export interface TurnTrackerThresholds {
 export const DEFAULT_TURN_THRESHOLDS: TurnTrackerThresholds = {
   unknownBindingLossMs: 30_000,
   reconnectGiveUpMs: 60_000,
-  connectivityNoticeDelayMs: 5_000,
+  connectivityNoticeDelayMs: 15_000,
   connectivityNoticeCooldownMs: 5 * 60_000,
   interruptPendingMs: 10_000,
   uncertainSettleMs: 15_000,

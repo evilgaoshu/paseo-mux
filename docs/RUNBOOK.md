@@ -160,7 +160,7 @@ Prompt failed
    - `companions.pi.state` (for Pi)
 3. First confirm whether the chat is **actually frozen** or **transiently disconnected**:
    - **Frozen:** notice `id: "history-or-agent-unavailable"` (permanent read-only).
-   - **Transient disconnect (NOT frozen):** notice `id: "connectivity"`, title `Disconnected from <backend>` (delayed 5 s, 5 min cooldown; active turn fails after 60 s `reconnectGiveUpMs` in `plugin/server/turns.ts`, or after 30 s `unknownBindingLossMs` of `"unknown"` status, **without** calling `freeze()`). `foreground_unknown`, `/proc` or `ps` probe errors, backend timeouts, and Pi companion socket `timeout`/`io_error` must stay transient and auto-recover every 10 s (`RECONCILE_DISCONNECTED_INTERVAL_MS` in `plugin/server/live-session.ts`).
+   - **Transient disconnect (NOT frozen):** notice `id: "connectivity"`, title `Disconnected from <backend>` (delayed 15 s `connectivityNoticeDelayMs`, 5 min cooldown; active turn fails after 60 s `reconnectGiveUpMs` in `plugin/server/turns.ts`, or after 30 s `unknownBindingLossMs` of `"unknown"` status, **without** calling `freeze()`). `foreground_unknown`, `/proc` or `ps` probe errors, backend timeouts, and Pi companion socket `timeout`/`io_error` must stay transient and auto-recover with fast reconnect backoff (`1 s -> 2 s -> 4 s`, then steady-state every 10 s; `RECONCILE_DISCONNECTED_BACKOFF_MS` / `RECONCILE_DISCONNECTED_INTERVAL_MS` in `plugin/server/reconnect-backoff.ts`, re-exported from `plugin/server/live-session.ts`), resetting on recovery.
 
 ### Decision tree (by exact freeze notice title)
 
