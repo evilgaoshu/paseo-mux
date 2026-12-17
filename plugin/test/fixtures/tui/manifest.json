@@ -925,6 +925,42 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "1.10.0"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-no-matches-ansi",
+      "screenFile": "agy/slash-no-matches-ansi.screen.txt",
+      "metaFile": "agy/slash-no-matches-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.32"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-cmd-args-no-matches-ansi",
+      "screenFile": "agy/slash-cmd-args-no-matches-ansi.screen.txt",
+      "metaFile": "agy/slash-cmd-args-no-matches-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.32"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-cmd-args-exact-ansi",
+      "screenFile": "agy/slash-cmd-args-exact-ansi.screen.txt",
+      "metaFile": "agy/slash-cmd-args-exact-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.32"
+    },
+    {
+      "agent": "agy",
+      "scenario": "slash-cmd-args-ambiguous-ansi",
+      "screenFile": "agy/slash-cmd-args-ambiguous-ansi.screen.txt",
+      "metaFile": "agy/slash-cmd-args-ambiguous-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.5.32"
     }
   ],
   "sequences": [
@@ -995,7 +1031,7 @@
   "cliVersions": {
     "claude": "2.1.345 (Claude Code)",
     "codex": "codex-cli 0.177.4",
-    "agy": "1.5.31",
+    "agy": "1.5.32",
     "pi": "1.10.0"
   }
 }

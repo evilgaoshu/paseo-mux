@@ -27,10 +27,16 @@ const CLAUDE_APPROVAL_AMEND_RE = /\btab\s+to\s+amend\b/i;
  * Detect interactive Claude Code TUI panels/modals from real screen chrome and footers,
  * including floating panels drawn above an intact composer (such as `/diff`).
  */
-export const hasClaudePanelMarker: (screenText: string) => boolean = createPanelMarkerDetector([
-  (line) => CLAUDE_FLOATING_CLOSE_BOX_TOP_RE.test(line),
-  (line) => CLAUDE_ESC_TO_CLOSE_FOOTER_RE.test(line),
-  (line) => !CLAUDE_APPROVAL_AMEND_RE.test(line) && CLAUDE_PANEL_NAV_ESC_TO_CANCEL_RE.test(line),
-  (line) => CLAUDE_STANDALONE_ESC_TO_CANCEL_RE.test(line),
-  (line) => CLAUDE_SETTINGS_TAB_HEADER_RE.test(line),
-]);
+export const hasClaudePanelMarker: (screenText: string) => boolean = createPanelMarkerDetector(
+  [
+    (line) => CLAUDE_FLOATING_CLOSE_BOX_TOP_RE.test(line),
+    (line) => CLAUDE_ESC_TO_CLOSE_FOOTER_RE.test(line),
+    (line) => !CLAUDE_APPROVAL_AMEND_RE.test(line) && CLAUDE_PANEL_NAV_ESC_TO_CANCEL_RE.test(line),
+    (line) => CLAUDE_STANDALONE_ESC_TO_CANCEL_RE.test(line),
+    (line) => CLAUDE_SETTINGS_TAB_HEADER_RE.test(line),
+  ],
+  {
+    excludeComposerInterior: true,
+    allowFloatingBoxAboveComposer: true,
+  },
+);

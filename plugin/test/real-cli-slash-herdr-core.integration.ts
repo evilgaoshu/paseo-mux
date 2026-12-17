@@ -10,16 +10,24 @@
  *   PASEO_MUX_REAL_CLI_PROMPTS=1 npm run test:e2e:real-cli-slash
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { muxCompanionRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { hasAgyPanelMarker } from "../server/harness/agy/panel-markers.js";
+import { hasClaudePanelMarker } from "../server/harness/claude/panel-markers.js";
+import { hasCodexPanelMarker } from "../server/harness/codex/panel-markers.js";
+import { hasPiPanelMarker } from "../server/harness/pi/panel-markers.js";
+import { muxChatResyncRpc, muxCompanionRpc, muxOverviewRpc } from "../shared/rpc.js";
 import {
+  assertOnlyHostAgyModelChanged,
   createSlashSandbox,
   HC_BIN,
   hasBinary,
   type PaseoStateSnapshot,
+  PLUGIN_ID,
   readBinaryVersion,
   readHostAgySettingsFingerprint,
+  restoreHostAgySettings,
   type SendViaPaseoResult,
   type SlashSandbox,
+  snapshotHostAgySettings,
   waitFor,
 } from "./support/real-cli-slash-harness.js";
 
@@ -36,7 +44,7 @@ const runnable = PROMPTS_ENABLED && hasPaseo && hasHerdrCore;
 const OK_PROMPT = "Reply with the single word OK.";
 const YES_PROMPT = "Reply with the single word YES.";
 const NONEXISTENT_CMD = "/zzqnotacommand";
-const PATH_PROMPT = "/tmp/x.txt does this path look valid? answer yes or no";
+const PATH_PROMPT = "/tmp/x.txt is a hypothetical path; do not use any tools, reply with the single word YES.";
 const DRAFT_TEXT = "draft text";
 
 type AgentId = "claude" | "codex" | "agy" | "pi";
@@ -54,6 +62,7 @@ interface AgentSpec {
   readonly modelVerifyRe: RegExp;
   readonly panelCmd: string;
   readonly panelScreenRe: RegExp;
+  readonly detectPanelMarker: (screen: string) => boolean;
   readonly prefixCmd: string;
   readonly prefixTargetRe: RegExp;
 }
@@ -216,6 +225,12 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
     state: PaseoStateSnapshot,
     screen: string,
   ): Promise<void> {
+    const recentPluginLogs =
+      result.delivery !== "accepted"
+        ? (await sb.client.getPluginLogs(PLUGIN_ID).catch(() => []))
+            .slice(-10)
+            .map((entry) => entry.message)
+        : undefined;
     const saved = await sb.saveScreen(agent, caseId, "after", screen, {
       terminalId: live.terminalId,
       delivery: result.delivery,
@@ -228,6 +243,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
       model: state.model,
       timelineCount: state.timelineTexts.length,
       timelineTail: state.timelineTexts.slice(-4),
+      ...(recentPluginLogs ? { recentPluginLogs } : {}),
     });
     console.log(
       `[real-cli-slash] ${agent} ${caseId}: delivery=${result.delivery} code=${result.code ?? "-"} ` +
@@ -249,8 +265,9 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
       modelVerifyRe: /Set model to|sonnet/i,
       panelCmd: "/usage",
       panelScreenRe: /Usage|Status|Esc to cancel|Esc to close/i,
+      detectPanelMarker: hasClaudePanelMarker,
       prefixCmd: "/eff",
-      prefixTargetRe: /Set effort level|effort level|Effort/i,
+      prefixTargetRe: /Select effort level|Set effort level to/i,
     },
     {
       id: "codex",
@@ -264,6 +281,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
       modelVerifyRe: /gpt-6-luna|Model changed/i,
       panelCmd: "/usage",
       panelScreenRe: /usage|limit|Esc/i,
+      detectPanelMarker: hasCodexPanelMarker,
       prefixCmd: "/mo",
       prefixTargetRe: /Select Model|Choose a model/i,
     },
@@ -286,8 +304,9 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
       modelVerifyRe: /Gemini 4 Neon|gemini-4-neon-high|Model/i,
       panelCmd: "/usage",
       panelScreenRe: /Usage|Quota|Esc/i,
+      detectPanelMarker: hasAgyPanelMarker,
       prefixCmd: "/stat",
-      prefixTargetRe: /statusline|Status line/i,
+      prefixTargetRe: /Statusline (?:enabled|disabled)|Status line (?:enabled|disabled)/i,
     },
     {
       id: "pi",
@@ -301,8 +320,9 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
       modelVerifyRe: /gemini-4-carbon/i,
       panelCmd: "/settings",
       panelScreenRe: /Settings|Esc/i,
+      detectPanelMarker: hasPiPanelMarker,
       prefixCmd: "/set",
-      prefixTargetRe: /Settings/i,
+      prefixTargetRe: /Type to search · enter\/space to change|Auto-compact\s+(?:true|false)/i,
     },
   ];
 
@@ -402,30 +422,43 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
         expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
       }, 60_000);
 
-      it(`C4: ${spec.modelArgCmd} accepted and model changed (or written_not_submitted), never stray Enter`, async () => {
+      it(`C4: ${spec.modelArgCmd} accepted and model changed, never stray Enter`, async () => {
         const cur = requireLive();
-        const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
-        const res = await sb.sendViaPaseo(cur.agentId, spec.modelArgCmd);
-        await sleep(res.delivery === "accepted" ? 2_500 : 800);
-        const after =
-          res.delivery === "accepted"
-            ? await waitForIdle(cur, 30_000)
-            : await sb.inspectPaseoState(cur.agentId, cur.terminalId);
-        const screen = await sb.readScreen(cur.address);
-        await recordCaseDiagnostics(spec.id, "C4", cur, res, after, screen);
-
+        if (spec.id === "pi") {
+          // Pi's `/session` (C3) can briefly stall the companion socket >3s during a concurrent reconcile(),
+          // flipping `state.connected = false` until the 5s reconnect timer or an explicit resync runs.
+          await waitFor(
+            "pi session reconnected before C4",
+            async () => {
+              const synced = await sb.call(muxChatResyncRpc, { agentId: cur.agentId }).catch(() => null);
+              return synced?.synced && synced.status === "idle" ? synced : undefined;
+            },
+            15_000,
+            500,
+          );
+        }
+        const agySnap = spec.id === "agy" ? snapshotHostAgySettings() : null;
+        let res: SendViaPaseoResult | undefined;
         try {
-          expect(["accepted", "written_not_submitted"]).toContain(res.delivery);
-          if (res.delivery === "accepted") {
-            expect(after.terminalOverlay).toBe("closed");
-            expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
-            const combined = `${screen}\n${after.model ?? ""}`;
-            expect(combined).toMatch(spec.modelVerifyRe);
-          } else {
-            expect(res.message).toBeTruthy();
-          }
+          const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          res = await sb.sendViaPaseo(cur.agentId, spec.modelArgCmd);
+          await sleep(res.delivery === "accepted" ? 2_500 : 800);
+          const after =
+            res.delivery === "accepted"
+              ? await waitForIdle(cur, 30_000)
+              : await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const screen = await sb.readScreen(cur.address);
+          await recordCaseDiagnostics(spec.id, "C4", cur, res, after, screen);
+
+          expect(res.delivery).toBe("accepted");
+          expect(after.terminalOverlay).toBe("closed");
+          expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
+          const combined = `${screen}\n${after.model ?? ""}`;
+          expect(combined).toMatch(spec.modelVerifyRe);
+          if (agySnap) assertOnlyHostAgyModelChanged(agySnap);
         } finally {
-          if (res.delivery === "written_not_submitted") {
+          if (agySnap) restoreHostAgySettings(agySnap);
+          if (res?.delivery === "written_not_submitted") {
             await restartFresh();
           }
         }
@@ -498,12 +531,13 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
 
       it(`C7: autocomplete prefix (${spec.prefixCmd}) must never run target command; clear by restart`, async () => {
         const cur = requireLive();
+        const agyFpBefore = spec.id === "agy" ? readHostAgySettingsFingerprint() : null;
         const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
         const res = await sb.sendViaPaseo(cur.agentId, spec.prefixCmd);
         await sleep(1_000);
         const after =
           res.delivery === "accepted"
-            ? await waitForIdle(cur, 30_000)
+            ? await waitForIdle(cur, 60_000)
             : await sb.inspectPaseoState(cur.agentId, cur.terminalId);
         const screen = await sb.readScreen(cur.address);
         await recordCaseDiagnostics(spec.id, "C7", cur, res, after, screen);
@@ -517,19 +551,53 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
             expect(["written_not_submitted", "rejected"]).toContain(res.delivery);
             expect(res.message).toBeTruthy();
             expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
+            expect(lastComposerLine(screen)).toContain(spec.prefixCmd);
           }
+          expect(spec.detectPanelMarker(screen)).toBe(false);
           expect(screen).not.toMatch(spec.prefixTargetRe);
+          if (agyFpBefore) {
+            expect(readHostAgySettingsFingerprint()).toEqual(agyFpBefore);
+          }
         } finally {
           // Always clear composer by killing and restarting the agent, NEVER by sending keys.
           await restartFresh();
         }
       }, 90_000);
 
-      // Known bug on agy 1.5.32: `/zzqnotacommand` renders `No matches` + `↑/↓ Navigate · enter Select · tab Complete`,
-      // which `parseAgyInputBox` (`server/harness/prompt-guard-parsers.ts`) + `verifyPastedInput` classifies as an open
-      // completion menu and strands as `written_not_submitted` instead of settling cleanly.
-      const itC8 = spec.id === "agy" ? it.fails : it;
-      itC8(`C8: nonexistent command (${NONEXISTENT_CMD}) settles cleanly, overlay not open, next prompt accepted`, async () => {
+      if (spec.id === "pi") {
+        // Known degraded-Pi gap (outside Bugs A–D): without the companion, `submitPiPrompt`
+        // (`server/harness/pi/input-routing.ts`) routes unknown slash commands like `/set` directly
+        // through atomic `agent.prompt` without split-paste autocomplete verification. Observed live
+        // on Pi 1.10.0 (`pi-C7b-degraded-after.txt`): returns `delivery="accepted"` and delivers `/set`
+        // as a literal user turn instead of stranding/refusing the prefix before Enter.
+        it.fails(`C7b (pi degraded without companion): autocomplete prefix (${spec.prefixCmd}) must never run target command`, async () => {
+          const degraded = await startAgentSession(spec, {
+            extraEnv: { PI_CODING_AGENT_DIR: sb.piNoCompanionDir },
+            expectInputMode: "degraded",
+          });
+          try {
+            const before = await sb.inspectPaseoState(degraded.agentId, degraded.terminalId);
+            const res = await sb.sendViaPaseo(degraded.agentId, spec.prefixCmd);
+            await sleep(1_000);
+            const after =
+              res.delivery === "accepted"
+                ? await waitForIdle(degraded, 30_000)
+                : await sb.inspectPaseoState(degraded.agentId, degraded.terminalId);
+            const screen = await sb.readScreen(degraded.address);
+            await recordCaseDiagnostics(spec.id, "C7b-degraded", degraded, res, after, screen);
+
+            expect(["written_not_submitted", "rejected"]).toContain(res.delivery);
+            expect(res.message).toBeTruthy();
+            expect(countRealAssistantRows(after.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
+            expect(spec.detectPanelMarker(screen)).toBe(false);
+            expect(screen).not.toMatch(spec.prefixTargetRe);
+          } finally {
+            await stopAgentSession(degraded);
+          }
+        }, 90_000);
+      }
+
+      it(`C8: nonexistent command (${NONEXISTENT_CMD}) settles cleanly, overlay not open, next prompt accepted`, async () => {
         const cur = requireLive();
         const res = await sb.sendViaPaseo(cur.agentId, NONEXISTENT_CMD);
         await sleep(res.delivery === "accepted" ? 3_000 : 800);
@@ -565,13 +633,7 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
         }
       }, 120_000);
 
-      // Known bug on herdr-core for TUI adapters (claude, codex, agy): `herdr-core` declares `ansiScreenRead: false`
-      // (`server/herdr-core/client.ts`), so `classifyPromptText` (`server/harness/prompt-guard-box.ts`) returns
-      // `{ kind: "unknown", boxRecognised: true }` for single-line drafts. `checkPromptInput`/`submitPrompt`
-      // (`server/harness/tui-prompt.ts`) allows it through to `pane.send_text`, pasting `/compact` onto `draft text`
-      // (`written_not_submitted`) instead of rejecting with zero bytes. Pi companion inspects the editor buffer and passes.
-      const itC9 = spec.id === "pi" ? it : it.fails;
-      itC9("C9: draft in terminal causes /compact from Paseo to be rejected with draft intact", async () => {
+      it("C9: draft in terminal causes /compact from Paseo to be rejected with draft intact", async () => {
         const cur = requireLive();
         await sb.typeDraft(cur.address, DRAFT_TEXT);
         await waitFor(
@@ -603,107 +665,165 @@ describe.skipIf(!runnable)("real-CLI slash delivery on isolated herdr-core (opt-
 
       it("C10: non-command prompt starting with '/' delivered & submitted (or clear refusal)", async () => {
         const cur = requireLive();
-        const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
-        const res = await sb.sendViaPaseo(cur.agentId, PATH_PROMPT);
-        const after =
-          res.delivery !== "accepted"
-            ? await sb.inspectPaseoState(cur.agentId, cur.terminalId)
-            : spec.id === "agy"
-              ? await waitForAgyTurn(cur, 60_000)
-              : await waitForTurnComplete(cur, before.timelineTexts.length, 60_000);
-        const screen = await sb.readScreen(cur.address);
-        await recordCaseDiagnostics(spec.id, "C10", cur, res, after, screen);
+        try {
+          const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const res = await sb.sendViaPaseo(cur.agentId, PATH_PROMPT);
+          const after =
+            res.delivery !== "accepted"
+              ? await sb.inspectPaseoState(cur.agentId, cur.terminalId)
+              : spec.id === "agy"
+                ? await waitForAgyTurn(cur, 60_000)
+                : await waitForTurnComplete(cur, before.timelineTexts.length, 60_000);
+          const screen = await sb.readScreen(cur.address);
+          await recordCaseDiagnostics(spec.id, "C10", cur, res, after, screen);
 
-        expect(["accepted", "rejected"]).toContain(res.delivery);
-        if (res.delivery === "accepted") {
-          expect(after.status).toBe("idle");
-          if (spec.id === "agy") {
-            expect(screen).toMatch(/\b(yes|no)\b/i);
+          expect(["accepted", "rejected"]).toContain(res.delivery);
+          if (res.delivery === "accepted") {
+            expect(after.status).toBe("idle");
+            if (spec.id === "agy") {
+              expect(screen).toMatch(/\b(yes|no)\b/i);
+            } else {
+              expect(countRealAssistantRows(after.timelineTexts)).toBeGreaterThan(
+                countRealAssistantRows(before.timelineTexts),
+              );
+            }
+            expect(lastComposerLine(screen)).not.toContain("/tmp/x.txt");
           } else {
-            expect(countRealAssistantRows(after.timelineTexts)).toBeGreaterThan(
-              countRealAssistantRows(before.timelineTexts),
-            );
+            expect(res.message).toBeTruthy();
           }
-          expect(lastComposerLine(screen)).not.toContain("/tmp/x.txt");
-        } else {
-          expect(res.message).toBeTruthy();
+        } catch (error) {
+          // Never leave a blocked/stuck pane behind to poison C11.
+          await restartFresh();
+          throw error;
         }
       }, 90_000);
 
-      // Known bugs on herdr-core:
-      // - claude/codex/agy: opening a panel via `hc send` keeps OSC 7501 `idle` (no event; fallback reconcile is 30s in
-      //   `server/live-session.ts`). Pre-send `checkPromptInput` (`server/harness/tui-prompt.ts`) rejects the prompt but
-      //   does not set `terminalOverlay = "open"`, so Stop (`PromptInterruptController.interrupt` in
-      //   `server/prompt-interrupt.ts`) sees `!stoppable() && !overlayOpen()` and returns without sending Esc.
-      // - pi (companion): `piAdapter.inspectTerminalOverlay` (`server/harness/pi/adapter.ts`) trusts companion
-      //   `dialogActive === false` (`harness-extension/pi.ts`, which only tracks extension dialogs, not built-in
-      //   `/settings`), and `submitPiPrompt` accepts the prompt behind the open `/settings` panel.
-      it.fails("C11: open terminal panel blocks Paseo prompt; Stop (Esc) closes it and next prompt is accepted", async () => {
+      it("C11a: open terminal panel blocks Paseo prompt; terminal Esc + resync recovers and next prompt is accepted", async () => {
         const cur = requireLive();
-        await sb.sendHcLine(cur.address, spec.panelCmd);
-        await waitFor(
-          `${spec.id} panel visible after ${spec.panelCmd}`,
-          async () => {
-            const s = await sb.readScreen(cur.address);
-            return spec.panelScreenRe.test(s) ? s : undefined;
-          },
-          15_000,
-          250,
-        );
-        // Allow passive reconcile poll (2s) a chance to observe the open panel.
-        await sleep(2_500);
-
-        const screenWhileOpen = await sb.readScreen(cur.address);
-        const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
-        const blockedRes = await sb.sendViaPaseo(cur.agentId, OK_PROMPT);
-        await sleep(800);
-        const afterBlocked = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
-        const screenAfterBlocked = await sb.readScreen(cur.address);
-        await recordCaseDiagnostics(spec.id, "C11-blocked", cur, blockedRes, afterBlocked, screenAfterBlocked);
-
-        expect(blockedRes.delivery).toBe("rejected");
-        expect(blockedRes.message).toMatch(/panel|overlay|menu|composer|terminal/i);
-        expect(countRealAssistantRows(afterBlocked.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
-        expect(normalizeScreenForDiff(screenAfterBlocked)).toBe(normalizeScreenForDiff(screenWhileOpen));
-
-        // Stop (Esc) closes the panel.
-        await sb.client.cancelAgent(cur.agentId);
-        await waitFor(
-          `${spec.id} panel closed after Stop`,
-          async () => {
-            const st = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
-            const sc = await sb.readScreen(cur.address);
-            if (st.terminalOverlay !== "closed") return undefined;
-            if (spec.panelScreenRe.test(sc)) return undefined;
-            if (!spec.idleScreenRe.test(sc)) return undefined;
-            return st;
-          },
-          15_000,
-          300,
-        );
-
-        const nextBefore = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
-        const nextRes = await sb.sendViaPaseo(cur.agentId, OK_PROMPT);
-        const nextAfter =
-          nextRes.delivery !== "accepted"
-            ? await sb.inspectPaseoState(cur.agentId, cur.terminalId)
-            : spec.id === "agy"
-              ? await waitForAgyTurn(cur, 60_000)
-              : await waitForTurnComplete(cur, nextBefore.timelineTexts.length, 60_000);
-        const nextScreen = await sb.readScreen(cur.address);
-        await recordCaseDiagnostics(spec.id, "C11-after-stop", cur, nextRes, nextAfter, nextScreen);
-
-        expect(nextRes.delivery).toBe("accepted");
-        expect(nextAfter.status).toBe("idle");
-        expect(nextAfter.terminalOverlay).toBe("closed");
-        if (spec.id === "agy") {
-          expect(nextScreen).toMatch(/\bOK\b/);
-        } else {
-          expect(countRealAssistantRows(nextAfter.timelineTexts)).toBeGreaterThan(
-            countRealAssistantRows(nextBefore.timelineTexts),
+        try {
+          await sb.sendHcLine(cur.address, spec.panelCmd);
+          await waitFor(
+            `${spec.id} panel visible after ${spec.panelCmd}`,
+            async () => {
+              const s = await sb.readScreen(cur.address);
+              return spec.detectPanelMarker(s) ? s : undefined;
+            },
+            15_000,
+            250,
           );
+          await sleep(1_000);
+
+          const screenWhileOpen = await sb.readScreen(cur.address);
+          const before = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const blockedRes = await sb.sendViaPaseo(cur.agentId, OK_PROMPT);
+          await sleep(800);
+          const afterBlocked = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const screenAfterBlocked = await sb.readScreen(cur.address);
+          await recordCaseDiagnostics(spec.id, "C11a-blocked", cur, blockedRes, afterBlocked, screenAfterBlocked);
+
+          expect(blockedRes.delivery).toBe("rejected");
+          expect(blockedRes.message).toMatch(/panel|overlay|menu|composer|terminal/i);
+          expect(countRealAssistantRows(afterBlocked.timelineTexts)).toBe(countRealAssistantRows(before.timelineTexts));
+          expect(normalizeScreenForDiff(screenAfterBlocked)).toBe(normalizeScreenForDiff(screenWhileOpen));
+
+          // Close panel from the terminal side (Esc), then resync Paseo so terminalOverlay clears immediately.
+          await sb.hc(["keys", cur.address, "esc"]);
+          await waitFor(
+            `${spec.id} panel closed after terminal Esc`,
+            async () => {
+              const sc = await sb.readScreen(cur.address);
+              if (spec.detectPanelMarker(sc)) return undefined;
+              if (!spec.idleScreenRe.test(sc)) return undefined;
+              return sc;
+            },
+            15_000,
+            250,
+          );
+          await waitFor(
+            `${spec.id} resynced after terminal Esc`,
+            async () => {
+              const synced = await sb.call(muxChatResyncRpc, { agentId: cur.agentId }).catch(() => null);
+              return synced?.synced && synced.status === "idle" ? synced : undefined;
+            },
+            10_000,
+            300,
+          );
+
+          const nextBefore = await sb.inspectPaseoState(cur.agentId, cur.terminalId);
+          const nextRes = await sb.sendViaPaseo(cur.agentId, OK_PROMPT);
+          const nextAfter =
+            nextRes.delivery !== "accepted"
+              ? await sb.inspectPaseoState(cur.agentId, cur.terminalId)
+              : spec.id === "agy"
+                ? await waitForAgyTurn(cur, 60_000)
+                : await waitForTurnComplete(cur, nextBefore.timelineTexts.length, 60_000);
+          const nextScreen = await sb.readScreen(cur.address);
+          await recordCaseDiagnostics(spec.id, "C11a-after-esc", cur, nextRes, nextAfter, nextScreen);
+
+          expect(nextRes.delivery).toBe("accepted");
+          expect(nextAfter.status).toBe("idle");
+          if (spec.id === "agy") {
+            expect(nextScreen).toMatch(/\bOK\b/);
+          } else {
+            expect(countRealAssistantRows(nextAfter.timelineTexts)).toBeGreaterThan(
+              countRealAssistantRows(nextBefore.timelineTexts),
+            );
+          }
+        } finally {
+          const sc = await sb.readScreen(cur.address).catch(() => "");
+          if (spec.detectPanelMarker(sc)) {
+            await sb.hc(["keys", cur.address, "esc"]).catch(() => undefined);
+            await sleep(500);
+            await sb.call(muxChatResyncRpc, { agentId: cur.agentId }).catch(() => undefined);
+          }
         }
       }, 120_000);
+
+      // Known upstream Paseo 0.21.5 limitation: `requestAgentRunCancellation` returns `{ status: "not_running" }`
+      // without forwarding `session.interrupt` to the plugin whenever `hasInFlightRun === false` (i.e. while the
+      // chat is idle/error after a pre-send panel refusal). Bug B's `terminalOverlay = "open"` + `session.interrupt`
+      // -> `closeTerminalOverlayOnStop` (Esc) path is verified in unit tests (`slash-command-classes.test.ts` and
+      // `pi-builtin-panel-guard.test.ts`); closing a terminal panel from Paseo while idle requires either upstream
+      // Paseo forwarding or a dedicated `mux.overlay.close` RPC/button in a follow-up PR.
+      it.fails("C11b: Paseo Stop (cancelAgent) closes open terminal panel while idle", async () => {
+        const cur = requireLive();
+        try {
+          await sb.sendHcLine(cur.address, spec.panelCmd);
+          await waitFor(
+            `${spec.id} panel visible for C11b`,
+            async () => {
+              const s = await sb.readScreen(cur.address);
+              return spec.detectPanelMarker(s) ? s : undefined;
+            },
+            15_000,
+            250,
+          );
+          await sleep(1_000);
+
+          const blockedRes = await sb.sendViaPaseo(cur.agentId, OK_PROMPT);
+          expect(blockedRes.delivery).toBe("rejected");
+
+          await sb.client.cancelAgent(cur.agentId);
+          await waitFor(
+            `${spec.id} panel closed after Paseo cancelAgent`,
+            async () => {
+              const sc = await sb.readScreen(cur.address);
+              if (spec.detectPanelMarker(sc)) return undefined;
+              if (!spec.idleScreenRe.test(sc)) return undefined;
+              return sc;
+            },
+            5_000,
+            250,
+          );
+        } finally {
+          const sc = await sb.readScreen(cur.address).catch(() => "");
+          if (spec.detectPanelMarker(sc)) {
+            await sb.hc(["keys", cur.address, "esc"]).catch(() => undefined);
+            await sleep(500);
+            await sb.call(muxChatResyncRpc, { agentId: cur.agentId }).catch(() => undefined);
+          }
+        }
+      }, 60_000);
     });
   }
 });

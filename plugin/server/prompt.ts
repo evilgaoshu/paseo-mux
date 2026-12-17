@@ -28,6 +28,7 @@ import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
 import {
+  applyTerminalOverlayFromRejection,
   classifySessionSlashInput,
   deliverLocalSlashCommand,
   deliverSessionSlashCommand,
@@ -648,6 +649,7 @@ export class PromptController {
         return;
       }
       if (preCheck) {
+        applyTerminalOverlayFromRejection(session, preCheck);
         return fail(preCheck.message, "not_written", "pre_send_check_rejected");
       }
       if (isSteer) {
@@ -747,6 +749,9 @@ export class PromptController {
         } else if (outcome.type === "uncertain") {
           fail(`Steer delivery could not be confirmed: ${outcome.message}`, "delivery_uncertain", deliveryReason ?? "adapter_uncertain");
         } else {
+          if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
+            applyTerminalOverlayFromRejection(session, outcome);
+          }
           const postPaste = outcome.type === "written_not_submitted" || pastedCount > 0;
           const message = outcome.type === "rejected" && pastedCount > 0
             ? `Images were pasted into the terminal, but the follow-up message was not submitted: ${outcome.message}. Submit or clear it in the terminal.`
@@ -766,6 +771,7 @@ export class PromptController {
       }
       if (!session.current(generation)) return;
       if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
+        const appliedOverlay = applyTerminalOverlayFromRejection(session, outcome);
         // A definite rejection or unsubmitted paste starts no terminal turn here: the tracker cannot see the
         // stale-`working` echo guard, so the reconcile below lets the backend's real status decide whether the
         // pane is busy with someone else's work.
@@ -786,7 +792,7 @@ export class PromptController {
         );
         state.workingSeen = false;
         state.pending = null;
-        await session.live.reconcile();
+        await session.live.reconcile(appliedOverlay ? { skipOverlay: true } : undefined);
       } else {
         state.settledWorkingHead = null;
         if (outcome.type === "uncertain") {

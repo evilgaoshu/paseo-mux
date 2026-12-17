@@ -121,13 +121,13 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     }
   });
 
-  it("refuses /reload on real Pi panel/dialog/unrecognised screens (unknown editor state, zero bytes written)", async () => {
-    for (const [label, screen] of [
-      ["slash-model-1.5s panel", SLASH_MODEL_PANEL_SCREEN],
-      ["slash-thinking-1.5s panel", SLASH_THINKING_PANEL_SCREEN],
-      ["trust-prompt dialog", TRUST_PROMPT_SCREEN],
-      ["blank screen", "\n\n"],
-      ["shell prompt / unknown text", "some random terminal output"],
+  it("refuses /reload on real Pi panel/dialog/unrecognised screens (zero bytes written)", async () => {
+    for (const [label, screen, expectedMessage, expectedReason] of [
+      ["slash-model-1.5s panel", SLASH_MODEL_PANEL_SCREEN, /panel or dialog is open/i, "terminal_panel_open"],
+      ["slash-thinking-1.5s panel", SLASH_THINKING_PANEL_SCREEN, /panel or dialog is open/i, "terminal_panel_open"],
+      ["trust-prompt dialog", TRUST_PROMPT_SCREEN, /could not verify.*empty/i, undefined],
+      ["blank screen", "\n\n", /could not verify.*empty/i, undefined],
+      ["shell prompt / unknown text", "some random terminal output", /could not verify.*empty/i, undefined],
     ] as const) {
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       const request = mockBackendRequest(async (method, params) => {
@@ -156,7 +156,8 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
 
       expect(result, label).toEqual({
         type: "rejected",
-        message: expect.stringMatching(/could not verify.*empty/i),
+        message: expect.stringMatching(expectedMessage),
+        ...(expectedReason ? { reason: expectedReason } : {}),
       });
       expect(calls.map((c) => c.method), label).toEqual(["pane.read"]);
     }
@@ -322,6 +323,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     expect(dialogRes).toEqual({
       type: "rejected",
       message: "Pi is showing a dialog; answer it in the terminal first.",
+      reason: "terminal_panel_open",
     });
     expect(calls).toEqual([]);
     started.pi.emit("ui_prompt_end");
@@ -359,7 +361,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     expect(calls).toEqual([]);
     started.pi.context.ui.getEditorText = origGetEditorText;
 
-    // 6. Companion clean & idle -> delivers `/reload` via agent.prompt without needing pane.read.
+    // 6. Companion clean & idle -> checks screen for built-in panels, then delivers `/reload` via agent.prompt.
     const okRes = await submitPiPrompt(
       target,
       "/reload",
@@ -368,6 +370,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     );
     expect(okRes).toEqual({ type: "accepted" });
     expect(calls).toEqual([
+      { method: "pane.read", params: { pane_id: "hc:t1", source: "visible", lines: 25, strip_ansi: true } },
       { method: "agent.prompt", params: { target: "hc:t1", text: "/reload", expected_pid: process.pid } },
     ]);
   });
@@ -384,10 +387,13 @@ describe("Item 4: Pi /model <arg> and /thinking <arg> (companion configure + gua
       paneId: "hc:t1",
       terminalId: "hc:t1",
     };
-    const backendCalls: string[] = [];
+    const backendWrites: string[] = [];
     const request = mockBackendRequest(async (method) => {
-      backendCalls.push(method);
-      throw new Error(`unexpected backend call ${method}`);
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "hc:t1", text: IDLE_SCREEN } };
+      }
+      backendWrites.push(method);
+      throw new Error(`unexpected backend write ${method}`);
     });
 
     // Exact provider/id switch
@@ -400,7 +406,7 @@ describe("Item 4: Pi /model <arg> and /thinking <arg> (companion configure + gua
     expect(modelRes).toEqual({ type: "accepted" });
     expect(started.pi.model?.id).toBe("gpt-x");
     expect(started.pi.model?.provider).toBe("openai");
-    expect(backendCalls).toEqual([]);
+    expect(backendWrites).toEqual([]);
 
     // Unique bare model id switch (resolved via readPiConfig)
     const bareModelRes = await submitPiPrompt(
@@ -412,7 +418,7 @@ describe("Item 4: Pi /model <arg> and /thinking <arg> (companion configure + gua
     expect(bareModelRes).toEqual({ type: "accepted" });
     expect(started.pi.model?.id).toBe("claude-x");
     expect(started.pi.model?.provider).toBe("anthropic");
-    expect(backendCalls).toEqual([]);
+    expect(backendWrites).toEqual([]);
 
     // Thinking level switch (case-insensitive)
     const thinkingRes = await submitPiPrompt(
@@ -423,7 +429,7 @@ describe("Item 4: Pi /model <arg> and /thinking <arg> (companion configure + gua
     );
     expect(thinkingRes).toEqual({ type: "accepted" });
     expect(started.pi.thinking).toBe("high");
-    expect(backendCalls).toEqual([]);
+    expect(backendWrites).toEqual([]);
 
     // Unknown model & invalid thinking level reject cleanly without touching Pi or terminal
     const badModel = await submitPiPrompt(
@@ -475,7 +481,7 @@ describe("Item 4: Pi /model <arg> and /thinking <arg> (companion configure + gua
       type: "uncertain",
       message: expect.stringMatching(/partly applied|failed/i),
     });
-    expect(backendCalls).toEqual([]);
+    expect(backendWrites).toEqual([]);
   });
 
   it("companion path: refuses ambiguous bare /model <id> when multiple providers match", async () => {

@@ -420,6 +420,23 @@ export interface InterruptStillWorkingContext {
 export type PromptErrorCode = "not_written" | "written_not_submitted" | "delivery_uncertain";
 
 /**
+ * Machine-readable reason why a pre-send input check or delivery refused/halted because of a terminal overlay
+ * (used by the core session controller to update `terminalOverlay` without parsing user-facing message text):
+ * - `"terminal_panel_open"` — a panel/modal marker (or interactive dialog) was detected on screen (`terminalOverlay = "open"`).
+ * - `"terminal_screen_unrecognised"` — the screen could not be read or no input box was recognised on a
+ *   `requireRecognisedInputBox` backend (`terminalOverlay = "unknown"`).
+ */
+export type PromptRejectionReason = "terminal_panel_open" | "terminal_screen_unrecognised";
+
+/** Structured rejection returned by `checkPromptInput`, `checkResetInput`, or `submitPrompt`. */
+export type PromptRejection = {
+  type: "rejected";
+  message: string;
+  /** Optional machine-readable reason when the refusal reflects live terminal overlay state. */
+  reason?: PromptRejectionReason;
+};
+
+/**
  * Outcome returned by `HarnessAdapter.submitPrompt`:
  * - `"accepted"` — prompt was written and submitted to the agent.
  * - `"rejected"` — nothing was written to the terminal; reserved turn is released and retries are safe.
@@ -430,8 +447,8 @@ export type PromptErrorCode = "not_written" | "written_not_submitted" | "deliver
  */
 export type PromptDelivery =
   | { type: "accepted" }
-  | { type: "rejected"; message: string }
-  | { type: "written_not_submitted"; message: string }
+  | PromptRejection
+  | { type: "written_not_submitted"; message: string; reason?: PromptRejectionReason }
   | { type: "uncertain"; message: string };
 /**
  * Outcome of `HarnessAdapter.confirmInProcessReset`:
@@ -542,7 +559,7 @@ export interface HarnessAdapter {
   checkResetInput?(
     target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
     ctx: PromptDeliveryContext,
-  ): Promise<{ type: "rejected"; message: string } | null>;
+  ): Promise<PromptRejection | null>;
   /**
    * Optional custom delivery for `inProcessResetCommand` when the adapter's normal `submitPrompt`
    * bypasses TUI slash-command dispatch (e.g. Pi's companion `sendUserMessage`). Defaults to `submitPrompt`.
@@ -613,7 +630,7 @@ export interface HarnessAdapter {
     target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
     text: string,
     ctx: PromptDeliveryContext,
-  ): Promise<{ type: "rejected"; message: string } | null>;
+  ): Promise<PromptRejection | null>;
   submitPrompt(target: InputTarget & { instanceId: string; paneId: string; terminalId: string }, text: string, ctx: PromptDeliveryContext): Promise<PromptDelivery>;
   /**
    * Optional: undo what this CLI itself adds when it records a delivered prompt (e.g. a wrapper around a long paste, chips

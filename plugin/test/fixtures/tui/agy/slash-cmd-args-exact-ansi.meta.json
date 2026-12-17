@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "slash-cmd-args-exact-ansi",
+  "description": "Slash command with exact argument match (`/model gemini-4-neon-high`): argument picker highlights exact `gemini-4-neon-high` candidate (capture-pane -e; never submitted)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.5.32",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-16T14:05:36.335Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "8692f334ec0c235ef82a5f261c1b96aab718c499156c4e243b8aa08da077c05e"
+}

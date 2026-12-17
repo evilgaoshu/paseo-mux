@@ -14,16 +14,19 @@ export type ParsedInputBox =
       menuKind?: CompletionMenuKind;
       /** Lowercased commands (primary + parenthetical aliases) accepted by an explicitly cursor-highlighted slash row. */
       highlightedSlashCommands?: readonly string[];
+      /** Lowercased exact argument token(s) accepted by a uniquely cursor-highlighted slash-argument row. */
+      highlightedArgTokens?: readonly string[];
     }
   | { kind: "unknown"; /** True when the box chrome was recognised but unstyled single-line text could be a placeholder. */ boxRecognised?: true };
 
 export interface ParseInputBoxOptions {
   /**
-   * When `false` (default, used for pre-send checks), unrecognized single-line text in an input box
-   * with NO ANSI color attributes returns `unknown` instead of `draft`, so gray placeholder suggestions
-   * on non-ANSI backends never lock the user out.
-   * When `true` (used by post-paste `verifyPastedInput`), single-line unstyled text is returned as
-   * `draft` so it can be compared verbatim against the expected pasted prompt.
+   * When `false` (default, used for plain-prompt pre-send checks), unrecognized single-line text in an
+   * input box with NO ANSI color attributes returns `unknown` instead of `draft`, so gray placeholder
+   * suggestions on non-ANSI backends never lock the user out.
+   * When `true` (used by post-paste `verifyPastedInput` and by pre-send checks for slash inputs on
+   * backends without `ansiScreenRead`), single-line unstyled text that is not a known static placeholder
+   * is returned as `draft`.
    */
   allowUnstyledSingleLineDraft?: boolean;
 }

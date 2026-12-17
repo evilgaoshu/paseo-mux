@@ -3286,7 +3286,7 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
         signal: new AbortController().signal,
         capabilities: tmuxCaps,
       }),
-    ).toEqual({ type: "rejected", message: expectedMsg });
+    ).toEqual({ type: "rejected", message: expectedMsg, reason: "terminal_panel_open" });
     expect(checkCalls).toEqual(["pane.read"]);
 
     // submitPrompt (!hasAttachments) refuses with zero writes on both tmux and herdr-core.
@@ -3298,7 +3298,7 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
           signal: new AbortController().signal,
           capabilities: () => caps,
         }),
-      ).toEqual({ type: "rejected", message: expectedMsg });
+      ).toEqual({ type: "rejected", message: expectedMsg, reason: "terminal_panel_open" });
       expect(submitCalls).toEqual(["pane.read"]);
     }
 
@@ -3315,6 +3315,7 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
       type: "written_not_submitted",
       message:
         "Attached images are sitting in the terminal input, unsent — Paseo could not verify the input box after pasting. Submit or clear them in the terminal.",
+      reason: "terminal_panel_open",
     });
     expect(attachCalls).toEqual(["pane.read"]);
   });

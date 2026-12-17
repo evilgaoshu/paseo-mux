@@ -6,13 +6,24 @@
  * - Short sandbox root under `/tmp/pmx-slash-*` (macOS 104-byte Unix socket limit).
  * - Isolated `herdr-core` server (`HC_SOCKET` + `HC_SESSION` + `XDG_CONFIG_HOME/herdr-core/config.toml`).
  * - Isolated `paseo daemon` (`PASEO_HOME`, `PASEO_LISTEN`, `HOME`, `XDG_*`, stubbed `rex`, `backendMode: "herdr-core"`).
- * - Auth seeded into isolated config dirs (Claude env token, Codex `auth.json` with refresh writeback, Pi `auth.json`).
- * - `agy` runs with host `HOME` only for its own process + session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'`;
- *   host `~/.gemini/antigravity-cli/settings.json` mtime/size is verified unchanged in teardown.
+ * - Auth seeded into isolated config dirs (Claude env token, Codex `auth.json`, Pi `auth.json`).
+ * - **Deliberate host writes/restores:**
+ *   1. **Codex `auth.json`:** Codex rotates its OAuth refresh token whenever it refreshes an expired access token.
+ *      If Codex modifies the isolated `CODEX_HOME/auth.json` mid-run, teardown atomically writes the refreshed file
+ *      back to host `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`) — **only** if the host file is still
+ *      byte-for-byte unchanged since sandbox startup — so the host login is not invalidated.
+ *   2. **Antigravity (`agy`) `settings.json` around `C4` (`/model`):** `agy` requires host `HOME` for OAuth/Keychain
+ *      auth (verified on `agy 1.5.32`: copying `settings.json` into a temp `HOME` hits `Select login method`) and
+ *      `/model <arg>` persists `"model"` to host `~/.gemini/antigravity-cli/settings.json` even with session-only
+ *      `--settings '{"trustedWorkspaces":["<CWD>"]}'`. `C4` snapshots host `settings.json` right before sending
+ *      `/model`, asserts that ONLY `"model"` changed (`trustedWorkspaces` and all other keys identical), and restores
+ *      the exact original bytes and timestamps in `finally`. `C6` (`/status`) and teardown verify the host file is
+ *      strictly untouched (size, SHA-256, and mtime within 1 ms APFS `utimesSync` rounding).
  * - Teardown kills every server/terminal even on failure.
  */
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, openSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
@@ -106,15 +117,76 @@ export interface HostAgyFingerprint {
   exists: boolean;
   mtimeMs: number;
   size: number;
+  sha256: string | null;
+}
+
+export interface HostAgySettingsSnapshot {
+  path: string;
+  exists: boolean;
+  bytes: Buffer | null;
+  atime: Date | null;
+  mtime: Date | null;
+}
+
+function hostAgySettingsPath(): string {
+  return join(homedir(), ".gemini", "antigravity-cli", "settings.json");
 }
 
 export function readHostAgySettingsFingerprint(): HostAgyFingerprint {
-  const settingsPath = join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+  const settingsPath = hostAgySettingsPath();
   try {
     const st = statSync(settingsPath);
-    return { exists: true, mtimeMs: st.mtimeMs, size: st.size };
+    const sha256 = createHash("sha256").update(readFileSync(settingsPath)).digest("hex");
+    return { exists: true, mtimeMs: st.mtimeMs, size: st.size, sha256 };
   } catch {
-    return { exists: false, mtimeMs: 0, size: 0 };
+    return { exists: false, mtimeMs: 0, size: 0, sha256: null };
+  }
+}
+
+export function snapshotHostAgySettings(): HostAgySettingsSnapshot {
+  const settingsPath = hostAgySettingsPath();
+  try {
+    const st = statSync(settingsPath);
+    return {
+      path: settingsPath,
+      exists: true,
+      bytes: readFileSync(settingsPath),
+      atime: st.atime,
+      mtime: st.mtime,
+    };
+  } catch {
+    return { path: settingsPath, exists: false, bytes: null, atime: null, mtime: null };
+  }
+}
+
+/** Assert that at most the top-level `"model"` key changed in host `agy` `settings.json` (e.g. during `C4 /model`). */
+export function assertOnlyHostAgyModelChanged(before: HostAgySettingsSnapshot): void {
+  if (!before.exists || before.bytes === null) {
+    if (existsSync(before.path)) {
+      throw new Error("host ~/.gemini/antigravity-cli/settings.json was unexpectedly created during agy C4");
+    }
+    return;
+  }
+  const afterBytes = readFileSync(before.path);
+  if (afterBytes.equals(before.bytes)) return;
+  const beforeObj = JSON.parse(before.bytes.toString("utf8")) as Record<string, unknown>;
+  const afterObj = JSON.parse(afterBytes.toString("utf8")) as Record<string, unknown>;
+  const { model: _beforeModel, ...beforeRest } = beforeObj;
+  const { model: _afterModel, ...afterRest } = afterObj;
+  if (JSON.stringify(beforeRest) !== JSON.stringify(afterRest)) {
+    throw new Error("host ~/.gemini/antigravity-cli/settings.json mutated keys other than 'model' during agy C4");
+  }
+}
+
+/** Restore host `agy` `settings.json` bytes and timestamps from a pre-C4 snapshot. */
+export function restoreHostAgySettings(snapshot: HostAgySettingsSnapshot): void {
+  if (!snapshot.exists || snapshot.bytes === null) return;
+  const current = existsSync(snapshot.path) ? readFileSync(snapshot.path) : null;
+  if (current === null || !current.equals(snapshot.bytes)) {
+    writeFileSync(snapshot.path, snapshot.bytes);
+  }
+  if (snapshot.atime && snapshot.mtime) {
+    utimesSync(snapshot.path, snapshot.atime, snapshot.mtime);
   }
 }
 
@@ -530,8 +602,9 @@ export async function createSlashSandbox(options?: {
     const hostAgyAfter = readHostAgySettingsFingerprint();
     if (
       hostAgyBefore.exists !== hostAgyAfter.exists ||
-      hostAgyBefore.mtimeMs !== hostAgyAfter.mtimeMs ||
-      hostAgyBefore.size !== hostAgyAfter.size
+      hostAgyBefore.size !== hostAgyAfter.size ||
+      hostAgyBefore.sha256 !== hostAgyAfter.sha256 ||
+      Math.abs(hostAgyBefore.mtimeMs - hostAgyAfter.mtimeMs) > 1
     ) {
       problems.push("host ~/.gemini/antigravity-cli/settings.json was mutated during test run");
     }
