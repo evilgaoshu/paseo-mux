@@ -321,6 +321,8 @@ export class HerdrCoreSnapshots {
       const tabRawId = term.labels?.["herdr.tab"]?.trim() || DEFAULT_TAB_ID;
       const cwd = term.cwd ?? null;
       const fgCwd = term.foreground?.cwd ?? cwd;
+      const name = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;
+      const title = pickHcTitle(term, name);
       return {
         type: "pane_list",
         panes: [
@@ -333,9 +335,9 @@ export class HerdrCoreSnapshots {
             cwd,
             foreground_cwd: fgCwd,
             restore_error: null,
-            label: term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null,
+            label: name,
             agent: null,
-            title: term.title ?? null,
+            title,
             terminal_title: term.title ?? null,
             terminal_title_stripped: term.title ?? null,
             display_agent: null,

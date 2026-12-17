@@ -179,6 +179,8 @@ export interface ManagementContext {
   agentIdToTerminalId: Map<string, string>;
   /** Terminal -> the agent id of the chat the last overview reconciled as its owner. */
   terminalIdToAgentId: Map<string, string>;
+  /** Terminal -> the Paseo chat title of the chat the last overview reconciled as its owner (when non-empty). */
+  terminalIdToChatTitle: Map<string, string>;
   backend: ActiveBackendResolver;
   attach: AttachCommands;
   statePoll: StatePoller;

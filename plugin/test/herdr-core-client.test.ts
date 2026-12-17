@@ -1134,6 +1134,12 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     // Meaningful status.msg beats shell PS1 title; generic "done" status.msg does not override "Claude Code".
     expect(agents.agents.find((a) => a.terminal_id === "hc:t1")?.title).toBe("Paseo4herdr Claude Code Integration Plan");
     expect(agents.agents.find((a) => a.terminal_id === "hc:t2")?.title).toBe("Claude Code");
+    // Plain PS1 terminal with no status.msg and no name must not leak PS1 into pane.title or pane.label.
+    const panes = PaneListResultSchema.parse(await client.request("pane.list"));
+    const t3Pane = panes.panes.find((p) => p.pane_id === "hc:t3");
+    expect(t3Pane?.title).toBeNull();
+    expect(t3Pane?.label).toBeNull();
+    expect(t3Pane?.terminal_title_stripped).toBe("alice@devbox: ~/scratch-project");
   });
 
   it("supports allowWorking: true on agent.prompt for mid-turn steering while still refusing blocked", async () => {

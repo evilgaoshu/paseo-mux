@@ -84,6 +84,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const activeSteerSubscriptions = new Set<() => void>();
   const agentIdToTerminalId = new Map<string, string>();
   const terminalIdToAgentId = new Map<string, string>();
+  const terminalIdToChatTitle = new Map<string, string>();
   const hostContext = (): HarnessHostContext => ({ home: home(), env: deps.env ?? process.env });
   const enabledMap = (enabled: (adapterId: string) => boolean): Record<string, boolean> =>
     Object.fromEntries(deps.harnesses.map((adapter) => [adapter.id, enabled(adapter.id)]));
@@ -113,6 +114,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     pendingSteers,
     agentIdToTerminalId,
     terminalIdToAgentId,
+    terminalIdToChatTitle,
     backend,
     attach: createAttachCommands(deps, now, home),
     statePoll: createStatePoller({
@@ -124,6 +126,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       finishedUnseen,
       notifier,
       terminalIdToAgentId,
+      terminalIdToChatTitle,
       isStopped,
       onSampled: notifyOverviewDirty,
     }),

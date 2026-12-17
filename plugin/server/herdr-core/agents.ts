@@ -45,6 +45,7 @@ import {
   type HcTerminal,
   mapHcStatusState,
   mapKeyNameForHc,
+  pickHcTitle,
 } from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreRpc } from "./rpc.js";
@@ -700,7 +701,7 @@ export class HerdrCoreAgents {
       terminal_id: toHcPaneId(term.address),
       name: params.name ?? term.name ?? null,
       agent: null,
-      title: term.title ?? params.name ?? params.kind,
+      title: pickHcTitle(term, params.name ?? term.name ?? null) ?? params.kind,
       terminal_title: term.title ?? null,
       terminal_title_stripped: term.title ?? null,
       display_agent: params.kind,

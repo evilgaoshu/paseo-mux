@@ -1,3 +1,4 @@
+import { displayTitle } from "../shared/labels.js";
 import type { StatePollerMode } from "../shared/observability.js";
 import { sessionRefOf } from "./binding.js";
 import type { StateStamper } from "./activity.js";
@@ -62,6 +63,7 @@ export function createStatePoller({
   finishedUnseen,
   notifier,
   terminalIdToAgentId,
+  terminalIdToChatTitle,
   isStopped,
   onSampled,
 }: {
@@ -73,6 +75,7 @@ export function createStatePoller({
   finishedUnseen: FinishedUnseenStore;
   notifier: MuxNotifier;
   terminalIdToAgentId: ReadonlyMap<string, string>;
+  terminalIdToChatTitle?: ReadonlyMap<string, string>;
   isStopped: () => boolean;
   onSampled?: () => void;
 }): StatePoller {
@@ -255,7 +258,7 @@ export function createStatePoller({
             status: agent.agent_status,
             agentKind: agent.agent,
             harness: resolver.select(agent.agent)?.label ?? agent.display_agent ?? null,
-            title: agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? null,
+            title: displayTitle(agent, terminalIdToChatTitle?.get(agent.terminal_id)),
             name: agent.name ?? null,
             cwd: agent.cwd ?? agent.foreground_cwd ?? null,
             paseoAgentId,
@@ -288,7 +291,7 @@ export function createStatePoller({
             agent.state_change_seq,
             agent.completion_seq ?? "",
             ref ? `${ref.kind}:${ref.value}` : "",
-            agent.terminal_title_stripped ?? agent.title ?? agent.terminal_title ?? "",
+            displayTitle(agent, terminalIdToChatTitle?.get(agent.terminal_id)) ?? "",
             agent.cwd ?? agent.foreground_cwd ?? "",
           ].join("\0");
         })

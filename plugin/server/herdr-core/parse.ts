@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { isShellPs1Title } from "../../shared/labels.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
@@ -8,7 +9,6 @@ import { toHcPaneId } from "./ids.js";
 export const DEFAULT_SPACE_ID = "default";
 export const DEFAULT_TAB_ID = "main";
 const RAW_HC_HASH_RE = /^(?:sp|tb)[0-9a-f]{12,}$/i;
-const SHELL_PS1_TITLE_RE = /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\s*(?:~|\/)/;
 const GENERIC_STATUS_MSG_RE = /^(?:idle|working|done|ready|waiting|running|blocked|thinking|busy)\.?$/i;
 
 export function isRawHcHashId(value: string | null | undefined): boolean {
@@ -35,10 +35,6 @@ export function parseHcWhereLabel(where: string | null | undefined): { spaceLabe
   return spaceLabel ? { spaceLabel } : {};
 }
 
-function isShellPs1Title(value: string): boolean {
-  return SHELL_PS1_TITLE_RE.test(value);
-}
-
 export function pickHcTitle(term: HcTerminal, name: string | null): string | null {
   const statusTitle = term.status?.title?.trim() || null;
   if (statusTitle) return statusTitle;
@@ -46,7 +42,7 @@ export function pickHcTitle(term: HcTerminal, name: string | null): string | nul
   if (statusMsg && !GENERIC_STATUS_MSG_RE.test(statusMsg)) return statusMsg;
   const termTitle = term.title?.trim() || null;
   if (termTitle && !isShellPs1Title(termTitle)) return termTitle;
-  return name || termTitle || null;
+  return name || null;
 }
 
 export function folderLabelFromPanes(panes: readonly PaneInfo[]): string | undefined {

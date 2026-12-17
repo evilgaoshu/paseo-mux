@@ -3,7 +3,7 @@ import type { HarnessAdapter, PaneObservation } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import { bindingOf, persistenceOf } from "./binding.js";
-import { agentPlace, chatTitle } from "../shared/labels.js";
+import { agentPlace, chatTitle, terminalTitleOf } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
 
 export interface DiscoveryOptions {
@@ -85,7 +85,7 @@ export async function discoverSessions(
         signal?.throwIfAborted();
         // Same naming as the plugin's Mux screen, so the user can match rows across the two.
         // Skip live terminal titles on plain shell panes so preexec commands are not exposed as chat titles.
-        const title = chatTitle({ terminalTitle: agent.agent ? (agent.terminal_title_stripped ?? agent.terminal_title) : undefined, transcriptTitle,
+        const title = chatTitle({ terminalTitle: agent.agent ? terminalTitleOf(agent) : undefined, transcriptTitle,
           agentName: agent.name, harnessLabel: adapter.label, paneId: agent.pane_id });
         const place = [`${agentPlace(`${adapter.label}`, agent.pane_id)}`, agent.agent_status, history].filter(Boolean).join(" · ");
         const prompt = lastPrompt?.replace(/\s+/g, " ").trim();
