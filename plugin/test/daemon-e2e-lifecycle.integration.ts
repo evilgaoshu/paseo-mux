@@ -32,7 +32,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
 import { parseRexVersionJson } from "../server/rex/client.js";
-import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { muxPendingSteersRpc, type PendingSteersSnapshot, pendingSteersSnapshotSchema } from "../shared/pending-steers.js";
 import {
   muxOverviewRpc,
@@ -414,6 +414,16 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       await writeFile(
         join(root, "c", "herdr-core", "config.toml"),
         'notes = false\nshell = ["/bin/sh"]\n',
+        "utf8",
+      );
+
+      // Seed `~/.claude/settings.json` with a configured model so `mux-claude`'s catalog drops `native-default`
+      // (matching real non-default catalogs: `agy`, `codex`, `pi`, and configured `claude`) for #438 verification.
+      const claudeCfgDir = join(root, "h", ".claude");
+      await mkdir(claudeCfgDir, { recursive: true });
+      await writeFile(
+        join(claudeCfgDir, "settings.json"),
+        JSON.stringify({ model: "claude-sonnet-4-5", effortLevel: "high" }),
         "utf8",
       );
 
@@ -965,11 +975,28 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(clonedModel2).toBe("claude-sonnet-4-5");
       const clonedThinking2 = extractAgentThinkingOptionId(beforeNew.snap);
 
+      // Verify `mux-claude`'s catalog drops `native-default` (seeded in `beforeAll`), and probe draft controls
+      // with carried-over `native-default` + `muxOrigin` (exact Paseo `/clear` draft probe).
+      const catalogRes = await ctx.client.listProviderModels("mux-claude", { cwd: ctx.workDir });
+      expect(catalogRes.models?.some((m) => m.id === NATIVE_DEFAULT_MODEL)).toBe(false);
+
+      const draftControls = await ctx.client.listProviderControls({
+        provider: "mux-claude",
+        cwd: ctx.workDir,
+        model: NATIVE_DEFAULT_MODEL,
+        providerOptions: { [MUX_ORIGIN_OPTION]: publishedOrigin2 },
+      });
+      expect(draftControls.error ?? null).toBeNull();
+      expect(draftControls.options?.[MUX_ORIGIN_OPTION]).toEqual(publishedOrigin2);
+
+      // Archive and create replacement with carried-over `native-default` (simulating Paseo's `buildDraftAgentSetup`
+      // after `bindMuxChat`), verifying Stage 1 stays in-process (zero SIGTERM) and Turn-0 publishes `runtimeInfo.model`
+      // + `muxOrigin.model` BEFORE any prompt is sent (#438).
       await ctx.client.archiveAgent(clearedAgentId);
       const fresh = await ctx.client.createAgent({
         provider: "mux-claude",
         cwd: ctx.workDir,
-        model: clonedModel2,
+        model: NATIVE_DEFAULT_MODEL,
         ...(clonedThinking2 ? { thinkingOptionId: clonedThinking2 } : {}),
         providerOptions: { [MUX_ORIGIN_OPTION]: publishedOrigin2 },
       });
@@ -985,7 +1012,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       });
       expect(afterNewRow.terminalId).toBe(terminalId);
 
-      // Chained `/new` also took Stage 1 in-process reset without restarting fake-claude.
+      // Chained `/new` with carried-over `native-default` STILL took Stage 1 in-process reset without restarting fake-claude.
       const eventsAfterNew = await readEvents(ctx.eventLogPath);
       const resetsAfterNew = eventsAfterNew.filter((e) => e.event === "reset_completed" && e.command === "/clear");
       expect(resetsAfterNew).toHaveLength(2);
@@ -993,6 +1020,28 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(pidAlive(activePid)).toBe(true);
       expect(eventsAfterNew.filter((e) => e.event === "session_init" && e.reason === "startup")).toHaveLength(1);
       expect(new Set(eventsAfterNew.map((e) => e.pid))).toEqual(new Set([activePid]));
+
+      // Turn-0 (before sending any message): `runtimeInfo.model` and updated `muxOrigin.model` are ALREADY published!
+      const turn0Fresh = await waitFor("Turn-0 runtimeInfo.model and muxOrigin.model after /clear (#438)", async () => {
+        const snap = await ctx.client.fetchAgent(newAgentId);
+        const rec = snap as {
+          agent?: { runtimeInfo?: { model?: string | null } };
+          runtimeInfo?: { model?: string | null };
+        };
+        const rtModel = rec.agent?.runtimeInfo?.model ?? rec.runtimeInfo?.model;
+        const origin = extractProviderOptions(snap)?.[MUX_ORIGIN_OPTION] as PublishedMuxOrigin | undefined;
+        if (rtModel === "claude-sonnet-4-5" && origin?.agentId === newAgentId && origin.model === "claude-sonnet-4-5") {
+          return { rtModel, origin };
+        }
+        return undefined;
+      });
+      expect(turn0Fresh.rtModel).toBe("claude-sonnet-4-5");
+      expect(turn0Fresh.origin).toMatchObject({
+        terminalId,
+        paneId: terminalId,
+        agentId: newAgentId,
+        model: "claude-sonnet-4-5",
+      });
 
       await ctx.client.sendMessage(newAgentId, "after-new-turn", { messageId: "lc-after-new" });
       await waitFor("after-new turn completion", async () => {

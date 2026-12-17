@@ -71,6 +71,12 @@ export class ModelCache {
   get empty(): boolean { return this.config === null; }
   get stale(): boolean { return this.config === null || Date.now() - this.readAt > CATALOG_STALE_MS; }
 
+  /** True when the catalog currently exposes `NATIVE_DEFAULT_MODEL` as a selectable model. */
+  hasNativeDefaultModel(): boolean {
+    if (!this.config || this.config.models.length === 0) return true;
+    return this.config.models.some((model) => model.id === NATIVE_DEFAULT_MODEL);
+  }
+
   /**
    * Record a runtime model (and optional thinking level) observed from a live session so Paseo's
    * built-in composer model and thinking selectors can resolve it even when the static catalog
@@ -207,6 +213,7 @@ export class ConfigController {
   private emittedKey: string | null = null;
   private initialModel: string | undefined;
   private initialThinkingOption: string | undefined;
+  private resetSeed: { model?: string; thinkingOption?: string } | null = null;
   private publishedModel: string | undefined;
   private publishedThinkingOption: string | undefined;
   private readonly answers = new Map<PendingRequest, (message: string, code: string) => void>();
@@ -215,12 +222,40 @@ export class ConfigController {
     this.cache = session.deps.modelCache ?? new ModelCache({ canLaunch: Boolean(session.adapter.launch) });
   }
 
+  private normalizeSelection(selection: {
+    model?: string | null;
+    thinkingOption?: string | null;
+  }): { model?: string; thinkingOption?: string } {
+    if (typeof this.adapter.normalizeModelConfig === "function") {
+      return this.adapter.normalizeModelConfig(selection, this.models());
+    }
+    const rawModel = typeof selection.model === "string" ? selection.model.trim() : "";
+    const model = rawModel && rawModel !== NATIVE_DEFAULT_MODEL ? rawModel : undefined;
+    const rawThinking = typeof selection.thinkingOption === "string" ? selection.thinkingOption.trim() : "";
+    const thinkingOption = rawThinking || undefined;
+    return {
+      ...(model ? { model } : {}),
+      ...(thinkingOption ? { thinkingOption } : {}),
+    };
+  }
+
+  private isNonReasoningCatalogModel(modelId: string | null | undefined): boolean {
+    if (!modelId) return false;
+    const model = this.models()?.find((candidate) => candidate.id === modelId);
+    return Boolean(model && model.thinkingLevels.length === 0);
+  }
+
+  /** Seed inherited model/thinking from an in-place reset so Turn 0 publishes them before transcript evidence arrives. */
+  seedResetConfig(seed: { model?: string | null; thinkingOption?: string | null }): void {
+    const normalized = this.normalizeSelection(seed);
+    this.resetSeed = normalized.model || normalized.thinkingOption ? normalized : null;
+  }
+
   /** Record the initial Paseo session config so `muxOrigin` reflects what Paseo will clone on `/clear` or `/new`. */
   seedInitialConfig(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): void {
-    const model = typeof config.model === "string" ? config.model.trim() : "";
-    this.initialModel = model && model !== NATIVE_DEFAULT_MODEL ? model : undefined;
-    const thinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim() : "";
-    this.initialThinkingOption = thinking || undefined;
+    const normalized = this.normalizeSelection(config);
+    this.initialModel = normalized.model ?? this.resetSeed?.model;
+    this.initialThinkingOption = normalized.thinkingOption ?? this.resetSeed?.thinkingOption;
   }
 
   /** Effective Paseo-side model and thinking selection currently known for this session. */
@@ -318,7 +353,12 @@ export class ConfigController {
       if (state.thinkingOption === undefined) this.initialThinkingOption = undefined;
     } else {
       if (state.model !== undefined) this.publishedModel = state.model;
-      if (state.thinkingOption !== undefined) this.publishedThinkingOption = state.thinkingOption;
+      if (state.thinkingOption !== undefined) {
+        this.publishedThinkingOption = state.thinkingOption;
+      } else if (state.model !== undefined && this.isNonReasoningCatalogModel(state.model)) {
+        this.publishedThinkingOption = undefined;
+        this.initialThinkingOption = undefined;
+      }
     }
     const shouldRefreshOrigin =
       providerOptions?.[MUX_ORIGIN_OPTION] !== null &&
@@ -360,6 +400,7 @@ export class ConfigController {
   }
 
   private adopt(config: HarnessConfig): void {
+    this.resetSeed = null;
     this.config = config;
     this.selection = { model: config.model, thinkingLevel: config.thinkingLevel };
     this.cache.observeRuntime(config.model, config.thinkingLevel);
@@ -387,15 +428,33 @@ export class ConfigController {
         this.adopt(config);
         return this.publish(false, mergedPatch, { authoritative: true });
       }
-      return false;
+    } else {
+      // Read-only model/thinking reporting from transcript for harnesses without `session.configure` (or backend-fallback panes).
+      const snapshot = this.session.state.snapshot;
+      if (this.session.state.outcome === "active" && snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
+        this.resetSeed = null;
+        const normalized = this.normalizeSelection({ model: snapshot.model, thinkingOption: snapshot.thinkingLevel });
+        const rawLevel = normalized.thinkingOption === "off" ? null : (normalized.thinkingOption ?? null);
+        const resolvedLevel = this.isNonReasoningCatalogModel(normalized.model) ? null : rawLevel;
+        this.selection = { model: normalized.model ?? null, thinkingLevel: resolvedLevel };
+        this.cache.observeRuntime(this.selection.model, this.selection.thinkingLevel);
+        if (this.selection.model || this.selection.thinkingLevel) return this.publish(false, mergedPatch);
+      }
     }
-    // Read-only model/thinking reporting from transcript for harnesses without `session.configure` (or backend-fallback panes).
-    const snapshot = this.session.state.snapshot;
-    if (this.session.state.outcome === "active" && snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
-      const level = snapshot.thinkingLevel === "off" ? null : (snapshot.thinkingLevel ?? null);
-      this.selection = { model: snapshot.model ?? null, thinkingLevel: level };
-      this.cache.observeRuntime(this.selection.model, this.selection.thinkingLevel);
-      if (this.selection.model || this.selection.thinkingLevel) return this.publish(false, mergedPatch);
+    if (this.session.state.outcome === "active" && this.resetSeed) {
+      const seed = this.resetSeed;
+      this.resetSeed = null;
+      const normalized = this.normalizeSelection(seed);
+      const rawLevel = normalized.thinkingOption === "off" ? null : (normalized.thinkingOption ?? null);
+      const resolvedLevel = this.isNonReasoningCatalogModel(normalized.model) ? null : rawLevel;
+      const selection: Selection = { model: normalized.model ?? null, thinkingLevel: resolvedLevel };
+      const state = this.stateOf(selection, mergedPatch);
+      this.selection = selection;
+      this.cache.observeRuntime(
+        selection.model,
+        state.thinkingOption === "off" ? null : (state.thinkingOption ?? null),
+      );
+      if (state.model || state.thinkingOption) return this.publish(false, mergedPatch);
     }
     return false;
   }
@@ -411,17 +470,38 @@ export class ConfigController {
     const hasModels = Boolean(this.models());
     const readOnlyAllowed = this.session.state.outcome === "active" && (!supportsConfigure(this.adapter) || this.isBackendFallback());
     if (!hasModels && !readOnlyAllowed) return;
-    const modelChanged = snapshot.model !== undefined && snapshot.model !== previous?.model;
+    const prevNorm = previous
+      ? this.normalizeSelection({ model: previous.model, thinkingOption: previous.thinkingLevel })
+      : {};
+    const snapNorm = this.normalizeSelection({ model: snapshot.model, thinkingOption: snapshot.thinkingLevel });
+    const modelChanged = snapNorm.model !== undefined && snapNorm.model !== prevNorm.model;
     // "off" and null both mean off/cleared.
-    const level = (value: string | null | undefined) => value === "off" ? null : value;
-    const thinkingChanged = snapshot.thinkingLevel !== undefined && level(snapshot.thinkingLevel) !== level(previous?.thinkingLevel);
-    if (!modelChanged && !thinkingChanged) return;
+    const level = (value: string | null | undefined) => (value === "off" ? null : value);
+    const thinkingChanged =
+      snapNorm.thinkingOption !== undefined && level(snapNorm.thinkingOption) !== level(prevNorm.thinkingOption);
+    const rawThinkingCleared =
+      !thinkingChanged &&
+      snapshot.thinkingLevel !== undefined &&
+      snapNorm.thinkingOption === undefined &&
+      level(snapshot.thinkingLevel) !== level(previous?.thinkingLevel);
+    if (!modelChanged && !thinkingChanged && !rawThinkingCleared) return;
     const current = this.selection ?? { model: null, thinkingLevel: null };
+    const nextModel = modelChanged && snapNorm.model !== undefined ? snapNorm.model : current.model;
+    let nextThinking =
+      thinkingChanged && snapNorm.thinkingOption !== undefined
+        ? (level(snapNorm.thinkingOption) ?? null)
+        : rawThinkingCleared
+          ? (level(snapshot.thinkingLevel) ?? null)
+          : current.thinkingLevel;
+    if (this.isNonReasoningCatalogModel(nextModel)) {
+      nextThinking = null;
+    }
     const next: Selection = {
-      model: modelChanged && snapshot.model !== undefined ? snapshot.model : current.model,
-      thinkingLevel: thinkingChanged && snapshot.thinkingLevel !== undefined ? level(snapshot.thinkingLevel) ?? null : current.thinkingLevel,
+      model: nextModel,
+      thinkingLevel: nextThinking,
     };
     if ((!hasModels || !this.selection) && !next.model && !next.thinkingLevel) return;
+    this.resetSeed = null;
     this.selection = next;
     this.cache.observeRuntime(next.model, next.thinkingLevel);
     this.publish();

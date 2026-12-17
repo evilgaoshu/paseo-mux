@@ -94,7 +94,8 @@ describe("Antigravity transcript cancel, error, and step-index rollback handling
       turnState: "idle",
       lastTurnEnd: "aborted",
       lastTurnEndId: "59",
-      model: "gemini-4-neon-high",
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
     });
 
     // Defensive double-L spelling.

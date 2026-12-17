@@ -231,6 +231,48 @@ describe("isLaunchConfigUnchangedForInProcessReset", () => {
       ),
     ).toBe(false);
   });
+
+  it("treats carried-over native-default as keep-origin when nativeDefaultSelectable is false across all adapters (#438)", () => {
+    for (const [label, launchArgsFn, originModel, argv] of [
+      ["agy", agyLaunchArgs, "gemini-4-neon", ["agy", "--model", "gemini-4-neon", "--effort", "high"]],
+      ["claude", claudeLaunchArgs, "claude-opus-4-6", ["claude", "--model", "opus", "--effort", "high"]],
+      ["codex", codexLaunchArgs, "gpt-5.4", ["codex", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high"]],
+      ["pi", piLaunchArgs, "anthropic/claude-sonnet-4-5", ["pi", "--model", "anthropic/claude-sonnet-4-5", "--thinking", "high"]],
+    ] as const) {
+      const origin = { terminalId: "hc:t1", model: originModel, thinkingOption: "high" };
+      const cfg = { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "high" };
+      expect(
+        isLaunchConfigUnchangedForInProcessReset(launchArgsFn, cfg, origin, argv, { nativeDefaultSelectable: false }),
+        `${label}: unchanged with nativeDefaultSelectable=false`,
+      ).toBe(true);
+
+      const plan = planInPaneResetConfig(launchArgsFn, cfg, origin, argv, { nativeDefaultSelectable: false });
+      expect(plan.unchanged, label).toBe(true);
+      expect(plan.canUseLiveConfigure, label).toBe(true);
+      expect(plan.clearArgv, label).toEqual({ model: false, thinking: false });
+      expect(plan.stage2Config.model, label).toBeUndefined();
+
+      // Changing thinking while model is carried-over native-default still allows live configure and never strips --model.
+      const thinkingChanged = planInPaneResetConfig(
+        launchArgsFn,
+        { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "xhigh" },
+        origin,
+        argv,
+        { nativeDefaultSelectable: false },
+      );
+      expect(thinkingChanged.unchanged, `${label}: thinking changed`).toBe(false);
+      expect(thinkingChanged.canUseLiveConfigure, `${label}: live configure`).toBe(true);
+      expect(thinkingChanged.configureChanges, `${label}: configureChanges`).toEqual({ thinkingLevel: "xhigh" });
+      expect(thinkingChanged.clearArgv, `${label}: clearArgv`).toEqual({ model: false, thinking: false });
+      expect(thinkingChanged.stage2Config.model, `${label}: stage2 model`).toBeUndefined();
+
+      // With nativeDefaultSelectable=true (default, e.g. Claude without configuredModel), explicit switch still clears --model.
+      const selectablePlan = planInPaneResetConfig(launchArgsFn, cfg, origin, argv, { nativeDefaultSelectable: true });
+      expect(selectablePlan.unchanged, `${label}: selectable`).toBe(false);
+      expect(selectablePlan.canUseLiveConfigure, `${label}: selectable live configure`).toBe(false);
+      expect(selectablePlan.clearArgv, `${label}: selectable clearArgv`).toEqual({ model: true, thinking: false });
+    }
+  });
 });
 
 describe("planInPaneResetConfig", () => {

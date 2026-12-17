@@ -13,6 +13,7 @@ import {
   observeAgyEntries,
   parseAgyEntries,
 } from "../server/harness/agy/transcript.js";
+import { normalizeAgyModelConfig, splitAgyModelEffort } from "../server/harness/agy/models.js";
 
 let tempDir: string;
 
@@ -862,7 +863,7 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
     ]);
 
     const observed = observeAgyEntries(entries);
-    expect(observed.model).toBe("gemini-4-neon-high");
+    expect(observed.model).toBe("gemini-4-neon");
     expect(observed.thinkingLevel).toBe("high");
     expect(observed.transcriptUsage).toEqual({
       inputTokens: 6865,
@@ -871,6 +872,31 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       contextWindowUsedTokens: 120498,
       contextWindowMaxTokens: 1_000_000,
     });
+
+    // Non-effort model IDs and bare effort tokens must stay intact (never stripped to empty).
+    expect(splitAgyModelEffort("gemini-4-neon-high")).toEqual({ model: "gemini-4-neon", thinkingLevel: "high" });
+    expect(splitAgyModelEffort("gemini-pro-orchestrator-neon")).toEqual({ model: "gemini-pro-orchestrator-neon" });
+    expect(splitAgyModelEffort("high")).toEqual({ model: "high" });
+    expect(splitAgyModelEffort("provider/high")).toEqual({ model: "provider/high" });
+    expect(splitAgyModelEffort("provider/-high")).toEqual({ model: "provider/-high" });
+    expect(extractAgyThinkingLevel("high")).toBeUndefined();
+    expect(extractAgyThinkingLevel("provider/high")).toBeUndefined();
+
+    // normalizeAgyModelConfig preserves exact catalog matches and lets explicit thinkingOption win.
+    expect(normalizeAgyModelConfig({ model: "gemini-4-neon-high" })).toEqual({
+      model: "gemini-4-neon",
+      thinkingOption: "high",
+    });
+    expect(normalizeAgyModelConfig({ model: "gemini-4-neon-high", thinkingOption: "low" })).toEqual({
+      model: "gemini-4-neon",
+      thinkingOption: "low",
+    });
+    expect(
+      normalizeAgyModelConfig(
+        { model: "foo-max" },
+        [{ id: "foo-max", label: "Foo Max", thinkingLevels: [], allowThinkingOff: false }],
+      ),
+    ).toEqual({ model: "foo-max" });
 
     // Verify openAgyTranscript surfaces `usage` and `thinkingLevel` on TranscriptSnapshot.
     const id = "99999999-aaaa-bbbb-cccc-dddddddddddd";
@@ -901,7 +927,7 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
     );
     try {
       const snap = await reader.snapshot();
-      expect(snap.model).toBe("claude-sonnet-4-6-medium");
+      expect(snap.model).toBe("claude-sonnet-4-6");
       expect(snap.thinkingLevel).toBe("medium");
       expect(snap.usage).toEqual({
         inputTokens: 2500,

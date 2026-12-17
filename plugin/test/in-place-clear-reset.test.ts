@@ -9,9 +9,13 @@ import { bindingOf } from "../server/binding.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { parseAgyModelsOutput } from "../server/harness/agy/models.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { buildClaudeCatalog } from "../server/harness/claude/models.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
+import { ModelCache } from "../server/config.js";
+import type { HarnessAdapter, HarnessConfig } from "../server/harness/types.js";
 import { resetAgentInPane, stripSessionArgsFromArgv, type ResetInPaneDeps } from "../server/reset.js";
 import type { LiveLocalProcess, ProcessIdentityReadOptions } from "../server/backend/process-instance.js";
 import { LaunchError } from "../server/launch.js";
@@ -2265,5 +2269,755 @@ describe("pre-Turn-1 missing path transcript locators after /clear or /new", () 
         { cwd: "/repo", home: root, env: {} },
       ),
     ).toBeNull();
+  });
+});
+
+describe("preserving model and thinking across /clear (#438)", () => {
+  const SAMPLE_AGY_CATALOG = parseAgyModelsOutput(
+    [
+      "gemini-4-neon-low\tGemini 4 Neon (Low)",
+      "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+      "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+    ].join("\n"),
+  )!;
+
+  function makePaneAgent(opts: {
+    terminalId?: string;
+    name: string;
+    agent: string;
+    cwd: string;
+    sessionRef: { source: string; agent: string; kind: "id"; value: string } | null;
+  }) {
+    const tid = opts.terminalId ?? "tmux:%1";
+    return {
+      terminal_id: tid,
+      name: opts.name,
+      agent: opts.agent,
+      agent_status: "idle" as const,
+      agent_session: opts.sessionRef,
+      workspace_id: "tmux:ws:$0",
+      tab_id: "tmux:tab:@0",
+      pane_id: tid,
+      focused: true,
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      launch_pending: false,
+      interactive_ready: true,
+      state_change_seq: 1,
+      completion_seq: 0,
+      cwd: opts.cwd,
+      foreground_cwd: opts.cwd,
+      revision: 1,
+    };
+  }
+
+  function makeResetRig(opts: {
+    kind: string;
+    workDir: string;
+    argv: string[];
+    initialRef: { source: string; agent: string; kind: "id"; value: string } | null;
+    pid?: number;
+  }) {
+    let running = true;
+    let pid = opts.pid ?? 41001;
+    let sessionRef = opts.initialRef;
+    let sigterms = 0;
+    const startArgs: string[][] = [];
+
+    const paneInfo = {
+      pane_id: "tmux:%1",
+      terminal_id: "tmux:%1",
+      workspace_id: "tmux:ws:$0",
+      tab_id: "tmux:tab:@0",
+      focused: true,
+      agent_status: "idle",
+      cwd: opts.workDir,
+      foreground_cwd: opts.workDir,
+      revision: 1,
+    };
+
+    const request = mockBackendRequest(async (method, params) => {
+      switch (method) {
+        case "pane.list":
+          return { type: "pane_list", panes: [paneInfo] };
+        case "agent.list":
+          return {
+            type: "agent_list",
+            agents: running
+              ? [makePaneAgent({ name: `${opts.kind}-1`, agent: opts.kind, cwd: opts.workDir, sessionRef })]
+              : [],
+          };
+        case "agent.get":
+          return {
+            type: "agent_info",
+            agent: makePaneAgent({ name: `${opts.kind}-1`, agent: opts.kind, cwd: opts.workDir, sessionRef }),
+          };
+        case "pane.process_info":
+          return {
+            type: "pane_process_info",
+            process_info: running
+              ? {
+                  pane_id: "tmux:%1",
+                  shell_pid: 40000,
+                  tty: "/dev/pts/1",
+                  foreground_process_group_id: pid,
+                  foreground_processes: [
+                    { pid, ppid: 40000, name: opts.kind, argv0: opts.argv[0]!, argv: opts.argv },
+                  ],
+                }
+              : {
+                  pane_id: "tmux:%1",
+                  shell_pid: 40000,
+                  tty: "/dev/pts/1",
+                  foreground_process_group_id: 40000,
+                  foreground_processes: [{ pid: 40000, name: "zsh", argv0: "-zsh", argv: ["-zsh"] }],
+                },
+          };
+        case "pane.process_identity":
+          return {
+            type: "pane_process_identity",
+            supported: true,
+            remote: false,
+            host: null,
+            pid,
+            instanceId: `inst-${pid}`,
+            tty: "/dev/pts/1",
+          };
+        case "pane.send_keys":
+          return { type: "keys_sent" };
+        case "agent.start":
+          startArgs.push(((params as { args?: string[] } | undefined)?.args ?? []) as string[]);
+          running = true;
+          pid += 1;
+          sessionRef = null;
+          return {
+            type: "agent_started",
+            agent: makePaneAgent({ name: `${opts.kind}-1`, agent: opts.kind, cwd: opts.workDir, sessionRef }),
+          };
+        default:
+          throw new Error(`unexpected method ${method}`);
+      }
+    });
+
+    const deps: ResetInPaneDeps = {
+      request,
+      signal: () => {
+        sigterms += 1;
+        running = false;
+      },
+      sleep: async () => {},
+      readProcessInstanceId: async (p) => `inst-${p}`,
+      inspectLocalProcess: async (p) => ({
+        pid: p,
+        name: p === 40000 ? "zsh" : opts.kind,
+        argv: p === 40000 ? ["-zsh"] : opts.argv,
+        cmdline: (p === 40000 ? ["-zsh"] : opts.argv).join(" "),
+        instanceId: `inst-${p}`,
+      }),
+    };
+
+    return {
+      deps,
+      get sigterms() {
+        return sigterms;
+      },
+      startArgs,
+      setSessionRef(next: { source: string; agent: string; kind: "id"; value: string } | null) {
+        sessionRef = next;
+      },
+    };
+  }
+
+  async function makeStaticFakeBackend(opts: {
+    terminalId?: string;
+    kind: string;
+    workDir: string;
+    argv: string[];
+    pid?: number;
+  }) {
+    const fake = await FakeBackend.create();
+    fakeBackends.push(fake);
+    const tid = opts.terminalId ?? "tmux:%1";
+    const pid = opts.pid ?? 41002;
+    fake.reply("agent.list", {
+      type: "agent_list",
+      agents: [makePaneAgent({ terminalId: tid, name: `${opts.kind}-1`, agent: opts.kind, cwd: opts.workDir, sessionRef: null })],
+    });
+    fake.reply("pane.process_info", {
+      type: "pane_process_info",
+      process_info: {
+        pane_id: tid,
+        shell_pid: 40000,
+        tty: "/dev/pts/1",
+        foreground_process_group_id: pid,
+        foreground_processes: [{ pid, name: opts.kind, argv0: opts.argv[0]!, argv: opts.argv }],
+      },
+    });
+    return fake;
+  }
+
+  it("agy Stage 2 /clear with carried-over native-default (cold on_demand cache + legacy suffixed origin) preserves CLI flags, publishes Turn-0 config, and overrides cleanly on Turn 1 without polluting ModelCache", async () => {
+    const workDir = await makeTempDir();
+    let readCatalogCalls = 0;
+    const adapter: HarnessAdapter = {
+      ...agyAdapter,
+      readCatalog: async () => {
+        readCatalogCalls += 1;
+        return SAMPLE_AGY_CATALOG;
+      },
+      inspectInput: async ({ pid }) => ({ pid, instanceId: `inst-${pid}` }),
+      checkPromptInput: async () => null,
+    };
+
+    // 1. Stage 2 resetAgentInPane with legacy suffixed origin + carried-over native-default keeps `--model`/`--effort`.
+    const rig = makeResetRig({
+      kind: "agy",
+      workDir,
+      argv: ["agy", "--model", "gemini-4-neon", "--effort", "high"],
+      initialRef: { source: "tmux:agy", agent: "agy", kind: "id", value: "11111111-1111-1111-1111-111111111111" },
+    });
+    const directRes = await resetAgentInPane(
+      { ...rig.deps, nativeDefaultSelectable: false },
+      adapter,
+      { ...BASE_CONFIG, cwd: workDir, model: NATIVE_DEFAULT_MODEL },
+      { terminalId: "tmux:%1", paneId: "tmux:%1", model: "gemini-4-neon-high" },
+      new AbortController().signal,
+    );
+    expect(directRes).toMatchObject({ terminalId: "tmux:%1", sessionRef: null });
+    expect(rig.startArgs).toEqual([["--model", "gemini-4-neon", "--effort", "high"]]);
+
+    // 2. Provider-level cold `on_demand` cache: draft probe + Turn-0 publish before session.ready + zero `readCatalog` spawns.
+    const fake = await makeStaticFakeBackend({
+      kind: "agy",
+      workDir,
+      argv: ["agy", "--model", "gemini-4-neon", "--effort", "high"],
+    });
+    const openSessions = new OpenSessions();
+    const provider = createSocketProvider(adapter, async () => fake.socketPath, {
+      ignoreDraftControlsProbe: true,
+      openSessions,
+      isAgentArchived: (id) => id === "paseo-old",
+      resetInPane: async (cfg, origin) => {
+        expect(origin.model).toBe("gemini-4-neon");
+        expect(origin.thinkingOption).toBe("high");
+        expect(cfg.model).toBe(NATIVE_DEFAULT_MODEL);
+        return {
+          agentName: "agy-1",
+          terminalId: "tmux:%1",
+          paneId: "tmux:%1",
+          tabId: "tmux:tab:@0",
+          workspaceId: "tmux:ws:$0",
+          createdWorkspace: false,
+          cwd: workDir,
+          sessionRef: null,
+        };
+      },
+    });
+    const connection = await provider.connect({
+      versions: [1],
+      capabilities: ["session.list", "session.persistence", "prompt.message"],
+    });
+    openConnections.push(connection);
+    const events: ProviderEvent[] = [];
+    connection.onEvent((e) => events.push(e));
+
+    await connection.send({
+      type: "session.open",
+      requestId: "probe-agy",
+      sessionId: "s-probe-agy",
+      config: {
+        ...BASE_CONFIG,
+        cwd: workDir,
+        model: NATIVE_DEFAULT_MODEL,
+        env: {},
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-old", model: "gemini-4-neon-high" },
+        },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "probe-agy")).toBe(true),
+    );
+    expect(readCatalogCalls).toBe(0);
+    const probeCfg = events.find(
+      (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+        e.type === "session.config" && e.sessionId === "s-probe-agy",
+    );
+    expect(probeCfg?.config.model).toBe("gemini-4-neon");
+    expect(probeCfg?.config.thinkingOption).toBe("high");
+    expect(probeCfg?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toBeUndefined();
+
+    await connection.send({
+      type: "session.open",
+      requestId: "open-agy-clear",
+      sessionId: "s-agy-clear",
+      config: {
+        ...BASE_CONFIG,
+        cwd: workDir,
+        model: NATIVE_DEFAULT_MODEL,
+        env: { PASEO_AGENT_ID: "paseo-new" },
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-old", model: "gemini-4-neon-high" },
+        },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-agy-clear")).toBe(true),
+    );
+    expect(readCatalogCalls).toBe(0);
+
+    const readyIdx = events.findIndex((e) => e.type === "session.ready" && e.requestId === "open-agy-clear");
+    const preReadyConfigs = events
+      .slice(0, readyIdx)
+      .filter(
+        (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+          e.type === "session.config" && e.sessionId === "s-agy-clear",
+      );
+    expect(preReadyConfigs).toHaveLength(1);
+    expect(preReadyConfigs[0]?.config).toMatchObject({
+      model: "gemini-4-neon",
+      thinkingOption: "high",
+      providerOptions: {
+        [MUX_ORIGIN_OPTION]: {
+          terminalId: "tmux:%1",
+          paneId: "tmux:%1",
+          agentId: "paseo-new",
+          model: "gemini-4-neon",
+          thinkingOption: "high",
+        },
+      },
+    });
+
+    // 3. Turn-1 transcript reporting a non-reasoning model clears thinkingOption without polluting ModelCache.
+    const liveSession = openSessions.byAgentId("paseo-new")[0]!;
+    liveSession.config.cache.update(SAMPLE_AGY_CATALOG);
+    const beforeTurn1 = events.length;
+    liveSession.config.onSnapshot(null, {
+      items: [{ id: "u1", type: "user_message", text: "hi" }],
+      timestamps: {},
+      turnState: "idle",
+      chainHead: "u1",
+      chainIds: ["u1"],
+      extendsPrevious: () => true,
+      model: "gemini-pro-orchestrator-neon",
+    });
+    const turn1Configs = events
+      .slice(beforeTurn1)
+      .filter(
+        (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+          e.type === "session.config" && e.sessionId === "s-agy-clear",
+      );
+    expect(turn1Configs).toHaveLength(1);
+    expect(turn1Configs[0]?.config.model).toBe("gemini-pro-orchestrator-neon");
+    expect(turn1Configs[0]?.config.thinkingOption).toBeUndefined();
+    expect(turn1Configs[0]?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toEqual({
+      terminalId: "tmux:%1",
+      paneId: "tmux:%1",
+      agentId: "paseo-new",
+      model: "gemini-pro-orchestrator-neon",
+    });
+    expect(
+      liveSession.config.cache.catalog().models.find((m) => m.id === "gemini-pro-orchestrator-neon")?.thinkingOptions,
+    ).toBeUndefined();
+  });
+
+  it("does NOT seed muxOrigin model when resetInPane returns null and falls back to launching a new pane (#438)", async () => {
+    const workDir = await makeTempDir();
+    const fake = await makeStaticFakeBackend({ terminalId: "tmux:%2", kind: "agy", workDir, argv: ["agy"] });
+    const adapter: HarnessAdapter = {
+      ...agyAdapter,
+      inspectInput: async ({ pid }) => ({ pid, instanceId: `inst-${pid}` }),
+    };
+    const provider = createSocketProvider(adapter, async () => fake.socketPath, {
+      isAgentArchived: () => true,
+      resetInPane: async () => null,
+      launch: async () => ({
+        agentName: "agy-1",
+        terminalId: "tmux:%2",
+        paneId: "tmux:%2",
+        tabId: "tmux:tab:@0",
+        workspaceId: "tmux:ws:$0",
+        createdWorkspace: false,
+        cwd: workDir,
+        sessionRef: null,
+      }),
+    });
+    const connection = await provider.connect({
+      versions: [1],
+      capabilities: ["session.list", "session.persistence", "prompt.message"],
+    });
+    openConnections.push(connection);
+    const events: ProviderEvent[] = [];
+    connection.onEvent((e) => events.push(e));
+
+    await connection.send({
+      type: "session.open",
+      requestId: "open-fallback",
+      sessionId: "s-fallback",
+      config: {
+        ...BASE_CONFIG,
+        cwd: workDir,
+        model: NATIVE_DEFAULT_MODEL,
+        env: { PASEO_AGENT_ID: "paseo-fb" },
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: {
+            terminalId: "tmux:%1",
+            paneId: "tmux:%1",
+            agentId: "paseo-old",
+            model: "gemini-4-neon",
+            thinkingOption: "high",
+          },
+        },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-fallback")).toBe(true),
+    );
+    const cfg = events.find(
+      (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+        e.type === "session.config" && e.sessionId === "s-fallback",
+    );
+    expect(cfg?.config.model).toBeUndefined();
+    expect(cfg?.config.thinkingOption).toBeUndefined();
+    expect(cfg?.config.providerOptions?.[MUX_ORIGIN_OPTION]).toEqual({
+      terminalId: "tmux:%2",
+      paneId: "tmux:%2",
+      agentId: "paseo-fb",
+    });
+  });
+
+  it("keeps Stage 1 in-process reset (zero SIGTERM) and Turn-0 publish on claude (configuredModel), codex, and degraded pi, while preserving explicit native-default on claude without configuredModel (#438)", async () => {
+    const workDir = await makeTempDir();
+    const cases: Array<{
+      name: string;
+      baseAdapter: HarnessAdapter;
+      catalog: HarnessConfig;
+      originModel: string;
+      originThinking: string;
+      argv: string[];
+      expectedStage1: boolean;
+      degradedPi?: boolean;
+    }> = [
+      {
+        name: "claude-configured",
+        baseAdapter: claudeAdapter,
+        catalog: buildClaudeCatalog({ configuredModel: "opus", configuredEffort: "high" }),
+        originModel: "claude-opus-4-6",
+        originThinking: "high",
+        argv: ["claude", "--model", "opus", "--effort", "high"],
+        expectedStage1: true,
+      },
+      {
+        name: "claude-default-selectable",
+        baseAdapter: claudeAdapter,
+        catalog: buildClaudeCatalog({}),
+        originModel: "claude-opus-4-6",
+        originThinking: "high",
+        argv: ["claude", "--model", "opus", "--effort", "high"],
+        expectedStage1: false,
+      },
+      {
+        name: "codex",
+        baseAdapter: codexAdapter,
+        catalog: {
+          model: "gpt-5.4",
+          thinkingLevel: "high",
+          models: [{ id: "gpt-5.4", label: "GPT-5.4", thinkingLevels: ["low", "medium", "high"], allowThinkingOff: false }],
+        },
+        originModel: "gpt-5.4",
+        originThinking: "high",
+        argv: ["codex", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high"],
+        expectedStage1: true,
+      },
+      {
+        name: "pi-degraded",
+        baseAdapter: realPiAdapter,
+        catalog: {
+          model: "anthropic/claude-sonnet-4-5",
+          thinkingLevel: "high",
+          models: [{ id: "anthropic/claude-sonnet-4-5", label: "Sonnet", thinkingLevels: ["low", "medium", "high"] }],
+        },
+        originModel: "anthropic/claude-sonnet-4-5",
+        originThinking: "high",
+        argv: ["pi", "--model", "anthropic/claude-sonnet-4-5", "--thinking", "high"],
+        expectedStage1: true,
+        degradedPi: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      let stage1Submits = 0;
+      const rig = makeResetRig({
+        kind: tc.baseAdapter.id,
+        workDir,
+        argv: tc.argv,
+        initialRef: { source: `tmux:${tc.baseAdapter.id}`, agent: tc.baseAdapter.id, kind: "id", value: `${tc.name}-old` },
+      });
+      const adapter: HarnessAdapter = {
+        ...tc.baseAdapter,
+        readCatalog: async () => tc.catalog,
+        resolveTranscript: async () => null,
+        sessionRefTiming: "lazy",
+        inspectInput: async ({ pid }) => ({ pid, instanceId: tc.degradedPi ? `backend:${pid}` : `inst-${pid}` }),
+        checkPromptInput: async () => null,
+        checkResetInput: async () => null,
+        submitPrompt: async () => {
+          stage1Submits += 1;
+          rig.setSessionRef({ source: `tmux:${tc.baseAdapter.id}`, agent: tc.baseAdapter.id, kind: "id", value: `${tc.name}-new` });
+          return { type: "accepted" };
+        },
+        submitInProcessReset: tc.baseAdapter.submitInProcessReset
+          ? async () => {
+              stage1Submits += 1;
+              rig.setSessionRef({ source: `tmux:${tc.baseAdapter.id}`, agent: tc.baseAdapter.id, kind: "id", value: `${tc.name}-new` });
+              return { type: "accepted" };
+            }
+          : undefined,
+        confirmInProcessReset: undefined,
+        inputReachable: tc.degradedPi ? async () => "degraded" : tc.baseAdapter.inputReachable,
+      };
+      const cache = new ModelCache({ canLaunch: true });
+      cache.update(tc.catalog);
+      const res = await resetAgentInPane(
+        { ...rig.deps, nativeDefaultSelectable: cache.hasNativeDefaultModel(), catalogModels: cache.models },
+        adapter,
+        { ...BASE_CONFIG, cwd: workDir, model: NATIVE_DEFAULT_MODEL, thinkingOption: tc.originThinking },
+        { terminalId: "tmux:%1", paneId: "tmux:%1", model: tc.originModel, thinkingOption: tc.originThinking },
+        new AbortController().signal,
+      );
+      expect(res, tc.name).not.toBeNull();
+      if (tc.expectedStage1) {
+        expect(stage1Submits, `${tc.name}: Stage 1`).toBe(1);
+        expect(rig.sigterms, `${tc.name}: zero SIGTERM`).toBe(0);
+        expect(rig.startArgs, `${tc.name}: zero Stage 2 restarts`).toEqual([]);
+      } else {
+        expect(stage1Submits, `${tc.name}: Stage 1 skipped`).toBe(0);
+        expect(rig.sigterms, `${tc.name}: Stage 2 SIGTERM`).toBe(1);
+        expect(rig.startArgs, `${tc.name}: stripped --model`).toEqual([["--effort", "high"]]);
+      }
+    }
+
+    // Verify Turn-0 publish + Turn-1 preserving thinkingOption when Claude transcript omits effort,
+    // and Turn-0 publish on degraded Pi (backend fallback skips readConfig).
+    for (const check of [
+      {
+        id: "claude",
+        adapter: {
+          ...claudeAdapter,
+          readCatalog: async () => buildClaudeCatalog({ configuredModel: "opus", configuredEffort: "high" }),
+          inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }),
+        } satisfies HarnessAdapter,
+        argv: ["claude", "--model", "opus"],
+        originModel: "opus",
+        originThinking: "high",
+        turn1Model: "claude-opus-4-6",
+      },
+      {
+        id: "pi",
+        adapter: {
+          ...realPiAdapter,
+          inputCompanionStatus: async () => ({ ok: true }),
+          readCatalog: async () => ({
+            model: "anthropic/claude-sonnet-4-5",
+            thinkingLevel: "high",
+            models: [{ id: "anthropic/claude-sonnet-4-5", label: "Sonnet", thinkingLevels: ["low", "medium", "high"] }],
+          }),
+          inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `backend:${pid}` }),
+        } satisfies HarnessAdapter,
+        argv: ["pi", "--model", "anthropic/claude-sonnet-4-5"],
+        originModel: "anthropic/claude-sonnet-4-5",
+        originThinking: "high",
+        turn1Model: null,
+      },
+    ]) {
+      const fake = await makeStaticFakeBackend({ kind: check.id, workDir, argv: check.argv });
+      const openSessions = new OpenSessions();
+      const provider = createSocketProvider(check.adapter, async () => fake.socketPath, {
+        ignoreDraftControlsProbe: true,
+        openSessions,
+        isAgentArchived: () => true,
+        resetInPane: async () => ({
+          agentName: `${check.id}-1`,
+          terminalId: "tmux:%1",
+          paneId: "tmux:%1",
+          tabId: "tmux:tab:@0",
+          workspaceId: "tmux:ws:$0",
+          createdWorkspace: false,
+          cwd: workDir,
+          sessionRef: null,
+        }),
+      });
+      const conn = await provider.connect({
+        versions: [1],
+        capabilities: ["session.list", "session.persistence", "prompt.message"],
+      });
+      openConnections.push(conn);
+      const events: ProviderEvent[] = [];
+      conn.onEvent((e) => events.push(e));
+
+      await conn.send({
+        type: "session.open",
+        requestId: `open-${check.id}`,
+        sessionId: `s-${check.id}`,
+        config: {
+          ...BASE_CONFIG,
+          cwd: workDir,
+          model: NATIVE_DEFAULT_MODEL,
+          env: { PASEO_AGENT_ID: `paseo-${check.id}-2` },
+          providerOptions: {
+            [MUX_ORIGIN_OPTION]: {
+              terminalId: "tmux:%1",
+              paneId: "tmux:%1",
+              agentId: `paseo-${check.id}-1`,
+              model: check.originModel,
+              thinkingOption: check.originThinking,
+            },
+          },
+        },
+        history: "skip",
+      });
+      await vi.waitFor(() =>
+        expect(events.some((e) => e.type === "session.ready" && e.requestId === `open-${check.id}`)).toBe(true),
+      );
+      expect(
+        events.find(
+          (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+            e.type === "session.config" && e.sessionId === `s-${check.id}`,
+        )?.config,
+      ).toMatchObject({ model: check.originModel, thinkingOption: check.originThinking });
+
+      if (check.turn1Model) {
+        const session = openSessions.byAgentId(`paseo-${check.id}-2`)[0]!;
+        const beforeSnap = events.length;
+        session.config.onSnapshot(null, {
+          items: [{ id: "u1", type: "user_message", text: "hi" }],
+          timestamps: {},
+          turnState: "idle",
+          chainHead: "u1",
+          chainIds: ["u1"],
+          extendsPrevious: () => true,
+          model: check.turn1Model,
+        });
+        expect(
+          events
+            .slice(beforeSnap)
+            .find(
+              (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+                e.type === "session.config" && e.sessionId === `s-${check.id}`,
+            )?.config,
+        ).toMatchObject({ model: check.turn1Model, thinkingOption: check.originThinking });
+      }
+    }
+  });
+
+  it("handleDraftControlsProbe emits normalized model/thinking for non-selectable native-default, missing, or unnormalized draft models and respects selectable native-default (#438)", async () => {
+    const workDir = await makeTempDir();
+    const fake = await FakeBackend.create();
+    fakeBackends.push(fake);
+
+    // 1. Claude WITHOUT configuredModel: `native-default` IS selectable -> must NOT override explicit `native-default`.
+    const defaultProvider = createSocketProvider(
+      { ...claudeAdapter, readCatalog: async () => buildClaudeCatalog({}) },
+      async () => fake.socketPath,
+      { ignoreDraftControlsProbe: true },
+    );
+    const defaultConn = await defaultProvider.connect({
+      versions: [1],
+      capabilities: ["session.list", "session.persistence", "prompt.message"],
+    });
+    openConnections.push(defaultConn);
+    const defaultEvents: ProviderEvent[] = [];
+    defaultConn.onEvent((e) => defaultEvents.push(e));
+    await defaultConn.send({
+      type: "session.open",
+      requestId: "probe-selectable",
+      sessionId: "s-probe-selectable",
+      config: {
+        ...BASE_CONFIG,
+        cwd: workDir,
+        model: NATIVE_DEFAULT_MODEL,
+        env: {},
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", agentId: "paseo-old", model: "claude-opus-4-6", thinkingOption: "high" },
+        },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(defaultEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-selectable")).toBe(true),
+    );
+    expect(defaultEvents.some((e) => e.type === "session.config" && e.sessionId === "s-probe-selectable")).toBe(false);
+
+    // 2. Agy with populated catalog: unnormalized draft model, missing model, and non-reasoning origin model.
+    const agyProvider = createSocketProvider(
+      { ...agyAdapter, readCatalog: async () => SAMPLE_AGY_CATALOG },
+      async () => fake.socketPath,
+      { ignoreDraftControlsProbe: true },
+    );
+    const agyConn = await agyProvider.connect({
+      versions: [1],
+      capabilities: ["session.list", "session.persistence", "prompt.message"],
+    });
+    openConnections.push(agyConn);
+    const agyEvents: ProviderEvent[] = [];
+    agyConn.onEvent((e) => agyEvents.push(e));
+    await agyConn.send({ type: "catalog", requestId: "cat-1" });
+    await vi.waitFor(() => expect(agyEvents.some((e) => e.type === "catalog" && e.requestId === "cat-1")).toBe(true));
+
+    await agyConn.send({
+      type: "session.open",
+      requestId: "probe-unnorm",
+      sessionId: "s-probe-unnorm",
+      config: {
+        ...BASE_CONFIG,
+        cwd: workDir,
+        model: "gemini-4-neon-high",
+        env: {},
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", agentId: "paseo-old", model: "gemini-4-neon", thinkingOption: "medium" },
+        },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(agyEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-unnorm")).toBe(true),
+    );
+    expect(
+      agyEvents.find(
+        (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+          e.type === "session.config" && e.sessionId === "s-probe-unnorm",
+      )?.config,
+    ).toMatchObject({ model: "gemini-4-neon", thinkingOption: "high" });
+
+    await agyConn.send({
+      type: "session.open",
+      requestId: "probe-non-reasoning",
+      sessionId: "s-probe-non-reasoning",
+      config: {
+        ...BASE_CONFIG,
+        cwd: workDir,
+        env: {},
+        providerOptions: {
+          [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", agentId: "paseo-old", model: "gemini-pro-orchestrator-neon", thinkingOption: "high" },
+        },
+      },
+      history: "skip",
+    });
+    await vi.waitFor(() =>
+      expect(agyEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-non-reasoning")).toBe(true),
+    );
+    const nonReasoningCfg = agyEvents.find(
+      (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+        e.type === "session.config" && e.sessionId === "s-probe-non-reasoning",
+    )?.config;
+    expect(nonReasoningCfg?.model).toBe("gemini-pro-orchestrator-neon");
+    expect(nonReasoningCfg?.thinkingOption).toBeUndefined();
+    expect(nonReasoningCfg?.providerOptions?.[MUX_ORIGIN_OPTION]).toBeUndefined();
   });
 });
