@@ -826,6 +826,8 @@ describe("docs/TROUBLESHOOTING.md copy alignment", () => {
       "Reconnect",
       "Sync status",
       "Close panel",
+      "Queued (…)",
+      "Settings → Send behavior",
       "Allow once",
       "Trust folder",
       "Deny",
