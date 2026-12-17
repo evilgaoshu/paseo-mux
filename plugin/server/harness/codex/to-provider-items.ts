@@ -1,7 +1,12 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
-import { turnBoundary, type MappedCodexTimeline } from "./timeline-fold.js";
+import {
+  cancelPendingCodexTools,
+  turnBoundary,
+  type MappedCodexTimeline,
+  type PendingCodexToolCall,
+} from "./timeline-fold.js";
 import { genericInput, mapCodexToolDetail, parseJsonObject } from "./tool-detail.js";
 import { bounded, extractCodexErrorMessage, nonEmptyString, record } from "./values.js";
 
@@ -50,7 +55,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
   // Pass 2: emit timeline items and pair tool calls with outputs by `call_id`.
   const items: ProviderTimelineItem[] = [];
   const timestamps: Record<string, string> = {};
-  const pendingTools = new Map<string, { position: number; name: string; input: unknown }[]>();
+  const pendingTools = new Map<string, PendingCodexToolCall[]>();
   const emittedTurnErrors = new Set<string>();
 
   const hasNearbyResponse = (map: Map<number, Set<string>>, turn: number, text: string): boolean => {
@@ -189,20 +194,28 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           const { detail } = mapCodexToolDetail("shell", action);
           const statusRaw = nonEmptyString(payload.status);
           const status = statusRaw === "completed" ? "completed" : statusRaw === "failed" ? "failed" : "running";
+          const stack = status !== "running" ? pendingTools.get(callId) : undefined;
+          const existingCall = stack?.pop();
+          if (stack && !stack.length) pendingTools.delete(callId);
           if (status === "running") {
-            const stack = pendingTools.get(callId) ?? [];
-            stack.push({ position: items.length, name: "shell", input: action });
-            pendingTools.set(callId, stack);
+            const pendingStack = pendingTools.get(callId) ?? [];
+            pendingStack.push({ position: items.length, name: "shell", input: action });
+            pendingTools.set(callId, pendingStack);
           }
+          const resolvedId = existingCall ? items[existingCall.position]!.id : itemId;
           const baseShell = {
             type: "tool_call" as const,
-            id: itemId,
-            callId: itemId,
+            id: resolvedId,
+            callId: resolvedId,
             name: "shell",
             detail,
           };
-          if (status === "failed") emit({ ...baseShell, status: "failed", error: "Command failed." });
-          else emit({ ...baseShell, status, error: null });
+          const row: ToolItem =
+            status === "failed"
+              ? { ...baseShell, status: "failed", error: "Command failed." }
+              : { ...baseShell, status, error: null };
+          if (existingCall) items[existingCall.position] = row;
+          else emit(row);
           break;
         }
         case "web_search_call": {
@@ -250,15 +263,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           break;
         }
         case "turn_aborted": {
-          for (const stack of pendingTools.values()) {
-            for (const call of stack) {
-              const existing = items[call.position];
-              if (existing && existing.type === "tool_call" && existing.status === "running") {
-                items[call.position] = { ...existing, status: "canceled", error: null };
-              }
-            }
-          }
-          pendingTools.clear();
+          cancelPendingCodexTools(items, pendingTools);
           emittedTurnErrors.clear();
           break;
         }
@@ -272,6 +277,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
             emittedTurnErrors.add(message.trim());
             emit({ type: "error", id: makeId("error"), message });
           }
+          cancelPendingCodexTools(items, pendingTools);
           break;
         }
         case "task_complete": {
@@ -279,6 +285,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           if (message && !emittedTurnErrors.has(message.trim())) {
             emit({ type: "error", id: makeId("error"), message });
           }
+          cancelPendingCodexTools(items, pendingTools);
           emittedTurnErrors.clear();
           break;
         }
