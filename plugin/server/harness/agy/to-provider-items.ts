@@ -3,6 +3,9 @@ import {
   asCount,
   asNonEmptyString,
   asRecord,
+  formatAgyStepId,
+  isAgyCanceledStatus,
+  nextAgyStepOccurrence,
   PendingAgyToolQueue,
   type AgyEntry,
   type AgyToolCall,
@@ -177,6 +180,7 @@ export interface AgyTimelineState {
   timestamps: Record<string, string>;
   readonly pendingQueue: PendingAgyToolQueue<PendingAgyTool>;
   readonly backgroundTasks: Map<string, PendingAgyTool>;
+  readonly stepOccurrences: Map<number, number>;
 }
 
 export function createAgyTimelineState(namespace: string): AgyTimelineState {
@@ -186,16 +190,47 @@ export function createAgyTimelineState(namespace: string): AgyTimelineState {
     timestamps: {},
     pendingQueue: new PendingAgyToolQueue<PendingAgyTool>(),
     backgroundTasks: new Map<string, PendingAgyTool>(),
+    stepOccurrences: new Map(),
   };
 }
 
 export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEntry[]): void {
   const { namespace, items, timestamps, pendingQueue, backgroundTasks } = state;
   for (const entry of entries) {
+    if (entry.type === "BACKGROUND_TASK_RESULT") {
+      const tracked = backgroundTasks.get(entry.taskId);
+      if (!tracked) continue;
+      backgroundTasks.delete(entry.taskId);
+      const metadata = mapAgyToolMetadata(tracked.call);
+      const base = {
+        type: "tool_call" as const,
+        id: tracked.itemId,
+        callId: tracked.itemId,
+        name: bounded(tracked.call.name, 256) ?? "tool",
+        detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output),
+        ...(metadata ? { metadata } : {}),
+      };
+      const updated: ToolItem =
+        entry.outcome === "failed"
+          ? {
+              ...base,
+              status: "failed",
+              error: bounded(entry.error ?? entry.output, ERROR_LIMIT) ?? "Tool failed.",
+            }
+          : entry.outcome === "canceled"
+            ? { ...base, status: "canceled", error: null }
+            : { ...base, status: "completed", error: null };
+      items[tracked.position] = updated;
+      continue;
+    }
+
+    const occurrence = nextAgyStepOccurrence(state.stepOccurrences, entry.stepIndex);
+    const stepId = formatAgyStepId(entry.stepIndex, occurrence);
+    const idSuffix = occurrence === 0 ? "" : `#${occurrence}`;
     const id = (kind: string, index?: number) =>
       index === undefined
-        ? `${namespace}:${JSON.stringify([entry.stepIndex, kind])}`
-        : `${namespace}:${JSON.stringify([entry.stepIndex, kind, index])}`;
+        ? `${namespace}:${JSON.stringify([entry.stepIndex, kind])}${idSuffix}`
+        : `${namespace}:${JSON.stringify([entry.stepIndex, kind, index])}${idSuffix}`;
 
     const emit = (item: ProviderTimelineItem) => {
       if (entry.createdAt) timestamps[item.id] = entry.createdAt;
@@ -204,6 +239,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
 
     switch (entry.type) {
       case "USER_INPUT": {
+        pendingQueue.clear();
         const cleaned = cleanAgyUserContent(entry.content);
         const mediaFallback =
           !cleaned && entry.media?.length
@@ -216,7 +252,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
           emit({
             type: "user_message",
             id: id("user"),
-            messageId: String(entry.stepIndex),
+            messageId: stepId,
             text,
           });
         }
@@ -233,26 +269,34 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
             emit({
               type: "assistant_message",
               id: id("text"),
-              messageId: String(entry.stepIndex),
+              messageId: stepId,
               text,
             });
           }
         }
+        const plannerCanceled = isAgyCanceledStatus(entry.status);
+        const plannerFailed = !plannerCanceled && (entry.status === "ERROR" || Boolean(entry.error));
+        const plannerErrorText = plannerFailed ? (bounded(entry.error, ERROR_LIMIT) ?? "Tool failed.") : null;
         entry.toolCalls.forEach((call, idx) => {
           const itemId = id("tool", idx);
           const position = items.length;
           const metadata = mapAgyToolMetadata(call);
-          pendingQueue.push({ position, itemId, call }, call.id);
-          emit({
-            type: "tool_call",
+          const base = {
+            type: "tool_call" as const,
             id: itemId,
             callId: itemId,
             name: bounded(call.name, 256) ?? "tool",
             detail: mapAgyToolDetail(call.name, call.args),
             ...(metadata ? { metadata } : {}),
-            status: "running",
-            error: null,
-          });
+          };
+          if (plannerCanceled) {
+            emit({ ...base, status: "canceled", error: null });
+          } else if (plannerFailed) {
+            emit({ ...base, status: "failed", error: plannerErrorText });
+          } else {
+            pendingQueue.push({ position, itemId, call }, call.id);
+            emit({ ...base, status: "running", error: null });
+          }
         });
         if (entry.error) {
           const message = bounded(entry.error, ERROR_LIMIT);
@@ -262,8 +306,9 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
       }
       case "GENERIC": {
         const pending = pendingQueue.take(entry.toolCallId);
-        const isFailed = entry.status === "ERROR" || Boolean(entry.error);
-        const isRunning = !isFailed && entry.status === "RUNNING";
+        const isCanceled = isAgyCanceledStatus(entry.status);
+        const isFailed = !isCanceled && (entry.status === "ERROR" || entry.status === "INVALID" || Boolean(entry.error));
+        const isRunning = !isCanceled && !isFailed && entry.status === "RUNNING";
         const errorText = isFailed ? (bounded(entry.error ?? entry.content, ERROR_LIMIT) ?? "Tool failed.") : null;
 
         if (pending) {
@@ -276,11 +321,13 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
             detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content),
             ...(metadata ? { metadata } : {}),
           };
-          const updated: ToolItem = isFailed
-            ? { ...base, status: "failed", error: errorText }
-            : isRunning
-              ? { ...base, status: "running", error: null }
-              : { ...base, status: "completed", error: null };
+          const updated: ToolItem = isCanceled
+            ? { ...base, status: "canceled", error: null }
+            : isFailed
+              ? { ...base, status: "failed", error: errorText }
+              : isRunning
+                ? { ...base, status: "running", error: null }
+                : { ...base, status: "completed", error: null };
           items[pending.position] = updated;
           if (isRunning) {
             const taskId = extractBackgroundTaskId(entry.content);
@@ -297,11 +344,13 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
             name: "tool",
             detail: { type: "unknown" as const, input: null, output: bounded(entry.content, OUTPUT_LIMIT) ?? null },
           };
-          const item: ToolItem = isFailed
-            ? { ...base, status: "failed", error: errorText }
-            : isRunning
-              ? { ...base, status: "running", error: null }
-              : { ...base, status: "completed", error: null };
+          const item: ToolItem = isCanceled
+            ? { ...base, status: "canceled", error: null }
+            : isFailed
+              ? { ...base, status: "failed", error: errorText }
+              : isRunning
+                ? { ...base, status: "running", error: null }
+                : { ...base, status: "completed", error: null };
           emit(item);
           if (isRunning) {
             const taskId = extractBackgroundTaskId(entry.content);
@@ -310,33 +359,8 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         }
         break;
       }
-      case "BACKGROUND_TASK_RESULT": {
-        const tracked = backgroundTasks.get(entry.taskId);
-        if (!tracked) break;
-        backgroundTasks.delete(entry.taskId);
-        const metadata = mapAgyToolMetadata(tracked.call);
-        const base = {
-          type: "tool_call" as const,
-          id: tracked.itemId,
-          callId: tracked.itemId,
-          name: bounded(tracked.call.name, 256) ?? "tool",
-          detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output),
-          ...(metadata ? { metadata } : {}),
-        };
-        const updated: ToolItem =
-          entry.outcome === "failed"
-            ? {
-                ...base,
-                status: "failed",
-                error: bounded(entry.error ?? entry.output, ERROR_LIMIT) ?? "Tool failed.",
-              }
-            : entry.outcome === "canceled"
-              ? { ...base, status: "canceled", error: null }
-              : { ...base, status: "completed", error: null };
-        items[tracked.position] = updated;
-        break;
-      }
       case "ERROR_MESSAGE": {
+        pendingQueue.clear();
         const message = bounded(entry.error, ERROR_LIMIT);
         if (message) emit({ type: "error", id: id("error"), message });
         break;
