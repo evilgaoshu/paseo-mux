@@ -255,3 +255,200 @@ export function observePiBranch(branch: readonly PiEntry[]) {
     : undefined;
   return { model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };
 }
+
+/**
+ * Pi entry types that carry only session metadata / extension state and never represent
+ * model progress, tool execution, or LLM-context conversation content.
+ */
+const PI_TRAILING_METADATA_TYPES = new Set([
+  "model_change",
+  "thinking_level_change",
+  "session_info",
+  "label",
+  "custom",
+]);
+
+/**
+ * Metadata describing an unanswered trailing user prompt at the end of a Pi branch
+ * (e.g. after an early Stop before Pi wrote any assistant reply or turn-end record).
+ */
+export interface TrailingUnansweredPiUser {
+  readonly prefixLength: number;
+  readonly userId: string;
+  readonly userLineIndex: number;
+  readonly parentId: string | null;
+  readonly droppedIds: ReadonlySet<string>;
+}
+
+/**
+ * Identify a trailing unanswered user prompt at the end of `branch`.
+ * Returns `null` unless `turnState === "working"` and the tail of `branch` consists strictly of
+ * one `message` (`role: "user"`) entry followed optionally by metadata-only entries descending
+ * from that prompt, with zero assistant, toolResult, bashExecution, compaction, branch_summary,
+ * custom_message, usage, or context_edit records after it.
+ */
+export function findTrailingUnansweredPiUser(
+  branch: readonly PiEntry[],
+  turnState: "idle" | "working" | "unknown",
+): TrailingUnansweredPiUser | null {
+  if (turnState !== "working" || branch.length === 0) return null;
+
+  let userIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (PI_TRAILING_METADATA_TYPES.has(entry.type)) continue;
+    if (entry.type === "message" && record(entry.message)?.role === "user") {
+      userIdx = i;
+      break;
+    }
+    return null;
+  }
+  if (userIdx < 0) return null;
+
+  const userEntry = branch[userIdx]!;
+  const droppedIds = new Set<string>([userEntry.id]);
+  for (let i = userIdx + 1; i < branch.length; i++) {
+    const child = branch[i]!;
+    if (!child.parentId || !droppedIds.has(child.parentId)) return null;
+    droppedIds.add(child.id);
+  }
+
+  return {
+    prefixLength: userIdx,
+    userId: userEntry.id,
+    userLineIndex: userEntry.lineIndex,
+    parentId: userEntry.parentId,
+    droppedIds,
+  };
+}
+
+function hasNonMetadataDescendant(
+  roots: ReadonlySet<string>,
+  entries: readonly PiEntry[],
+  limit: number,
+  visibleIds: ReadonlySet<string>,
+  byId: ReadonlyMap<string, PiEntry>,
+): boolean {
+  const descendsFromRoot = new Map<string, boolean>();
+  for (const id of roots) descendsFromRoot.set(id, true);
+
+  const isDescendant = (entry: PiEntry): boolean => {
+    const cached = descendsFromRoot.get(entry.id);
+    if (cached !== undefined) return cached;
+    const trail: string[] = [entry.id];
+    const seen = new Set<string>([entry.id]);
+    let parentId = entry.parentId;
+    let result = false;
+    while (parentId !== null) {
+      const hit = descendsFromRoot.get(parentId);
+      if (hit !== undefined) {
+        result = hit;
+        break;
+      }
+      if (seen.has(parentId) || !visibleIds.has(parentId)) {
+        result = false;
+        break;
+      }
+      seen.add(parentId);
+      trail.push(parentId);
+      parentId = byId.get(parentId)?.parentId ?? null;
+    }
+    for (const id of trail) descendsFromRoot.set(id, result);
+    return result;
+  };
+
+  for (let i = 0; i < limit; i++) {
+    const entry = entries[i]!;
+    if (roots.has(entry.id)) continue;
+    if (!isDescendant(entry)) continue;
+    if (!PI_TRAILING_METADATA_TYPES.has(entry.type)) return true;
+  }
+  return false;
+}
+
+/**
+ * Narrow continuation check for early-stopped Pi prompts: returns `true` ONLY when the sole
+ * divergence from `earlier` is either:
+ * 1. replacing its trailing unanswered user prompt (and any metadata-only children) with a newer
+ *    user prompt (`lineIndex > userLineIndex`) sharing the exact same `parentId`, OR
+ * 2. rewinding the live leaf strictly to that unanswered user prompt's `parentId` when no sibling
+ *    branch with conversational progress already exists under `parentId`.
+ *
+ * In both cases, all prefix digests must match, all dropped entries must still exist on disk with
+ * identical line digests (append-only; never accepts truncation or in-place rewrite), and the
+ * dropped user prompt must have zero non-metadata descendants anywhere in `current.entries`.
+ */
+export function isPiUnansweredTailRecovery(
+  earlier: {
+    readonly entryDigests: readonly string[];
+    readonly trailingUnanswered: TrailingUnansweredPiUser | null;
+    readonly droppedDigests: ReadonlyMap<string, string>;
+  },
+  current: {
+    readonly entryDigests: readonly string[];
+    readonly branch: readonly PiEntry[];
+    readonly entries: readonly PiEntry[];
+    readonly entriesLength: number;
+    readonly byId: ReadonlyMap<string, PiEntry>;
+    readonly lineDigests: ReadonlyMap<number, string>;
+  },
+): boolean {
+  const tu = earlier.trailingUnanswered;
+  if (!tu) return false;
+  if (current.branch.length < tu.prefixLength || current.entryDigests.length < tu.prefixLength) return false;
+  for (let i = 0; i < tu.prefixLength; i++) {
+    if (current.entryDigests[i] !== earlier.entryDigests[i]) return false;
+  }
+
+  // Dropped entries must still exist on disk with identical digests (append-only; never rewrite/truncation).
+  if (earlier.droppedDigests.size !== tu.droppedIds.size) return false;
+  for (const [droppedId, expectedDigest] of earlier.droppedDigests) {
+    const existing = current.byId.get(droppedId);
+    if (!existing) return false;
+    if (current.lineDigests.get(existing.lineIndex) !== expectedDigest) return false;
+  }
+
+  const limit = Math.min(current.entriesLength, current.entries.length);
+  const visibleIds = new Set<string>();
+  for (let i = 0; i < limit; i++) visibleIds.add(current.entries[i]!.id);
+
+  if (hasNonMetadataDescendant(tu.droppedIds, current.entries, limit, visibleIds, current.byId)) {
+    return false;
+  }
+
+  if (current.branch.length > tu.prefixLength) {
+    let idx = tu.prefixLength;
+    let expectedParentId = tu.parentId;
+    while (idx < current.branch.length && PI_TRAILING_METADATA_TYPES.has(current.branch[idx]!.type)) {
+      const meta = current.branch[idx]!;
+      if (meta.parentId !== expectedParentId || meta.lineIndex <= tu.userLineIndex) return false;
+      expectedParentId = meta.id;
+      idx++;
+    }
+    const replacement = current.branch[idx];
+    if (!replacement || replacement.id === tu.userId) return false;
+    if (replacement.type !== "message" || record(replacement.message)?.role !== "user") return false;
+    if (replacement.parentId !== expectedParentId) return false;
+    if (replacement.lineIndex <= tu.userLineIndex) return false;
+    return true;
+  }
+
+  // Exact leaf rewind to `tu.parentId`: refuse if `tu.parentId` already has another sibling branch
+  // with non-metadata progress (including branches starting with a metadata node such as
+  // `parentId -> model_change -> old_u -> old_a`), so `/tree` navigation on a forked parent freezes.
+  const siblingRoots = new Set<string>();
+  for (let i = 0; i < limit; i++) {
+    const entry = current.entries[i]!;
+    if (tu.droppedIds.has(entry.id) || entry.parentId !== tu.parentId) continue;
+    if (PI_TRAILING_METADATA_TYPES.has(entry.type)) {
+      siblingRoots.add(entry.id);
+      continue;
+    }
+    if (entry.type !== "message" || record(entry.message)?.role !== "user") return false;
+    siblingRoots.add(entry.id);
+  }
+  if (siblingRoots.size > 0 && hasNonMetadataDescendant(siblingRoots, current.entries, limit, visibleIds, current.byId)) {
+    return false;
+  }
+  return true;
+}

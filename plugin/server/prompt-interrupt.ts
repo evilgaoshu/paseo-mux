@@ -274,8 +274,18 @@ export class PromptInterruptController {
               description: result.message,
             } });
           }
-          // An uncertain Stop may have landed. "idle" ran nothing, so the turn's own end is not relabelled.
-          if (result.type !== "rejected" && result.type !== "idle") state.tracker.interruptRequested();
+          if (result.type === "stopped") {
+            state.workingSeen = true;
+          }
+          // An uncertain Stop may have landed. In status mode "idle" ran nothing, so the turn's own end is not
+          // relabelled; in transcript mode a natural end still wins in observeNativeTurnEnd, while arming the
+          // interrupt lets early-abort / unanswered-tail settlement clear a turn whose idle arrived with no end row.
+          if (result.type !== "rejected" && (result.type !== "idle" || state.tracker.evidenceMode === "transcript")) {
+            state.tracker.interruptRequested();
+          }
+          if (result.type === "stopped" || result.type === "idle") {
+            void session.live.reconcile();
+          }
           return;
         }
       }

@@ -21,6 +21,8 @@ import {
 import { createPiTimelineState, foldPiTimeline, type PiTimelineState } from "./to-provider-items.js";
 import {
   activePiBranchFromMap,
+  findTrailingUnansweredPiUser,
+  isPiUnansweredTailRecovery,
   MAX_PI_ENTRIES,
   observePiBranch,
   parsePiEntryLine,
@@ -29,6 +31,7 @@ import {
   type PiEntry,
   type PiSessionHeader,
   type PiUsageEstimate,
+  type TrailingUnansweredPiUser,
 } from "./transcript.js";
 
 const log = createLogger("transcript");
@@ -52,6 +55,8 @@ interface SnapshotRevision {
   identity: string;
   sessionId: string;
   entryDigests: readonly string[];
+  trailingUnanswered: TrailingUnansweredPiUser | null;
+  droppedDigests: ReadonlyMap<string, string>;
 }
 const revisions = new WeakMap<TranscriptSnapshot, SnapshotRevision>();
 
@@ -546,27 +551,43 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
       const items = [...timelineState.items];
       const timestamps = { ...timelineState.timestamps };
       const chainIds = branch.map((entry) => entry.id);
-      const revision: SnapshotRevision = {
-        identity,
-        sessionId: activeState.header.id,
-        entryDigests: branch.map((entry) => activeState.lineDigests.get(entry.lineIndex)!),
-      };
+      const entryDigests = branch.map((entry) => activeState.lineDigests.get(entry.lineIndex)!);
       const title = activeState.title;
       const earlier = cached && cached.fileRevision === fileRevision && cached.leaf === leaf
         ? revisions.get(cached.snapshot)
         : undefined;
       if (
         earlier &&
-        earlier.identity === revision.identity &&
-        earlier.sessionId === revision.sessionId &&
+        earlier.identity === identity &&
+        earlier.sessionId === activeState.header.id &&
         cached!.snapshot.title === title &&
-        earlier.entryDigests.length === revision.entryDigests.length &&
-        earlier.entryDigests.every((digest, index) => revision.entryDigests[index] === digest)
+        earlier.entryDigests.length === entryDigests.length &&
+        earlier.entryDigests.every((digest, index) => entryDigests[index] === digest)
       ) {
         cached = { fileRevision, leaf, snapshot: cached!.snapshot, racy: isRacy(updatedAt) };
         return cached.snapshot;
       }
       const observed = observePiBranch(branch);
+      const trailingUnanswered = findTrailingUnansweredPiUser(branch, observed.turnState);
+      const droppedDigests = new Map<string, string>();
+      if (trailingUnanswered) {
+        for (const droppedId of trailingUnanswered.droppedIds) {
+          const entry = activeState.byId.get(droppedId);
+          const digest = entry ? activeState.lineDigests.get(entry.lineIndex) : undefined;
+          if (digest !== undefined) droppedDigests.set(droppedId, digest);
+        }
+      }
+      const revision: SnapshotRevision = {
+        identity,
+        sessionId: activeState.header.id,
+        entryDigests,
+        trailingUnanswered,
+        droppedDigests,
+      };
+      const entriesSnapshot = activeState.entries;
+      const entriesLength = entriesSnapshot.length;
+      const byIdSnapshot = activeState.byId;
+      const lineDigestsSnapshot = activeState.lineDigests;
       const result: PiTranscriptSnapshot = {
         items,
         timestamps,
@@ -583,9 +604,21 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
         piUsage: observed.usage,
         extendsPrevious(previous) {
           if (previous.chainIds.length === 0) return true;
-          const earlier = revisions.get(previous);
-          return earlier?.identity === revision.identity && earlier.sessionId === revision.sessionId &&
-            earlier.entryDigests.every((digest, index) => revision.entryDigests[index] === digest);
+          const prev = revisions.get(previous);
+          if (!prev || prev.identity !== revision.identity || prev.sessionId !== revision.sessionId) {
+            return false;
+          }
+          if (prev.entryDigests.every((digest, index) => revision.entryDigests[index] === digest)) {
+            return true;
+          }
+          return isPiUnansweredTailRecovery(prev, {
+            entryDigests: revision.entryDigests,
+            branch,
+            entries: entriesSnapshot,
+            entriesLength,
+            byId: byIdSnapshot,
+            lineDigests: lineDigestsSnapshot,
+          });
         },
       };
       revisions.set(result, revision);
