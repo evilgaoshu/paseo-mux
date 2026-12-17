@@ -351,13 +351,8 @@ export async function closeTerminalOverlayOnStop(
   if (outcome.kind === "send_uncertain") {
     throw outcome.error;
   }
-  if (outcome.observed !== null) {
-    applyTerminalOverlayState(session, outcome.observed);
-  } else if (session.state.terminalOverlay === "unknown") {
-    applyTerminalOverlayState(session, "closed");
-  } else {
-    applyTerminalOverlayState(session, "unknown");
-  }
+  // Unreadable screen (or adapter without overlay inspection): stay "unknown", never "closed".
+  applyTerminalOverlayState(session, outcome.observed ?? "unknown");
 }
 
 /**
