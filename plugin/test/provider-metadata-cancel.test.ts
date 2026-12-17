@@ -191,8 +191,10 @@ describe("provider metadata (docsUrl, installation, getCatalogCacheKey)", () => 
 
   it("installation.inspect defaults to probeCliVersions with force: true and aborts cleanly mid-flight", async () => {
     let runCount = 0;
+    const seenTargetIds: string[] = [];
     let agentVersion: string | null = "claude 1.0.42";
     setDefaultCliVersionRunner(async (target) => {
+      seenTargetIds.push(target.id);
       if (target.id === "claude") {
         runCount++;
         return agentVersion;
@@ -212,6 +214,8 @@ describe("provider metadata (docsUrl, installation, getCatalogCacheKey)", () => 
       version: "claude 1.0.43",
     });
     expect(runCount).toBe(2);
+    // Must probe only the adapter's agent CLI — never paseo / herdrCore / rex / tmux backends (#393).
+    expect(seenTargetIds).toEqual(["claude", "claude"]);
 
     agentVersion = null;
     expect(await provider.installation!.inspect!({ signal: new AbortController().signal })).toEqual({

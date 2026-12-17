@@ -420,16 +420,20 @@ describe("mux.hooks RPC & shared hooks installer core", () => {
     expect(Object.keys(unkSettings.hooks)).toEqual(["SessionStart"]);
     expect(unkInst.agents.find((a) => a.id === "claude")?.skippedEvents).toHaveLength(7);
 
-    // 3. Default async probeCliVersions path (no deps.cliVersions override) uses async runner, never blocks
+    // 3. Default async probeCliVersions path (no deps.cliVersions override) uses async runner, never blocks,
+    // and probes ONLY adapter-declared agents (never paseo / herdr-core / rex / tmux backends, #393).
     const probeHome = join(dir, "probe-home");
     await createAllProfileDirs(probeHome);
+    const seenProbeIds: string[] = [];
     setDefaultCliVersionRunner(async (target) => {
+      seenProbeIds.push(target.id);
       if (target.id === "claude") return "2.1.335 (Claude Code)";
       if (target.id === "agy") return "1.5.25";
       return null;
     });
     const callProbed = createHooksRpcCaller({ home: probeHome, useDefaultProbe: true });
     const probedStatus = await callProbed({ action: "status" });
+    expect(seenProbeIds).toEqual(["agy", "claude", "codex", "pi"]);
     expect(probedStatus.agents.find((a) => a.id === "claude")?.cliVersion).toBe("2.1.335");
     expect(probedStatus.agents.find((a) => a.id === "claude")?.skippedEvents).toEqual([]);
     expect(probedStatus.agents.find((a) => a.id === "agy")?.cliVersion).toBe("1.5.25");
