@@ -1,9 +1,7 @@
-import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCompositeBackend } from "../server/backend/composite.js";
@@ -18,7 +16,6 @@ import {
   RECONCILE_FALLBACK_INTERVAL_MS,
 } from "../server/live-session.js";
 import { createRexClient } from "../server/rex/client.js";
-import type { RexChildProcess } from "../server/rex/observer.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -63,17 +60,6 @@ function controlledUpstream() {
       return closed;
     },
   };
-}
-
-class FakeRexChild extends EventEmitter implements RexChildProcess {
-  readonly stdout = new PassThrough();
-  killed = false;
-
-  kill(): boolean {
-    this.killed = true;
-    this.stdout.end();
-    return true;
-  }
 }
 
 const sessionConfig: ProviderSessionConfig = {
@@ -271,143 +257,63 @@ describe("SharedObserverHub (#18-5)", () => {
     ).toBe(false);
   });
 
-  it("RexClient shares 1 rex events process per host across N sessions, filters per pane, and kills child when last session closes", async () => {
-    const statusByBlock: Record<string, string> = {
-      "block:b-1": "idle",
-      "block:b-2": "idle",
-      "block:r-1": "idle",
-    };
-    const spawned: Array<{ args: string[]; child: FakeRexChild }> = [];
-
+  it("RexClient shares 1 polling loop across N sessions, filters per pane, and stops polling when last session closes", async () => {
+    const statusByBlock: Record<string, string> = { "block:b-1": "idle", "block:b-2": "idle" };
+    let lsCalls = 0;
     const client = createRexClient({
       includeRemoteHosts: false,
-      debounceMs: 0,
+      observerPollMs: 20,
       execRex: async (args) => {
-        const hostIdx = args.indexOf("-S");
-        const host = hostIdx >= 0 ? args[hostIdx + 1] : null;
-        const rest = args.filter((arg, i) => arg !== "--autostart=false" && i !== hostIdx && i !== hostIdx + 1);
+        const rest = args.filter((arg) => arg !== "--autostart=false");
         if (rest[0] === "ls") {
-          const sid = host ? "session:sr-1" : "session:s-1";
-          return { stdout: JSON.stringify({ sessions: [{ session_id: sid, label: host ? "remote" : "local" }] }), stderr: "" };
+          lsCalls += 1;
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "local" }] }), stderr: "" };
         }
         if (rest[0] === "window") {
-          const blocks = host
-            ? [{ block_id: "block:r-1", label: "claude", creator_name: "com.superlogical.terminal" }]
-            : [
-                { block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" },
-                { block_id: "block:b-2", label: "claude", creator_name: "com.superlogical.terminal" },
-              ];
+          const blocks = ["block:b-1", "block:b-2"].map((id) => ({ block_id: id, label: "claude", creator_name: "com.superlogical.terminal" }));
           return {
-            stdout: JSON.stringify({
-              windows: [
-                {
-                  window_id: host ? "window:wr-1" : "window:w-1",
-                  label: "W",
-                  focused_block_id: blocks[0]!.block_id,
-                  layers: [{ blocks }],
-                },
-              ],
-            }),
+            stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "W", focused_block_id: "block:b-1", layers: [{ blocks }] }] }),
             stderr: "",
           };
         }
         if (rest[0] === "block" && rest[1] === "call") {
           const bIdx = rest.indexOf("-b");
-          const blockId = bIdx >= 0 ? rest[bIdx + 1] ?? "" : "";
-          const method = bIdx >= 0 ? rest[bIdx + 2] ?? "" : "";
+          const blockId = rest[bIdx + 1] ?? "";
+          const method = rest[bIdx + 2] ?? "";
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [{ app: "claude", state: statusByBlock[blockId] ?? "idle" }] }), stderr: "" };
           }
           if (method === "process") {
-            return {
-              stdout: JSON.stringify({
-                child: { pid: 1000 },
-                foreground: { pid: 1001, name: "claude", argv0: "claude", cwd: "/repo" },
-              }),
-              stderr: "",
-            };
+            return { stdout: JSON.stringify({ child: { pid: 1000 }, foreground: { pid: 1001, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
           }
-          if (method === "program_resume_records") {
-            return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
+          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           return { stdout: JSON.stringify({ pwd: "/repo", title: "claude" }), stderr: "" };
         }
         return { stdout: "[]", stderr: "" };
       },
-      spawnRex: (args) => {
-        const child = new FakeRexChild();
-        spawned.push({ args: [...args], child });
-        return child;
-      },
     });
     cleanups.push(() => client.dispose());
 
-    // Open 2 subscribers on local host -> only 1 local `rex events` process spawned.
-    const localSub1 = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:block:b-1" }]);
-    const localIter1 = localSub1[Symbol.asyncIterator]();
-    expect((await localIter1.next()).value).toEqual({ event: "observer.connected", data: undefined });
-    expect(spawned).toHaveLength(1);
-    expect(spawned[0]!.args).toEqual(["--autostart=false", "events", "--all", "--json"]);
+    const sub1 = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:block:b-1" }]);
+    const iter1 = sub1[Symbol.asyncIterator]();
+    expect((await iter1.next()).value).toEqual({ event: "observer.connected", data: undefined });
+    const sub2 = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:block:b-2" }]);
+    const iter2 = sub2[Symbol.asyncIterator]();
+    // Late joiner gets observer.connected immediately from the one shared loop.
+    expect((await iter2.next()).value).toEqual({ event: "observer.connected", data: undefined });
 
-    const localSub2 = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:block:b-2" }]);
-    const localIter2 = localSub2[Symbol.asyncIterator]();
-    // Late joiner gets observer.connected immediately without spawning another process.
-    expect((await localIter2.next()).value).toEqual({ event: "observer.connected", data: undefined });
-    expect(spawned).toHaveLength(1);
-
-    // Open 2 subscribers on remote host -> only 1 remote `rex -S box events` process spawned.
-    const remoteSub1 = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:box/block:r-1" }]);
-    const remoteIter1 = remoteSub1[Symbol.asyncIterator]();
-    expect((await remoteIter1.next()).value).toEqual({ event: "observer.connected", data: undefined });
-    expect(spawned).toHaveLength(2);
-    expect(spawned[1]!.args).toEqual(["--autostart=false", "-S", "box", "events", "--all", "--json"]);
-
-    const remoteSub2 = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:box/block:r-1" }]);
-    const remoteIter2 = remoteSub2[Symbol.asyncIterator]();
-    expect((await remoteIter2.next()).value).toEqual({ event: "observer.connected", data: undefined });
-    expect(spawned).toHaveLength(2);
-
-    // Status change on local block:b-2 reaches localSub2 ONLY (not localSub1).
+    // A status change on b-2 reaches sub2 only; b-1's later change reaches sub1 (which never saw b-2's).
     statusByBlock["block:b-2"] = "working";
-    spawned[0]!.child.stdout.write(
-      JSON.stringify({ type: "block_event", session_id: "session:s-1", block_id: "block:b-2", name: "program_status_changed" }) + "\n",
-    );
-    expect((await localIter2.next()).value).toMatchObject({
-      event: "pane.agent_status_changed",
-      data: { pane_id: "rex:block:b-2", agent_status: "working" },
-    });
-
-    // Status change on local block:b-1 reaches localSub1 (proving localSub1 did NOT receive b-2's event first).
+    expect((await iter2.next()).value).toMatchObject({ event: "pane.agent_status_changed", data: { pane_id: "rex:block:b-2", agent_status: "working" } });
     statusByBlock["block:b-1"] = "blocked";
-    spawned[0]!.child.stdout.write(
-      JSON.stringify({ type: "block_event", session_id: "session:s-1", block_id: "block:b-1", name: "program_status_changed" }) + "\n",
-    );
-    expect((await localIter1.next()).value).toMatchObject({
-      event: "pane.agent_status_changed",
-      data: { pane_id: "rex:block:b-1", agent_status: "blocked" },
-    });
+    expect((await iter1.next()).value).toMatchObject({ event: "pane.agent_status_changed", data: { pane_id: "rex:block:b-1", agent_status: "blocked" } });
 
-    // Closing 1st local subscriber keeps local child alive; closing 2nd kills it immediately.
-    localSub1.close();
-    expect(spawned[0]!.child.killed).toBe(false);
-    localSub2.close();
-    expect(spawned[0]!.child.killed).toBe(true);
-    // Remote host child is still unaffected.
-    expect(spawned[1]!.child.killed).toBe(false);
-
-    // Closing both remote subscribers kills the remote child immediately.
-    remoteSub1.close();
-    expect(spawned[1]!.child.killed).toBe(false);
-    remoteSub2.close();
-    expect(spawned[1]!.child.killed).toBe(true);
-
-    // Opening a new local session afterwards starts a fresh local child cleanly.
-    const localSub3 = client.subscribe([{ type: "pane.updated", pane_id: "rex:block:b-1" }]);
-    const localIter3 = localSub3[Symbol.asyncIterator]();
-    expect((await localIter3.next()).value).toEqual({ event: "observer.connected", data: undefined });
-    expect(spawned).toHaveLength(3);
-    localSub3.close();
-    expect(spawned[2]!.child.killed).toBe(true);
+    sub1.close();
+    sub2.close();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const lsAfterClose = lsCalls;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(lsCalls).toBe(lsAfterClose);
   });
 
   it("TmuxClient shares 1 polling loop across N sessions, filters per pane, and stops polling when last session closes", async () => {
@@ -639,15 +545,13 @@ describe("SharedObserverHub (#18-5)", () => {
   });
 
   it("CompositeBackendClient shares a single underlying observer across multiple panes on the same backend/host", async () => {
-    const spawnedRex: FakeRexChild[] = [];
+    let rexLsCalls = 0;
     const rex = createRexClient({
       includeRemoteHosts: false,
-      debounceMs: 0,
-      execRex: async () => ({ stdout: "[]", stderr: "" }),
-      spawnRex: () => {
-        const child = new FakeRexChild();
-        spawnedRex.push(child);
-        return child;
+      observerPollMs: 20,
+      execRex: async (args) => {
+        if (args.includes("ls")) rexLsCalls += 1;
+        return { stdout: "[]", stderr: "" };
       },
     });
     const tmux = createTmuxClient({
@@ -672,11 +576,13 @@ describe("SharedObserverHub (#18-5)", () => {
     const rexIter2 = rexSub2[Symbol.asyncIterator]();
     expect((await rexIter2.next()).value).toEqual({ event: "observer.connected", data: undefined });
 
-    expect(spawnedRex).toHaveLength(1);
+    // Closing the last subscriber stops the shared poll loop.
     rexSub1.close();
-    expect(spawnedRex[0]!.killed).toBe(false);
     rexSub2.close();
-    expect(spawnedRex[0]!.killed).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const lsAfterClose = rexLsCalls;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(rexLsCalls).toBe(lsAfterClose);
   });
 
   it("LiveSession uses 30s healthy fallback, immediate event-driven validateAgent, fast backoff -> 10s disconnected retry, and preserves live pre-prompt validateAgent", async () => {

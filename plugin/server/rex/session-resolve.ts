@@ -13,14 +13,8 @@ import {
   enrichLocalProcess,
 } from "./block-call.js";
 import {
-  applyRexBlockEvent,
-  refreshRexBlockState,
-  type RexBlockEventPatchResult,
-} from "./block-events.js";
-import {
   detectRexAgentKind,
   inspectRexBlock,
-  inspectRexBlockForRefresh,
   type InspectedRexBlock,
   type RexBlockInspectDeps,
 } from "./block-inspect.js";
@@ -31,7 +25,6 @@ import {
   parseRexModesPayload,
   parseRexSizePayload,
   type RawRexBlock,
-  type RexBlockInspectState,
   type RexInputMode,
   type RexTerminalModes,
   type RexTerminalSize,
@@ -41,11 +34,9 @@ import {
   parseProcessPayload,
   parseProgramStatusPayload,
 } from "./parse-inspect.js";
-import type { ParsedRexEvent, RexBlockRefreshScope } from "./parse-events.js";
 import type { RexBlockInspectOptions, RexHostSnapshots } from "./snapshot.js";
 
 export type { InspectedRexBlock } from "./block-inspect.js";
-export type { RexBlockEventPatchResult } from "./block-events.js";
 
 /** Block inspection, process identity and native session resolution of `RexClient`. */
 export class RexInspector {
@@ -195,40 +186,6 @@ export class RexInspector {
     inspectOptions: RexBlockInspectOptions = {},
   ): Promise<InspectedRexBlock | null> {
     return inspectRexBlock(this.inspectDeps, block, options, inspectOptions);
-  }
-
-  /** Targeted single-block full inspect that returns `null` when the block no longer exists. */
-  inspectBlockForRefresh(
-    block: RawRexBlock,
-    options: RequestOptions,
-    prevState?: RexBlockInspectState,
-  ): Promise<InspectedRexBlock | null> {
-    return inspectRexBlockForRefresh(this.inspectDeps, block, options, prevState);
-  }
-
-  /**
-   * Incrementally patch a single block's cached inspection state directly from a Rex push event payload
-   * (zero `rex` CLI subprocesses; preserves local `/proc`/ps-table enrichment and Layers 1-3 session resolution).
-   */
-  applyBlockEvent(
-    state: RexBlockInspectState,
-    event: ParsedRexEvent,
-    options: RequestOptions,
-  ): Promise<RexBlockEventPatchResult> {
-    return applyRexBlockEvent(this.inspectDeps, state, event, options);
-  }
-
-  /**
-   * Narrow targeted single-block refresh: fetches only the requested `rex block call` fields instead of
-   * scanning every session/window/block on the host (or all 4-5 methods when only one field changed).
-   * Returns `null` if the block was not found so the caller falls back to a full host reconcile.
-   */
-  refreshBlockState(
-    state: RexBlockInspectState,
-    scopes: ReadonlySet<RexBlockRefreshScope>,
-    options: RequestOptions,
-  ): Promise<InspectedRexBlock | null> {
-    return refreshRexBlockState(this.inspectDeps, state, scopes, options);
   }
 
   /** Query `com.superlogical.terminal.input_mode` (`echo`, `canonical`, `signals`); `null` when unsupported (e.g. Windows). */

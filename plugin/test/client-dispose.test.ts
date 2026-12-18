@@ -1,35 +1,15 @@
-import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { type BackendError, ClientRetiredError } from "../server/backend/types.js";
 import { createHerdrCoreClient, HerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient, RexClient } from "../server/rex/client.js";
-import type { RexChildProcess } from "../server/rex/observer.js";
 import { createTmuxClient, TMUX_FIELD_SEP, TmuxClient } from "../server/tmux/client.js";
 import { muxSettings } from "../shared/settings.js";
-
-function makeFakeRexChild(): RexChildProcess & { killCalls: number } {
-  const ee = new EventEmitter();
-  const stdout = new PassThrough();
-  const child = Object.assign(ee, {
-    stdout,
-    stderr: null,
-    killCalls: 0,
-    kill() {
-      child.killCalls += 1;
-      stdout.end();
-      queueMicrotask(() => ee.emit("close", 0, "SIGTERM"));
-      return true;
-    },
-  });
-  return child;
-}
 
 describe("client dispose lifecycle (#25 D)", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -114,8 +94,7 @@ describe("client dispose lifecycle (#25 D)", () => {
     expect(connectionCount).toBe(countAfterDispose);
   });
 
-  it("RexClient.dispose() kills active observer processes, aborts in-flight execRex calls, and blocks subsequent calls", async () => {
-    const spawned: Array<ReturnType<typeof makeFakeRexChild>> = [];
+  it("RexClient.dispose() stops active subscriptions, aborts in-flight execRex calls, and blocks subsequent calls", async () => {
     const seenSignals: AbortSignal[] = [];
     let execCalls = 0;
     let hangExec = false;
@@ -136,12 +115,7 @@ describe("client dispose lifecycle (#25 D)", () => {
           );
         });
       },
-      spawnRex: () => {
-        const child = makeFakeRexChild();
-        spawned.push(child);
-        return child;
-      },
-      debounceMs: 10,
+      observerPollMs: 10,
     });
 
     const sub = client.subscribe([{ type: "pane.updated" }]);
@@ -149,7 +123,6 @@ describe("client dispose lifecycle (#25 D)", () => {
     const first = await iter.next();
     expect(first.done).toBe(false);
     expect(first.value?.event).toBe("observer.connected");
-    expect(spawned).toHaveLength(1);
 
     const nextPromise = iter.next();
     hangExec = true;
@@ -159,7 +132,6 @@ describe("client dispose lifecycle (#25 D)", () => {
     client.dispose();
     client.dispose(); // idempotent
 
-    expect(spawned[0]!.killCalls).toBeGreaterThanOrEqual(1);
     expect(seenSignals.every((s) => s.aborted)).toBe(true);
     await expect(inFlight).rejects.toThrow();
     const ended = await nextPromise;
@@ -171,63 +143,6 @@ describe("client dispose lifecycle (#25 D)", () => {
 
     const postSub = client.subscribe([{ type: "pane.updated" }]);
     expect((await postSub[Symbol.asyncIterator]().next()).done).toBe(true);
-    expect(spawned).toHaveLength(1);
-  });
-
-  it("RexClient.subscribe() never leaks activeSubscriptions on pre-aborted signals, abort-before-next, or early iterator return (#154)", async () => {
-    const spawned: Array<ReturnType<typeof makeFakeRexChild>> = [];
-    const client = createRexClient({
-      includeRemoteHosts: false,
-      execRex: async () => ({ stdout: "[]", stderr: "" }),
-      spawnRex: () => {
-        const child = makeFakeRexChild();
-        spawned.push(child);
-        return child;
-      },
-      debounceMs: 10,
-    });
-    cleanups.push(() => client.dispose());
-
-    // 1. Pre-aborted signal: registers nothing, spawns nothing, completes immediately.
-    const preAborted = new AbortController();
-    preAborted.abort();
-    const preSub = client.subscribe([{ type: "pane.updated" }], { signal: preAborted.signal });
-    expect(client.activeSubscriptionCount).toBe(0);
-    expect(spawned).toHaveLength(0);
-    expect((await preSub[Symbol.asyncIterator]().next()).done).toBe(true);
-
-    // 2a. Signal aborts synchronously BEFORE upstream spawns and BEFORE consumer calls `.next()`.
-    const syncAbort = new AbortController();
-    const syncSub = client.subscribe([{ type: "pane.updated" }], { signal: syncAbort.signal });
-    expect(client.activeSubscriptionCount).toBe(1);
-    syncAbort.abort();
-    expect(client.activeSubscriptionCount).toBe(0);
-    expect((await syncSub[Symbol.asyncIterator]().next()).done).toBe(true);
-
-    // 2b. Signal aborts AFTER upstream spawns, still BEFORE consumer ever calls `.next()` or `sub.close()`.
-    const earlyAbort = new AbortController();
-    const earlySub = client.subscribe([{ type: "pane.updated" }], { signal: earlyAbort.signal });
-    expect(client.activeSubscriptionCount).toBe(1);
-    await vi.waitFor(() => expect(spawned).toHaveLength(1));
-    earlyAbort.abort();
-    expect(client.activeSubscriptionCount).toBe(0);
-    expect(spawned[0]!.killCalls).toBeGreaterThanOrEqual(1);
-    expect((await earlySub[Symbol.asyncIterator]().next()).done).toBe(true);
-
-    // 3. Consumer calls `iterator.return()` BEFORE ever calling `.next()`.
-    const earlyReturnSub = client.subscribe([{ type: "pane.updated" }]);
-    expect(client.activeSubscriptionCount).toBe(1);
-    const earlyReturnIter = earlyReturnSub[Symbol.asyncIterator]();
-    expect((await earlyReturnIter.return!()).done).toBe(true);
-    expect(client.activeSubscriptionCount).toBe(0);
-
-    // 4. Repeated abort-before-next cycles stay bounded at 0 retained handles.
-    for (let i = 0; i < 20; i++) {
-      const ac = new AbortController();
-      client.subscribe([{ type: "pane.updated" }], { signal: ac.signal });
-      ac.abort();
-    }
-    expect(client.activeSubscriptionCount).toBe(0);
   });
 
   it("TmuxClient.dispose() stops active subscriptions and rejects subsequent commands", async () => {

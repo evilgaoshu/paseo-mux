@@ -1,6 +1,4 @@
 import { execFile } from "node:child_process";
-import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1238,30 +1236,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     };
     return { state, execRex };
   }
-
-  it("subscribes a remote pane, unscoped lifecycle subscriptions included, against that host only", async () => {
-    const { execRex } = remoteFixture();
-    const spawned: string[][] = [];
-    const client = createRexClient({
-      home: dir,
-      env: {},
-      execRex,
-      spawnRex: (args) => {
-        spawned.push([...args]);
-        return Object.assign(new EventEmitter(), { stdout: new PassThrough(), kill: () => true });
-      },
-    });
-    const sub = client.subscribe([
-      { type: "pane.agent_status_changed", pane_id: PANE },
-      { type: "pane.updated" },
-      { type: "pane.moved" },
-      { type: "pane.agent_detected" },
-    ]);
-    const iter = sub[Symbol.asyncIterator]();
-    await expect(iter.next()).resolves.toEqual({ done: false, value: { event: "observer.connected", data: undefined } });
-    expect(spawned).toEqual([["--autostart=false", "-S", REMOTE, "events", "--all", "--json"]]);
-    sub.close();
-  });
 
   it("validates against live remote state: status and pid changes show through a warm cache, and an outage throws", async () => {
     const { state, execRex } = remoteFixture();

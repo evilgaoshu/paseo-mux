@@ -1,17 +1,15 @@
-import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
 import { listPaneTargets } from "../server/backend/targets.js";
 import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
+import { createRexClient } from "../server/rex/client.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
-import { createRexClient, type RexChildProcess } from "../server/rex/client.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient, TMUX_FIELD_SEP as SEP } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -33,24 +31,6 @@ afterEach(async () => {
     await fn();
   }
 });
-
-class FakeRexChild extends EventEmitter implements RexChildProcess {
-  readonly stdout = new PassThrough();
-  killed = false;
-
-  pushEvent(obj: unknown): void {
-    this.stdout.write(`${JSON.stringify(obj)}\n`);
-  }
-
-  kill(): boolean {
-    if (!this.killed) {
-      this.killed = true;
-      this.stdout.end();
-      this.emit("exit", 0, "SIGTERM");
-    }
-    return true;
-  }
-}
 
 function controlledSubscription() {
   const queue: SubscriptionEventEnvelope[] = [];
@@ -530,94 +510,6 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
       data: { type: "pane_agent_detected", pane_id: "hc:t1", agent: "claude", released: false },
     });
     await vi.waitFor(() => expect(session.state.status).toBe("idle"));
-  });
-
-  it("RexClient: pushed local block_event within localCacheTtlMs immediately emits idle instead of reading stale working cache", async () => {
-    let rexStatus: "working" | "done" = "working";
-    let lsCalls = 0;
-    const spawned: FakeRexChild[] = [];
-
-    const client = createRexClient({
-      includeRemoteHosts: false,
-      localCacheTtlMs: 1500,
-      debounceMs: 0,
-      home: tmpdir(),
-      hookStateDir: join(tmpdir(), "nonexistent-rex-push-70"),
-      spawnRex: () => {
-        const child = new FakeRexChild();
-        spawned.push(child);
-        return child;
-      },
-      execRex: async (args) => {
-        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
-        if (rest[0] === "ls") {
-          lsCalls++;
-          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "dev" }] }), stderr: "" };
-        }
-        if (rest[0] === "window" && rest[1] === "ls") {
-          return {
-            stdout: JSON.stringify({
-              windows: [
-                {
-                  window_id: "window:w1",
-                  label: "main",
-                  focused_block_id: "block:b1",
-                  layers: [{ blocks: [{ block_id: "block:b1", creator_name: "com.superlogical.terminal", label: "claude" }] }],
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (rest[0] === "block" && rest[1] === "call") {
-          const method = rest[rest.indexOf("-b") + 2]!;
-          if (method === "pwd") return { stdout: JSON.stringify("file://localhost/repo"), stderr: "" };
-          if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
-          if (method === "program_status") {
-            return { stdout: JSON.stringify({ records: [{ state: rexStatus, app: "claude-code" }] }), stderr: "" };
-          }
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          if (method === "process") {
-            return {
-              stdout: JSON.stringify({
-                child: { pid: 300, name: "bash" },
-                foreground: { pid: 301, name: "claude", argv0: "claude", cwd: "/repo" },
-              }),
-              stderr: "",
-            };
-          }
-        }
-        return { stdout: "{}", stderr: "" };
-      },
-    });
-    cleanups.push(() => client.dispose());
-
-    // Warm the local overview snapshot cache with `working` (1.5s TTL).
-    const warmed = await client.request("agent.list", {});
-    expect(warmed.agents[0]!.agent_status).toBe("working");
-
-    const sub = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "rex:block:b1" }]);
-    cleanups.push(() => sub.close());
-    const iter = sub[Symbol.asyncIterator]();
-    expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
-    expect(spawned).toHaveLength(1);
-
-    // Transition to done/idle well inside the 1.5s local cache TTL and push a Rex block_event.
-    rexStatus = "done";
-    spawned[0]!.pushEvent({ type: "block_event", block_id: "block:b1" });
-
-    const next = await iter.next();
-    expect(next.value).toMatchObject({
-      event: "pane.agent_status_changed",
-      data: { pane_id: "rex:block:b1", agent_status: "done" },
-    });
-
-    // The observer's live fetch also refreshed the shared TTL cache: an overview poll right after reuses it (sees
-    // `done`) instead of running another `rex ls` + per-block scan.
-    const lsAfterPush = lsCalls;
-    const overview = await client.request("agent.list", {});
-    expect(overview.agents[0]!.agent_status).toBe("done");
-    expect(lsCalls).toBe(lsAfterPush);
   });
 
   it("RexClient + validateAgent: warm stale sessionRef never falsely freezes after restart, and process replacement within TTL freezes immediately", async () => {

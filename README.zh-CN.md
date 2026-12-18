@@ -114,7 +114,7 @@
 | **Pi (Mux)** | Pi 会话文件 | Pi Input Companion UDS（或后端回退 + `Esc` 停止） | 安装 Companion 后支持实时模型/思考深度控制与原生中止 |
 | **Generic (Mux · Experimental)** | 终端可见屏幕采样 | 面板输入；`Esc` 停止 | 仅附着发现白名单通用 CLI（`omp`、`opencode`、`gemini`、`aider`） |
 
-**支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（**Experimental** —— 仅连接模式 CLI + NDJSON 事件流，支持本地与远程主机，Chat） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，Chat + 实时 Terminal）。
+**支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（**Experimental** —— 仅连接模式 CLI（轮询），支持本地与远程主机，Chat） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，Chat + 实时 Terminal）。
 
 > **Experimental**（**Rex** 与 **Generic**）表示功能可用且尽力支持，但已功能冻结（仅修复安全问题），覆盖面和稳定性低于 `tmux` / `herdr-core` 与 Claude Code / Codex / Antigravity（`agy`） / Pi，接口或行为可能变化。详见[已知限制](#已知限制)。
 

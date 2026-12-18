@@ -12,11 +12,7 @@ import {
 import { createLogger } from "../log.js";
 import type { RexHookStoreOptions } from "./hooks.js";
 import { parseRexPaneTarget } from "./ids.js";
-import {
-  DEFAULT_REX_DEBOUNCE_MS,
-  DEFAULT_REX_SAFETY_RECONCILE_INTERVAL_MS,
-  type RexSpawnFn,
-} from "./observer.js";
+import { DEFAULT_POLL_MS } from "../backend/poll-observer.js";
 import {
   DEFAULT_HOST_LIST_CACHE_TTL_MS,
   DEFAULT_LOCAL_CACHE_TTL_MS,
@@ -44,8 +40,6 @@ export interface RexClientOptions {
   rexBin?: string;
   /** Injectable command runner for offline tests. */
   execRex?: RexExecFn;
-  /** Injectable streaming event spawner for offline tests. */
-  spawnRex?: RexSpawnFn;
   /** Override `~/.local/state/paseo-mux/rex-sessions` for `$REX_BLOCK` hooks. */
   hookStateDir?: string;
   /** Override `~/.local/state/paseo-mux/rex-events` for local lifecycle hook events. */
@@ -70,17 +64,8 @@ export interface RexClientOptions {
   now?: () => number;
   /** Cache TTL for `rex hosts list --json` in ms (default 15000ms in production, 0ms with injected `execRex`). */
   hostListCacheTtlMs?: number;
-  /** Event reconcile debounce in ms (default 80ms). */
-  debounceMs?: number;
-  /**
-   * Minimum ms between full host snapshot reconciles on push observers
-   * (default: 1500ms local / 5000ms remote capped by cache TTL, 0ms with injected `execRex` unless explicitly set).
-   */
-  minReconcileIntervalMs?: number;
-  /**
-   * Periodic full-reconcile safety-net interval in ms (default 60000ms; 0 disables).
-   */
-  safetyReconcileIntervalMs?: number;
+  /** Observer poll interval in ms (default `DEFAULT_POLL_MS`, idle backoff up to 4x). */
+  observerPollMs?: number;
   /** Delay between paste event and Enter key on `agent.prompt` (default 80ms). */
   promptEnterDelayMs?: number;
   /** Optional local argv enricher (`/proc/<pid>/cmdline` on Linux, `sharedPsTableCache` on macOS/POSIX; injectable for tests). */
@@ -233,7 +218,6 @@ export interface RexCoreConfig {
   readonly baseEnv: NodeJS.ProcessEnv;
   /** The injected command runner (tests); without one the transport builds the default runner. */
   readonly injectedExecRex?: RexExecFn;
-  readonly spawnRex?: RexSpawnFn;
   readonly hookOpts: RexHookStoreOptions;
   readonly includeRemoteHosts: boolean;
   readonly localCacheTtlMs: number;
@@ -242,9 +226,7 @@ export interface RexCoreConfig {
   readonly remoteColdWaitMs: number;
   readonly hostListCacheTtlMs: number;
   readonly now: () => number;
-  readonly debounceMs: number;
-  readonly minReconcileIntervalMs?: number;
-  readonly safetyReconcileIntervalMs: number;
+  readonly observerPollMs: number;
   readonly promptEnterDelayMs: number;
   readonly readProcArgv: (pid: number) => Promise<string[] | null>;
   readonly readProcTty: (pid: number) => Promise<string | null>;
@@ -274,7 +256,6 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     explicitRexBin: options.rexBin?.trim() ? expandHomePath(options.rexBin.trim(), homeDir) : null,
     baseEnv: { ...(options.env ?? process.env), REX_AUTOSTART: "0" },
     injectedExecRex: options.execRex,
-    spawnRex: options.spawnRex,
     hookOpts: {
       hookStateDir: options.hookStateDir,
       hookEventsDir: options.hookEventsDir,
@@ -288,9 +269,7 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     remoteColdWaitMs: options.remoteColdWaitMs ?? (injectedRunner ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REMOTE_COLD_WAIT_MS),
     hostListCacheTtlMs: options.hostListCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_HOST_LIST_CACHE_TTL_MS),
     now: options.now ?? Date.now,
-    debounceMs: options.debounceMs ?? DEFAULT_REX_DEBOUNCE_MS,
-    minReconcileIntervalMs: options.minReconcileIntervalMs,
-    safetyReconcileIntervalMs: options.safetyReconcileIntervalMs ?? DEFAULT_REX_SAFETY_RECONCILE_INTERVAL_MS,
+    observerPollMs: options.observerPollMs ?? DEFAULT_POLL_MS,
     promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
     readProcArgv: options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv),
     readProcTty: options.readProcTty ?? (injectedRunner ? async () => null : defaultReadProcTty),

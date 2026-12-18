@@ -1,9 +1,7 @@
-import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createBackendRegistry,
@@ -15,7 +13,6 @@ import {
 import { BackendError, ClientRetiredError, isAbortedOrRetiredError } from "../server/backend/types.js";
 import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient } from "../server/rex/client.js";
-import type { RexChildProcess } from "../server/rex/observer.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { muxSettings } from "../shared/settings.js";
@@ -110,23 +107,6 @@ function makeStubClient(
     },
   };
   return stub;
-}
-
-function makeFakeRexChild(): RexChildProcess & { killCalls: number } {
-  const ee = new EventEmitter();
-  const stdout = new PassThrough();
-  const child = Object.assign(ee, {
-    stdout,
-    stderr: null,
-    killCalls: 0,
-    kill() {
-      child.killCalls += 1;
-      stdout.end();
-      queueMicrotask(() => ee.emit("close", 0, "SIGTERM"));
-      return true;
-    },
-  });
-  return child;
 }
 
 async function startFakeHerdrCoreServer(
@@ -490,7 +470,6 @@ describe("reactive settings backend client retirement (#194 Track 2)", () => {
   });
 
   it("retires real RexClient on rexBin/mode change: rejects in-flight request with ClientRetiredError and drops subscriptions to 0", async () => {
-    const spawned: Array<ReturnType<typeof makeFakeRexChild>> = [];
     const seenBins: string[] = [];
     let hangBin1 = false;
 
@@ -505,7 +484,7 @@ describe("reactive settings backend client retirement (#194 Track 2)", () => {
         return createRexClient({
           rexBin,
           includeRemoteHosts: false,
-          debounceMs: 10,
+          observerPollMs: 10,
           execRex: (args, opts) => {
             if (rexBin === "/custom/rex-1" && hangBin1) {
               return new Promise((_resolve, reject) => {
@@ -520,11 +499,6 @@ describe("reactive settings backend client retirement (#194 Track 2)", () => {
             if (args.includes("status")) return Promise.resolve({ stdout: JSON.stringify({ version: "2.0.0", sessions: 0, blocks: 0 }), stderr: "" });
             return Promise.resolve({ stdout: "[]", stderr: "" });
           },
-          spawnRex: () => {
-            const child = makeFakeRexChild();
-            spawned.push(child);
-            return child;
-          },
         });
       },
     });
@@ -534,8 +508,6 @@ describe("reactive settings backend client retirement (#194 Track 2)", () => {
     const sub = rex1.subscribe([{ type: "pane.updated" }]);
     const iter = sub[Symbol.asyncIterator]();
     expect((await iter.next()).value?.event).toBe("observer.connected");
-    expect(rex1.activeSubscriptionCount).toBe(1);
-    expect(spawned).toHaveLength(1);
 
     const nextEv = iter.next();
     hangBin1 = true;
@@ -549,8 +521,6 @@ describe("reactive settings backend client retirement (#194 Track 2)", () => {
     await expect(inFlightPing).rejects.toBeInstanceOf(ClientRetiredError);
     await expect(inFlightPing).rejects.toMatchObject({ code: "client_retired" });
     expect((await nextEv).done).toBe(true);
-    expect(rex1.activeSubscriptionCount).toBe(0);
-    expect(spawned[0]!.killCalls).toBeGreaterThanOrEqual(1);
 
     // Post-retirement calls on rex1 also reject with ClientRetiredError.
     await expect(rex1.request("pane.list")).rejects.toBeInstanceOf(ClientRetiredError);

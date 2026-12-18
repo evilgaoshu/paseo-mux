@@ -1,31 +1,31 @@
-import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "../backend/types.js";
-import type { AgentInfo, PaneInfo } from "../backend/protocol.js";
-import { matchesSubscription } from "../backend/observer-hub.js";
+import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnvelope } from "./types.js";
+import type { AgentInfo, PaneInfo } from "./protocol.js";
+import { matchesSubscription } from "./observer-hub.js";
 
-export const DEFAULT_TMUX_POLL_MS = 1500;
+export const DEFAULT_POLL_MS = 1500;
 /** Upper bound for adaptive idle backoff when panes stay unchanged and no agent is active. */
-export const DEFAULT_TMUX_MAX_POLL_MS = 6000;
+export const DEFAULT_MAX_POLL_MS = 6000;
 /** Consecutive unchanged idle polls before doubling the observer wait interval. */
 const IDLE_BACKOFF_STREAK = 4;
 
-export interface TmuxObserverSnapshot {
+export interface PollObserverSnapshot {
   panes: PaneInfo[];
   agents: AgentInfo[];
 }
 
-export interface TmuxObserverSource {
-  /** Capture a point-in-time snapshot of all live tmux panes and detected agents. */
-  snapshotState(options?: { signal?: AbortSignal }): Promise<TmuxObserverSnapshot>;
+export interface PollObserverSource {
+  /** Capture a point-in-time snapshot of all live panes and detected agents. */
+  snapshotState(options?: { signal?: AbortSignal }): Promise<PollObserverSnapshot>;
 }
 
-export interface TmuxObserverOptions {
+export interface PollObserverOptions {
   subscriptions?: readonly SubscriptionDescriptor[];
   signal?: AbortSignal;
   pollMs?: number;
-  /** Upper bound (ms) for idle backoff; defaults to `DEFAULT_TMUX_MAX_POLL_MS` (or `4 * pollMs` when `pollMs` is custom). */
+  /** Upper bound (ms) for idle backoff; defaults to `DEFAULT_MAX_POLL_MS` (or `4 * pollMs` when `pollMs` is custom). */
   maxPollMs?: number;
   /**
-   * Registers a listener fired on local activity (Paseo writing to tmux: prompts, keys, launches). The observer drops
+   * Registers a listener fired on local activity (Paseo writing to the backend: prompts, keys, launches). The observer drops
    * idle backoff back to `pollMs` and shortens a backed-off sleep, so the reaction to our own input is never delayed
    * by the idle interval. Returns an unregister function.
    */
@@ -58,19 +58,19 @@ function fingerprintOf(pane: PaneInfo, agent?: AgentInfo): PaneFingerprint {
 }
 
 /**
- * Polling-based `BackendSubscription` observer for tmux panes and agents.
+ * Polling-based `BackendSubscription` observer for backends without push events (tmux, Rex).
  * - Polls only while actively iterated; stops timers immediately on `close()`, abort, or loop exit.
  * - Emits `observer.connected`, `pane.agent_detected`, `pane.agent_status_changed`, `pane.updated`,
- *   and `observer.disconnected` on transient tmux errors.
+ *   and `observer.disconnected` on transient backend errors.
  */
-export function createTmuxObserver(
-  source: TmuxObserverSource,
-  options: TmuxObserverOptions = {},
+export function createPollObserver(
+  source: PollObserverSource,
+  options: PollObserverOptions = {},
 ): BackendSubscription {
-  const pollMs = options.pollMs ?? DEFAULT_TMUX_POLL_MS;
+  const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const maxPollMs = Math.max(
     pollMs,
-    options.maxPollMs ?? (options.pollMs !== undefined ? pollMs * 4 : DEFAULT_TMUX_MAX_POLL_MS),
+    options.maxPollMs ?? (options.pollMs !== undefined ? pollMs * 4 : DEFAULT_MAX_POLL_MS),
   );
   const subscriptions = options.subscriptions;
   const signal = options.signal;

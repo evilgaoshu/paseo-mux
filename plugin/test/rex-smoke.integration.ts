@@ -236,7 +236,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       localCacheTtlMs: 0,
       remoteCacheTtlMs: 0,
       hostListCacheTtlMs: 0,
-      debounceMs: 20,
+      observerPollMs: 50,
     });
   }, 20_000);
 
@@ -420,21 +420,22 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     );
     expect(backToShell.process_info.foreground_process_group_id).toBe(shellPid);
 
-    // 9. Observer (`rex events --all --json`): connect, then a block in a new window is pushed as `pane.updated`
-    // (the Rex observer reports a newly seen pane as `pane.updated`; it has no added/removed events).
+    // 9. Observer (polls the snapshot): connect, then a terminal title change in a new window is reported as
+    // `pane.updated` (the poll observer reports pane changes, not panes that merely appeared).
+    const third = TabCreatedResultSchema.parse(await client.createTab({ workspaceId, cwd: workDir, label: "third" }));
+    const thirdPaneId = third.root_pane.pane_id;
     const sub = client.subscribe([{ type: "pane.updated" }]);
     try {
       const iter = sub[Symbol.asyncIterator]();
       const connected = await waitForEvent(iter, (ev) => ev.event === "observer.connected");
       expect(connected.event).toBe("observer.connected");
 
-      const third = TabCreatedResultSchema.parse(await client.createTab({ workspaceId, cwd: workDir, label: "third" }));
-      const thirdPaneId = third.root_pane.pane_id;
-      const added = await waitForEvent(
-        iter,
-        (ev) => ev.event === "pane.updated" && (ev.data as { pane?: { pane_id?: string } } | undefined)?.pane?.pane_id === thirdPaneId,
-      );
-      expect(subscriptionEventSchema.parse(added).event).toBe("pane.updated");
+      await runInPane(thirdPaneId, "printf '\\033]0;%s\\007' PASEO_REX_TITLE");
+      const updated = await waitForEvent(iter, (ev) => {
+        const pane = (ev.data as { pane?: { pane_id?: string; title?: string | null } } | undefined)?.pane;
+        return ev.event === "pane.updated" && pane?.pane_id === thirdPaneId && Boolean(pane.title?.includes("PASEO_REX_TITLE"));
+      });
+      expect(subscriptionEventSchema.parse(updated).event).toBe("pane.updated");
 
       // `rex block close` on the window's only block
       expect(OkResultSchema.parse(await client.closePane(thirdPaneId))).toEqual({ type: "ok" });
@@ -481,7 +482,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       localCacheTtlMs: 0,
       remoteCacheTtlMs: 0,
       hostListCacheTtlMs: 0,
-      debounceMs: 20,
+      observerPollMs: 50,
       probes: createAgentProbeTable([
         {
           kind: "claude",

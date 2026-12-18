@@ -13,8 +13,8 @@ import {
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import type { HookStatusResolution } from "../../shared/observability.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
-import { mergeSubscriptions } from "../backend/observer.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
+import { createPollObserver, type PollObserverSnapshot } from "../backend/poll-observer.js";
 import {
   BackendError,
   isAbortedOrRetiredError,
@@ -23,7 +23,6 @@ import {
   type BackendSubscription,
   type RequestOptions,
   type SubscriptionDescriptor,
-  type SubscriptionEventEnvelope,
 } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -74,14 +73,6 @@ import {
   toRexWorkspaceId,
   type RexTarget,
 } from "./ids.js";
-import {
-  createRexObserver,
-  DEFAULT_REX_MIN_RECONCILE_INTERVAL_MS,
-  DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS,
-  type RexChildProcess,
-  type RexObserverSnapshot,
-  type RexSpawnFn,
-} from "./observer.js";
 import { isEnoentBinaryError, isRexServerUnreachable } from "./transport.js";
 import {
   asNumber,
@@ -164,9 +155,7 @@ export {
   toRexTabId,
   toRexWorkspaceId,
   writeRexSessionHook,
-  type RexChildProcess,
   type RexHookStoreOptions,
-  type RexSpawnFn,
   type RexTarget,
 };
 
@@ -186,14 +175,6 @@ export interface RexStatusInfo {
   diagnostic?: string;
 }
 
-function emptySubscription(): BackendSubscription {
-  const empty: AsyncIterator<SubscriptionEventEnvelope> = {
-    next: () => Promise.resolve({ value: undefined, done: true }),
-    return: () => Promise.resolve({ value: undefined, done: true }),
-  };
-  return { [Symbol.asyncIterator]: () => empty, close: () => {} };
-}
-
 /**
  * Superlogical `Rex` CLI backend implementing `PaneBackendClient`.
  * Enforces `--autostart=false` + `REX_AUTOSTART=0` on every call and validates `rex version --json`
@@ -211,7 +192,6 @@ export class RexClient implements PaneBackend {
   private readonly snapshots: RexHostSnapshots;
   private readonly inspector: RexInspector;
   private readonly agents: RexAgents;
-  private readonly activeSubscriptions = new Set<() => void>();
   private readonly observerHub = new SharedObserverHub();
 
   constructor(options: RexClientOptions = {}) {
@@ -224,9 +204,6 @@ export class RexClient implements PaneBackend {
       transport: this.transport,
       blocks: this.blocks,
       inspectBlock: (block, inspectOptions, extra) => this.inspector.inspectBlock(block, inspectOptions, extra),
-      inspectBlockForRefresh: (block, inspectOptions) => this.inspector.inspectBlockForRefresh(block, inspectOptions),
-      applyBlockEvent: (state, event, evOptions) => this.inspector.applyBlockEvent(state, event, evOptions),
-      refreshBlockState: (state, scopes, refOptions) => this.inspector.refreshBlockState(state, scopes, refOptions),
     });
     this.inspector = new RexInspector({ config, transport: this.transport, snapshots: this.snapshots, blocks: this.blocks });
     this.agents = new RexAgents({
@@ -258,11 +235,6 @@ export class RexClient implements PaneBackend {
     };
   }
 
-  /** Number of currently tracked active subscriptions. */
-  get activeSubscriptionCount(): number {
-    return this.activeSubscriptions.size;
-  }
-
   /** Drop cached local snapshots so the next read observes updated runtime settings immediately. */
   invalidateSnapshots(): void {
     this.snapshots.invalidateHostCache(null);
@@ -278,10 +250,6 @@ export class RexClient implements PaneBackend {
     if (this.scope.disposed) return;
     this.scope.dispose(reason ?? new BackendError("aborted", "rex client disposed"));
     this.observerHub.dispose();
-    for (const close of [...this.activeSubscriptions]) {
-      close();
-    }
-    this.activeSubscriptions.clear();
     this.blocks.clear();
     this.snapshots.clear();
   }
@@ -473,112 +441,25 @@ export class RexClient implements PaneBackend {
     return dispatchBackendRequest(this, "Rex", method, params, options);
   }
 
-  /**
-   * Push-based subscription backed by `rex --autostart=false events --all --json` (`-S <host>` for remote hosts).
-   * Pane/workspace-scoped subscriptions run on their own host; unscoped ones (`pane.updated`, ...) follow every host the
-   * scoped ones name, so a chat bound to a remote pane watches that host rather than the local server. With no scoped
-   * subscription at all everything runs against the local server.
-   */
+  /** Polling subscription over the shared snapshot cache (ref-counted shared observer, like tmux). */
   subscribe(
     subscriptions: SubscriptionDescriptor[],
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; pollMs?: number } = {},
   ): BackendSubscription {
-    if (this.scope.disposed || options.signal?.aborted) {
-      return emptySubscription();
+    if (this.scope.disposed) {
+      const empty = (async function* () {})();
+      return { [Symbol.asyncIterator]: () => empty, close: () => {} };
     }
-    const signal = this.scope.effectiveSignal(options.signal);
-    if (signal.aborted) {
-      return emptySubscription();
-    }
-    const byHost = new Map<string | null, SubscriptionDescriptor[]>();
-    const unscoped: SubscriptionDescriptor[] = [];
-    for (const sub of subscriptions) {
-      const parsed =
-        (typeof sub.pane_id === "string" ? parseRexPaneTarget(sub.pane_id) : null) ??
-        (typeof sub.workspace_id === "string" ? parseRexWorkspaceTarget(sub.workspace_id) : null);
-      if (!parsed) {
-        unscoped.push(sub);
-        continue;
-      }
-      const list = byHost.get(parsed.host);
-      if (list) list.push(sub);
-      else byHost.set(parsed.host, [sub]);
-    }
-    if (byHost.size === 0) byHost.set(null, []);
-    const streams = [...byHost].map(([server, scoped]) => this.observeHost(server, [...scoped, ...unscoped], signal));
-    const merged = mergeSubscriptions(streams, signal);
-    let closed = false;
-    const close = () => {
-      if (closed) return;
-      closed = true;
-      signal.removeEventListener("abort", close);
-      this.activeSubscriptions.delete(close);
-      merged.close();
-    };
-    this.activeSubscriptions.add(close);
-    if (signal.aborted) {
-      close();
-    } else {
-      signal.addEventListener("abort", close, { once: true });
-    }
-    const mergedIter = merged[Symbol.asyncIterator]();
-    const iterator: AsyncIterator<SubscriptionEventEnvelope> = {
-      async next() {
-        try {
-          const result = await mergedIter.next();
-          if (result.done) close();
-          return result;
-        } catch (error) {
-          close();
-          throw error;
-        }
-      },
-      async return(value?: unknown) {
-        close();
-        if (mergedIter.return) return mergedIter.return(value);
-        return { value: undefined, done: true };
-      },
-      async throw(error?: unknown) {
-        close();
-        if (mergedIter.throw) return mergedIter.throw(error);
-        throw error;
-      },
-    };
-    return { [Symbol.asyncIterator]: () => iterator, close };
-  }
-
-  private observeHost(server: string | null, subscriptions: SubscriptionDescriptor[], signal?: AbortSignal): BackendSubscription {
-    const key = server ? `host:${server}` : "local";
-    const defaultReconcileIntervalMs = server
-      ? Math.min(DEFAULT_REX_REMOTE_RECONCILE_INTERVAL_MS, this.config.remoteCacheTtlMs)
-      : Math.min(DEFAULT_REX_MIN_RECONCILE_INTERVAL_MS, this.config.localCacheTtlMs);
-    const minReconcileIntervalMs = this.config.minReconcileIntervalMs ?? defaultReconcileIntervalMs;
     return this.observerHub.subscribe(
-      key,
+      "local",
       subscriptions,
       (upstreamSignal) =>
-        createRexObserver({
-          rexBin: this.config.explicitRexBin ?? "rex",
-          resolveRexBin: this.config.spawnRex ? undefined : () => this.transport.resolveBin(),
-          server,
-          env: this.config.baseEnv,
-          spawnRex: this.config.spawnRex,
-          // Always fetch live for the observed host so pushed `rex events` never diff against a stale TTL cache.
-          // Local and remote fetches also update the shared TTL cache so overview polls reuse them.
-          snapshot: (snapSignal) =>
-            this.snapshots
-              .fetchObservedHostSnapshot(server, { signal: snapSignal })
-              .then((snap) => ({ panes: snap.panes, agents: snap.agents })),
-          applyEvent: (event, evSignal) =>
-            this.snapshots.applyObservedEvent(server, event, { signal: evSignal }),
-          refreshBlocks: (requests, refSignal) =>
-            this.snapshots.refreshObservedBlocks(server, requests, { signal: refSignal }),
+        createPollObserver(this, {
           signal: upstreamSignal,
-          debounceMs: this.config.debounceMs,
-          minReconcileIntervalMs,
-          safetyReconcileIntervalMs: this.config.safetyReconcileIntervalMs,
+          pollMs: options.pollMs ?? this.config.observerPollMs,
+          onActivity: this.snapshots.onActivity,
         }),
-      { signal },
+      { signal: this.scope.effectiveSignal(options.signal) },
     );
   }
 
@@ -595,7 +476,7 @@ export class RexClient implements PaneBackend {
   }
 
   /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
-  snapshotState(options: RequestOptions = {}, fresh = false): Promise<RexObserverSnapshot> {
+  snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
     return this.snapshots.snapshotState(options, fresh);
   }
 

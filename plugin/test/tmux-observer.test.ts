@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import type { AgentInfo, PaneInfo } from "../server/backend/protocol.js";
-import { createTmuxObserver, type TmuxObserverSnapshot } from "../server/tmux/observer.js";
+import { createPollObserver, type PollObserverSnapshot } from "../server/backend/poll-observer.js";
 
 function makePane(overrides: Partial<PaneInfo> = {}): PaneInfo {
   return {
@@ -59,9 +59,9 @@ function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
   };
 }
 
-describe("createTmuxObserver", () => {
+describe("createPollObserver", () => {
   it("emits observer.connected, agent_detected, status_changed, pane.updated, and stops cleanly on close", async () => {
-    const snapshots: TmuxObserverSnapshot[] = [
+    const snapshots: PollObserverSnapshot[] = [
       // Tick 1: initial idle claude pane without sessionRef
       { panes: [makePane()], agents: [makeAgent()] },
       // Tick 2: transitions to working and acquires lazy sessionRef
@@ -87,7 +87,7 @@ describe("createTmuxObserver", () => {
     ];
 
     let index = 0;
-    const sub = createTmuxObserver(
+    const sub = createPollObserver(
       {
         snapshotState: async () => snapshots[Math.min(index++, snapshots.length - 1)]!,
       },
@@ -136,7 +136,7 @@ describe("createTmuxObserver", () => {
   it("emits observer.disconnected on transient snapshot failure and reconnects cleanly", async () => {
     let tick = 0;
     const controller = new AbortController();
-    const sub = createTmuxObserver(
+    const sub = createPollObserver(
       {
         snapshotState: async () => {
           tick++;

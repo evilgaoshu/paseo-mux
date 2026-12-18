@@ -61,7 +61,7 @@ import {
   toTmuxTabId,
   toTmuxWorkspaceId,
 } from "./ids.js";
-import { createTmuxObserver, DEFAULT_TMUX_POLL_MS, type TmuxObserverSnapshot } from "./observer.js";
+import { createPollObserver, DEFAULT_POLL_MS, type PollObserverSnapshot } from "../backend/poll-observer.js";
 import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxProcessInspector } from "./process.js";
 import {
   createTmuxExec,
@@ -173,7 +173,7 @@ export class TmuxClient implements PaneBackend {
     });
     const inspectProcess = options.inspectProcess ?? createTmuxProcessInspector(options.processDeps);
     this.hookStore = options.hookStore ?? {};
-    this.observerPollMs = options.observerPollMs ?? DEFAULT_TMUX_POLL_MS;
+    this.observerPollMs = options.observerPollMs ?? DEFAULT_POLL_MS;
     this.explicitProbes = options.probes;
     const getProbes = () => this.getProbes();
     this.snapshots = new TmuxSnapshotStore({
@@ -363,7 +363,7 @@ export class TmuxClient implements PaneBackend {
       "local",
       subscriptions,
       (upstreamSignal) =>
-        createTmuxObserver(this, {
+        createPollObserver(this, {
           signal: upstreamSignal,
           pollMs,
           onActivity: this.snapshots.onActivity,
@@ -582,7 +582,7 @@ export class TmuxClient implements PaneBackend {
   }
 
   /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
-  snapshotState(options: RequestOptions = {}, fresh = false): Promise<TmuxObserverSnapshot> {
+  snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
     return this.snapshots.snapshotState(options, fresh);
   }
 

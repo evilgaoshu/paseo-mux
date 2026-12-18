@@ -8,11 +8,11 @@ import {
   TMUX_FIELD_SEP as SEP,
 } from "../server/tmux/client.js";
 import {
-  createTmuxObserver,
-  DEFAULT_TMUX_MAX_POLL_MS,
-  DEFAULT_TMUX_POLL_MS,
-  type TmuxObserverSnapshot,
-} from "../server/tmux/observer.js";
+  createPollObserver,
+  DEFAULT_MAX_POLL_MS,
+  DEFAULT_POLL_MS,
+  type PollObserverSnapshot,
+} from "../server/backend/poll-observer.js";
 import {
   createTmuxProcessInspector,
   normalizePsTty,
@@ -268,8 +268,8 @@ describe("macOS/BSD shared ps table inspector (#70 item 3)", () => {
 });
 
 describe("TmuxClient TTL alignment and bounded-concurrency captureSnapshot (#70 item 3)", () => {
-  it("aligns DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS with DEFAULT_TMUX_POLL_MS", () => {
-    expect(DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS).toBe(DEFAULT_TMUX_POLL_MS);
+  it("aligns DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS with DEFAULT_POLL_MS", () => {
+    expect(DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS).toBe(DEFAULT_POLL_MS);
   });
 
   it("inspects all panes before capture-pane using bounded concurrency, preserves order, and spawns one macOS ps", async () => {
@@ -395,18 +395,18 @@ describe("TmuxClient TTL alignment and bounded-concurrency captureSnapshot (#70 
   });
 });
 
-describe("createTmuxObserver adaptive idle backoff (#70 item 3)", () => {
+describe("createPollObserver adaptive idle backoff (#70 item 3)", () => {
   it("backs off poll interval when idle and resets immediately on change, working/blocked status, or reconnect", async () => {
     vi.useFakeTimers();
 
     const pollTimes: number[] = [];
-    let currentSnap: TmuxObserverSnapshot = {
+    let currentSnap: PollObserverSnapshot = {
       panes: [makePane({ agent_status: "idle", title: "idle-1" })],
       agents: [makeAgent({ agent_status: "idle", title: "idle-1" })],
     };
     let shouldFailNext = false;
 
-    const sub = createTmuxObserver(
+    const sub = createPollObserver(
       {
         snapshotState: async () => {
           pollTimes.push(Date.now());
@@ -417,7 +417,7 @@ describe("createTmuxObserver adaptive idle backoff (#70 item 3)", () => {
           return currentSnap;
         },
       },
-      { pollMs: DEFAULT_TMUX_POLL_MS, maxPollMs: DEFAULT_TMUX_MAX_POLL_MS },
+      { pollMs: DEFAULT_POLL_MS, maxPollMs: DEFAULT_MAX_POLL_MS },
     );
 
     const events: string[] = [];
@@ -517,12 +517,12 @@ describe("createTmuxObserver adaptive idle backoff (#70 item 3)", () => {
     vi.useFakeTimers();
 
     const pollTimes: number[] = [];
-    const snap: TmuxObserverSnapshot = {
+    const snap: PollObserverSnapshot = {
       panes: [makePane({ agent_status: "idle", title: "idle-1" })],
       agents: [makeAgent({ agent_status: "idle", title: "idle-1" })],
     };
     const listeners = new Set<() => void>();
-    const sub = createTmuxObserver(
+    const sub = createPollObserver(
       {
         snapshotState: async () => {
           pollTimes.push(Date.now());
@@ -530,8 +530,8 @@ describe("createTmuxObserver adaptive idle backoff (#70 item 3)", () => {
         },
       },
       {
-        pollMs: DEFAULT_TMUX_POLL_MS,
-        maxPollMs: DEFAULT_TMUX_MAX_POLL_MS,
+        pollMs: DEFAULT_POLL_MS,
+        maxPollMs: DEFAULT_MAX_POLL_MS,
         onActivity: (listener) => {
           listeners.add(listener);
           return () => listeners.delete(listener);
