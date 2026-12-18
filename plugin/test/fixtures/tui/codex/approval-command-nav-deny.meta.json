@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "codex",
+  "scenario": "approval-command-nav-deny",
+  "description": "Opt-in LLM-backed shell command approval arrow-navigation & Esc sequence: initial (› 1. Yes) -> Down (› 2.) -> Up (› 1.) -> Esc (dialog dismissed; isolated CODEX_HOME seeded with host auth)",
+  "captureMode": "prompts",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.178.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon",
+    "-m",
+    "gpt-6-luna",
+    "-c",
+    "model_reasoning_effort=low",
+    "--ask-for-approval",
+    "on-request",
+    "--sandbox",
+    "read-only"
+  ],
+  "capturedAt": "2026-12-18T01:56:52.687Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "9cac9c3bb288a811e6f7c46963b73d0a92fa08cd3990d10392bbc39108277cf6",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "codex/approval-command-nav-deny.00-initial.screen.txt",
+      "screenSha256": "b31eba91ff945000b97a1368ad7d6648286909aca582756a6d4474d2ffceec8d",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-down",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "codex/approval-command-nav-deny.01-after-down.screen.txt",
+      "screenSha256": "de55d45a102f885e550dc01d01fd8a21700fc8b72e4ecf59e01013c20a71fb95",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-up",
+      "keys": [
+        "up"
+      ],
+      "tmuxKeys": [
+        "Up"
+      ],
+      "screenFile": "codex/approval-command-nav-deny.02-after-up.screen.txt",
+      "screenSha256": "b31eba91ff945000b97a1368ad7d6648286909aca582756a6d4474d2ffceec8d",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "codex/approval-command-nav-deny.03-after-esc.screen.txt",
+      "screenSha256": "e2355dc9b14f8745900c2ff84ee4925af81501a3ece7911ac21ef88303f9e6c7",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

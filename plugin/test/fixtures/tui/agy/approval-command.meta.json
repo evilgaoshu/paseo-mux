@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "approval-command",
+  "description": "Opt-in LLM-backed shell command approval dialog in accept-edits mode (session-only --settings workspace trust; host settings.json untouched; dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.5.32",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-4-carbon-low",
+    "--mode",
+    "accept-edits",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-18T01:53:46.109Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "d9d439dbb98aac3492f29bc928cd84b4e82b206082050bf63826ade872c4d61e"
+}

@@ -869,10 +869,12 @@ describe("option integrity, truncation, and navigability guards (#440)", () => {
   it("validates ALL real captured approval and trust fixtures without false truncation flags", () => {
     const cleanFixtures = [
       ["claude", "approval-bash"],
+      ["claude", "approval-bash-hook-wait"],
       ["claude", "approval-write"],
       ["claude", "trust-prompt"],
       ["codex", "approval-command"],
       ["codex", "trust-prompt"],
+      ["agy", "approval-command"],
       ["agy", "trust-prompt"],
       ["pi", "trust-prompt"],
     ] as const;

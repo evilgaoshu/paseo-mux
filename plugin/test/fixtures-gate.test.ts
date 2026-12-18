@@ -6,6 +6,8 @@ import { harnesses } from "../server/harness/registry.js";
 
 /** Maximum allowed size in bytes for any checked-in fixture file under `test/fixtures/`. */
 const MAX_FIXTURE_FILE_BYTES = 32 * 1024;
+/** Aggregate TUI fixture index (`tui/manifest.json`) tracks all static screens and interactive sequences. */
+const MAX_TUI_MANIFEST_BYTES = 64 * 1024;
 /** Multi-agent empirical slash-command catalog (`slash-effects/observed.json`) aggregates ~288 command rows across 4 CLIs. */
 const MAX_OBSERVED_CATALOG_BYTES = 256 * 1024;
 /** Maximum allowed non-empty JSONL lines per fixture file (prevents raw multi-turn transcript dumps). */
@@ -68,6 +70,7 @@ const REQUIRED_TUI_SCENARIOS: Readonly<Record<string, RequiredHarnessScenarios>>
       "idle",
       "trust-prompt",
       "approval-bash",
+      "approval-bash-hook-wait",
       "approval-write",
       "input-placeholder",
       "input-draft",
@@ -76,7 +79,12 @@ const REQUIRED_TUI_SCENARIOS: Readonly<Record<string, RequiredHarnessScenarios>>
       "input-bash-empty",
       "input-bash-draft",
     ],
-    requiredSequences: ["trust-prompt-allow", "trust-prompt-deny"],
+    requiredSequences: [
+      "trust-prompt-allow",
+      "trust-prompt-deny",
+      "approval-bash-nav-deny",
+      "approval-write-nav-deny",
+    ],
   },
   codex: {
     requiredFixtures: [
@@ -90,18 +98,19 @@ const REQUIRED_TUI_SCENARIOS: Readonly<Record<string, RequiredHarnessScenarios>>
       "input-bash-empty",
       "input-bash-draft",
     ],
-    requiredSequences: ["trust-prompt-allow", "trust-prompt-deny"],
+    requiredSequences: ["trust-prompt-allow", "trust-prompt-deny", "approval-command-nav-deny"],
   },
   agy: {
     requiredFixtures: [
       "trust-prompt",
+      "approval-command",
       "idle-ansi",
       "draft-ansi",
       "slash-popup-ansi",
       "mention-popup-ansi",
       "bash-mode-ansi",
     ],
-    requiredSequences: ["trust-prompt-nav-deny"],
+    requiredSequences: ["trust-prompt-nav-deny", "approval-command-nav-deny"],
   },
   pi: {
     requiredFixtures: ["idle", "trust-prompt"],
@@ -145,7 +154,11 @@ describe("fixture gate (Issue #151 Phase 5)", () => {
     for (const file of allFixtures) {
       if (file.size <= 0) empty.push(file.relPosix);
       const limit =
-        file.relPosix === "slash-effects/observed.json" ? MAX_OBSERVED_CATALOG_BYTES : MAX_FIXTURE_FILE_BYTES;
+        file.relPosix === "slash-effects/observed.json"
+          ? MAX_OBSERVED_CATALOG_BYTES
+          : file.relPosix === "tui/manifest.json"
+            ? MAX_TUI_MANIFEST_BYTES
+            : MAX_FIXTURE_FILE_BYTES;
       if (file.size > limit) {
         oversized.push(`${file.relPosix} (${file.size} bytes > ${limit})`);
       }

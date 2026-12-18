@@ -1,0 +1,17 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.0
+     ▀▀▀▀▀▀       user@example.test (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Carbon (Low)
+   ▄▀▀    ▀▀▄     /tmp/pmx-workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use the shell tool to run exactly this command and nothing else: touch PASEO_TUI_FIXTURE.txt
+
+● Ran (touch PASEO_TUI_FIXTURE.txt) (ctrl+o to expand)
+
+  ⎿  Interrupted · What should Antigravity CLI do instead?
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                     accept-edits · Gemini 4 Carbon · low

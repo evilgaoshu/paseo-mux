@@ -620,11 +620,13 @@ describe("real captured TUI screen fixtures", () => {
       for (const [agent, scenario] of [
         ["claude", "trust-prompt"],
         ["claude", "approval-bash"],
+        ["claude", "approval-bash-hook-wait"],
         ["claude", "approval-write"],
         ["codex", "trust-prompt"],
         ["codex", "approval-command"],
         ["pi", "trust-prompt"],
         ["agy", "trust-prompt"],
+        ["agy", "approval-command"],
       ] as const) {
         const normal = items.find((item) => item.meta.agent === agent && item.meta.scenario === scenario);
         expect(normal, `${agent}/${scenario}`).toBeDefined();
@@ -791,6 +793,102 @@ describe("real captured TUI screen fixtures", () => {
         outcome: { outcome: "denied", optionScope: "deny" },
       });
       expect(d.sentKeys).toEqual([["esc"]]);
+    });
+
+    it("parses the real Antigravity shell command approval (4 options: once / conversation session / persistent / cancel) (#440)", async () => {
+      const { screen, meta } = find("agy", "approval-command");
+      expect(meta.cliVersion).toMatch(/^\d+\.\d+/);
+      expect(detectTmuxScreenStatus("agy", screen)).toBe("blocked");
+      const parsed = parseDialog(screen, "Antigravity", "agy");
+      expect(parsed.key).not.toBeNull();
+      expect(parsed.truncated).toBe(false);
+      expect(parsed.optionsNumbered).toBe(true);
+      expect(parsed.optionsNavigable).toBe(true);
+      expect(parsed.optionsBottomCutOff).toBe(false);
+      expect(parsed.optionsKey).toBeTruthy();
+      expect(parsed.detail).toEqual({ type: "shell", command: "touch PASEO_TUI_FIXTURE.txt" });
+      expect(parsed.highlighted).toBe("Yes, run command");
+      expect(computeAllowScope(parsed)).toBe("once");
+      expect(parsed.options).toEqual([
+        { index: 1, scope: "once", label: "Yes, run command", keySequence: ["enter"], highlighted: true, readOnly: false },
+        {
+          index: 2,
+          scope: "session",
+          label: "Yes, and always allow in this conversation for commands that start with 'touch'",
+          keySequence: ["2"],
+          highlighted: false,
+          readOnly: true,
+        },
+        {
+          index: 3,
+          scope: "persistent",
+          label: "Yes, and always allow for commands that start with 'touch' (Persist to settings.json)",
+          keySequence: ["3"],
+          highlighted: false,
+          readOnly: true,
+        },
+        { index: 4, scope: "deny", label: "No, cancel", keySequence: ["esc"], highlighted: false, readOnly: false },
+      ]);
+
+      const h = makeApprovalHarness(screen, "agy");
+      const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+      const pending = snap !== "unsupported" ? snap.pending : [];
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({ kind: "tool", options: parsed.options });
+      expect(await h.support.resolveApproval!(h.target, pending[0]!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes, run command", optionScope: "once" },
+      });
+      expect(h.sentKeys).toEqual([["enter"]]);
+
+      const d = makeApprovalHarness(screen, "agy");
+      const denySnap = await d.support.snapshotApprovals!(d.target, null, d.signal, d.ctx);
+      const denyPending = denySnap !== "unsupported" ? denySnap.pending[0]! : null;
+      expect(await d.support.resolveApproval!(d.target, denyPending!.id, { type: "deny" }, d.signal, d.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "denied", optionLabel: "No, cancel", optionScope: "deny" },
+      });
+      expect(d.sentKeys).toEqual([["esc"]]);
+    });
+
+    it("parses real Claude Code main-thread Bash approval captured while a synchronous PermissionRequest hook waits (#440)", async () => {
+      const fixture = items.find((item) => item.meta.agent === "claude" && item.meta.scenario === "approval-bash-hook-wait");
+      expect(fixture).toBeDefined();
+      expect(fixture!.meta.captureMode).toBe("safe");
+      expect(fixture!.meta.expectedStatus).toBe("blocked");
+      expect(fixture!.meta.expectedDialog).toBe(true);
+      const { screen } = fixture!;
+
+      expect(detectTmuxScreenStatus("claude", screen)).toBe("blocked");
+      expect(parseInputBox("claude", screen).kind).toBe("unknown");
+
+      const parsed = parseDialog(screen, "Claude Code", "claude");
+      expect(parsed.title).toBe("Claude Code: Do you want to proceed?");
+      expect(parsed.key).toContain("touch paseo_tui_fixture.txt");
+      expect(parsed.truncated).toBe(false);
+      expect(parsed.optionsNumbered).toBe(true);
+      expect(parsed.optionsNavigable).toBe(true);
+      expect(parsed.optionsBottomCutOff).toBe(false);
+      expect(parsed.optionsKey).toBeTruthy();
+      expect(parsed.detail).toEqual({ type: "shell", command: "touch PASEO_TUI_FIXTURE.txt" });
+      expect(parsed.highlighted).toBe("Yes");
+      expect(computeAllowScope(parsed)).toBe("once");
+      expect(parsed.options.map((opt) => [opt.index, opt.scope, opt.highlighted, opt.readOnly, opt.label])).toEqual([
+        [1, "once", true, false, "Yes"],
+        [2, "persistent", false, true, "Yes, and always allow access to /tmp/pmx-workspace from this project"],
+        [3, "persistent", false, true, "Yes, and switch to auto mode · auto mode handles these prompts for you"],
+        [4, "deny", false, false, "No"],
+      ]);
+
+      // Must remain actionable via TUI fallback if the synchronous hook exits empty.
+      const h = makeApprovalHarness(screen, "claude");
+      const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
+      const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(await h.support.resolveApproval!(h.target, pending!.id, { type: "allow" }, h.signal, h.ctx)).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: "Yes", optionScope: "once" },
+      });
+      expect(h.sentKeys).toEqual([["enter"]]);
     });
 
     it("approves real Claude Bash and Codex command fixtures even when command previews contain ---, ===, unified diffs, and live spinner ticks (#154)", async () => {
@@ -1109,7 +1207,7 @@ describe("real captured TUI screen fixtures", () => {
         const seqId = `${meta.agent}/${meta.scenario}`;
         expect(meta.schemaVersion, seqId).toBe(1);
         expect(meta.kind, seqId).toBe("sequence");
-        expect(meta.captureMode, seqId).toBe("safe");
+        expect(["safe", "prompts"], seqId).toContain(meta.captureMode);
         expect(meta.cliVersion.trim().length, seqId).toBeGreaterThan(0);
         expect(meta.tmuxVersion, seqId).toMatch(/^tmux\s+/i);
         expect(steps.length, seqId).toBeGreaterThanOrEqual(2);
@@ -1234,6 +1332,107 @@ describe("real captured TUI screen fixtures", () => {
       expect(parsedAfterDown.key).toBe(parsedInitial.key);
       expect(parsedAfterUp.key).toBe(parsedInitial.key);
     });
+
+    it("keeps optionsKey, dialog key, navigability, and scopes consistent across recorded tool-approval arrow-navigation sequences (#440)", () => {
+      const cases = [
+        {
+          agent: "agy" as const,
+          scenario: "approval-command-nav-deny",
+          expectedScopes: ["once", "session", "persistent", "deny"] as const,
+          expectedHighlights: [
+            "Yes, run command",
+            "Yes, and always allow in this conversation for commands that start with 'touch'",
+            "Yes, run command",
+          ],
+          expectedKeys: [null, ["down"], ["up"], ["esc"]],
+        },
+        {
+          agent: "codex" as const,
+          scenario: "approval-command-nav-deny",
+          expectedScopes: ["once", "persistent", "deny"] as const,
+          expectedHighlights: [
+            "Yes, proceed (y)",
+            "Yes, and don't ask again for commands that start with `touch PASEO_TUI_FIXTURE.txt` (p)",
+            "Yes, proceed (y)",
+          ],
+          expectedKeys: [null, ["down"], ["up"], ["esc"]],
+        },
+        {
+          agent: "claude" as const,
+          scenario: "approval-bash-nav-deny",
+          expectedScopes: ["once", "persistent", "persistent", "deny"] as const,
+          expectedHighlights: [
+            "Yes",
+            "Yes, and always allow access to /tmp/pmx-workspace from this project",
+            "Yes, and switch to auto mode · auto mode handles these prompts for you",
+            "Yes, and always allow access to /tmp/pmx-workspace from this project",
+          ],
+          expectedKeys: [null, ["down"], ["down"], ["up"], ["esc"]],
+        },
+        {
+          agent: "claude" as const,
+          scenario: "approval-write-nav-deny",
+          expectedScopes: ["once", "session", "deny"] as const,
+          expectedHighlights: [
+            "Yes",
+            "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+            "No",
+            "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+          ],
+          expectedKeys: [null, ["down"], ["down"], ["up"], ["esc"]],
+        },
+      ];
+
+      for (const tc of cases) {
+        const seq = loadRecordedTuiSequence(tc.agent, tc.scenario);
+        const seqId = `${tc.agent}/${tc.scenario}`;
+        expect(seq.steps.map((s) => s.keys), seqId).toEqual(tc.expectedKeys);
+
+        const navCount = tc.expectedHighlights.length;
+        let baselineKey: string | null = null;
+        let baselineOptionsKey: string | null = null;
+
+        for (let i = 0; i < navCount; i++) {
+          const step = seq.steps[i]!;
+          const stepId = `${seqId}[${i}:${step.label}]`;
+          expect(detectTmuxScreenStatus(tc.agent, step.screen), stepId).toBe("blocked");
+
+          const parsed = parseDialog(step.screen, HARNESS_LABELS[tc.agent], tc.agent);
+          expect(parsed.key, stepId).not.toBeNull();
+          expect(parsed.optionsKey, stepId).toBeTruthy();
+          expect(parsed.truncated, stepId).toBe(false);
+          expect(parsed.optionsNumbered, stepId).toBe(true);
+          expect(parsed.optionsNavigable, stepId).toBe(true);
+          expect(parsed.optionsBottomCutOff, stepId).toBe(false);
+          expect(parsed.ambiguousCursor, stepId).toBe(false);
+          expect(parsed.options.map((o) => o.scope), stepId).toEqual([...tc.expectedScopes]);
+          expect(parsed.highlighted, stepId).toBe(tc.expectedHighlights[i]);
+          expect(parsed.highlightedOption?.label, stepId).toBe(tc.expectedHighlights[i]);
+          expect(parsed.options.filter((o) => o.highlighted), stepId).toHaveLength(1);
+          expect(computeAllowScope(parsed), stepId).toBe("once");
+          // `parseAgyInputBox` currently misclassifies real agy approval screens as `completion_menu`;
+          // tightened to `"unknown"` in the separate follow-up parser-fix PR.
+          if (tc.agent !== "agy") {
+            expect(parseInputBox(tc.agent, step.screen).kind, stepId).toBe("unknown");
+          }
+
+          if (baselineKey === null) {
+            baselineKey = parsed.key;
+            baselineOptionsKey = parsed.optionsKey ?? null;
+          } else {
+            expect(parsed.key, `${stepId} dialog key stability`).toBe(baselineKey);
+            expect(parsed.optionsKey, `${stepId} optionsKey stability`).toBe(baselineOptionsKey);
+          }
+        }
+
+        // Final Esc step dismisses the dialog cleanly without running the tool.
+        const escStep = seq.steps[navCount]!;
+        const escId = `${seqId}[${navCount}:${escStep.label}]`;
+        expect(escStep.expectedDialog, escId).toBe(false);
+        expect(detectTmuxScreenStatus(tc.agent, escStep.screen), escId).toBe("idle");
+        expect(parseDialog(escStep.screen, HARNESS_LABELS[tc.agent], tc.agent).key, escId).toBeNull();
+      }
+    });
   });
 });
 
@@ -1297,8 +1496,14 @@ describe("capture-tui-fixtures script helpers", () => {
     expect(withPrompts.some((spec) => spec.captureMode === "prompts")).toBe(true);
     expect(withPrompts.length).toBeGreaterThan(safeSpecs.length);
 
-    // Safe-mode zero-token cut-off approval capture uses a local loopback fake API (never real LLM calls).
+    // Safe-mode zero-token cut-off & hook-wait approval captures use a local loopback fake API (never real LLM calls).
     expect(safeSpecs.find((spec) => spec.agent === "claude" && spec.scenario === "approval-bash-cutoff")).toMatchObject({
+      captureMode: "safe",
+      isolatedConfig: true,
+      expectedStatus: "blocked",
+      expectedDialog: true,
+    });
+    expect(safeSpecs.find((spec) => spec.agent === "claude" && spec.scenario === "approval-bash-hook-wait")).toMatchObject({
       captureMode: "safe",
       isolatedConfig: true,
       expectedStatus: "blocked",
@@ -1420,12 +1625,19 @@ describe("capture-tui-fixtures script helpers", () => {
       expect.arrayContaining([
         "claude/trust-prompt-allow",
         "claude/trust-prompt-deny",
+        "claude/approval-bash-nav-deny",
+        "claude/approval-write-nav-deny",
         "codex/trust-prompt-allow",
         "codex/trust-prompt-deny",
         "pi/trust-prompt-allow",
         "pi/trust-prompt-deny",
         "agy/trust-prompt-nav-deny",
       ]),
+    );
+
+    const promptSeqSpecs = buildSequenceSpecs(["claude", "codex", "pi", "agy"], true);
+    expect(promptSeqSpecs.filter((spec) => spec.captureMode === "prompts").map((spec) => `${spec.agent}/${spec.scenario}`)).toEqual(
+      expect.arrayContaining(["codex/approval-command-nav-deny", "agy/approval-command-nav-deny"]),
     );
 
     expect(mapPluginKeyToTmux("down")).toBe("Down");

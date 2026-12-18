@@ -961,6 +961,24 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "1.5.32"
+    },
+    {
+      "agent": "claude",
+      "scenario": "approval-bash-hook-wait",
+      "screenFile": "claude/approval-bash-hook-wait.screen.txt",
+      "metaFile": "claude/approval-bash-hook-wait.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "agy",
+      "scenario": "approval-command",
+      "screenFile": "agy/approval-command.screen.txt",
+      "metaFile": "agy/approval-command.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "1.5.32"
     }
   ],
   "sequences": [
@@ -1026,12 +1044,40 @@
       "metaFile": "codex/new-worktree-picker-nav-back.meta.json",
       "stepCount": 5,
       "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "claude",
+      "scenario": "approval-bash-nav-deny",
+      "metaFile": "claude/approval-bash-nav-deny.meta.json",
+      "stepCount": 5,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "approval-write-nav-deny",
+      "metaFile": "claude/approval-write-nav-deny.meta.json",
+      "stepCount": 5,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "agy",
+      "scenario": "approval-command-nav-deny",
+      "metaFile": "agy/approval-command-nav-deny.meta.json",
+      "stepCount": 4,
+      "cliVersion": "1.6.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "approval-command-nav-deny",
+      "metaFile": "codex/approval-command-nav-deny.meta.json",
+      "stepCount": 4,
+      "cliVersion": "codex-cli 0.178.0"
     }
   ],
   "cliVersions": {
     "claude": "2.1.345 (Claude Code)",
-    "codex": "codex-cli 0.177.4",
-    "agy": "1.5.32",
+    "codex": "codex-cli 0.178.0",
+    "agy": "1.6.0",
     "pi": "1.10.0"
   }
 }

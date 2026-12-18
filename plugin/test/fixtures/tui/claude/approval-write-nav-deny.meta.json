@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "claude",
+  "scenario": "approval-write-nav-deny",
+  "description": "Interactive Write tool approval arrow-navigation & Esc sequence: initial (❯ 1. Yes) -> Down (❯ 2.) -> Down (❯ 3.) -> Up (❯ 2.) -> Esc (dialog dismissed, idle; zero tokens via loopback fake API)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "manual"
+  ],
+  "capturedAt": "2026-12-18T01:53:02.767Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "91934003445f3c153ad58445ff785dbfdf44d50faca4a9123d0355fb193c8176",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "claude/approval-write-nav-deny.00-initial.screen.txt",
+      "screenSha256": "caee22906ffd37b5d9a4d155cf6f969d140649449cd7d37a4638775020263edd",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-down-1",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "claude/approval-write-nav-deny.01-after-down-1.screen.txt",
+      "screenSha256": "be4ad33557698a443393e418593fcf82e5d79796c825f8f64060652baf86caa5",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-down-2",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "claude/approval-write-nav-deny.02-after-down-2.screen.txt",
+      "screenSha256": "9bbf693087f02ff39a1ef26f5459b1f74d369627bbb5721c4b08928a18d9d919",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-up",
+      "keys": [
+        "up"
+      ],
+      "tmuxKeys": [
+        "Up"
+      ],
+      "screenFile": "claude/approval-write-nav-deny.03-after-up.screen.txt",
+      "screenSha256": "be4ad33557698a443393e418593fcf82e5d79796c825f8f64060652baf86caa5",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 4,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "claude/approval-write-nav-deny.04-after-esc.screen.txt",
+      "screenSha256": "6438fb60847d51395698379635cf356cfe09089a0ac7245a7e435abbd38be0f7",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}
