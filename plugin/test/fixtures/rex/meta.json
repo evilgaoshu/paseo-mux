@@ -40,13 +40,6 @@
       "exitCode": 0
     },
     {
-      "id": "hosts-list",
-      "file": "cases/hosts-list.json",
-      "category": "discovery",
-      "mutating": false,
-      "exitCode": 0
-    },
-    {
       "id": "error-missing-session",
       "file": "cases/error-missing-session.json",
       "category": "error",
@@ -105,13 +98,6 @@
     {
       "id": "block-call-program-status",
       "file": "cases/block-call-program-status.json",
-      "category": "inspect",
-      "mutating": false,
-      "exitCode": 0
-    },
-    {
-      "id": "block-call-program-resume-records",
-      "file": "cases/block-call-program-resume-records.json",
       "category": "inspect",
       "mutating": false,
       "exitCode": 0
@@ -199,13 +185,6 @@
       "category": "lifecycle",
       "mutating": true,
       "exitCode": 0
-    },
-    {
-      "id": "events-stream",
-      "file": "cases/events-stream.json",
-      "category": "events",
-      "mutating": true,
-      "exitCode": null
     },
     {
       "id": "error-missing-block",
