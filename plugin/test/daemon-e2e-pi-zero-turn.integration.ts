@@ -977,17 +977,18 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
         expect(extractTimelineTexts(tlA).some((t) => t.text.includes("same-cwd-pane-B"))).toBe(false);
         expect(extractTimelineTexts(tlB).some((t) => t.text.includes("same-cwd-pane-A"))).toBe(false);
         expect(extractMuxMetadata(snapA)?.sessionRef?.value).not.toBe(extractMuxMetadata(snapB)?.sessionRef?.value);
-      } else {
-        await waitFor("both same-cwd tmux chats settled idle and active", async () => {
-          const [snapA, snapB] = await Promise.all([ctx.client.fetchAgent(agentA), ctx.client.fetchAgent(agentB)]);
-          return extractAgentStatus(snapA) === "idle" &&
-            extractAgentStatus(snapB) === "idle" &&
-            extractMuxMetadata(snapA)?.outcome === "active" &&
-            extractMuxMetadata(snapB)?.outcome === "active"
-            ? true
-            : undefined;
-        });
       }
+      // The transcript can attach before a polled backend (tmux, Rex) sees the turn end: archiving a running turn
+      // force-cancels it, so wait for both chats to settle first.
+      await waitFor("both same-cwd chats settled idle and active", async () => {
+        const [snapA, snapB] = await Promise.all([ctx.client.fetchAgent(agentA), ctx.client.fetchAgent(agentB)]);
+        return extractAgentStatus(snapA) === "idle" &&
+          extractAgentStatus(snapB) === "idle" &&
+          extractMuxMetadata(snapA)?.outcome === "active" &&
+          extractMuxMetadata(snapB)?.outcome === "active"
+          ? true
+          : undefined;
+      });
 
       // Clean up temporary same-cwd chats and panes before plugin reload test.
       await Promise.all([ctx.client.archiveAgent(agentA), ctx.client.archiveAgent(agentB)]);
