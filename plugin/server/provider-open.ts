@@ -137,57 +137,64 @@ async function handleDraftControlsProbe(
 
   let probeModel: string | undefined;
   let probeThinkingOption: string | undefined;
+  let probeMode: string | undefined;
   const origin = parseOriginOption(
     input.config.providerOptions?.[MUX_ORIGIN_OPTION],
     ctx.adapter,
     ctx.modelCache?.models,
   );
   if (
-    origin?.model &&
+    origin &&
     !ctx.consumedOrigins.has(origin.agentId) &&
     remoteHostOf(origin.terminalId) === null &&
     (!origin.paneId || remoteHostOf(origin.paneId) === null)
   ) {
-    const rawDraftModel = typeof input.config.model === "string" ? input.config.model.trim() : "";
-    const rawDraftThinking = typeof input.config.thinkingOption === "string" ? input.config.thinkingOption.trim() : "";
-    const draftIsNativeDefault = rawDraftModel === NATIVE_DEFAULT_MODEL;
-    let shouldEmitOriginConfig = !rawDraftModel;
-    if (!shouldEmitOriginConfig && draftIsNativeDefault) {
-      const nativeDefaultSelectable = await resolveNativeDefaultSelectable(ctx.adapter, ctx.modelCache, {
-        allowFastRead: true,
-        cwd: input.config.cwd,
-        signal: reqSignal,
-      });
-      if (ctx.isClosed() || reqSignal.aborted) return;
-      shouldEmitOriginConfig = !nativeDefaultSelectable;
+    if (origin.mode) {
+      const rawDraftMode = typeof input.config.mode === "string" ? input.config.mode.trim() : "";
+      if (!rawDraftMode) probeMode = origin.mode;
     }
-    let normalizedDraft: { model?: string; thinkingOption?: string } | null = null;
-    if (
-      !shouldEmitOriginConfig &&
-      rawDraftModel &&
-      !draftIsNativeDefault &&
-      typeof ctx.adapter.normalizeModelConfig === "function"
-    ) {
-      normalizedDraft = ctx.adapter.normalizeModelConfig(
-        { model: rawDraftModel, thinkingOption: rawDraftThinking || undefined },
-        ctx.modelCache?.models,
-      );
-      if (normalizedDraft.model && normalizedDraft.model !== rawDraftModel) {
-        shouldEmitOriginConfig = true;
+    if (origin.model) {
+      const rawDraftModel = typeof input.config.model === "string" ? input.config.model.trim() : "";
+      const rawDraftThinking = typeof input.config.thinkingOption === "string" ? input.config.thinkingOption.trim() : "";
+      const draftIsNativeDefault = rawDraftModel === NATIVE_DEFAULT_MODEL;
+      let shouldEmitOriginConfig = !rawDraftModel;
+      if (!shouldEmitOriginConfig && draftIsNativeDefault) {
+        const nativeDefaultSelectable = await resolveNativeDefaultSelectable(ctx.adapter, ctx.modelCache, {
+          allowFastRead: true,
+          cwd: input.config.cwd,
+          signal: reqSignal,
+        });
+        if (ctx.isClosed() || reqSignal.aborted) return;
+        shouldEmitOriginConfig = !nativeDefaultSelectable;
       }
-    }
-    if (shouldEmitOriginConfig) {
-      probeModel = normalizedDraft?.model ?? origin.model;
-      const candidateThinking =
-        normalizedDraft?.thinkingOption ??
-        (rawDraftThinking || (probeModel === origin.model ? origin.thinkingOption : undefined));
-      if (candidateThinking) {
-        const catalogModel = ctx.modelCache?.models?.find((model) => model.id === probeModel);
-        const validThinking =
-          !catalogModel ||
-          (catalogModel.thinkingLevels.length > 0 &&
-            (candidateThinking !== "off" || catalogModel.allowThinkingOff !== false));
-        if (validThinking) probeThinkingOption = candidateThinking;
+      let normalizedDraft: { model?: string; thinkingOption?: string } | null = null;
+      if (
+        !shouldEmitOriginConfig &&
+        rawDraftModel &&
+        !draftIsNativeDefault &&
+        typeof ctx.adapter.normalizeModelConfig === "function"
+      ) {
+        normalizedDraft = ctx.adapter.normalizeModelConfig(
+          { model: rawDraftModel, thinkingOption: rawDraftThinking || undefined },
+          ctx.modelCache?.models,
+        );
+        if (normalizedDraft.model && normalizedDraft.model !== rawDraftModel) {
+          shouldEmitOriginConfig = true;
+        }
+      }
+      if (shouldEmitOriginConfig) {
+        probeModel = normalizedDraft?.model ?? origin.model;
+        const candidateThinking =
+          normalizedDraft?.thinkingOption ??
+          (rawDraftThinking || (probeModel === origin.model ? origin.thinkingOption : undefined));
+        if (candidateThinking) {
+          const catalogModel = ctx.modelCache?.models?.find((model) => model.id === probeModel);
+          const validThinking =
+            !catalogModel ||
+            (catalogModel.thinkingLevels.length > 0 &&
+              (candidateThinking !== "off" || catalogModel.allowThinkingOff !== false));
+          if (validThinking) probeThinkingOption = candidateThinking;
+        }
       }
     }
   }
@@ -196,7 +203,8 @@ async function handleDraftControlsProbe(
     controls.length > 0 ||
     Object.keys(clearOptions).length > 0 ||
     probeModel !== undefined ||
-    probeThinkingOption !== undefined
+    probeThinkingOption !== undefined ||
+    probeMode !== undefined
   ) {
     ctx.emit({
       type: "session.config",
@@ -204,6 +212,7 @@ async function handleDraftControlsProbe(
       config: {
         ...(probeModel !== undefined ? { model: probeModel } : {}),
         ...(probeThinkingOption !== undefined ? { thinkingOption: probeThinkingOption } : {}),
+        ...(probeMode !== undefined ? { mode: probeMode } : {}),
         models: [],
         modes: [...(ctx.adapter.permissionModes?.modes ?? [])],
         thinkingOptions: [],
@@ -261,6 +270,7 @@ async function handleBindSessionOpen(
       }
       const config = { ...input.config };
       if (typeof config.model === "string" && config.model.trim() === NATIVE_DEFAULT_MODEL) delete config.model;
+      delete config.mode;
       await session.bind(config, input.requestId);
       if (ctx.isClosed() || reqSignal.aborted) session.close();
     } catch (error) {

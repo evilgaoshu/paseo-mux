@@ -296,7 +296,7 @@ function computeResetSeed(params: {
   requestedNativeDefaultModel: boolean;
   nativeDefaultSelectable: boolean;
   catalogModels?: readonly HarnessModel[] | null;
-}): { model?: string; thinkingOption?: string } | null {
+}): { model?: string; thinkingOption?: string; mode?: string } | null {
   const { adapter, config, eligibleOrigin, requestedNativeDefaultModel, nativeDefaultSelectable, catalogModels } = params;
   const rawConfigModel = typeof config.model === "string" ? config.model.trim() : "";
   const rawConfigThinking = typeof config.thinkingOption === "string" ? config.thinkingOption.trim() : "";
@@ -318,10 +318,18 @@ function computeResetSeed(params: {
     (!explicitResetToDefault && (sameAsOriginModel || (!model && !eligibleOrigin.model))
       ? eligibleOrigin.thinkingOption
       : undefined);
-  if (!model && !thinkingOption) return null;
+  const rawConfigMode = typeof config.mode === "string" ? config.mode.trim() : "";
+  const validConfigMode =
+    rawConfigMode &&
+    (!adapter.permissionModes || adapter.permissionModes.modes.some((candidate) => candidate.id === rawConfigMode))
+      ? rawConfigMode
+      : undefined;
+  const mode = validConfigMode ?? eligibleOrigin.mode;
+  if (!model && !thinkingOption && !mode) return null;
   return {
     ...(model ? { model } : {}),
     ...(thinkingOption ? { thinkingOption } : {}),
+    ...(mode ? { mode } : {}),
   };
 }
 

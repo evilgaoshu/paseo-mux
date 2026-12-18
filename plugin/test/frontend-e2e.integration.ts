@@ -15,7 +15,7 @@
  */
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, openSync, readdirSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -66,6 +66,13 @@ const FRONTEND_DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
       pattern: /Error handling message.*does-not-exist-e2e is not an existing folder/,
       reason:
         "Intentional negative test submits a non-existent folder in NewSheet to verify user-visible error toasts strip requestType=/code=handler_error.",
+    },
+    {
+      id: "intentional_runtime_permission_mode_refusal_ui",
+      pattern:
+        /session: set_agent_mode_request error.*(?:Provider does not support session\.configure|The permission mode of a running terminal session can only be changed in the terminal)/,
+      reason:
+        "Intentional UI test exercises runtime permission mode change refusal on a running mux-claude session.",
     },
   ],
 };
@@ -282,6 +289,7 @@ interface FakeClaudeEvent {
   pid: number;
   sessionId: string;
   event: string;
+  transcriptPath?: string;
   text?: string;
   command?: string;
   reason?: string;
@@ -885,6 +893,72 @@ esac
     // Declarative Mux composer pills must NOT appear on non-Mux / New Workspace draft composers (#194).
     expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-home").count()).toBe(0);
     expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model").count()).toBe(0);
+
+    // Verify Permission Mode selector in `+ New` / New Workspace draft composer for Claude Code (Mux) and Codex (Mux) (#455).
+    const modelTrigger = desktopPage.locator("[data-testid='combined-model-selector']:visible").first();
+    const modeTrigger = desktopPage.locator("[data-testid='mode-control']:visible").first();
+    await modelTrigger.click();
+    await desktopPage.getByText("Claude Code (Mux)", { exact: false }).first().click();
+    await desktopPage.getByText("Claude Sonnet", { exact: false }).first().click();
+    await waitFor(
+      "Claude Code (Mux) default mode label (Always ask) visible in New Workspace composer",
+      async () => {
+        if ((await modeTrigger.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = (await modeTrigger.innerText()).trim();
+        return /Always ask/i.test(text) ? text : undefined;
+      },
+      15_000,
+    );
+    await modeTrigger.click();
+    await waitFor(
+      "Claude Code (Mux) permission mode dropdown lists all 5 modes",
+      async () => {
+        const text = await readPageText(desktopPage);
+        return /Plan mode/i.test(text) &&
+          /Always ask/i.test(text) &&
+          /Accept file edits/i.test(text) &&
+          /Auto mode/i.test(text) &&
+          /\bBypass\b/i.test(text)
+          ? true
+          : undefined;
+      },
+      10_000,
+    );
+    await desktopPage.waitForTimeout(250);
+    await desktopPage.screenshot({ path: shot("01a-permission-mode-selector-claude-1280.png") });
+    await desktopPage.keyboard.press("Escape");
+
+    await modelTrigger.click();
+    await desktopPage.getByText("Codex (Mux)", { exact: false }).first().click();
+    await desktopPage.getByText("GPT-5.4 Codex", { exact: false }).first().click();
+    await waitFor(
+      "Codex (Mux) default mode label (Default permissions) visible in New Workspace composer",
+      async () => {
+        if ((await modeTrigger.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = (await modeTrigger.innerText()).trim();
+        return /Default permissions/i.test(text) ? text : undefined;
+      },
+      15_000,
+    );
+    await modeTrigger.click();
+    await waitFor(
+      "Codex (Mux) permission mode dropdown lists all 4 modes",
+      async () => {
+        const text = await readPageText(desktopPage);
+        return /Read-only/i.test(text) &&
+          /Default permissions/i.test(text) &&
+          /Auto-review/i.test(text) &&
+          /Full access/i.test(text)
+          ? true
+          : undefined;
+      },
+      10_000,
+    );
+    await desktopPage.waitForTimeout(250);
+    await desktopPage.screenshot({ path: shot("01b-permission-mode-selector-codex-1280.png") });
+    await desktopPage.keyboard.press("Escape");
   }, 90_000);
 
   it("shows /swarm in composer autocomplete for both start-of-line `/sw` and mid-line `hello /sw` (PR #169)", async () => {
@@ -1705,6 +1779,61 @@ esac
       15_000,
     );
   }, 90_000);
+
+  it("displays live permission mode updates from transcript evidence on a running mux-claude session and refuses runtime mode switches (#455)", async () => {
+    const eventsNow = await readFakeClaudeEvents(eventLogPath);
+    const activeInit = [...eventsNow].reverse().find((e) => e.event === "session_init" && e.transcriptPath);
+    expect(activeInit?.transcriptPath).toBeTruthy();
+
+    // Append a standalone `permission-mode` record for `acceptEdits` (distinct from both `f[0]` Plan mode and
+    // default Always ask, proving live transcript evidence drives Paseo's mode display without a new turn).
+    await appendFile(
+      activeInit!.transcriptPath!,
+      `${JSON.stringify({ type: "permission-mode", permissionMode: "acceptEdits", sessionId: activeInit!.newSessionId ?? activeInit!.sessionId })}\n`,
+      "utf8",
+    );
+
+    const modeControl = desktopPage.locator("[data-testid='mode-control']:visible").first();
+    await waitFor(
+      "running mux-claude chat displays live Accept file edits from transcript evidence",
+      async () => {
+        if ((await modeControl.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const text = (await modeControl.innerText()).trim();
+        return /Accept file edits/i.test(text) ? text : undefined;
+      },
+      15_000,
+    );
+    await desktopPage.screenshot({ path: shot("05a-running-session-permission-mode-1280.png") });
+
+    // Click the mode control on the running session and attempt to switch to Auto mode; verify Paseo surfaces
+    // the refusal toast and keeps `acceptEdits` (`Accept file edits`) unchanged.
+    await modeControl.click();
+    const autoOption = desktopPage.getByText(/Auto mode/i).first();
+    await autoOption.waitFor({ state: "visible", timeout: 5_000 });
+    await autoOption.click();
+    await waitFor(
+      "runtime mode change refusal toast visible and mode remains Accept file edits",
+      async () => {
+        const text = await readPageText(desktopPage);
+        const hasRefusal =
+          /Provider does not support session\.configure|only be changed in the terminal|not support/i.test(text);
+        if (!hasRefusal) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const currentLabel = (await modeControl.innerText()).trim();
+        return /Accept file edits/i.test(currentLabel) ? true : undefined;
+      },
+      10_000,
+    );
+    await desktopPage.waitForTimeout(250);
+    await desktopPage.screenshot({ path: shot("05b-runtime-mode-refusal-1280.png") });
+
+    const snap = await client.fetchAgent(fakeClaudeAgentId);
+    const modeId =
+      (snap as { agent?: { currentModeId?: string | null }; currentModeId?: string | null } | null)?.agent
+        ?.currentModeId ?? (snap as { currentModeId?: string | null } | null)?.currentModeId;
+    expect(modeId).toBe("acceptEdits");
+  }, 60_000);
 
   it("opens a pane in the right workspace/dir from group header + and prefills merged project groups (Issue #192, #239)", async () => {
     // --- Part C1: Single-workspace group header `+` (`mux.pane.create`) ---

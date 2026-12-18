@@ -130,6 +130,7 @@ export function parseClaudeSnapshot(
     ...(observation.lastTurnEndId ? { lastTurnEndId: observation.lastTurnEndId } : {}),
     ...(observation.model ? { model: observation.model } : {}),
     ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
+    ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
     ...(observation.usage ? { usage: observation.usage } : {}),
   };
 }
@@ -167,7 +168,7 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
     }),
     fold(state, newLines, startLineIndex) {
       const result = foldClaudeTranscriptLinesIncremental(state.transcript, newLines, startLineIndex);
-      if (result.kind === "noop") return;
+      if (result.kind === "noop" || result.kind === "metadata") return;
       if (result.kind === "append") {
         foldClaudeTimeline(state.timeline, result.entries);
         foldClaudeObservation(state.observation, result.entries);
@@ -223,6 +224,7 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
         ...(observation.lastTurnEndId ? { lastTurnEndId: observation.lastTurnEndId } : {}),
         ...(observation.model ? { model: observation.model } : {}),
         ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
+        ...(state.transcript.mode !== undefined ? { mode: state.transcript.mode } : {}),
         ...(observation.usage ? { usage: observation.usage } : {}),
         extendsPrevious(previous) {
           if (previous.chainIds.length === 0) return true;

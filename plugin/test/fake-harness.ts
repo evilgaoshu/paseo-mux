@@ -9,6 +9,7 @@ import type {
   LaunchSpec,
   PaneObservation,
   PendingDecision,
+  PermissionModesSpec,
   QuestionAnswer,
   ResolveResult,
   HarnessAdapter,
@@ -45,9 +46,10 @@ export class FakeTranscript {
   get lastEntry(): FakeTranscriptEntry | undefined { return this.entries.at(-1); }
   notify(): void { for (const listener of this.listeners) listener(); }
   readonly nativeSessionKey = "fake-session-1";
-  /** P3.5: what the transcript chain records as the last model / thinking level (undefined = nothing recorded). */
+  /** P3.5: what the transcript chain records as the last model / thinking level / mode (undefined = nothing recorded). */
   model: string | undefined;
   thinkingLevel: string | null | undefined;
+  mode: string | null | undefined;
 
   set(entries: FakeTranscriptEntry[]): void {
     this.entries = [...entries];
@@ -138,6 +140,8 @@ export interface FakeAdapterOptions {
   launch?: LaunchSpec | null;
   /** Default "fake"; `null` = no backend integration required. */
   muxIntegration?: string | null;
+  /** Optional permission mode catalog for this fake adapter. */
+  permissionModes?: PermissionModesSpec;
   /**
    * Pane-mode transcript seam: when set, `resolveTranscript` needs `ctx.pane` and returns a pane-backed
    * locator; every `snapshot()` re-reads the pane through this function (non-empty lines become
@@ -210,6 +214,7 @@ export function makeFakeAdapter(transcript?: FakeTranscript, options: FakeAdapte
           timestamps,
           ...(store.model !== undefined ? { model: store.model } : {}),
           ...(store.thinkingLevel !== undefined ? { thinkingLevel: store.thinkingLevel } : {}),
+          ...(store.mode !== undefined ? { mode: store.mode } : {}),
           turnState: !store.lastEntry || store.lastEntry.kind === "assistant" ? "idle" : "working",
           ...(store.lastEntry?.kind === "assistant" ? { lastTurnEnd: store.lastEntry.end ?? "completed", lastTurnEndId: store.lastEntry.id } : {}),
           chainHead: items.at(-1)?.id ?? null,
@@ -239,6 +244,7 @@ export function makeFakeAdapter(transcript?: FakeTranscript, options: FakeAdapte
     binding: options.binding ?? "native-ref",
     turnEvidence: options.turnEvidence ?? "transcript",
     ...(launch ? { launch } : {}),
+    ...(options.permissionModes ? { permissionModes: options.permissionModes } : {}),
     resolveTranscript: paneReader
       ? async (_ref, ctx) =>
           ctx.pane

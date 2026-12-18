@@ -197,7 +197,7 @@ export class ModelCache {
   }
 }
 
-interface Selection { model: string | null; thinkingLevel: string | null; }
+interface Selection { model: string | null; thinkingLevel: string | null; mode: string | null; }
 interface PendingRequest { answered: boolean; }
 
 function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, parent: AbortSignal, ms: number): Promise<T> {
@@ -223,9 +223,10 @@ export class ConfigController {
   private initialModel: string | undefined;
   private initialThinkingOption: string | undefined;
   private initialMode: string | undefined;
-  private resetSeed: { model?: string; thinkingOption?: string } | null = null;
+  private resetSeed: { model?: string; thinkingOption?: string; mode?: string } | null = null;
   private publishedModel: string | undefined;
   private publishedThinkingOption: string | undefined;
+  private publishedMode: string | undefined;
   private readonly answers = new Map<PendingRequest, (message: string, code: string) => void>();
 
   constructor(private readonly session: MuxHarnessSession) {
@@ -260,26 +261,50 @@ export class ConfigController {
     return Boolean(model && model.thinkingLevels.length === 0);
   }
 
-  /** Seed inherited model/thinking from an in-place reset so Turn 0 publishes them before transcript evidence arrives. */
-  seedResetConfig(seed: { model?: string | null; thinkingOption?: string | null }): void {
-    const normalized = this.normalizeSelection(seed);
-    this.resetSeed = normalized.model || normalized.thinkingOption ? normalized : null;
+  private normalizeMode(mode: unknown): string | undefined {
+    const raw = typeof mode === "string" ? mode.trim() : "";
+    if (!raw) return undefined;
+    if (this.adapter.permissionModes && !this.adapter.permissionModes.modes.some((candidate) => candidate.id === raw)) {
+      return undefined;
+    }
+    return raw;
   }
 
-  /** Record the initial Paseo session config so `muxOrigin` reflects what Paseo will clone on `/clear` or `/new`. */
-  seedInitialConfig(config: Pick<ProviderSessionConfig, "model" | "thinkingOption" | "mode">): void {
+  private resolveSnapshotMode(snapshot: TranscriptSnapshot | null | undefined, fallback: string | null): string | null {
+    if (snapshot?.mode === null) return null;
+    if (typeof snapshot?.mode === "string") return snapshot.mode;
+    return fallback;
+  }
+
+  /** Seed inherited model/thinking/mode from an in-place reset so Turn 0 publishes them before transcript evidence arrives. */
+  seedResetConfig(seed: { model?: string | null; thinkingOption?: string | null; mode?: string | null }): void {
+    const normalized = this.normalizeSelection(seed);
+    const mode = this.normalizeMode(seed.mode);
+    this.resetSeed =
+      normalized.model || normalized.thinkingOption || mode
+        ? { ...normalized, ...(mode ? { mode } : {}) }
+        : null;
+  }
+
+  /** Record the initial Paseo session config so Turn 0 launch mode and `muxOrigin` reflect the launched settings. */
+  seedInitialConfig(
+    config: Pick<ProviderSessionConfig, "model" | "thinkingOption" | "mode">,
+    options?: { seedMode?: boolean },
+  ): void {
     const normalized = this.normalizeSelection(config);
     this.initialModel = normalized.model ?? this.resetSeed?.model;
     this.initialThinkingOption = normalized.thinkingOption ?? this.resetSeed?.thinkingOption;
-    const rawMode = typeof config.mode === "string" ? config.mode.trim() : "";
-    this.initialMode = rawMode || undefined;
+    this.initialMode =
+      options?.seedMode === false
+        ? undefined
+        : (this.normalizeMode(config.mode) ?? this.resetSeed?.mode);
   }
 
   /** Effective Paseo-side model, thinking, and mode selection currently known for this session. */
   effectiveConfig(): { model?: string; thinkingOption?: string; mode?: string } {
     const model = this.publishedModel ?? this.initialModel;
     const thinkingOption = this.publishedThinkingOption ?? this.initialThinkingOption;
-    const mode = this.initialMode;
+    const mode = this.publishedMode ?? this.initialMode;
     return {
       ...(model ? { model } : {}),
       ...(thinkingOption ? { thinkingOption } : {}),
@@ -346,6 +371,7 @@ export class ConfigController {
     }
     return {
       ...(selection?.model ? { model: selection.model } : {}),
+      ...(selection?.mode ? { mode: selection.mode } : {}),
       ...(thinkingOption !== undefined ? { thinkingOption } : {}),
       models: [],
       modes: [...(this.adapter.permissionModes?.modes ?? [])],
@@ -362,9 +388,11 @@ export class ConfigController {
   ): boolean {
     if (!this.selection) return false;
     const state = this.stateOf(this.selection, providerOptions);
-    const key = JSON.stringify([state.model ?? null, state.thinkingOption ?? null]);
+    const key = JSON.stringify([state.model ?? null, state.thinkingOption ?? null, state.mode ?? null]);
     if (!force && !providerOptions && key === this.emittedKey) return false;
     this.emittedKey = key;
+    this.publishedMode = state.mode;
+    if (state.mode === undefined) this.initialMode = undefined;
     if (options?.authoritative) {
       this.publishedModel = state.model;
       this.publishedThinkingOption = state.thinkingOption;
@@ -421,7 +449,10 @@ export class ConfigController {
   private adopt(config: HarnessConfig): void {
     this.resetSeed = null;
     this.config = config;
-    this.selection = { model: config.model, thinkingLevel: config.thinkingLevel };
+    const snapshot = this.session.state.snapshot;
+    const mode = this.resolveSnapshotMode(snapshot, this.selection?.mode ?? this.initialMode ?? null);
+    if (snapshot?.mode === null) this.initialMode = undefined;
+    this.selection = { model: config.model, thinkingLevel: config.thinkingLevel, mode };
     this.cache.observeRuntime(config.model, config.thinkingLevel);
   }
 
@@ -447,33 +478,47 @@ export class ConfigController {
         this.adopt(config);
         return this.publish(false, mergedPatch, { authoritative: true });
       }
-    } else {
-      // Read-only model/thinking reporting from transcript for harnesses without `session.configure` (or backend-fallback panes).
+    } else if (this.session.state.outcome === "active") {
+      // Read-only model/thinking/mode reporting from transcript for harnesses without `session.configure` (or backend-fallback panes).
       const snapshot = this.session.state.snapshot;
-      if (this.session.state.outcome === "active" && snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
+      const resolvedMode = this.resolveSnapshotMode(snapshot, this.selection?.mode ?? this.initialMode ?? null);
+      if (snapshot?.mode === null) this.initialMode = undefined;
+      if (snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
         this.resetSeed = null;
         const normalized = this.normalizeSelection({ model: snapshot.model, thinkingOption: snapshot.thinkingLevel });
         const rawLevel = normalized.thinkingOption === "off" ? null : (normalized.thinkingOption ?? null);
         const resolvedLevel = this.isNonReasoningCatalogModel(normalized.model) ? null : rawLevel;
-        this.selection = { model: normalized.model ?? null, thinkingLevel: resolvedLevel };
+        this.selection = { model: normalized.model ?? null, thinkingLevel: resolvedLevel, mode: resolvedMode };
         this.cache.observeRuntime(this.selection.model, this.selection.thinkingLevel);
-        if (this.selection.model || this.selection.thinkingLevel) return this.publish(false, mergedPatch);
+        if (this.selection.model || this.selection.thinkingLevel || this.selection.mode) {
+          return this.publish(false, mergedPatch);
+        }
+      } else if (resolvedMode !== null && !this.resetSeed) {
+        this.selection = {
+          model: this.selection?.model ?? null,
+          thinkingLevel: this.selection?.thinkingLevel ?? null,
+          mode: resolvedMode,
+        };
+        return this.publish(false, mergedPatch);
       }
     }
     if (this.session.state.outcome === "active" && this.resetSeed) {
       const seed = this.resetSeed;
       this.resetSeed = null;
+      const snapshot = this.session.state.snapshot;
       const normalized = this.normalizeSelection(seed);
       const rawLevel = normalized.thinkingOption === "off" ? null : (normalized.thinkingOption ?? null);
       const resolvedLevel = this.isNonReasoningCatalogModel(normalized.model) ? null : rawLevel;
-      const selection: Selection = { model: normalized.model ?? null, thinkingLevel: resolvedLevel };
+      const resolvedMode = this.resolveSnapshotMode(snapshot, seed.mode ?? this.initialMode ?? null);
+      if (snapshot?.mode === null) this.initialMode = undefined;
+      const selection: Selection = { model: normalized.model ?? null, thinkingLevel: resolvedLevel, mode: resolvedMode };
       const state = this.stateOf(selection, mergedPatch);
       this.selection = selection;
       this.cache.observeRuntime(
         selection.model,
         state.thinkingOption === "off" ? null : (state.thinkingOption ?? null),
       );
-      if (state.model || state.thinkingOption) return this.publish(false, mergedPatch);
+      if (state.model || state.thinkingOption || state.mode) return this.publish(false, mergedPatch);
     }
     return false;
   }
@@ -503,8 +548,9 @@ export class ConfigController {
       snapshot.thinkingLevel !== undefined &&
       snapNorm.thinkingOption === undefined &&
       level(snapshot.thinkingLevel) !== level(previous?.thinkingLevel);
-    if (!modelChanged && !thinkingChanged && !rawThinkingCleared) return;
-    const current = this.selection ?? { model: null, thinkingLevel: null };
+    const modeChanged = snapshot.mode !== undefined && snapshot.mode !== previous?.mode;
+    if (!modelChanged && !thinkingChanged && !rawThinkingCleared && !modeChanged) return;
+    const current = this.selection ?? { model: null, thinkingLevel: null, mode: this.initialMode ?? null };
     const nextModel = modelChanged && snapNorm.model !== undefined ? snapNorm.model : current.model;
     let nextThinking =
       thinkingChanged && snapNorm.thinkingOption !== undefined
@@ -515,11 +561,17 @@ export class ConfigController {
     if (this.isNonReasoningCatalogModel(nextModel)) {
       nextThinking = null;
     }
+    const nextMode = modeChanged ? (snapshot.mode ?? null) : current.mode;
+    if (snapshot.mode === null) this.initialMode = undefined;
     const next: Selection = {
       model: nextModel,
       thinkingLevel: nextThinking,
+      mode: nextMode,
     };
-    if ((!hasModels || !this.selection) && !next.model && !next.thinkingLevel) return;
+    const clearingEmittedMode = Boolean(this.selection?.mode && next.mode === null);
+    if ((!hasModels || !this.selection) && !next.model && !next.thinkingLevel && !next.mode && !clearingEmittedMode) {
+      return;
+    }
     this.resetSeed = null;
     this.selection = next;
     this.cache.observeRuntime(next.model, next.thinkingLevel);

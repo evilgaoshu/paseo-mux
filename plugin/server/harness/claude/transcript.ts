@@ -1,4 +1,5 @@
 import { parseJsonlRecords } from "../jsonl-tail.js";
+import { normalizeClaudePermissionMode } from "./modes.js";
 
 export type Row = Record<string, unknown>;
 
@@ -30,7 +31,6 @@ const NOISE_TYPES = new Set([
   "atis-latch",
   "cost-state",
   "mode",
-  "permission-mode",
   "file-history-snapshot",
   "last-prompt",
   "queue-operation",
@@ -73,6 +73,7 @@ export interface ParsedClaudeTranscript {
   readonly title?: string;
   readonly fallbackModel?: string;
   readonly totalCostUsd?: number;
+  readonly mode?: string | null;
   readonly modelContextWindows?: ReadonlyMap<string, number>;
 }
 
@@ -267,6 +268,7 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
   let title: string | undefined;
   let fallbackModel: string | undefined;
   let totalCostUsd: number | undefined;
+  let mode: string | null | undefined;
   const modelContextWindows = new Map<string, number>();
 
   const allNodes: ClaudeEntry[] = [];
@@ -294,7 +296,14 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
       extractModelContextWindows(value.modelUsage, modelContextWindows);
       continue;
     }
+    if (type === "permission-mode") {
+      mode = normalizeClaudePermissionMode(value.permissionMode);
+      continue;
+    }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
+    if (type === "user" && value.permissionMode !== undefined) {
+      mode = normalizeClaudePermissionMode(value.permissionMode);
+    }
 
     const uuid = string(value.uuid);
     const parentUuid = value.parentUuid === null ? null : string(value.parentUuid);
@@ -319,6 +328,7 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
     title,
     fallbackModel,
     totalCostUsd,
+    ...(mode !== undefined ? { mode } : {}),
     ...(modelContextWindows.size > 0 ? { modelContextWindows } : {}),
   };
 }
@@ -327,6 +337,7 @@ export interface ClaudeTranscriptState {
   title?: string;
   fallbackModel?: string;
   totalCostUsd?: number;
+  mode?: string | null;
   modelContextWindows: Map<string, number>;
   allNodes: ClaudeEntry[];
   byUuid: Map<string, ClaudeEntry>;
@@ -361,6 +372,7 @@ export function createClaudeTranscriptState(): ClaudeTranscriptState {
 
 export type ClaudeFoldResult =
   | { kind: "noop" }
+  | { kind: "metadata" }
   | { kind: "append"; entries: ClaudeEntry[] }
   | { kind: "rebuild"; branch: ClaudeEntry[] };
 
@@ -381,6 +393,7 @@ export function foldClaudeTranscriptLinesIncremental(
 
   let needsRebuild = false;
   const appended: ClaudeEntry[] = [];
+  const prevMode = state.mode;
 
   for (const { lineIndex, value } of records) {
     if (value.isSidechain === true) continue;
@@ -404,7 +417,14 @@ export function foldClaudeTranscriptLinesIncremental(
       extractModelContextWindows(value.modelUsage, state.modelContextWindows);
       continue;
     }
+    if (type === "permission-mode") {
+      state.mode = normalizeClaudePermissionMode(value.permissionMode);
+      continue;
+    }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
+    if (type === "user" && value.permissionMode !== undefined) {
+      state.mode = normalizeClaudePermissionMode(value.permissionMode);
+    }
 
     const uuid = string(value.uuid);
     const parentUuid = value.parentUuid === null ? null : string(value.parentUuid);
@@ -497,6 +517,6 @@ export function foldClaudeTranscriptLinesIncremental(
     return { kind: "rebuild", branch: state.branch };
   }
 
-  if (!appended.length) return { kind: "noop" };
+  if (!appended.length) return state.mode !== prevMode ? { kind: "metadata" } : { kind: "noop" };
   return { kind: "append", entries: appended };
 }
