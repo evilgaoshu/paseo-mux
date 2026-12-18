@@ -23,8 +23,10 @@ const FLOATING_BOX_BODY_RE = /^\s*│.*│\s*$/;
 const PROMPT_GLYPH_LINE_RE = /^\s*(?:│\s*)?[❯›>](?:\s|$)/;
 
 export interface PanelMarkerDetectorOptions {
-  /** If any line in the visible viewport matches an exclusion predicate, return `false`. */
+  /** If any line in the selected panel/bottom region matches an exclusion predicate, return `false`. */
   readonly exclude?: readonly ((line: string) => boolean)[];
+  /** Optional screen-level exclusion predicate evaluated only after a line marker matches (e.g. active approval dialog). */
+  readonly excludeScreen?: (plainScreen: string) => boolean;
   /** Maximum trailing non-empty lines inspected from the visible viewport (default 60). */
   readonly maxLines?: number;
   /**
@@ -168,13 +170,21 @@ export function createPanelMarkerDetector(
 ): (screenText: string) => boolean {
   const maxLines = options.maxLines ?? DEFAULT_MAX_PANEL_LINES;
   const exclusions = options.exclude ?? [];
+  const excludeScreen = options.excludeScreen;
   return (screenText: string): boolean => {
-    const lines = visiblePanelLines(screenText, maxLines);
+    const plain = stripAnsi(screenText);
+    const lines = visiblePanelLines(plain, maxLines);
     if (lines.length === 0) return false;
-    if (exclusions.length > 0 && lines.some((line) => exclusions.some((exclude) => exclude(line)))) {
+    const region = selectPanelMarkerLines(lines, options);
+    if (exclusions.length > 0 && region.some((line) => exclusions.some((exclude) => exclude(line)))) {
       return false;
     }
-    const region = selectPanelMarkerLines(lines, options);
-    return region.some((line) => matchers.some((match) => match(line)));
+    if (!region.some((line) => matchers.some((match) => match(line)))) {
+      return false;
+    }
+    if (excludeScreen?.(plain)) {
+      return false;
+    }
+    return true;
   };
 }

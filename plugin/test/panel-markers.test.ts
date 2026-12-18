@@ -84,21 +84,6 @@ const CODEX_OPEN_PICKER_STEPS: ReadonlySet<string> = new Set([
   "codex/new-worktree-picker-nav-back.03-after-down.screen.txt",
 ]);
 
-/**
- * Known false positives exposed by real Claude Code 2.1.345 approval-navigation captures (#440):
- * when the cursor moves off option 1, Claude drops `tab to amend ·` and renders a standalone
- * `esc to cancel` footer, which `hasClaudePanelMarker` currently matches as a panel.
- * TODO: remove this set in the separate follow-up parser-fix PR once `hasClaudePanelMarker`
- * excludes live approval dialogs.
- */
-const KNOWN_CLAUDE_APPROVAL_NAV_PANEL_FALSE_POSITIVES: ReadonlySet<string> = new Set([
-  "claude/approval-bash-nav-deny.01-after-down-1.screen.txt",
-  "claude/approval-bash-nav-deny.02-after-down-2.screen.txt",
-  "claude/approval-bash-nav-deny.03-after-up.screen.txt",
-  "claude/approval-write-nav-deny.01-after-down-1.screen.txt",
-  "claude/approval-write-nav-deny.03-after-up.screen.txt",
-]);
-
 async function loadManifest(): Promise<FixtureManifest> {
   const raw = await readFile(path.join(FIXTURES_DIR, "manifest.json"), "utf8");
   return JSON.parse(raw) as FixtureManifest;
@@ -168,9 +153,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       for (const step of meta.steps) {
         const screen = await readFixtureScreen(step.screenFile);
         const plain = stripAnsi(screen);
-        const expected =
-          CODEX_OPEN_PICKER_STEPS.has(step.screenFile) ||
-          KNOWN_CLAUDE_APPROVAL_NAV_PANEL_FALSE_POSITIVES.has(step.screenFile);
+        const expected = CODEX_OPEN_PICKER_STEPS.has(step.screenFile);
         expect(adapter.detectTerminalPanelMarker!(screen), `${step.screenFile} (raw)`).toBe(expected);
         expect(adapter.detectTerminalPanelMarker!(plain), `${step.screenFile} (plain)`).toBe(expected);
       }
@@ -344,5 +327,11 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       "$0.000 (sub) 0.0%/1.0M (auto)",
     ].join("\n");
     expect(piAdapter.detectTerminalPanelMarker!(piTallSettingsPanelScrolledOffTop)).toBe(true);
+
+    // 5. Transcript prose mentioning an approval question above an open panel MUST NOT suppress panel detection.
+    const piModelPanel = await readFixtureScreen("pi/slash-model-1.5s.screen.txt");
+    expect(piAdapter.detectTerminalPanelMarker!(`User: Do you want to allow this?\n${piModelPanel}`)).toBe(true);
+    const claudeFastPanel = await readFixtureScreen("claude/slash-fast-5.0s.screen.txt");
+    expect(claudeAdapter.detectTerminalPanelMarker!(`● Do you want to proceed?\n${claudeFastPanel}`)).toBe(true);
   });
 });
