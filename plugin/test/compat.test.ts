@@ -8,8 +8,10 @@ import {
   compareVersions,
   parseVersion,
 } from "../server/compat.js";
-import { buildAgentCliBaselines, defaultAgentCliBaselines, harnesses } from "../server/harness/registry.js";
+import { buildAgentCliBaselines, harnesses } from "../server/harness/registry.js";
 import { compatWarningSchema } from "../shared/rpc.js";
+
+const defaultAgentCliBaselines = buildAgentCliBaselines(harnesses);
 
 const READ_COMPAT_SCRIPT = fileURLToPath(new URL("../../scripts/read-compat.mjs", import.meta.url));
 
@@ -181,7 +183,6 @@ describe("checkVersionCompat", () => {
 
 describe("checkCompat & harness registry baselines", () => {
   it("derives agent CLI baselines from registered adapters (skipping adapters without verifiedBaseline)", () => {
-    expect(buildAgentCliBaselines(harnesses)).toEqual(defaultAgentCliBaselines);
     expect(defaultAgentCliBaselines).toEqual({
       pi: "1.8.0",
       claude: "2.1.332",

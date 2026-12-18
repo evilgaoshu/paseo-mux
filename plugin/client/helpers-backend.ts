@@ -1,4 +1,4 @@
-import type { BackendKind, BackendsHealth, Diagnostics, PaseoUsageGuard } from "../shared/rpc.js";
+import type { BackendKind, Diagnostics, PaseoUsageGuard } from "../shared/rpc.js";
 
 /** Pure backend metadata, icon, health description, usage guard, and diagnostics formatting helpers. */
 
@@ -34,32 +34,6 @@ const BACKEND_ICON_SVGS: Record<BackendKind, string> = {
 /** Monochrome inline SVG markup (`fill="currentColor"`) for a Backend filter chip icon. */
 export function backendIconSvg(backend: BackendKind): string {
   return BACKEND_ICON_SVGS[backend];
-}
-
-export function describeBackends(backends: BackendsHealth | undefined): string[] {
-  if (!backends) return [];
-  const modeLabels = { auto: "Auto (herdr-core + Rex (Experimental) + tmux)", "herdr-core": "herdr-core only", rex: "Rex (Experimental) only", tmux: "tmux only" } as const;
-  const modeLabel = modeLabels[backends.mode];
-  const hcLine = backends.herdrCore
-    ? !backends.herdrCore.enabled
-      ? "herdr-core: disabled"
-      : backends.herdrCore.available
-        ? `herdr-core: connected${backends.herdrCore.version ? ` (${backends.herdrCore.version})` : ""} · ${backends.herdrCore.terminals} ${backends.herdrCore.terminals === 1 ? "terminal" : "terminals"}${backends.herdrCore.remoteTerminals && backends.herdrCore.remoteTerminals > 0 ? ` (+${backends.herdrCore.remoteTerminals} remote)` : ""}`
-        : `herdr-core: unavailable${backends.herdrCore.error ? ` (${backends.herdrCore.error})` : ""}`
-    : null;
-  const rexLine = backends.rex
-    ? !backends.rex.enabled
-      ? "Rex (Experimental): disabled"
-      : backends.rex.available
-        ? `Rex (Experimental): connected${backends.rex.version ? ` (${backends.rex.version})` : ""} · ${backends.rex.sessions} ${backends.rex.sessions === 1 ? "session" : "sessions"}${backends.rex.remoteSessions && backends.rex.remoteSessions > 0 ? ` (+${backends.rex.remoteSessions} remote)` : ""}`
-        : `Rex (Experimental): unavailable${backends.rex.error ? ` (${backends.rex.error})` : ""}`
-    : null;
-  const tmuxLine = !backends.tmux.enabled
-    ? "tmux: disabled"
-    : backends.tmux.available
-      ? `tmux: available${backends.tmux.version ? ` (${backends.tmux.version})` : ""} · ${backends.tmux.sessions} ${backends.tmux.sessions === 1 ? "session" : "sessions"}`
-      : `tmux: unavailable${backends.tmux.error ? ` (${backends.tmux.error})` : ""}`;
-  return [`Backend mode: ${modeLabel}`, ...(hcLine ? [hcLine] : []), ...(rexLine ? [rexLine] : []), tmuxLine];
 }
 
 /** Warn when Paseo daemon usage polling is not explicitly disabled in config.json. */

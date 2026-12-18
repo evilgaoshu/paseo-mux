@@ -4,7 +4,6 @@ import type { PluginSubscribeOptions, PluginSubscriptionHandle } from "@getpaseo
 import {
   classifyOverviewFreshness,
   createHostRecoveryCoordinator,
-  isReconnectConditionActive,
   nextReconnectEpisode,
   RECONNECT_GRACE_MS,
   RECONNECTING_STALE_REASON,
@@ -415,8 +414,10 @@ describe("overview-freshness pure state machine", () => {
   });
 
   it("never triggers reconnect on first load, older Paseo without useHosts, or permanently unsupported subscriptions", () => {
+    const startsEpisode = (input: Omit<Parameters<typeof nextReconnectEpisode>[1], "nowMs" | "lastUpdatedAt">) =>
+      nextReconnectEpisode(null, { ...input, nowMs: 1_000, lastUpdatedAt: 0 }) !== null;
     expect(
-      isReconnectConditionActive({
+      startsEpisode({
         hasData: false,
         hostStatus: "offline",
         subscriptionStatus: "connecting",
@@ -425,7 +426,7 @@ describe("overview-freshness pure state machine", () => {
     ).toBe(false);
 
     expect(
-      isReconnectConditionActive({
+      startsEpisode({
         hasData: true,
         hostStatus: null,
         subscriptionStatus: "unsupported",
@@ -434,7 +435,7 @@ describe("overview-freshness pure state machine", () => {
     ).toBe(false);
 
     expect(
-      isReconnectConditionActive({
+      startsEpisode({
         hasData: true,
         hostStatus: "online",
         subscriptionStatus: "fallback",
@@ -443,7 +444,7 @@ describe("overview-freshness pure state machine", () => {
     ).toBe(false);
 
     expect(
-      isReconnectConditionActive({
+      startsEpisode({
         hasData: true,
         hostStatus: "online",
         subscriptionStatus: "fallback",

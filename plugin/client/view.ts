@@ -142,10 +142,6 @@ export function paneHost(agent: Pick<OverviewAgent, "terminalId">): string {
   return remoteHostOf(agent.terminalId) ?? LOCAL_HOST;
 }
 
-export function matchesHost(agent: Pick<OverviewAgent, "terminalId">, hostFilter: HostFilter): boolean {
-  return hostFilter === "all" || paneHost(agent) === hostFilter;
-}
-
 const NO_SERVER_IDS: ReadonlySet<string> = new Set();
 
 /**
@@ -192,14 +188,6 @@ export function paneBackend(
     backendOf(agent) ??
     (workspace ? backendOf({ backend: workspace.backend, workspaceId: workspace.workspaceId ?? workspace.id }) : null)
   );
-}
-
-export function matchesBackend(
-  agent: Pick<OverviewAgent, "backend" | "terminalId">,
-  backendFilter: BackendFilter,
-  workspace?: { backend?: BackendKind; id?: string; workspaceId?: string },
-): boolean {
-  return backendFilter === "all" || paneBackend(agent, workspace) === backendFilter;
 }
 
 /** Case-insensitive match on what a row shows or could be looked up by: names, project, host, backend, place, harness, program, folder, pane id. */

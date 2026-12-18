@@ -7,11 +7,13 @@ import { codexLaunchArgs } from "../server/harness/codex/models.js";
 import { piLaunchArgs } from "../server/harness/pi/models.js";
 import {
   argvAlreadyHasFlags,
-  isLaunchConfigUnchangedForInProcessReset,
   planInPaneResetConfig,
   sameStringArray,
 } from "../server/reset-config.js";
 import { stripSessionArgsFromArgv } from "../server/backend/session-ref.js";
+
+const isLaunchConfigUnchangedForInProcessReset = (...args: Parameters<typeof planInPaneResetConfig>): boolean =>
+  planInPaneResetConfig(...args).unchanged;
 
 const BASE_CONFIG: ProviderSessionConfig = {
   cwd: "/repo",

@@ -14,14 +14,8 @@ import {
   DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
   createClaudeHookApprovalRuntime,
 } from "../server/harness/claude/hook-approval-decision.js";
-import {
-  extractHookScreenMatchTarget,
-  matchHookBashDialogOnScreen,
-  matchHookFileDialogOnScreen,
-  matchHookScreenDialog,
-  resolveUniqueHookScreenBinding,
-  type HookFileScreenMatchTarget,
-} from "../server/harness/claude/hook-approval-screen-handoff.js";
+import { matchHookBashDialogOnScreen, matchHookFileDialogOnScreen, matchHookScreenDialog, type HookFileScreenMatchTarget } from "../server/harness/claude/hook-approval-screen-match.js";
+import { extractHookScreenMatchTarget, resolveUniqueHookScreenBinding } from "../server/harness/claude/hook-approval-screen-handoff.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import type { HarnessAdapter, HookApprovalRuntime } from "../server/harness/types.js";
 import { HOOK_REQUEST_ID_PREFIX, HookDecisionBroker } from "../server/hook-decision-broker.js";

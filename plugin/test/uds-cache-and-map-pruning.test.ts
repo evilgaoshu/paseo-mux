@@ -20,7 +20,8 @@ import {
   PASEO_USAGE_GUARD_WARNING,
 } from "../server/paseo-usage-guard.js";
 import { createRexClient } from "../server/rex/client.js";
-import { clearFindOnPathCache, findOnPath, registerManagementRpcs } from "../server/rpc.js";
+import { clearFindOnPathCache, findOnPath } from "../server/rpc-support.js";
+import { registerManagementRpcs } from "../server/rpc.js";
 import { muxChatReconnectRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";

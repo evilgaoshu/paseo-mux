@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { withDeadline } from "../server/rpc.js";
+import { withDeadline } from "../server/rpc-support.js";
 import { MAX_READ_BYTES, TranscriptSummaryCache, cleanIso, cleanModel, confinedSessionPath, lexicallyInside, foldTranscriptLines, EMPTY_SUMMARY } from "../server/activity.js";
 
 const run = promisify(execFile);

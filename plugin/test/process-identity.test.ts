@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { processInstanceId, readLiveLocalProcess, type ProcessIdentityDeps } from "../server/harness/process-identity.js";
+import { readLiveLocalProcess, type ProcessIdentityDeps } from "../server/backend/process-instance.js";
+import { processInstanceId } from "../server/harness/process-identity.js";
 
 const psDeps = (stdout: string) => {
   const execFile = vi.fn<ProcessIdentityDeps["execFile"]>(async () => ({ stdout }));

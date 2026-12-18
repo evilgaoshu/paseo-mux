@@ -15,7 +15,7 @@ import { createMuxProvider } from "../server/provider.js";
 import { backendModeLabel } from "../client/backend-health.js";
 import { buildHealthCheckReport } from "../client/health-check.js";
 import { agentSpeech, harnessBadgeSpec } from "../client/helpers.js";
-import { backendLabel, describeBackends } from "../client/helpers-backend.js";
+import { backendLabel } from "../client/helpers-backend.js";
 import { classifyCache } from "../client/time.js";
 import { BACKEND_FILTERS, OVERVIEW_GROUP_OPTIONS, type FlatAgent } from "../client/view.js";
 import { backendSummary } from "../client/view-summary.js";
@@ -170,18 +170,6 @@ describe("Experimental labels for Rex and Generic (Phase 3A-1)", () => {
       tone: "success",
       text: "herdr-core · tmux",
     });
-
-    expect(
-      describeBackends({
-        mode: "rex",
-        rex: { enabled: true, available: false, version: null, sessions: 0, error: "not running" },
-        tmux: { enabled: false, available: false, version: null, sessions: 0, error: null },
-      }),
-    ).toEqual([
-      "Backend mode: Rex (Experimental) only",
-      "Rex (Experimental): unavailable (not running)",
-      "tmux: disabled",
-    ]);
   });
 
   it("marks Generic agents as experimental in harnessBadgeSpec, agentSpeech, and Health Check", () => {

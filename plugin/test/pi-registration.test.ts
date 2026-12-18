@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
-import { getHarness } from "../server/harness/registry.js";
+import { harnesses } from "../server/harness/registry.js";
 import { muxSettings } from "../shared/settings.js";
 
 describe("Pi cutover", () => {
@@ -37,7 +37,7 @@ describe("Pi cutover", () => {
         "mux-generic",
       ]);
       expect(registerProvider.mock.calls[0][0]).toMatchObject({ label: "Pi (Mux)", icon: "assets/pi-mux.svg" });
-      expect(getHarness("omp")).toBeUndefined();
+      expect(harnesses.find((adapter) => adapter.id === "omp")).toBeUndefined();
     } finally {
       stop();
     }

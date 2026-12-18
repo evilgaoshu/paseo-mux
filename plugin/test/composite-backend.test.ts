@@ -27,7 +27,8 @@ import {
 } from "../shared/rpc.js";
 import { muxSettings } from "../shared/settings.js";
 import { herdrCoreClientAttachSpec, openMuxTerminal, tmuxClientAttachSpec } from "../client/actions.js";
-import { backendLabel, backendOf, describeBackends } from "../client/helpers-backend.js";
+import { backendModeLabel } from "../client/backend-health.js";
+import { backendLabel, backendOf } from "../client/helpers-backend.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
 function mockBackend(handlers: {
@@ -589,7 +590,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(backendLabel("tmux")).toBe("tmux");
     expect(backendLabel("herdr-core")).toBe("herdr-core");
     expect(backendLabel("rex")).toBe("Rex (Experimental)");
-    expect(describeBackends(overview.backends)).toContain("Backend mode: Auto (herdr-core + Rex (Experimental) + tmux)");
+    expect(backendModeLabel(overview.backends!.mode)).toBe("Auto (herdr-core + Rex (Experimental) + tmux)");
     expect(tmuxClientAttachSpec("tmux:%1", "tmux:ws:$0")).toEqual({ command: "tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] });
     expect(tmuxClientAttachSpec("tmux:bad-pane")).toBeNull();
     expect(herdrCoreClientAttachSpec("hc:t6")).toEqual({ command: "herdr-core", args: ["attach", "t6"] });

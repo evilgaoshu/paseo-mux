@@ -22,7 +22,8 @@ import {
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
-import { createHerdrCoreClient, type HerdrCoreClient, resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
+import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
+import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-core/client.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 
 const execFileAsync = promisify(execFile);

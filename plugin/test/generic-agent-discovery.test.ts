@@ -3,8 +3,9 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import type { AgentInfo, PaneProcessInfo, PaneProcessInfoProcess } from "../server/backend/protocol.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
-import { GENERIC_AGENT_KINDS, GENERIC_AGENT_PROBES } from "../server/harness/generic/probes.js";
-import { buildAgentProbeTable, createResolver, harnesses } from "../server/harness/registry.js";
+import { GENERIC_AGENT_PROBES } from "../server/harness/generic/probes.js";
+import { createResolver } from "../server/harness/resolve.js";
+import { buildAgentProbeTable, harnesses } from "../server/harness/registry.js";
 import { detectHcAgentKind, type HcTerminal } from "../server/herdr-core/parse.js";
 import { createMuxProvider } from "../server/provider.js";
 import { detectRexAgentKind } from "../server/rex/block-inspect.js";
@@ -74,7 +75,7 @@ function detectAllBackends(proc: PaneProcessInfo, statusApp?: string) {
 
 describe("generic CLI agent discovery across tmux, herdr-core, and rex (#248)", () => {
   it("exposes an explicit allowlist of generic probes wired through genericAdapter and buildAgentProbeTable", () => {
-    expect(GENERIC_AGENT_KINDS).toEqual(["omp", "opencode", "gemini", "aider"]);
+    expect(GENERIC_AGENT_PROBES.map((probe) => probe.kind)).toEqual(["omp", "opencode", "gemini", "aider"]);
     expect(genericAdapter.processProbes).toBe(GENERIC_AGENT_PROBES);
 
     // Dedicated adapters always take precedence over generic processProbes even if ordered differently.

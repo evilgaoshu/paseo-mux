@@ -53,17 +53,13 @@ import {
 } from "./hook-approval-screen-handoff.js";
 
 export {
-  CLAUDE_HOOK_ALLOWED_TOOLS,
-  CLAUDE_HOOK_INTERACTIVE_DENYLIST,
   DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
   DEFAULT_HOOK_CONFIRM_WINDOW_MS,
   HOOK_TIMEOUT_WITHDRAW_NOTE,
-  SUBAGENT_MAX_HOOK_WAIT_MS,
   checkClaudeHookToolEligibility,
   formatClaudeHookApprovalCard,
   resolveCandidateLocalTerminalIds,
   resolveHookWaitMs,
-  sanitizeDenyFeedback,
 } from "./hook-approval-format.js";
 
 const MAX_TRACKED_SESSIONS = 64;

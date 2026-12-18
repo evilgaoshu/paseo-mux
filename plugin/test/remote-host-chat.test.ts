@@ -5,12 +5,10 @@ import {
   filterAliasTargetHosts,
   formatRemoteHostOptionLabel,
   localTerminalIdOnRemote,
-  matchRemoteHost,
   normalizeRemoteHostAliases,
   pickRemoteBoundChat,
   remoteBoundIndex,
   remoteHostOf,
-  remoteMuxProviders,
   resolveRemoteHost,
   validateRemoteHostAlias,
   type RemoteAgentListEntry,
@@ -18,7 +16,7 @@ import {
 } from "../client/helpers.js";
 import { primaryRowAction, rowActions, type RemoteHostTargetState } from "../client/helpers-row-actions.js";
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
-import { MUX_PERSISTENCE_VERSION, summarizeRemoteMuxProviders } from "../shared/remote.js";
+import { MUX_PERSISTENCE_VERSION, summarizeRemoteMuxProviders, matchRemoteHost, remoteMuxProviders } from "../shared/remote.js";
 import { muxSettings } from "../shared/settings.js";
 import { PERSISTENCE_VERSION } from "../server/binding.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";

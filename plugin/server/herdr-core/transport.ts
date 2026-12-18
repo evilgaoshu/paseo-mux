@@ -7,7 +7,6 @@ import { hcCoreStateDir } from "./session-resolve.js";
 export const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 /** Message of herdr-core's `BackendError("aborted", ...)`, passed to the shared `raceAbort`. */
 export const HC_ABORT_MESSAGE = "herdr-core request aborted";
-export const PROMPT_REQUEST_TIMEOUT_MS = 15000;
 /**
  * Default watch window (ms) passed to `herdr-core` `terminal.interrupt` (`timeout` in seconds).
  * Kept shorter than `TurnTracker`'s 10s `interruptPendingMs` so stubborn programs do not stall

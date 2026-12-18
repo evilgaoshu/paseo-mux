@@ -20,9 +20,7 @@ import {
 import {
   DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS,
   emptyHookStatusFallbackReasons,
-  listHookEventFilesBounded,
   listHookEventFilesBoundedDetailed,
-  readLocalPaneHookStatus,
   readLocalPaneHookStatusDetailed,
   resolveHookFirstStatus,
   resolveHookFirstStatusWithOutcome,
@@ -38,6 +36,9 @@ import { createRexClient, type RexClient, type RexExecFn, writeRexSessionHook } 
 import { applyRexBlockEvent, refreshRexBlockState } from "../server/rex/block-events.js";
 import { RexBlockRegistry, RexTransport, resolveRexCoreConfig } from "../server/rex/core.js";
 import { DisposeScope } from "../server/backend/dispose-scope.js";
+
+const readLocalPaneHookStatus = async (params: Parameters<typeof readLocalPaneHookStatusDetailed>[0]) =>
+  (await readLocalPaneHookStatusDetailed(params)).hook;
 import type { RexBlockInspectState } from "../server/rex/parse.js";
 import { createTmuxClient, TMUX_FIELD_SEP, type TmuxClient, type TmuxExecFn } from "../server/tmux/client.js";
 import { writeTmuxSessionHook } from "../server/tmux/hooks.js";
@@ -266,18 +267,6 @@ describe("server/backend/hook-status.ts", () => {
         activePermission: null,
       }),
     ).toBe("blocked");
-  });
-
-  it("listHookEventFilesBounded returns [] on timeout or error without stalling", async () => {
-    const t0 = Date.now();
-    const timedOut = await listHookEventFilesBounded(dir, 25, () => new Promise<string[]>(() => {}));
-    expect(timedOut).toEqual([]);
-    expect(Date.now() - t0).toBeLessThan(400);
-
-    const errored = await listHookEventFilesBounded(dir, 50, async () => {
-      throw new Error("EIO");
-    });
-    expect(errored).toEqual([]);
   });
 
   it("enforces remote isolation, missing session/proc checks, timeout, and error fail-closed semantics", async () => {

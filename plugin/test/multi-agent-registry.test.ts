@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { harnesses, getHarness } from "../server/harness/registry.js";
+import { harnesses } from "../server/harness/registry.js";
 import { createResolver } from "../server/harness/resolve.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -14,6 +14,8 @@ import { diagnosticsSchema, muxOverviewRpc } from "../shared/rpc.js";
 import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "../shared/settings.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
 import { FakeBackend } from "./fake-backend.js";
+
+const getHarness = (id: string) => harnesses.find((adapter) => adapter.id === id);
 
 let fake: FakeBackend;
 let dir: string;

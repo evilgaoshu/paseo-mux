@@ -109,7 +109,6 @@ const ErrorText = () => null;
 const HarnessBadge = () => null;
 const IconButton = () => null;
 const RowButton = () => null;
-const StatusGlyph = () => null;
 
 vi.mock("../client/ui/primitives.js", () => ({
   BackendIcon,
@@ -119,7 +118,6 @@ vi.mock("../client/ui/primitives.js", () => ({
   HarnessBadge,
   IconButton,
   RowButton,
-  StatusGlyph,
 }));
 
 interface ElementNode {

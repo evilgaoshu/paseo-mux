@@ -102,11 +102,6 @@ export interface AgyObservation {
   lastTurnEndId?: string;
 }
 
-/** Extract an effort/thinking suffix from an Antigravity model ID (e.g. `gemini-4-neon-high` -> `"high"`). */
-export function extractAgyThinkingLevel(model: string | undefined): string | undefined {
-  return splitAgyModelEffort(model).thinkingLevel;
-}
-
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)

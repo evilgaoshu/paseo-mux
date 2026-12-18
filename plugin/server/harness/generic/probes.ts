@@ -362,9 +362,6 @@ const GENERIC_AGENT_SPECS: readonly GenericAgentProbeSpec[] = [
   },
 ];
 
-/** Canonical backend agent kinds explicitly allowlisted for generic discovery. */
-export const GENERIC_AGENT_KINDS: readonly string[] = GENERIC_AGENT_SPECS.map((spec) => spec.kind);
-
 /** Neutral process & app-hint probes for allowlisted generic CLI agents, injected via `buildAgentProbeTable`. */
 export const GENERIC_AGENT_PROBES: readonly AgentProcessProbe[] = GENERIC_AGENT_SPECS.map((spec) => ({
   kind: spec.kind,

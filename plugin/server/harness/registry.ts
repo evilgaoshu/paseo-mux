@@ -12,18 +12,8 @@ import {
   type AgentProcessProbe,
 } from "../backend/agent-probes.js";
 
-export { createResolver } from "./resolve.js";
-
 /** Dedicated adapters win for their backend agent kinds; the generic adapter is the single `"any"` fallback (resolve.ts). */
 export const harnesses: readonly HarnessAdapter[] = [piAdapter, claudeAdapter, codexAdapter, agyAdapter, genericAdapter];
-
-export const harnessById: Readonly<Record<string, HarnessAdapter>> = Object.fromEntries(
-  harnesses.map((adapter) => [adapter.id, adapter]),
-);
-
-export function getHarness(id: string): HarnessAdapter | undefined {
-  return harnessById[id];
-}
 
 /** Derive allowlisted agent CLI version probe targets from registered adapters declaring `cliVersion`. */
 export function buildAgentCliVersionTargets(adapters: readonly HarnessAdapter[] = harnesses): AgentCliVersionTarget[] {
@@ -40,9 +30,6 @@ export function buildAgentCliVersionTargets(adapters: readonly HarnessAdapter[] 
   return targets;
 }
 
-/** Default agent CLI version targets derived from the built-in harness registry. */
-export const defaultAgentCliVersionTargets: readonly AgentCliVersionTarget[] = buildAgentCliVersionTargets(harnesses);
-
 /** Derive verified agent CLI baselines from registered adapters declaring `cliVersion.verifiedBaseline`. */
 export function buildAgentCliBaselines(adapters: readonly HarnessAdapter[] = harnesses): Record<string, string> {
   const baselines: Record<string, string> = {};
@@ -53,9 +40,6 @@ export function buildAgentCliBaselines(adapters: readonly HarnessAdapter[] = har
   }
   return baselines;
 }
-
-/** Default verified agent CLI baselines derived from the built-in harness registry. */
-export const defaultAgentCliBaselines: Readonly<Record<string, string>> = buildAgentCliBaselines(harnesses);
 
 /**
  * Build a neutral `AgentProbeTable` from registered `HarnessAdapter`s.

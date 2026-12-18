@@ -223,9 +223,10 @@ afterEach(() => {
 });
 
 async function loadHooks() {
-  // Computed specifier: keep react-native ambient types out of server tsconfig.json.
-  const modPath = "../client/ui/hooks.js";
-  return (await import(modPath)) as {
+  // Computed specifiers: keep react-native ambient types out of server tsconfig.json.
+  const modPaths = ["../client/ui/hooks.js", "../client/ui/base-hooks.js", "../client/ui/window-focus.js"];
+  const modules = await Promise.all(modPaths.map((modPath) => import(modPath) as Promise<Record<string, unknown>>));
+  return Object.assign({}, ...modules) as {
     OVERVIEW_ERROR_REFETCH_MAX_MS: number;
     WINDOW_IDLE_MS: number;
     WINDOW_ATTENTION_CHECK_MS: number;

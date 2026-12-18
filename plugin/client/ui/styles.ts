@@ -447,7 +447,6 @@ export function useStyles(theme: Theme, compact: boolean) {
       paneMetaTail: { flexShrink: 0 },
       // A pane name is user-set (up to 200 chars): keep it whole when short, but never let it push the tail off the line.
       paneMetaPin: { flexShrink: 0, maxWidth: "50%" as const },
-      glyph: { width: 18, alignItems: "center" as const, justifyContent: "center" as const, flexShrink: 0 },
       unseenDot: { width: 8, height: 8, borderRadius: RADIUS.pill, backgroundColor: p.statusSuccess, flexShrink: 0 },
       leadingBadgeWrap: { position: "relative" as const, flexShrink: 0 },
       cornerDot: {

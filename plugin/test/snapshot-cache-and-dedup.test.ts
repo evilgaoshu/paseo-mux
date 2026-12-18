@@ -10,10 +10,8 @@ import { BackendError, type BackendSubscription } from "../server/backend/types.
 import { persistenceOf } from "../server/binding.js";
 import { harnesses } from "../server/harness/registry.js";
 import { createResolver } from "../server/harness/resolve.js";
-import {
-  createHerdrCoreClient,
-  DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
-} from "../server/herdr-core/client.js";
+import { DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS } from "../server/herdr-core/transport.js";
+import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient } from "../server/rex/client.js";
 import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import { MuxHarnessSession } from "../server/session.js";

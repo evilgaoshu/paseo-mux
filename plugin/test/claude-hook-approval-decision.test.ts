@@ -19,26 +19,8 @@ import { buildDiagnostics } from "../server/diagnostics.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { ViewerLeaseTracker } from "../server/finished-unseen-leases.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
-import {
-  CLAUDE_HOOK_ALLOWED_TOOLS,
-  CLAUDE_HOOK_INTERACTIVE_DENYLIST,
-  DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
-  HOOK_TIMEOUT_WITHDRAW_NOTE,
-  SUBAGENT_MAX_HOOK_WAIT_MS,
-  checkClaudeHookToolEligibility,
-  createClaudeHookApprovalRuntime,
-  formatClaudeHookApprovalCard,
-  resolveHookWaitMs,
-  sanitizeDenyFeedback,
-} from "../server/harness/claude/hook-approval-decision.js";
-import {
-  HOOK_MAX_ANCESTORS,
-  HOOK_MAX_CLOCK_SKEW_MS,
-  buildHookPendingApproval,
-  computeHookToolInputHash,
-  evaluateConfirmationTransition,
-  type HookConfirmationTracker,
-} from "../server/harness/claude/hook-approval-format.js";
+import { DEFAULT_HOOK_APPROVAL_WAIT_SECONDS, HOOK_TIMEOUT_WITHDRAW_NOTE, checkClaudeHookToolEligibility, createClaudeHookApprovalRuntime, formatClaudeHookApprovalCard, resolveHookWaitMs } from "../server/harness/claude/hook-approval-decision.js";
+import { HOOK_MAX_ANCESTORS, HOOK_MAX_CLOCK_SKEW_MS, buildHookPendingApproval, computeHookToolInputHash, evaluateConfirmationTransition, type HookConfirmationTracker, CLAUDE_HOOK_ALLOWED_TOOLS, CLAUDE_HOOK_INTERACTIVE_DENYLIST, SUBAGENT_MAX_HOOK_WAIT_MS, sanitizeDenyFeedback } from "../server/harness/claude/hook-approval-format.js";
 import { sanitizeHookText } from "../server/harness/kit/hook-text-sanitize.js";
 import { MAX_DIALOG_CHARS } from "../server/harness/tui-approval-detail.js";
 import type {

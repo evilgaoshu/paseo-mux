@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { decodePluginPersistence, muxChats } from "../server/rpc.js";
+import { decodePluginPersistence, muxChats } from "../server/rpc-chats.js";
 import { RestartError } from "../server/restart.js";
 import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";

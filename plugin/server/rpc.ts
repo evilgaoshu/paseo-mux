@@ -24,29 +24,7 @@ import { checkDirectory } from "./rpc-support.js";
 
 // The management RPCs live in `rpc-*.ts` by domain; this entry point keeps the public surface and wires them up.
 export type { ManagementDeps } from "./rpc-context.js";
-export { DEFAULT_FIND_ON_PATH_TTL_MS, clearFindOnPathCache, findOnPath, withDeadline, checkDirectory } from "./rpc-support.js";
-export {
-  DEFAULT_BACKGROUND_STATE_POLL_MS,
-  DEFAULT_STATE_POLL_LEASE_MS,
-} from "./rpc-state-poll.js";
-export {
-  DEFAULT_MAX_OVERVIEW_BUILD_FAILURES,
-  DEFAULT_OVERVIEW_PUSH_COALESCE_MS,
-  DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS,
-  MAX_OVERVIEW_SUBSCRIPTIONS,
-  MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT,
-} from "./rpc-overview-sub.js";
-export {
-  MAX_VIEWER_SUBSCRIPTIONS,
-  MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT,
-  PANE_SEEN_NEGATIVE_CACHE_INITIAL_TTL_MS,
-  PANE_SEEN_NEGATIVE_CACHE_FAST_MISSES,
-  PANE_SEEN_NEGATIVE_CACHE_TTL_MS,
-  PANE_SEEN_NEGATIVE_CACHE_STREAK_GRACE_MS,
-  PANE_SEEN_NEGATIVE_CACHE_MAX_ENTRIES,
-  paneSeenNegativeCacheTtlMs,
-} from "./rpc-pane-seen.js";
-export { decodePluginPersistence, muxChats } from "./rpc-chats.js";
+export { DEFAULT_FIND_ON_PATH_TTL_MS } from "./rpc-support.js";
 
 export function registerManagementRpcs(server: Pick<PluginServerContext, "handle">, deps: ManagementDeps): () => void {
   const check = deps.checkDirectory ?? checkDirectory;
