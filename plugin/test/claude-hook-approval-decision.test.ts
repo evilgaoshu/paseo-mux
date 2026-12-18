@@ -3309,7 +3309,7 @@ describe("9. Non-once allow fallback & isolation on hook-backed approvals (#440)
     const resolveSpy = vi.spyOn(rig.broker, "resolve");
 
     for (const option of [
-      { index: 1, label: "Yes, and switch to accept edits for this session", scope: "session" as const },
+      { index: 1, label: "Yes, allow this command for this session", scope: "session" as const },
       { index: 1, label: "Yes, and always allow access to /tmp/pmx-workspace from this project", scope: "persistent" as const },
       { index: 0, label: "Yes, I trust this folder", scope: "once" as const, workspaceTrust: true },
     ]) {
@@ -3408,7 +3408,7 @@ describe("9. Non-once allow fallback & isolation on hook-backed approvals (#440)
     const res = await rig.runtime.approvalSupport.resolveApproval!(
       makeTarget(),
       subId,
-      { type: "allow", option: { index: 1, label: "Always allow", scope: "persistent" } },
+      { type: "allow", option: { index: 1, label: "Yes, and always allow access to /tmp/pmx-workspace from this project", scope: "persistent" } },
       undefined,
       ctx,
     );
@@ -3425,7 +3425,7 @@ describe("9. Non-once allow fallback & isolation on hook-backed approvals (#440)
     const ctx = { pane: rig.session.observation, status: "blocked" as const };
     const persistentDecision = {
       type: "allow" as const,
-      option: { index: 1, label: "Always allow", scope: "persistent" as const },
+      option: { index: 1, label: "Yes, and always allow access to /tmp/pmx-workspace from this project", scope: "persistent" as const },
     };
 
     // 1. Unknown / missing ID -> not_pending
@@ -3499,7 +3499,7 @@ describe("9. Non-once allow fallback & isolation on hook-backed approvals (#440)
         target,
         id,
         decision.type === "allow"
-          ? { type: "allow", option: { index: 1, label: "Yes, and always allow", scope: "persistent" } }
+          ? { type: "allow", option: { index: 1, label: "Yes, and always allow access to /tmp/pmx-workspace from this project", scope: "persistent" } }
           : decision,
         signal,
         ctx,

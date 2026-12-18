@@ -44,11 +44,11 @@ export function buildOptionActionId(
 }
 
 /**
- * Fail-closed gate determining which recognised `session` / `persistent` options on a screen approval card
+ * Fail-closed gate determining which recognised `session` / `persistent` options on an approval card
  * are eligible to be exposed as secondary buttons (before checking full-description budget fit).
  *
  * Returns an empty list whenever ANY safety gate fails:
- * - hook or companion transport (hook cards are strictly one-time Allow / Deny)
+ * - companion transport, or subagent hook cards (subagent prompts are strictly one-time Allow / Deny)
  * - truncated dialog or card (`entry.truncated`)
  * - non-`"once"` allow scope (workspace-trust stays `[Trust folder, Deny]`; `"none"` stays `[Deny]`)
  * - options failed structural navigability checks (`entry.optionsNavigable !== true`, non-contiguous indices,
@@ -62,7 +62,8 @@ export function collectActionableNonOnceOptions(
   entry: PendingApproval,
   allowScope: ApprovalAllowScope | undefined,
 ): ApprovalOptionDescriptor[] {
-  if (entry.transport === "hook" || entry.transport === "companion") return [];
+  if (entry.transport === "companion") return [];
+  if (entry.transport === "hook" && entry.subagent === true) return [];
   if (entry.truncated) return [];
   if (allowScope !== "once") return [];
   const options = entry.options;
@@ -107,7 +108,8 @@ function secondaryActionLabel(opt: ApprovalOptionDescriptor, duplicateLabels: Re
  * 1. Primary (`variant: "primary"`, `id: "allow"`): `Allow once` / `Trust folder` / `Allow` (omitted when `"none"`)
  * 2. Secondary (`variant: "secondary"`, `id: "allow-opt:<index>:<scope>:<hash8>"`): recognised narrow `session` /
  *    `persistent` options in terminal order, labelled with the CLI's verbatim option text (only when
- *    `allowScope === "once"`, non-hook, non-truncated, and passed by caller; mode changes are never offered)
+ *    `allowScope === "once"`, non-companion, non-subagent hook, non-truncated, and passed by caller; mode changes are
+ *    never offered)
  * 3. Danger (`variant: "danger"`, `id: "deny"`): `Deny`
  */
 export function buildToolActionsAndMap(
@@ -147,8 +149,8 @@ export function buildToolActionsAndMap(
   const primary: ProviderPermissionAction = { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" };
   const allowSecondary =
     actionableNonOnce.length > 0 &&
-    entry.transport !== "hook" &&
     entry.transport !== "companion" &&
+    !(entry.transport === "hook" && entry.subagent === true) &&
     !entry.truncated;
   if (!allowSecondary) {
     return {

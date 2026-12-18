@@ -1,5 +1,13 @@
 import { remoteHostOf } from "../../shared/remote.js";
-import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, type GuardedSendKeysResult, type PaneProcessInfo } from "../backend/protocol.js";
+import { hashGuardedScreen } from "../backend/guarded-write.js";
+import {
+  AgentInfoSchema,
+  GuardedSendKeysResultSchema,
+  PaneProcessIdentityResultSchema,
+  PaneProcessInfoResultSchema,
+  type GuardedSendKeysResult,
+  type PaneProcessInfo,
+} from "../backend/protocol.js";
 import { extractErrorCode } from "../log.js";
 import { isDialogOptionsNavigable, isModeChangingOptionLabel, isOptionLabelTruncated, type ApprovalHarnessId } from "./approval-options.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "./process-identity.js";
@@ -236,6 +244,150 @@ export interface NavigateAndConfirmParams {
 export type NavigateAndConfirmResult =
   | { readonly ok: true; readonly result: Extract<GuardedSendKeysResult, { type: "ok" }>; readonly live: ParsedDialog; readonly matched: ApprovalOptionDescriptor }
   | { readonly ok: false; readonly response: ResolveResult };
+
+/** Verify live `agent_status === "blocked"` via `agent.get` (fails closed on error or non-blocked status). */
+export async function checkLiveApprovalBlocked(
+  request: BackendRequestFn,
+  paneId: string,
+  signal?: AbortSignal,
+  messages?: { readonly failed?: (error: unknown) => string; readonly invalid?: string; readonly notBlocked?: string },
+): Promise<LiveBlockedCheckResult> {
+  let raw: unknown;
+  try {
+    raw = await request("agent.get", { target: paneId }, { signal });
+  } catch (error) {
+    return {
+      ok: false,
+      code: "unavailable",
+      reason: "agent_get_failed",
+      message: messages?.failed
+        ? messages.failed(error)
+        : `Could not verify live terminal status before sending key: ${error instanceof Error ? error.message : String(error)}`,
+      errorCode: extractErrorCode(error),
+    };
+  }
+  const parsed = raw && typeof raw === "object" ? AgentInfoSchema.safeParse((raw as { agent?: unknown }).agent) : null;
+  if (!parsed?.success) {
+    return {
+      ok: false,
+      code: "unavailable",
+      reason: "agent_get_invalid",
+      message: messages?.invalid ?? "Could not verify live agent status before sending key.",
+    };
+  }
+  if (parsed.data.agent_status !== "blocked") {
+    return {
+      ok: false,
+      code: "already_resolved",
+      reason: "not_blocked",
+      message: messages?.notBlocked ?? "The agent is no longer waiting for approval.",
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Send keys via `pane.guarded_send_keys` with `approval_dialog` screen hash and `expected_pid`,
+ * latching `uncertain` on any post-write rejection, malformed reply, or transport error.
+ */
+export async function sendGuardedApprovalKeys(params: {
+  readonly request: BackendRequestFn;
+  readonly paneId: string;
+  readonly expectedPid: number;
+  readonly keys: readonly string[];
+  readonly screenSnapshot: string;
+  readonly signal?: AbortSignal;
+  readonly postWrite?: boolean;
+  readonly isStillActive?: () => boolean;
+  readonly onNotActive?: () => ResolveResult;
+  readonly onBeforeRequest?: () => void;
+  readonly onClearIfActive?: () => void;
+  readonly onPreWriteReject: (
+    code: string,
+    message: string,
+    extra: { readonly guardedCode: "screen_changed" | "process_changed" | "unavailable"; readonly mode: Extract<GuardedSendKeysResult, { type: "rejected" }>["mode"] },
+  ) => ResolveResult;
+  readonly onUncertain: (reason: string, message: string, errorCode?: string) => ResolveResult;
+  readonly preWriteMessages?: { readonly screenChanged?: string; readonly processChanged?: string; readonly unavailable?: string };
+}): Promise<GuardedKeyWriteAttempt> {
+  const postWrite = params.postWrite === true;
+  if (params.isStillActive && !params.isStillActive()) {
+    return postWrite
+      ? { ok: false, uncertain: true, response: params.onUncertain("nav_superseded", "This approval request changed after navigation started; check the terminal.") }
+      : { ok: false, uncertain: false, response: params.onNotActive?.() ?? { type: "rejected", code: "not_pending", message: "This approval request is no longer active." } };
+  }
+  params.onBeforeRequest?.();
+  let writeResult: GuardedSendKeysResult;
+  try {
+    const raw = await params.request(
+      "pane.guarded_send_keys",
+      {
+        pane_id: params.paneId,
+        keys: params.keys,
+        expected_screen_hash: hashGuardedScreen(params.screenSnapshot, "approval_dialog"),
+        expected_pid: params.expectedPid,
+        screen: { source: "visible", strip_ansi: true },
+        screen_hash_mode: "approval_dialog",
+      },
+      { signal: params.signal },
+    );
+    const parsed = GuardedSendKeysResultSchema.safeParse(raw);
+    if (!parsed.success) {
+      return { ok: false, uncertain: true, response: params.onUncertain("malformed_guarded_reply", "Unexpected pane.guarded_send_keys reply.") };
+    }
+    writeResult = parsed.data;
+  } catch (error) {
+    return { ok: false, uncertain: true, response: params.onUncertain("guarded_send_error", error instanceof Error ? error.message : String(error), extractErrorCode(error)) };
+  }
+  if (writeResult.type === "rejected") {
+    if (writeResult.code === "screen_changed" || writeResult.code === "process_changed") params.onClearIfActive?.();
+    if (postWrite) {
+      return {
+        ok: false,
+        uncertain: true,
+        response: params.onUncertain(
+          `nav_write_${writeResult.code}`,
+          writeResult.code === "process_changed"
+            ? "The foreground process in the terminal changed after navigation started; check the terminal."
+            : "The terminal changed before the next key could be sent; check the terminal.",
+        ),
+      };
+    }
+    const mode = writeResult.mode;
+    if (writeResult.code === "screen_changed") {
+      return {
+        ok: false,
+        uncertain: false,
+        response: params.onPreWriteReject(
+          "dialog_changed",
+          params.preWriteMessages?.screenChanged ?? "The terminal screen changed before the key could be sent; review the new card or decide in the terminal.",
+          { guardedCode: "screen_changed", mode },
+        ),
+      };
+    }
+    if (writeResult.code === "process_changed") {
+      return {
+        ok: false,
+        uncertain: false,
+        response: params.onPreWriteReject(
+          "identity_mismatch",
+          params.preWriteMessages?.processChanged ?? (writeResult.message || "The foreground process in the terminal changed."),
+          { guardedCode: "process_changed", mode },
+        ),
+      };
+    }
+    return {
+      ok: false,
+      uncertain: false,
+      response: params.onPreWriteReject(
+        "unavailable",
+        params.preWriteMessages?.unavailable ?? (writeResult.message || "Could not verify the terminal before sending key."),
+        { guardedCode: "unavailable", mode },
+      ),
+    };
+  }
+  return { ok: true, result: writeResult };
+}
 
 /**
  * Single-step guarded arrow navigation + verified confirm with a strict post-first-write `uncertain` latch.

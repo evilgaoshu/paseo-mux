@@ -593,6 +593,19 @@ export class ApprovalController {
     if (this.pendingConfirmations.size > 0) this.startLoop({ skipImmediate: true });
   }
 
+  /** Settle an in-flight card from an outcome observed while its resolve was pending. */
+  private async settleFromSeen(card: Card, seen: DecisionRecord): Promise<void> {
+    card.outcomeSeen = undefined;
+    if (seen.outcome === "withdrawn") {
+      const note = seen.note ?? "Card withdrawn; decide in the terminal";
+      await this.withdraw(card, note, note, { inHandler: true, transport: seen.transport });
+    } else if (seen.source === "paseo") {
+      await this.settleOwn(card, seen);
+    } else {
+      await this.external(card, seen, { inHandler: true });
+    }
+  }
+
   private async withdraw(
     card: Card,
     note: string,
@@ -756,6 +769,21 @@ export class ApprovalController {
         this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
           "The conversation lists what was decided, but Paseo's own record of this permission may show your click.");
       }
+    } else if (result.type === "rejected" && result.stillPending === true) {
+      if (seen) {
+        // An outcome (e.g. hook timeout, disconnect, Stop, or terminal decision) arrived while
+        // pre-fallback verification was in flight; settle from it instead of re-emitting a dead card.
+        await this.settleFromSeen(card, seen);
+        if (IDENTITY_REFUSALS.has(result.code)) void this.session.live.reconcile();
+        if (seen.outcome === "withdrawn") this.startLoop();
+      } else {
+        // Pre-fallback verification failed with zero side effects: the hook request is still waiting,
+        // so keep the card open and trigger a poll to refresh or withdraw if state changed.
+        this.reemit(card);
+        this.notice("approval-not-sent", "warning", "Your decision was not sent", result.message || "The agent refused it.");
+        if (IDENTITY_REFUSALS.has(result.code)) void this.session.live.reconcile();
+        this.startLoop();
+      }
     } else if (result.type === "rejected" && result.code === "dialog_changed") {
       // Nothing was written; the next poll shows a fresh card for the request now on screen.
       const note = "Card withdrawn: the terminal now shows a different request";
@@ -765,38 +793,54 @@ export class ApprovalController {
     } else if (result.type === "rejected" && result.code === "not_pending" && (result.superseded || this.isSuperseded(permissionId))) {
       await this.withdraw(card, SUPERSEDED_WITHDRAW_NOTE, SUPERSEDED_WITHDRAW_NOTE, { inHandler: true });
     } else if (result.type === "rejected" && NO_LONGER_PENDING_REFUSALS.has(result.code)) {
-      const note = "Card withdrawn: this request is no longer waiting for approval";
-      await this.withdraw(card, note, note, { inHandler: true });
-      this.notice(
-        "approval-no-longer-pending",
-        "info",
-        "No longer waiting for approval",
-        result.message || "This request is no longer waiting for approval.",
-      );
+      if (seen) {
+        await this.settleFromSeen(card, seen);
+      } else {
+        const note = "Card withdrawn: this request is no longer waiting for approval";
+        await this.withdraw(card, note, note, { inHandler: true });
+        this.notice(
+          "approval-no-longer-pending",
+          "info",
+          "No longer waiting for approval",
+          result.message || "This request is no longer waiting for approval.",
+        );
+      }
     } else if (result.type === "rejected" && IDENTITY_REFUSALS.has(result.code)) {
       const note = "Card withdrawn: the agent changed; decide in the terminal";
       await this.withdraw(card, note, note, { inHandler: true });
       this.notice("approval-agent-changed", "warning", "The agent changed", "The agent changed; decide in the terminal.");
       void this.session.live.reconcile();
     } else if (result.type === "rejected") {
-      if (card.native.kind === "tool" && card.native.transport === "hook" && result.code !== "invalid_decision") {
-        // The hook broker finalized and closed the waiting connection on this pre-write refusal,
-        // so the hook card can no longer be answered; withdraw it cleanly instead of re-emitting.
-        const note = result.message || "Card withdrawn: decision was not sent; decide in the terminal";
-        await this.withdraw(card, note, note, { inHandler: true, transport: "hook" });
+      if (seen) {
+        await this.settleFromSeen(card, seen);
       } else {
-        // Refused before anything was written: nothing happened, so the same card comes back.
-        this.reemit(card);
+        if (card.native.kind === "tool" && card.native.transport === "hook" && result.code !== "invalid_decision") {
+          // The hook broker finalized and closed the waiting connection on this pre-write refusal,
+          // so the hook card can no longer be answered; withdraw it cleanly instead of re-emitting.
+          const note = result.message || "Card withdrawn: decision was not sent; decide in the terminal";
+          await this.withdraw(card, note, note, { inHandler: true, transport: "hook" });
+        } else {
+          // Refused before anything was written: nothing happened, so the same card comes back.
+          this.reemit(card);
+        }
+        this.notice("approval-not-sent", "warning", "Your decision was not sent",
+          `${result.message || "The agent refused it."}${PRE_WRITE_REFUSALS.has(result.code) ? "" : ` (${result.code})`}`);
       }
-      this.notice("approval-not-sent", "warning", "Your decision was not sent",
-        `${result.message || "The agent refused it."}${PRE_WRITE_REFUSALS.has(result.code) ? "" : ` (${result.code})`}`);
     } else if (seen) {
       // The write was uncertain but a poll already saw how it ended.
-      if (seen.outcome === "withdrawn") {
-        const note = seen.note ?? "Card withdrawn; decide in the terminal";
-        await this.withdraw(card, note, note, { inHandler: true, transport: seen.transport });
-      } else if (seen.source === "paseo") await this.settleOwn(card, seen);
-      else await this.external(card, seen, { inHandler: true });
+      await this.settleFromSeen(card, seen);
+    } else if (card.native.kind === "tool" && card.native.transport === "hook") {
+      // A hook card whose delivery or post-fallback screen handoff ended uncertain is already finalized
+      // in the broker and cannot be re-answered; withdraw immediately with an explicit warning.
+      const note = result.message || "Your decision could not be confirmed; check the terminal";
+      await this.withdraw(card, note, note, { inHandler: true, transport: "hook" });
+      this.notice(
+        "approval-uncertain",
+        "warning",
+        "Your decision may not have reached the agent",
+        result.message || "Could not confirm whether your decision reached the agent. Check the terminal.",
+      );
+      this.startLoop();
     } else {
       card.state = "open";
       card.visible = false;

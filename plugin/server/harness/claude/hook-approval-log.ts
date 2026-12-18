@@ -122,7 +122,7 @@ export function logHookConfirmationSettled(
 
 export function logHookInterruptResult(
   paneId: string,
-  outcome: "interrupted" | "rejected" | "uncertain",
+  outcome: "interrupted" | "pending" | "rejected" | "uncertain",
   count: number,
 ): void {
   const fields = { adapter: "claude", paneId, outcome, count };

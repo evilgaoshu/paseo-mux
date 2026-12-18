@@ -224,6 +224,19 @@ export class PromptInterruptController {
         state.tracker.interruptRequested();
         return;
       }
+      if (hookInterrupt.type === "pending") {
+        session.emit({
+          type: "session.notice",
+          sessionId: session.sessionId,
+          notice: {
+            id: "interrupt-pending",
+            severity: "warning",
+            title: "Interrupt was not sent",
+            description: hookInterrupt.message,
+          },
+        });
+        return;
+      }
       const canCloseOverlay =
         state.terminalOverlay !== "closed" &&
         agent.agent_status !== "blocked" &&

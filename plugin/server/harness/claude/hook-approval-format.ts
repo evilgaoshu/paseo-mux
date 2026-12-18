@@ -17,6 +17,7 @@ import { MAX_DIALOG_CHARS } from "../tui-approval-detail.js";
 import type {
   ApprovalAllowScope,
   ApprovalContext,
+  ApprovalOptionDescriptor,
   BackendRequestFn,
   ConfigTarget,
   HarnessHostContext,
@@ -640,17 +641,27 @@ export async function readClaudeLifecycleEvents(params: {
 
 /** Assemble a `PendingApproval` card from an admitted broker entry and its sanitized template. */
 export function buildHookPendingApproval(
-  requestId: string,
+  cardId: string,
   admittedAt: number,
   card: HookCardTemplate,
-  options?: { readonly subagent?: boolean; readonly waitMs?: number },
+  options?: {
+    readonly subagent?: boolean;
+    readonly waitMs?: number;
+    readonly supersedes?: string;
+    readonly screenOptions?: {
+      readonly options: readonly ApprovalOptionDescriptor[];
+      readonly optionsKey: string;
+      readonly optionsNavigable: true;
+    } | null;
+  },
 ): PendingApproval {
   const waitMs =
     typeof options?.waitMs === "number" && Number.isFinite(options.waitMs) && options.waitMs > 0
       ? options.waitMs
       : undefined;
+  const attachScreen = !options?.subagent && !card.truncated && card.allowScope === "once" && options?.screenOptions != null;
   return {
-    id: requestId,
+    id: cardId,
     kind: "tool",
     toolName: card.toolName,
     title: card.title,
@@ -658,9 +669,17 @@ export function buildHookPendingApproval(
     detail: card.detail,
     overviewSummarySource: card.overviewSummarySource,
     allowScope: card.allowScope,
+    ...(attachScreen
+      ? {
+          options: options!.screenOptions!.options,
+          optionsKey: options!.screenOptions!.optionsKey,
+          optionsNavigable: true,
+        }
+      : {}),
     ...(card.truncated
       ? { truncated: true, ...(card.truncationReason ? { truncationReason: card.truncationReason } : {}) }
       : {}),
+    ...(options?.supersedes ? { supersedes: options.supersedes } : {}),
     transport: "hook",
     ...(options?.subagent ? { subagent: true } : {}),
     ...(waitMs !== undefined ? { waitMs } : {}),

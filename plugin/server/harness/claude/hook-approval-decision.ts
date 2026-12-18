@@ -1,4 +1,5 @@
 import { remoteHostOf } from "../../../shared/remote.js";
+import { sleep as defaultSleep } from "../../backend/async.js";
 import type { HookEventRecord, ReadHookEventsOptions } from "../../backend/hook-events.js";
 import { liveForegroundPids } from "../../backend/hook-store.js";
 import { readLocalProcessStartTimeMs } from "../../backend/process-start-time.js";
@@ -7,7 +8,7 @@ import type { HookBrokerChangeEvent, HookPendingEntry } from "../../hook-decisio
 import type { HookDecisionConnection, HookWireRequest } from "../../hook-decision-protocol.js";
 import type { MuxHarnessSession } from "../../session.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
-import { parseDialog } from "../tui-approval-dialog.js";
+import { parseDialog, type ParsedDialog } from "../tui-approval-dialog.js";
 import { readVisibleScreen } from "../tui-approval-resolve.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import type {
@@ -43,6 +44,13 @@ import {
   type ClaudeHookRequestMeta,
   type SessionHookState,
 } from "./hook-approval-resolve.js";
+import {
+  extractHookScreenMatchTarget,
+  resolveUniqueHookScreenBinding,
+  type HookScreenBinding,
+  type HookScreenCandidateEntry,
+  type HookScreenMatchTarget,
+} from "./hook-approval-screen-handoff.js";
 
 export {
   CLAUDE_HOOK_ALLOWED_TOOLS,
@@ -77,6 +85,10 @@ export interface ClaudeHookApprovalRuntimeDeps extends HookApprovalRuntimeDeps {
   readonly confirmWindowMs?: number;
   /** Injectable TUI approval fallback support for tests; defaults to Claude `createTuiApprovalSupport`. */
   readonly tuiSupport?: Pick<HarnessAdapter, "snapshotApprovals" | "resolveApproval">;
+  /** Injectable sleep override for tests; defaults to `backend/async.js` sleep. */
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Injectable settle delays (ms) for verified screen-handoff option navigation in tests. */
+  readonly navSettleDelaysMs?: readonly number[];
   /** Injectable env map (for `PASEO_MUX_HOOK_WAIT_MS`); defaults to `host?.env ?? process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
@@ -116,6 +128,7 @@ function isEligibleClaudeSession(session: MuxHarnessSession): boolean {
 export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeDeps): HookApprovalRuntime {
   const runtimeToken = Symbol("claude-hook-approval-runtime");
   const now = deps.now ?? Date.now;
+  const sleep = deps.sleep ?? defaultSleep;
   const env = deps.env ?? deps.host?.env ?? process.env;
   const confirmWindowMs = Math.max(1, deps.confirmWindowMs ?? DEFAULT_HOOK_CONFIRM_WINDOW_MS);
   const readProcInstanceId =
@@ -127,11 +140,15 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       label: "Claude Code",
       harness: "claude",
       hookDetailSource: claudeHookApprovalDetailSource,
-      // Screen cards resolved through the hook runtime bind session/persistent actions 1:1 too; hook cards never offer them.
+      sleep,
+      ...(deps.navSettleDelaysMs ? { navSettleDelaysMs: deps.navSettleDelaysMs } : {}),
+      // Screen cards resolved through the hook runtime bind session/persistent actions 1:1 too.
       allowNonOnceOptionTargets: true,
     });
 
   const sessions = new Map<string, SessionHookState>();
+  // Runtime-private raw match targets for live screen binding (NEVER stored on broker `meta` or retained after exit).
+  const screenMatchTargets = new Map<string, HookScreenMatchTarget>();
 
   const getMeta = (entry: HookPendingEntry<unknown>): ClaudeHookRequestMeta | null => {
     const meta = entry.meta as Partial<ClaudeHookRequestMeta> | undefined;
@@ -153,6 +170,10 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         outcomes: [],
         mainThreadTrackers: new Map(),
         confirmations: new Map(),
+        confirmationAliasCardIds: new Map(),
+        hookCards: new Map(),
+        handoffInFlight: 0,
+        handoffResolvedDialog: null,
       };
       sessions.set(key, state);
     }
@@ -205,28 +226,37 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
   };
 
   const unsubscribeBroker = deps.broker.onChange((event: HookBrokerChangeEvent<unknown>) => {
+    screenMatchTargets.delete(event.requestId);
     const meta = getMeta(event.entry);
     if (!meta) return;
     const state = stateForKey(meta.terminalId, meta.instanceId);
+    const activeCardId = state.hookCards.get(event.requestId)?.cardId ?? event.requestId;
+    state.hookCards.delete(event.requestId);
 
     if (event.type === "expired") {
       state.mainThreadTrackers.delete(event.requestId);
-      pushWithdrawn(state, event.requestId, "hook", HOOK_TIMEOUT_WITHDRAW_NOTE);
+      pushWithdrawn(state, activeCardId, "hook", HOOK_TIMEOUT_WITHDRAW_NOTE);
       wakeSessionsForPane(event.paneId, event.sessionId);
       return;
     }
 
     if (event.type === "disconnected") {
       state.mainThreadTrackers.delete(event.requestId);
-      pushWithdrawn(state, event.requestId, "hook", HOOK_DISCONNECTED_WITHDRAW_NOTE);
+      pushWithdrawn(state, activeCardId, "hook", HOOK_DISCONNECTED_WITHDRAW_NOTE);
       wakeSessionsForPane(event.paneId, event.sessionId);
       return;
     }
 
     if (event.type === "cancelled") {
       state.mainThreadTrackers.delete(event.requestId);
+      if (event.reason === "non_once_option") {
+        // Non-once handoff / fallback handles outcome emission and wake explicitly so `tuiSupport`
+        // cannot race in mid-navigation or poison `card.outcomeSeen`; every non-success exit after
+        // `broker.fallback` emits a withdrawn outcome with the real reason.
+        return;
+      }
       if (event.reason !== "resolved_in_terminal") {
-        pushWithdrawn(state, event.requestId, "hook", HOOK_CANCELLED_WITHDRAW_NOTE);
+        pushWithdrawn(state, activeCardId, "hook", HOOK_CANCELLED_WITHDRAW_NOTE);
       }
       wakeSessionsForPane(event.paneId, event.sessionId);
       return;
@@ -395,6 +425,11 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         card: cardResult.card,
         ...(toolInputHash ? { toolInputHash } : {}),
       };
+      // Retain runtime-private match targets for ALL admitted main-thread hooks (including truncated ones)
+      // so uniqueness checks stay fail-closed when a truncated and non-truncated request target the same screen dialog.
+      const matchTarget = !agentId
+        ? extractHookScreenMatchTarget(eligibility.toolName, request.toolInput, session.state.binding.cwd || undefined)
+        : null;
       const admitted = deps.broker.admit({
         connection,
         paneId: terminalId,
@@ -409,23 +444,56 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         waitMs,
         meta,
       });
-      if (admitted.admitted) wakeSession(session);
+      if (admitted.admitted) {
+        if (matchTarget) screenMatchTargets.set(admitted.entry.requestId, matchTarget);
+        wakeSession(session);
+      }
     } catch (error) {
       await fallback("internal_error", undefined, extractErrorCode(error));
     }
+  };
+
+  const listOwnedMainThreadEntries = (terminalId: string, sessionId: string): HookScreenCandidateEntry[] => {
+    const entries: HookScreenCandidateEntry[] = [];
+    for (const entry of deps.broker.listPending({ paneId: terminalId, sessionId })) {
+      if (entry.agentId) continue;
+      const meta = getMeta(entry);
+      if (!meta) continue;
+      entries.push({
+        requestId: entry.requestId,
+        state: entry.state,
+        truncated: Boolean(entry.truncated || meta.card.truncated),
+      });
+    }
+    return entries;
+  };
+
+  const hasHandoffInFlight = (terminalId: string): boolean => {
+    const prefix = `${terminalId}\0`;
+    for (const [key, state] of sessions.entries()) {
+      if (key.startsWith(prefix) && state.handoffInFlight > 0) return true;
+    }
+    return false;
   };
 
   const resolver = createClaudeHookResolver({
     broker: deps.broker,
     host: deps.host,
     now,
+    sleep,
+    ...(deps.navSettleDelaysMs ? { navSettleDelaysMs: deps.navSettleDelaysMs } : {}),
     readProcessInstanceId: readProcInstanceId,
     readProcessStartTimeMs: readProcStartTimeMs,
     readHookEvents: deps.readHookEvents,
     tuiSupport,
     getMeta,
+    getScreenMatchTarget: (requestId) => screenMatchTargets.get(requestId),
+    listOwnedMainThreadEntries,
+    hasHandoffInFlight,
     stateForKey,
     pushOutcome,
+    pushWithdrawn,
+    wakeSessionsForPane,
   });
 
   const approvalSupport: HookApprovalRuntime["approvalSupport"] = {
@@ -446,9 +514,19 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
           ? deps.broker.listPending({ paneId: terminalId, sessionId: boundSessionId }).filter((e) => getMeta(e) !== null)
           : [];
 
+      if (
+        state.handoffResolvedDialog !== null &&
+        (ctx.status !== "blocked" ||
+          now() >= state.handoffResolvedDialog.expiresAt ||
+          state.handoffResolvedDialog.remainingPolls <= 0)
+      ) {
+        state.handoffResolvedDialog = null;
+      }
+
       let activeHookEntries = listOwned();
       const waitingHookEntries = activeHookEntries.filter((entry) => entry.state === "waiting");
       let lifecycle: LifecycleReadResult = { readable: false, events: [] };
+      let parsedScreenDialog: ParsedDialog | undefined;
 
       if (
         (waitingHookEntries.length > 0 || state.confirmations.size > 0) &&
@@ -514,14 +592,15 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
 
         const remainingMainWaiting = listOwned().filter((entry) => entry.state === "waiting" && !entry.agentId);
         if (remainingMainWaiting.length > 0) {
-          let parsedScreenKey: string | null | undefined;
-          if (ctx.status === "blocked") {
-            try {
-              parsedScreenKey = parseDialog(await readVisibleScreen(ctx, paneId, signal), "Claude Code", "claude").key;
-            } catch {
-              parsedScreenKey = undefined;
-            }
+          // Read and parse the visible screen whenever a main-thread hook is waiting (even before
+          // backend status catches up to `"blocked"`) so matched screen options bind immediately;
+          // keep `advanceMainThreadWatch` strictly gated on `ctx.status === "blocked"`.
+          try {
+            parsedScreenDialog = parseDialog(await readVisibleScreen(ctx, paneId, signal), "Claude Code", "claude");
+          } catch {
+            parsedScreenDialog = undefined;
           }
+          const parsedScreenKey = ctx.status === "blocked" && parsedScreenDialog ? parsedScreenDialog.key : undefined;
           for (const entry of remainingMainWaiting) {
             if (advanceMainThreadWatch(state.mainThreadTrackers, entry.requestId, ctx.status, parsedScreenKey)) {
               if (deps.broker.cancel(entry.requestId, "resolved_in_terminal", "cancelled")) {
@@ -543,20 +622,26 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
           });
           if (settled !== null) {
             state.confirmations.delete(requestId);
+            const aliasCardId = state.confirmationAliasCardIds.get(requestId);
+            state.confirmationAliasCardIds.delete(requestId);
             if (settled === "confirmed" || settled === "unconfirmed" || settled === "contradicted") {
               logHookConfirmationSettled(tracker, terminalId, settled, nowMs);
             }
-            pushOutcome(state, {
-              seq: ++state.seq,
-              id: tracker.requestId,
-              kind: "tool",
+            const primaryCardId = tracker.cardId ?? tracker.requestId;
+            const settledBase = {
+              kind: "tool" as const,
               outcome: tracker.outcome,
-              source: "paseo",
+              source: "paseo" as const,
+              ...(tracker.optionLabel ? { optionLabel: tracker.optionLabel } : {}),
               optionScope: tracker.optionScope,
-              transport: "hook",
+              transport: tracker.transport ?? ("hook" as const),
               confirmation: settled,
               at: new Date(nowMs).toISOString(),
-            });
+            };
+            pushOutcome(state, { seq: ++state.seq, id: primaryCardId, ...settledBase });
+            if (aliasCardId && aliasCardId !== primaryCardId) {
+              pushOutcome(state, { seq: ++state.seq, id: aliasCardId, ...settledBase });
+            }
           }
         }
       }
@@ -566,25 +651,119 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       for (const trackedId of [...state.mainThreadTrackers.keys()]) {
         if (!activeIdSet.has(trackedId)) state.mainThreadTrackers.delete(trackedId);
       }
+      for (const cardReqId of [...state.hookCards.keys()]) {
+        if (!activeIdSet.has(cardReqId)) state.hookCards.delete(cardReqId);
+      }
+
+      const activeMainEntries: HookScreenCandidateEntry[] = [];
+      for (const entry of activeHookEntries) {
+        if (entry.agentId) continue;
+        const meta = getMeta(entry);
+        if (!meta) continue;
+        activeMainEntries.push({
+          requestId: entry.requestId,
+          state: entry.state,
+          truncated: Boolean(entry.truncated || meta.card.truncated),
+        });
+      }
+      const uniqueMatch =
+        parsedScreenDialog !== undefined
+          ? resolveUniqueHookScreenBinding(parsedScreenDialog, activeMainEntries, (id) => screenMatchTargets.get(id))
+          : undefined;
 
       const hookPending: PendingDecision[] = [];
       let hasActiveMainThreadHook = false;
       for (const entry of activeHookEntries) {
         const meta = getMeta(entry);
         if (!meta) continue;
-        if (!entry.agentId) hasActiveMainThreadHook = true;
+        const isSubagent = entry.agentId.length > 0;
+        if (!isSubagent) hasActiveMainThreadHook = true;
         const waitMs = Math.max(0, entry.expiresAt - entry.admittedAt);
+
+        let matchedBinding: HookScreenBinding | null | undefined;
+        if (entry.state !== "waiting") {
+          // Leave in-flight (`verifying` / `delivering`) entries untouched so card identity stays stable.
+          matchedBinding = undefined;
+        } else if (!isSubagent && !meta.card.truncated) {
+          matchedBinding =
+            uniqueMatch === undefined
+              ? undefined
+              : uniqueMatch && uniqueMatch.requestId === entry.requestId
+                ? uniqueMatch.binding
+                : null;
+        } else {
+          matchedBinding = null;
+        }
+
+        let cardState = state.hookCards.get(entry.requestId);
+        if (!cardState) {
+          cardState = {
+            cardId: entry.requestId,
+            rev: 0,
+            binding: matchedBinding ?? null,
+          };
+          state.hookCards.set(entry.requestId, cardState);
+        } else if (matchedBinding !== undefined) {
+          const prev = cardState.binding;
+          const bindingChanged =
+            prev === null
+              ? matchedBinding !== null
+              : matchedBinding !== null
+                ? prev.dialogKey !== matchedBinding.dialogKey || prev.optionsKey !== matchedBinding.optionsKey
+                : Boolean(parsedScreenDialog && parsedScreenDialog.key !== null);
+          if (bindingChanged) {
+            const prevCardId = cardState.cardId;
+            cardState.rev += 1;
+            cardState.cardId = `${entry.requestId}#${cardState.rev}`;
+            cardState.supersedes = prevCardId;
+            cardState.binding = matchedBinding;
+          }
+        }
+
         hookPending.push(
-          buildHookPendingApproval(entry.requestId, entry.admittedAt, meta.card, {
-            subagent: entry.agentId.length > 0,
+          buildHookPendingApproval(cardState.cardId, entry.admittedAt, meta.card, {
+            subagent: isSubagent,
             waitMs,
+            ...(cardState.supersedes ? { supersedes: cardState.supersedes } : {}),
+            ...(cardState.binding
+              ? {
+                  screenOptions: {
+                    options: cardState.binding.options,
+                    optionsKey: cardState.binding.optionsKey,
+                    optionsNavigable: true,
+                  },
+                }
+              : {}),
           }),
         );
       }
 
+      let suppressTuiAfterHandoff = false;
+      if (!hasActiveMainThreadHook && state.handoffInFlight === 0 && state.handoffResolvedDialog !== null) {
+        const resolved = state.handoffResolvedDialog;
+        if (ctx.status !== "blocked" || now() >= resolved.expiresAt || resolved.remainingPolls <= 0 || !paneId) {
+          state.handoffResolvedDialog = null;
+        } else {
+          resolved.remainingPolls -= 1;
+          try {
+            const liveDialog = parseDialog(await readVisibleScreen(ctx, paneId, signal), "Claude Code", "claude");
+            if (liveDialog.key !== null && liveDialog.key === resolved.key) {
+              suppressTuiAfterHandoff = true;
+            } else if (liveDialog.key !== null && state.handoffResolvedDialog === resolved) {
+              state.handoffResolvedDialog = null;
+            }
+          } catch {
+            // Failed or unparsable screen read is `unknown`: do NOT suppress and do NOT extend the window.
+          }
+          if (state.handoffResolvedDialog === resolved && resolved.remainingPolls <= 0) {
+            state.handoffResolvedDialog = null;
+          }
+        }
+      }
+
       let tuiPending: PendingDecision[] = [];
       let tuiLost = false;
-      if (hasActiveMainThreadHook) {
+      if (hasActiveMainThreadHook || state.handoffInFlight > 0) {
         if (state.activeTuiPendingIds.length > 0) {
           if (tuiSupport.snapshotApprovals) {
             const resetSnap = await tuiSupport.snapshotApprovals(target, state.tuiCursor, signal, {
@@ -603,7 +782,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
           }
           state.activeTuiPendingIds = [];
         }
-      } else if (tuiSupport.snapshotApprovals) {
+      } else if (!suppressTuiAfterHandoff && tuiSupport.snapshotApprovals) {
         const tuiSnap = await tuiSupport.snapshotApprovals(target, state.tuiCursor, signal, ctx);
         if (tuiSnap !== "unsupported") {
           state.tuiCursor = tuiSnap.cursor;
@@ -633,6 +812,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     approvalSupport,
     stop() {
       unsubscribeBroker();
+      screenMatchTargets.clear();
     },
   };
 }

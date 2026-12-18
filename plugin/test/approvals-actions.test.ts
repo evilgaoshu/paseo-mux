@@ -324,17 +324,58 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     expect(agyCard.request.actions!.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow `ls -la`", "Deny"]);
   });
 
-  it("suppresses ALL non-once actions on hook transport, companion transport, workspace-trust, truncation, non-navigability, or description overflow", () => {
-    // 1. Hook transport NEVER exposes non-once actions even if options & optionsNavigable are attached.
+  it("suppresses ALL non-once actions on subagent hook transport, companion transport, workspace-trust, truncation, non-navigability, or description overflow, while allowing main-thread hook cards with matched options", () => {
+    // 1a. Main-thread hook transport WITH matched navigable options exposes secondary actions and omits " · one-time allow only".
     const hookEntry = makeScreenApproval({ transport: "hook", waitMs: 30_000 });
     const hookCard = buildPermissionRequest(hookEntry, { canAttachTerminal: true });
-    expect(hookCard.request.actions).toEqual([
+    expect(hookCard.request.actions!.map((a) => [a.label, a.variant])).toEqual([
+      ["Allow once", "primary"],
+      ["Yes, allow this command for this session", "secondary"],
+      ["Yes, and always allow this command", "secondary"],
+      ["Deny", "danger"],
+    ]);
+    expect(hookCard.actionMap.size).toBe(2);
+    expect(hookCard.request.description).toContain(PERSISTENT_OPTION_WARNING);
+    expect(hookCard.request.description).toContain("Via hook · falls back to terminal in 30s (or decide in the terminal).");
+    expect(hookCard.request.description).not.toContain("one-time allow only");
+
+    // 1b. Main-thread hook transport WITHOUT matched options stays [Allow once, Deny] and keeps " · one-time allow only" verbatim.
+    const unboundHookCard = buildPermissionRequest(
+      makeScreenApproval({ transport: "hook", waitMs: 30_000, options: undefined, optionsKey: undefined, optionsNavigable: undefined }),
+      { canAttachTerminal: true },
+    );
+    expect(unboundHookCard.request.actions).toEqual([
       { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
       { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
     ]);
-    expect(hookCard.actionMap.size).toBe(0);
-    expect(hookCard.request.description).toContain("Via hook · one-time allow only");
-    expect(hookCard.request.description).not.toContain(PERSISTENT_OPTION_WARNING);
+    expect(unboundHookCard.actionMap.size).toBe(0);
+    expect(unboundHookCard.request.description).toContain("Via hook · one-time allow only · falls back to terminal in 30s");
+    expect(unboundHookCard.request.description).not.toContain(PERSISTENT_OPTION_WARNING);
+
+    // 1c. Subagent hook transport NEVER exposes non-once actions even if options & optionsNavigable are attached.
+    const subagentHookCard = buildPermissionRequest(
+      makeScreenApproval({ transport: "hook", subagent: true, waitMs: 10_000 }),
+      { canAttachTerminal: true },
+    );
+    expect(subagentHookCard.request.actions).toEqual([
+      { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+      { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+    ]);
+    expect(subagentHookCard.actionMap.size).toBe(0);
+    expect(subagentHookCard.request.description).toContain("Via hook (subagent) · one-time allow only · falls back to terminal in 10s.");
+    expect(subagentHookCard.request.description).not.toContain(PERSISTENT_OPTION_WARNING);
+
+    // 1d. Main-thread hook card whose full options overflow 2048 chars fails closed and restores " · one-time allow only".
+    const overflowHookCard = buildPermissionRequest(
+      makeScreenApproval({ transport: "hook", waitMs: 30_000, reason: `Bash command\n  ${"x".repeat(1900)}` }),
+      { canAttachTerminal: true },
+    );
+    expect(overflowHookCard.request.actions).toEqual([
+      { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+      { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+    ]);
+    expect(overflowHookCard.actionMap.size).toBe(0);
+    expect(overflowHookCard.request.description).toContain("Via hook · one-time allow only");
 
     // 2. Companion transport NEVER exposes non-once actions.
     const companionCard = buildPermissionRequest(makeScreenApproval({ transport: "companion" }), { canAttachTerminal: true });
@@ -473,14 +514,22 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     expect(truncArgsCard.request.actions).toHaveLength(2);
     expect(truncArgsCard.actionMap.size).toBe(0);
 
-    // 10. Direct guard on buildToolActionsAndMap also refuses hook transport & truncated entries.
-    const directHookPlan = buildToolActionsAndMap(
-      makeScreenApproval({ transport: "hook" }),
+    // 10. Direct guard on buildToolActionsAndMap refuses subagent hook transport, companion transport & truncated entries.
+    const directSubagentHookPlan = buildToolActionsAndMap(
+      makeScreenApproval({ transport: "hook", subagent: true }),
       "once",
       makeScreenApproval().options!.slice(1, 3),
     );
-    expect(directHookPlan.actions).toHaveLength(2);
-    expect(directHookPlan.actionMap.size).toBe(0);
+    expect(directSubagentHookPlan.actions).toHaveLength(2);
+    expect(directSubagentHookPlan.actionMap.size).toBe(0);
+
+    const directCompanionPlan = buildToolActionsAndMap(
+      makeScreenApproval({ transport: "companion" }),
+      "once",
+      makeScreenApproval().options!.slice(1, 3),
+    );
+    expect(directCompanionPlan.actions).toHaveLength(2);
+    expect(directCompanionPlan.actionMap.size).toBe(0);
   });
 
   it("enforces fail-closed selectedActionId validation in parsePermissionDecision and never auto-selects non-once when omitted", () => {

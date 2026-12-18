@@ -1,8 +1,5 @@
-import { hashGuardedScreen } from "../backend/guarded-write.js";
 import { liveForegroundPids } from "../backend/hook-store.js";
 import {
-  AgentInfoSchema,
-  GuardedSendKeysResultSchema,
   PaneReadResultSchema,
   type GuardedSendKeysResult,
 } from "../backend/protocol.js";
@@ -25,11 +22,11 @@ import {
   type TuiApprovalHookDetailSource,
 } from "./tui-approval-hook.js";
 import {
+  checkLiveApprovalBlocked,
   explicitOptionRefusal,
   navigateAndConfirmOption,
+  sendGuardedApprovalKeys,
   verifyLiveApprovalProcessIdentity,
-  type GuardedKeyWriteAttempt,
-  type LiveBlockedCheckResult,
 } from "./tui-approval-nav.js";
 import type {
   ApprovalAllowScope,
@@ -85,13 +82,6 @@ export interface TuiApprovalResolveConfig {
   readonly navSettleDelaysMs?: readonly number[];
   /** See `TuiApprovalOptions.allowNonOnceOptionTargets`. */
   readonly allowNonOnceOptionTargets?: boolean;
-}
-
-function parseAgentInfo(raw: unknown) {
-  if (!raw || typeof raw !== "object") return null;
-  const candidate = (raw as { agent?: unknown }).agent;
-  const parsed = AgentInfoSchema.safeParse(candidate);
-  return parsed.success ? parsed.data : null;
 }
 
 export async function readVisibleScreen(ctx: ApprovalContext, paneId: string, signal?: AbortSignal): Promise<string> {
@@ -181,27 +171,7 @@ export async function resolveTuiApproval(
     return reject("unavailable", "The terminal pane is no longer available.", { reason: "no_pane_id" });
   }
 
-  const verifyLiveBlocked = async (): Promise<LiveBlockedCheckResult> => {
-    let liveAgent;
-    try {
-      liveAgent = parseAgentInfo(await ctx.pane.request("agent.get", { target: paneId }, { signal }));
-    } catch (error) {
-      return {
-        ok: false,
-        code: "unavailable",
-        reason: "agent_get_failed",
-        message: `Could not verify live terminal status before sending key: ${error instanceof Error ? error.message : String(error)}`,
-        errorCode: extractErrorCode(error),
-      };
-    }
-    if (!liveAgent) {
-      return { ok: false, code: "unavailable", reason: "agent_get_invalid", message: "Could not verify live agent status before sending key." };
-    }
-    if (liveAgent.agent_status !== "blocked") {
-      return { ok: false, code: "already_resolved", reason: "not_blocked", message: "The agent is no longer waiting for approval." };
-    }
-    return { ok: true };
-  };
+  const verifyLiveBlocked = () => checkLiveApprovalBlocked(ctx.pane.request, paneId, signal);
 
   // Live pre-write safety check #1: confirm the agent is STILL blocked before sending any key.
   const blockedCheck = await verifyLiveBlocked();
@@ -314,94 +284,25 @@ export async function resolveTuiApproval(
     }
   }
 
-  const sendGuardedKeys = async (
+  const sendGuardedKeys = (
     keysToSend: readonly string[],
     screenSnapshot: string,
     postWrite = false,
-  ): Promise<GuardedKeyWriteAttempt> => {
-    if (!isStillActive()) {
-      return postWrite
-        ? {
-            ok: false,
-            uncertain: true,
-            response: uncertain("nav_superseded", "This approval request changed after navigation started; check the terminal."),
-          }
-        : { ok: false, uncertain: false, response: notPending() };
-    }
-    const expectedScreenHash = hashGuardedScreen(screenSnapshot, "approval_dialog");
-    let writeResult: GuardedSendKeysResult;
-    try {
-      const raw = await ctx.pane.request(
-        "pane.guarded_send_keys",
-        {
-          pane_id: paneId,
-          keys: keysToSend,
-          expected_screen_hash: expectedScreenHash,
-          expected_pid: target.pid,
-          screen: { source: "visible", strip_ansi: true },
-          screen_hash_mode: "approval_dialog",
-        },
-        { signal },
-      );
-      const parsed = GuardedSendKeysResultSchema.safeParse(raw);
-      if (!parsed.success) {
-        return { ok: false, uncertain: true, response: uncertain("malformed_guarded_reply", "Unexpected pane.guarded_send_keys reply.") };
-      }
-      writeResult = parsed.data;
-    } catch (error) {
-      return {
-        ok: false,
-        uncertain: true,
-        response: uncertain("guarded_send_error", error instanceof Error ? error.message : String(error), extractErrorCode(error)),
-      };
-    }
-    if (writeResult.type === "rejected") {
-      if (writeResult.code === "screen_changed" || writeResult.code === "process_changed") {
-        clearIfActive();
-      }
-      if (postWrite) {
-        return {
-          ok: false,
-          uncertain: true,
-          response: uncertain(
-            `nav_write_${writeResult.code}`,
-            writeResult.code === "process_changed"
-              ? "The foreground process in the terminal changed after navigation started; check the terminal."
-              : "The terminal changed before the next key could be sent; check the terminal.",
-          ),
-        };
-      }
-      if (writeResult.code === "screen_changed") {
-        return {
-          ok: false,
-          uncertain: false,
-          response: reject("dialog_changed", "The terminal screen changed before the key could be sent; review the new card or decide in the terminal.", {
-            guardedCode: "screen_changed",
-            mode: writeResult.mode,
-          }),
-        };
-      }
-      if (writeResult.code === "process_changed") {
-        return {
-          ok: false,
-          uncertain: false,
-          response: reject("identity_mismatch", writeResult.message || "The foreground process in the terminal changed.", {
-            guardedCode: "process_changed",
-            mode: writeResult.mode,
-          }),
-        };
-      }
-      return {
-        ok: false,
-        uncertain: false,
-        response: reject("unavailable", writeResult.message || "Could not verify the terminal before sending key.", {
-          guardedCode: "unavailable",
-          mode: writeResult.mode,
-        }),
-      };
-    }
-    return { ok: true, result: writeResult };
-  };
+  ) =>
+    sendGuardedApprovalKeys({
+      request: ctx.pane.request,
+      paneId,
+      expectedPid: target.pid,
+      keys: keysToSend,
+      screenSnapshot,
+      signal,
+      postWrite,
+      isStillActive,
+      onNotActive: notPending,
+      onClearIfActive: clearIfActive,
+      onPreWriteReject: (code, message, extra) => reject(code, message, extra),
+      onUncertain: uncertain,
+    });
 
   const runVerifiedNav = (targetOption: ApprovalOptionTarget) =>
     navigateAndConfirmOption({
