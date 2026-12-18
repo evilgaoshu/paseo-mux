@@ -261,7 +261,7 @@ export const agyAdapter: AgyAdapter = {
   quotaRefreshCooldownMs: 60_000,
   legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
   quotaEmptyHint: "Run /refresh-quota",
-  ...createTuiApprovalSupport({ label: "Antigravity", harness: "agy" }),
+  ...createTuiApprovalSupport({ label: "Antigravity", harness: "agy", allowNonOnceOptionTargets: true }),
   isOccupant: isAgyProcess,
   blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",
 };

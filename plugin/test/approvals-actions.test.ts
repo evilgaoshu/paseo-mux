@@ -479,6 +479,7 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       sleep: async () => {},
       navSettleDelaysMs: [1, 1],
       readProcessInstanceId: async () => "fake-instance",
+      allowNonOnceOptionTargets: true,
     });
     const adapter = { ...makeFakeAdapter(), label: "Claude Code", ...tuiApprovals };
     const events: ProviderEvent[] = [];
@@ -609,6 +610,7 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       sleep: async () => {},
       navSettleDelaysMs: [1, 1],
       readProcessInstanceId: async () => "fake-instance",
+      allowNonOnceOptionTargets: true,
     });
     const adapter = { ...makeFakeAdapter(), label: "Claude Code", ...tuiApprovals };
     const events: ProviderEvent[] = [];

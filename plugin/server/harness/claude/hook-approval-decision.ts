@@ -127,6 +127,8 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       label: "Claude Code",
       harness: "claude",
       hookDetailSource: claudeHookApprovalDetailSource,
+      // Screen cards resolved through the hook runtime bind session/persistent actions 1:1 too; hook cards never offer them.
+      allowNonOnceOptionTargets: true,
     });
 
   const sessions = new Map<string, SessionHookState>();
