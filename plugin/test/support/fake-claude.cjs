@@ -375,6 +375,9 @@ function emitOscStatus(state) {
   process.stdout.write(`\x1b]7501;app=claude:state=${state}\x1b\\`);
 }
 
+/** 1-based index of `No` in the fake approval menu (options: Yes, per-command rule, auto-mode switch, No). */
+const APPROVAL_DENY_OPTION_INDEX = 4;
+
 function render() {
   if (activeApproval?.dialogVisible) {
     emitOscStatus("blocked");
@@ -393,7 +396,8 @@ function render() {
       " Do you want to proceed?",
       `${(activeApproval.selectedOptionIdx ?? 0) === 0 ? " ❯" : "  "} 1. Yes`,
       `${activeApproval.selectedOptionIdx === 1 ? " ❯" : "  "} 2. Yes, and always allow similar commands in this project`,
-      `${activeApproval.selectedOptionIdx === 2 ? " ❯" : "  "} 3. No`,
+      `${activeApproval.selectedOptionIdx === 2 ? " ❯" : "  "} 3. Yes, and switch to auto mode · auto mode handles these prompts for you`,
+      `${activeApproval.selectedOptionIdx === 3 ? " ❯" : "  "} 4. No`,
       "",
       " Esc to cancel",
     ];
@@ -981,7 +985,7 @@ function processInputChunk(chunk) {
         // Mirror real Claude Code 2.1.332 (§2 Live verification 1c):
         // terminal Allow (`1. Yes` / Enter) does NOT kill the running PermissionRequest hook process.
         const selectedOptionIndex = (approval.selectedOptionIdx ?? 0) + 1;
-        const isDenyOption = selectedOptionIndex === 3;
+        const isDenyOption = selectedOptionIndex === APPROVAL_DENY_OPTION_INDEX;
         logEvent({
           event: "terminal_dialog_answered",
           answer: isDenyOption ? "deny" : "allow",
@@ -1017,7 +1021,7 @@ function processInputChunk(chunk) {
           const seq = m[0];
           buf = buf.slice(seq.length);
           if (activeApproval?.dialogVisible && !activeApproval.resolved) {
-            if (seq === "[B" && (activeApproval.selectedOptionIdx ?? 0) < 2) {
+            if (seq === "[B" && (activeApproval.selectedOptionIdx ?? 0) < APPROVAL_DENY_OPTION_INDEX - 1) {
               activeApproval.selectedOptionIdx = (activeApproval.selectedOptionIdx ?? 0) + 1;
               render();
             } else if (seq === "[A" && (activeApproval.selectedOptionIdx ?? 0) > 0) {
@@ -1030,7 +1034,7 @@ function processInputChunk(chunk) {
         const seq = buf.slice(0, 2);
         buf = buf.slice(2);
         if (activeApproval?.dialogVisible && !activeApproval.resolved) {
-          if (seq === "OB" && (activeApproval.selectedOptionIdx ?? 0) < 2) {
+          if (seq === "OB" && (activeApproval.selectedOptionIdx ?? 0) < APPROVAL_DENY_OPTION_INDEX - 1) {
             activeApproval.selectedOptionIdx = (activeApproval.selectedOptionIdx ?? 0) + 1;
             render();
           } else if (seq === "OA" && (activeApproval.selectedOptionIdx ?? 0) > 0) {

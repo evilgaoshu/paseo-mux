@@ -86,6 +86,7 @@ function optionScopeBadge(
   actionableNonOnceIndices?: ReadonlySet<number>,
 ): string {
   if (opt.workspaceTrust) return "Trust folder · persistent";
+  if (opt.modeChange) return "Mode change · terminal only";
   const isActionable = Boolean(actionableNonOnceIndices?.has(opt.index));
   switch (opt.scope) {
     case "once": return "Allow once";
@@ -357,6 +358,7 @@ function buildToolRequest(
       highlighted: opt.highlighted,
       readOnly: actionPlan.actionableNonOnceIndices.has(opt.index) ? false : opt.readOnly,
       ...(opt.workspaceTrust ? { workspaceTrust: true } : {}),
+      ...(opt.modeChange ? { modeChange: true } : {}),
     }))
     : undefined;
   return {

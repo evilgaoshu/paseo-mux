@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent, type ProviderPermissionRequest, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import {
   MAX_APPROVAL_DESCRIPTION_CHARS,
+  MAX_OPTION_ACTION_LABEL_CHARS,
   PERSISTENT_OPTION_WARNING,
   SESSION_OPTION_NOTE,
   buildOptionActionId,
@@ -40,7 +41,7 @@ afterEach(() => {
 function makeScreenApproval(overrides: Partial<PendingApproval> = {}): PendingApproval {
   const options: ApprovalOptionDescriptor[] = [
     { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
-    { index: 2, scope: "session", label: "Yes, allow for this session", keySequence: ["2"], highlighted: false, readOnly: true },
+    { index: 2, scope: "session", label: "Yes, allow this command for this session", keySequence: ["2"], highlighted: false, readOnly: true },
     { index: 3, scope: "persistent", label: "Yes, and always allow this command", keySequence: ["3"], highlighted: false, readOnly: true },
     { index: 4, scope: "deny", label: "No", keySequence: ["4"], highlighted: false, readOnly: false },
   ];
@@ -92,13 +93,14 @@ function rows(events: ProviderEvent[]): Array<{ id: string; data: DecisionRowDat
 }
 
 describe("approvals-actions & multi-option screen approval cards", () => {
-  it("builds primary Allow once, secondary session/persistent buttons, Danger Deny, warning preface, and keeps scope:null read-only", () => {
+  it("builds primary Allow once, secondary buttons labelled with the CLI's verbatim text, Danger Deny, warning preface, and keeps scope:null and mode changes read-only", () => {
     const options: ApprovalOptionDescriptor[] = [
       { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
-      { index: 2, scope: "session", label: "Yes, allow all edits during this session", keySequence: ["2"], highlighted: false, readOnly: true },
+      { index: 2, scope: "session", label: "Yes, allow edits to `src/index.ts` during this session", keySequence: ["2"], highlighted: false, readOnly: true },
       { index: 3, scope: "persistent", label: "Yes, and always allow editing files in /work", keySequence: ["3"], highlighted: false, readOnly: true },
       { index: 4, scope: null, label: "Custom policy hook", keySequence: null, highlighted: false, readOnly: true },
       { index: 5, scope: "deny", label: "No", keySequence: ["5"], highlighted: false, readOnly: false },
+      { index: 6, scope: "persistent", label: "Yes, and switch to auto mode", keySequence: ["6"], highlighted: false, readOnly: true, modeChange: true },
     ];
     const entry = makeScreenApproval({ options });
     const built = buildPermissionRequest(entry, { canAttachTerminal: true });
@@ -107,14 +109,14 @@ describe("approvals-actions & multi-option screen approval cards", () => {
 
     expect(built.request.actions).toEqual([
       { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
-      { id: expectedSessionId, label: "Allow for session", behavior: "allow", variant: "secondary" },
-      { id: expectedPersistentId, label: "Always allow (persistent)", behavior: "allow", variant: "secondary" },
+      { id: expectedSessionId, label: "Yes, allow edits to `src/index.ts` during this session", behavior: "allow", variant: "secondary" },
+      { id: expectedPersistentId, label: "Yes, and always allow editing files in /work", behavior: "allow", variant: "secondary" },
       { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
     ]);
     expect(built.actionMap.size).toBe(2);
     expect(built.actionMap.get(expectedSessionId)).toEqual({
       index: 2,
-      label: "Yes, allow all edits during this session",
+      label: "Yes, allow edits to `src/index.ts` during this session",
       scope: "session",
     });
     expect(built.actionMap.get(expectedPersistentId)).toEqual({
@@ -130,10 +132,11 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     expect(built.request.description).toContain("Options on terminal:");
     expect(built.request.description).not.toContain("Options on terminal (read-only):");
     expect(built.request.description).toContain("▸ 1. Yes [Allow once]");
-    expect(built.request.description).toContain("  2. Yes, allow all edits during this session [Session]");
+    expect(built.request.description).toContain("  2. Yes, allow edits to `src/index.ts` during this session [Session]");
     expect(built.request.description).toContain("  3. Yes, and always allow editing files in /work [Persistent · saved]");
     expect(built.request.description).toContain("  4. Custom policy hook [Read-only · terminal only]");
     expect(built.request.description).toContain("  5. No [Deny]");
+    expect(built.request.description).toContain("  6. Yes, and switch to auto mode [Mode change · terminal only]");
 
     // Metadata reflects readOnly=false for actionable options and readOnly=true for scope:null.
     const metaOptions = (built.request.metadata as { mux: { options: Array<{ index: number; readOnly: boolean }> } }).mux.options;
@@ -143,64 +146,97 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       [3, false],
       [4, true],
       [5, false],
+      [6, true],
     ]);
+    expect(metaOptions.find((o) => o.index === 6)).toMatchObject({ modeChange: true, readOnly: true });
   });
 
-  it("uses SESSION_OPTION_NOTE (not persistent warning) and disambiguates multiple session options", () => {
+  it("uses SESSION_OPTION_NOTE (not persistent warning), keeps distinct CLI labels verbatim, and adds the terminal number only to identical labels", () => {
     const options: ApprovalOptionDescriptor[] = [
       { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
       { index: 2, scope: "session", label: "Yes, allow this command for this session", keySequence: ["2"], highlighted: false, readOnly: true },
-      { index: 3, scope: "session", label: "Yes, allow all commands for this session", keySequence: ["3"], highlighted: false, readOnly: true },
-      { index: 4, scope: "deny", label: "No", keySequence: ["4"], highlighted: false, readOnly: false },
+      { index: 3, scope: "session", label: "Yes, allow `npm test` for this session", keySequence: ["3"], highlighted: false, readOnly: true },
+      { index: 4, scope: "session", label: "Yes, allow all commands for this session", keySequence: ["4"], highlighted: false, readOnly: true },
+      { index: 5, scope: "deny", label: "No", keySequence: ["5"], highlighted: false, readOnly: false },
     ];
     const entry = makeScreenApproval({ options });
     const built = buildPermissionRequest(entry, { canAttachTerminal: true });
 
+    // "all commands" is a mode-wide grant even without a `modeChange` flag: read-only, no button.
     expect(built.request.actions).toEqual([
       { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
-      { id: buildOptionActionId(entry.id, { index: 2, scope: "session", label: options[1]!.label }), label: "Allow for session (#2)", behavior: "allow", variant: "secondary" },
-      { id: buildOptionActionId(entry.id, { index: 3, scope: "session", label: options[2]!.label }), label: "Allow for session (#3)", behavior: "allow", variant: "secondary" },
+      { id: buildOptionActionId(entry.id, { index: 2, scope: "session", label: options[1]!.label }), label: options[1]!.label, behavior: "allow", variant: "secondary" },
+      { id: buildOptionActionId(entry.id, { index: 3, scope: "session", label: options[2]!.label }), label: options[2]!.label, behavior: "allow", variant: "secondary" },
       { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
     ]);
     expect(built.request.description!.startsWith(`${SESSION_OPTION_NOTE}\nVia screen`)).toBe(true);
     expect(built.request.description).not.toContain(PERSISTENT_OPTION_WARNING);
+    expect(built.request.description).toContain("  4. Yes, allow all commands for this session [Session · terminal only]");
+
+    // Two options with the same CLI text keep it verbatim and are told apart by their terminal number.
+    const same = "Yes, allow this command for this session";
+    const dupEntry = makeScreenApproval({
+      options: [options[0]!, { ...options[1]!, label: same }, { ...options[2]!, label: same }, { ...options[4]!, index: 4, keySequence: ["4"] }],
+    });
+    const dup = buildPermissionRequest(dupEntry, { canAttachTerminal: true });
+    expect(dup.request.actions!.map((a) => a.label)).toEqual(["Allow once", `${same} (#2)`, `${same} (#3)`, "Deny"]);
   });
 
-  it("binds claude/approval-bash's two persistent options 1:1 (#2 vs #3) and renders full >80-char labels on codex/approval-command & claude/approval-write", () => {
+  it("refuses a button whose verbatim CLI text exceeds the label budget instead of shortening it", () => {
+    const fits = `Yes, and always allow access to /${"a".repeat(MAX_OPTION_ACTION_LABEL_CHARS - 33)}`;
+    const tooLong = `Yes, and always allow access to /${"b".repeat(MAX_OPTION_ACTION_LABEL_CHARS - 32)}`;
+    expect(fits).toHaveLength(MAX_OPTION_ACTION_LABEL_CHARS);
+    expect(tooLong).toHaveLength(MAX_OPTION_ACTION_LABEL_CHARS + 1);
+    const entry = makeScreenApproval({
+      reason: "Bash command\n  ls\nDo you want to proceed?",
+      options: [
+        { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
+        { index: 2, scope: "persistent", label: fits, keySequence: ["2"], highlighted: false, readOnly: true },
+        { index: 3, scope: "persistent", label: tooLong, keySequence: ["3"], highlighted: false, readOnly: true },
+        { index: 4, scope: "deny", label: "No", keySequence: ["4"], highlighted: false, readOnly: false },
+      ],
+    });
+    const built = buildPermissionRequest(entry, { canAttachTerminal: true });
+    expect(built.request.actions!.map((a) => a.label)).toEqual(["Allow once", fits, "Deny"]);
+    expect([...built.actionMap.values()].map((t) => t.index)).toEqual([2]);
+    // No shortened variant of the long option is ever offered; it stays listed read-only.
+    expect(built.request.actions!.some((a) => a.label.startsWith("Yes, and always allow access to /bbb"))).toBe(false);
+    expect(built.request.description).toContain("[Persistent · terminal only]");
+    expect(collectActionableNonOnceOptions(entry, "once").map((o) => o.index)).toEqual([2]);
+  });
+
+  it("claude/approval-bash: per-path option #2 is a button with its own CLI text, auto-mode #3 stays read-only (forced id refused); codex verbatim 87-char label; claude/approval-write accept-edits stays read-only", () => {
     const bashEntry = approvalFromFixture("claude", "approval-bash", "Claude Code");
     const bashCard = buildPermissionRequest(bashEntry, { canAttachTerminal: true });
-    expect(bashCard.request.actions).toHaveLength(4);
-    expect(bashCard.request.actions![0]).toEqual({ id: "allow", label: "Allow once", behavior: "allow", variant: "primary" });
-    expect(bashCard.request.actions![1]).toMatchObject({ label: "Always allow (#2 · persistent)", behavior: "allow", variant: "secondary" });
-    expect(bashCard.request.actions![2]).toMatchObject({ label: "Always allow (#3 · persistent)", behavior: "allow", variant: "secondary" });
-    expect(bashCard.request.actions![3]).toEqual({ id: "deny", label: "Deny", behavior: "deny", variant: "danger" });
-
+    const opt2Label = "Yes, and always allow access to /tmp/pmx-workspace from this project";
+    const opt3Label = "Yes, and switch to auto mode · auto mode handles these prompts for you";
+    expect(bashCard.request.actions).toEqual([
+      { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+      { id: buildOptionActionId(bashEntry.id, { index: 2, scope: "persistent", label: opt2Label }), label: opt2Label, behavior: "allow", variant: "secondary" },
+      { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+    ]);
+    expect([...bashCard.actionMap.values()]).toEqual([{ index: 2, label: opt2Label, scope: "persistent" }]);
     const opt2ActionId = bashCard.request.actions![1]!.id;
-    const opt3ActionId = bashCard.request.actions![2]!.id;
-    expect(opt2ActionId).not.toBe(opt3ActionId);
     expect(opt2ActionId).toMatch(/^allow-opt:2:persistent:[0-9a-f]{8}$/);
-    expect(opt3ActionId).toMatch(/^allow-opt:3:persistent:[0-9a-f]{8}$/);
 
-    // Selecting #3 resolves #3, NOT #2.
-    const parsed3 = parsePermissionDecision(
-      { native: bashEntry, request: bashCard.request, headers: [], actionMap: bashCard.actionMap },
-      { behavior: "allow", selectedActionId: opt3ActionId },
-    );
-    expect(parsed3).toEqual({
+    // #3 is shown read-only so the user knows it exists and can pick it in the terminal.
+    expect(bashCard.request.description).toContain(`  2. ${opt2Label} [Persistent · saved]`);
+    expect(bashCard.request.description).toContain(`  3. ${opt3Label} [Mode change · terminal only]`);
+    const metaOptions = (bashCard.request.metadata as { mux: { options: Array<{ index: number; readOnly: boolean; modeChange?: boolean }> } }).mux.options;
+    expect(metaOptions.find((o) => o.index === 3)).toMatchObject({ readOnly: true, modeChange: true });
+
+    // A forced action id for #3 (built exactly like a real one) is not on the card and fails closed.
+    const bashView = { native: bashEntry, request: bashCard.request, headers: [], actionMap: bashCard.actionMap };
+    const forced3 = buildOptionActionId(bashEntry.id, { index: 3, scope: "persistent", label: opt3Label });
+    expect(parsePermissionDecision(bashView, { behavior: "allow", selectedActionId: forced3 })).toHaveProperty("invalid");
+    expect(parsePermissionDecision(bashView, { behavior: "allow", selectedActionId: opt2ActionId })).toEqual({
       type: "allow",
-      actionId: opt3ActionId,
-      option: {
-        index: 3,
-        label: "Yes, and switch to auto mode · auto mode handles these prompts for you",
-        scope: "persistent",
-      },
+      actionId: opt2ActionId,
+      option: { index: 2, label: opt2Label, scope: "persistent" },
     });
-    expect(bashCard.request.description).toContain(
-      "  2. Yes, and always allow access to /tmp/pmx-workspace from this project [Persistent · saved]",
-    );
-    expect(bashCard.request.description).toContain(
-      "  3. Yes, and switch to auto mode · auto mode handles these prompts for you [Persistent · saved]",
-    );
+    // Even a caller passing #3 straight to the gate gets nothing back.
+    expect(collectActionableNonOnceOptions(bashEntry, "once").map((o) => o.index)).toEqual([2]);
+    expect(buildToolActionsAndMap(bashEntry, "once", bashEntry.options!.filter((o) => o.index === 3)).actionMap.size).toBe(0);
 
     // Codex approval-command has an 87-char persistent option: must appear in FULL (never clipped at 80 chars).
     const codexEntry = approvalFromFixture("codex", "approval-command", "Codex");
@@ -211,21 +247,71 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
       {
         id: buildOptionActionId(codexEntry.id, { index: 2, scope: "persistent", label: codexOpt2.label }),
-        label: "Always allow (persistent)",
+        label: codexOpt2.label,
         behavior: "allow",
         variant: "secondary",
       },
       { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
     ]);
+    expect(codexOpt2.label).toBe("Yes, and don't ask again for commands that start with `touch PASEO_TUI_FIXTURE.txt` (p)");
     expect(codexCard.request.description).toContain(`  2. ${codexOpt2.label} [Persistent · saved]`);
 
-    // Claude approval-write has a >100-char session/persistent option: must also appear in FULL.
+    // Claude approval-write's only non-once option switches to accept-edits mode: listed read-only, no button.
     const writeEntry = approvalFromFixture("claude", "approval-write", "Claude Code");
     const writeCard = buildPermissionRequest(writeEntry, { canAttachTerminal: true });
     const writeNonOnce = writeEntry.options!.find((o) => o.scope === "session" || o.scope === "persistent")!;
-    expect(writeNonOnce.label.length).toBeGreaterThan(80);
-    expect(writeCard.request.description).toContain(writeNonOnce.label);
-    expect(writeCard.actionMap.size).toBeGreaterThanOrEqual(1);
+    expect(writeNonOnce).toMatchObject({ index: 2, scope: "session", modeChange: true });
+    expect(writeCard.request.actions).toEqual([
+      { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+      { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
+    ]);
+    expect(writeCard.actionMap.size).toBe(0);
+    expect(writeCard.request.description).toContain("[Mode change · terminal only]");
+  });
+
+  it("keeps trust grants other than plain workspace trust read-only (pi/trust-prompt capture) and covers Antigravity menus", () => {
+    const piDialog = parseDialog(loadStaticTuiFixture("pi", "trust-prompt").screen, "Pi", "pi");
+    expect(piDialog.options.map((o) => [o.index, o.scope, o.workspaceTrust === true, o.modeChange === true])).toEqual([
+      [1, "persistent", true, false],
+      [2, "persistent", false, true],
+      [3, "session", false, true],
+      [4, "deny", false, false],
+      [5, "deny", false, false],
+    ]);
+
+    // Antigravity has no tool-approval capture yet; its parser gets the same agent-neutral classification.
+    const agy = parseDialog(
+      [
+        "Command",
+        "─".repeat(40),
+        "Requesting permission for:",
+        "  ls -la",
+        "Run this command?",
+        "> 1. Yes, allow once",
+        "  2. Yes, and always allow `ls -la`",
+        "  3. Always allow",
+        "  4. Yes, allow everything without asking",
+        "  5. No, exit",
+        "  ↑/↓ Navigate · enter Confirm",
+      ].join("\n"),
+      "Antigravity",
+      "agy",
+    );
+    expect(agy.options.map((o) => [o.index, o.scope, o.modeChange === true])).toEqual([
+      [1, "once", false],
+      [2, "persistent", false],
+      [3, "persistent", true],
+      [4, "persistent", true],
+      [5, "deny", false],
+    ]);
+    const agyEntry: PendingApproval = {
+      ...makeScreenApproval(),
+      options: agy.options,
+      optionsNavigable: agy.optionsNavigable === true,
+      optionsKey: agy.optionsKey ?? undefined,
+    };
+    const agyCard = buildPermissionRequest(agyEntry, { canAttachTerminal: true });
+    expect(agyCard.request.actions!.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow `ls -la`", "Deny"]);
   });
 
   it("suppresses ALL non-once actions on hook transport, companion transport, workspace-trust, truncation, non-navigability, or description overflow", () => {
@@ -284,7 +370,7 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       const entry = makeScreenApproval({
         options: [
           { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
-          { index: 2, scope: "session", label: "Yes, allow for this session", keySequence: ["2"], highlighted: false, readOnly: true },
+          { index: 2, scope: "session", label: "Yes, allow this command for this session", keySequence: ["2"], highlighted: false, readOnly: true },
           badPersistent,
           { index: 4, scope: "deny", label: "No", keySequence: ["4"], highlighted: false, readOnly: false },
         ],
@@ -356,18 +442,17 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       makeScreenApproval({
         options: [
           { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
-          { index: 2, scope: "session", label: "Yes, allow for this session", keySequence: ["2"], highlighted: false, readOnly: true },
+          { index: 2, scope: "session", label: "Yes, allow this command for this session", keySequence: ["2"], highlighted: false, readOnly: true },
           { index: 3, scope: "persistent", label: hugeOptionLabel, keySequence: ["3"], highlighted: false, readOnly: true },
           { index: 4, scope: "deny", label: "No", keySequence: ["4"], highlighted: false, readOnly: false },
         ],
       }),
       { canAttachTerminal: true },
     );
-    expect(longOptCard.request.actions).toEqual([
-      { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
-      { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
-    ]);
-    expect(longOptCard.actionMap.size).toBe(0);
+    // An over-budget option is never a button (see the label-budget test), so it cannot push the card over the
+    // description budget either: the narrow #2 stays clickable and the long #3 is listed read-only.
+    expect(longOptCard.request.actions!.map((a) => a.label)).toEqual(["Allow once", "Yes, allow this command for this session", "Deny"]);
+    expect([...longOptCard.actionMap.values()].map((t) => t.index)).toEqual([2]);
     expect(longOptCard.request.description!.length).toBeLessThanOrEqual(MAX_APPROVAL_DESCRIPTION_CHARS);
 
     // 9. Truncated args also suppresses non-once actions.
@@ -399,7 +484,7 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     expect(parsePermissionDecision(card, { behavior: "allow", selectedActionId: sessionId })).toEqual({
       type: "allow",
       actionId: sessionId,
-      option: { index: 2, label: "Yes, allow for this session", scope: "session" },
+      option: { index: 2, label: "Yes, allow this command for this session", scope: "session" },
     });
     expect(parsePermissionDecision(card, { behavior: "allow", selectedActionId: persistentId })).toEqual({
       type: "allow",
@@ -433,7 +518,7 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     expect(parsePermissionDecision(denyOnlyCard, { behavior: "allow", selectedActionId: persistentId })).toHaveProperty("invalid");
   });
 
-  it("integrates ApprovalController + createTuiApprovalSupport: clicking Persistent #3 navigates arrows, verifies highlight, presses Enter, and records (Persistent) row", async () => {
+  it("integrates ApprovalController + createTuiApprovalSupport: clicking the per-path button (#2) navigates one guarded arrow, presses Enter, and records (Persistent) row; forced #3 sends zero keys", async () => {
     const baseScreen = loadStaticTuiFixture("claude", "approval-bash").screen;
     const screenOn1 = baseScreen;
     const screenOn2 = baseScreen.replace(
@@ -527,24 +612,27 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     await vi.waitFor(() => expect(permissions(events)).toHaveLength(1));
 
     const card = permissions(events)[0]!;
+    const opt2Label = "Yes, and always allow access to /tmp/pmx-workspace from this project";
+    const opt3Label = "Yes, and switch to auto mode · auto mode handles these prompts for you";
     expect(card.actions!.map((a) => [a.label, a.variant])).toEqual([
       ["Allow once", "primary"],
-      ["Always allow (#2 · persistent)", "secondary"],
-      ["Always allow (#3 · persistent)", "secondary"],
+      [opt2Label, "secondary"],
       ["Deny", "danger"],
     ]);
 
-    // First verify a tampered selectedActionId sends ZERO keys, re-emits card, and increments invalid_decision refusal.
+    // A tampered id and a forced id for #3 (built exactly like a real one) both send ZERO keys and re-emit the card.
     await session.approvals.respond(card.id, { behavior: "allow", selectedActionId: "allow-opt:3:persistent:00000000" });
+    const forced3 = buildOptionActionId(card.id, { index: 3, scope: "persistent", label: opt3Label });
+    await session.approvals.respond(card.id, { behavior: "allow", selectedActionId: forced3 });
     expect(sentKeys).toEqual([]);
-    expect(permissions(events)).toHaveLength(2);
-    expect(observability.snapshot()?.approvals?.screenRefusals.byCode?.invalid_decision).toBe(1);
+    expect(permissions(events)).toHaveLength(3);
+    expect(observability.snapshot()?.approvals?.screenRefusals.byCode?.invalid_decision).toBe(2);
 
-    // Now click the bound secondary button for option #3: navigates down twice (one step at a time), verifies highlight, presses enter.
-    const opt3Id = card.actions![2]!.id;
-    await session.approvals.respond(card.id, { behavior: "allow", selectedActionId: opt3Id });
-    expect(sentKeys).toEqual([["down"], ["down"], ["enter"]]);
-    expect(cursorIdx).toBe(2);
+    // Now click the bound secondary button for option #2: one guarded arrow, verified highlight, then Enter.
+    const opt2Id = card.actions![1]!.id;
+    await session.approvals.respond(card.id, { behavior: "allow", selectedActionId: opt2Id });
+    expect(sentKeys).toEqual([["down"], ["enter"]]);
+    expect(cursorIdx).toBe(1);
 
     const decided = rows(events).find((row) => row.id === card.id);
     expect(decided?.data).toMatchObject({
@@ -553,11 +641,9 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       source: "paseo",
       transport: "screen",
       optionScope: "persistent",
-      optionLabel: "Yes, and switch to auto mode · auto mode handles these prompts for you",
+      optionLabel: opt2Label,
     });
-    expect(describeDecisionOption(decided!.data)).toBe(
-      "Yes, and switch to auto mode · auto mode handles these prompts for you (Persistent)",
-    );
+    expect(describeDecisionOption(decided!.data)).toBe(`${opt2Label} (Persistent)`);
   });
 
   it("integrates ApprovalController + createTuiApprovalSupport: clicking Session #2 navigates down once, presses Enter, and records (Session) row", async () => {
@@ -567,13 +653,13 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       "  src/index.ts",
       "Do you want to proceed?",
       "❯ 1. Yes",
-      "  2. Yes, allow all edits during this session",
+      "  2. Yes, allow edits to `src/index.ts` during this session",
       "  3. No",
       "Esc to cancel",
     ].join("\n");
     const screenOn2 = screenOn1.replace(
-      "❯ 1. Yes\n  2. Yes, allow all edits during this session",
-      "  1. Yes\n❯ 2. Yes, allow all edits during this session",
+      "❯ 1. Yes\n  2. Yes, allow edits to `src/index.ts` during this session",
+      "  1. Yes\n❯ 2. Yes, allow edits to `src/index.ts` during this session",
     );
     const screens = [screenOn1, screenOn2];
     let cursorIdx = 0;
@@ -658,7 +744,7 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     const card = permissions(events)[0]!;
     expect(card.actions!.map((a) => [a.label, a.variant])).toEqual([
       ["Allow once", "primary"],
-      ["Allow for session", "secondary"],
+      ["Yes, allow edits to `src/index.ts` during this session", "secondary"],
       ["Deny", "danger"],
     ]);
     expect(card.description).toContain(SESSION_OPTION_NOTE);
@@ -673,8 +759,8 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       source: "paseo",
       transport: "screen",
       optionScope: "session",
-      optionLabel: "Yes, allow all edits during this session",
+      optionLabel: "Yes, allow edits to `src/index.ts` during this session",
     });
-    expect(describeDecisionOption(decided!.data)).toBe("Yes, allow all edits during this session (Session)");
+    expect(describeDecisionOption(decided!.data)).toBe("Yes, allow edits to `src/index.ts` during this session (Session)");
   });
 });

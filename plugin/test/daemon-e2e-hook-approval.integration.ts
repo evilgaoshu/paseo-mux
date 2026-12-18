@@ -1208,7 +1208,7 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       await waitForTurnCompleted(promptText, beforeTurnCount, 20_000);
     }, 60_000);
 
-    it("4b. Case C2 (Multi-option screen card): selecting secondary Always allow (persistent) navigates via guarded arrow + Enter and records Persistent row", async () => {
+    it("4b. Case C2 (Multi-option screen card): the per-command rule button (#2, CLI text) navigates via guarded arrow + Enter and records Persistent row; the auto-mode switch (#3) gets no button", async () => {
       await ensureViewingLease();
       const command = "echo multi-option-persistent-case-c2";
       // Excluded MCP tool immediately falls back from sync hook to the live terminal dialog (screen transport).
@@ -1231,13 +1231,14 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       expect(screenCard.metadata?.mux?.transport).toBe("screen");
       expect(screenCard.metadata?.mux?.allowScope).toBe("once");
       expect(screenCard.description).toContain("Persistent options save permission beyond this session.");
-      expect(screenCard.actions?.map((a) => a.label)).toEqual([
-        "Allow once",
-        "Always allow (persistent)",
-        "Deny",
-      ]);
+      const ruleLabel = "Yes, and always allow similar commands in this project";
+      const autoModeLabel = "Yes, and switch to auto mode · auto mode handles these prompts for you";
+      expect(screenCard.actions?.map((a) => a.label)).toEqual(["Allow once", ruleLabel, "Deny"]);
+      // The auto-mode switch stays read-only: listed on the card, no button and no action id for option #3.
+      expect(screenCard.description).toContain(`3. ${autoModeLabel} [Mode change · terminal only]`);
+      expect(screenCard.actions?.some((a) => a.id?.startsWith("allow-opt:3:") || a.label?.includes("auto mode"))).toBe(false);
 
-      const persistentAction = screenCard.actions?.find((a) => a.label === "Always allow (persistent)");
+      const persistentAction = screenCard.actions?.find((a) => a.label === ruleLabel);
       expect(persistentAction?.id).toMatch(/^allow-opt:2:persistent:[0-9a-f]{8}$/);
 
       await ctx.client.respondToPermission(agentId, screenCard.id, {
@@ -1267,7 +1268,7 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       expect(decisionRow.data.transport).toBe("screen");
       expect(decisionRow.data.source).toBe("paseo");
       expect(decisionRow.data.optionScope).toBe("persistent");
-      expect(decisionRow.data.optionLabel).toBe("Yes, and always allow similar commands in this project");
+      expect(decisionRow.data.optionLabel).toBe(ruleLabel);
 
       await waitForTurnCompleted(promptText, beforeTurnCount, 20_000);
     }, 60_000);

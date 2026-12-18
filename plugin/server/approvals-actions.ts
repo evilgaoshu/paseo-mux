@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import type { ProviderPermissionAction } from "@getpaseo/plugin/server/provider";
 import type { ApprovalOptionDescriptor } from "../shared/decision.js";
-import { hasContiguousIndices, isOptionLabelTruncated } from "./harness/approval-options.js";
+import { hasContiguousIndices, isModeChangingOptionLabel, isOptionLabelTruncated } from "./harness/approval-options.js";
 import type { ApprovalAllowScope, ApprovalOptionTarget, PendingApproval } from "./harness/types.js";
 
 export const MAX_APPROVAL_DESCRIPTION_CHARS = 2048;
+/**
+ * Longest CLI option text shown verbatim on a secondary button. Paseo sets no limit, so this keeps buttons readable on
+ * mobile; a longer option is never shortened into a button, it stays read-only in the option list instead.
+ */
+export const MAX_OPTION_ACTION_LABEL_CHARS = 120;
 export const PERSISTENT_OPTION_WARNING =
   "Persistent options save permission beyond this session. Check the exact option below before choosing one.";
 export const SESSION_OPTION_NOTE =
@@ -49,6 +54,9 @@ export function buildOptionActionId(
  * - options failed structural navigability checks (`entry.optionsNavigable !== true`, non-contiguous indices,
  *   missing or ambiguous cursor)
  * - ANY allow option (`once` / `session` / `persistent`) has a truncated/ellipsized/cut-off label
+ *
+ * Individual options are left read-only (not offered) when they change the agent's mode or stop it prompting
+ * (`modeChange`, re-checked from the label), or when their verbatim text does not fit a button.
  */
 export function collectActionableNonOnceOptions(
   entry: PendingApproval,
@@ -73,28 +81,33 @@ export function collectActionableNonOnceOptions(
     if (opt.scope === "once" || opt.scope === "session" || opt.scope === "persistent") {
       if (opt.truncated || isOptionLabelTruncated(opt.label)) return [];
     }
-    if ((opt.scope === "session" || opt.scope === "persistent") && opt.workspaceTrust !== true) {
-      candidates.push(opt);
-    }
+    if (isActionableNonOnceOption(opt)) candidates.push(opt);
   }
   return candidates;
 }
 
-function secondaryActionLabel(
-  opt: ApprovalOptionDescriptor & { readonly scope: "session" | "persistent" },
-  counts: { readonly session: number; readonly persistent: number },
-): string {
-  if (opt.scope === "session") {
-    return counts.session > 1 ? `Allow for session (#${opt.index})` : "Allow for session";
-  }
-  return counts.persistent > 1 ? `Always allow (#${opt.index} · persistent)` : "Always allow (persistent)";
+/**
+ * A recognised non-once option that may become a secondary button: `session` / `persistent`, not workspace trust, not
+ * a mode change (flag or label), not truncated, and its verbatim text fits {@link MAX_OPTION_ACTION_LABEL_CHARS} on one line.
+ */
+export function isActionableNonOnceOption(opt: ApprovalOptionDescriptor): boolean {
+  if (opt.scope !== "session" && opt.scope !== "persistent") return false;
+  if (opt.workspaceTrust === true || opt.modeChange === true || isModeChangingOptionLabel(opt.label)) return false;
+  if (opt.truncated || isOptionLabelTruncated(opt.label)) return false;
+  return opt.label.length <= MAX_OPTION_ACTION_LABEL_CHARS && !/[\r\n]/.test(opt.label);
+}
+
+/** The CLI's own option text, plus its terminal number only when two buttons would otherwise read the same. */
+function secondaryActionLabel(opt: ApprovalOptionDescriptor, duplicateLabels: ReadonlySet<string>): string {
+  return duplicateLabels.has(opt.label) ? `${opt.label} (#${opt.index})` : opt.label;
 }
 
 /**
  * Build the ordered Paseo `actions` list and immutable `actionMap` for a tool approval card:
  * 1. Primary (`variant: "primary"`, `id: "allow"`): `Allow once` / `Trust folder` / `Allow` (omitted when `"none"`)
- * 2. Secondary (`variant: "secondary"`, `id: "allow-opt:<index>:<scope>:<hash8>"`): recognised `session` / `persistent`
- *    options in terminal order (only when `allowScope === "once"`, non-hook, non-truncated, and passed by caller)
+ * 2. Secondary (`variant: "secondary"`, `id: "allow-opt:<index>:<scope>:<hash8>"`): recognised narrow `session` /
+ *    `persistent` options in terminal order, labelled with the CLI's verbatim option text (only when
+ *    `allowScope === "once"`, non-hook, non-truncated, and passed by caller; mode changes are never offered)
  * 3. Danger (`variant: "danger"`, `id: "deny"`): `Deny`
  */
 export function buildToolActionsAndMap(
@@ -151,8 +164,7 @@ export function buildToolActionsAndMap(
   let sessionCount = 0;
   let persistentCount = 0;
   for (const opt of actionableNonOnce) {
-    if ((opt.scope !== "session" && opt.scope !== "persistent") || opt.workspaceTrust === true) continue;
-    if (opt.truncated || isOptionLabelTruncated(opt.label)) {
+    if ((opt.scope === "session" || opt.scope === "persistent") && (opt.truncated || isOptionLabelTruncated(opt.label))) {
       return {
         actions: [primary, deny],
         actionMap: EMPTY_APPROVAL_ACTION_MAP,
@@ -161,6 +173,7 @@ export function buildToolActionsAndMap(
         hasActionablePersistent: false,
       };
     }
+    if (!isActionableNonOnceOption(opt)) continue;
     validated.push(opt as ApprovalOptionDescriptor & { readonly scope: "session" | "persistent" });
     if (opt.scope === "session") sessionCount += 1;
     else persistentCount += 1;
@@ -179,7 +192,12 @@ export function buildToolActionsAndMap(
   const actionMap = new Map<string, ApprovalOptionTarget>();
   const actionableIndices = new Set<number>();
   const secondaryActions: ProviderPermissionAction[] = [];
-  const counts = { session: sessionCount, persistent: persistentCount };
+  const seenLabels = new Set<string>();
+  const duplicateLabels = new Set<string>();
+  for (const opt of validated) {
+    if (seenLabels.has(opt.label)) duplicateLabels.add(opt.label);
+    seenLabels.add(opt.label);
+  }
 
   for (const opt of validated) {
     const id = buildOptionActionId(entry.id, opt);
@@ -192,7 +210,7 @@ export function buildToolActionsAndMap(
     actionableIndices.add(opt.index);
     secondaryActions.push({
       id,
-      label: secondaryActionLabel(opt, counts),
+      label: secondaryActionLabel(opt, duplicateLabels),
       behavior: "allow",
       variant: "secondary",
     });
