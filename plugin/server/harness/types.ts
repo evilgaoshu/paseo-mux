@@ -208,6 +208,13 @@ export interface TranscriptSnapshot {
   model?: string;
   /** P3.5: last recorded thinking level (`null` = off/cleared); undefined when the chain records none (use the live config). */
   thinkingLevel?: string | null;
+  /**
+   * Last observed permission mode id from the transcript/rollout:
+   * - `undefined`: no permission-mode record present yet.
+   * - `string`: recognized permission mode id observed from evidence.
+   * - `null`: transcript explicitly recorded an unrecognized/custom mode or policy combo (clears any seeded/stale mode).
+   */
+  readonly mode?: string | null;
   /** Token usage and active context-window fill derived from the transcript. */
   usage?: TranscriptUsage;
   /** Passive subscription quota windows (5h / weekly) when reported natively in the transcript. */

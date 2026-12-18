@@ -7,6 +7,7 @@ import {
 } from "../jsonl-tail.js";
 import type { NativeTurnEnd, QuotaSnapshot, QuotaWindow, TranscriptUsage } from "../types.js";
 import { extractCodexUserMessageText } from "./message-text.js";
+import { resolveCodexPermissionMode } from "./modes.js";
 import {
   codexTimelineSnapshot,
   createCodexTimelineState,
@@ -217,9 +218,14 @@ function stableRecordId(rec: JsonlRecord): string {
   return [ordinal, type, subtype ?? "", nativeId ?? ""].join(":");
 }
 
-function readModelAndEffort(records: readonly JsonlRecord[]): { model?: string; thinkingLevel?: string | null } {
+function readModelAndEffort(records: readonly JsonlRecord[]): {
+  model?: string;
+  thinkingLevel?: string | null;
+  mode?: string | null;
+} {
   let model: string | undefined;
   let thinkingLevel: string | null | undefined;
+  let mode: string | null | undefined;
   for (const rec of records) {
     const entry = rec.value;
     const payload = record(entry.payload);
@@ -233,6 +239,9 @@ function readModelAndEffort(records: readonly JsonlRecord[]): { model?: string; 
       if (!m && cm) model = cm;
       const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+      if (Object.hasOwn(payload, "approval_policy") || Object.hasOwn(payload, "sandbox_policy")) {
+        mode = resolveCodexPermissionMode(payload.approval_policy, payload.sandbox_policy, payload.approvals_reviewer);
+      }
     } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
       const settings = record(payload.thread_settings);
       if (!settings) continue;
@@ -242,7 +251,11 @@ function readModelAndEffort(records: readonly JsonlRecord[]): { model?: string; 
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
     }
   }
-  return { ...(model ? { model } : {}), ...(thinkingLevel !== undefined ? { thinkingLevel } : {}) };
+  return {
+    ...(model ? { model } : {}),
+    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+  };
 }
 
 function observeCodexTurnState(
@@ -359,7 +372,7 @@ export function parseCodexSnapshot(
   const { items, timestamps, hasPendingToolCalls } = mapCodexRecordsToProviderItems(records, options.namespace);
   const chainIds = records.map(stableRecordId);
   const turn = observeCodexTurnState(records, hasPendingToolCalls);
-  const { model, thinkingLevel } = readModelAndEffort(records);
+  const { model, thinkingLevel, mode } = readModelAndEffort(records);
   const usage = readCodexUsage(records, model);
   const quota = readCodexQuota(records);
 
@@ -372,6 +385,7 @@ export function parseCodexSnapshot(
     ...turn,
     ...(model ? { model } : {}),
     ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+    ...(mode !== undefined ? { mode } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
   };
@@ -392,6 +406,7 @@ export interface CodexIncrementalState {
   sawTaskLifecycle: boolean;
   model?: string;
   thinkingLevel?: string | null;
+  mode?: string | null;
   inputTokens?: number;
   cachedInputTokens?: number;
   outputTokens?: number;
@@ -461,6 +476,13 @@ export function foldCodexIncrementalState(
         if (!m && cm) state.model = cm;
         const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
         if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+        if (Object.hasOwn(payload, "approval_policy") || Object.hasOwn(payload, "sandbox_policy")) {
+          state.mode = resolveCodexPermissionMode(
+            payload.approval_policy,
+            payload.sandbox_policy,
+            payload.approvals_reviewer,
+          );
+        }
       } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
         const settings = record(payload.thread_settings);
         if (settings) {
@@ -654,6 +676,7 @@ export function codexStateToSnapshot(state: CodexIncrementalState, updatedAt?: s
     lastTurnEndId: state.lastTurnEndId,
     ...(state.model ? { model: state.model } : {}),
     ...(state.thinkingLevel !== undefined ? { thinkingLevel: state.thinkingLevel } : {}),
+    ...(state.mode !== undefined ? { mode: state.mode } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
   };

@@ -62,6 +62,27 @@ const CLAUDE_MODE_ARGS = new Map<string, readonly string[]>([
   ["bypassPermissions", ["--permission-mode", "bypassPermissions"]],
 ]);
 
+const CLAUDE_OBSERVED_MODES = new Map<string, string>([
+  ["plan", "plan"],
+  ["default", "default"],
+  ["manual", "default"],
+  ["acceptEdits", "acceptEdits"],
+  ["auto", "auto"],
+  ["bypassPermissions", "bypassPermissions"],
+]);
+
+/**
+ * Normalize a raw Claude Code transcript `permissionMode` value to a Paseo mode ID.
+ * `"manual"` maps to `"default"` (verified alias in Claude Code 2.1.345).
+ * Any unrecognized value or non-string returns `null` (unknown, never guessed or defaulted).
+ */
+export function normalizeClaudePermissionMode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return CLAUDE_OBSERVED_MODES.get(trimmed) ?? null;
+}
+
 /**
  * Map a Paseo permission mode ID to strictly allowlisted `claude` CLI launch arguments.
  * Empty/undefined returns `[]`; any unrecognized non-empty value throws instead of falling back.

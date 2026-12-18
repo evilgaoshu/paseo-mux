@@ -336,7 +336,7 @@ export class MuxHarnessSession {
 
   async open(config: ProviderSessionConfig, history: "replay" | "skip" | "replay-live", requestId?: string): Promise<void> {
     let live: TimelineRow[] = [];
-    this.config.seedInitialConfig(config);
+    this.config.seedInitialConfig(config, { seedMode: this.launchedHere });
     this.approvals.begin(config);
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
     if (this.state.pendingSteers.length === 0) this.clearPendingSteers(true);

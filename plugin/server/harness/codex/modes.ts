@@ -54,6 +54,76 @@ const CODEX_MODE_ARGS = new Map<string, readonly string[]>([
   ["full-access", ["-a", "never", "-s", "danger-full-access"]],
 ]);
 
+type CodexApprovalPolicy = "on-request" | "never";
+type CodexSandboxKind = "read-only" | "workspace-write" | "danger-full-access";
+type CodexReviewerKind = "manual" | "auto-review";
+
+const CODEX_SANDBOX_MAP = new Map<string, CodexSandboxKind>([
+  ["read-only", "read-only"],
+  ["readOnly", "read-only"],
+  ["workspace-write", "workspace-write"],
+  ["workspaceWrite", "workspace-write"],
+  ["danger-full-access", "danger-full-access"],
+  ["dangerFullAccess", "danger-full-access"],
+]);
+
+const CODEX_APPROVAL_MAP = new Map<string, CodexApprovalPolicy>([
+  ["on-request", "on-request"],
+  ["never", "never"],
+]);
+
+const CODEX_REVIEWER_MAP = new Map<string, CodexReviewerKind>([
+  ["user", "manual"],
+  ["auto_review", "auto-review"],
+  ["guardian_subagent", "auto-review"],
+]);
+
+function normalizeCodexSandbox(sandboxPolicy: unknown): CodexSandboxKind | null {
+  let raw: string | null = null;
+  if (typeof sandboxPolicy === "string") {
+    raw = sandboxPolicy.trim();
+  } else if (sandboxPolicy && typeof sandboxPolicy === "object" && !Array.isArray(sandboxPolicy)) {
+    const typeVal = (sandboxPolicy as Record<string, unknown>).type;
+    if (typeof typeVal === "string") raw = typeVal.trim();
+  }
+  if (!raw) return null;
+  return CODEX_SANDBOX_MAP.get(raw) ?? null;
+}
+
+function normalizeCodexApproval(approvalPolicy: unknown): CodexApprovalPolicy | null {
+  if (typeof approvalPolicy !== "string") return null;
+  return CODEX_APPROVAL_MAP.get(approvalPolicy.trim()) ?? null;
+}
+
+function normalizeCodexReviewer(approvalsReviewer: unknown): CodexReviewerKind | null {
+  if (approvalsReviewer === undefined) return "manual";
+  if (typeof approvalsReviewer !== "string") return null;
+  return CODEX_REVIEWER_MAP.get(approvalsReviewer.trim()) ?? null;
+}
+
+/**
+ * Map observed Codex rollout `turn_context` policy fields (`approval_policy`, `sandbox_policy`,
+ * optional `approvals_reviewer`) to a Paseo permission mode ID.
+ * Only the 4 exact policy combinations resolve to a mode; any other combo or unknown/missing field
+ * returns `null` (never guessed or defaulted to `"auto"`).
+ */
+export function resolveCodexPermissionMode(
+  approvalPolicy: unknown,
+  sandboxPolicy: unknown,
+  approvalsReviewer?: unknown,
+): string | null {
+  const approval = normalizeCodexApproval(approvalPolicy);
+  const sandbox = normalizeCodexSandbox(sandboxPolicy);
+  const reviewer = normalizeCodexReviewer(approvalsReviewer);
+  if (!approval || !sandbox || !reviewer) return null;
+
+  if (approval === "on-request" && sandbox === "read-only" && reviewer === "manual") return "read-only";
+  if (approval === "on-request" && sandbox === "workspace-write" && reviewer === "manual") return "auto";
+  if (approval === "on-request" && sandbox === "workspace-write" && reviewer === "auto-review") return "auto-review";
+  if (approval === "never" && sandbox === "danger-full-access" && reviewer === "manual") return "full-access";
+  return null;
+}
+
 /**
  * Map a Paseo permission mode ID to strictly allowlisted `codex` CLI launch arguments.
  * Empty/undefined returns `[]`; any unrecognized non-empty value throws instead of falling back.

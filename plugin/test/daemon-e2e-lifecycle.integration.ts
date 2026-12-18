@@ -22,7 +22,7 @@
  */
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -61,6 +61,13 @@ const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
         /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only; import the current native session separately to continue)).*$/,
       reason:
         "Test 7 intentionally sends a message to a frozen bound chat after foreground process replacement and asserts refusal.",
+    },
+    {
+      id: "intentional_runtime_permission_mode_refusal",
+      pattern:
+        /session: set_agent_mode_request error.*(?:Provider does not support session\.configure|The permission mode of a running terminal session can only be changed in the terminal)/,
+      reason:
+        "Test 7b intentionally calls setAgentMode on a running mux-claude session to verify runtime mode-change refusal.",
     },
   ],
 };
@@ -125,6 +132,7 @@ interface FakeClaudeEvent {
   pid: number;
   sessionId: string;
   event: string;
+  transcriptPath?: string;
   argv?: string[];
   text?: string;
   whileWorking?: boolean;
@@ -302,6 +310,17 @@ function extractAgentThinkingOptionId(snapshot: unknown): string | undefined {
     rec?.agent?.thinkingOptionId ??
     rec?.thinkingOptionId;
   return typeof thinking === "string" && thinking.trim() ? thinking.trim() : undefined;
+}
+
+function extractAgentModeId(snapshot: unknown): string | null | undefined {
+  const rec = snapshot as {
+    agent?: { currentModeId?: string | null; runtimeInfo?: { modeId?: string | null } };
+    currentModeId?: string | null;
+    runtimeInfo?: { modeId?: string | null };
+  } | null;
+  if (rec?.agent && "currentModeId" in rec.agent) return rec.agent.currentModeId ?? null;
+  if (rec && "currentModeId" in rec) return rec.currentModeId ?? null;
+  return rec?.agent?.runtimeInfo?.modeId ?? rec?.runtimeInfo?.modeId;
 }
 
 function extractMuxMetadataOutcome(snapshot: unknown): string | undefined {
@@ -1141,7 +1160,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(eventsAfterFreeze.filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
     }, 60_000);
 
-    it("7b. launches mux-claude with selected permission mode (--permission-mode bypassPermissions) and rejects invalid modes cleanly", async () => {
+    it("7b. launches mux-claude with selected permission mode, refreshes live mode from transcript, and refuses runtime setAgentMode", async () => {
       const panesBefore = await driver.countBackendPanes(ctx);
 
       // Invalid permission mode must fail cleanly before spawning any pane.
@@ -1187,6 +1206,31 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         const flagIdx = argv.indexOf("--permission-mode");
         expect(flagIdx, `expected --permission-mode in launched argv: ${JSON.stringify(argv)}`).toBeGreaterThanOrEqual(0);
         expect(argv[flagIdx + 1]).toBe("bypassPermissions");
+
+        // Turn 0: launch mode seed reports `bypassPermissions` before any transcript mode record exists.
+        await waitFor("seeded currentModeId=bypassPermissions on Turn 0", async () => {
+          const snap = await ctx.client.fetchAgent(launched.id);
+          return extractAgentModeId(snap) === "bypassPermissions" ? true : undefined;
+        });
+
+        // Standalone terminal mode change (`type: "permission-mode"`) updates live mode without a new turn.
+        expect(modeInit.transcriptPath).toBeTruthy();
+        await appendFile(
+          modeInit.transcriptPath!,
+          `${JSON.stringify({ type: "permission-mode", permissionMode: "plan", sessionId: modeInit.sessionId })}\n`,
+          "utf8",
+        );
+        await waitFor("live currentModeId=plan after standalone permission-mode JSONL append", async () => {
+          const snap = await ctx.client.fetchAgent(launched.id);
+          return extractAgentModeId(snap) === "plan" ? true : undefined;
+        });
+
+        // Runtime mode change from Paseo MUST be refused (zero side effects) and keep live mode untouched.
+        await expect(ctx.client.setAgentMode(launched.id, "auto")).rejects.toThrow(
+          /(?:Provider does not support session\.configure|The permission mode of a running terminal session can only be changed in the terminal)/,
+        );
+        const snapAfterRefusal = await ctx.client.fetchAgent(launched.id);
+        expect(extractAgentModeId(snapAfterRefusal)).toBe("plan");
 
         await ctx.client.archiveAgent(launched.id).catch(() => undefined);
       } finally {

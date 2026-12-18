@@ -125,7 +125,14 @@ function initSession(reason, resumeSessionId = null) {
     writeFileSync(transcriptPath, "", "utf8");
   }
   writePidSession(currentSessionId);
-  logEvent({ event: "session_init", reason, oldSessionId, newSessionId: currentSessionId, argv: process.argv.slice(2) });
+  logEvent({
+    event: "session_init",
+    reason,
+    oldSessionId,
+    newSessionId: currentSessionId,
+    transcriptPath,
+    argv: process.argv.slice(2),
+  });
   fireLifecycleHooks("SessionStart", reason, {
     hook_event_name: "SessionStart",
     session_id: currentSessionId,
