@@ -663,11 +663,18 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
       "Deny",
     ]);
 
-    // Stale initial cardId is rejected with zero broker replies and zero keys sent.
+    // Stale secondary option on initial cardId is rejected with zero broker replies and zero keys sent.
     const staleRes = await rig.runtime.approvalSupport.resolveApproval!(
       makeTarget(),
       initialCard.id,
-      { type: "allow" },
+      {
+        type: "allow",
+        option: {
+          index: 2,
+          label: "Yes, and always allow access to /tmp/pmx-workspace from this project",
+          scope: "persistent",
+        },
+      },
       undefined,
       { pane: rig.session.observation, status: "blocked" },
     );

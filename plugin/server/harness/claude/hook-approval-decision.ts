@@ -170,6 +170,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         outcomes: [],
         mainThreadTrackers: new Map(),
         confirmations: new Map(),
+        confirmationAliasCardIds: new Map(),
         hookCards: new Map(),
         handoffInFlight: 0,
         handoffResolvedDialog: null,
@@ -250,7 +251,8 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       state.mainThreadTrackers.delete(event.requestId);
       if (event.reason === "non_once_option") {
         // Non-once handoff / fallback handles outcome emission and wake explicitly so `tuiSupport`
-        // cannot race in mid-navigation or poison `card.outcomeSeen`.
+        // cannot race in mid-navigation or poison `card.outcomeSeen`; every non-success exit after
+        // `broker.fallback` emits a withdrawn outcome with the real reason.
         return;
       }
       if (event.reason !== "resolved_in_terminal") {
@@ -490,6 +492,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     hasHandoffInFlight,
     stateForKey,
     pushOutcome,
+    pushWithdrawn,
     wakeSessionsForPane,
   });
 
@@ -619,21 +622,26 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
           });
           if (settled !== null) {
             state.confirmations.delete(requestId);
+            const aliasCardId = state.confirmationAliasCardIds.get(requestId);
+            state.confirmationAliasCardIds.delete(requestId);
             if (settled === "confirmed" || settled === "unconfirmed" || settled === "contradicted") {
               logHookConfirmationSettled(tracker, terminalId, settled, nowMs);
             }
-            pushOutcome(state, {
-              seq: ++state.seq,
-              id: tracker.cardId ?? tracker.requestId,
-              kind: "tool",
+            const primaryCardId = tracker.cardId ?? tracker.requestId;
+            const settledBase = {
+              kind: "tool" as const,
               outcome: tracker.outcome,
-              source: "paseo",
+              source: "paseo" as const,
               ...(tracker.optionLabel ? { optionLabel: tracker.optionLabel } : {}),
               optionScope: tracker.optionScope,
-              transport: tracker.transport ?? "hook",
+              transport: tracker.transport ?? ("hook" as const),
               confirmation: settled,
               at: new Date(nowMs).toISOString(),
-            });
+            };
+            pushOutcome(state, { seq: ++state.seq, id: primaryCardId, ...settledBase });
+            if (aliasCardId && aliasCardId !== primaryCardId) {
+              pushOutcome(state, { seq: ++state.seq, id: aliasCardId, ...settledBase });
+            }
           }
         }
       }
@@ -673,7 +681,10 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         const waitMs = Math.max(0, entry.expiresAt - entry.admittedAt);
 
         let matchedBinding: HookScreenBinding | null | undefined;
-        if (!isSubagent && !meta.card.truncated && entry.state === "waiting") {
+        if (entry.state !== "waiting") {
+          // Leave in-flight (`verifying` / `delivering`) entries untouched so card identity stays stable.
+          matchedBinding = undefined;
+        } else if (!isSubagent && !meta.card.truncated) {
           matchedBinding =
             uniqueMatch === undefined
               ? undefined

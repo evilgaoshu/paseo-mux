@@ -69,6 +69,8 @@ export interface SessionHookState {
   outcomes: DecisionRecord[];
   readonly mainThreadTrackers: Map<string, MainThreadWatchState>;
   readonly confirmations: Map<string, HookConfirmationTracker>;
+  /** Secondary active card ID to settle alongside `tracker.cardId` when a prior revision resolved the hook. */
+  readonly confirmationAliasCardIds: Map<string, string>;
   /** Active emitted card identity & optional live screen binding per broker `requestId`. */
   readonly hookCards: Map<string, HookCardBindingState>;
   /** Non-zero while a verified hook->screen handoff is executing; suppresses concurrent TUI snapshots. */
@@ -93,6 +95,7 @@ export interface ClaudeHookResolverDeps {
   readonly hasHandoffInFlight: (terminalId: string) => boolean;
   readonly stateForKey: (terminalId: string, instanceId: string) => SessionHookState;
   readonly pushOutcome: (state: SessionHookState, record: DecisionRecord) => void;
+  readonly pushWithdrawn: (state: SessionHookState, id: string, transport: "hook" | "screen", note: string) => void;
   readonly wakeSessionsForPane: (terminalId: string, sessionId?: string) => void;
 }
 
@@ -152,7 +155,7 @@ export function createClaudeHookResolver(
       ancestors: entry.ancestors,
       ts: entry.ts,
       checkSymmetricSkew: false,
-      readProcessInstanceId: deps.readProcessInstanceId,
+      readProcessInstanceId: ctx.readProcessInstanceId ?? deps.readProcessInstanceId,
       readProcessStartTimeMs: deps.readProcessStartTimeMs,
       now: deps.now,
     });
@@ -212,6 +215,7 @@ export function createClaudeHookResolver(
       readonly transport?: "hook" | "screen";
       readonly optionLabel?: string;
       readonly optionScope?: ApprovalOptionScope;
+      readonly aliasCardId?: string;
     },
   ): DecisionRecord => {
     const transport = extra?.transport ?? "hook";
@@ -229,6 +233,10 @@ export function createClaudeHookResolver(
       at: new Date(deliveredAt).toISOString(),
     };
     deps.pushOutcome(state, outcome);
+    const aliasCardId = extra?.aliasCardId && extra.aliasCardId !== cardId ? extra.aliasCardId : undefined;
+    if (aliasCardId) {
+      deps.pushOutcome(state, { ...outcome, seq: ++state.seq, id: aliasCardId });
+    }
     if (entry) {
       const watch = watchBeforeResolve ?? state.mainThreadTrackers.get(entry.requestId);
       // On verified screen handoff (`transport === "screen"`), live `agent.get === "blocked"` and the
@@ -256,6 +264,8 @@ export function createClaudeHookResolver(
         terminalResolvedBeforeWrite,
         leftBlocked: false,
       });
+      if (aliasCardId) state.confirmationAliasCardIds.set(entry.requestId, aliasCardId);
+      else state.confirmationAliasCardIds.delete(entry.requestId);
       logHookConfirmationPending(entry.requestId, ctx.pane.terminalId, action, entry.toolName);
     }
     return outcome;
@@ -309,8 +319,12 @@ export function createClaudeHookResolver(
         return { type: "rejected", code: "identity_mismatch", message: "This approval request does not belong to this terminal." };
       }
 
+      const isSecondaryOption =
+        decision.type === "allow" &&
+        Boolean(decision.option && (decision.option.scope !== "once" || decision.option.workspaceTrust === true));
+
       const cardState = state.hookCards.get(requestId);
-      if (rev < 0 || (cardState ? cardState.cardId !== id : rev !== 0)) {
+      if (rev < 0 || (cardState ? (isSecondaryOption ? cardState.cardId !== id : rev > cardState.rev) : rev !== 0)) {
         return {
           type: "rejected",
           code: "not_pending",
@@ -318,10 +332,16 @@ export function createClaudeHookResolver(
           ...(cardState ? { superseded: true } : {}),
         };
       }
+      const activeCardId = cardState?.cardId ?? id;
 
-      if (decision.type === "allow" && decision.option && (decision.option.scope !== "once" || decision.option.workspaceTrust === true)) {
-        if (existing && deps.getMeta(existing) === null) {
+      if (isSecondaryOption) {
+        const targetOption = decision.option!;
+        const meta = existing ? deps.getMeta(existing) : null;
+        if (existing && meta === null) {
           return { type: "rejected", code: "not_pending", message: "Approval request is not pending." };
+        }
+        if (meta && meta.instanceId !== target.instanceId) {
+          return { type: "rejected", code: "identity_mismatch", message: "The foreground process instance changed." };
         }
         const boundSessionId = resolveClaudeHookSessionId(target.ref);
         if (existing && (!boundSessionId || existing.sessionId !== boundSessionId)) {
@@ -336,7 +356,7 @@ export function createClaudeHookResolver(
             existing.state === "waiting" &&
             !existing.agentId &&
             binding &&
-            hasBoundTargetOption(binding, decision.option) &&
+            hasBoundTargetOption(binding, targetOption) &&
             isLocalPane,
         );
 
@@ -345,11 +365,13 @@ export function createClaudeHookResolver(
           if (fb.type === "rejected") {
             return { type: "rejected", code: fb.code, message: fb.message };
           }
+          const message = "Hook approvals only support one-time allow; falling back to the terminal dialog.";
+          deps.pushWithdrawn(state, activeCardId, "hook", message);
           deps.wakeSessionsForPane(ctx.pane.terminalId, boundSessionId ?? undefined);
           return {
             type: "rejected",
             code: "unsafe_selection",
-            message: "Hook approvals only support one-time allow; falling back to the terminal dialog.",
+            message,
           };
         }
 
@@ -367,13 +389,39 @@ export function createClaudeHookResolver(
         const listMainCandidates = () =>
           boundSessionId ? deps.listOwnedMainThreadEntries(ctx.pane.terminalId, boundSessionId) : [];
 
-        // Phase A (side-effect-free): verify live terminal state, process identity, dialog integrity,
-        // target option, and unique 1:1 match BEFORE releasing the hook via `broker.fallback`.
+        // Phase A (side-effect-free): verify per-request hook identity & lifecycle events (ancestors,
+        // process start time vs entry.ts, fresh processInstanceId, PostToolUse/Stop), then live terminal
+        // state, dialog integrity, target option, and unique 1:1 match BEFORE releasing via `broker.fallback`.
+        if (signal?.aborted) {
+          return {
+            type: "rejected",
+            code: "unavailable",
+            message: "Approval was cancelled before handing off to the terminal; no keys were sent.",
+            stillPending: true,
+          };
+        }
+        const preHookIdentity = await verifyBeforeDelivery(existing!, target, ctx, signal);
+        if (!preHookIdentity.ok) {
+          if (preHookIdentity.code === "already_resolved") {
+            return {
+              type: "rejected",
+              code: preHookIdentity.code,
+              message: preHookIdentity.message,
+            };
+          }
+          return {
+            type: "rejected",
+            code: preHookIdentity.code,
+            message: `${preHookIdentity.message} The hook approval was not handed off and no keys were sent.`,
+            stillPending: true,
+          };
+        }
+
         const preCheck = await verifyHookScreenHandoffPreconditions({
           phase: "pre_fallback",
           cardId: id,
           binding: binding!,
-          targetOption: decision.option,
+          targetOption,
           paneId: paneId!,
           target,
           ctx,
@@ -415,8 +463,13 @@ export function createClaudeHookResolver(
           };
         }
 
-        // Phase B: release hook via `broker.fallback`, then re-verify live state before sending any key.
+        // Phase B: release hook via `broker.fallback`, then re-verify per-request hook identity/lifecycle
+        // and live terminal state before sending any key. Every non-success exit after `broker.fallback`
+        // pushes a withdrawn outcome with the real reason so sibling sessions never show a generic note.
         const watchBeforeResolve = state.mainThreadTrackers.get(requestId);
+        let fallbackReleased = false;
+        let handoffSucceeded = false;
+        let withdrawNote: string | null = null;
         let shouldWakeFallback = false;
         state.handoffInFlight += 1;
         try {
@@ -424,10 +477,23 @@ export function createClaudeHookResolver(
           if (fb.type === "rejected") {
             return { type: "rejected", code: fb.code, message: fb.message };
           }
+          fallbackReleased = true;
+
+          const postHookIdentity = await verifyBeforeDelivery(existing!, target, ctx, signal);
+          if (!postHookIdentity.ok) {
+            const message =
+              postHookIdentity.code === "already_resolved"
+                ? postHookIdentity.message
+                : `${postHookIdentity.message} The decision was handed back to the terminal and no keys were sent.`;
+            withdrawNote = message;
+            shouldWakeFallback = true;
+            return { type: "rejected", code: postHookIdentity.code, message };
+          }
+
           const handoff = await executeHookScreenHandoff({
             cardId: id,
             binding: binding!,
-            targetOption: decision.option,
+            targetOption,
             paneId: paneId!,
             target,
             ctx,
@@ -446,6 +512,7 @@ export function createClaudeHookResolver(
             now: deps.now,
           });
           if (handoff.ok) {
+            handoffSucceeded = true;
             state.handoffResolvedDialog = {
               key: handoff.dialogKey,
               expiresAt: handoff.deliveredAt + HANDOFF_GHOST_SUPPRESS_WINDOW_MS,
@@ -463,14 +530,33 @@ export function createClaudeHookResolver(
               {
                 transport: "screen",
                 optionLabel: handoff.matched.label,
-                optionScope: handoff.matched.scope ?? decision.option.scope,
+                optionScope: handoff.matched.scope ?? targetOption.scope,
               },
             );
             return { type: "resolved", outcome, mode: handoff.writeResult.mode };
           }
-          shouldWakeFallback = handoff.response.type === "rejected";
+          withdrawNote =
+            (handoff.response.type !== "resolved" ? handoff.response.message : undefined) ||
+            (handoff.response.type === "uncertain"
+              ? "Your decision could not be confirmed; check the terminal."
+              : "The decision was handed back to the terminal and no keys were sent.");
+          shouldWakeFallback = true;
           return handoff.response;
+        } catch (error) {
+          if (fallbackReleased && !handoffSucceeded) {
+            withdrawNote = "Your decision could not be confirmed; check the terminal.";
+            shouldWakeFallback = true;
+          }
+          throw error;
         } finally {
+          if (fallbackReleased && !handoffSucceeded) {
+            deps.pushWithdrawn(
+              state,
+              activeCardId,
+              "hook",
+              withdrawNote ?? "The decision was handed back to the terminal and no keys were sent.",
+            );
+          }
           state.handoffInFlight = Math.max(0, state.handoffInFlight - 1);
           if (shouldWakeFallback) {
             deps.wakeSessionsForPane(ctx.pane.terminalId, boundSessionId ?? undefined);
@@ -478,6 +564,7 @@ export function createClaudeHookResolver(
         }
       }
 
+      const aliasCardId = activeCardId !== id ? activeCardId : undefined;
       const brokerDecision: HookBrokerDecision =
         decision.type === "allow"
           ? { type: "allow" }
@@ -502,7 +589,11 @@ export function createClaudeHookResolver(
           writeStartedAt ?? res.deliveredAt,
           ctx,
           watchBeforeResolve,
+          aliasCardId ? { aliasCardId } : undefined,
         );
+        if (aliasCardId) {
+          deps.wakeSessionsForPane(ctx.pane.terminalId, resolveClaudeHookSessionId(target.ref) ?? undefined);
+        }
         return { type: "resolved", outcome };
       }
 
