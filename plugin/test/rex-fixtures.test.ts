@@ -106,15 +106,6 @@ if (rest[0] === "server" && rest[1] === "status") {
   process.exit(0);
 }
 
-if (rest[0] === "hosts" && rest[1] === "list") {
-  process.stdout.write(JSON.stringify({
-    hosts: [
-      { host: { label: "secret@10.99.88.77", endpoints: ["ssh://secret@10.99.88.77"] } },
-    ],
-  }) + "\\n");
-  process.exit(0);
-}
-
 // State file inside stub dir so multi-command runs share generated dynamic IDs.
 const statePath = logPath + ".state.json";
 const loadState = () => {
@@ -312,19 +303,6 @@ if (rest[0] === "run") {
   saveState(s);
   process.stdout.write(JSON.stringify({ window_id: s.window3Id, block_ids: [s.block3Id] }) + "\\n");
   process.exit(0);
-}
-
-if (rest[0] === "events") {
-  const s = loadState();
-  process.stdout.write(JSON.stringify({ type: "session_event", payload: { session_id: "session:personal-secret-1", event: { type: "title_changed" } } }) + "\\n");
-  process.stdout.write(JSON.stringify({ type: "block_event", session_id: s.sessionId, block_id: s.blockId, name: "program_status_changed", timestamp: new Date().toISOString() }) + "\\n");
-  process.stdout.write(JSON.stringify({ type: "client_joined", session_id: s.sessionId, timestamp: new Date().toISOString() }) + "\\n");
-  const timer = setInterval(() => {}, 1000);
-  process.on("SIGTERM", () => {
-    clearInterval(timer);
-    process.exit(0);
-  });
-  return;
 }
 
 if ((rest[0] === "block" && rest[1] === "close") || (rest[0] === "window" && rest[1] === "close") || rest[0] === "kill") {
@@ -560,7 +538,7 @@ describe("record-rex-fixtures.mjs end-to-end (temporary stub executable)", () =>
     expect(unreachErrors.join("\n")).toContain("Rex server is not running or unreachable");
   });
 
-  it("records read-only probes by default without mutating sessions and anonymizes pre-existing sessions/hosts", async () => {
+  it("records read-only probes by default without mutating sessions and anonymizes pre-existing sessions", async () => {
     const outDir = join(dir, "ro-out");
     const logPath = join(dir, "ro.log");
     const stubBin = await createStubRexBin(dir, logPath);
@@ -586,27 +564,22 @@ describe("record-rex-fixtures.mjs end-to-end (temporary stub executable)", () =>
       "version-text",
       "version-json",
       "server-status",
-      "hosts-list",
       "error-missing-session",
       "session-ls",
     ]);
 
-    // Pre-existing user session and private host IP must be redacted.
+    // Pre-existing user sessions must be redacted.
     const rawSessions = await readFile(join(outDir, "cases", "session-ls.json"), "utf8");
     expect(rawSessions).not.toContain("secret-work-session");
     expect(rawSessions).not.toContain("personal-secret-1");
     expect(rawSessions).toContain("redacted-session-1");
-
-    const rawHosts = await readFile(join(outDir, "cases", "hosts-list.json"), "utf8");
-    expect(rawHosts).not.toContain("10.99.88.77");
-    expect(rawHosts).toContain("fixture-host-1.example");
 
     // Replay read-only bundle through RexClient
     await replayBundleThroughParsersAndClient(bundle!, dir);
   });
 
   it(
-    "records full mutating fixtures with stdin supported, normalizes paths/IDs/PIDs/hosts, detects --diff determinism & drift, and replays through RexClient",
+    "records full mutating fixtures with stdin supported, normalizes paths/IDs/PIDs, detects --diff determinism & drift, and replays through RexClient",
     async () => {
     const fakeHome = join(dir, "home-alice");
     await mkdir(fakeHome, { recursive: true });
@@ -642,28 +615,18 @@ describe("record-rex-fixtures.mjs end-to-end (temporary stub executable)", () =>
     expect(largeCase!.stdinPreview).toContain("bytes total");
     expect(largeCase!.stdinSha256).toMatch(/^[0-9a-f]{64}$/);
 
-    // Verify every recorded file is scrubbed of fakeHome, private session, private IP, dynamic UUIDs, and raw /dev/pts/42.
+    // Verify every recorded file is scrubbed of fakeHome, private session, dynamic UUIDs, and raw /dev/pts/42.
     const allFiles = [join(outDir, "meta.json"), ...bundle!.meta.fixtures.map((f) => join(outDir, f.file))];
     for (const filePath of allFiles) {
       const content = await readFile(filePath, "utf8");
       expect(content).not.toContain(fakeHome);
       expect(content).not.toContain("secret-work-session");
       expect(content).not.toContain("personal-secret-1");
-      expect(content).not.toContain("10.99.88.77");
       expect(content).not.toContain("dyn-s-");
       expect(content).not.toContain("dyn-w-");
       expect(content).not.toContain("dyn-b-");
       expect(content).not.toContain("/dev/pts/42");
     }
-
-    // Verify events-stream dropped the unrelated user session event and normalized the ephemeral event.
-    const eventsCase = bundle!.byId.get("events-stream");
-    expect(eventsCase).toBeDefined();
-    expect(Array.isArray(eventsCase!.parsed)).toBe(true);
-    const events = eventsCase!.parsed as Array<Record<string, unknown>>;
-    expect(events.length).toBe(2);
-    expect(events[0]?.session_id).toBe("session:fixture-s1");
-    expect(events[0]?.timestamp).toBe("<TIMESTAMP>");
 
     // Verify every recorded fixture replays cleanly through RexClient and parsers.
     await replayBundleThroughParsersAndClient(bundle!, dir);

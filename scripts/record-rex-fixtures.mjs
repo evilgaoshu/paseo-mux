@@ -10,7 +10,7 @@
 // - Normalizes home/temp paths, hostname/username, ephemeral session/window/block UUIDs, PIDs, and TTYs so
 //   recorded fixtures are deterministic and never leak private user session data.
 
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, constants, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -506,59 +506,6 @@ export function normalizeJsonValue(value, ctx, parentKey) {
 }
 
 /**
- * Sanitize `hosts list --json` output so private SSH hostnames/IPs are never leaked while keeping exact schema.
- * @param {unknown} parsed
- * @param {NormalizationContext} ctx
- * @returns {unknown}
- */
-function sanitizeHostsListParsed(parsed, ctx) {
-  let hostIndex = 1;
-  /** @param {unknown} item */
-  const sanitizeEntry = (item) => {
-    const rec = asRecord(item);
-    if (!rec) return normalizeJsonValue(item, ctx);
-    const idx = hostIndex++;
-    const label = `fixture-host-${idx}.example`;
-    /** @param {Record<string, unknown>} target */
-    const rewriteHostObj = (target) => {
-      /** @type {Record<string, unknown>} */
-      const copy = {};
-      for (const [k, v] of Object.entries(target)) {
-        if (k === "id" && typeof v === "string" && v.startsWith("host:")) {
-          copy[k] = `host:fixture-${idx}`;
-        } else if (k === "label" && typeof v === "string") {
-          copy[k] = label;
-        } else if (k === "endpoints" && Array.isArray(v)) {
-          copy[k] = v.map((ep, epIdx) => (typeof ep === "string" ? `ssh://${label}${epIdx > 0 ? `?alt=${epIdx}` : ""}` : ep));
-        } else if ((k === "endpoint" || k === "address" || k === "host" || k === "hostname") && typeof v === "string") {
-          copy[k] = k === "endpoint" ? `ssh://${label}` : label;
-        } else {
-          copy[k] = normalizeJsonValue(v, ctx, k);
-        }
-      }
-      return copy;
-    };
-    const nested = asRecord(rec.host);
-    if (nested) {
-      return { .../** @type {Record<string, unknown>} */ (normalizeJsonValue(rec, ctx)), host: rewriteHostObj(nested) };
-    }
-    return rewriteHostObj(rec);
-  };
-
-  if (Array.isArray(parsed)) {
-    return parsed.map(sanitizeEntry);
-  }
-  const rec = asRecord(parsed);
-  if (rec && Array.isArray(rec.hosts)) {
-    return {
-      .../** @type {Record<string, unknown>} */ (normalizeJsonValue(rec, ctx)),
-      hosts: rec.hosts.map(sanitizeEntry),
-    };
-  }
-  return normalizeJsonValue(parsed, ctx);
-}
-
-/**
  * Filter/anonymize `ls --json` so pre-existing personal sessions never leak into golden fixtures.
  * @param {unknown} parsed
  * @param {string | null} ephemeralSessionId
@@ -681,173 +628,6 @@ export function runRexCommand(rexBin, args, options = {}) {
       child.stdin?.end();
     }
   });
-}
-
-/**
- * True for an NDJSON event that belongs to another (pre-existing, possibly personal) Rex session.
- * @param {string} line
- * @param {string} sessionId
- * @param {NormalizationContext} ctx
- * @returns {boolean}
- */
-function isForeignSessionEvent(line, sessionId, ctx) {
-  const rec = asRecord(parseJsonSafe(line));
-  if (!rec) return false;
-  const payload = asRecord(rec.payload);
-  const eventSession = asString(rec.session_id) ?? asString(payload?.session_id) ?? null;
-  return Boolean(eventSession && eventSession !== sessionId && eventSession !== ctx.idMap.get(sessionId));
-}
-
-/**
- * Capture a bounded sample of `rex --autostart=false events --all --json` NDJSON lines while triggering a benign action.
- * @param {string} rexBin
- * @param {string} sessionId
- * @param {string} blockId
- * @param {NormalizationContext} ctx
- * @param {object} [options]
- * @param {Readonly<Record<string, string | undefined>>} [options.env]
- * @param {number} [options.timeoutMs]
- * @returns {Promise<RexFixtureCase>}
- */
-async function recordEventsStream(rexBin, sessionId, blockId, ctx, options = {}) {
-  const argv = ["--autostart=false", "events", "--all", "--json"];
-  const env = { ...(options.env ?? process.env), REX_AUTOSTART: "0" };
-  const settleMs = Math.min(options.timeoutMs ?? 1500, 1500);
-
-  /** @type {string[]} */
-  const rawLines = [];
-  let stderr = "";
-  /** @type {number | null} */
-  let exitCode = null;
-  /** @type {string | null} */
-  let signal = null;
-  let stoppedByRecorder = false;
-
-  await new Promise((resolve) => {
-    const child = spawn(rexBin, argv, {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let buf = "";
-    let finished = false;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let hardTimer = null;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let triggerTimer = null;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let killTimer = null;
-
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      if (hardTimer) clearTimeout(hardTimer);
-      if (triggerTimer) clearTimeout(triggerTimer);
-      if (killTimer) clearTimeout(killTimer);
-      resolve(undefined);
-    };
-
-    const stopChild = () => {
-      stoppedByRecorder = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore already-exited child.
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore.
-        }
-        finish();
-      }, 400);
-      killTimer.unref?.();
-    };
-
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk) => {
-      buf += chunk;
-      let nl = buf.indexOf("\n");
-      while (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (line) rawLines.push(line);
-        nl = buf.indexOf("\n");
-      }
-      // Count only events we keep: stopping on raw lines flaked when the unrelated-session line arrived in one chunk
-      // and the second relevant event in a later one.
-      if (!stoppedByRecorder && rawLines.filter((l) => !isForeignSessionEvent(l, sessionId, ctx)).length >= 2) {
-        stopChild();
-      }
-    });
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk;
-    });
-    child.on("error", (err) => {
-      stderr += `${stderr ? "\n" : ""}${err.message}`;
-      finish();
-    });
-    child.on("exit", (code, sig) => {
-      if (stoppedByRecorder) {
-        // Normalize recorder-initiated shutdown so catching SIGTERM vs dying on SIGTERM never flakes `--diff`.
-        exitCode = null;
-        signal = "SIGTERM";
-      } else {
-        exitCode = code;
-        signal = sig;
-      }
-      finish();
-    });
-
-    // Trigger a harmless key event on our ephemeral block so the stream emits real NDJSON events.
-    triggerTimer = setTimeout(() => {
-      void runRexCommand(rexBin, ["--autostart=false", "send-key", "-s", sessionId, "-b", blockId, "enter"], {
-        env,
-        timeoutMs: 2000,
-      });
-    }, 100);
-    triggerTimer.unref?.();
-
-    hardTimer = setTimeout(() => {
-      stopChild();
-    }, settleMs);
-    hardTimer.unref?.();
-  });
-
-  // Filter out events for unrelated pre-existing user sessions and normalize the remaining NDJSON events.
-  /** @type {unknown[]} */
-  const parsedEvents = [];
-  /** @type {string[]} */
-  const normalizedLines = [];
-  for (const line of rawLines) {
-    if (isForeignSessionEvent(line, sessionId, ctx)) continue;
-    const parsed = parseJsonSafe(line);
-    const rec = asRecord(parsed);
-    if (rec) {
-      const normObj = normalizeJsonValue(rec, ctx);
-      parsedEvents.push(normObj);
-      normalizedLines.push(JSON.stringify(normObj));
-    } else {
-      normalizedLines.push(normalizeRexText(line, ctx));
-    }
-  }
-
-  return {
-    id: "events-stream",
-    category: "events",
-    mutating: true,
-    description: "Push NDJSON event stream used by createRexObserver (`rex --autostart=false events --all --json`)",
-    argv,
-    stdinBytes: 0,
-    stdinPreview: null,
-    stdinSha256: null,
-    exitCode,
-    signal,
-    stdout: normalizedLines.length > 0 ? `${normalizedLines.join("\n")}\n` : "",
-    stderr: normalizeRexText(stderr, ctx),
-    parsed: parsedEvents.length > 0 ? parsedEvents : null,
-  };
 }
 
 /**
@@ -1031,23 +811,7 @@ export async function recordRexFixtures(options) {
       }),
     );
 
-    // 4. `rex --autostart=false hosts list --json`
-    const hostsListArgs = ["--autostart=false", "hosts", "list", "--json"];
-    const hostsListRes = await runRexCommand(resolvedBin, hostsListArgs, { env, timeoutMs });
-    cases.push(
-      buildFixtureCase({
-        id: "hosts-list",
-        category: "discovery",
-        mutating: false,
-        description: "Remote Rex host discovery (`rex --autostart=false hosts list --json`)",
-        argv: hostsListArgs,
-        result: hostsListRes,
-        ctx,
-        transformParsed: (parsed) => sanitizeHostsListParsed(parsed, ctx),
-      }),
-    );
-
-    // 5. Safe error probe: missing session
+    // 4. Safe error probe: missing session
     const missingSessionArgs = ["--autostart=false", "window", "ls", "-s", "session:pmx-fixture-nonexistent", "--json"];
     const missingSessionRes = await runRexCommand(resolvedBin, missingSessionArgs, { env, timeoutMs });
     cases.push(
@@ -1213,18 +977,13 @@ export async function recordRexFixtures(options) {
         throw new Error(`Ephemeral session ${sessionId} did not yield an initial window/block ID`);
       }
 
-      // Block inspection calls (`process`, `pwd`, `title`, `program_status`, `program_resume_records`)
+      // Block inspection calls (`process`, `pwd`, `title`, `program_status`)
       /** @type {Array<[string, string, string]>} */
       const blockCalls = [
         ["block-call-process", "process", "Inspect block shell/foreground process payload (`block call ... process`)"],
         ["block-call-pwd", "pwd", "Inspect block working directory URL (`block call ... pwd`)"],
         ["block-call-title", "title", "Inspect block terminal title (`block call ... title`)"],
         ["block-call-program-status", "program_status", "Inspect OSC 7501 program status (`block call ... program_status`)"],
-        [
-          "block-call-program-resume-records",
-          "program_resume_records",
-          "Inspect OSC 7577 program resume records (`block call ... program_resume_records`)",
-        ],
       ];
       for (const [id, method, description] of blockCalls) {
         const args = ["--autostart=false", "block", "call", "-s", sessionId, "-b", blockId, method];
@@ -1513,9 +1272,6 @@ export async function recordRexFixtures(options) {
           ctx,
         }),
       );
-
-      // Events NDJSON stream sample
-      cases.push(await recordEventsStream(resolvedBin, sessionId, blockId, ctx, { env, timeoutMs: Math.min(timeoutMs, 1500) }));
 
       // Error probes inside the ephemeral session
       const missingBlockArgs = [

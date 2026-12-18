@@ -4,7 +4,7 @@ This directory holds genuine recorded golden CLI outputs from the real **Superlo
 
 ## Current Status & Findings (`rex 1.0.1`, `darwin-arm64`)
 
-**33 genuine golden fixtures** are recorded in `meta.json` and `cases/*.json` from real Superlogical `rex 1.0.1` (`api_revision: 31`, `commit: fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0`, `darwin_arm64`), with all personal paths, usernames, hostnames, UIDs, remote SSH hosts, and dynamic session/window/block/layer UUIDs scrubbed and normalized.
+**30 genuine golden fixtures** are recorded in `meta.json` and `cases/*.json` from real Superlogical `rex 1.0.1` (`api_revision: 31`, `commit: fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0`, `darwin_arm64`), with all personal paths, usernames, hostnames, UIDs, and dynamic session/window/block/layer UUIDs scrubbed and normalized.
 
 Key protocol behaviors verified against real `rex 1.0.1`:
 1. **`api call -s <session> block.event -` via stdin IS supported** (settling the open question from commits `876e5fa` and `779ce86`):
@@ -33,9 +33,9 @@ node scripts/record-rex-fixtures.mjs --allow-mutating
 What `--allow-mutating` does safely:
 1. Creates a fresh temporary working directory under `os.tmpdir()` (`pmx-rex-fixture-*`).
 2. Creates a dedicated ephemeral Rex session (`pmx-fixture-session`) in that temp directory.
-3. Runs every `RexClient` / `RexObserver` CLI invocation strictly against that ephemeral session — pre-existing user sessions are never modified and are filtered out of `session-ls` and `events-stream`.
+3. Runs every `RexClient` CLI invocation strictly against that ephemeral session — pre-existing user sessions are never modified and are filtered out of `session-ls`.
 4. Always kills the ephemeral session (`rex --autostart=false kill <sessionId>`) and deletes the temporary directory in a `finally` block.
-5. Normalizes home/temp paths (`<HOME>`, `<TMPDIR>`, `<TMP_CWD>`, `<TMP_CWD_BASENAME>`), local hostname/username/UID (`<HOST>`, `<USER>`, `1000`), dynamic session/window/block/layer UUIDs (`session:fixture-s1`, `window:fixture-w1`, `block:fixture-b1`, `layer:fixture-l1`, ...), PIDs (`10001+`), TTY paths (`/dev/pts/0`, `/dev/ttys000`), login banners, server log hashes, and remote host labels/IDs (`fixture-host-N.example`, `host:fixture-N`) so no private data is written to git.
+5. Normalizes home/temp paths (`<HOME>`, `<TMPDIR>`, `<TMP_CWD>`, `<TMP_CWD_BASENAME>`), local hostname/username/UID (`<HOST>`, `<USER>`, `1000`), dynamic session/window/block/layer UUIDs (`session:fixture-s1`, `window:fixture-w1`, `block:fixture-b1`, `layer:fixture-l1`, ...), PIDs (`10001+`), TTY paths (`/dev/pts/0`, `/dev/ttys000`), login banners, and server log hashes so no private data is written to git.
 6. Writes `plugin/test/fixtures/rex/meta.json` and `plugin/test/fixtures/rex/cases/<id>.json`.
 
 ### 2. Record read-only probes only (no session creation)
@@ -44,7 +44,7 @@ What `--allow-mutating` does safely:
 node scripts/record-rex-fixtures.mjs
 ```
 
-Records only read-only global probes (`version-flag`, `version-text`, `version-json`, `server-status`, `hosts-list`, `session-ls` with anonymized labels, and `error-missing-session`). Note that `api call ... block.event -` stdin support cannot be probed without `--allow-mutating`.
+Records only read-only global probes (`version-flag`, `version-text`, `version-json`, `server-status`, `session-ls` with anonymized labels, and `error-missing-session`). Note that `api call ... block.event -` stdin support cannot be probed without `--allow-mutating`.
 
 ### 3. Check for upstream `rex` protocol drift (`--diff`)
 
@@ -65,7 +65,7 @@ npm run typecheck && npm run lint && npx vitest run test/rex-client.test.ts test
 
 Before committing updated golden fixtures, inspect `git diff plugin/test/fixtures/rex` and grep for usernames, hostnames, emails, or home paths to confirm clean scrubbing.
 
-## Catalog of Recorded `rex` Invocations (33 Cases)
+## Catalog of Recorded `rex` Invocations (30 Cases)
 
 | Case ID | Mode | Command (`REX_AUTOSTART=0`) | Exercised Code Path |
 | --- | --- | --- | --- |
@@ -73,17 +73,15 @@ Before committing updated golden fixtures, inspect `git diff plugin/test/fixture
 | `version-text` | read-only | `rex version` | Human-readable CLI version output |
 | `version-json` | read-only | `rex version --json` | `RexClient.rexStatus()` / `parseRexVersionJson()` |
 | `server-status` | read-only | `rex --autostart=false server status --json` | `RexClient.rexStatus()` / `ping()` |
-| `hosts-list` | read-only | `rex --autostart=false hosts list --json` | `rawListRemoteHosts()` / `parseRexHostsJson()` |
-| `session-ls` | read-only / full | `rex --autostart=false ls --json` | `rawListSessionsFor()` |
+| `session-ls` | read-only / full | `rex --autostart=false ls --json` | `rawListSessions()` |
 | `error-missing-session` | read-only | `rex --autostart=false window ls -s session:pmx-fixture-nonexistent --json` | Missing session error handling |
 | `workspace-create` | full | `rex --autostart=false new pmx-fixture-session --cwd <TMP_CWD> --json` | `createWorkspace()` |
-| `window-ls` | full | `rex --autostart=false window ls -s session:fixture-s1 --json` | `rawListSessionLayoutFor()` / `rawListWindowsFor()` |
-| `block-ls` | full | `rex --autostart=false block ls -s session:fixture-s1 --json` | `rawListSessionLayoutFor()` fallback |
+| `window-ls` | full | `rex --autostart=false window ls -s session:fixture-s1 --json` | `rawListSessionLayout()` / `rawListWindows()` |
+| `block-ls` | full | `rex --autostart=false block ls -s session:fixture-s1 --json` | `rawListSessionLayout()` fallback |
 | `block-call-process` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:fixture-b1 process` | `paneProcessInfo()` / `parseProcessPayload()` |
-| `block-call-pwd` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:fixture-b1 pwd` | `blockCallPwd()` / `parseRexFileUrl()` |
-| `block-call-title` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:fixture-b1 title` | `blockCallTitle()` |
+| `block-call-pwd` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:fixture-b1 pwd` | `blockCallPwdResult()` / `parseRexFileUrl()` |
+| `block-call-title` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:fixture-b1 title` | `blockCallTitleResult()` |
 | `block-call-program-status` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:fixture-b1 program_status` | `parseProgramStatusPayload()` / `mapRexProgramStatus()` |
-| `block-call-program-resume-records` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:fixture-b1 program_resume_records` | `extractResumeArgvs()` |
 | `send-text-stdin` | full | `rex --autostart=false send -s session:fixture-s1 -b block:fixture-b1` (stdin) | `sendText(..., bracketed=false)` / `startAgent(paneId)` |
 | `send-key-enter` | full | `rex --autostart=false send-key -s session:fixture-s1 -b block:fixture-b1 enter` | `paneSendKeys()` / `agentPrompt()` |
 | `send-key-mapped` | full | `rex --autostart=false send-key -s session:fixture-s1 -b block:fixture-b1 escape pageup delete ctrl+c` | `paneSendKeys()` + `mapRexKeyName()` |
@@ -96,7 +94,6 @@ Before committing updated golden fixtures, inspect `git diff plugin/test/fixture
 | `block-focus` | full | `rex --autostart=false block focus -s session:fixture-s1 block:fixture-b1` | `rexFocusArgs()` |
 | `tab-create` | full | `rex --autostart=false window new -s session:fixture-s1 pmx-fixture-tab --cwd <TMP_CWD> --focus=false --json` | `createTab()` |
 | `run-command` | full | `rex --autostart=false run -s session:fixture-s1 --cwd <TMP_CWD> --keep-open --focus=false --json -- sh -c 'echo pmx-run-ok'` | `startAgent()` new block |
-| `events-stream` | full | `rex --autostart=false events --all --json` | `createRexObserver()` / `isRelevantRexEvent()` |
 | `error-missing-block` | full | `rex --autostart=false block call -s session:fixture-s1 -b block:pmx-fixture-nonexistent process` | Missing block error handling |
 | `error-unknown-api-method` | full | `rex --autostart=false api call -s session:fixture-s1 pmx.nonexistent.method {}` | Unknown API method error handling |
 | `block-close` | full | `rex --autostart=false block close -s session:fixture-s1 block:fixture-b3` | `closePane()` |
