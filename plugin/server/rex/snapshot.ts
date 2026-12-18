@@ -12,7 +12,7 @@ import { rexEventsStateDir } from "./hooks.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { observability } from "../observability.js";
 import { parseRexPaneTarget, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
-import type { RexIncrementalEventResult, RexObserverSnapshot } from "./observer.js";
+import type { PollObserverSnapshot } from "../backend/poll-observer.js";
 import { MAX_REMOTE_STALE_FAILURES, REX_ABORT_MESSAGE } from "./transport.js";
 import {
   emptyHostSnapshot,
@@ -24,9 +24,8 @@ import {
   type RawRexWindow,
   type RexBlockInspectState,
 } from "./parse.js";
-import type { ParsedRexEvent, RexBlockRefreshRequest, RexBlockRefreshScope } from "./parse-events.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
-import type { InspectedRexBlock, RexBlockEventPatchResult } from "./session-resolve.js";
+import type { InspectedRexBlock } from "./session-resolve.js";
 import {
   rawListBlocksFor as rawListBlocksForImpl,
   rawListSessionLayoutFor as rawListSessionLayoutForImpl,
@@ -34,11 +33,6 @@ import {
   rawListWindowsFor as rawListWindowsForImpl,
   type RexListingBehavior,
 } from "./snapshot-listings.js";
-import {
-  applyObservedEvent as applyObservedEventImpl,
-  refreshObservedBlocks as refreshObservedBlocksImpl,
-  type RexObservedContext,
-} from "./snapshot-observed.js";
 import {
   buildHostSnapshot,
   markHostSnapshotStale,
@@ -65,23 +59,6 @@ export type RexBlockInspectFn = (
   inspectOptions?: RexBlockInspectOptions,
 ) => Promise<InspectedRexBlock | null>;
 
-export type RexBlockRefreshInspectFn = (
-  block: RawRexBlock,
-  options: RequestOptions,
-) => Promise<InspectedRexBlock | null>;
-
-export type RexBlockApplyEventFn = (
-  state: RexBlockInspectState,
-  event: ParsedRexEvent,
-  options: RequestOptions,
-) => Promise<RexBlockEventPatchResult>;
-
-export type RexBlockRefreshStateFn = (
-  state: RexBlockInspectState,
-  scopes: ReadonlySet<RexBlockRefreshScope>,
-  options: RequestOptions,
-) => Promise<InspectedRexBlock | null>;
-
 const log = createLogger("backend");
 
 /** Host snapshot caching and raw `rex` list queries of `RexClient`. */
@@ -91,7 +68,7 @@ export class RexHostSnapshots {
    * fetch that started before the write never caches its pre-write result.
    */
   private readonly hosts = new Map<string, SnapshotCache<HostSnapshot>>();
-  /** Latest full/incrementally-maintained snapshot per host (`""` = local), retained even when TTL caching is 0. */
+  /** Latest full snapshot per host (`""` = local), retained even when TTL caching is 0 (prior state for stale reuse). */
   private readonly observedState = new Map<string, HostSnapshot>();
   /** In-flight single-flight coalescing for concurrent `rawListBlocksFor` calls on the same host & generation. */
   private readonly blockListInFlight = new Map<string, { generation: number; promise: Promise<RawRexBlock[]> }>();
@@ -105,9 +82,8 @@ export class RexHostSnapshots {
   private readonly transport: RexTransport;
   private readonly blocks: RexBlockRegistry;
   private readonly inspectBlock: RexBlockInspectFn;
-  private readonly inspectBlockForRefresh?: RexBlockRefreshInspectFn;
-  private readonly applyBlockEvent?: RexBlockApplyEventFn;
-  private readonly refreshBlockState?: RexBlockRefreshStateFn;
+  /** Fired on every write (cache invalidation) so a backed-off poll observer reacts to our own input at once. */
+  private readonly activityListeners = new Set<() => void>();
 
   constructor(deps: {
     config: RexCoreConfig;
@@ -116,38 +92,23 @@ export class RexHostSnapshots {
     blocks: RexBlockRegistry;
     /** Bound late: the inspector itself lists blocks through this class. */
     inspectBlock: RexBlockInspectFn;
-    inspectBlockForRefresh?: RexBlockRefreshInspectFn;
-    applyBlockEvent?: RexBlockApplyEventFn;
-    refreshBlockState?: RexBlockRefreshStateFn;
   }) {
     this.config = deps.config;
     this.scope = deps.scope;
     this.transport = deps.transport;
     this.blocks = deps.blocks;
     this.inspectBlock = deps.inspectBlock;
-    this.inspectBlockForRefresh = deps.inspectBlockForRefresh;
-    this.applyBlockEvent = deps.applyBlockEvent;
-    this.refreshBlockState = deps.refreshBlockState;
   }
+
+  onActivity = (listener: () => void): (() => void) => {
+    this.activityListeners.add(listener);
+    return () => {
+      this.activityListeners.delete(listener);
+    };
+  };
 
   private get listingDeps() {
     return { scope: this.scope, transport: this.transport };
-  }
-
-  private get observedContext(): RexObservedContext {
-    return {
-      config: this.config,
-      scope: this.scope,
-      blocks: this.blocks,
-      observedState: this.observedState,
-      inspectBlock: this.inspectBlock,
-      inspectBlockForRefresh: this.inspectBlockForRefresh,
-      applyBlockEvent: this.applyBlockEvent,
-      refreshBlockState: this.refreshBlockState,
-      generationOf: (hostKey) => this.generationOf(hostKey),
-      publishObservedSnapshot: (host, snap, expectedGeneration) =>
-        this.publishObservedSnapshot(host, snap, expectedGeneration),
-    };
   }
 
   private hostCache(key: string): SnapshotCache<HostSnapshot> {
@@ -217,6 +178,11 @@ export class RexHostSnapshots {
     return out;
   }
 
+  /** Wake a backed-off poll loop without dropping the cache. */
+  wake(): void {
+    for (const listener of this.activityListeners) listener();
+  }
+
   invalidateHostCache(host: string | null, options: { structural?: boolean } = {}): void {
     // Callers arriving after a write must not join a fetch that started before it.
     const key = host ?? "";
@@ -231,6 +197,7 @@ export class RexHostSnapshots {
       }
     }
     if (host) this.remoteFailureCount.delete(host);
+    this.wake();
   }
 
   generationOf(key: string): number {
@@ -275,6 +242,7 @@ export class RexHostSnapshots {
     this.observedState.clear();
     this.blockListInFlight.clear();
     this.knownBlocks.clear();
+    this.activityListeners.clear();
     this.remoteFailureCount.clear();
     this.cachedRemoteHosts = null;
     this.remoteHostsInFlight = null;
@@ -356,7 +324,7 @@ export class RexHostSnapshots {
   }
 
   /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
-  async snapshotState(options: RequestOptions = {}, fresh = false): Promise<RexObserverSnapshot> {
+  async snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
     const snap = await this.fullSnapshot(options, fresh);
     return { panes: snap.panes, agents: snap.agents };
   }
@@ -514,75 +482,6 @@ export class RexHostSnapshots {
     }
 
     return cache.get(this.fetchLocalShared, effective);
-  }
-
-  /**
-   * Live local snapshot for the push observer: always a new fetch (an in-flight one may predate the event being
-   * handled), but published as the shared in-flight fetch and written to the TTL cache, so overview polls that
-   * arrive meanwhile reuse it instead of running their own `rex` scan.
-   */
-  fetchLocalSnapshotLive(options: RequestOptions): Promise<HostSnapshot> {
-    const effective = this.scope.effectiveSignal(options.signal);
-    if (effective.aborted) {
-      return Promise.reject(this.scope.abortError(REX_ABORT_MESSAGE, effective));
-    }
-    return raceAbort(this.hostCache("").start(this.fetchLocalShared), effective, REX_ABORT_MESSAGE);
-  }
-
-  /**
-   * Live snapshot for a push observer (local or remote): refreshes `observedState` and publishes into the host's
-   * TTL cache so overview polls arriving right after reuse the fresh snapshot instead of re-scanning.
-   */
-  fetchObservedHostSnapshot(host: string | null, options: RequestOptions): Promise<HostSnapshot> {
-    if (host === null) {
-      return this.fetchLocalSnapshotLive(options);
-    }
-    const effective = this.scope.effectiveSignal(options.signal);
-    if (effective.aborted) {
-      return Promise.reject(this.scope.abortError(REX_ABORT_MESSAGE, effective));
-    }
-    return this.hostCache(host).bypass(
-      () => this.fetchHostSnapshot(host, { signal: effective }, { throwOnRemoteError: true }),
-      effective,
-    );
-  }
-
-  private async publishObservedSnapshot(
-    host: string | null,
-    snap: HostSnapshot,
-    expectedGeneration: number,
-  ): Promise<void> {
-    if (this.scope.disposed) return;
-    const hostKey = host ?? "";
-    this.observedState.set(hostKey, snap);
-    if (this.generationOf(hostKey) === expectedGeneration) {
-      await this.hostCache(hostKey).bypass(() => Promise.resolve(snap), undefined);
-    }
-  }
-
-  /**
-   * Apply a parsed Rex push event directly against the observed host snapshot (zero `rex` CLI subprocesses when
-   * the event payload carries the state change), or return a targeted block refresh / full reconcile request.
-   */
-  applyObservedEvent(
-    host: string | null,
-    event: ParsedRexEvent,
-    options: RequestOptions,
-  ): Promise<RexIncrementalEventResult> {
-    return applyObservedEventImpl(this.observedContext, host, event, options);
-  }
-
-  /**
-   * Targeted single-block (or small batch) refresh: inspects only the changed block(s) without scanning
-   * sessions, windows, or unchanged blocks. Returns `null` when any block is unknown/missing or host state
-   * was structurally invalidated so the observer falls back to a full reconcile.
-   */
-  refreshObservedBlocks(
-    host: string | null,
-    requests: readonly RexBlockRefreshRequest[],
-    options: RequestOptions,
-  ): Promise<RexObserverSnapshot | null> {
-    return refreshObservedBlocksImpl(this.observedContext, host, requests, options);
   }
 
   /** Shared local fetch without a caller-specific signal, so one caller aborting cannot cancel another. */

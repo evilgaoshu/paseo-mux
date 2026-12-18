@@ -39,7 +39,7 @@ import {
   type TmuxHookStoreOptions,
 } from "./hooks.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
-import type { TmuxObserverSnapshot } from "./observer.js";
+import type { PollObserverSnapshot } from "../backend/poll-observer.js";
 import type { TmuxPaneSeed } from "./process.js";
 import { safeRawListPanes, TMUX_ABORT_MESSAGE, type RawTmuxPane, type TmuxExecFn } from "./exec.js";
 
@@ -75,7 +75,7 @@ export interface TmuxPaneState {
   height: number;
 }
 
-export interface TmuxCachedSnapshot extends TmuxObserverSnapshot {
+export interface TmuxCachedSnapshot extends PollObserverSnapshot {
   processByPaneId: Map<string, PaneProcessInfo>;
   paneStateByPaneId: Map<string, TmuxPaneState>;
   fetchedAt: number;
@@ -193,7 +193,7 @@ export class TmuxSnapshotStore {
   }
 
   /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
-  async snapshotState(options: RequestOptions = {}, fresh = false): Promise<TmuxObserverSnapshot> {
+  async snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
     const { panes, agents } = await this.get(options, fresh);
     return { panes, agents };
   }

@@ -33,16 +33,12 @@ import type { HookDecisionConnection, HookDecisionReply } from "../server/hook-d
 import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-core/client.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
 import { createRexClient, type RexClient, type RexExecFn, writeRexSessionHook } from "../server/rex/client.js";
-import { applyRexBlockEvent, refreshRexBlockState } from "../server/rex/block-events.js";
-import { RexBlockRegistry, RexTransport, resolveRexCoreConfig } from "../server/rex/core.js";
-import { DisposeScope } from "../server/backend/dispose-scope.js";
-
-const readLocalPaneHookStatus = async (params: Parameters<typeof readLocalPaneHookStatusDetailed>[0]) =>
-  (await readLocalPaneHookStatusDetailed(params)).hook;
-import type { RexBlockInspectState } from "../server/rex/parse.js";
 import { createTmuxClient, TMUX_FIELD_SEP, type TmuxClient, type TmuxExecFn } from "../server/tmux/client.js";
 import { writeTmuxSessionHook } from "../server/tmux/hooks.js";
 import { muxSettings } from "../shared/settings.js";
+
+const readLocalPaneHookStatus = async (params: Parameters<typeof readLocalPaneHookStatusDetailed>[0]) =>
+  (await readLocalPaneHookStatusDetailed(params)).hook;
 
 const SESSION_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const SESSION_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -2688,7 +2684,7 @@ describe("rex hook-first status (Phase 2b)", () => {
     expect(h.client.getHookStatusResolution()).toBeNull();
   });
 
-  it("applies hook-first status across snapshotState, agentGet, applyRexBlockEvent, and refreshRexBlockState with monotonic seqs", async () => {
+  it("applies hook-first status across snapshotState and agentGet with monotonic seqs", async () => {
     let clock = BASE_NOW_MS;
     const h = makeRexHarness({ preferHookStatus: true, now: () => clock });
     await writeRexSessionHook(
@@ -2737,47 +2733,7 @@ describe("rex hook-first status (Phase 2b)", () => {
       completion_seq: null,
     });
 
-    // Incremental event path (`applyRexBlockEvent`) + targeted refresh (`refreshRexBlockState`) MUST also honor hook-first status
-    const scope = new DisposeScope();
-    const config = resolveRexCoreConfig({
-      execRex: h.execRex,
-      hookStateDir: h.hookStateDir,
-      hookEventsDir: h.hookEventsDir,
-      home: dir,
-      env: {},
-      preferHookStatus: true,
-      readProcessStartTimeMs: async () => PROC_START_MS,
-      now: () => clock,
-    });
-    const blocks = new RexBlockRegistry();
-    const transport = new RexTransport({ config, scope });
-    const deps = { config, transport, blocks };
-    const baseState: RexBlockInspectState = {
-      block: { host: null, sessionId: SESSION_ID, windowId: WINDOW_ID, id: BLOCK_ID, label: "claude-rex", focused: true, index: 0 },
-      pwd: "/work",
-      titleRaw: "claude",
-      progStatusRecords: new Map([["1", { id: "1", app: "claude", state: "idle" }]]),
-      progStatus: { app: "claude", state: "idle" },
-      proc: makeClaudeProc(`rex:${BLOCK_ID}`, 6200),
-      agentKind: "claude",
-      agentSession: { source: "rex:claude", agent: "claude", kind: "id", value: SESSION_A },
-      processGeneration: null,
-      stale: false,
-      lastFreshAt: clock,
-      consecutiveFailures: 0,
-    };
-    const patched = await applyRexBlockEvent(
-      deps,
-      baseState,
-      { kind: "block_title_changed", sessionId: SESSION_ID, blockId: BLOCK_ID, title: "new-title" },
-      {},
-    );
-    expect(patched.kind).toBe("patched");
-    if (patched.kind === "patched") {
-      expect(patched.inspected.agent?.agent_status).toBe("blocked");
-    }
-
-    // Stop -> idle on both refreshRexBlockState and client.snapshotState
+    // Stop -> idle
     clock += 500;
     await writeEventFile(h.hookEventsDir, `block-${BLOCK_UUID}-${clock - 50}-ev-802-1111aaac.json`, {
       v: 1,
@@ -2789,14 +2745,6 @@ describe("rex hook-first status (Phase 2b)", () => {
       pid: 802,
       ancestors: [802, 6200],
     });
-    const refreshed = await refreshRexBlockState(deps, baseState, new Set(["title"]), {});
-    expect(refreshed?.agent).toMatchObject({
-      agent_status: "idle",
-      interactive_ready: true,
-      state_change_seq: 2,
-      completion_seq: 2,
-    });
-
     const snap3 = await h.client.snapshotState({}, true);
     expect(snap3.agents[0]).toMatchObject({
       agent_status: "idle",

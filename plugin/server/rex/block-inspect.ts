@@ -311,8 +311,7 @@ export async function inspectRexBlock(
     if (!block.host) {
       await enrichLocalProcess(config, proc, procRaw);
     }
-    const progStatusRecords = extractProgramStatusRecordsMap(progStatusRaw);
-    const progStatus = parseProgramStatusPayload([...progStatusRecords.values()]);
+    const progStatus = parseProgramStatusPayload([...extractProgramStatusRecordsMap(progStatusRaw).values()]);
     const probes = config.getProbes();
     const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
 
@@ -325,12 +324,10 @@ export async function inspectRexBlock(
       block,
       pwd,
       titleRaw,
-      progStatusRecords,
       progStatus,
       proc,
       agentKind,
       agentSession,
-      processGeneration: null,
       stale: false,
       lastFreshAt: nowMs,
       consecutiveFailures: 0,
@@ -384,12 +381,10 @@ export async function inspectRexBlock(
         block,
         pwd,
         titleRaw,
-        progStatusRecords: new Map(),
         progStatus: null,
         proc,
         agentKind: null,
         agentSession: null,
-        processGeneration: null,
         stale: false,
         lastFreshAt: 0,
         consecutiveFailures: nextFailures,
@@ -417,12 +412,10 @@ export async function inspectRexBlock(
           block,
           pwd,
           titleRaw,
-          progStatusRecords: new Map(),
           progStatus: null,
           proc,
           agentKind: null,
           agentSession: null,
-          processGeneration: null,
           stale: false,
           lastFreshAt: nowMs,
           consecutiveFailures: 0,
@@ -433,7 +426,6 @@ export async function inspectRexBlock(
     const detectedFromProc = probes.detectFromProcess(proc);
     const kindConflict = Boolean(detectedFromProc && prevState?.agentKind && detectedFromProc !== prevState.agentKind);
     if (canPreserve && prevState && !kindConflict) {
-      const progStatusRecords = new Map(prevState.progStatusRecords);
       const progStatus = prevState.progStatus;
       const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
       let agentSession: AgentSessionInfo | null = null;
@@ -446,12 +438,10 @@ export async function inspectRexBlock(
           block,
           pwd,
           titleRaw,
-          progStatusRecords,
           progStatus,
           proc,
           agentKind,
           agentSession,
-          processGeneration: null,
           stale: true,
           lastFreshAt: origin,
           consecutiveFailures: nextFailures,
@@ -468,12 +458,10 @@ export async function inspectRexBlock(
       block,
       pwd,
       titleRaw,
-      progStatusRecords: new Map(),
       progStatus: null,
       proc,
       agentKind,
       agentSession,
-      processGeneration: null,
       stale: false,
       lastFreshAt: kindConflict ? nowMs : 0,
       consecutiveFailures: kindConflict ? 0 : nextFailures,
@@ -485,8 +473,7 @@ export async function inspectRexBlock(
   }
 
   const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
-  const progStatusRecords = extractProgramStatusRecordsMap(progStatusRaw);
-  const progStatus = parseProgramStatusPayload([...progStatusRecords.values()]);
+  const progStatus = parseProgramStatusPayload([...extractProgramStatusRecordsMap(progStatusRaw).values()]);
   const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
 
   let agentSession: AgentSessionInfo | null = null;
@@ -498,12 +485,10 @@ export async function inspectRexBlock(
     block,
     pwd,
     titleRaw,
-    progStatusRecords,
     progStatus,
     proc,
     agentKind,
     agentSession,
-    processGeneration: null,
     stale: false,
     lastFreshAt: nowMs,
     consecutiveFailures: 0,
@@ -512,14 +497,4 @@ export async function inspectRexBlock(
     ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing)
     : undefined;
   return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult);
-}
-
-/** Targeted single-block full inspect that returns `null` when the block no longer exists. */
-export async function inspectRexBlockForRefresh(
-  deps: RexBlockInspectDeps,
-  block: RawRexBlock,
-  options: RequestOptions,
-  prevState?: RexBlockInspectState,
-): Promise<InspectedRexBlock | null> {
-  return inspectRexBlock(deps, block, options, { prevState });
 }

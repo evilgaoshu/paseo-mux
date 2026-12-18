@@ -1072,28 +1072,6 @@ describe("Snapshot cache store ordering and clock steps in every backend (#109 f
     expect(terminalLists()).toBe(2);
   });
 
-  it("rex local: an older shared fetch that finishes after a newer live (start) fetch does not overwrite it", async () => {
-    const q = gateQueue();
-    let label = "v1";
-    const { client, counts, workspaceLabel } = rexClient(() => label, q.pass, false);
-    const snapshots = (client as unknown as { snapshots: { fetchLocalSnapshotLive(o: object): Promise<unknown> } }).snapshots;
-
-    const older = client.listWorkspaces(); // shared fetch
-    await waitUntil(() => q.gates.length === 1);
-    label = "v2";
-    const newer = snapshots.fetchLocalSnapshotLive({}); // the observer's live fetch, started later
-    await waitUntil(() => q.gates.length === 2);
-    q.gates[1]!.resolve();
-    await newer;
-    q.gates[0]!.resolve();
-    expect((await older).workspaces[0]?.label).toBe("v1");
-
-    q.state.gated = false;
-    label = "v3";
-    expect(await workspaceLabel()).toBe("v2");
-    expect(counts.ls).toBe(2);
-  });
-
   it("tmux: a backward clock step makes the snapshot stale instead of fresh until the clock catches up", async () => {
     let clock = 10_000;
     let title = "v1";

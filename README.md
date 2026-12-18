@@ -114,7 +114,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | **Pi (Mux)** | Pi session file | Pi input companion UDS (or backend fallback + `Esc` stop) | Live model & thinking-level controls and native abort (with companion) |
 | **Generic (Mux · Experimental)** | Visible screen samples | Pane input; `Esc` stops | Attach-only discovery for allowlisted CLIs (`omp`, `opencode`, `gemini`, `aider`) |
 
-**Supported Backends:** `herdr-core` (JSON-RPC 2.0 Unix socket, local & remote hosts, Chat + Live Terminal) · **[Rex](https://superlogical.ai/rex)** (**Experimental** — connect-only CLI + NDJSON stream, local & remote hosts, Chat) · **tmux** (CLI + shared `/proc` scan + optional exact-binding hooks, Chat + Live Terminal).
+**Supported Backends:** `herdr-core` (JSON-RPC 2.0 Unix socket, local & remote hosts, Chat + Live Terminal) · **[Rex](https://superlogical.ai/rex)** (**Experimental** — connect-only CLI, polled, local & remote hosts, Chat) · **tmux** (CLI + shared `/proc` scan + optional exact-binding hooks, Chat + Live Terminal).
 
 > **Experimental** (**Rex** and **Generic**) means functional and best-effort, but feature-frozen (security fixes only) with narrower coverage and lower stability than `tmux` / `herdr-core` and Claude Code / Codex / Antigravity (`agy`) / Pi, and interfaces or behavior may change. See [Known limitations](#known-limitations) for details.
 

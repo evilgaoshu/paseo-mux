@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import type { AgentInfo, PaneInfo } from "../server/backend/protocol.js";
-import { createTmuxObserver, type TmuxObserverSnapshot } from "../server/tmux/observer.js";
+import { createPollObserver, type PollObserverSnapshot } from "../server/backend/poll-observer.js";
 
 function makePane(overrides: Partial<PaneInfo> = {}): PaneInfo {
   return {
@@ -59,9 +59,9 @@ function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
   };
 }
 
-describe("createTmuxObserver", () => {
+describe("createPollObserver", () => {
   it("emits observer.connected, agent_detected, status_changed, pane.updated, and stops cleanly on close", async () => {
-    const snapshots: TmuxObserverSnapshot[] = [
+    const snapshots: PollObserverSnapshot[] = [
       // Tick 1: initial idle claude pane without sessionRef
       { panes: [makePane()], agents: [makeAgent()] },
       // Tick 2: transitions to working and acquires lazy sessionRef
@@ -87,7 +87,7 @@ describe("createTmuxObserver", () => {
     ];
 
     let index = 0;
-    const sub = createTmuxObserver(
+    const sub = createPollObserver(
       {
         snapshotState: async () => snapshots[Math.min(index++, snapshots.length - 1)]!,
       },
@@ -133,10 +133,33 @@ describe("createTmuxObserver", () => {
     });
   });
 
+  it("emits status_changed when the status counters moved between polls although the status is the same", async () => {
+    // A live inspection between two polls saw working -> idle; both polls only see idle, with the counters advanced.
+    const snapshots: PollObserverSnapshot[] = [
+      { panes: [makePane()], agents: [makeAgent()] },
+      { panes: [makePane()], agents: [makeAgent({ state_change_seq: 3, completion_seq: 3 })] },
+    ];
+    let index = 0;
+    const sub = createPollObserver(
+      { snapshotState: async () => snapshots[Math.min(index++, snapshots.length - 1)]! },
+      { pollMs: 15, subscriptions: [{ type: "pane.agent_status_changed", pane_id: "tmux:%1" }] },
+    );
+    const received: SubscriptionEventEnvelope[] = [];
+    for await (const event of sub) {
+      received.push(event);
+      if (received.length >= 2) {
+        sub.close();
+        break;
+      }
+    }
+    expect(received.map((e) => e.event)).toEqual(["observer.connected", "pane.agent_status_changed"]);
+    expect(received[1]).toMatchObject({ data: { pane_id: "tmux:%1", agent_status: "idle" } });
+  });
+
   it("emits observer.disconnected on transient snapshot failure and reconnects cleanly", async () => {
     let tick = 0;
     const controller = new AbortController();
-    const sub = createTmuxObserver(
+    const sub = createPollObserver(
       {
         snapshotState: async () => {
           tick++;

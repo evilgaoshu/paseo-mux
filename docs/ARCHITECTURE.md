@@ -8,7 +8,7 @@ Paseo daemon
  └─ server bundle (index.server.ts): providers mux-{pi,claude,codex,agy,generic}, management RPCs, hooks
         │  PaneBackendClient (server/backend/composite.ts)
         ├──▶ herdr-core  JSON-RPC 2.0 over Unix socket                  ids "hc:…"
-        ├──▶ Rex         (Experimental) CLI + NDJSON events, no attach  ids "rex:…"
+        ├──▶ Rex         (Experimental) CLI, polled, no attach          ids "rex:…"
         └──▶ tmux        tmux CLI + /proc (Linux) or shared ps (macOS)  ids "tmux:…"
                │  Pi only: $XDG_RUNTIME_DIR / <tmpdir> pi-input-<pid>/sock ──▶ companion (harness-extension/pi.ts)
                └─ agent transcripts (JSONL), tailed by the server
@@ -52,9 +52,9 @@ Paths below are relative to `plugin/`.
 
 | Directory | Role |
 |---|---|
-| [`server/backend/`](../plugin/server/backend/) | `pane-backend.ts` contract/dispatcher, `protocol.ts`, `composite*.ts`, `guarded-write.ts`, `approval-anchor.ts` (box-border single source of truth), `hook-events.ts`/`hook-status.ts`/`hook-store.ts`, `observer*.ts`, `process-{identity,instance,start-time}.ts`, `ps-table-cache.ts`, `agent-probes.ts` |
+| [`server/backend/`](../plugin/server/backend/) | `pane-backend.ts` contract/dispatcher, `protocol.ts`, `composite*.ts`, `guarded-write.ts`, `approval-anchor.ts` (box-border single source of truth), `hook-events.ts`/`hook-status.ts`/`hook-store.ts`, `observer*.ts`, `poll-observer.ts` (tmux and Rex), `process-{identity,instance,start-time}.ts`, `ps-table-cache.ts`, `agent-probes.ts` |
 | [`server/herdr-core/`](../plugin/server/herdr-core/) | Unix-socket JSON-RPC driver (`terminalAttach: true`, `ansiScreenRead: false`, `nativeInterrupt: true`, local `liveSessionRef`) |
-| [`server/rex/`](../plugin/server/rex/) *(Experimental; feature-frozen, security fixes only)* | Rex CLI + NDJSON event observer (`client.ts`, `snapshot*.ts`, `block-*.ts`, `parse*.ts`; `terminalAttach: false`, `ansiScreenRead: true`, supports workspace/tab/pane creation and close) |
+| [`server/rex/`](../plugin/server/rex/) *(Experimental; feature-frozen, security fixes only)* | Rex CLI driver polled through the shared `backend/poll-observer.ts` (`client.ts`, `snapshot*.ts`, `block-*.ts`, `parse*.ts`; `terminalAttach: false`, `ansiScreenRead: true`, supports workspace/tab/pane creation and close) |
 | [`server/tmux/`](../plugin/server/tmux/) | tmux CLI + `/proc` or macOS `ps` scan (`client.ts`, `snapshot.ts`, `detect.ts`, `pane-{io,process}.ts`, `layout.ts`, `hook-shadow.ts`; `terminalAttach: true`, `ansiScreenRead: true`) |
 
 **Adapters** (`server/harness/`) — everything agent-specific sits behind `HarnessAdapter` ([`types.ts`](../plugin/server/harness/types.ts)); [`resolve.ts`](../plugin/server/harness/resolve.ts) and [`registry.ts`](../plugin/server/harness/registry.ts) map a backend agent kind to an adapter.

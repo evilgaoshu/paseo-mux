@@ -28,19 +28,15 @@ export interface RawRexBlock {
   focused: boolean;
 }
 
-/** Per-block raw inspection state retained in `HostSnapshot` so push events can patch incrementally without CLI polls. */
+/** Per-block raw inspection state retained in `HostSnapshot` (prior state reused after a transient probe failure). */
 export interface RexBlockInspectState {
   block: RawRexBlock;
   pwd: string | null;
   titleRaw: string | null;
-  /** Raw OSC 7501 `program_status` records keyed by record id (`""` = root record). */
-  progStatusRecords: Map<string, Record<string, unknown>>;
   progStatus: RexProgramStatus | null;
   proc: PaneProcessInfo;
   agentKind: string | null;
   agentSession: AgentSessionInfo | null;
-  /** Last seen `process_changed` generation (used to ignore out-of-order process events). */
-  processGeneration: number | null;
   /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */
   stale?: boolean;
   /** Timestamp (ms) of the last fresh `process` + `program_status` inspection for this block. */

@@ -23,7 +23,6 @@ import {
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
   rexFocusArgs,
 } from "../server/rex/client.js";
-import { isRelevantRexEvent } from "../server/rex/observer.js";
 import { extractResumeArgvs, parseProcessPayload, parseProgramStatusPayload } from "../server/rex/parse-inspect.js";
 import {
   createNormalizationContext,
@@ -397,13 +396,6 @@ async function replayBundleThroughParsersAndClient(bundle: RexFixtureBundle, wor
   const blockResume = bundle.byId.get("block-call-program-resume-records");
   if (blockResume && blockResume.exitCode === 0) {
     expect(Array.isArray(extractResumeArgvs(blockResume.parsed))).toBe(true);
-  }
-
-  const eventsCase = bundle.byId.get("events-stream");
-  if (eventsCase && Array.isArray(eventsCase.parsed)) {
-    for (const ev of eventsCase.parsed) {
-      expect(typeof isRelevantRexEvent(ev)).toBe("boolean");
-    }
   }
 
   // 2. End-to-end replay through `createRexClient`.
