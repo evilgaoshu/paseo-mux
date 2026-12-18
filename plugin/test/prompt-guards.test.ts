@@ -1178,6 +1178,57 @@ describe("parseInputBox (agy)", () => {
 
     expect(parseInputBox("agy", readFixture("agy/trust-prompt.screen.txt"))).toEqual({ kind: "unknown" });
     expect(parseInputBox("agy", readFixture("agy/login-prompt.screen.txt"))).toEqual({ kind: "unknown" });
+    expect(parseInputBox("agy", readFixture("agy/approval-command.screen.txt"))).toEqual({ kind: "unknown" });
+  });
+
+  it("returns unknown when an approval dialog sits below a prior ruled prompt across agy, claude, and codex without breaking agy completion popups", () => {
+    const readFixture = (rel: string) => fs.readFileSync(path.join(FIXTURES_DIR, rel), "utf8");
+
+    // Multi-turn Claude Code: a prior horizontal rule above `❯ <prompt>` creates a false ruled box
+    // above the live Bash/Write approval dialog (including nav steps where `tab to amend` disappears).
+    const claudeBash = readFixture("claude/approval-bash.screen.txt");
+    const claudeBashMultiTurn = claudeBash.replace(
+      "❯ Use the Bash tool",
+      "────────────────────────────────────────────────────────────\n❯ Use the Bash tool",
+    );
+    expect(parseInputBox("claude", claudeBashMultiTurn)).toEqual({ kind: "unknown" });
+
+    const claudeNavStep = readFixture("claude/approval-bash-nav-deny.01-after-down-1.screen.txt");
+    const claudeNavMultiTurn = claudeNavStep.replace(
+      "❯ bash",
+      "────────────────────────────────────────────────────────────\n❯ bash",
+    );
+    expect(parseInputBox("claude", claudeNavMultiTurn)).toEqual({ kind: "unknown" });
+
+    const claudeWrite = readFixture("claude/approval-write.screen.txt");
+    const claudeWriteMultiTurn = claudeWrite.replace(
+      "❯ ",
+      "────────────────────────────────────────────────────────────\n❯ ",
+    );
+    expect(parseInputBox("claude", claudeWriteMultiTurn)).toEqual({ kind: "unknown" });
+
+    // Codex: approval dialog below a prior ruled box, even if footer shares a line with normal footer tokens or is omitted.
+    const codexBelowRuled = [
+      "────────────────────────────────────────────────────────────",
+      "› Run touch PASEO_TUI_FIXTURE.txt",
+      "────────────────────────────────────────────────────────────",
+      "Would you like to run the following command?",
+      "  $ touch PASEO_TUI_FIXTURE.txt",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for commands that start with `touch` (p)",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "esc to cancel · read-only · ctrl+g to edit",
+    ].join("\n");
+    expect(parseInputBox("codex", codexBelowRuled)).toEqual({ kind: "unknown" });
+
+    // Safety guard: real Antigravity completion popups that show `esc to cancel   auto · Gemini ...`
+    // on the bottom status bar MUST still classify as `completion_menu`, never `unknown`.
+    const agyCompletion = readFixture("agy/slash-cmd-args-ambiguous-ansi.screen.txt");
+    expect(parseInputBox("agy", agyCompletion)).toMatchObject({
+      kind: "completion_menu",
+      menuKind: "slash",
+      text: "/model gemini-4-carbon",
+    });
   });
 });
 

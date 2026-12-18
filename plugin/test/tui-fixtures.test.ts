@@ -829,6 +829,7 @@ describe("real captured TUI screen fixtures", () => {
         },
         { index: 4, scope: "deny", label: "No, cancel", keySequence: ["esc"], highlighted: false, readOnly: false },
       ]);
+      expect(parseInputBox("agy", screen).kind).toBe("unknown");
 
       const h = makeApprovalHarness(screen, "agy");
       const snap = await h.support.snapshotApprovals!(h.target, null, h.signal, h.ctx);
@@ -1410,11 +1411,7 @@ describe("real captured TUI screen fixtures", () => {
           expect(parsed.highlightedOption?.label, stepId).toBe(tc.expectedHighlights[i]);
           expect(parsed.options.filter((o) => o.highlighted), stepId).toHaveLength(1);
           expect(computeAllowScope(parsed), stepId).toBe("once");
-          // `parseAgyInputBox` currently misclassifies real agy approval screens as `completion_menu`;
-          // tightened to `"unknown"` in the separate follow-up parser-fix PR.
-          if (tc.agent !== "agy") {
-            expect(parseInputBox(tc.agent, step.screen).kind, stepId).toBe("unknown");
-          }
+          expect(parseInputBox(tc.agent, step.screen).kind, stepId).toBe("unknown");
 
           if (baselineKey === null) {
             baselineKey = parsed.key;

@@ -8,6 +8,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
+import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import type { HarnessAdapter, TerminalOverlayState } from "../server/harness/types.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
@@ -84,21 +85,6 @@ const CODEX_OPEN_PICKER_STEPS: ReadonlySet<string> = new Set([
   "codex/new-worktree-picker-nav-back.03-after-down.screen.txt",
 ]);
 
-/**
- * Known false positives exposed by real Claude Code 2.1.345 approval-navigation captures (#440):
- * when the cursor moves off option 1, Claude drops `tab to amend ·` and renders a standalone
- * `esc to cancel` footer, which `hasClaudePanelMarker` currently matches as a panel.
- * TODO: remove this set in the separate follow-up parser-fix PR once `hasClaudePanelMarker`
- * excludes live approval dialogs.
- */
-const KNOWN_CLAUDE_APPROVAL_NAV_PANEL_FALSE_POSITIVES: ReadonlySet<string> = new Set([
-  "claude/approval-bash-nav-deny.01-after-down-1.screen.txt",
-  "claude/approval-bash-nav-deny.02-after-down-2.screen.txt",
-  "claude/approval-bash-nav-deny.03-after-up.screen.txt",
-  "claude/approval-write-nav-deny.01-after-down-1.screen.txt",
-  "claude/approval-write-nav-deny.03-after-up.screen.txt",
-]);
-
 async function loadManifest(): Promise<FixtureManifest> {
   const raw = await readFile(path.join(FIXTURES_DIR, "manifest.json"), "utf8");
   return JSON.parse(raw) as FixtureManifest;
@@ -168,9 +154,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       for (const step of meta.steps) {
         const screen = await readFixtureScreen(step.screenFile);
         const plain = stripAnsi(screen);
-        const expected =
-          CODEX_OPEN_PICKER_STEPS.has(step.screenFile) ||
-          KNOWN_CLAUDE_APPROVAL_NAV_PANEL_FALSE_POSITIVES.has(step.screenFile);
+        const expected = CODEX_OPEN_PICKER_STEPS.has(step.screenFile);
         expect(adapter.detectTerminalPanelMarker!(screen), `${step.screenFile} (raw)`).toBe(expected);
         expect(adapter.detectTerminalPanelMarker!(plain), `${step.screenFile} (plain)`).toBe(expected);
       }
@@ -344,5 +328,122 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       "$0.000 (sub) 0.0%/1.0M (auto)",
     ].join("\n");
     expect(piAdapter.detectTerminalPanelMarker!(piTallSettingsPanelScrolledOffTop)).toBe(true);
+
+    // 5. Transcript prose mentioning an approval question above an open panel MUST NOT suppress panel detection.
+    const piModelPanel = await readFixtureScreen("pi/slash-model-1.5s.screen.txt");
+    expect(piAdapter.detectTerminalPanelMarker!(`User: Do you want to allow this?\n${piModelPanel}`)).toBe(true);
+    const claudeFastPanel = await readFixtureScreen("claude/slash-fast-5.0s.screen.txt");
+    expect(claudeAdapter.detectTerminalPanelMarker!(`● Do you want to proceed?\n${claudeFastPanel}`)).toBe(true);
+  });
+
+  it("rejects unclear approval dialogs with extra trailing status lines as non-panels (derived from claude/approval-bash-nav-deny.01-after-down-1 and sibling captures)", async () => {
+    const extraStatusRows = [
+      "  Update available: run /upgrade",
+      "  Background indexing in progress",
+    ];
+
+    // Claude: real approval-bash-nav-deny step 1 (cursor on option 2, standalone `esc to cancel`) + 2 unrecognised trailing status rows -> anchor verdict `unclear`.
+    const claudeApprovalNav = stripAnsi(
+      await readFixtureScreen("claude/approval-bash-nav-deny.01-after-down-1.screen.txt"),
+    );
+    const claudeUnclear = [claudeApprovalNav, ...extraStatusRows].join("\n");
+    const claudeParsed = parseDialog(claudeUnclear, "Claude Code", "claude");
+    expect(claudeParsed.key).toBeNull();
+    expect(claudeParsed.anchorReason).toBe("unclear");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeUnclear)).toBe(false);
+
+    // Codex sibling: real approval-command-nav-deny step 1 with panel-like `enter select · esc cancel` footer + 2 unrecognised trailing status rows -> `unclear`.
+    const codexApprovalNav = stripAnsi(
+      await readFixtureScreen("codex/approval-command-nav-deny.01-after-down.screen.txt"),
+    );
+    const codexUnclear = [
+      codexApprovalNav.replace("Press enter to confirm or esc to cancel", "enter select · esc cancel"),
+      ...extraStatusRows,
+    ].join("\n");
+    const codexParsed = parseDialog(codexUnclear, "Codex", "codex");
+    expect(codexParsed.key).toBeNull();
+    expect(codexParsed.anchorReason).toBe("unclear");
+    expect(codexAdapter.detectTerminalPanelMarker!(codexUnclear)).toBe(false);
+
+    // Antigravity sibling: real approval-command-nav-deny step 1 with panel-like `  esc Close` footer + 2 unrecognised trailing status rows -> `unclear`.
+    const agyApprovalNav = stripAnsi(
+      await readFixtureScreen("agy/approval-command-nav-deny.01-after-down.screen.txt"),
+    );
+    const agyUnclear = [
+      agyApprovalNav.replace(/^esc to cancel.*$/m, "  esc Close"),
+      ...extraStatusRows,
+    ].join("\n");
+    const agyParsed = parseDialog(agyUnclear, "Antigravity", "agy");
+    expect(agyParsed.key).toBeNull();
+    expect(agyParsed.anchorReason).toBe("unclear");
+    expect(agyAdapter.detectTerminalPanelMarker!(agyUnclear)).toBe(false);
+
+    // Pi sibling: real trust-prompt with approval wording outside `PI_*_EXCLUDE_RE` + 2 unrecognised trailing status rows -> `unclear`.
+    const piTrust = stripAnsi(await readFixtureScreen("pi/trust-prompt.screen.txt"));
+    const piUnclear = [
+      piTrust.replace("Trust project folder?", "Would you like to run this command?"),
+      ...extraStatusRows,
+    ].join("\n");
+    const piParsed = parseDialog(piUnclear, "Pi", "pi");
+    expect(piParsed.key).toBeNull();
+    expect(piParsed.anchorReason).toBe("unclear");
+    expect(piAdapter.detectTerminalPanelMarker!(piUnclear)).toBe(false);
+
+    // Superseded transcript question above a real panel must still allow panel detection.
+    const claudeFastPanel = stripAnsi(await readFixtureScreen("claude/slash-fast-5.0s.screen.txt"));
+    const claudeSuperseded = `● Do you want to proceed?\n${claudeFastPanel}`;
+    expect(parseDialog(claudeSuperseded, "Claude Code", "claude").anchorReason).toBe("superseded");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeSuperseded)).toBe(true);
+  });
+
+  it("excludes top-clipped tall Pi approval and trust dialogs whose question sits above the 4-line footer window while keeping /model panels with transcript prose above (derived from pi/trust-prompt.screen.txt; no pi/approval capture exists)", async () => {
+    // Note: no `pi/approval-*.screen.txt` capture exists in `test/fixtures/tui/pi/`; derive from
+    // the closest real Pi capture (`pi/trust-prompt.screen.txt`) by slicing off its top horizontal rule.
+    const piTrustLines = stripAnsi(await readFixtureScreen("pi/trust-prompt.screen.txt")).split(/\r?\n/);
+    expect(piTrustLines[0]).toMatch(/^[─━═]{8,}$/);
+    const topClippedLines = piTrustLines.slice(1);
+
+    // Case A: top-clipped Pi approval dialog whose wrapped question puts `?` on the next line so
+    // `parseDialog` returns `anchorReason: "none"` — isolating `options.exclude` (`PI_APPROVAL_EXCLUDE_RE`).
+    const topClippedWrappedApproval = topClippedLines
+      .join("\n")
+      .replace(
+        " Trust project folder?",
+        " Do you want to allow this extension to run\n the requested shell command?",
+      );
+    const wrappedParsed = parseDialog(topClippedWrappedApproval, "Pi", "pi");
+    expect(wrappedParsed.key).toBeNull();
+    expect(wrappedParsed.anchorReason).toBe("none");
+    expect(piAdapter.detectTerminalPanelMarker!(topClippedWrappedApproval)).toBe(false);
+
+    // Case B: top-clipped `pi/trust-prompt.screen.txt` with trailing status + `ctrl+o more` key hint below
+    // the bottom rule so `parseDialog` returns `anchorReason: "superseded"` — isolating `PI_TRUST_PROMPT_EXCLUDE_RE`.
+    const topClippedTrustSuperseded = [
+      ...topClippedLines,
+      "/tmp/pmx-workspace (master)",
+      "ctrl+o more",
+    ].join("\n");
+    const supersededParsed = parseDialog(topClippedTrustSuperseded, "Pi", "pi");
+    expect(supersededParsed.key).toBeNull();
+    expect(supersededParsed.anchorReason).toBe("superseded");
+    expect(piAdapter.detectTerminalPanelMarker!(topClippedTrustSuperseded)).toBe(false);
+
+    // Case C: borderless tall Pi approval dialog (both top and bottom rules scrolled off).
+    const borderlessWrappedApproval = topClippedLines
+      .slice(0, -1)
+      .join("\n")
+      .replace(
+        " Trust project folder?",
+        " Do you want to allow this extension to run\n the requested shell command?",
+      );
+    expect(parseDialog(borderlessWrappedApproval, "Pi", "pi").anchorReason).toBe("none");
+    expect(piAdapter.detectTerminalPanelMarker!(borderlessWrappedApproval)).toBe(false);
+
+    // Non-regression: transcript prose above a real Pi `/model` panel (with its intact top horizontal rule)
+    // must still be detected as an open panel.
+    const piModelPanel = await readFixtureScreen("pi/slash-model-1.5s.screen.txt");
+    expect(piAdapter.detectTerminalPanelMarker!(`User: Do you want to allow this?\n${piModelPanel}`)).toBe(true);
+    expect(piAdapter.detectTerminalPanelMarker!(`Do you want to allow this?\n${piModelPanel}`)).toBe(true);
+    expect(piAdapter.detectTerminalPanelMarker!(`Trust project folder?\n${piModelPanel}`)).toBe(true);
   });
 });

@@ -26,9 +26,15 @@ const CURSOR_ONLY_RE = /^\s*[█▏▎▍▌▋▊▉]?\s*$/;
 
 /** Matches approval / permission / workspace-trust dialog questions (aligned with `tui-approvals.ts`). */
 const APPROVAL_QUESTION_RE =
-  /(?:do you want to [^?\n]+\?|would you like to [^?\n]+\?|allow [^?\n]+\?|requesting permission[^\n]*|(?:do you )?trust [^?\n]+\?)/i;
+  /(?:do you want to [^?\n]+\?|would you like to [^?\n]+\?|allow [^?\n]+\?|requesting permission[^\n]*|(?:do you )?trust [^?\n]+\?|\bone you trust\s*\?)/i;
 export const APPROVAL_FOOTER_RE =
   /(?:esc\s+to\s+cancel|press\s+enter\s+to\s+confirm|enter\s+(?:to\s+)?confirm|tab\s+(?:to\s+)?amend|esc\s+(?:to\s+)?skip)/i;
+/**
+ * Approval-only footer hints that never appear on normal composers or completion popups, even when
+ * co-located on a line containing `ctrl+<key>` or `·` separators that match a harness status/footer pattern.
+ * Intentionally excludes `esc to cancel`, which Antigravity also draws on live completion-popup status bars.
+ */
+const UNAMBIGUOUS_APPROVAL_FOOTER_RE = /(?:press\s+enter\s+to\s+confirm|tab\s+(?:to\s+)?amend|esc\s+(?:to\s+)?skip)/i;
 const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤]\s*)?\d+[.)]\s+\S/;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^\s*[❯›>▶➤]\s*\d+[.)]\s+\S/;
 
@@ -226,8 +232,16 @@ export function isFramedBoxAnApprovalDialog(
   isNormalFooter: (line: string) => boolean,
 ): boolean {
   const belowLines = lines.slice(box.bottomIdx + 1).filter((l) => l.trim().length > 0);
-  const hasApprovalFooter = belowLines.some((l) => APPROVAL_FOOTER_RE.test(l) && !isNormalFooter(l));
-  if (hasApprovalFooter) return true;
+  const hasApprovalFooter = belowLines.some(
+    (l) => UNAMBIGUOUS_APPROVAL_FOOTER_RE.test(l) || (APPROVAL_FOOTER_RE.test(l) && !isNormalFooter(l)),
+  );
+  if (hasApprovalFooter || looksLikeSelectionMenu(belowLines)) return true;
+  if (
+    belowLines.some((l) => APPROVAL_QUESTION_RE.test(l)) &&
+    belowLines.some((l) => APPROVAL_FOOTER_RE.test(l))
+  ) {
+    return true;
+  }
 
   const interiorNonEmpty = box.interior.filter((l) => l.trim().length > 0);
   if (looksLikeSelectionMenu(interiorNonEmpty)) {
