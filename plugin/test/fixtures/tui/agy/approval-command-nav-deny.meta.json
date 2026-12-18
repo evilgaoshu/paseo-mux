@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "agy",
+  "scenario": "approval-command-nav-deny",
+  "description": "Opt-in LLM-backed shell command approval arrow-navigation & Esc sequence in accept-edits mode: initial (> 1. Yes, run command) -> Down (> 2.) -> Up (> 1.) -> Esc (dialog dismissed; session-only --settings workspace trust; host settings.json untouched)",
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "cliVersion": "1.6.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-4-carbon-low",
+    "--mode",
+    "accept-edits",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-18T01:56:37.340Z",
+  "platform": "darwin",
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "sequenceSha256": "bd33a4ae6a05bcbbed074d6a58de037775586d8d6278fcf18e5ba790fa929f54",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "agy/approval-command-nav-deny.00-initial.screen.txt",
+      "screenSha256": "93eb019745ec91cf86d6ca4b0518e155cd9805c7c3eec2aad429eacd0b6c193a",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "email",
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-down",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "agy/approval-command-nav-deny.01-after-down.screen.txt",
+      "screenSha256": "252fdc2c19cbe6dd07f219e903c1a6b3da15e14680cadd40f7dd26faf92fb3bc",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "email",
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-up",
+      "keys": [
+        "up"
+      ],
+      "tmuxKeys": [
+        "Up"
+      ],
+      "screenFile": "agy/approval-command-nav-deny.02-after-up.screen.txt",
+      "screenSha256": "93eb019745ec91cf86d6ca4b0518e155cd9805c7c3eec2aad429eacd0b6c193a",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "paneDead": false,
+      "redactions": [
+        "email",
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "agy/approval-command-nav-deny.03-after-esc.screen.txt",
+      "screenSha256": "0d46a2916ebb061e4074e7a40959754accfb0915242b6120bced92e9b00762a9",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "email",
+        "temp_cwd"
+      ]
+    }
+  ]
+}

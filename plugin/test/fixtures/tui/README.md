@@ -13,6 +13,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `claude` | `2.1.332 (Claude Code)` | `trust-prompt` | `blocked` | Workspace trust (`❯ No, exit`, `Yes, I trust this folder`) | Isolated `CLAUDE_CONFIG_DIR` + dummy key |
 | `claude` | `2.1.332 (Claude Code)` | `idle` | `idle` | — | Isolated `CLAUDE_CONFIG_DIR` + pre-trusted temp cwd |
 | `claude` | `2.1.332 (Claude Code)` | `approval-bash-cutoff` | `blocked` | Cut-off 81-line Bash approval (`│ echo line-050 …`, `↑ 55 more lines`, `Do you want to proceed?`, `❯ 1. Yes`, …, `4. No`) — top boundary scrolled off `120x40` screen; Allow refused (`truncated_dialog`) with zero keys, Deny (`Esc`) allowed | Isolated `CLAUDE_CONFIG_DIR` + local loopback fake Anthropic Messages API (`127.0.0.1:0`, zero tokens) + placeholder key; dismissed with `Esc` |
+| `claude` | `2.1.345 (Claude Code)` | `approval-bash-hook-wait` | `blocked` | Main-thread Bash approval (`Do you want to proceed?`, `❯ 1. Yes`, …, `4. No`) captured while a synchronous `PermissionRequest` hook (`timeout: 150`) is actively holding open (verified via live PID marker) — screen stays clean and actionable for TUI fallback | Isolated `CLAUDE_CONFIG_DIR` + synchronous waiting hook script (exits `0` with empty stdout) + local loopback fake Anthropic API (`127.0.0.1:0`, zero tokens); dismissed with `Esc` |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
 | `pi` | `1.8.0` | `trust-prompt` | `blocked` | Workspace trust (`→ Trust`, `Trust parent folder`, `Trust (this session only)`, `Do not trust`, …) | Isolated `--agent-dir` + `.pi/settings.json` |
@@ -28,6 +29,8 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 | --- | --- | --- | --- | --- |
 | `claude` | `2.1.332 (Claude Code)` | `trust-prompt-allow` | `initial` (`❯ No, exit`) → `["down"]` (`❯ Yes, I trust this folder`) → `["enter"]` (idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
 | `claude` | `2.1.332 (Claude Code)` | `trust-prompt-deny` | `initial` (`❯ No, exit`) → `["esc"]` (exits untrusted folder, `paneDead: true`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
+| `claude` | `2.1.345 (Claude Code)` | `approval-bash-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.`) → `["down"]` (`❯ 3.`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
+| `claude` | `2.1.345 (Claude Code)` | `approval-write-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.` session) → `["down"]` (`❯ 3. No`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
 | `codex` | `codex-cli 0.177.1` | `trust-prompt-allow` | `initial` (`› 1. Trust and continue`) → `["enter"]` (idle composer) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
 | `codex` | `codex-cli 0.177.1` | `trust-prompt-deny` | `initial` (`› 1. Trust and continue`) → `["esc"]` (Agent Command Center) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
 | `pi` | `1.9.0` | `trust-prompt-allow` | `initial` (`→ Trust`) → `["enter"]` (idle prompt) | Isolated `--agent-dir` + `--no-session --no-skills ...` + `.pi/settings.json` |
@@ -90,8 +93,18 @@ Captured with `node scripts/capture-tui-fixtures.mjs --include-prompts --agents 
 | `claude` | `2.1.341 (Claude Code)` | `approval-bash` | `blocked` | `Do you want to proceed?` — `❯ 1. Yes` (once), `2. Yes, and always allow access to … from this project` (persistent), `3. Yes, and switch to auto mode · …` (persistent), `4. No` (deny) |
 | `claude` | `2.1.341 (Claude Code)` | `approval-write` | `blocked` | `Do you want to create fixture.txt?` — `❯ 1. Yes` (once), `2. Yes, and switch to accept edits … for this session (shift+tab)` (session), `3. No` (deny) |
 | `codex` | `codex-cli 0.172.0` | `approval-command` | `blocked` | `Would you like to run the following command?` — `› 1. Yes, proceed (y)` (once), `2. Yes, and don't ask again for commands that start with …` (persistent), `3. No, and tell Codex what to do differently (esc)` (deny) |
+| `agy` | `1.5.32` | `approval-command` | `blocked` | `Requesting permission for:` / `Run this command?` — `> 1. Yes, run command` (once), `2. Yes, and always allow in this conversation for commands that start with 'touch'` (session), `3. Yes, and always allow for commands that start with 'touch' (Persist to settings.json)` (persistent), `4. No, cancel` (deny) |
 
 `codex/approval-command` was captured separately with `--agents codex --scenarios approval-command`: Codex ran with `--ask-for-approval on-request --sandbox read-only` in an isolated `CODEX_HOME` seeded with the host `auth.json`, was asked to `touch` a file outside the sandbox, and the approval was dismissed with `Esc`, so the command never ran.
+
+`agy/approval-command` was captured with `--include-prompts --agents agy --scenarios approval-command` on `darwin` using `tmux 3.8a`: Antigravity ran with `--model gemini-4-carbon-low --mode accept-edits --settings '{"trustedWorkspaces":["<CWD>"]}'` (session-only workspace trust; host `~/.gemini/antigravity-cli/settings.json` verified byte-identical before and after), and the approval was dismissed with `Esc`, so the command never ran.
+
+### Captured Tool-Approval Navigation Sequences (`--include-prompts`, tmux `3.8a`)
+
+| Agent | CLI Version | Sequence | Steps (Keys → Outcome) | Isolation |
+| --- | --- | --- | --- | --- |
+| `agy` | `1.6.0` | `approval-command-nav-deny` | `initial` (`> 1. Yes, run command`) → `["down"]` (`> 2.` conversation session) → `["up"]` (`> 1.`) → `["esc"]` (dismissed, idle `>`) | Session-only `--settings` workspace trust (`--mode accept-edits`; Enter never pressed; host `settings.json` untouched) |
+| `codex` | `codex-cli 0.178.0` | `approval-command-nav-deny` | `initial` (`› 1. Yes, proceed (y)`) → `["down"]` (`› 2.` persistent prefix rule) → `["up"]` (`› 1.`) → `["esc"]` (dismissed, idle composer) | Isolated `CODEX_HOME` seeded with host `auth.json` + `--ask-for-approval on-request --sandbox read-only` (Enter never pressed) |
 
 Codex rotates its refresh token whenever it refreshes an expired access token. If that happens during a capture, the script writes the refreshed `auth.json` back to the host, but only when the host file is still unchanged since it was copied, so the host login keeps working.
 
@@ -108,16 +121,15 @@ Captured on `darwin` at `120x40` across both isolated `tmux` (`capture-pane -e -
 | `agy` | `1.5.31` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-effort-1.5s`, `slash-swarm-board-1.5s`, `slash-usage-1.5s`, `slash-status-1.5s`, `slash-model-1.5s`, `slash-model-gemini-4-neon-high-1.5s`, `slash-keybindings-1.5s` |
 | `pi` | `1.10.0` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-session-1.5s`, `slash-clear-1.5s`, `slash-help-1.5s`, `slash-resume-arg-1.5s`, `slash-model-1.5s`, `slash-model-arg-1.5s`, `slash-thinking-1.5s` |
 
-## States Still Requiring Live Model Turns
+## States Not Captured (Verified CLI Limitations)
 
-These states are not captured yet. Triggering them needs authenticated live LLM API calls (spending tokens) or accepting workspace trust against an authenticated profile:
+- **Pi tool approval / inline `[y/n]` prompt:** Verified empirically on `@earendil-works/pi-coding-agent` `1.10.0` (`docs/security.md`, `docs/extensions.md`, `examples/extensions/permission-gate.ts`): vanilla Pi has **no built-in terminal tool approval or inline `[y/n]` prompt** (*"it does not ask for approval before every tool call"*). Its only built-in terminal confirmation dialog is the startup `Trust project folder?` prompt (covered by `pi/trust-prompt`, `pi/trust-prompt-allow`, and `pi/trust-prompt-deny`). Tool confirmations only exist via third-party/user extensions (`ctx.ui.select` / `ctx.ui.confirm`).
+- **Codex session-scoped approval option:** Verified empirically on `codex-cli 0.178.0` under default `--ask-for-approval on-request --sandbox read-only`: even for compound `&&` and `sh -c` shell redirection commands, Codex synthesizes a persistent prefix-rule option (`2. Yes, and don't ask again for commands that start with … (p)`) rather than a session-scoped option. Codex's session-scoped permission/network approval strings sit behind disabled-by-default `under development` / `experimental` feature flags (`request_permissions_tool`, `exec_permission_approvals`, `network_proxy`). Real session-scoped TUI approval options are covered by `claude/approval-write` + `claude/approval-write-nav-deny`, `agy/approval-command` + `agy/approval-command-nav-deny`, and `pi/trust-prompt`.
 
-- **Remaining tool-approval option sets** (Codex command approval with `don't ask again`, Antigravity `Requesting permission for:` / `tab Amend` dialogs, Pi inline `[y/n]` prompts).
-
-To capture opt-in interactive LLM-backed screens locally when you have valid auth and explicitly want to spend tokens:
+To capture opt-in interactive LLM-backed approval screens and navigation sequences locally when you have valid auth and explicitly want to spend tokens:
 
 ```bash
-node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,pi,agy --scenarios approval-bash,approval-write,approval-command
+node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,agy --scenarios approval-bash,approval-write,approval-command,approval-command-nav-deny
 ```
 
 ## Checking for Upstream TUI Drift

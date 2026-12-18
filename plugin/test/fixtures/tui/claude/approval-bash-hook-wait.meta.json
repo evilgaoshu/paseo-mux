@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "approval-bash-hook-wait",
+  "description": "Main-thread Bash tool approval dialog captured while a synchronous PermissionRequest hook is actively waiting (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens, dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "manual"
+  ],
+  "capturedAt": "2026-12-18T01:52:46.540Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "07d0dea981bf72dada2646f3894b891104795f24ab8a0f667d2aff768b8779cf"
+}

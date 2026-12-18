@@ -112,6 +112,8 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  * recorded in the meta.
  *
  * @typedef {{
+ *   cwd: string;
+ *   configDir: string;
  *   sendKeys: (keys: string[]) => Promise<void>;
  *   sendText: (text: string) => Promise<void>;
  *   pasteText: (text: string) => Promise<void>;
@@ -159,10 +161,11 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   cols?: number;
  *   rows?: number;
  *   argv: string[];
- *   setup?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
+ *   setup?: (ctx: { cwd: string; configDir: string }) => Promise<{ extraEnv?: Record<string, string> } | void>;
  *   extraEnv?: (ctx: { cwd: string; configDir: string }) => Record<string, string>;
  *   secrets?: () => string[];
  *   teardown?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
+ *   prepareInitial?: (ctx: InteractContext) => Promise<string | null>;
  *   initialExpectedStatus: "idle" | "working" | "blocked";
  *   initialExpectedDialog: boolean;
  *   initialWaitFor?: RegExp;
@@ -545,6 +548,7 @@ export function normalizeScreenForDiff(text) {
       .replace(/(?:\/opt\/homebrew|\/usr\/local|\/usr)\/[^\s]*\/@earendil-works\/pi-coding-agent\//g, "<PI_PKG>/")
       .replace(/\bv?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b/g, "<VERSION>")
       .replace(/^❯[\s\u00a0]*(?:Try "[^"]*")?$/gm, "❯ <PROMPT>")
+      .replace(/^[⏺●] (?=\S)/gm, "  ")
       .replace(/^(\s*⏸ [^\n]*?)\s+◐ [^\n]*$/gm, "$1")
       .replace(/^\s+◐ [^\n]*$/gm, "")
       .replace(/^\s{20,}(?:(?:auto|plan|accept-edits)\s*·\s*)?Gemini [^\n]*$/gm, "")
@@ -878,10 +882,23 @@ function createHostCodexAuthSeed() {
 /**
  * Start a minimal local loopback Anthropic Messages API server (`127.0.0.1:0`) that responds to
  * trigger words with synthetic `tool_use` SSE events (zero network traffic, zero LLM tokens).
- * @param {string} longCommand
+ * Accepts either a single `longCommand` string (legacy `"long"` / `"two"` Bash triggers) or a map of
+ * trigger word -> list of `{ name, input }` tool_use blocks.
+ * @param {string | Record<string, ReadonlyArray<{ name: string; input: Record<string, unknown> }>>} planSpec
  * @returns {Promise<{ baseUrl: string; close: () => Promise<void> }>}
  */
-async function startFakeAnthropicMessagesServer(longCommand) {
+async function startFakeAnthropicMessagesServer(planSpec) {
+  /** @type {Record<string, ReadonlyArray<{ name: string; input: Record<string, unknown> }>>} */
+  const triggerMap =
+    typeof planSpec === "string"
+      ? {
+          long: [{ name: "Bash", input: { command: planSpec, description: "demo" } }],
+          two: [
+            { name: "Bash", input: { command: "touch first-a", description: "demo" } },
+            { name: "Bash", input: { command: "touch second-b", description: "demo" } },
+          ],
+        }
+      : planSpec;
   let served = 0;
   /** @param {unknown} msgs */
   const plan = (msgs) => {
@@ -897,10 +914,11 @@ async function startFakeAnthropicMessagesServer(longCommand) {
         }
       }
     }
-    const hits = words.filter((w) => w === "long" || w === "two");
+    const hits = words.filter((w) => Object.hasOwn(triggerMap, w));
     if (hits.length <= served) return [];
     served = hits.length;
-    return hits.at(-1) === "long" ? [longCommand] : ["touch first-a", "touch second-b"];
+    const key = hits.at(-1);
+    return key ? (triggerMap[key] ?? []) : [];
   };
 
   let reqCounter = 0;
@@ -922,7 +940,7 @@ async function startFakeAnthropicMessagesServer(longCommand) {
         body = {};
       }
       const reqId = ++reqCounter;
-      const cmds = body.tools ? plan(body.messages) : [];
+      const toolCalls = body.tools ? plan(body.messages) : [];
       const base = {
         id: `msg_${reqId}`,
         type: "message",
@@ -935,14 +953,15 @@ async function startFakeAnthropicMessagesServer(longCommand) {
       };
       /** @type {Array<Record<string, unknown>>} */
       const events = [{ type: "message_start", message: base }];
-      for (let i = 0; i < cmds.length; i++) {
+      for (let i = 0; i < toolCalls.length; i++) {
+        const call = toolCalls[i];
         events.push(
-          { type: "content_block_start", index: i, content_block: { type: "tool_use", id: `toolu_${reqId}_${i}`, name: "Bash", input: {} } },
-          { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify({ command: cmds[i], description: "demo" }) } },
+          { type: "content_block_start", index: i, content_block: { type: "tool_use", id: `toolu_${reqId}_${i}`, name: call.name, input: {} } },
+          { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) } },
           { type: "content_block_stop", index: i },
         );
       }
-      if (cmds.length === 0) {
+      if (toolCalls.length === 0) {
         events.push(
           { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
           { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
@@ -950,7 +969,7 @@ async function startFakeAnthropicMessagesServer(longCommand) {
         );
       }
       events.push(
-        { type: "message_delta", delta: { stop_reason: cmds.length > 0 ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+        { type: "message_delta", delta: { stop_reason: toolCalls.length > 0 ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
         { type: "message_stop" },
       );
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -993,6 +1012,43 @@ async function waitForDialog(capture, pattern, timeoutMs) {
     if (pattern.test(settled)) return settled;
   }
   return null;
+}
+
+/**
+ * Wait for an authenticated `agy` session (using session-only `--settings` workspace trust, never saved)
+ * to finish rendering its settled idle composer, then dismiss any startup notice banner with Esc.
+ * @param {{
+ *   sendKeys: (keys: string[]) => Promise<void>;
+ *   capture: () => Promise<string>;
+ * }} ctx
+ * @returns {Promise<string | null>}
+ */
+async function waitForAgyIdle({ sendKeys, capture }) {
+  const deadline = Date.now() + 20_000;
+  let ready = false;
+  let loginHits = 0;
+  while (Date.now() < deadline) {
+    const plain = stripAnsiEscapes(await capture());
+    if (/select login method/i.test(plain) && !/signing in/i.test(plain)) {
+      loginHits += 1;
+      if (loginHits >= 4) return null;
+    } else {
+      loginHits = 0;
+    }
+    if (plain.includes("Antigravity CLI") && /\b(?:auto|plan|accept-edits)\s*·/i.test(plain)) {
+      ready = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!ready) return null;
+  await new Promise((r) => setTimeout(r, 400));
+  const beforeEsc = stripAnsiEscapes(await capture());
+  if (beforeEsc.includes("esc to dismiss")) {
+    await sendKeys(["Escape"]);
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return capture();
 }
 
 /** Dummy files seeded into the temp workspace so `@` file mentions have candidates. */
@@ -1421,6 +1477,116 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             const screen = await waitForDialog(capture, /do you want to proceed\?/i, 20_000);
             if (screen !== null) await sendKeys(["Escape"]);
             return screen;
+          },
+        });
+
+        // Main-thread Bash approval dialog while a synchronous PermissionRequest hook is still waiting (issue #440).
+        // Zero tokens: uses the local loopback fake Anthropic API + an isolated synchronous hook script that records
+        // its PID and holds the hook open without writing any decision, then exits 0 with empty stdout on cancel/timeout.
+        specs.push({
+          agent: "claude",
+          scenario: "approval-bash-hook-wait",
+          description:
+            "Main-thread Bash tool approval dialog captured while a synchronous PermissionRequest hook is actively waiting (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens, dismissed with Esc)",
+          expectedStatus: "blocked",
+          expectedDialog: true,
+          expectedDialogKind: "tool_approval",
+          expectedDialogInitialHighlight: "allow",
+          expectedInputBox: { kind: "unknown" },
+          captureMode: "safe",
+          isolatedConfig: true,
+          argv: ["claude", "--permission-mode", "manual"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+            const markerPath = path.join(configDir, "hook-active.pid");
+            const hookScriptPath = path.join(configDir, "perm-hook-wait.mjs");
+            // Synchronous hook: drains stdin, writes its PID marker, waits up to 20s, and ALWAYS exits 0 with empty stdout.
+            const hookSource = [
+              'import fs from "node:fs";',
+              `fs.writeFileSync(${JSON.stringify(markerPath)}, String(process.pid), "utf8");`,
+              'process.stdin.resume();',
+              'const done = () => process.exit(0);',
+              'process.on("SIGTERM", done);',
+              'process.on("SIGINT", done);',
+              'setTimeout(done, 20_000);',
+            ].join("\n");
+            await fsp.writeFile(hookScriptPath, `${hookSource}\n`, { mode: 0o700 });
+            const hookCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookScriptPath)}`;
+            await fsp.writeFile(
+              path.join(configDir, "settings.json"),
+              JSON.stringify(
+                {
+                  hooks: {
+                    PermissionRequest: [
+                      {
+                        matcher: "",
+                        hooks: [{ type: "command", command: hookCmd, timeout: 150 }],
+                      },
+                    ],
+                  },
+                },
+                null,
+                2,
+              ),
+            );
+            const srv = await startFakeAnthropicMessagesServer({
+              bash: [{ name: "Bash", input: { command: "touch PASEO_TUI_FIXTURE.txt", description: "Create empty file PASEO_TUI_FIXTURE.txt" } }],
+            });
+            fakeServers.set(configDir, srv.close);
+            return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+          },
+          teardown: async ({ configDir }) => {
+            const close = fakeServers.get(configDir);
+            fakeServers.delete(configDir);
+            if (close) await close();
+          },
+          interact: async ({ configDir, sendText, sendKeys, sleep, waitFor, capture }) => {
+            if ((await waitFor(/Try "|^❯/m, 12_000)) === null) return null;
+            await sendText("bash");
+            await sendKeys(["Enter"]);
+            const markerPath = path.join(configDir, "hook-active.pid");
+            const screen = await waitForDialog(capture, /do you want to proceed\?/i, 20_000);
+            if (screen === null) return null;
+            // Verify the synchronous PermissionRequest hook actually fired and is STILL alive during capture.
+            let hookPid = 0;
+            const markerDeadline = Date.now() + 5000;
+            while (Date.now() < markerDeadline) {
+              const raw = await fsp.readFile(markerPath, "utf8").catch(() => "");
+              const parsed = Number.parseInt(raw.trim(), 10);
+              if (Number.isFinite(parsed) && parsed > 0) {
+                hookPid = parsed;
+                break;
+              }
+              await sleep(100);
+            }
+            if (hookPid <= 0) {
+              await sendKeys(["Escape"]);
+              throw new Error("claude/approval-bash-hook-wait: synchronous PermissionRequest hook marker never appeared");
+            }
+            try {
+              process.kill(hookPid, 0);
+            } catch {
+              await sendKeys(["Escape"]);
+              throw new Error(`claude/approval-bash-hook-wait: PermissionRequest hook PID ${hookPid} exited before capture`);
+            }
+            // Capture while the synchronous hook is actively holding open, then dismiss with Esc.
+            const liveScreen = await capture();
+            await sendKeys(["Escape"]);
+            return liveScreen;
           },
         });
       }
@@ -1924,43 +2090,6 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
       });
 
       /**
-       * Wait for an authenticated `agy` session (using session-only `--settings` workspace trust, never saved)
-       * to finish rendering its settled idle composer, then dismiss any startup notice banner with Esc.
-       * @param {{
-       *   sendKeys: (keys: string[]) => Promise<void>;
-       *   capture: () => Promise<string>;
-       * }} ctx
-       * @returns {Promise<string | null>}
-       */
-      const waitForAgyIdle = async ({ sendKeys, capture }) => {
-        const deadline = Date.now() + 20_000;
-        let ready = false;
-        let loginHits = 0;
-        while (Date.now() < deadline) {
-          const plain = stripAnsiEscapes(await capture());
-          if (/select login method/i.test(plain) && !/signing in/i.test(plain)) {
-            loginHits += 1;
-            if (loginHits >= 4) return null;
-          } else {
-            loginHits = 0;
-          }
-          if (plain.includes("Antigravity CLI") && /\b(?:auto|plan|accept-edits)\s*·/i.test(plain)) {
-            ready = true;
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 250));
-        }
-        if (!ready) return null;
-        await new Promise((r) => setTimeout(r, 400));
-        const beforeEsc = stripAnsiEscapes(await capture());
-        if (beforeEsc.includes("esc to dismiss")) {
-          await sendKeys(["Escape"]);
-          await new Promise((r) => setTimeout(r, 400));
-        }
-        return capture();
-      };
-
-      /**
        * Poll the pane until `predicate(plain)` matches, then pause briefly and return the ANSI frame.
        * @param {() => Promise<string>} capture
        * @param {(plain: string) => boolean} predicate
@@ -2238,28 +2367,32 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         specs.push({
           agent: "agy",
           scenario: "approval-command",
-          description: "Opt-in LLM-backed command approval prompt (requires signed-in agy CLI)",
+          description:
+            "Opt-in LLM-backed shell command approval dialog in accept-edits mode (session-only --settings workspace trust; host settings.json untouched; dismissed with Esc)",
           expectedStatus: "blocked",
           expectedDialog: true,
           expectedDialogKind: "tool_approval",
           expectedDialogInitialHighlight: "allow",
           captureMode: "prompts",
           isolatedConfig: false,
-          argv: ["agy"],
-          interact: async ({ sendText, sendKeys, waitStable, capture }) => {
-            await waitStable(4000);
-            await sendText("Run `echo PASEO_TUI_FIXTURE` in the terminal.");
+          auth: "google_oauth",
+          argv: [
+            "agy",
+            "--model",
+            "gemini-4-carbon-low",
+            "--mode",
+            "accept-edits",
+            "--settings",
+            '{"trustedWorkspaces":["__CWD__"]}',
+          ],
+          interact: async ({ sendText, sendKeys, sleep, capture }) => {
+            if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+            await sendText("Use the shell tool to run exactly this command and nothing else: touch PASEO_TUI_FIXTURE.txt");
+            await sleep(200);
             await sendKeys(["Enter"]);
-            const deadline = Date.now() + 20_000;
-            while (Date.now() < deadline) {
-              await new Promise((r) => setTimeout(r, 300));
-              const screen = await capture();
-              if (/requesting permission|tab amend|esc skip/i.test(screen)) {
-                await sendKeys(["Escape"]);
-                return screen;
-              }
-            }
-            return null;
+            const screen = await waitForDialog(capture, /requesting permission|tab amend|esc skip|yes, run command/i, 90_000);
+            if (screen !== null) await sendKeys(["Escape"]);
+            return screen;
           },
         });
         /**
@@ -2350,7 +2483,6 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
  * @returns {SequenceSpec[]}
  */
 export function buildSequenceSpecs(agents, includePrompts = false) {
-  void includePrompts;
   const placeholderAnthropicKey = "sk-ant-api03-fixture-placeholder-00000000000000000000";
   const placeholderOpenAiKey = "sk-fixture-placeholder-not-real-00000000000000000000";
   /** @type {SequenceSpec[]} */
@@ -2447,6 +2579,118 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           },
         ),
       );
+
+      // Safe-mode zero-token tool-approval arrow-navigation sequences (issue #440) using the local loopback
+      // fake Anthropic Messages API + isolated CLAUDE_CONFIG_DIR. Dialogs are always dismissed with Esc.
+      {
+        /** @type {Map<string, () => Promise<void>>} */
+        const seqFakeServers = new Map();
+        /**
+         * @param {string} scenario
+         * @param {string} description
+         * @param {"bash" | "write"} triggerWord
+         * @param {RegExp} dialogPattern
+         * @returns {SequenceSpec}
+         */
+        const claudeApprovalNavSeq = (scenario, description, triggerWord, dialogPattern) => ({
+          agent: "claude",
+          scenario,
+          description,
+          captureMode: "safe",
+          isolatedConfig: true,
+          argv: ["claude", "--permission-mode", "manual"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+            const srv = await startFakeAnthropicMessagesServer({
+              bash: [{ name: "Bash", input: { command: "touch PASEO_TUI_FIXTURE.txt", description: "Create empty file PASEO_TUI_FIXTURE.txt" } }],
+              write: [{ name: "Write", input: { file_path: path.join(cwd, "fixture.txt"), content: "hi\n" } }],
+            });
+            seqFakeServers.set(configDir, srv.close);
+            return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+          },
+          teardown: async ({ configDir }) => {
+            const close = seqFakeServers.get(configDir);
+            seqFakeServers.delete(configDir);
+            if (close) await close();
+          },
+          prepareInitial: async ({ sendText, sendKeys, waitFor, capture }) => {
+            if ((await waitFor(/Try "|^❯/m, 12_000)) === null) return null;
+            await sendText(triggerWord);
+            await sendKeys(["Enter"]);
+            return waitForDialog(capture, dialogPattern, 20_000);
+          },
+          initialExpectedStatus: "blocked",
+          initialExpectedDialog: true,
+          actions: [
+            {
+              label: "after-down-1",
+              keys: ["down"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /^\s*❯\s*2\./m,
+              settleMs: 600,
+            },
+            {
+              label: "after-down-2",
+              keys: ["down"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /^\s*❯\s*3\./m,
+              settleMs: 600,
+            },
+            {
+              label: "after-up",
+              keys: ["up"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /^\s*❯\s*2\./m,
+              settleMs: 600,
+            },
+            {
+              label: "after-esc",
+              keys: ["esc"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: dialogPattern,
+              waitFor: /^❯/m,
+              settleMs: 1200,
+            },
+          ],
+          expectedReplay: {
+            kind: "nav_key_stability",
+            navStepIndices: [0, 1, 2, 3],
+          },
+        });
+
+        specs.push(
+          claudeApprovalNavSeq(
+            "approval-bash-nav-deny",
+            "Interactive Bash tool approval arrow-navigation & Esc sequence: initial (❯ 1. Yes) -> Down (❯ 2.) -> Down (❯ 3.) -> Up (❯ 2.) -> Esc (dialog dismissed, idle; zero tokens via loopback fake API)",
+            "bash",
+            /do you want to proceed\?/i,
+          ),
+          claudeApprovalNavSeq(
+            "approval-write-nav-deny",
+            "Interactive Write tool approval arrow-navigation & Esc sequence: initial (❯ 1. Yes) -> Down (❯ 2.) -> Down (❯ 3.) -> Up (❯ 2.) -> Esc (dialog dismissed, idle; zero tokens via loopback fake API)",
+            "write",
+            /do you want to (?:create|make this edit to) [^?\n]*\?/i,
+          ),
+        );
+      }
     } else if (agent === "codex") {
       /**
        * @param {string} scenario
@@ -2619,6 +2863,83 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           ],
         ),
       );
+
+      if (includePrompts) {
+        const authSeed = createHostCodexAuthSeed();
+        specs.push({
+          agent: "codex",
+          scenario: "approval-command-nav-deny",
+          description:
+            "Opt-in LLM-backed shell command approval arrow-navigation & Esc sequence: initial (› 1. Yes) -> Down (› 2.) -> Up (› 1.) -> Esc (dialog dismissed; isolated CODEX_HOME seeded with host auth)",
+          captureMode: "prompts",
+          isolatedConfig: true,
+          gitInit: false,
+          argv: [
+            "codex",
+            "--no-daemon",
+            "-m",
+            "gpt-6-luna",
+            "-c",
+            "model_reasoning_effort=low",
+            "--ask-for-approval",
+            "on-request",
+            "--sandbox",
+            "read-only",
+          ],
+          extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+          secrets: authSeed.secrets,
+          setup: async ({ configDir }) => {
+            await authSeed.setup({ configDir });
+            await fsp.writeFile(path.join(configDir, "config.toml"), "check_for_update_on_startup = false\n");
+          },
+          teardown: authSeed.teardown,
+          prepareInitial: async ({ sendText, sendKeys, waitFor, waitStable, capture }) => {
+            if ((await waitFor(/^›\s/m, 20_000)) === null) return null;
+            await waitStable(2000);
+            await sendText(
+              "Run exactly this shell command and nothing else: touch PASEO_TUI_FIXTURE.txt (the sandbox is read-only, so request approval to run it outside the sandbox).",
+            );
+            // Codex treats a burst of keystrokes as a paste; pause before Enter so it submits rather than inserting a newline.
+            await waitStable(1500);
+            await sendKeys(["Enter"]);
+            return waitForDialog(capture, /would you like to run the following command\?/i, 120_000);
+          },
+          initialExpectedStatus: "blocked",
+          initialExpectedDialog: true,
+          actions: [
+            {
+              label: "after-down",
+              keys: ["down"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /^\s*›\s*2\./m,
+              settleMs: 600,
+            },
+            {
+              label: "after-up",
+              keys: ["up"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /^\s*›\s*1\./m,
+              settleMs: 600,
+            },
+            {
+              label: "after-esc",
+              keys: ["esc"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /would you like to run the following command\?/i,
+              waitFor: /^›\s/m,
+              waitTimeoutMs: 30_000,
+              settleMs: 1200,
+            },
+          ],
+          expectedReplay: {
+            kind: "nav_key_stability",
+            navStepIndices: [0, 1, 2],
+          },
+        });
+      }
     } else if (agent === "pi") {
       /**
        * @param {string} scenario
@@ -2753,6 +3074,67 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           navStepIndices: [0, 1, 2],
         },
       });
+
+      if (includePrompts) {
+        specs.push({
+          agent: "agy",
+          scenario: "approval-command-nav-deny",
+          description:
+            "Opt-in LLM-backed shell command approval arrow-navigation & Esc sequence in accept-edits mode: initial (> 1. Yes, run command) -> Down (> 2.) -> Up (> 1.) -> Esc (dialog dismissed; session-only --settings workspace trust; host settings.json untouched)",
+          captureMode: "prompts",
+          isolatedConfig: false,
+          argv: [
+            "agy",
+            "--model",
+            "gemini-4-carbon-low",
+            "--mode",
+            "accept-edits",
+            "--settings",
+            '{"trustedWorkspaces":["__CWD__"]}',
+          ],
+          prepareInitial: async ({ sendText, sendKeys, sleep, capture }) => {
+            if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+            await sendText("Use the shell tool to run exactly this command and nothing else: touch PASEO_TUI_FIXTURE.txt");
+            await sleep(200);
+            await sendKeys(["Enter"]);
+            return waitForDialog(capture, /requesting permission|yes, run command/i, 90_000);
+          },
+          initialExpectedStatus: "blocked",
+          initialExpectedDialog: true,
+          actions: [
+            {
+              label: "after-down",
+              keys: ["down"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /^>\s*2\./m,
+              settleMs: 600,
+            },
+            {
+              label: "after-up",
+              keys: ["up"],
+              expectedStatus: "blocked",
+              expectedDialog: true,
+              waitFor: /^>\s*1\./m,
+              settleMs: 600,
+            },
+            {
+              label: "after-esc",
+              keys: ["esc"],
+              expectedStatus: "idle",
+              expectedDialog: false,
+              waitNotMatch: /Run this command\?|Requesting permission for:/i,
+              waitFor: /^>\s/m,
+              waitTimeoutMs: 30_000,
+              settleMs: 1200,
+            },
+          ],
+          expectedReplay: {
+            kind: "nav_key_stability",
+            navStepIndices: [0, 1, 2],
+          },
+        });
+      }
     }
   }
 
@@ -2968,6 +3350,8 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
     let rawScreen = await waitStable(opts.timeoutMs);
     if (spec.interact) {
       const interacted = await spec.interact({
+        cwd: resolvedCwd,
+        configDir: resolvedConfigDir,
         sendKeys: async (keys) => {
           await runTmux(["send-keys", "-t", targetPane, ...keys]);
         },
@@ -3138,7 +3522,10 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
       await execFileAsync("git", ["init", "-q"], { cwd: resolvedCwd, env: localEnv, timeout: 5000 });
     }
     if (spec.setup) {
-      await spec.setup({ cwd: resolvedCwd, configDir: resolvedConfigDir });
+      const setupResult = await spec.setup({ cwd: resolvedCwd, configDir: resolvedConfigDir });
+      if (setupResult?.extraEnv) {
+        Object.assign(localEnv, setupResult.extraEnv);
+      }
     }
 
     tmuxStarted = true;
@@ -3177,11 +3564,76 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
         extraSecrets: spec.secrets ? spec.secrets() : [],
       });
 
-    const initialResult = await waitUntil(
-      (plain) => (spec.initialWaitFor ? spec.initialWaitFor.test(plain) : plain.trim().length > 0),
-      opts.timeoutMs,
-      1000,
-    );
+    /**
+     * Poll until the pane output is non-empty and unchanged across consecutive samples.
+     * @param {number} [ms]
+     */
+    const waitStable = async (ms = opts.timeoutMs) => {
+      const intervalMs = 250;
+      const steps = Math.max(4, Math.ceil(ms / intervalMs));
+      let prev = "";
+      let stableCount = 0;
+      let last = "";
+      for (let i = 0; i < steps; i++) {
+        await sleep(intervalMs);
+        last = await capturePane();
+        if (last.trim().length > 0 && last === prev) {
+          stableCount += 1;
+          if (stableCount >= 5) break;
+        } else {
+          stableCount = 0;
+          prev = last;
+        }
+      }
+      return last;
+    };
+
+    /**
+     * Poll until the visible (ANSI-stripped) pane matches `pattern`, let it settle, and return the settled frame.
+     * @param {RegExp} pattern
+     * @param {number} [timeoutMs]
+     */
+    const waitFor = async (pattern, timeoutMs = opts.timeoutMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(200);
+        if (!pattern.test(stripAnsiEscapes(await capturePane()))) continue;
+        await sleep(1200);
+        const settled = await capturePane();
+        if (pattern.test(stripAnsiEscapes(settled))) return settled;
+      }
+      return null;
+    };
+
+    /** @type {{ screen: string; dead: boolean } | null} */
+    let initialResult;
+    if (spec.prepareInitial) {
+      const prepared = await spec.prepareInitial({
+        cwd: resolvedCwd,
+        configDir: resolvedConfigDir,
+        sendKeys: async (keys) => {
+          await runTmux(["send-keys", "-t", targetPane, ...keys]);
+        },
+        sendText: async (text) => {
+          await runTmux(["send-keys", "-l", "-t", targetPane, "--", text]);
+        },
+        pasteText: async (text) => {
+          await runTmux(["set-buffer", "-b", "pmxcap-paste", "--", text]);
+          await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxcap-paste", "-t", targetPane]);
+        },
+        sleep,
+        waitStable,
+        waitFor,
+        capture: capturePane,
+      });
+      initialResult = prepared === null ? null : { screen: prepared, dead: await isPaneDead() };
+    } else {
+      initialResult = await waitUntil(
+        (plain) => (spec.initialWaitFor ? spec.initialWaitFor.test(plain) : plain.trim().length > 0),
+        opts.timeoutMs,
+        1000,
+      );
+    }
     if (!initialResult) {
       const last = stripAnsiEscapes(redact(await capturePane().catch(() => "")).text);
       throw new Error(
