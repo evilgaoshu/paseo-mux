@@ -6,7 +6,7 @@
  *
  * Covers:
  * 1. 0-turn Pi WITHOUT companion: binds without freezing (lazy ref); Turn 1 persists v3 JSONL + emits
- *    OSC 7577 -> `herdr-core` & `rex` adopt the ref and attach JSONL history; `tmux` stays active in
+ *    OSC 7577 -> `herdr-core` adopts the ref and attaches JSONL history; `tmux` and `rex` stay active in
  *    status mode without freezing.
  * 2. 0-turn Pi WITH companion: discovers `sessionFile` at Turn 0 before any `.jsonl` file exists on disk,
  *    submits Turn 1 over the private companion Unix socket, and attaches full JSONL history on all 3 backends.
@@ -34,7 +34,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
-import { parseRexVersionJson } from "../server/rex/client.js";
+import { parseRexVersionJson } from "../server/rex/parse.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import {
   muxChatReconnectRpc,
@@ -313,7 +313,7 @@ interface BackendDriver {
   readonly backend: "tmux" | "herdr-core" | "rex";
   readonly suiteName: string;
   readonly runnable: boolean;
-  /** True for backends that natively capture OSC 7577 resume commands (`herdr-core`, `rex`). */
+  /** True for backends whose OSC 7577 resume commands Mux reads (`herdr-core`). */
   readonly supportsOsc7577: boolean;
   startBackend?(ctx: SandboxContext): Promise<void>;
   stopBackend?(ctx: SandboxContext): Promise<void>;
@@ -1302,7 +1302,7 @@ registerPiZeroTurnSuite({
   backend: "rex",
   suiteName: "zero-turn Pi E2E on isolated paseo daemon + real Rex (#247)",
   runnable: rexRunnable,
-  supportsOsc7577: true,
+  supportsOsc7577: false,
   async startBackend(ctx) {
     // Refuse to start unless the CLI resolves to the sandbox socket (never the user's `/run/user/<uid>/rex`).
     const sandboxSocket = join(ctx.root, "r", "server.sock");
@@ -1317,9 +1317,7 @@ registerPiZeroTurnSuite({
     const out = openSync(join(ctx.root, "rex-server.out"), "a");
     const server = spawn(
       REX_BIN,
-      // Omit `--restore=false`: Rex disables OSC 7577 (`OSC7577_TOKEN` / `program_resume_records`) when restore is disabled;
-      // `--state-dir` points at a fresh empty sandbox directory so no prior state exists to restore.
-      ["server", "run", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
+      ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
       { env: ctx.env, cwd: ctx.workDir, stdio: ["ignore", out, out] },
     );
     closeSync(out);

@@ -42,32 +42,7 @@ import type {
   WorkspaceListResult,
 } from "../backend/protocol.js";
 import { listHookIntegrations } from "../backend/hook-store.js";
-import {
-  clearRexSessionHook,
-  readRexSessionHook,
-  rexEventsStateDir,
-  rexHookStateDir,
-  rexSessionHookFilePath,
-  writeRexSessionHook,
-  type RexHookStoreOptions,
-} from "./hooks.js";
-import {
-  isRexId,
-  isValidRexBlockId,
-  isValidRexSessionId,
-  isValidRexUuid,
-  isValidRexWindowId,
-  parseRexPaneId,
-  parseRexTabId,
-  parseRexWorkspaceId,
-  REX_ID_PREFIX,
-  rexFocusArgs,
-  rexFocusCommand,
-  sanitizeRexBlockFilename,
-  toRexPaneId,
-  toRexTabId,
-  toRexWorkspaceId,
-} from "./ids.js";
+import { parseRexPaneId, toRexPaneId } from "./ids.js";
 import { isEnoentBinaryError, isRexServerUnreachable } from "./transport.js";
 import {
   asNumber,
@@ -78,7 +53,6 @@ import {
   rexPaneWriteBlockReason,
 } from "./parse.js";
 import {
-  parseRexServerRestoreDisabled,
   RexBlockRegistry,
   RexTransport,
   resolveRexCoreConfig,
@@ -88,65 +62,6 @@ import {
 import { RexHostSnapshots } from "./snapshot.js";
 import { RexInspector } from "./session-resolve.js";
 import { RexAgents } from "./agents.js";
-export {
-  REX_BLOCK_EVENT_ARGV_MAX_BYTES,
-  REX_BLOB_READ_MAX_CHUNKS,
-  REX_CAPTURE_TAIL_WINDOW_BYTES,
-  REX_FORMAT_MAX_BYTES,
-  REX_VISIBLE_TAIL_WINDOW_BYTES,
-  DEFAULT_VISIBLE_MAX_LINES,
-  isRexServerUnreachable,
-  defaultRexCandidatePaths,
-  resolveRexBin,
-  type RexExecFn,
-  type ResolveRexBinOptions,
-} from "./transport.js";
-export {
-  parseRexVersionJson,
-  parseRexFileUrl,
-  parseRexFormatPayload,
-  parseRexBlobReadPayload,
-  parseRexSizePayload,
-  parseRexModesPayload,
-  parseRexInputModePayload,
-  isRexPasswordInputMode,
-  rexPaneWriteBlockReason,
-  rexBlockLabelName,
-  sliceTailLines,
-  mapRexKeyName,
-  type RexFormatPayload,
-  type RexBlobReadPayload,
-  type RexTerminalSize,
-  type RexTerminalModes,
-  type RexInputMode,
-} from "./parse.js";
-export { classifyRexProgramStatus, mapRexProgramStatus } from "./parse-inspect.js";
-export type { RexClientOptions } from "./core.js";
-
-export {
-  clearRexSessionHook,
-  isRexId,
-  isValidRexBlockId,
-  isValidRexSessionId,
-  isValidRexUuid,
-  isValidRexWindowId,
-  parseRexPaneId,
-  parseRexTabId,
-  parseRexWorkspaceId,
-  readRexSessionHook,
-  REX_ID_PREFIX,
-  rexEventsStateDir,
-  rexFocusArgs,
-  rexFocusCommand,
-  rexHookStateDir,
-  rexSessionHookFilePath,
-  sanitizeRexBlockFilename,
-  toRexPaneId,
-  toRexTabId,
-  toRexWorkspaceId,
-  writeRexSessionHook,
-  type RexHookStoreOptions,
-};
 
 export interface RexStatusInfo {
   installed: boolean;
@@ -201,7 +116,6 @@ export class RexClient implements PaneBackend {
   }
 
   capabilities(_paneId?: string): BackendCapabilities {
-    const liveSessionRef = !(this.blocks.resumeUnsupported || this.blocks.localRestoreDisabled === true);
     return {
       closePane: true,
       processIdentity: { local: true, remote: false },
@@ -211,7 +125,8 @@ export class RexClient implements PaneBackend {
       // `com.superlogical.terminal.format` (`vt`, fallback `rex capture --format=vt`) preserves ANSI/VT attributes.
       ansiScreenRead: true,
       nativeInterrupt: false,
-      liveSessionRef,
+      // Like tmux: session refs come from hook files, PID refs and argv, never from a live in-terminal resume record.
+      liveSessionRef: false,
     };
   }
 
@@ -252,67 +167,20 @@ export class RexClient implements PaneBackend {
       });
       version = parseRexVersionJson(stdout);
       if (!version) {
-        this.blocks.localRestoreDisabled = null;
-        return {
-          installed: false,
-          running: false,
-          version: null,
-          sessions: 0,
-          blocks: 0,
-          reason: "failed",
-          diagnostic: "Found non-Superlogical rex binary (expected JSON from 'rex version --json')",
-        };
+        return down(false, null, "failed", "Found non-Superlogical rex binary (expected JSON from 'rex version --json')");
       }
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
-      this.blocks.localRestoreDisabled = null;
-      const notInstalled = isEnoentBinaryError(error);
-      return {
-        installed: false,
-        running: false,
-        version: null,
-        sessions: 0,
-        blocks: 0,
-        reason: notInstalled ? "not_installed" : "failed",
-        diagnostic: notInstalled
-          ? "rex binary not found on PATH or standard install locations"
-          : `rex version check failed: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return isEnoentBinaryError(error)
+        ? down(false, null, "not_installed", "rex binary not found on PATH or standard install locations")
+        : down(false, null, "failed", `rex version check failed: ${errorMessage(error)}`);
     }
 
     try {
       const { stdout } = await this.transport.run(["server", "status", "--json"], { signal: options.signal });
       const statusObj = asRecord(parseJsonSafe(stdout));
       if (stdout.trim().length > 0 && statusObj === null) {
-        this.blocks.localRestoreDisabled = null;
-        return {
-          installed: true,
-          running: false,
-          version,
-          sessions: 0,
-          blocks: 0,
-          reason: "failed",
-          diagnostic: "rex server status returned invalid JSON",
-        };
-      }
-      const apiRevision = asNumber(statusObj?.api_revision);
-      if (apiRevision !== undefined) {
-        this.blocks.resumeUnsupported = apiRevision < 24;
-      }
-      const serverPid = asNumber(statusObj?.pid);
-      if (serverPid !== undefined && Number.isSafeInteger(serverPid) && serverPid > 0) {
-        try {
-          const serverArgv = await this.config.readProcArgv(serverPid);
-          if (!this.scope.disposed) {
-            this.blocks.localRestoreDisabled = parseRexServerRestoreDisabled(serverArgv);
-          }
-        } catch {
-          if (!this.scope.disposed) {
-            this.blocks.localRestoreDisabled = null;
-          }
-        }
-      } else {
-        this.blocks.localRestoreDisabled = null;
+        return down(true, version, "failed", "rex server status returned invalid JSON");
       }
       const reportedSessions = asNumber(statusObj?.sessions) ?? asNumber(statusObj?.session_count);
       const reportedBlocks = asNumber(statusObj?.blocks) ?? asNumber(statusObj?.block_count);
@@ -336,27 +204,9 @@ export class RexClient implements PaneBackend {
       };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
-      this.blocks.localRestoreDisabled = null;
-      if (isRexServerUnreachable(error)) {
-        return {
-          installed: true,
-          running: false,
-          version,
-          sessions: 0,
-          blocks: 0,
-          reason: "not_running",
-          diagnostic: "Rex installed (no active Rex server running)",
-        };
-      }
-      return {
-        installed: true,
-        running: false,
-        version,
-        sessions: 0,
-        blocks: 0,
-        reason: "failed",
-        diagnostic: error instanceof Error ? error.message : String(error),
-      };
+      return isRexServerUnreachable(error)
+        ? down(true, version, "not_running", "Rex installed (no active Rex server running)")
+        : down(true, version, "failed", errorMessage(error));
     }
   }
 
@@ -500,41 +350,23 @@ export class RexClient implements PaneBackend {
     if (effective.aborted) {
       throw this.scope.abortError("guardedSendKeys aborted before verification", effective);
     }
+    const rejected = (message: string): GuardedSendKeysResult => ({
+      type: "rejected",
+      mode: "best-effort",
+      code: "unavailable",
+      message,
+    });
     const blockId = parseRexPaneId(paneId);
-    if (!blockId) {
-      return {
-        type: "rejected",
-        mode: "best-effort",
-        code: "unavailable",
-        message: `Invalid Rex pane_id: ${paneId}`,
-      };
-    }
+    if (!blockId) return rejected(`Invalid Rex pane_id: ${paneId}`);
     const reqOptions: RequestOptions = options.signal ? { signal: options.signal } : {};
     try {
       const block = await this.inspector.resolveBlockTarget(paneId, reqOptions);
       const inputMode = await this.inspector.inspectInputMode(block, reqOptions);
       const blockReason = rexPaneWriteBlockReason(toRexPaneId(block.id), inputMode);
-      if (blockReason) {
-        return {
-          type: "rejected",
-          mode: "best-effort",
-          code: "unavailable",
-          message: blockReason,
-        };
-      }
+      if (blockReason) return rejected(blockReason);
     } catch (error) {
-      if (
-        isAbortedOrRetiredError(error) ||
-        (error instanceof Error && error.name === "AbortError")
-      ) {
-        throw error;
-      }
-      return {
-        type: "rejected",
-        mode: "best-effort",
-        code: "unavailable",
-        message: `Could not verify Rex block state before sending keys: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      if (isAbortedOrRetiredError(error) || (error instanceof Error && error.name === "AbortError")) throw error;
+      return rejected(`Could not verify Rex block state before sending keys: ${errorMessage(error)}`);
     }
     const result = await runBestEffortGuardedSendKeys(this, paneId, expectedScreenHash, keys, options);
     if (result.type === "ok" && options.markPromptSubmitted) {
@@ -584,6 +416,20 @@ export class RexClient implements PaneBackend {
   ): Promise<AgentPromptedResult> {
     return this.agents.agentPrompt(params, options);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** A failed status probe: Rex is not installed, not a Superlogical build, or its server is not running. */
+function down(
+  installed: boolean,
+  version: string | null,
+  reason: BackendProbeFailureReason,
+  diagnostic: string,
+): RexStatusInfo {
+  return { installed, running: false, version, sessions: 0, blocks: 0, reason, diagnostic };
 }
 
 /** Factory creating a `RexClient` implementing `PaneBackendClient` over Superlogical `rex`. */

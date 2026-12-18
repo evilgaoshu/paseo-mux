@@ -25,12 +25,6 @@ export const DEFAULT_VISIBLE_MAX_LINES = 120;
  * Strictly under Rex's 960 KiB (983,040 B) ceiling so captures never trigger `too_large` or blow `maxBuffer`.
  */
 export const REX_FORMAT_MAX_BYTES = 256 * 1024;
-/** Bounded tail window read via `blob_read` when `source: "visible"` encounters a large scrollback buffer. */
-export const REX_VISIBLE_TAIL_WINDOW_BYTES = 256 * 1024;
-/** Bounded tail window read via `blob_read` for scrollback/recent reads on huge (up to 64 MiB) sessions. */
-export const REX_CAPTURE_TAIL_WINDOW_BYTES = 512 * 1024;
-/** Upper bound on sequential `blob_read` calls per `readPane` to guard against pathological servers. */
-export const REX_BLOB_READ_MAX_CHUNKS = 16;
 /**
  * `block.event` params up to this size go as a positional argv JSON (works on every Rex CLI); larger ones go via
  * `-` + stdin so they never hit Linux's per-argument `MAX_ARG_STRLEN` (128 KiB, `E2BIG`).

@@ -124,19 +124,19 @@ Hooks are optional; without them Mux matches transcripts by process and folder (
 
 Starting with newer `codex-cli` releases (`daemon_auto_start` enabled by default), plain `codex` connects to a shared background `codex app-server --managed-daemon` process. That shared daemon holds every rollout JSONL file and `thread-writer-locks/*.lock` FD, and spawns `SessionStart` hooks under the daemon itself rather than the foreground TUI process — so Mux cannot map a foreground `codex` PID to its rollout file via open FDs, SQLite, or `SessionStart` hooks.
 
-Mux warns **immediately when you open the chat** if it can prove deterministically that no session ID will arrive (for example, local daemon-mode Codex running in `tmux` or a Rex server with `--restore=false`, or Codex launched with `--dangerously-bypass-approvals-and-sandbox` / `--yolo` / `-a never` on a channel-capable backend). When Mux cannot be certain at open time (for example, remote panes, custom profiles, or an unreadable `config.toml`), it stays quiet until turn 1 finishes and then shows the fallback notice above if no session ID arrived. In all cases the notice is dismissed automatically if a session ID is later adopted.
+Mux warns **immediately when you open the chat** if it can prove deterministically that no session ID will arrive (for example, local daemon-mode Codex running in `tmux` or `Rex`, or Codex launched with `--dangerously-bypass-approvals-and-sandbox` / `--yolo` / `-a never` on a channel-capable backend). When Mux cannot be certain at open time (for example, remote panes, custom profiles, or an unreadable `config.toml`), it stays quiet until turn 1 finishes and then shows the fallback notice above if no session ID arrived. In all cases the notice is dismissed automatically if a session ID is later adopted.
 
-Mux still resolves daemon-mode Codex deterministically on turn 1 when Codex emits an **OSC 7577** resume sequence (`OSC7577_TOKEN`), which works on local `herdr-core` and default `Rex` (`--restore=true`) for standard launches (`codex`, `codex -m …`, `codex resume <id>`). No deterministic session ID is available when:
+Mux still resolves daemon-mode Codex deterministically on turn 1 when Codex emits an **OSC 7577** resume sequence (`OSC7577_TOKEN`), which works on local `herdr-core` for standard launches (`codex`, `codex -m …`, `codex resume <id>`). No deterministic session ID is available when:
 
-- Codex runs in **`tmux`** without `--no-daemon` (tmux does not set `OSC7577_TOKEN` or capture OSC 7577).
+- Codex runs in **`tmux`** or **`Rex`** without `--no-daemon` (Mux does not read OSC 7577 resume records from either).
 - Codex is launched with approval/sandbox bypass flags (`--dangerously-bypass-approvals-and-sandbox`, `--yolo`, or `-a never`), for which `codex` suppresses OSC 7577.
-- `Rex` runs with `--restore=false` (leaves `OSC7577_TOKEN` unset) or `herdr-core` runs on a remote host (`terminals.json` is local-only).
+- `herdr-core` runs on a remote host (`terminals.json` is local-only).
 
 Mux never guesses transcripts by folder or timestamp. To show replies in Paseo Chat:
 
 1. Start Codex from Mux **+ New** (Mux passes `--no-daemon` so the foreground process owns its rollout FD), or
 2. Start Codex manually with `codex --no-daemon` (or `codex resume <id>`), or
-3. Run standard `codex` (without bypass flags) in local `herdr-core` or default `Rex` (replies appear once turn 1 starts).
+3. Run standard `codex` (without bypass flags) in local `herdr-core` (replies appear once turn 1 starts).
 
 ## Agent is read-only
 

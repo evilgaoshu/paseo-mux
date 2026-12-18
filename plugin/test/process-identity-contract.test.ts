@@ -112,7 +112,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
-        liveSessionRef: true,
+        liveSessionRef: false,
       });
       expect(tmux.capabilities()).toEqual({
         closePane: true,
@@ -241,77 +241,9 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
 
       expect(composite.capabilities("hc:t1").liveSessionRef).toBe(true);
       expect(composite.capabilities("hc:box/t1").liveSessionRef).toBe(false);
-      expect(composite.capabilities("rex:block:b1").liveSessionRef).toBe(true);
-      expect(composite.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
+      expect(composite.capabilities("rex:block:b1").liveSessionRef).toBe(false);
       expect(composite.capabilities("tmux:%1").liveSessionRef).toBe(false);
       expect(composite.capabilities().liveSessionRef).toBe(true);
-    });
-
-    it("RexClient tracks --restore=false and api_revision < 24 for program_resume_records support (#281)", async () => {
-      let serverRunning = true;
-      let apiRevision = 31;
-      let serverArgv: string[] | null = ["rex", "server", "run", "--restore=false", "--no-fs"];
-      const rex = createRexClient({
-        execRex: async (args) => {
-          if (args.includes("version")) return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
-          if (args.includes("server") && args.includes("status")) {
-            if (!serverRunning) {
-              const err = Object.assign(new Error("server unreachable"), { code: 4 });
-              throw err;
-            }
-            return {
-              stdout: JSON.stringify({
-                pid: 4242,
-                rex_version: "1.0.1",
-                api_revision: apiRevision,
-                session_count: 1,
-                block_count: 1,
-              }),
-              stderr: "",
-            };
-          }
-          return { stdout: "{}", stderr: "" };
-        },
-        readProcArgv: async (pid) => (pid === 4242 ? serverArgv : null),
-      });
-
-      // Before any status probe, default is optimistic true.
-      expect(rex.capabilities().liveSessionRef).toBe(true);
-      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
-
-      // Local --restore=false flips panes to false.
-      await rex.ping();
-      expect(rex.capabilities().liveSessionRef).toBe(false);
-      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
-
-      // Last --restore flag before `--` wins (`--restore=false --restore=true` -> enabled; `-- --restore=false` ignored).
-      serverArgv = ["rex", "server", "run", "--restore=false", "--restore=true", "--", "--restore=false"];
-      await rex.rexStatus();
-      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
-
-      // Case-insensitive `--restore=0` / `--restore=F` disable restore.
-      serverArgv = ["rex", "server", "run", "--restore=F"];
-      await rex.rexStatus();
-      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
-
-      // Server stopping resets localRestoreDisabled to unknown -> true.
-      serverRunning = false;
-      await rex.rexStatus();
-      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
-
-      // Old Rex server (`api_revision < 24`) disables liveSessionRef.
-      serverRunning = true;
-      apiRevision = 23;
-      serverArgv = ["rex", "server", "run"];
-      await rex.rexStatus();
-      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
-
-      // Upgrade to `api_revision >= 24` restores local liveSessionRef.
-      apiRevision = 24;
-      await rex.rexStatus();
-      expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
-
-      rex.dispose();
     });
   });
 

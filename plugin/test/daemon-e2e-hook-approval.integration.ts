@@ -32,7 +32,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { resolveHookSocketPath } from "../server/hook-socket-path.mjs";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
-import { parseRexVersionJson } from "../server/rex/client.js";
+import { parseRexVersionJson } from "../server/rex/parse.js";
 import { DECISION_PLUGIN_ID, DECISION_ROW_KIND, type DecisionRowData, DecisionRowSchema } from "../shared/decision.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { HOOK_APPROVAL_DECISION_MARKER, HOOK_SCRIPT_NAME } from "../shared/persisted-names.js";

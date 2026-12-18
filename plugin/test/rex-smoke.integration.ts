@@ -21,7 +21,9 @@ import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { RestartError, restartAgent } from "../server/restart.js";
-import { createRexClient, parseRexVersionJson, REX_BLOCK_EVENT_ARGV_MAX_BYTES, type RexClient } from "../server/rex/client.js";
+import { createRexClient, type RexClient } from "../server/rex/client.js";
+import { parseRexVersionJson } from "../server/rex/parse.js";
+import { REX_BLOCK_EVENT_ARGV_MAX_BYTES } from "../server/rex/transport.js";
 import { parseRexPaneId, parseRexWorkspaceId, toRexPaneId } from "../server/rex/ids.js";
 
 /**

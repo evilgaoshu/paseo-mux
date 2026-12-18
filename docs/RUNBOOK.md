@@ -454,7 +454,7 @@ Overview pane list is wrong
 ```
 Chat opened, but prior history is empty or new replies do not appear in timeline
 ├─ Chat shows notice `id: "unresolved-session-ref"` ("Codex replies are hidden in this chat")
-│  └─ Codex started with `daemon_auto_start` enabled in `config.toml` on a backend without `capabilities.liveSessionRef` (e.g. `tmux` without `--no-daemon`), OR launched with `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `-a never`.
+│  └─ Codex started with `daemon_auto_start` enabled in `config.toml` on a backend without `capabilities.liveSessionRef` (e.g. `tmux` or `Rex` without `--no-daemon`), OR launched with `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `-a never`.
 │     In daemon mode the foreground Codex PID does not hold the rollout/lock FDs, so `/proc/<pid>/fd` and `lsof` cannot find it (`plugin/server/harness/codex/session-prediction.ts`, `plugin/server/harness/codex/paths.ts`, `plugin/server/session.ts`).
 │
 ├─ Bound chat stayed empty for ~5 s, then suddenly loaded
@@ -466,7 +466,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  │  └─ Antigravity (`agy`): requires `agy >= 1.5.22` (`AGY_MIN_HOOK_VERSION`; older versions report `unsupported`); writes flat `SessionStart` and `PreInvocation` handler arrays under `"paseo-mux-tmux"` in `${ANTIGRAVITY_CLI_CONFIG_DIR:-~/.gemini/config}/hooks.json` (`timeout: 5` s) and uses a fail-closed pure-POSIX `sh` fast-exit pre-filter (`plugin/server/hooks-agy-fast-exit.mjs`) to skip subagents (`rootConversationId != conversationId`) and `PreInvocation` `invocationNum > 0` without spawning `python3`.
 │  ├─ Layer 2 — Live PID session ref reader (Pi only: `discoverPiSessionRef`, `plugin/server/harness/pi/input.ts`)
 │  │  └─ Missing `pi-input-<pid>/sock`, unsafe dir/socket perms (must be owned `0o600`/`0o700`), `mode !== "tui"`, `COMPANION_SHA256` mismatch (`diagnostics.companions.pi.state === "outdated"`), or `processInstanceId` changed.
-│  ├─ Layer 3 — Live OSC 7577 resume record (`herdr-core` `~/.local/state/herdr-core/<session>/terminals.json`, `plugin/server/herdr-core/session-resolve.ts`; Rex `program_resume_records`)
+│  ├─ Layer 3 — Live OSC 7577 resume record (`herdr-core` `~/.local/state/herdr-core/<session>/terminals.json`, `plugin/server/herdr-core/session-resolve.ts`)
 │  │  └─ Returned `"cleared"` (after `/new` — intentionally suppresses stale launch argv), `"ambiguous"`, or `"absent"`.
 │  ├─ Layer 4 — Foreground CLI argv (`extractSessionRefFromArgv`, `plugin/server/backend/session-ref.ts`)
 │  │  └─ Agent launched without `--resume` / `--session-id` / `--conversation` / `--session` (or skipped because Layer 3 returned `"cleared"`).

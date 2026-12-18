@@ -339,14 +339,6 @@ describe("rawListSessionLayout / rawListWindows local error propagation (#320)",
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [{ app: "claude-code", state: "idle" }] }), stderr: "" };
           }
-          if (method === "program_resume_records") {
-            return {
-              stdout: JSON.stringify({
-                records: [{ program: "claude", command: ["claude", "--resume", "11111111-2222-3333-4444-555555555555"], chosen: true }],
-              }),
-              stderr: "",
-            };
-          }
           if (method === "process") {
             return {
               stdout: JSON.stringify({
@@ -469,14 +461,6 @@ describe("rawListSessionLayout / rawListWindows local error propagation (#320)",
           if (method === "title") return { stdout: JSON.stringify({ title: "Claude" }), stderr: "" };
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [{ app: "claude-code", state: "done" }] }), stderr: "" };
-          }
-          if (method === "program_resume_records") {
-            return {
-              stdout: JSON.stringify({
-                records: [{ program: "claude", command: ["claude", "--resume", sessionRef.value], chosen: true }],
-              }),
-              stderr: "",
-            };
           }
           if (method === "process") {
             return {

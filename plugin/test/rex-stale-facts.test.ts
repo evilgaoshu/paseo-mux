@@ -32,7 +32,6 @@ interface FixtureState {
     programStatusPayload: Record<string, unknown>;
     pwdPayload: Record<string, unknown>;
     titlePayload: Record<string, unknown>;
-    resumePayload: Record<string, unknown>;
   }>;
   calls: Array<{ rest: string[] }>;
 }
@@ -55,22 +54,18 @@ function makeFixture() {
         programStatusPayload: { records: [] },
         pwdPayload: { pwd: "file:///srv/app" },
         titlePayload: { title: "zsh" },
-        resumePayload: { records: [] },
       },
       {
         id: "block:b-claude",
         label: "claude",
         processPayload: {
           child: { pid: 5000, name: "zsh" },
-          foreground: { pid: 5100, name: "claude", argv0: "claude", argv: ["claude"], cwd: "/srv/app" },
+          foreground: { pid: 5100, name: "claude", argv0: "claude", argv: ["claude", "--resume", "11111111-2222-3333-4444-555555555555"], cwd: "/srv/app" },
           tty: "/dev/pts/4",
         },
         programStatusPayload: { records: [{ app: "claude", state: "working", title: "Refactoring" }] },
         pwdPayload: { pwd: "file:///srv/app" },
         titlePayload: { title: "Claude" },
-        resumePayload: {
-          records: [{ program: "claude", argv: ["claude", "--resume", "11111111-2222-3333-4444-555555555555"], chosen: true }],
-        },
       },
     ],
   };
@@ -128,7 +123,6 @@ function makeFixture() {
       if (method === "program_status") return { stdout: JSON.stringify(block.programStatusPayload), stderr: "" };
       if (method === "pwd") return { stdout: JSON.stringify(block.pwdPayload), stderr: "" };
       if (method === "title") return { stdout: JSON.stringify(block.titlePayload), stderr: "" };
-      if (method === "program_resume_records") return { stdout: JSON.stringify(block.resumePayload), stderr: "" };
       if (method === "input_mode") return { stdout: JSON.stringify({ echo: false, canonical: false, signals: true }), stderr: "" };
       if (method === "modes") return { stdout: JSON.stringify({ screen: "primary", modes: [] }), stderr: "" };
       return { stdout: "{}", stderr: "" };
