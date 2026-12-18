@@ -1,10 +1,8 @@
-import path from "node:path";
 import type { GuardedSendKeysResult } from "../../backend/protocol.js";
 import { createLogger, extractErrorCode } from "../../log.js";
 import { observability } from "../../observability.js";
 import type { ProcessIdentityReadOptions } from "../process-identity.js";
-import { computeAllowScope, parseDialog, type ParsedDialog } from "../tui-approval-dialog.js";
-import { matchesHookCommandOnScreen } from "../tui-approval-hook.js";
+import { parseDialog, type ParsedDialog } from "../tui-approval-dialog.js";
 import {
   checkLiveApprovalBlocked,
   matchTargetOption,
@@ -20,40 +18,29 @@ import type {
   ConfigTarget,
   ResolveResult,
 } from "../types.js";
-import type { AllowedClaudeHookTool } from "./hook-approval-format.js";
+import type { HookScreenBinding } from "./hook-approval-screen-match.js";
+
+export {
+  extractHookScreenMatchTarget,
+  isUniqueHookScreenMatchForPostFallback,
+  matchHookBashDialogOnScreen,
+  matchHookFileDialogOnScreen,
+  matchHookScreenDialog,
+  resolveUniqueHookScreenBinding,
+  type HookFileScreenMatchTarget,
+  type HookScreenBinding,
+  type HookScreenCandidateEntry,
+  type HookScreenMatchTarget,
+  type UniqueHookScreenBindingMatch,
+} from "./hook-approval-screen-match.js";
 
 const approvalsLog = createLogger("approvals");
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const CARD_REV_SUFFIX_RE = /^(.*)#([1-9]\d*)$/;
 
 /** Maximum elapsed time (ms) a just-resolved screen-handoff dialog key may suppress ghost TUI cards. */
 export const HANDOFF_GHOST_SUPPRESS_WINDOW_MS = 3_000;
 /** Maximum poll attempts a just-resolved screen-handoff dialog key may suppress ghost TUI cards. */
 export const HANDOFF_GHOST_SUPPRESS_MAX_POLLS = 3;
-
-const FILE_TOOL_HEADER_RES: Readonly<Record<"Edit" | "Write" | "NotebookEdit", RegExp>> = {
-  Write: /^(?:create file|write file|edit file|file edit)$/i,
-  Edit: /^(?:edit file|file edit|write file)$/i,
-  NotebookEdit: /^(?:edit file|file edit|write file|edit notebook)$/i,
-};
-
-/** Runtime-private raw match payload; NEVER stored on broker `meta`, logged, serialized, or exposed. */
-export type HookScreenMatchTarget =
-  | { readonly kind: "bash"; readonly command: string }
-  | {
-      readonly kind: "file";
-      readonly toolName: "Edit" | "Write" | "NotebookEdit";
-      readonly filePath: string;
-      readonly cwd?: string;
-    };
-
-/** Verified live screen dialog bound to an emitted main-thread hook approval card. */
-export interface HookScreenBinding {
-  readonly dialogKey: string;
-  readonly optionsKey: string;
-  readonly options: readonly ApprovalOptionDescriptor[];
-  readonly optionsNavigable: true;
-}
 
 /** Active emitted card identity & optional screen binding tracked per broker `requestId`. */
 export interface HookCardBindingState {
@@ -74,10 +61,6 @@ export type HookScreenHandoffResult =
     }
   | { readonly ok: false; readonly response: ResolveResult };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Parse a hook card ID (`hook-approval:<uuid>` or `hook-approval:<uuid>#<rev>`) back to its broker `requestId`. */
 export function parseHookCardId(id: string): { readonly requestId: string; readonly rev: number } {
   const hashIdx = id.indexOf("#");
@@ -89,175 +72,11 @@ export function parseHookCardId(id: string): { readonly requestId: string; reado
   return { requestId: match[1]!, rev };
 }
 
-/** Extract a runtime-private screen match target from validated `tool_input` (main-thread non-truncated cards only). */
-export function extractHookScreenMatchTarget(
-  toolName: AllowedClaudeHookTool,
-  toolInput: unknown,
-  sessionCwd?: string,
-): HookScreenMatchTarget | null {
-  if (!isPlainObject(toolInput)) return null;
-  if (toolName === "Bash") {
-    const command = toolInput.command;
-    if (typeof command !== "string" || command.trim().length === 0) return null;
-    return { kind: "bash", command };
-  }
-  const rawPath =
-    toolName === "NotebookEdit"
-      ? typeof toolInput.notebook_path === "string"
-        ? toolInput.notebook_path
-        : toolInput.file_path
-      : toolInput.file_path;
-  if (typeof rawPath !== "string" || rawPath.trim().length === 0) return null;
-  const trimmedCwd = typeof sessionCwd === "string" && sessionCwd.trim().length > 0 ? sessionCwd.trim() : undefined;
-  return { kind: "file", toolName, filePath: rawPath.trim(), ...(trimmedCwd ? { cwd: trimmedCwd } : {}) };
-}
-
-function normalizeComparePath(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
-  const normalized = path.posix.normalize(trimmed.replace(/\\/g, "/"));
-  if (!normalized || normalized === ".") return null;
-  return normalized.length > 1 && normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
-}
-
-/**
- * Strict fail-closed matcher verifying a live file-tool dialog (`Write` / `Edit` / `NotebookEdit`)
- * displays the exact normalized `rawFilePath` (or exact `sessionCwd`-relative path when inside `sessionCwd`).
- */
-export function matchHookFileDialogOnScreen(
-  dialog: ParsedDialog,
-  toolName: "Edit" | "Write" | "NotebookEdit",
-  rawFilePath: string,
-  sessionCwd?: string,
-): boolean {
-  if (dialog.key === null || dialog.truncated || dialog.screenCutOff || dialog.commandCandidate) return false;
-  if (dialog.detail?.type !== "plain_text") return false;
-  if (typeof dialog.detail.label !== "string" || typeof dialog.detail.text !== "string") return false;
-  if (!FILE_TOOL_HEADER_RES[toolName].test(dialog.detail.label.trim())) return false;
-
-  const firstLine = dialog.detail.text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return false;
-
-  const displayed = normalizeComparePath(firstLine);
-  const normRaw = normalizeComparePath(rawFilePath);
-  if (!displayed || !normRaw) return false;
-  if (displayed === normRaw) return true;
-
-  if (sessionCwd) {
-    const normCwd = normalizeComparePath(sessionCwd);
-    if (normCwd && path.posix.isAbsolute(normRaw) && path.posix.isAbsolute(normCwd)) {
-      const rel = path.posix.relative(normCwd, normRaw);
-      if (rel && rel !== "." && rel !== ".." && !rel.startsWith("../") && !path.posix.isAbsolute(rel)) {
-        return displayed === rel;
-      }
-    }
-  }
-  return false;
-}
-
-/** Match a live parsed screen dialog to a waiting main-thread hook request when secondary non-once options exist. */
-export function matchHookScreenDialog(
-  dialog: ParsedDialog,
-  target: HookScreenMatchTarget,
-): HookScreenBinding | null {
-  if (dialog.key === null || dialog.truncated || dialog.screenCutOff) return null;
-  if (dialog.optionsNavigable !== true || !dialog.optionsKey || dialog.options.length === 0) return null;
-  if (computeAllowScope(dialog) !== "once") return null;
-  const hasNonOnce = dialog.options.some(
-    (opt) => (opt.scope === "session" || opt.scope === "persistent") && opt.workspaceTrust !== true,
-  );
-  if (!hasNonOnce) return null;
-
-  const matched =
-    target.kind === "bash"
-      ? matchesHookCommandOnScreen(dialog, target.command)
-      : matchHookFileDialogOnScreen(dialog, target.toolName, target.filePath, target.cwd);
-  if (!matched) return null;
-
-  return {
-    dialogKey: dialog.key,
-    optionsKey: dialog.optionsKey,
-    options: dialog.options,
-    optionsNavigable: true,
-  };
-}
-
-/** Minimal active main-thread hook entry metadata used for 1:1 live screen disambiguation. */
-export interface HookScreenCandidateEntry {
-  readonly requestId: string;
-  readonly state: string;
-  readonly truncated: boolean;
-}
-
-/** Unique live screen dialog binding matched to exactly one waiting, non-truncated main-thread hook entry. */
-export interface UniqueHookScreenBindingMatch {
-  readonly requestId: string;
-  readonly binding: HookScreenBinding;
-}
-
 export type HookScreenHandoffPreflightPhase = "pre_fallback" | "post_fallback";
 
 export type HookScreenHandoffPreflightResult =
   | { readonly ok: true; readonly liveScreenText: string; readonly live: ParsedDialog }
   | { readonly ok: false; readonly response: ResolveResult };
-
-/**
- * Match a live parsed screen dialog against ALL active owned main-thread hook entries on a session
- * and return a binding ONLY when the dialog matches a unique entry that is `waiting` and not truncated.
- *
- * Fail-closed: if multiple active main-thread entries exist and any lacks a match target, or if >= 2
- * entries match the live screen dialog, returns `null` so NONE of them bind secondary screen options.
- */
-export function resolveUniqueHookScreenBinding(
-  dialog: ParsedDialog,
-  mainThreadEntries: readonly HookScreenCandidateEntry[],
-  getMatchTarget: (requestId: string) => HookScreenMatchTarget | undefined,
-): UniqueHookScreenBindingMatch | null {
-  if (mainThreadEntries.length === 0) return null;
-  if (dialog.key === null || dialog.truncated || dialog.screenCutOff) return null;
-  const matches: Array<{ readonly entry: HookScreenCandidateEntry; readonly binding: HookScreenBinding }> = [];
-  for (const entry of mainThreadEntries) {
-    const target = getMatchTarget(entry.requestId);
-    if (!target) {
-      if (mainThreadEntries.length > 1) return null;
-      continue;
-    }
-    const binding = matchHookScreenDialog(dialog, target);
-    if (binding) {
-      matches.push({ entry, binding });
-      if (matches.length > 1) return null;
-    }
-  }
-  if (matches.length !== 1) return null;
-  const single = matches[0]!;
-  if (single.entry.state !== "waiting" || single.entry.truncated) return null;
-  return { requestId: single.entry.requestId, binding: single.binding };
-}
-
-/**
- * Post-fallback uniqueness check using `selfMatchTarget` snapshotted before `broker.fallback`:
- * requires `selfMatchTarget` to match `dialog` and ZERO other active main-thread entries to match
- * (failing closed if any other active entry lacks a match target).
- */
-export function isUniqueHookScreenMatchForPostFallback(
-  dialog: ParsedDialog,
-  selfRequestId: string,
-  selfMatchTarget: HookScreenMatchTarget,
-  otherMainThreadEntries: readonly HookScreenCandidateEntry[],
-  getMatchTarget: (requestId: string) => HookScreenMatchTarget | undefined,
-): boolean {
-  if (matchHookScreenDialog(dialog, selfMatchTarget) === null) return false;
-  for (const other of otherMainThreadEntries) {
-    if (other.requestId === selfRequestId) continue;
-    const target = getMatchTarget(other.requestId);
-    if (!target) return false;
-    if (matchHookScreenDialog(dialog, target) !== null) return false;
-  }
-  return true;
-}
 
 /** Whether `option` matches a non-once, non-trust option bound on `binding`. */
 export function hasBoundTargetOption(binding: HookScreenBinding, option: ApprovalOptionTarget): boolean {

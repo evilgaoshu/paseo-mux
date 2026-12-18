@@ -376,18 +376,62 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
     expect(parseHookCardId("hook-approval:abc#nope")).toEqual({ requestId: "hook-approval:abc#nope", rev: -1 });
 
     const writeDialog = parseDialog(WRITE_FIXTURE, "Claude Code", "claude");
-    // Exact relative match against sessionCwd works.
-    expect(matchHookFileDialogOnScreen(writeDialog, "Write", "/tmp/pmx-workspace/fixture.txt", "/tmp/pmx-workspace")).toBe(true);
-    expect(matchHookFileDialogOnScreen(writeDialog, "Write", "fixture.txt", "/tmp/pmx-workspace")).toBe(true);
+    // Exact relative match against sessionCwd + matching content works.
+    expect(
+      matchHookFileDialogOnScreen(writeDialog, {
+        kind: "write",
+        filePath: "/tmp/pmx-workspace/fixture.txt",
+        content: "hi",
+        cwd: "/tmp/pmx-workspace",
+      }),
+    ).toBe(true);
+    expect(
+      matchHookFileDialogOnScreen(writeDialog, {
+        kind: "write",
+        filePath: "fixture.txt",
+        content: "hi",
+        cwd: "/tmp/pmx-workspace",
+      }),
+    ).toBe(true);
     // Subdirectory ambiguity fails closed: nested path never matches bare basename on screen.
-    expect(matchHookFileDialogOnScreen(writeDialog, "Write", "/tmp/pmx-workspace/sub/fixture.txt", "/tmp/pmx-workspace")).toBe(false);
+    expect(
+      matchHookFileDialogOnScreen(writeDialog, {
+        kind: "write",
+        filePath: "/tmp/pmx-workspace/sub/fixture.txt",
+        content: "hi",
+        cwd: "/tmp/pmx-workspace",
+      }),
+    ).toBe(false);
     // Outside sessionCwd fails closed.
-    expect(matchHookFileDialogOnScreen(writeDialog, "Write", "/other/fixture.txt", "/tmp/pmx-workspace")).toBe(false);
+    expect(
+      matchHookFileDialogOnScreen(writeDialog, {
+        kind: "write",
+        filePath: "/other/fixture.txt",
+        content: "hi",
+        cwd: "/tmp/pmx-workspace",
+      }),
+    ).toBe(false);
     // Wrong tool header fails closed (Create file is NOT in Edit's allowlist).
-    expect(matchHookFileDialogOnScreen(writeDialog, "Edit", "/tmp/pmx-workspace/fixture.txt", "/tmp/pmx-workspace")).toBe(false);
+    expect(
+      matchHookFileDialogOnScreen(writeDialog, {
+        kind: "edit",
+        filePath: "/tmp/pmx-workspace/fixture.txt",
+        oldString: "a",
+        newString: "hi",
+        replaceAll: false,
+        cwd: "/tmp/pmx-workspace",
+      }),
+    ).toBe(false);
     // Bash dialog never matches a file tool.
     const bashDialog = parseDialog(BASH_FIXTURE, "Claude Code", "claude");
-    expect(matchHookFileDialogOnScreen(bashDialog, "Write", BASH_FIXTURE_CMD, "/tmp/pmx-workspace")).toBe(false);
+    expect(
+      matchHookFileDialogOnScreen(bashDialog, {
+        kind: "write",
+        filePath: BASH_FIXTURE_CMD,
+        content: BASH_FIXTURE_CMD,
+        cwd: "/tmp/pmx-workspace",
+      }),
+    ).toBe(false);
     // Cut-off Bash dialog never binds secondary options.
     const cutoffDialog = parseDialog(BASH_CUTOFF_FIXTURE, "Claude Code", "claude");
     expect(matchHookScreenDialog(cutoffDialog, { kind: "bash", command: "echo hi" })).toBeNull();
