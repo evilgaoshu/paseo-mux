@@ -67,6 +67,12 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | Prompt delivery is uncertain (notice) | Check the terminal; nothing is resent |
 | Interrupt could not be delivered / has not ended the turn | Check the notice reason (for example copy-mode, dead pane, hidden password prompt, or foreground process changed); exit copy-mode or cancel the prompt and press `Esc` in the terminal. For Antigravity `/swarm` sessions, `Esc` only interrupts the coordinator's current turn — message the coordinator to stop or kill swarm workers, or check the attached terminal. |
 
+## Changing the permission mode is refused
+
+> The permission mode of a running terminal session can only be changed in the terminal
+
+Mux never sends terminal keystrokes to toggle a running agent's permission mode. For Claude Code and Codex, choose the permission mode when starting a new chat from Paseo; to change the permission mode of an already-running session, switch it directly in the terminal or start a new chat with the desired mode.
+
 ## A mid-turn message appears before the rest of the current turn
 
 > Tip: Set Paseo Settings → Send behavior to Queue (or press Cmd/Ctrl+Enter) to queue messages in Paseo instead.

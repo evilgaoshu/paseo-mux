@@ -6,7 +6,7 @@ import { claudeLaunchArgs } from "../server/harness/claude/models.js";
 import { codexLaunchArgs } from "../server/harness/codex/models.js";
 import { piLaunchArgs } from "../server/harness/pi/models.js";
 import {
-  argvAlreadyHasFlagPairs,
+  argvAlreadyHasFlags,
   isLaunchConfigUnchangedForInProcessReset,
   planInPaneResetConfig,
   sameStringArray,
@@ -31,40 +31,50 @@ describe("sameStringArray", () => {
   });
 });
 
-describe("argvAlreadyHasFlagPairs", () => {
-  it("matches last active flag value across separate and = forms and stops at --", () => {
-    expect(argvAlreadyHasFlagPairs(undefined, [])).toBe(true);
-    expect(argvAlreadyHasFlagPairs(undefined, ["--model", "opus"])).toBe(false);
-    expect(argvAlreadyHasFlagPairs(["claude"], ["--model", "opus"])).toBe(false);
-    expect(argvAlreadyHasFlagPairs(["claude", "--model", "opus"], ["--model"])).toBe(false);
-    expect(argvAlreadyHasFlagPairs(["claude", "--model", "opus"], ["model", "opus"])).toBe(false);
+describe("argvAlreadyHasFlags", () => {
+  it("matches last active flag value across separate, =, and standalone boolean forms and stops at --", () => {
+    expect(argvAlreadyHasFlags(undefined, [])).toBe(true);
+    expect(argvAlreadyHasFlags(undefined, ["--model", "opus"])).toBe(false);
+    expect(argvAlreadyHasFlags(["claude"], ["--model", "opus"])).toBe(false);
+    expect(argvAlreadyHasFlags(["claude", "--model", "opus"], ["--model"])).toBe(false);
+    expect(argvAlreadyHasFlags(["claude", "--model", "opus"], ["model", "opus"])).toBe(false);
 
-    expect(argvAlreadyHasFlagPairs(["claude", "--model", "sonnet", "--model", "opus"], ["--model", "opus"])).toBe(true);
-    expect(argvAlreadyHasFlagPairs(["claude", "--model", "sonnet", "--model", "opus"], ["--model", "sonnet"])).toBe(
+    expect(argvAlreadyHasFlags(["claude", "--model", "sonnet", "--model", "opus"], ["--model", "opus"])).toBe(true);
+    expect(argvAlreadyHasFlags(["claude", "--model", "sonnet", "--model", "opus"], ["--model", "sonnet"])).toBe(
       false,
     );
-    expect(argvAlreadyHasFlagPairs(["claude", "--model=opus", "--effort=high"], ["--model", "opus", "--effort", "high"])).toBe(
+    expect(argvAlreadyHasFlags(["claude", "--model=opus", "--effort=high"], ["--model", "opus", "--effort", "high"])).toBe(
       true,
     );
-    expect(argvAlreadyHasFlagPairs(["claude", "--", "--model", "opus"], ["--model", "opus"])).toBe(false);
+    expect(argvAlreadyHasFlags(["claude", "--", "--model", "opus"], ["--model", "opus"])).toBe(false);
     expect(
-      argvAlreadyHasFlagPairs(
+      argvAlreadyHasFlags(
         ["codex", "-c", "approval_policy=on-request", "-c", "model_reasoning_effort=high"],
         ["-c", "model_reasoning_effort=high"],
       ),
     ).toBe(true);
     expect(
-      argvAlreadyHasFlagPairs(
+      argvAlreadyHasFlags(
         ["codex", "-c", "model_reasoning_effort=high", "-c", "approval_policy=on-request"],
         ["-c", "model_reasoning_effort=high"],
       ),
     ).toBe(true);
     expect(
-      argvAlreadyHasFlagPairs(
+      argvAlreadyHasFlags(
         ["codex", "-c", "model_reasoning_effort=high", "-c", "model_reasoning_effort=low"],
         ["-c", "model_reasoning_effort=high"],
       ),
     ).toBe(false);
+
+    // Standalone boolean flags (e.g. Codex `--approve-for-me`).
+    expect(argvAlreadyHasFlags(["codex", "--no-daemon", "--approve-for-me"], ["--approve-for-me"])).toBe(true);
+    expect(
+      argvAlreadyHasFlags(["codex", "--no-daemon", "--approve-for-me", "--model", "gpt-5.4"], ["--approve-for-me"]),
+    ).toBe(true);
+    expect(argvAlreadyHasFlags(["codex", "--no-daemon", "-a", "on-request", "-s", "workspace-write"], ["--approve-for-me"])).toBe(
+      false,
+    );
+    expect(argvAlreadyHasFlags(["codex", "--", "--approve-for-me"], ["--approve-for-me"])).toBe(false);
   });
 });
 
@@ -131,7 +141,7 @@ describe("isLaunchConfigUnchangedForInProcessReset", () => {
         JSON.stringify(argv),
       ).toBe(true);
       const plan = planInPaneResetConfig(launchArgs, nativeCfg, originWithoutModel, argv);
-      expect(plan.clearArgv, JSON.stringify(argv)).toEqual({ model: false, thinking: false });
+      expect(plan.clearArgv, JSON.stringify(argv)).toEqual({ model: false, thinking: false, mode: false });
     }
   });
 
@@ -249,7 +259,7 @@ describe("isLaunchConfigUnchangedForInProcessReset", () => {
       const plan = planInPaneResetConfig(launchArgsFn, cfg, origin, argv, { nativeDefaultSelectable: false });
       expect(plan.unchanged, label).toBe(true);
       expect(plan.canUseLiveConfigure, label).toBe(true);
-      expect(plan.clearArgv, label).toEqual({ model: false, thinking: false });
+      expect(plan.clearArgv, label).toEqual({ model: false, thinking: false, mode: false });
       expect(plan.stage2Config.model, label).toBeUndefined();
 
       // Changing thinking while model is carried-over native-default still allows live configure and never strips --model.
@@ -263,14 +273,14 @@ describe("isLaunchConfigUnchangedForInProcessReset", () => {
       expect(thinkingChanged.unchanged, `${label}: thinking changed`).toBe(false);
       expect(thinkingChanged.canUseLiveConfigure, `${label}: live configure`).toBe(true);
       expect(thinkingChanged.configureChanges, `${label}: configureChanges`).toEqual({ thinkingLevel: "xhigh" });
-      expect(thinkingChanged.clearArgv, `${label}: clearArgv`).toEqual({ model: false, thinking: false });
+      expect(thinkingChanged.clearArgv, `${label}: clearArgv`).toEqual({ model: false, thinking: false, mode: false });
       expect(thinkingChanged.stage2Config.model, `${label}: stage2 model`).toBeUndefined();
 
       // With nativeDefaultSelectable=true (default, e.g. Claude without configuredModel), explicit switch still clears --model.
       const selectablePlan = planInPaneResetConfig(launchArgsFn, cfg, origin, argv, { nativeDefaultSelectable: true });
       expect(selectablePlan.unchanged, `${label}: selectable`).toBe(false);
       expect(selectablePlan.canUseLiveConfigure, `${label}: selectable live configure`).toBe(false);
-      expect(selectablePlan.clearArgv, `${label}: selectable clearArgv`).toEqual({ model: true, thinking: false });
+      expect(selectablePlan.clearArgv, `${label}: selectable clearArgv`).toEqual({ model: true, thinking: false, mode: false });
     }
   });
 });
@@ -284,7 +294,7 @@ describe("planInPaneResetConfig", () => {
       ["claude", "--model", "opus", "--effort", "high"],
     );
     expect(toDefault.unchanged).toBe(false);
-    expect(toDefault.clearArgv).toEqual({ model: true, thinking: true });
+    expect(toDefault.clearArgv).toEqual({ model: true, thinking: true, mode: false });
 
     const modelOnly = planInPaneResetConfig(
       codexLaunchArgs,
@@ -292,7 +302,7 @@ describe("planInPaneResetConfig", () => {
       { terminalId: "hc:c1", model: "gpt-5.4", thinkingOption: "high" },
       ["codex", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high"],
     );
-    expect(modelOnly.clearArgv).toEqual({ model: true, thinking: false });
+    expect(modelOnly.clearArgv).toEqual({ model: true, thinking: false, mode: false });
 
     // Switching between two explicit values overrides the flag instead of clearing it.
     const toOther = planInPaneResetConfig(
@@ -302,12 +312,12 @@ describe("planInPaneResetConfig", () => {
       ["claude", "--model", "opus"],
     );
     expect(toOther.unchanged).toBe(false);
-    expect(toOther.clearArgv).toEqual({ model: false, thinking: false });
+    expect(toOther.clearArgv).toEqual({ model: false, thinking: false, mode: false });
 
     // Unspecified config clears nothing.
     expect(
       planInPaneResetConfig(claudeLaunchArgs, BASE_CONFIG, { terminalId: "hc:t1", model: "opus" }, ["claude"]).clearArgv,
-    ).toEqual({ model: false, thinking: false });
+    ).toEqual({ model: false, thinking: false, mode: false });
   });
 
   it("drops the cleared model/thinking flags per agent in stripSessionArgsFromArgv", () => {
@@ -375,5 +385,109 @@ describe("planInPaneResetConfig", () => {
     );
     expect(stayingDefaultOnly.unchanged).toBe(true);
     expect(stayingDefaultOnly.configureChanges).toBeNull();
+  });
+
+  it("isolates model/thinking from mode flags in planFields (including Codex boolean --approve-for-me) and requires restart on mode change", () => {
+    // Codex with boolean `--approve-for-me` + matching model/thinking stays Stage 1 unchanged even without origin fields.
+    const codexSame = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: "gpt-5.4", thinkingOption: "high", mode: "auto-review" },
+      { terminalId: "hc:c1" },
+      ["codex", "--no-daemon", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "--approve-for-me"],
+    );
+    expect(codexSame.unchanged).toBe(true);
+    expect(codexSame.canUseLiveConfigure).toBe(true);
+
+    // Changing permission mode must disable live configure and trigger Stage 2 restart.
+    const codexDowngrade = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: "gpt-5.4", mode: "read-only" },
+      { terminalId: "hc:c1", model: "gpt-5.4", mode: "full-access" },
+      ["codex", "--no-daemon", "--model", "gpt-5.4", "-a", "never", "-s", "danger-full-access"],
+    );
+    expect(codexDowngrade.unchanged).toBe(false);
+    expect(codexDowngrade.canUseLiveConfigure).toBe(false);
+
+    const claudeSame = planInPaneResetConfig(
+      claudeLaunchArgs,
+      { ...BASE_CONFIG, model: "sonnet", mode: "plan" },
+      { terminalId: "hc:t1" },
+      ["claude", "--model", "sonnet", "--permission-mode", "plan"],
+    );
+    expect(claudeSame.unchanged).toBe(true);
+
+    const claudeChanged = planInPaneResetConfig(
+      claudeLaunchArgs,
+      { ...BASE_CONFIG, model: "sonnet", mode: "default" },
+      { terminalId: "hc:t1", model: "sonnet", mode: "bypassPermissions" },
+      ["claude", "--model", "sonnet", "--permission-mode", "bypassPermissions"],
+    );
+    expect(claudeChanged.unchanged).toBe(false);
+    expect(claudeChanged.canUseLiveConfigure).toBe(false);
+  });
+
+  it("strips old Claude and Codex permission/bypass flags in stripSessionArgsFromArgv when mode is overridden, never leaking bypass", () => {
+    // Claude downgrade from bypass flags to default must strip all old bypass/permission-mode flags.
+    expect(
+      stripSessionArgsFromArgv(
+        "claude",
+        [
+          "claude",
+          "--dangerously-skip-permissions",
+          "--allow-dangerously-skip-permissions",
+          "--permission-mode",
+          "bypassPermissions",
+          "--permission-mode=auto",
+          "--verbose",
+        ],
+        ["--permission-mode", "default"],
+      ),
+    ).toEqual(["--verbose", "--permission-mode", "default"]);
+
+    // Codex downgrade from bypass/yolo/full-auto/config overrides to read-only must strip all old mode flags.
+    expect(
+      stripSessionArgsFromArgv(
+        "codex",
+        [
+          "codex",
+          "--no-daemon",
+          "--dangerously-bypass-approvals-and-sandbox",
+          "--yolo",
+          "--full-auto",
+          "--approve-for-me",
+          "-a",
+          "never",
+          "-s",
+          "danger-full-access",
+          "--ask-for-approval=never",
+          "--sandbox=danger-full-access",
+          "-c",
+          "approval_policy=never",
+          "-c",
+          "sandbox_mode=danger-full-access",
+          "--config=approvals_reviewer=user",
+          "--profile",
+          "work",
+        ],
+        ["-a", "on-request", "-s", "read-only"],
+      ),
+    ).toEqual(["--no-daemon", "--profile", "work", "-a", "on-request", "-s", "read-only"]);
+
+    // Codex switching to boolean `--approve-for-me` also strips prior `-a`/`-s`/bypass flags.
+    expect(
+      stripSessionArgsFromArgv(
+        "codex",
+        ["codex", "--no-daemon", "-a", "never", "-s", "danger-full-access"],
+        ["--approve-for-me"],
+      ),
+    ).toEqual(["--no-daemon", "--approve-for-me"]);
+
+    // Explicit `clear: { mode: true }` drops mode flags even with empty configArgs.
+    expect(
+      stripSessionArgsFromArgv("claude", ["claude", "--dangerously-skip-permissions", "--verbose"], [], { mode: true }),
+    ).toEqual(["--verbose"]);
+    expect(
+      stripSessionArgsFromArgv("codex", ["codex", "--no-daemon", "--approve-for-me", "--yolo"], [], { mode: true }),
+    ).toEqual(["--no-daemon"]);
   });
 });

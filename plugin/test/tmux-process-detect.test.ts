@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyTmuxScreenStatus,
   detectTmuxAgentKind,
   detectTmuxScreenStatus,
   stripAnsi,
   TmuxStateTracker,
 } from "../server/tmux/detect.js";
+import { locateApprovalDialog } from "../server/backend/approval-anchor.js";
 import {
   isTmuxId,
   parseTmuxPaneId,
@@ -159,6 +161,25 @@ describe("tmux process inspection & agent detection", () => {
     // …but a numbered list in the answer, or the empty input prompt, does not
     expect(detectTmuxScreenStatus("claude", "Plan:\n1. Fix tests\n2. Run lint\n❯ ")).toBe("idle");
     expect(detectTmuxScreenStatus("claude", "Done.\n> 1. is my favourite number")).toBe("idle");
+
+    // Claude bypassPermissions first-launch warning must classify as blocked (not working via esc_cancel_footer)
+    // while keeping locateApprovalDialog null so remote Allow stays refused (confirm in terminal only).
+    const bypassStartupWarning = [
+      "WARNING: Claude Code running in Bypass Permissions mode",
+      "",
+      "In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.",
+      "This mode should only be used in a sandboxed container/VM that has restricted internet access.",
+      "",
+      "❯ No, exit",
+      "  Yes, I accept",
+      "",
+      "enter to confirm · esc to cancel",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", bypassStartupWarning)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
+    expect(locateApprovalDialog(bypassStartupWarning.split("\n"))).toBeNull();
 
     const tracker = new TmuxStateTracker();
     const t1 = tracker.observe("tmux:%1", "claude", "⠋ Working...\nesc to cancel");

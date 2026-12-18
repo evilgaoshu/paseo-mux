@@ -115,7 +115,8 @@ describe("mux provider registration metadata", () => {
       const catalog = await readProviderCatalog({ ...adapter, readCatalog: undefined });
       expect(catalog).toEqual({
         models: [{ id: NATIVE_DEFAULT_MODEL, label: "Configured default", isDefault: true }],
-        modes: [],
+        modes: [...(adapter.permissionModes?.modes ?? [])],
+        ...(adapter.permissionModes?.defaultMode ? { defaultMode: adapter.permissionModes.defaultMode } : {}),
       });
     }
   });

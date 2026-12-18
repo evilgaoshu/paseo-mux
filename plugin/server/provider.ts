@@ -106,7 +106,10 @@ export function createMuxProvider(
   };
   const resolver = hooks.resolver ?? createResolver([adapter]);
   // The model list is install-wide, so it outlives connections.
-  const modelCache = new ModelCache({ canLaunch: Boolean(adapter.launch) });
+  const modelCache = new ModelCache({
+    canLaunch: Boolean(adapter.launch),
+    ...(adapter.permissionModes ? { permissionModes: adapter.permissionModes } : {}),
+  });
   const consumedOrigins = createConsumedOriginTracker();
   const installation = buildProviderInstallation(adapter, hooks);
   return {

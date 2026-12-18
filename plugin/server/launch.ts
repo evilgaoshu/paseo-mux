@@ -123,6 +123,12 @@ export async function launchAgent(
 ): Promise<LaunchResult> {
   const launch = adapter.launch;
   if (!launch) throw new LaunchError(`${adapter.label} agents can't be created from Paseo.`, "start_rejected");
+  let launchArgs: string[];
+  try {
+    launchArgs = launch.args(config);
+  } catch (error) {
+    throw new LaunchError(describe(error), "start_rejected");
+  }
   const kind = launch.kind;
   const now = deps.now ?? Date.now;
   const sleepFn = deps.sleep ?? defaultSleep;
@@ -379,7 +385,7 @@ export async function launchAgent(
             name,
             kind,
             pane_id: target.paneId,
-            args: launch.args(config),
+            args: launchArgs,
             timeout_ms: START_TIMEOUT_MS,
           }),
         );

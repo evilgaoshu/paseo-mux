@@ -23,6 +23,7 @@ const OriginOptionSchema = z.object({
   agentId: z.string().min(1),
   model: z.string().nullable().optional(),
   thinkingOption: z.string().nullable().optional(),
+  mode: z.string().nullable().optional(),
 });
 const MAX_CONSUMED_ORIGINS = 512;
 const FAST_CATALOG_READ_TIMEOUT_MS = 500;
@@ -33,6 +34,7 @@ export interface ParsedOrigin {
   readonly agentId: string;
   readonly model?: string;
   readonly thinkingOption?: string;
+  readonly mode?: string;
 }
 
 /** Parse and normalize a raw `muxOrigin` provider option using the adapter's model normalizer when present. */
@@ -51,6 +53,13 @@ export function parseOriginOption(
     typeof rawCandidate.thinkingOption === "string" && rawCandidate.thinkingOption.trim()
       ? rawCandidate.thinkingOption.trim()
       : undefined;
+  const rawMode =
+    typeof rawCandidate.mode === "string" && rawCandidate.mode.trim() ? rawCandidate.mode.trim() : undefined;
+  const mode =
+    rawMode &&
+    (!adapter.permissionModes || adapter.permissionModes.modes.some((candidate) => candidate.id === rawMode))
+      ? rawMode
+      : undefined;
   const normalized =
     typeof adapter.normalizeModelConfig === "function"
       ? adapter.normalizeModelConfig({ model: rawModel, thinkingOption: rawThinking }, catalogModels)
@@ -64,6 +73,7 @@ export function parseOriginOption(
     agentId: rawCandidate.agentId,
     ...(normalized.model ? { model: normalized.model } : {}),
     ...(normalized.thinkingOption ? { thinkingOption: normalized.thinkingOption } : {}),
+    ...(mode ? { mode } : {}),
   };
 }
 

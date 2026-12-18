@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
 import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../types.js";
+import { claudeModeLaunchArgs } from "./modes.js";
 import { claudeConfigDir } from "./paths.js";
 
 const MAX_SETTINGS_BYTES = 256 * 1024;
@@ -60,7 +61,7 @@ export function isSafeClaudeModelId(value: string): boolean {
 }
 
 /** Build `claude` launch CLI arguments from a Paseo session config. */
-export function claudeLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): string[] {
+export function claudeLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption" | "mode">): string[] {
   const args: string[] = [];
   const model = typeof config.model === "string" ? config.model.trim() : "";
   if (model && model !== NATIVE_DEFAULT_MODEL && isSafeClaudeModelId(model)) {
@@ -70,6 +71,7 @@ export function claudeLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "
   if (effort && CLAUDE_EFFORT_SET.has(effort)) {
     args.push("--effort", effort);
   }
+  args.push(...claudeModeLaunchArgs(config.mode));
   return args;
 }
 
@@ -234,6 +236,6 @@ export async function claudeCatalogCacheKey(options: {
   const envEffort = typeof env.CLAUDE_CODE_EFFORT_LEVEL === "string" ? env.CLAUDE_CODE_EFFORT_LEVEL.trim() : "";
   const settingsStat = await fileStatKey(join(configDir, "settings.json"));
   return createHash("sha256")
-    .update(JSON.stringify(["claude/1", configDir, envModel, envEffort, settingsStat]))
+    .update(JSON.stringify(["claude/2", configDir, envModel, envEffort, settingsStat]))
     .digest("hex");
 }

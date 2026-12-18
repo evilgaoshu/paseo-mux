@@ -250,6 +250,7 @@ export type MuxOriginOptionValue = {
   agentId: string;
   model?: string;
   thinkingOption?: string;
+  mode?: string;
 };
 
 export function originOptionValue(params: {
@@ -260,6 +261,7 @@ export function originOptionValue(params: {
   adapter: Pick<HarnessAdapter, "launch">;
   model?: string | null;
   thinkingOption?: string | null;
+  mode?: string | null;
 }): MuxOriginOptionValue | null {
   if (
     !params.paseoAgentId ||
@@ -274,12 +276,15 @@ export function originOptionValue(params: {
   const model = rawModel && rawModel !== NATIVE_DEFAULT_MODEL ? rawModel : undefined;
   const rawThinking = typeof params.thinkingOption === "string" ? params.thinkingOption.trim() : "";
   const thinkingOption = rawThinking || undefined;
+  const rawMode = typeof params.mode === "string" ? params.mode.trim() : "";
+  const mode = rawMode || undefined;
   return {
     terminalId: params.terminalId,
     ...(params.paneId ? { paneId: params.paneId } : {}),
     agentId: params.paseoAgentId,
     ...(model ? { model } : {}),
     ...(thinkingOption ? { thinkingOption } : {}),
+    ...(mode ? { mode } : {}),
   };
 }
 

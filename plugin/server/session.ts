@@ -630,6 +630,7 @@ export class MuxHarnessSession {
       adapter: this.adapter,
       model: effective.model,
       thinkingOption: effective.thinkingOption,
+      mode: effective.mode,
     });
   }
 

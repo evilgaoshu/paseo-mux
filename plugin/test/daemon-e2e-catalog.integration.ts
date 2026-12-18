@@ -404,6 +404,8 @@ describe.skipIf(!runnable)("paseo daemon cold-start model & thinking catalog E2E
       return found?.status === "ready" && (found.models?.length ?? 0) >= 2 ? found : undefined;
     });
     expect(entry.models?.map((m) => m.id)).toEqual(["gpt-5.4-codex", "gpt-5.3-codex"]);
+    expect(entry.modes?.map((m) => m.id)).toEqual(["read-only", "auto", "auto-review", "full-access"]);
+    expect(entry.defaultModeId).toBe("auto");
     expect(thinkingPairs(entry.models?.find((m) => m.id === "gpt-5.4-codex"))).toEqual([
       { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },
@@ -475,6 +477,14 @@ describe.skipIf(!runnable)("paseo daemon cold-start model & thinking catalog E2E
       "opus[1m]",
       "haiku",
     ]);
+    expect(entry.modes?.map((m) => m.id)).toEqual([
+      "plan",
+      "default",
+      "acceptEdits",
+      "auto",
+      "bypassPermissions",
+    ]);
+    expect(entry.defaultModeId).toBe("default");
     expect(thinkingPairs(entry.models?.find((m) => m.id === "claude-custom-e2e[1m]"))).toEqual([
       { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },
@@ -544,6 +554,8 @@ describe.skipIf(!runnable)("paseo daemon cold-start model & thinking catalog E2E
       "gemini-pro-orchestrator",
       "claude-opus-5-5",
     ]);
+    expect(entry.modes ?? []).toEqual([]);
+    expect(entry.defaultModeId ?? null).toBeNull();
     expect(thinkingPairs(entry.models?.find((m) => m.id === "claude-opus-5-5"))).toEqual([
       { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },

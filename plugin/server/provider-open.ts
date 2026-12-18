@@ -205,7 +205,7 @@ async function handleDraftControlsProbe(
         ...(probeModel !== undefined ? { model: probeModel } : {}),
         ...(probeThinkingOption !== undefined ? { thinkingOption: probeThinkingOption } : {}),
         models: [],
-        modes: [],
+        modes: [...(ctx.adapter.permissionModes?.modes ?? [])],
         thinkingOptions: [],
         ...(controls.length > 0 ? { controls } : {}),
         ...(Object.keys(clearOptions).length > 0 ? { providerOptions: clearOptions } : {}),

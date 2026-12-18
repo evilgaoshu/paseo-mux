@@ -1,4 +1,4 @@
-import type { ProviderSessionConfig, ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import type { ProviderMode, ProviderSessionConfig, ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import type { AgentPidSessionContext, AgentProcessProbe } from "../backend/agent-probes.js";
 import type { AgentSessionRef, AgentStatus, GuardedWriteMode, PaneProcessIdentityResult, PaneProcessInfo } from "../backend/protocol.js";
 import type {
@@ -511,6 +511,12 @@ export interface PromptDeliveryContext {
   request: BackendRequestFn;
 }
 
+/** Permission modes declared by a harness adapter for Paseo's provider catalog and launch UI. */
+export interface PermissionModesSpec {
+  readonly modes: readonly ProviderMode[];
+  readonly defaultMode?: string;
+}
+
 /** How to start a new agent of this harness; absent = the harness is import/bind only. */
 export interface LaunchSpec {
   /** The backend `agent.start` kind; distinct from the adapter id, which owns persistence. */
@@ -563,6 +569,8 @@ export interface HarnessAdapter {
   readonly muxIntegration: string | null;
   /** Launch description; absent = import/bind only. */
   readonly launch?: LaunchSpec;
+  /** Optional: permission modes exposed in the provider catalog and selectable on launch. */
+  readonly permissionModes?: PermissionModesSpec;
   /**
    * Optional: native TUI slash command (`/clear` or `/new`) that resets the conversation to a fresh
    * session inside the running process without restarting it. Used on Paseo `/clear` / `/new` when

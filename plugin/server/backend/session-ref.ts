@@ -213,7 +213,7 @@ export function stripSessionArgsFromArgv(
   agentKind: string,
   argv: readonly string[] | null | undefined,
   configArgs: readonly string[] = [],
-  clear: { readonly model?: boolean; readonly thinking?: boolean } = {},
+  clear: { readonly model?: boolean; readonly thinking?: boolean; readonly mode?: boolean } = {},
 ): string[] {
   const cleanConfig = configArgs.filter((arg) => !DISALLOWED_CONTROL_CHAR_RE.test(arg) && !/[\r\n\t]/.test(arg));
   if (!argv || argv.length < 2) return [...cleanConfig];
@@ -223,6 +223,23 @@ export function stripSessionArgsFromArgv(
   const overrideEffort = clear.thinking === true || cleanConfig.includes("--effort");
   const overrideCodexEffort =
     clear.thinking === true || cleanConfig.some((arg) => arg.startsWith("model_reasoning_effort="));
+  const overrideClaudeMode =
+    clear.mode === true ||
+    cleanConfig.includes("--permission-mode") ||
+    cleanConfig.some((arg) => arg.startsWith("--permission-mode=")) ||
+    cleanConfig.includes("--dangerously-skip-permissions");
+  const overrideCodexMode =
+    clear.mode === true ||
+    cleanConfig.includes("-a") ||
+    cleanConfig.includes("--ask-for-approval") ||
+    cleanConfig.some((arg) => arg.startsWith("--ask-for-approval=")) ||
+    cleanConfig.includes("-s") ||
+    cleanConfig.includes("--sandbox") ||
+    cleanConfig.some((arg) => arg.startsWith("--sandbox=")) ||
+    cleanConfig.includes("--approve-for-me") ||
+    cleanConfig.includes("--full-auto") ||
+    cleanConfig.includes("--dangerously-bypass-approvals-and-sandbox") ||
+    cleanConfig.includes("--yolo");
 
   const valueFlags = new Set<string>();
   const boolFlags = new Set<string>(["--continue"]);
@@ -235,6 +252,11 @@ export function stripSessionArgsFromArgv(
       boolFlags.add("-c");
       if (overrideModel) valueFlags.add("--model");
       if (overrideEffort) valueFlags.add("--effort");
+      if (overrideClaudeMode) {
+        valueFlags.add("--permission-mode");
+        boolFlags.add("--dangerously-skip-permissions");
+        boolFlags.add("--allow-dangerously-skip-permissions");
+      }
       break;
     case "codex":
       valueFlags.add("--resume");
@@ -242,6 +264,16 @@ export function stripSessionArgsFromArgv(
       if (overrideModel) {
         valueFlags.add("--model");
         valueFlags.add("-m");
+      }
+      if (overrideCodexMode) {
+        valueFlags.add("-a");
+        valueFlags.add("--ask-for-approval");
+        valueFlags.add("-s");
+        valueFlags.add("--sandbox");
+        boolFlags.add("--approve-for-me");
+        boolFlags.add("--full-auto");
+        boolFlags.add("--dangerously-bypass-approvals-and-sandbox");
+        boolFlags.add("--yolo");
       }
       break;
     case "pi":
@@ -298,6 +330,17 @@ export function stripSessionArgsFromArgv(
         continue;
       }
       if (token.startsWith("--config=model_reasoning_effort=")) continue;
+    }
+    if (agentKind === "codex" && overrideCodexMode) {
+      if (
+        (token === "-c" || token === "--config") &&
+        i + 1 < argv.length &&
+        /^(?:approval_policy|sandbox_mode|approvals_reviewer)=/.test(argv[i + 1]!)
+      ) {
+        i++;
+        continue;
+      }
+      if (/^--config=(?:approval_policy|sandbox_mode|approvals_reviewer)=/.test(token)) continue;
     }
 
     if (valueFlags.has(token)) {
