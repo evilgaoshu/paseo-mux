@@ -395,4 +395,55 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     expect(parseDialog(claudeSuperseded, "Claude Code", "claude").anchorReason).toBe("superseded");
     expect(claudeAdapter.detectTerminalPanelMarker!(claudeSuperseded)).toBe(true);
   });
+
+  it("excludes top-clipped tall Pi approval and trust dialogs whose question sits above the 4-line footer window while keeping /model panels with transcript prose above (derived from pi/trust-prompt.screen.txt; no pi/approval capture exists)", async () => {
+    // Note: no `pi/approval-*.screen.txt` capture exists in `test/fixtures/tui/pi/`; derive from
+    // the closest real Pi capture (`pi/trust-prompt.screen.txt`) by slicing off its top horizontal rule.
+    const piTrustLines = stripAnsi(await readFixtureScreen("pi/trust-prompt.screen.txt")).split(/\r?\n/);
+    expect(piTrustLines[0]).toMatch(/^[─━═]{8,}$/);
+    const topClippedLines = piTrustLines.slice(1);
+
+    // Case A: top-clipped Pi approval dialog whose wrapped question puts `?` on the next line so
+    // `parseDialog` returns `anchorReason: "none"` — isolating `options.exclude` (`PI_APPROVAL_EXCLUDE_RE`).
+    const topClippedWrappedApproval = topClippedLines
+      .join("\n")
+      .replace(
+        " Trust project folder?",
+        " Do you want to allow this extension to run\n the requested shell command?",
+      );
+    const wrappedParsed = parseDialog(topClippedWrappedApproval, "Pi", "pi");
+    expect(wrappedParsed.key).toBeNull();
+    expect(wrappedParsed.anchorReason).toBe("none");
+    expect(piAdapter.detectTerminalPanelMarker!(topClippedWrappedApproval)).toBe(false);
+
+    // Case B: top-clipped `pi/trust-prompt.screen.txt` with trailing status + `ctrl+o more` key hint below
+    // the bottom rule so `parseDialog` returns `anchorReason: "superseded"` — isolating `PI_TRUST_PROMPT_EXCLUDE_RE`.
+    const topClippedTrustSuperseded = [
+      ...topClippedLines,
+      "/tmp/pmx-workspace (master)",
+      "ctrl+o more",
+    ].join("\n");
+    const supersededParsed = parseDialog(topClippedTrustSuperseded, "Pi", "pi");
+    expect(supersededParsed.key).toBeNull();
+    expect(supersededParsed.anchorReason).toBe("superseded");
+    expect(piAdapter.detectTerminalPanelMarker!(topClippedTrustSuperseded)).toBe(false);
+
+    // Case C: borderless tall Pi approval dialog (both top and bottom rules scrolled off).
+    const borderlessWrappedApproval = topClippedLines
+      .slice(0, -1)
+      .join("\n")
+      .replace(
+        " Trust project folder?",
+        " Do you want to allow this extension to run\n the requested shell command?",
+      );
+    expect(parseDialog(borderlessWrappedApproval, "Pi", "pi").anchorReason).toBe("none");
+    expect(piAdapter.detectTerminalPanelMarker!(borderlessWrappedApproval)).toBe(false);
+
+    // Non-regression: transcript prose above a real Pi `/model` panel (with its intact top horizontal rule)
+    // must still be detected as an open panel.
+    const piModelPanel = await readFixtureScreen("pi/slash-model-1.5s.screen.txt");
+    expect(piAdapter.detectTerminalPanelMarker!(`User: Do you want to allow this?\n${piModelPanel}`)).toBe(true);
+    expect(piAdapter.detectTerminalPanelMarker!(`Do you want to allow this?\n${piModelPanel}`)).toBe(true);
+    expect(piAdapter.detectTerminalPanelMarker!(`Trust project folder?\n${piModelPanel}`)).toBe(true);
+  });
 });

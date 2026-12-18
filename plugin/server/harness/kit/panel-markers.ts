@@ -23,7 +23,11 @@ const FLOATING_BOX_BODY_RE = /^\s*│.*│\s*$/;
 const PROMPT_GLYPH_LINE_RE = /^\s*(?:│\s*)?[❯›>](?:\s|$)/;
 
 export interface PanelMarkerDetectorOptions {
-  /** If any line in the selected panel/bottom region matches an exclusion predicate, return `false`. */
+  /**
+   * If any line in the active panel/dialog exclusion region matches an exclusion predicate, return `false`.
+   * Stops at an intact top horizontal rule so historical transcript above a real panel does not suppress it,
+   * while failing closed across the visible dialog body when no top border is visible.
+   */
   readonly exclude?: readonly ((line: string) => boolean)[];
   /** Optional screen-level exclusion predicate evaluated only after a line marker matches (e.g. active approval dialog). */
   readonly excludeScreen?: (plainScreen: string) => boolean;
@@ -80,6 +84,22 @@ function collectFloatingBoxEndingAt(lines: readonly string[], bottomIdx: number)
   return collected.reverse();
 }
 
+function findBottomHorizontalRules(lines: readonly string[]): { lastRuleIdx: number; prevRuleIdx: number } {
+  let lastRuleIdx = -1;
+  let prevRuleIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (HORIZONTAL_RULE_RE.test(lines[i]!)) {
+      if (lastRuleIdx === -1) {
+        lastRuleIdx = i;
+      } else {
+        prevRuleIdx = i;
+        break;
+      }
+    }
+  }
+  return { lastRuleIdx, prevRuleIdx };
+}
+
 /**
  * Restrict panel-marker matching to the composer / bottom-panel region so transcript prose above
  * the composer quoting phrases like `esc to close` cannot trigger false panel refusals.
@@ -95,19 +115,7 @@ export function selectPanelMarkerLines(
   const excludeInterior = options.excludeComposerInterior === true;
   const allowFloatingAbove = options.allowFloatingBoxAboveComposer === true;
   const footerLines = options.footerLines ?? DEFAULT_FOOTER_LINES;
-
-  let lastRuleIdx = -1;
-  let prevRuleIdx = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (HORIZONTAL_RULE_RE.test(lines[i]!)) {
-      if (lastRuleIdx === -1) {
-        lastRuleIdx = i;
-      } else {
-        prevRuleIdx = i;
-        break;
-      }
-    }
-  }
+  const { lastRuleIdx, prevRuleIdx } = findBottomHorizontalRules(lines);
 
   if (lastRuleIdx !== -1) {
     const linesBelowLastRule = lines.length - 1 - lastRuleIdx;
@@ -162,7 +170,40 @@ export function selectPanelMarkerLines(
 }
 
 /**
- * Build a pure screen-text panel marker detector from line-level matchers and optional viewport-level exclusions.
+ * Select the visible viewport lines scanned by `options.exclude`.
+ *
+ * When an intact bottom horizontal-rule pair bounds the active panel (`prevRuleIdx`..`lastRuleIdx`),
+ * stop at `prevRuleIdx` (plus any attached floating box) so historical transcript prose strictly above
+ * the panel's top border cannot suppress a real panel. When no top rule bounds the panel (a tall
+ * dialog whose top border scrolled off-screen, or an unframed screen), or when content extends below a
+ * single top rule, fail closed by keeping the whole visible dialog body rather than slicing to the
+ * narrow matcher footer window.
+ */
+export function selectPanelExclusionLines(
+  lines: readonly string[],
+  options: Pick<PanelMarkerDetectorOptions, "allowFloatingBoxAboveComposer"> = {},
+): readonly string[] {
+  if (lines.length === 0) return [];
+  const allowFloatingAbove = options.allowFloatingBoxAboveComposer === true;
+  const { lastRuleIdx, prevRuleIdx } = findBottomHorizontalRules(lines);
+
+  if (lastRuleIdx !== -1) {
+    const linesBelowLastRule = lines.length - 1 - lastRuleIdx;
+    if (linesBelowLastRule <= MAX_LINES_BELOW_BOTTOM_RULE) {
+      if (prevRuleIdx !== -1) {
+        const floatingAbove = allowFloatingAbove ? collectFloatingBoxEndingAt(lines, prevRuleIdx - 1) : [];
+        return [...floatingAbove, ...lines.slice(prevRuleIdx)];
+      }
+      return lines;
+    }
+    return lines.slice(lastRuleIdx);
+  }
+
+  return lines;
+}
+
+/**
+ * Build a pure screen-text panel marker detector from line-level matchers and optional panel/screen exclusions.
  */
 export function createPanelMarkerDetector(
   matchers: readonly ((line: string) => boolean)[],
@@ -176,11 +217,14 @@ export function createPanelMarkerDetector(
     const lines = visiblePanelLines(plain, maxLines);
     if (lines.length === 0) return false;
     const region = selectPanelMarkerLines(lines, options);
-    if (exclusions.length > 0 && region.some((line) => exclusions.some((exclude) => exclude(line)))) {
-      return false;
-    }
     if (!region.some((line) => matchers.some((match) => match(line)))) {
       return false;
+    }
+    if (exclusions.length > 0) {
+      const exclusionRegion = selectPanelExclusionLines(lines, options);
+      if (exclusionRegion.some((line) => exclusions.some((exclude) => exclude(line)))) {
+        return false;
+      }
     }
     if (excludeScreen?.(plain)) {
       return false;
