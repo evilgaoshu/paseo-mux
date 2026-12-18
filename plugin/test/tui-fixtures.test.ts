@@ -661,13 +661,14 @@ describe("real captured TUI screen fixtures", () => {
           readOnly: true,
         },
         {
-          // Switching the session to auto mode is never a one-time yes.
+          // Switching the session to auto mode is never a one-time yes, and never a remembered rule either.
           index: 3,
           scope: "persistent",
           label: "Yes, and switch to auto mode · auto mode handles these prompts for you",
           keySequence: ["3"],
           highlighted: false,
           readOnly: true,
+          modeChange: true,
         },
         { index: 4, scope: "deny", label: "No", keySequence: ["4"], highlighted: false, readOnly: false },
       ]);
@@ -722,6 +723,8 @@ describe("real captured TUI screen fixtures", () => {
           keySequence: ["2"],
           highlighted: false,
           readOnly: true,
+          // Accept-edits mode, not a remembered rule for this file: stays read-only on every card.
+          modeChange: true,
         },
         { index: 3, scope: "deny", label: "No", keySequence: ["3"], highlighted: false, readOnly: false },
       ]);

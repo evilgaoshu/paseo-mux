@@ -389,6 +389,8 @@ export const claudeAdapter: ClaudeAdapter = {
     label: "Claude Code",
     harness: "claude",
     hookDetailSource: claudeHookApprovalDetailSource,
+    // Cards bind session/persistent actions 1:1 (`approvals-actions.ts`), so explicit targets may use them.
+    allowNonOnceOptionTargets: true,
   }),
   createHookApprovalRuntime: (deps) => createClaudeHookApprovalRuntime(deps),
   isOccupant: isClaudeProcess,

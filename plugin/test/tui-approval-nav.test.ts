@@ -3,6 +3,7 @@ import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/gu
 import type { AgentInfo, AgentStatus, PaneProcessIdentityResult } from "../server/backend/protocol.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
 import { computeOptionsKey, parseDialog } from "../server/harness/tui-approval-dialog.js";
+import { explicitOptionRefusal, matchTargetOption } from "../server/harness/tui-approval-nav.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type {
   ApprovalContext,
@@ -237,7 +238,7 @@ function makeNavHarness(initialScreen: string, opts: NavHarnessOptions = {}) {
 
 describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
   describe("multi-step guarded navigation across real fixtures", () => {
-    it("navigates Claude Bash approval to BOTH distinct persistent options (#2 and #3) via single-step guarded arrows, never digits or combined keys", async () => {
+    it("navigates Claude Bash approval to the per-path option (#2) via single-step guarded arrows, refuses the auto-mode switch (#3) with zero keys", async () => {
       // Target persistent option #2 (1 step down)
       const opt2: ApprovalOptionTarget = { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" };
       let cursor2: 1 | 2 | 3 | 4 = 1;
@@ -259,25 +260,20 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       });
       expect(h2.sentKeys).toEqual([["down"], ["enter"]]);
 
-      // Target persistent option #3 (2 single-step downs: 1 -> 2 -> 3 -> enter)
+      // A forced (stale or crafted) target on option #3, the auto-mode switch, is refused before any key is sent.
       const opt3: ApprovalOptionTarget = { index: 3, label: BASH_OPT_3_LABEL, scope: "persistent" };
-      let cursor3: 1 | 2 | 3 | 4 = 1;
       const h3 = makeNavHarness(CLAUDE_APPROVAL_BASH, {
         onKeys: (keys, state) => {
-          if (keys[0] === "down") {
-            cursor3 = Math.min(4, cursor3 + 1) as 1 | 2 | 3 | 4;
-            state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, cursor3);
-          }
+          if (keys[0] === "down") state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 2);
         },
       });
       const [card3] = await h3.snap();
+      const opt3Descriptor = card3?.kind === "tool" ? card3.options?.find((o) => o.index === 3) : undefined;
+      expect(opt3Descriptor).toMatchObject({ label: BASH_OPT_3_LABEL, modeChange: true, readOnly: true });
       const res3 = await h3.resolve(card3!.id, { type: "allow", option: opt3 });
-      expect(res3).toMatchObject({
-        type: "resolved",
-        outcome: { outcome: "approved", optionLabel: BASH_OPT_3_LABEL, optionScope: "persistent" },
-      });
-      // Strictly one arrow per guarded write, never ["down", "down"] and never ["3"].
-      expect(h3.sentKeys).toEqual([["down"], ["down"], ["enter"]]);
+      expect(res3).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(res3.type === "rejected" ? res3.message : "").toContain("changes how the agent asks for approval");
+      expect(h3.sentKeys).toEqual([]);
 
       // Upward navigation: starting on option #3 back up to option #1 ("Yes", once)
       const opt1: ApprovalOptionTarget = { index: 1, label: BASH_OPT_1_LABEL, scope: "once" };
@@ -299,15 +295,11 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       expect(hUp.sentKeys).toEqual([["up"], ["up"], ["enter"]]);
     });
 
-    it("navigates real Claude Write (session option with delayed redraw), Codex command (persistent), Pi trust (session), and Agy trust (upward)", async () => {
-      // 1. Claude Write -> session option #2 with delayed redraw (settles on 2nd read)
-      let writePostNavReads = 0;
+    it("navigates real Codex command (persistent, delayed redraw) and Agy trust (upward); refuses Claude Write accept-edits and Pi non-workspace trust grants with zero keys", async () => {
+      // 1. Claude Write -> option #2 switches to accept-edits mode: refused with zero keys even when explicitly targeted.
       const hWrite = makeNavHarness(CLAUDE_APPROVAL_WRITE, {
-        onRead: (_n, state) => {
-          if (hWrite.sentKeys.length === 1) {
-            writePostNavReads += 1;
-            if (writePostNavReads >= 2) state.screen = moveClaudeWriteCursor(CLAUDE_APPROVAL_WRITE, 2);
-          }
+        onKeys: (keys, state) => {
+          if (keys[0] === "down") state.screen = moveClaudeWriteCursor(CLAUDE_APPROVAL_WRITE, 2);
         },
       });
       const [writeCard] = await hWrite.snap();
@@ -316,18 +308,20 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
           type: "allow",
           option: { index: 2, label: WRITE_OPT_2_LABEL, scope: "session" },
         }),
-      ).toMatchObject({
-        type: "resolved",
-        outcome: { outcome: "approved", optionLabel: WRITE_OPT_2_LABEL, optionScope: "session" },
-      });
-      expect(hWrite.sentKeys).toEqual([["down"], ["enter"]]);
+      ).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(hWrite.sentKeys).toEqual([]);
 
-      // 2. Codex command approval -> persistent option #2 via verified Down + Enter (never "2" or "p")
+      // 2. Codex command approval -> persistent option #2 via verified Down + Enter (never "2" or "p"), with a delayed
+      // redraw that settles on the 2nd read after the arrow.
+      let codexPostNavReads = 0;
       const hCodex = makeNavHarness(CODEX_APPROVAL_COMMAND, {
         label: "Codex",
         harness: "codex",
-        onKeys: (keys, state) => {
-          if (keys[0] === "down") state.screen = moveCodexCommandCursor(CODEX_APPROVAL_COMMAND, 2);
+        onRead: (_n, state) => {
+          if (hCodex.sentKeys.length === 1) {
+            codexPostNavReads += 1;
+            if (codexPostNavReads >= 2) state.screen = moveCodexCommandCursor(CODEX_APPROVAL_COMMAND, 2);
+          }
         },
       });
       const [codexCard] = await hCodex.snap();
@@ -342,7 +336,8 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       });
       expect(hCodex.sentKeys).toEqual([["down"], ["enter"]]);
 
-      // 3. Pi trust prompt -> multi-step nav to option #3 "Trust (this session only)" (session)
+      // 3. Pi trust prompt -> option #3 "Trust (this session only)" is a trust grant other than the plain workspace
+      // trust answer: refused with zero keys.
       const piOrder = ["Trust", "Trust parent folder (/tmp)", "Trust (this session only)", "Do not trust", "Do not trust (this session only)"];
       let piIdx = 0;
       const hPi = makeNavHarness(PI_TRUST_PROMPT, {
@@ -361,11 +356,8 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
           type: "allow",
           option: { index: 3, label: "Trust (this session only)", scope: "session" },
         }),
-      ).toMatchObject({
-        type: "resolved",
-        outcome: { outcome: "approved", optionLabel: "Trust (this session only)", optionScope: "session" },
-      });
-      expect(hPi.sentKeys).toEqual([["down"], ["down"], ["enter"]]);
+      ).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(hPi.sentKeys).toEqual([]);
 
       // 4. Agy trust prompt starting on No, exit -> upward nav to workspaceTrust option
       const agyOnNo = AGY_TRUST_NAV_DENY_SEQ.steps[1]!.screen;
@@ -412,6 +404,45 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
         type: "resolved",
       });
       expect(h.sentKeys).toEqual([["enter"]]);
+    });
+
+    it("navigates multi-step to a non-once target across the read-only mode-change option (#4 -> #3 -> #2), one guarded arrow per write", async () => {
+      let cursor: 1 | 2 | 3 | 4 = 4;
+      const h = makeNavHarness(moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 4), {
+        onKeys: (keys, state) => {
+          if (keys[0] === "up") {
+            cursor = Math.max(1, cursor - 1) as 1 | 2 | 3 | 4;
+            state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, cursor);
+          }
+        },
+      });
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, { type: "allow", option: { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" } })).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: BASH_OPT_2_LABEL, optionScope: "persistent" },
+      });
+      expect(h.sentKeys).toEqual([["up"], ["up"], ["enter"]]);
+    });
+
+    it("refuses mode-changing targets at both layers: explicitOptionRefusal (label, even without a flag) and matchTargetOption (live option)", () => {
+      // Layer 1: the pre-navigation check judges the target by its label, so a stale or crafted target cannot slip through.
+      for (const label of [BASH_OPT_3_LABEL, WRITE_OPT_2_LABEL, "Yes, allow all commands for this session", "Always allow"]) {
+        expect(explicitOptionRefusal({ index: 3, label, scope: "persistent" }, "once", true), label).toMatchObject({ reason: "mode_change_option" });
+        expect(explicitOptionRefusal({ index: 3, label, scope: "session" }, "once", true), label).toMatchObject({ reason: "mode_change_option" });
+      }
+      expect(explicitOptionRefusal({ index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" }, "once", true)).toBeNull();
+      expect(explicitOptionRefusal({ index: 2, label: CODEX_OPT_2_LABEL, scope: "persistent" }, "once", true)).toBeNull();
+
+      // Layer 2: matching against the live dialog refuses the live mode-changing option before any key.
+      const live = parseDialog(CLAUDE_APPROVAL_BASH, "Claude Code", "claude");
+      const match = (target: ApprovalOptionTarget) =>
+        matchTargetOption({ live, activeKey: live.key, activeOptionsKey: live.optionsKey ?? null, target });
+      expect(match({ index: 3, label: BASH_OPT_3_LABEL, scope: "persistent" })).toMatchObject({
+        ok: false,
+        code: "unsafe_selection",
+        reason: "mode_change_option",
+      });
+      expect(match({ index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" })).toMatchObject({ ok: true, targetIndex: 1 });
     });
 
     it("never auto-selects session or persistent options when decision.option is omitted", async () => {
@@ -635,7 +666,7 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       expect(
         await hUnknown.resolve(cUnknown!.id, {
           type: "allow",
-          option: { index: 2, label: "Yes, allow something else", scope: "persistent" },
+          option: { index: 2, label: "Yes, and always allow access to /tmp/elsewhere from this project", scope: "persistent" },
         }),
       ).toMatchObject({ type: "rejected", code: "dialog_changed" });
       expect(hUnknown.sentKeys).toEqual([]);
@@ -675,7 +706,6 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
 
   describe("post-first-write uncertain latch (zero further keys, never rejected)", () => {
     const opt2: ApprovalOptionTarget = { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" };
-    const opt3: ApprovalOptionTarget = { index: 3, label: BASH_OPT_3_LABEL, scope: "persistent" };
 
     it("returns uncertain with zero further keys when cursor jumps to wrong option after step 1", async () => {
       const h = makeNavHarness(CLAUDE_APPROVAL_BASH, {
@@ -685,8 +715,36 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
         },
       });
       const [card] = await h.snap();
-      expect(await h.resolve(card!.id, { type: "allow", option: opt3 })).toMatchObject({ type: "uncertain" });
+      expect(await h.resolve(card!.id, { type: "allow", option: opt2 })).toMatchObject({ type: "uncertain" });
       expect(h.sentKeys).toEqual([["down"]]);
+    });
+
+    it("returns uncertain with zero further keys when the cursor skips an option between two arrows, or the PID changes between them", async () => {
+      const opt2: ApprovalOptionTarget = { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" };
+      // 1. Starting on #4, the first `up` lands on #2 instead of #3: never send the second arrow.
+      let jumped = false;
+      const hJump = makeNavHarness(moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 4), {
+        onKeys: (keys, state) => {
+          if (keys[0] !== "up") return;
+          state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, jumped ? 1 : 2);
+          jumped = true;
+        },
+      });
+      const [cJump] = await hJump.snap();
+      expect(await hJump.resolve(cJump!.id, { type: "allow", option: opt2 })).toMatchObject({ type: "uncertain" });
+      expect(hJump.sentKeys).toEqual([["up"]]);
+
+      // 2. The first `up` moves correctly to #3, then the foreground PID changes before the second arrow.
+      const hPid = makeNavHarness(moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 4), {
+        onKeys: (keys, state) => {
+          if (keys[0] !== "up") return;
+          state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 3);
+          state.pid = 7777;
+        },
+      });
+      const [cPid] = await hPid.snap();
+      expect(await hPid.resolve(cPid!.id, { type: "allow", option: opt2 })).toMatchObject({ type: "uncertain" });
+      expect(hPid.sentKeys).toEqual([["up"]]);
     });
 
     it("returns uncertain with zero further keys on settle timeout after nav key sent", async () => {
@@ -719,7 +777,7 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
     });
 
     it("returns uncertain with zero further keys when PID or processInstanceId changes after step 1", async () => {
-      // 1. PID changes after step 1 before step 2
+      // 1. PID changes after step 1 before the final Enter
       const hPid = makeNavHarness(CLAUDE_APPROVAL_BASH, {
         onKeys: (keys, state) => {
           if (keys[0] === "down") {
@@ -729,7 +787,7 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
         },
       });
       const [cPid] = await hPid.snap();
-      expect(await hPid.resolve(cPid!.id, { type: "allow", option: opt3 })).toMatchObject({ type: "uncertain" });
+      expect(await hPid.resolve(cPid!.id, { type: "allow", option: opt2 })).toMatchObject({ type: "uncertain" });
       expect(hPid.sentKeys).toEqual([["down"]]);
 
       // 2. processInstanceId changes (same PID reused!) after step 1 before final Enter

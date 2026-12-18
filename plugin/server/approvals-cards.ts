@@ -5,6 +5,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type {
   ApprovalAllowScope,
+  ApprovalOptionTarget,
   Decision,
   DecisionRecord,
   DecisionSource,
@@ -19,8 +20,17 @@ import type {
   DecisionConfirmation,
   DecisionRowData,
 } from "../shared/decision.js";
+import {
+  EMPTY_APPROVAL_ACTION_MAP,
+  MAX_APPROVAL_DESCRIPTION_CHARS,
+  PERSISTENT_OPTION_WARNING,
+  SESSION_OPTION_NOTE,
+  buildToolActionsAndMap,
+  collectActionableNonOnceOptions,
+  type ApprovalActionPlan,
+} from "./approvals-actions.js";
 
-const MAX_DESCRIPTION_CHARS = 2048;
+const MAX_DESCRIPTION_CHARS = MAX_APPROVAL_DESCRIPTION_CHARS;
 /** Per-option label cap in the card's option list; the full dialog (with the command) is in the preview above it. */
 const MAX_OPTION_LABEL_CHARS = 80;
 /** Cap for the whole option list, so it can never crowd the dialog preview (≤ 1200 chars) out of the description. */
@@ -36,6 +46,8 @@ export interface DecisionCardView {
   request: ProviderPermissionRequest;
   /** Question cards: the unique Paseo header of each question, same order as `native.questions`. */
   headers: string[];
+  /** Tool cards: immutable 1:1 map from secondary option action IDs to their bound TUI option targets. */
+  actionMap?: ReadonlyMap<string, ApprovalOptionTarget>;
 }
 
 /** Unique, non-empty Paseo header per question; Paseo keys answers by header. */
@@ -69,12 +81,17 @@ export function parseAnswer(raw: string, labels: readonly string[], multi: boole
   return { selected, custom: leftover.length ? leftover.join(", ") : undefined };
 }
 
-function optionScopeBadge(opt: ApprovalOptionDescriptor): string {
+function optionScopeBadge(
+  opt: ApprovalOptionDescriptor,
+  actionableNonOnceIndices?: ReadonlySet<number>,
+): string {
   if (opt.workspaceTrust) return "Trust folder · persistent";
+  if (opt.modeChange) return "Mode change · terminal only";
+  const isActionable = Boolean(actionableNonOnceIndices?.has(opt.index));
   switch (opt.scope) {
     case "once": return "Allow once";
-    case "session": return "Session · terminal only";
-    case "persistent": return "Persistent · terminal only";
+    case "session": return isActionable ? "Session" : "Session · terminal only";
+    case "persistent": return isActionable ? "Persistent · saved" : "Persistent · terminal only";
     case "deny": return "Deny";
     case null: return "Read-only · terminal only";
   }
@@ -95,12 +112,20 @@ function truncateMiddle(text: string, maxChars: number): string {
   return `${text.slice(0, head)}\n…\n${text.slice(text.length - (keep - head))}`;
 }
 
-/** Formats the complete desktop TUI option list and scope labels as read-only context for mobile approval cards. */
+/**
+ * Formats the desktop TUI option list and scope labels for approval cards.
+ * When `actionableNonOnceIndices` is non-empty, renders FULL (untruncated) labels for every actionable allow option
+ * without the 640-char read-only cap; the caller enforces the 2048-char total description budget and fails closed
+ * (suppressing all non-once actions) if the full text does not fit.
+ */
 export function formatApprovalOptions(
   options: readonly ApprovalOptionDescriptor[],
   allowScope?: ApprovalAllowScope,
+  formatOpts?: { readonly actionableNonOnceIndices?: ReadonlySet<number> },
 ): string {
   if (options.length === 0) return "";
+  const actionableNonOnceIndices = formatOpts?.actionableNonOnceIndices;
+  const hasActionableNonOnce = Boolean(actionableNonOnceIndices && actionableNonOnceIndices.size > 0);
   const highlighted = options.filter((opt) => opt.highlighted);
   const workspaceTrustOptions = options.filter((opt) => opt.workspaceTrust === true && opt.scope === "persistent" && !opt.readOnly);
   const confirmable =
@@ -108,14 +133,25 @@ export function formatApprovalOptions(
     (highlighted[0].scope === "once" ||
       highlighted[0].workspaceTrust === true ||
       (highlighted[0].scope === "deny" && workspaceTrustOptions.length === 1));
-  const header = "Options on terminal (read-only):";
+  const header = hasActionableNonOnce ? "Options on terminal:" : "Options on terminal (read-only):";
   const hint =
     allowScope === "none" || confirmable
       ? ""
       : allowScope === "trust"
         ? 'Select other options in the terminal; "Trust folder" only confirms a workspace-trust option.'
-        : 'Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.';
+        : hasActionableNonOnce
+          ? 'Mobile "Allow once" only confirms a highlighted "Allow once" option; use an option button below or change the selection in the terminal.'
+          : 'Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.';
   const lines = [header];
+  if (hasActionableNonOnce) {
+    for (const opt of options) {
+      const keepFullLabel = opt.scope === "once" || actionableNonOnceIndices!.has(opt.index);
+      const labelText = keepFullLabel ? opt.label : truncateText(opt.label, MAX_OPTION_LABEL_CHARS);
+      lines.push(`${opt.highlighted ? "▸" : " "} ${opt.index}. ${labelText} [${optionScopeBadge(opt, actionableNonOnceIndices)}]`);
+    }
+    if (hint) lines.push(hint);
+    return lines.join("\n");
+  }
   let used = header.length + (hint ? hint.length + 1 : 0);
   for (let i = 0; i < options.length; i++) {
     const opt = options[i];
@@ -189,18 +225,37 @@ function transportDescriptionPreface(
   return "";
 }
 
-function toolActions(allowScope: ApprovalAllowScope | undefined): NonNullable<ProviderPermissionRequest["actions"]> {
-  const deny = { id: "deny", label: "Deny", behavior: "deny" as const, variant: "danger" as const };
-  switch (allowScope) {
-    case "once":
-      return [{ id: "allow", label: "Allow once", behavior: "allow", variant: "primary" }, deny];
-    case "trust":
-      return [{ id: "allow", label: "Trust folder", behavior: "allow", variant: "primary" }, deny];
-    case "none":
-      return [deny];
-    default:
-      return [{ id: "allow", label: "Allow", behavior: "allow", variant: "primary" }, deny];
-  }
+/**
+ * Attempts to build the complete, untruncated description for a multi-option card.
+ * Returns `null` if ANY part of the request (args, command/reason, warning preface, or full actionable option text)
+ * would be truncated or exceed `MAX_DESCRIPTION_CHARS`, causing the caller to suppress ALL non-once actions.
+ */
+function buildFullMultiOptionDescription(
+  entry: PendingApproval,
+  allowScope: ApprovalAllowScope | undefined,
+  actionPlan: ApprovalActionPlan,
+): string | null {
+  if (!entry.options?.length || actionPlan.actionableNonOnceIndices.size === 0) return null;
+  const argsAlreadyTruncated = isPlainObject(entry.args) && entry.args.truncated === true;
+  if (argsAlreadyTruncated) return null;
+  const rawArgs = serializeArgs(entry.args);
+  const scopePreface = actionPlan.hasActionablePersistent
+    ? PERSISTENT_OPTION_WARNING
+    : actionPlan.hasActionableSession
+      ? SESSION_OPTION_NOTE
+      : "";
+  const channelPreface = transportDescriptionPreface(entry, allowScope);
+  const preface = scopePreface && channelPreface ? `${scopePreface}\n${channelPreface}` : scopePreface || channelPreface;
+  const optionsBlock = formatApprovalOptions(entry.options, allowScope, {
+    actionableNonOnceIndices: actionPlan.actionableNonOnceIndices,
+  });
+  const parts: string[] = [];
+  if (preface) parts.push(preface);
+  if (entry.reason) parts.push(entry.reason);
+  parts.push(optionsBlock);
+  if (rawArgs) parts.push(rawArgs);
+  const full = parts.join(DESCRIPTION_SEPARATOR);
+  return full.length <= MAX_DESCRIPTION_CHARS ? full : null;
 }
 
 /**
@@ -266,9 +321,29 @@ function buildToolDescription(entry: PendingApproval, options: { canAttachTermin
   return parts.join(DESCRIPTION_SEPARATOR);
 }
 
-function buildToolRequest(entry: PendingApproval, options: { canAttachTerminal: boolean }): ProviderPermissionRequest {
+function buildToolRequest(
+  entry: PendingApproval,
+  options: { canAttachTerminal: boolean },
+): { request: ProviderPermissionRequest; actionMap: ReadonlyMap<string, ApprovalOptionTarget> } {
   const allowScope = effectiveApprovalAllowScope(entry);
-  const description = buildToolDescription(entry, options);
+  const candidateNonOnce = collectActionableNonOnceOptions(entry, allowScope);
+  let actionPlan: ApprovalActionPlan;
+  let description: string;
+  if (candidateNonOnce.length > 0) {
+    const candidatePlan = buildToolActionsAndMap(entry, allowScope, candidateNonOnce);
+    const fullDescription = buildFullMultiOptionDescription(entry, allowScope, candidatePlan);
+    if (fullDescription !== null) {
+      actionPlan = candidatePlan;
+      description = fullDescription;
+    } else {
+      // Fail closed: description budget would truncate an actionable option, command, or args — suppress ALL non-once actions.
+      actionPlan = buildToolActionsAndMap(entry, allowScope, []);
+      description = buildToolDescription(entry, options);
+    }
+  } else {
+    actionPlan = buildToolActionsAndMap(entry, allowScope, []);
+    description = buildToolDescription(entry, options);
+  }
   const input = isPlainObject(entry.args) && entry.args.truncated !== true ? (entry.args as ProviderPermissionRequest["input"]) : undefined;
   const detail: ProviderToolCallDetail | undefined =
     entry.detail ??
@@ -281,39 +356,46 @@ function buildToolRequest(entry: PendingApproval, options: { canAttachTerminal: 
       label: opt.label,
       scope: opt.scope,
       highlighted: opt.highlighted,
-      readOnly: opt.readOnly,
+      readOnly: actionPlan.actionableNonOnceIndices.has(opt.index) ? false : opt.readOnly,
       ...(opt.workspaceTrust ? { workspaceTrust: true } : {}),
+      ...(opt.modeChange ? { modeChange: true } : {}),
     }))
     : undefined;
   return {
-    id: entry.id, name: entry.toolName, kind: "tool", title: entry.title || `Allow tool: ${entry.toolName}`,
-    ...(description ? { description } : {}),
-    ...(input ? { input } : {}),
-    ...(detail ? { detail } : {}),
-    actions: toolActions(allowScope),
-    metadata: {
-      mux: {
-        kind: "tool",
-        ...(entry.transport ? { transport: entry.transport } : {}),
-        ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}),
-        ...(allowScope ? { allowScope } : {}),
-        ...(formattedOptions ? { options: formattedOptions } : {}),
-        ...(entry.truncated
-          ? {
-              truncated: true,
-              ...(entry.truncationReason ? { truncationReason: entry.truncationReason } : {}),
-            }
-          : {}),
+    request: {
+      id: entry.id, name: entry.toolName, kind: "tool", title: entry.title || `Allow tool: ${entry.toolName}`,
+      ...(description ? { description } : {}),
+      ...(input ? { input } : {}),
+      ...(detail ? { detail } : {}),
+      actions: actionPlan.actions,
+      metadata: {
+        mux: {
+          kind: "tool",
+          ...(entry.transport ? { transport: entry.transport } : {}),
+          ...(entry.approvalMode ? { approvalMode: entry.approvalMode } : {}),
+          ...(allowScope ? { allowScope } : {}),
+          ...(formattedOptions ? { options: formattedOptions } : {}),
+          ...(entry.truncated
+            ? {
+                truncated: true,
+                ...(entry.truncationReason ? { truncationReason: entry.truncationReason } : {}),
+              }
+            : {}),
+        },
       },
     },
+    actionMap: actionPlan.actionMap,
   };
 }
 
 export function buildPermissionRequest(
   entry: PendingDecision,
   options: { canAttachTerminal: boolean },
-): { request: ProviderPermissionRequest; headers: string[] } {
-  if (entry.kind === "tool") return { request: buildToolRequest(entry, options), headers: [] };
+): { request: ProviderPermissionRequest; headers: string[]; actionMap: ReadonlyMap<string, ApprovalOptionTarget> } {
+  if (entry.kind === "tool") {
+    const { request, actionMap } = buildToolRequest(entry, options);
+    return { request, headers: [], actionMap };
+  }
   const headers = uniqueHeaders(entry.questions);
   const request: ProviderPermissionRequest = {
     id: entry.id, name: entry.toolName, kind: "question",
@@ -325,7 +407,7 @@ export function buildPermissionRequest(
     })) },
     metadata: { mux: { kind: "question", questionIds: entry.questions.map((item) => item.id), headers } },
   };
-  return { request, headers };
+  return { request, headers, actionMap: EMPTY_APPROVAL_ACTION_MAP };
 }
 
 export function buildDecisionRow(
@@ -393,9 +475,29 @@ export function buildPermissionResponse(card: DecisionCardView, record: Decision
 export function parsePermissionDecision(card: DecisionCardView, response: ProviderPermissionResponse): Decision | { invalid: string } {
   const native = card.native;
   if (native.kind === "tool") {
-    if (response.behavior === "allow") return { type: "allow" };
-    const feedback = typeof response.message === "string" ? response.message.trim() : "";
-    return feedback ? { type: "deny", feedback } : { type: "deny" };
+    const selectedActionId = response.selectedActionId;
+    if (response.behavior === "deny") {
+      if (selectedActionId !== undefined && selectedActionId !== "deny") {
+        return { invalid: "The selected permission action does not match this card." };
+      }
+      const feedback = typeof response.message === "string" ? response.message.trim() : "";
+      return feedback ? { type: "deny", feedback } : { type: "deny" };
+    }
+    const allowScope = effectiveApprovalAllowScope(native);
+    const hasPrimaryAllow = card.request.actions
+      ? card.request.actions.some((action) => action.id === "allow" && action.behavior === "allow")
+      : allowScope !== "none";
+    if (selectedActionId === undefined || selectedActionId === "allow") {
+      if (!hasPrimaryAllow) {
+        return { invalid: "This approval request cannot be allowed from Paseo." };
+      }
+      return { type: "allow" };
+    }
+    const boundOption = card.actionMap?.get(selectedActionId);
+    if (!boundOption) {
+      return { invalid: "The selected permission action is not valid for this card." };
+    }
+    return { type: "allow", actionId: selectedActionId, option: boundOption };
   }
   if (response.behavior === "deny") return { type: "chat" };
   const raw = response.updatedInput?.answers;

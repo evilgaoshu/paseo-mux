@@ -954,11 +954,27 @@ it("emits a clean Antigravity TUI approval card with shell detail, no history/fo
   expect(card.detail).toEqual({ type: "shell", command: "gh auth switch --user evilgaoshu" });
   expect(card.actions).toEqual([
     { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+    // Narrow command-prefix rules: each button carries the CLI's own option text.
+    {
+      id: expect.stringMatching(/^allow-opt:2:session:[0-9a-f]{8}$/),
+      label: "Yes, and always allow in this conversation for commands that start with 'gh'",
+      behavior: "allow",
+      variant: "secondary",
+    },
+    {
+      id: expect.stringMatching(/^allow-opt:3:persistent:[0-9a-f]{8}$/),
+      label: "Yes, and always allow for commands that start with 'gh' (Persist to settings.json)",
+      behavior: "allow",
+      variant: "secondary",
+    },
     { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
   ]);
+  expect(card.description).toContain("Persistent options save permission beyond this session.");
   expect(card.description).toContain("Reason: The command mutates persistent host configuration");
-  expect(card.description).toContain("Options on terminal (read-only):");
+  expect(card.description).toContain("Options on terminal:");
   expect(card.description).toContain("▸ 1. Yes, run command [Allow once]");
+  expect(card.description).toContain("  2. Yes, and always allow in this conversation for commands that start with 'gh' [Session]");
+  expect(card.description).toContain("  3. Yes, and always allow for commands that start with 'gh' (Persist to settings.json) [Persistent · saved]");
   expect(card.description).not.toContain("Thought for 1m 10s");
   expect(card.description).not.toContain("Ran 11 commands");
   expect(card.description).not.toContain("↑/↓ Navigate");
@@ -1617,7 +1633,7 @@ it("emits scope-matched cards across real claude, codex, and agy TUI fixtures (o
     label: string;
     screen: string;
     expectedScope: "once" | "trust" | "none";
-    expectedActions: Array<{ id: string; label: string; behavior: "allow" | "deny"; variant: "primary" | "danger" }>;
+    expectedActions: Array<{ id: unknown; label: string; behavior: "allow" | "deny"; variant: "primary" | "secondary" | "danger" }>;
     unrecognized?: boolean;
   }> = [
     {
@@ -1628,6 +1644,13 @@ it("emits scope-matched cards across real claude, codex, and agy TUI fixtures (o
       expectedScope: "once",
       expectedActions: [
         { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+        // The per-path rule (#2) is a button with its CLI text; the auto-mode switch (#3) stays read-only.
+        {
+          id: expect.stringMatching(/^allow-opt:2:persistent:[0-9a-f]{8}$/),
+          label: "Yes, and always allow access to /tmp/pmx-workspace from this project",
+          behavior: "allow",
+          variant: "secondary",
+        },
         { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
       ],
     },
@@ -1639,6 +1662,12 @@ it("emits scope-matched cards across real claude, codex, and agy TUI fixtures (o
       expectedScope: "once",
       expectedActions: [
         { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+        {
+          id: expect.stringMatching(/^allow-opt:2:persistent:[0-9a-f]{8}$/),
+          label: "Yes, and don't ask again for commands that start with `touch PASEO_TUI_FIXTURE.txt` (p)",
+          behavior: "allow",
+          variant: "secondary",
+        },
         { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
       ],
     },
@@ -1739,9 +1768,15 @@ it("keeps Allow once button and existing hint when cursor is temporarily on a no
   const card1 = permissions(rigCursor.events)[0]!;
   expect(card1.actions).toEqual([
     { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+    {
+      id: expect.stringMatching(/^allow-opt:2:persistent:[0-9a-f]{8}$/),
+      label: "Yes, and always allow access to /tmp/pmx-workspace from this project",
+      behavior: "allow",
+      variant: "secondary",
+    },
     { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
   ]);
-  expect(card1.description).toContain('Select non-once options in the terminal; mobile Allow only confirms a highlighted "Allow once" option.');
+  expect(card1.description).toContain('Mobile "Allow once" only confirms a highlighted "Allow once" option; use an option button below or change the selection in the terminal.');
 
   // Clicking Allow while cursor is still on persistent refuses with approval-not-sent, ZERO keys, and re-emits card1.
   await rigCursor.session.approvals.respond(card1.id, { behavior: "allow", selectedActionId: "allow" });
@@ -1798,6 +1833,7 @@ it("keeps Allow once button and existing hint when cursor is temporarily on a no
   expect(upgraded.id).not.toBe(denyOnly.id);
   expect(upgraded.actions).toEqual([
     { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+    // "allow all edits during this session" is accept-edits mode: read-only, no button.
     { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
   ]);
   const withdrawnOld = rows(rigUpgrade.events).find((row) => row.id === denyOnly.id);

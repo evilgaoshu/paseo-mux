@@ -9,6 +9,7 @@ import {
   isDialogBoundary,
   isDialogOptionsNavigable,
   isFooterOrStatusLine,
+  isModeChangingOptionLabel,
   isOptionLabelTruncated,
   parseAgyApprovalOptions,
   parseClaudeApprovalOptions,
@@ -83,6 +84,7 @@ describe("parseClaudeApprovalOptions", () => {
         keySequence: ["2"],
         highlighted: false,
         readOnly: true,
+        modeChange: true,
       },
       {
         index: 3,
@@ -91,6 +93,7 @@ describe("parseClaudeApprovalOptions", () => {
         keySequence: ["3"],
         highlighted: false,
         readOnly: true,
+        modeChange: true,
       },
       {
         index: 4,
@@ -182,6 +185,7 @@ describe("parseCodexApprovalOptions", () => {
         keySequence: ["2"],
         highlighted: false,
         readOnly: true,
+        modeChange: true,
       },
       {
         index: 3,
@@ -269,6 +273,7 @@ describe("parseAgyApprovalOptions", () => {
         keySequence: ["up", "enter"],
         highlighted: false,
         readOnly: true,
+        modeChange: true,
       },
       {
         index: 2,
@@ -277,6 +282,7 @@ describe("parseAgyApprovalOptions", () => {
         keySequence: ["enter"],
         highlighted: true,
         readOnly: true,
+        modeChange: true,
       },
       {
         index: 3,
@@ -285,6 +291,7 @@ describe("parseAgyApprovalOptions", () => {
         keySequence: ["down", "enter"],
         highlighted: false,
         readOnly: true,
+        modeChange: true,
       },
       {
         index: 4,
@@ -330,7 +337,7 @@ describe("parseAgyApprovalOptions", () => {
     const noCursor = parseAgyApprovalOptions(["  Yes, I trust this folder", "  No, exit"]);
     expect(noCursor.highlightedOption).toBeNull();
     expect(noCursor.options).toEqual([
-      { index: 1, scope: "persistent", label: "Yes, I trust this folder", keySequence: null, highlighted: false, readOnly: true },
+      { index: 1, scope: "persistent", label: "Yes, I trust this folder", keySequence: null, highlighted: false, readOnly: true, modeChange: true },
       { index: 2, scope: "deny", label: "No, exit", keySequence: ["esc"], highlighted: false, readOnly: false },
     ]);
 
@@ -363,8 +370,8 @@ describe("parsePiApprovalOptions", () => {
     expect(numbered.harness).toBe("pi");
     expect(numbered.options).toEqual([
       { index: 1, scope: "once", label: "Allow once", keySequence: ["enter"], highlighted: true, readOnly: false },
-      { index: 2, scope: "session", label: "Allow for session", keySequence: ["2"], highlighted: false, readOnly: true },
-      { index: 3, scope: "persistent", label: "Always allow", keySequence: ["3"], highlighted: false, readOnly: true },
+      { index: 2, scope: "session", label: "Allow for session", keySequence: ["2"], highlighted: false, readOnly: true, modeChange: true },
+      { index: 3, scope: "persistent", label: "Always allow", keySequence: ["3"], highlighted: false, readOnly: true, modeChange: true },
       { index: 4, scope: null, label: "Open custom prompt", keySequence: null, highlighted: false, readOnly: true },
       { index: 5, scope: "deny", label: "Abort", keySequence: ["esc"], highlighted: false, readOnly: false },
     ]);
@@ -1002,5 +1009,70 @@ describe("option integrity, truncation, and navigability guards (#440)", () => {
     );
     expect(withFooter.bottomCutOff).toBeUndefined();
     expect(isDialogOptionsNavigable(withFooter)).toEqual({ navigable: true });
+  });
+});
+
+describe("mode-changing options (agent-neutral, fail closed)", () => {
+  it("keeps narrow remember-this-command/path rules actionable and flags everything else as a mode change", () => {
+    const narrow = [
+      "Yes, and always allow access to /tmp/pmx-workspace from this project",
+      "Yes, and don't ask again for commands that start with `touch PASEO_TUI_FIXTURE.txt` (p)",
+      "Yes, and always allow in this conversation for commands that start with 'gh'",
+      "Yes, and always allow similar commands in this project",
+      "Yes, allow this command for this session",
+      "Yes, and don't ask again for `cargo test`",
+      "Yes, and always allow editing files in ~/work",
+    ];
+    for (const label of narrow) expect(isModeChangingOptionLabel(label), label).toBe(false);
+
+    const modeChanging = [
+      // Mode switches.
+      "Yes, and switch to auto mode · auto mode handles these prompts for you",
+      "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+      "Yes, switch into plan mode",
+      "Yes, auto-accept edits",
+      "Yes, automatically approve tool calls",
+      "Yes, bypass permissions for /tmp/pmx-workspace",
+      "Yes, and don't ask again for `ls` without asking",
+      // Untargeted "all" / "every" / "any" grants, even when a path is named.
+      "Yes, allow all edits during this session",
+      "Yes, allow every command in /tmp/pmx-workspace",
+      "Yes, allow any tool for this session",
+      // Wildcards are not a specific command or path, even inside backticks or after "commands that start with".
+      "Yes, and always allow `*`",
+      "Yes, and always allow `Bash(*)`",
+      "Yes, and don't ask again for commands matching `.*`",
+      "Yes, and don't ask again for commands that start with `*`",
+      "Yes, and always allow access to /tmp/*",
+      // A backtick literal with no word character names nothing.
+      "Yes, and always allow `--`",
+      // Trust grants other than the plain workspace-trust answer.
+      "Trust parent folder (/tmp)",
+      "Trust (this session only)",
+      // Fail closed: nothing names a specific command or path.
+      "Always allow",
+      "Yes, allow for this session",
+      "Yes, and don't ask again for this project",
+      "Yes, and don't ask again for git commands",
+    ];
+    for (const label of modeChanging) expect(isModeChangingOptionLabel(label), label).toBe(true);
+  });
+
+  it("flags parsed session/persistent mode changes as read-only and never treats mode wording as a one-time yes", () => {
+    const parsed = parseClaudeApprovalOptions([
+      "❯ 1. Yes",
+      "  2. Yes, enter plan mode",
+      "  3. Yes, and always allow access to /tmp/pmx-workspace from this project",
+      "  4. Yes, allow all edits during this session",
+      "  5. No",
+    ]);
+    expect(parsed.options.map((o) => [o.index, o.scope, o.readOnly, o.modeChange === true])).toEqual([
+      [1, "once", false, false],
+      // "mode" wording widens a yes beyond once, so mobile Allow never confirms it.
+      [2, "persistent", true, true],
+      [3, "persistent", true, false],
+      [4, "session", true, true],
+      [5, "deny", false, false],
+    ]);
   });
 });

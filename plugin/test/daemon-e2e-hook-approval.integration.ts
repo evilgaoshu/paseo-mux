@@ -179,6 +179,7 @@ interface FakeClaudeEvent {
   timedOut?: boolean;
   ignoredLate?: boolean;
   answer?: string;
+  selectedOptionIndex?: number;
   hookStillRunning?: boolean;
   whileWorking?: boolean;
   dialogOpen?: boolean;
@@ -1203,6 +1204,71 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       );
       expect(screenDecisionRow.data.transport).toBe("screen");
       expect(screenDecisionRow.data.source).toBe("paseo");
+
+      await waitForTurnCompleted(promptText, beforeTurnCount, 20_000);
+    }, 60_000);
+
+    it("4b. Case C2 (Multi-option screen card): the per-command rule button (#2, CLI text) navigates via guarded arrow + Enter and records Persistent row; the auto-mode switch (#3) gets no button", async () => {
+      await ensureViewingLease();
+      const command = "echo multi-option-persistent-case-c2";
+      // Excluded MCP tool immediately falls back from sync hook to the live terminal dialog (screen transport).
+      const promptText = `APPROVE_HOOK:mcp__demo__run:${command}`;
+      const beforeEvents = await readEvents(ctx.eventLogPath);
+      const beforeTurnCount = beforeEvents.filter((e) => e.event === "turn_completed" && e.text === promptText).length;
+
+      await ctx.client.sendMessage(agentId, promptText, { messageId: nextMessageId("case-c2") });
+
+      const screenCard = await waitFor(
+        "Case C2 multi-option screen permission card",
+        async () => {
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractPendingPermissions(snap).find(
+            (p) => p.id.startsWith("tui-approval:") && p.metadata?.mux?.transport === "screen",
+          );
+        },
+        15_000,
+      );
+      expect(screenCard.metadata?.mux?.transport).toBe("screen");
+      expect(screenCard.metadata?.mux?.allowScope).toBe("once");
+      expect(screenCard.description).toContain("Persistent options save permission beyond this session.");
+      const ruleLabel = "Yes, and always allow similar commands in this project";
+      const autoModeLabel = "Yes, and switch to auto mode · auto mode handles these prompts for you";
+      expect(screenCard.actions?.map((a) => a.label)).toEqual(["Allow once", ruleLabel, "Deny"]);
+      // The auto-mode switch stays read-only: listed on the card, no button and no action id for option #3.
+      expect(screenCard.description).toContain(`3. ${autoModeLabel} [Mode change · terminal only]`);
+      expect(screenCard.actions?.some((a) => a.id?.startsWith("allow-opt:3:") || a.label?.includes("auto mode"))).toBe(false);
+
+      const persistentAction = screenCard.actions?.find((a) => a.label === ruleLabel);
+      expect(persistentAction?.id).toMatch(/^allow-opt:2:persistent:[0-9a-f]{8}$/);
+
+      await ctx.client.respondToPermission(agentId, screenCard.id, {
+        behavior: "allow",
+        selectedActionId: persistentAction!.id,
+      });
+
+      const answered = await waitFor(
+        "Case C2 terminal_dialog_answered on option #2",
+        async () => {
+          const events = await readEvents(ctx.eventLogPath);
+          return events.find((e) => e.event === "terminal_dialog_answered" && e.command === command);
+        },
+        15_000,
+      );
+      expect(answered.answer).toBe("allow");
+      expect(answered.selectedOptionIndex).toBe(2);
+
+      const decisionRow = await waitFor(
+        "Case C2 persistent approved DecisionRow",
+        async () => {
+          const tl = await ctx.client.fetchAgentTimeline(agentId);
+          return extractDecisionRows(tl).find((r) => r.id === screenCard.id && r.data.outcome === "approved");
+        },
+        10_000,
+      );
+      expect(decisionRow.data.transport).toBe("screen");
+      expect(decisionRow.data.source).toBe("paseo");
+      expect(decisionRow.data.optionScope).toBe("persistent");
+      expect(decisionRow.data.optionLabel).toBe(ruleLabel);
 
       await waitForTurnCompleted(promptText, beforeTurnCount, 20_000);
     }, 60_000);

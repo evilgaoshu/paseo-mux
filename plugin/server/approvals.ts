@@ -4,7 +4,7 @@ import type {
   ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import type {
-  ApprovalContext, ApprovalTransport, ConfigTarget, DecisionOutcome, DecisionRecord,
+  ApprovalContext, ApprovalOptionTarget, ApprovalTransport, ConfigTarget, DecisionOutcome, DecisionRecord,
   HarnessAdapter, HookInterruptResult, PendingDecision, ResolveResult,
 } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -52,6 +52,8 @@ interface Card {
   request: ProviderPermissionRequest;
   /** Question cards: the unique Paseo header of each question, same order as `native.questions`. */
   headers: string[];
+  /** Tool cards: immutable 1:1 map from secondary option action IDs to their bound TUI option targets. */
+  actionMap: ReadonlyMap<string, ApprovalOptionTarget>;
   state: CardState;
   /** Paseo currently shows the card (it deletes the card the moment the user clicks). */
   visible: boolean;
@@ -444,8 +446,8 @@ export class ApprovalController {
   // ---- cards ---------------------------------------------------------------------------------------------------
 
   private show(entry: PendingDecision): void {
-    const { request, headers } = buildPermissionRequest(entry, { canAttachTerminal: this.canAttachTerminal() });
-    const card: Card = { id: entry.id, native: entry, request, headers, state: "open", visible: true, hold: 0, resolvedEmitted: false };
+    const { request, headers, actionMap } = buildPermissionRequest(entry, { canAttachTerminal: this.canAttachTerminal() });
+    const card: Card = { id: entry.id, native: entry, request, headers, actionMap, state: "open", visible: true, hold: 0, resolvedEmitted: false };
     this.cards.set(entry.id, card);
     this.session.emit({ type: "session.permission", sessionId: this.sessionId, request });
     this.notifyChange();
@@ -648,13 +650,12 @@ export class ApprovalController {
   async respond(permissionId: string, response: ProviderPermissionResponse): Promise<void> {
     const card = this.cards.get(permissionId);
     if (card?.state !== "open") { this.emitResolved(permissionId, card); return; }
-    const decision = parsePermissionDecision(card, response);
-    if ("invalid" in decision) {
-      this.notice("approval-answer-invalid", "warning", "That answer could not be used", `${decision.invalid} The question is shown again.`);
-      this.reemit(card);
-      return;
-    }
-    if (card.native.kind === "tool" && effectiveApprovalAllowScope(card.native) === "none" && decision.type === "allow") {
+    if (
+      card.native.kind === "tool" &&
+      effectiveApprovalAllowScope(card.native) === "none" &&
+      response.behavior === "allow" &&
+      (response.selectedActionId === undefined || response.selectedActionId === "allow")
+    ) {
       const channel = card.native.transport ?? "screen";
       approvalsLog.warn("decision_refused", {
         paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
@@ -674,6 +675,26 @@ export class ApprovalController {
         : `This prompt cannot be allowed from Paseo. Answer in the terminal${attachHint} or tap Deny.`;
       this.reemit(card);
       this.notice("approval-not-sent", "warning", "Your decision was not sent", description);
+      return;
+    }
+    const decision = parsePermissionDecision(card, response);
+    if ("invalid" in decision) {
+      if (card.native.kind === "tool") {
+        const channel = card.native.transport ?? "screen";
+        approvalsLog.warn("decision_refused", {
+          paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
+          adapter: this.adapter.id,
+          channel,
+          requestId: permissionId,
+          action: response.behavior,
+          code: "invalid_decision",
+        });
+        if (channel === "screen") observability.recordApprovalScreenRefusal("invalid_decision");
+        this.notice("approval-not-sent", "warning", "Your decision was not sent", decision.invalid);
+      } else {
+        this.notice("approval-answer-invalid", "warning", "That answer could not be used", `${decision.invalid} The question is shown again.`);
+      }
+      this.reemit(card);
       return;
     }
     const target = this.target();
@@ -720,8 +741,8 @@ export class ApprovalController {
       this.settleCard(card, "resolved");
       this.record(card, buildDecisionRow(card, this.adapter.label, result.outcome.outcome, result.outcome.source, {
         answer: result.outcome.answer,
-        optionLabel: result.outcome.optionLabel,
-        optionScope: result.outcome.optionScope,
+        optionLabel: result.outcome.optionLabel ?? (decision.type === "allow" ? decision.option?.label : undefined),
+        optionScope: result.outcome.optionScope ?? (decision.type === "allow" ? decision.option?.scope : undefined),
         transport: result.outcome.transport,
         confirmation: result.outcome.confirmation,
         note: result.outcome.note,

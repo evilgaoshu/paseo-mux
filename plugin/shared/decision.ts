@@ -33,6 +33,11 @@ export interface ApprovalOptionDescriptor {
    * mobile Allow may still confirm, because an agent launched from Paseo can be stuck on it at startup.
    */
   workspaceTrust?: boolean;
+  /**
+   * A session/persistent grant that switches the agent's mode or stops it prompting (auto mode, accept edits, bypass,
+   * "all"/"every" grants) instead of remembering one narrow command/path rule. Always read-only on cards.
+   */
+  modeChange?: boolean;
   /** True when the parsed option label shows evidence of TUI truncation/cut-off (must never be confirmed). */
   truncated?: boolean;
 }

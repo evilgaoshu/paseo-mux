@@ -156,6 +156,30 @@ const GRANT_QUALIFIER_RE =
   /\b(?:always|don'?t ask|do not ask|never ask|remember|permanent(?:ly)?|auto[- ]?(?:approve|accept|run|mode)|switch(?:es|ing)? (?:to|into)|accept edits|bypass|without (?:asking|approval|prompting|confirmation)|all|every|from now on|(?:in|for|from|to|within) this (?:project|folder|directory|workspace|repo(?:sitory)?))\b/i;
 /** Trusting something (a folder, a server, a tool) is saved for good. */
 const TRUST_WORD_RE = /\btrust(?:ed|ing|s)?\b/i;
+/**
+ * Wording that switches the agent's mode or stops it prompting rather than remembering one rule: "switch to auto mode",
+ * "accept edits", "auto-approve", "bypass", "without asking", or a grant over all/every/any action.
+ */
+const MODE_CHANGE_RE =
+  /\b(?:modes?|switch(?:es|ing)? (?:to|into)|accept[- ]?edits|auto\w*|bypass\w*|yolo|dangerous\w*|skip\w* (?:\w+ )?(?:permissions?|approvals?|prompts?)|without (?:asking|approval|prompting|confirmation|permission)|all|every(?:thing)?|any(?:thing)?)\b/i;
+/**
+ * What a narrow remember-this-rule option names: a backtick-quoted literal, a filesystem path, or the command(s) of
+ * this request ("this command", "similar commands", "commands that start with …").
+ */
+const NARROW_RULE_TARGET_RE =
+  /`[^`]*\w[^`]*`|(?:^|[\s("'])(?:~|\.{1,2})?\/[\w.@%+-]+|\b(?:this|these|that|similar) commands?\b|\bcommands? (?:that )?start(?:s|ing)? with\b/i;
+
+/**
+ * True when a non-once, non-workspace-trust grant switches mode or disables prompting instead of remembering one narrow
+ * rule for a specific command or path. Fails closed: wording that names no specific command or path, or that contains
+ * a wildcard (`*`, `Bash(*)`, `.*`), counts as a mode change. Such options stay read-only on every card; the user can
+ * still pick them in the terminal.
+ */
+export function isModeChangingOptionLabel(label: string): boolean {
+  const text = label.trim();
+  if (MODE_CHANGE_RE.test(text) || TRUST_WORD_RE.test(text) || text.includes("*")) return true;
+  return !NARROW_RULE_TARGET_RE.test(text);
+}
 
 /**
  * Question of a workspace-trust dialog (Claude Code, Codex, Antigravity): "Do you trust the files in this folder?",
@@ -173,7 +197,7 @@ const WORKSPACE_TRUST_OPTION_RE =
  * automatic, folder-wide or a trust grant. Shared with the Allow pre-write check in `tui-approvals.ts`.
  */
 export function grantsBeyondOnce(label: string): boolean {
-  return SESSION_QUALIFIER_RE.test(label) || GRANT_QUALIFIER_RE.test(label) || TRUST_WORD_RE.test(label);
+  return SESSION_QUALIFIER_RE.test(label) || GRANT_QUALIFIER_RE.test(label) || TRUST_WORD_RE.test(label) || MODE_CHANGE_RE.test(label);
 }
 
 /**
@@ -212,6 +236,8 @@ interface ScannedRegion {
 interface Classified {
   scope: ApprovalOptionScope | null;
   workspaceTrust: boolean;
+  /** Session/persistent grant that switches mode or disables prompting (see `isModeChangingOptionLabel`). */
+  modeChange?: boolean;
 }
 
 type Classifier = (label: string) => Classified;
@@ -236,12 +262,12 @@ function classifyOption(label: string, vocab: OptionVocabulary, trustDialog: "wo
   if (trustDialog === "workspace" && !SESSION_QUALIFIER_RE.test(text) && WORKSPACE_TRUST_OPTION_RE.test(text)) {
     return { scope: "persistent", workspaceTrust: true };
   }
-  if (vocab.persistentStart.test(text)) return { scope: "persistent", workspaceTrust: false };
+  const grant = (scope: "session" | "persistent"): Classified =>
+    isModeChangingOptionLabel(text) ? { scope, workspaceTrust: false, modeChange: true } : { scope, workspaceTrust: false };
+  if (vocab.persistentStart.test(text)) return grant("persistent");
   if (!vocab.affirmative.test(text)) return UNRECOGNIZED;
-  if (SESSION_QUALIFIER_RE.test(text)) return { scope: "session", workspaceTrust: false };
-  if (trustDialog !== null || GRANT_QUALIFIER_RE.test(text) || TRUST_WORD_RE.test(text)) {
-    return { scope: "persistent", workspaceTrust: false };
-  }
+  if (SESSION_QUALIFIER_RE.test(text)) return grant("session");
+  if (trustDialog !== null || grantsBeyondOnce(text)) return grant("persistent");
   return { scope: "once", workspaceTrust: false };
 }
 
@@ -420,7 +446,7 @@ function buildDescriptors(
   }
 
   return raw.map((item, i) => {
-    const { scope, workspaceTrust } = classified[i]!;
+    const { scope, workspaceTrust, modeChange } = classified[i]!;
     const highlighted = i === highlightedIdx;
     const truncated = isOptionLabelTruncated(item.label);
     let keySequence: readonly string[] | null;
@@ -445,6 +471,7 @@ function buildDescriptors(
       highlighted,
       readOnly: isReadOnly(classified[i]!),
       ...(workspaceTrust ? { workspaceTrust: true } : {}),
+      ...(modeChange ? { modeChange: true } : {}),
       ...(truncated ? { truncated: true } : {}),
     };
   });

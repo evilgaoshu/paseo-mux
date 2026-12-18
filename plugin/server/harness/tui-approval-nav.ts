@@ -1,7 +1,7 @@
 import { remoteHostOf } from "../../shared/remote.js";
 import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, type GuardedSendKeysResult, type PaneProcessInfo } from "../backend/protocol.js";
 import { extractErrorCode } from "../log.js";
-import { isDialogOptionsNavigable, isOptionLabelTruncated, type ApprovalHarnessId } from "./approval-options.js";
+import { isDialogOptionsNavigable, isModeChangingOptionLabel, isOptionLabelTruncated, type ApprovalHarnessId } from "./approval-options.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "./process-identity.js";
 import { isConfirmableOnceOption, isWorkspaceTrustOption, parseDialog, type ParsedDialog } from "./tui-approval-dialog.js";
 import type {
@@ -40,7 +40,8 @@ export type GuardedKeyWriteAttempt =
  * Refusal for an explicit Allow target that does not agree with the card's advertised scope, or `null` when it may be
  * navigated to. A card always takes its own answer (a trust card its workspace-trust option, a one-time card its
  * one-time yes); any other non-trust option only when `allowNonOnce` (cards that bind those actions 1:1). A
- * workspace-trust option is never accepted on a card that is not a trust card.
+ * workspace-trust option is never accepted on a card that is not a trust card, and an option that changes the agent's
+ * mode or stops it prompting is never accepted at all (judged from its label, so a stale or crafted target is refused).
  */
 export function explicitOptionRefusal(
   option: ApprovalOptionTarget,
@@ -51,10 +52,18 @@ export function explicitOptionRefusal(
   if (option.workspaceTrust === true) {
     return cardScope === "trust" ? null : { reason: "option_outside_card_scope", message: "That option was not offered on this card; decide in the terminal." };
   }
+  if (option.scope !== "once" && isModeChangingOptionLabel(option.label)) return modeChangeRefusal(option.label);
   if ((cardScope === "once" && option.scope === "once") || allowNonOnce) return null;
   return {
     reason: "grants_beyond_once",
     message: `"${option.label.slice(0, 80)}" (${option.scope}) is not a one-time allow; decide in the terminal.`,
+  };
+}
+
+function modeChangeRefusal(label: string): { readonly reason: string; readonly message: string } {
+  return {
+    reason: "mode_change_option",
+    message: `"${label.slice(0, 80)}" changes how the agent asks for approval; choose it in the terminal.`,
   };
 }
 
@@ -185,6 +194,10 @@ export function matchTargetOption(params: {
   }
   if (target.scope === "once" && !isConfirmableOnceOption(matched)) return fail("unsafe_selection", "not_once_option", `The option "${matched.label.slice(0, 80)}" is not a safe one-time allow; decide in the terminal.`);
   if (target.workspaceTrust && !isWorkspaceTrustOption(matched)) return fail("unsafe_selection", "not_trust_option", `The option "${matched.label.slice(0, 80)}" is not a workspace-trust option; decide in the terminal.`);
+  if (!matched.workspaceTrust && matched.scope !== "once" && (matched.modeChange === true || isModeChangingOptionLabel(matched.label))) {
+    const refusal = modeChangeRefusal(matched.label);
+    return fail("unsafe_selection", refusal.reason, refusal.message);
+  }
 
   const currentIndex = live.options.indexOf(live.highlightedOption);
   const targetIndex = live.options.indexOf(matched);
