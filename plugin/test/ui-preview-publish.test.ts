@@ -16,6 +16,7 @@ import {
   isSafePngFilename,
   isSameRepoPullRequest,
   isUiPath,
+  listOpenPullRequestNumbers,
   publishToPreviewBranch,
   renderPreviewSection,
   resolveTargetPullRequest,
@@ -130,6 +131,22 @@ function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function gitBare(bareRepo: string, args: string[]): string {
+  return execFileSync("git", ["--git-dir", bareRepo, ...args], { encoding: "utf8" }).trim();
+}
+
+function branchCommitCount(bareRepo: string): number {
+  return Number(gitBare(bareRepo, ["rev-list", "--count", "refs/heads/ui-previews"]));
+}
+
+function branchTip(bareRepo: string): string {
+  return gitBare(bareRepo, ["rev-parse", "refs/heads/ui-previews"]);
+}
+
+function branchFiles(bareRepo: string): string[] {
+  return gitBare(bareRepo, ["ls-tree", "-r", "--name-only", "refs/heads/ui-previews"]).split("\n").sort();
 }
 
 afterEach(() => {
@@ -527,7 +544,6 @@ describe("sticky comment marker upsert and markdown/HTML escaping", () => {
       repository: "evilgaoshu/paseo-mux",
       prNumber: 215,
       headSha: "abcdef1234567890abcdef1234567890abcdef12",
-      previewCommitSha: "9999888877776666555544443333222211110000",
       previewBranch: "ui-previews",
       runId: 123456789,
       runUrl: "https://github.com/evilgaoshu/paseo-mux/actions/runs/123456789",
@@ -545,8 +561,10 @@ describe("sticky comment marker upsert and markdown/HTML escaping", () => {
     expect(section).toContain("#### Desktop");
     expect(section).toContain("#### Mobile");
     expect(section).toContain("1 desktop, 2 mobile");
-    expect(section).toContain("https://raw.githubusercontent.com/evilgaoshu/paseo-mux/9999888877776666555544443333222211110000/pr-215/abcdef123456/03-overview-1280.png");
-    expect(section).toContain("https://raw.githubusercontent.com/evilgaoshu/paseo-mux/9999888877776666555544443333222211110000/pr-215/abcdef123456/06-overview-390.png");
+    // Branch-path URLs: the branch is force-pushed as one parentless commit per publish, so an
+    // older commit SHA would stop resolving.
+    expect(section).toContain("https://raw.githubusercontent.com/evilgaoshu/paseo-mux/ui-previews/pr-215/abcdef123456/03-overview-1280.png");
+    expect(section).toContain("https://raw.githubusercontent.com/evilgaoshu/paseo-mux/ui-previews/pr-215/abcdef123456/06-overview-390.png");
     expect(section).toContain("1280&times;800");
     expect(section).toContain("390&times;844");
     expect(section).toContain("412&times;915");
@@ -633,6 +651,104 @@ describe("orphan branch publishing and stale SHA pruning (real local bare git re
       "pr-42/222222222222/06-overview-390.png",
       "pr-99/999999999999/06-overview-390.png",
     ]);
+    expect(branchCommitCount(bareRepo)).toBe(1);
+    expect(branchTip(bareRepo)).toBe(second.commitSha);
+  });
+
+  it("collapses existing history to one parentless commit and drops folders of PRs that are no longer open", async () => {
+    const bareRepo = makeTempDir("ui-preview-bare-");
+    execFileSync("git", ["init", "-q", "--bare", bareRepo]);
+    const png = makeValidPng(1280, 800);
+    const shot = (name: string) => [{ name, buffer: png }];
+
+    // Seed the branch with several PRs. Each publish must leave exactly one commit behind.
+    for (const [prNumber, headSha] of [
+      [7, "777777777777aaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      [8, "888888888888aaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      [9, "999999999999aaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    ] as const) {
+      await publishToPreviewBranch({
+        remoteUrl: bareRepo,
+        prNumber,
+        headSha,
+        screenshots: shot("03-overview-1280.png"),
+      });
+      expect(branchCommitCount(bareRepo)).toBe(1);
+    }
+
+    // Simulate the pre-fix branch: a tip with a parent (accumulated history).
+    const work = makeTempDir("ui-preview-legacy-");
+    execFileSync("git", ["clone", "-q", "--branch", "ui-previews", bareRepo, work]);
+    execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "legacy"]);
+    execFileSync("git", ["-C", work, "push", "-q", "origin", "ui-previews"]);
+    expect(branchCommitCount(bareRepo)).toBe(2);
+
+    // Open-PR list unavailable (null): keep every other folder, but still collapse history.
+    await publishToPreviewBranch({
+      remoteUrl: bareRepo,
+      prNumber: 8,
+      headSha: "888888888888bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      screenshots: shot("06-overview-390.png"),
+      openPrNumbers: null,
+    });
+    expect(branchCommitCount(bareRepo)).toBe(1);
+    expect(branchFiles(bareRepo)).toEqual([
+      "README.md",
+      "pr-7/777777777777/03-overview-1280.png",
+      "pr-8/888888888888/06-overview-390.png",
+      "pr-9/999999999999/03-overview-1280.png",
+    ]);
+
+    // PR #7 closed: its folder goes; the publishing PR is kept even if missing from the list.
+    const published = await publishToPreviewBranch({
+      remoteUrl: bareRepo,
+      prNumber: 8,
+      headSha: "888888888888cccccccccccccccccccccccccccc",
+      screenshots: shot("06-overview-390.png"),
+      openPrNumbers: new Set([9]),
+    });
+    expect(branchCommitCount(bareRepo)).toBe(1);
+    expect(branchTip(bareRepo)).toBe(published.commitSha);
+    expect(branchFiles(bareRepo)).toEqual([
+      "README.md",
+      "pr-8/888888888888/06-overview-390.png",
+      "pr-9/999999999999/03-overview-1280.png",
+    ]);
+  });
+});
+
+describe("open PR listing for closed-PR pruning", () => {
+  const gh = (paginate: (apiPath: string) => Promise<unknown[]>) => ({
+    paginate,
+    requestJson: async () => ({ status: 200, data: null, headers: new Headers() }),
+    downloadArtifactZip: async () => Buffer.alloc(0),
+  });
+
+  it("returns open PR numbers, and null (keep everything) on errors or malformed entries", async () => {
+    const paths: string[] = [];
+    const ok = await listOpenPullRequestNumbers({
+      gh: gh(async (apiPath) => {
+        paths.push(apiPath);
+        return [{ number: 3, state: "open" }, { number: 5, state: "open" }];
+      }),
+      repository: "evilgaoshu/paseo-mux",
+    });
+    expect(ok).toEqual(new Set([3, 5]));
+    expect(paths).toEqual(["/repos/evilgaoshu/paseo-mux/pulls?state=open"]);
+
+    const failing = await listOpenPullRequestNumbers({
+      gh: gh(async () => {
+        throw new Error("GitHub API GET failed (502)");
+      }),
+      repository: "evilgaoshu/paseo-mux",
+    });
+    expect(failing).toBeNull();
+
+    const malformed = await listOpenPullRequestNumbers({
+      gh: gh(async () => [{ number: 3, state: "open" }, { state: "open" }]),
+      repository: "evilgaoshu/paseo-mux",
+    });
+    expect(malformed).toBeNull();
   });
 });
 

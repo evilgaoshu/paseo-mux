@@ -21,7 +21,9 @@ Automatically publishes Playwright E2E desktop and mobile screenshots from CI on
    - Disk & buffer validation enforces `lstat` regular files (`O_NOFOLLOW`), strict filename allowlist (`/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}\.png$/`, no `..`), real PNG magic header, valid `IHDR` chunk (`1..8192` dimensions, valid colorType/bitDepth, valid `IHDR` CRC-32), per-file size `<= 5 MiB`, total size `<= 30 MiB`, and max `20` screenshots in deterministic ASCII order.
    - Every dynamic string interpolated into the PR comment HTML/Markdown is HTML-escaped.
 6. **Bounded orphan storage & sticky comment**:
-   - Screenshots are pushed to orphan branch `ui-previews` at `pr-<number>/<short-sha>/`, pruning older SHA folders under `pr-<number>/` on each publish and retrying on non-fast-forward push races.
+   - Screenshots are pushed to orphan branch `ui-previews` at `pr-<number>/<short-sha>/`. Each publish starts from the branch's current tree, removes older SHA folders under `pr-<number>/`, and removes the `pr-<n>/` folders of PRs that are no longer open (from `GET /repos/{owner}/{repo}/pulls?state=open`; if that request fails or returns a malformed entry, every other folder is kept).
+   - The result is committed as **one parentless commit** (`git commit-tree` without `-p`) and force-pushed with `--force-with-lease` against the tip it read, so the branch always holds exactly one commit and old screenshots do not accumulate in history. A lost lease (another publish won the race) is retried from the new tip.
+   - Image URLs in the comment use the branch path (`raw.githubusercontent.com/{owner}/{repo}/ui-previews/pr-<number>/<short-sha>/<file>.png`), not a commit SHA, because earlier commits become unreachable after the next publish. Images in comments on closed PRs stop loading once their folder is pruned; the Stage-1 CI artifact still has them until it expires.
    - Exactly one comment delimited by `<!-- paseo-mux-ui-preview:begin -->` ... `<!-- paseo-mux-ui-preview:end -->` is created or updated in place.
 
 ## Manual & Local Usage
