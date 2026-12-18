@@ -1,4 +1,5 @@
 import type { GuardedSendKeysResult } from "../../backend/protocol.js";
+import { isActionableNonOnceOption } from "../../approvals-actions.js";
 import { createLogger, extractErrorCode } from "../../log.js";
 import { observability } from "../../observability.js";
 import type { ProcessIdentityReadOptions } from "../process-identity.js";
@@ -78,7 +79,7 @@ export type HookScreenHandoffPreflightResult =
   | { readonly ok: true; readonly liveScreenText: string; readonly live: ParsedDialog }
   | { readonly ok: false; readonly response: ResolveResult };
 
-/** Whether `option` matches a non-once, non-trust option bound on `binding`. */
+/** Whether `option` matches a bound option the card could offer as a button (non-once, non-trust, never a mode change). */
 export function hasBoundTargetOption(binding: HookScreenBinding, option: ApprovalOptionTarget): boolean {
   if (option.workspaceTrust === true || (option.scope !== "session" && option.scope !== "persistent")) {
     return false;
@@ -88,7 +89,7 @@ export function hasBoundTargetOption(binding: HookScreenBinding, option: Approva
       opt.index === option.index &&
       opt.label === option.label &&
       opt.scope === option.scope &&
-      opt.workspaceTrust !== true,
+      isActionableNonOnceOption(opt),
   );
 }
 

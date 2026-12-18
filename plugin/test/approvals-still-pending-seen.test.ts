@@ -49,7 +49,7 @@ function rows(events: ProviderEvent[]): Array<{ id: string; data: DecisionRowDat
 function makeApproval(overrides: Partial<PendingApproval> = {}): PendingApproval {
   const options: ApprovalOptionDescriptor[] = [
     { index: 1, scope: "once", label: "Yes", keySequence: ["enter"], highlighted: true, readOnly: false },
-    { index: 2, scope: "session", label: "Yes, allow for this session", keySequence: ["2"], highlighted: false, readOnly: true },
+    { index: 2, scope: "session", label: "Yes, allow this command for this session", keySequence: ["2"], highlighted: false, readOnly: true },
     { index: 3, scope: "deny", label: "No", keySequence: ["3"], highlighted: false, readOnly: false },
   ];
   return {

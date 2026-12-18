@@ -683,7 +683,7 @@ describe("PR #454 review fixes: hook->screen handoff (#2, #3, #4, #6)", () => {
       const res = await rig.runtime.approvalSupport.resolveApproval!(
         makeTarget(),
         card.id,
-        { type: "allow", option: { index: 2, label: "Always allow", scope: "persistent" } },
+        { type: "allow", option: { index: 2, label: "Yes, and always allow access to /tmp/pmx-workspace from this project", scope: "persistent" } },
         undefined,
         { pane: rig.primary.session.observation, status: "blocked" },
       );

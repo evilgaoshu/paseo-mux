@@ -330,8 +330,8 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     const hookCard = buildPermissionRequest(hookEntry, { canAttachTerminal: true });
     expect(hookCard.request.actions!.map((a) => [a.label, a.variant])).toEqual([
       ["Allow once", "primary"],
-      ["Allow for session", "secondary"],
-      ["Always allow (persistent)", "secondary"],
+      ["Yes, allow this command for this session", "secondary"],
+      ["Yes, and always allow this command", "secondary"],
       ["Deny", "danger"],
     ]);
     expect(hookCard.actionMap.size).toBe(2);

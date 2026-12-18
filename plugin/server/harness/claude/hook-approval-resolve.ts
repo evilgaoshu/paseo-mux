@@ -6,6 +6,7 @@ import {
   type HookBrokerVerifyResult,
   type HookPendingEntry,
 } from "../../hook-decision-broker.js";
+import { isModeChangingOptionLabel } from "../approval-options.js";
 import type { ProcessIdentityReadOptions } from "../process-identity.js";
 import type {
   ApprovalContext,
@@ -336,6 +337,16 @@ export function createClaudeHookResolver(
 
       if (isSecondaryOption) {
         const targetOption = decision.option!;
+        // A mode change (auto mode, accept edits, bypass, ...) is never a card action: refuse before anything else, with
+        // no broker fallback and no keys, so a stale or crafted target cannot even release the hook.
+        if (targetOption.workspaceTrust !== true && isModeChangingOptionLabel(targetOption.label)) {
+          return {
+            type: "rejected",
+            code: "unsafe_selection",
+            message: `"${targetOption.label.slice(0, 80)}" changes how the agent asks for approval; choose it in the terminal.`,
+            stillPending: true,
+          };
+        }
         const meta = existing ? deps.getMeta(existing) : null;
         if (existing && meta === null) {
           return { type: "rejected", code: "not_pending", message: "Approval request is not pending." };

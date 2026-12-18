@@ -20,6 +20,7 @@ import {
   matchHookFileDialogOnScreen,
   matchHookScreenDialog,
   resolveUniqueHookScreenBinding,
+  type HookFileScreenMatchTarget,
 } from "../server/harness/claude/hook-approval-screen-handoff.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import type { HarnessAdapter, HookApprovalRuntime } from "../server/harness/types.js";
@@ -51,6 +52,12 @@ const BASH_FIXTURE = loadStaticTuiFixture("claude", "approval-bash").screen;
 const BASH_FIXTURE_CMD = "touch PASEO_TUI_FIXTURE.txt";
 const BASH_CUTOFF_FIXTURE = loadStaticTuiFixture("claude", "approval-bash-cutoff").screen;
 const WRITE_FIXTURE = loadStaticTuiFixture("claude", "approval-write").screen;
+/**
+ * Synthetic narrow session rule (a path, no mode wording) for file dialogs. Claude Code's real file-dialog option switches
+ * to accept-edits mode, which never binds a hook card (see WRITE_FIXTURE below), so binding and content matching are
+ * exercised with this rule instead.
+ */
+const NARROW_FILE_OPT2 = "Yes, allow edits in /tmp/pmx-workspace during this session";
 
 function buildFileDialogScreen(params: {
   readonly header: string;
@@ -63,9 +70,7 @@ function buildFileDialogScreen(params: {
   readonly nestedBox?: boolean;
 }): string {
   const selected = params.selectedOption ?? 1;
-  const opt2 =
-    params.option2Label ??
-    "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)";
+  const opt2 = params.option2Label ?? NARROW_FILE_OPT2;
   const lines: string[] = [];
   if (params.topBorder !== false) lines.push(RULE);
   lines.push(` ${params.header}`);
@@ -699,7 +704,7 @@ describe("Claude hook-to-screen 1:1 content binding (Finding #1)", () => {
 
       await vi.waitFor(() => expect(rig.hookPermissions()).toHaveLength(1));
       const card = rig.hookPermissions()[0]!;
-      expect(card.actions!.map((a) => a.label)).toEqual(["Allow once", "Allow for session", "Deny"]);
+      expect(card.actions!.map((a) => a.label)).toEqual(["Allow once", NARROW_FILE_OPT2, "Deny"]);
 
       // Privacy invariant: raw edit strings never live on broker meta or diagnostics.
       const entry = rig.broker.get(card.id)!;
@@ -824,28 +829,24 @@ describe("Claude hook-to-screen 1:1 content binding (Finding #1)", () => {
       connSecret.destroy();
     });
 
-    it("binds matching Write (exact & trailing-newline content, multi-line with blank line) and matching Bash cleanly", () => {
+    it("binds matching Write (exact & trailing-newline content, multi-line with blank line) and matching Bash cleanly; never binds the real accept-edits option", () => {
+      // The real approval-write capture: its content matches, but its only non-once option switches to accept-edits mode,
+      // so no screen options are bound onto the hook card.
       const writeDialog = parseDialog(WRITE_FIXTURE, "Claude Code", "claude");
-      expect(
-        matchHookScreenDialog(
-          writeDialog,
-          extractHookScreenMatchTarget(
-            "Write",
-            { file_path: `${WORKSPACE_CWD}/fixture.txt`, content: "hi" },
-            WORKSPACE_CWD,
-          )!,
-        ),
-      ).not.toBeNull();
-      expect(
-        matchHookScreenDialog(
-          writeDialog,
-          extractHookScreenMatchTarget(
-            "Write",
-            { file_path: `${WORKSPACE_CWD}/fixture.txt`, content: "hi\n" },
-            WORKSPACE_CWD,
-          )!,
-        ),
-      ).not.toBeNull();
+      expect(writeDialog.options.find((o) => o.index === 2)).toMatchObject({ scope: "session", modeChange: true });
+      const fixtureTarget = (content: string) =>
+        extractHookScreenMatchTarget("Write", { file_path: `${WORKSPACE_CWD}/fixture.txt`, content }, WORKSPACE_CWD)!;
+      expect(matchHookFileDialogOnScreen(writeDialog, fixtureTarget("hi") as HookFileScreenMatchTarget)).toBe(true);
+      expect(matchHookScreenDialog(writeDialog, fixtureTarget("hi"))).toBeNull();
+
+      // The same dialog offering a narrow rule binds, for exact and trailing-newline content.
+      const narrowWrite = parseDialog(
+        buildFileDialogScreen({ header: "Create file", pathLine: "fixture.txt", bodyLines: [" 1 hi"], question: "Do you want to create fixture.txt?" }),
+        "Claude Code",
+        "claude",
+      );
+      expect(matchHookScreenDialog(narrowWrite, fixtureTarget("hi"))).not.toBeNull();
+      expect(matchHookScreenDialog(narrowWrite, fixtureTarget("hi\n"))).not.toBeNull();
 
       // Multi-line Write with a blank line (`2` alone after trim) matches cleanly.
       const multiLineWrite = parseDialog(
@@ -913,7 +914,7 @@ describe("Claude hook-to-screen 1:1 content binding (Finding #1)", () => {
 
       await vi.waitFor(() => expect(rig.hookPermissions()).toHaveLength(1));
       const card = rig.hookPermissions()[0]!;
-      expect(card.actions!.map((a) => a.label)).toEqual(["Allow once", "Allow for session", "Deny"]);
+      expect(card.actions!.map((a) => a.label)).toEqual(["Allow once", NARROW_FILE_OPT2, "Deny"]);
 
       await rig.session.approvals.respond(card.id, { behavior: "allow", selectedActionId: card.actions![1]!.id });
       expect(conn.sent).toEqual([{ action: "fallback", reason: "non_once_option" }]);

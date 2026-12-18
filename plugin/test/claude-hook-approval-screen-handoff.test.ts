@@ -18,6 +18,7 @@ import {
 } from "../server/harness/claude/hook-approval-decision.js";
 import { computeHookToolInputHash } from "../server/harness/claude/hook-approval-format.js";
 import {
+  hasBoundTargetOption,
   matchHookFileDialogOnScreen,
   matchHookScreenDialog,
   parseHookCardId,
@@ -59,9 +60,17 @@ const BASH_FIXTURE_OPT3 = BASH_FIXTURE_OPT2.replace(
   " ❯ 2. Yes, and always allow access to /tmp/pmx-workspace from this project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you",
   "   2. Yes, and always allow access to /tmp/pmx-workspace from this project\n ❯ 3. Yes, and switch to auto mode · auto mode handles these prompts for you",
 );
-const WRITE_FIXTURE_OPT2 = WRITE_FIXTURE.replace(
-  " ❯ 1. Yes\n   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
-  "   1. Yes\n ❯ 2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+const WRITE_ACCEPT_EDITS_LABEL =
+  "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)";
+/**
+ * The real Write capture offers only accept-edits mode, which never binds a hook card. To exercise the Write handoff the
+ * tests swap in a synthetic narrow session rule (in memory; the capture file is untouched).
+ */
+const WRITE_NARROW_LABEL = "Yes, allow edits in /tmp/pmx-workspace during this session";
+const WRITE_NARROW = WRITE_FIXTURE.replace(WRITE_ACCEPT_EDITS_LABEL, WRITE_NARROW_LABEL);
+const WRITE_NARROW_OPT2 = WRITE_NARROW.replace(
+  ` ❯ 1. Yes\n   2. ${WRITE_NARROW_LABEL}`,
+  `   1. Yes\n ❯ 2. ${WRITE_NARROW_LABEL}`,
 );
 
 class FakeHookConnection implements HookDecisionConnection {
@@ -446,12 +455,13 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
     const card = rig.permissions()[0]!;
     expect(card.id.startsWith(HOOK_REQUEST_ID_PREFIX)).toBe(true);
     expect((card.metadata as { mux?: { transport?: string } }).mux?.transport).toBe("hook");
+    // The per-path rule (#2) is a button with its CLI text; the auto-mode switch (#3) stays read-only.
     expect(card.actions!.map((a) => [a.label, a.variant])).toEqual([
       ["Allow once", "primary"],
-      ["Always allow (#2 · persistent)", "secondary"],
-      ["Always allow (#3 · persistent)", "secondary"],
+      ["Yes, and always allow access to /tmp/pmx-workspace from this project", "secondary"],
       ["Deny", "danger"],
     ]);
+    expect(card.description).toContain("3. Yes, and switch to auto mode · auto mode handles these prompts for you [Mode change · terminal only]");
     expect(card.description).toContain(PERSISTENT_OPTION_WARNING);
     expect(card.description).toContain("Via hook · falls back to terminal in 30s (or decide in the terminal).");
     expect(card.description).not.toContain("one-time allow only");
@@ -532,7 +542,7 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
   it("matches main-thread Write hook card via exact sessionCwd-relative file path and completes Session option via screen handoff + PostToolUse", async () => {
     const rig = await createHandoffRig({
       cwd: "/tmp/pmx-workspace",
-      screens: [WRITE_FIXTURE, WRITE_FIXTURE_OPT2],
+      screens: [WRITE_NARROW, WRITE_NARROW_OPT2],
     });
     const conn = new FakeHookConnection("nonce-write-handoff");
     await rig.runtime.handleRequest(
@@ -548,7 +558,7 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
     const card = rig.hookPermissions()[0]!;
     expect(card.actions!.map((a) => [a.label, a.variant])).toEqual([
       ["Allow once", "primary"],
-      ["Allow for session", "secondary"],
+      [WRITE_NARROW_LABEL, "secondary"],
       ["Deny", "danger"],
     ]);
     expect(card.description).toContain(SESSION_OPTION_NOTE);
@@ -593,6 +603,68 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
       const latest = rig.decisionRows().filter((r) => r.id === card.id).at(-1);
       expect(latest?.data.confirmation).toBe("confirmed");
     });
+  });
+
+  it("hasBoundTargetOption accepts only bound options the card could offer (never a mode change or an over-budget label)", () => {
+    const dialog = parseDialog(BASH_FIXTURE, "Claude Code", "claude");
+    const binding = matchHookScreenDialog(dialog, { kind: "bash", command: BASH_FIXTURE_CMD })!;
+    expect(binding).not.toBeNull();
+    const opt2 = { index: 2, label: "Yes, and always allow access to /tmp/pmx-workspace from this project", scope: "persistent" as const };
+    const opt3 = { index: 3, label: "Yes, and switch to auto mode · auto mode handles these prompts for you", scope: "persistent" as const };
+    expect(hasBoundTargetOption(binding, opt2)).toBe(true);
+    expect(hasBoundTargetOption(binding, opt3)).toBe(false);
+    // A narrow rule whose text is over the button budget is on the screen but was never offered.
+    const longLabel = `Yes, and always allow access to /${"p".repeat(200)}`;
+    const longBinding = { ...binding, options: binding.options.map((o) => (o.index === 2 ? { ...o, label: longLabel } : o)) };
+    expect(hasBoundTargetOption(longBinding, { ...opt2, label: longLabel })).toBe(false);
+  });
+
+  it("never binds the real accept-edits Write dialog and refuses forced mode-changing targets with zero broker fallback and zero keys", async () => {
+    // 1. claude/approval-write: content matches, but the only non-once option is accept-edits mode -> no secondary buttons.
+    const writeRig = await createHandoffRig({ cwd: "/tmp/pmx-workspace", screens: [WRITE_FIXTURE] });
+    const writeConn = new FakeHookConnection("nonce-write-accept-edits");
+    await writeRig.runtime.handleRequest(
+      makeWireRequest({
+        nonce: writeConn.nonce,
+        toolName: "Write",
+        toolInput: { file_path: "/tmp/pmx-workspace/fixture.txt", content: "hi" },
+      }),
+      writeConn,
+    );
+    await vi.waitFor(() => expect(writeRig.hookPermissions()).toHaveLength(1));
+    const writeCard = writeRig.hookPermissions()[0]!;
+    expect(writeCard.actions!.map((a) => a.label)).toEqual(["Allow once", "Deny"]);
+    expect(writeCard.description).toContain("one-time allow only");
+    const forcedWrite = await writeRig.runtime.approvalSupport.resolveApproval!(
+      makeTarget(),
+      writeCard.id,
+      { type: "allow", option: { index: 2, label: WRITE_ACCEPT_EDITS_LABEL, scope: "session" } },
+      undefined,
+      { pane: writeRig.session.observation, status: "blocked" },
+    );
+    expect(forcedWrite).toMatchObject({ type: "rejected", code: "unsafe_selection", stillPending: true });
+    expect(writeConn.sent).toEqual([]);
+    expect(writeRig.sentKeys).toEqual([]);
+
+    // 2. claude/approval-bash bound card: a crafted target on #3 (auto mode) never releases the hook or sends a key,
+    // while the bound #2 still hands off.
+    const rig = await createHandoffRig({ status: "blocked" });
+    const conn = new FakeHookConnection("nonce-bash-forced-mode");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: conn.nonce }), conn);
+    await vi.waitFor(() => expect(rig.hookPermissions()).toHaveLength(1));
+    const card = rig.hookPermissions()[0]!;
+    expect(card.actions!.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow access to /tmp/pmx-workspace from this project", "Deny"]);
+    const forced3 = await rig.runtime.approvalSupport.resolveApproval!(
+      makeTarget(),
+      card.id,
+      { type: "allow", option: { index: 3, label: "Yes, and switch to auto mode · auto mode handles these prompts for you", scope: "persistent" } },
+      undefined,
+      { pane: rig.session.observation, status: "blocked" },
+    );
+    expect(forced3).toMatchObject({ type: "rejected", code: "unsafe_selection", stillPending: true });
+    expect(conn.sent).toEqual([]);
+    expect(rig.sentKeys).toEqual([]);
+    expect(rig.broker.get(card.id)?.state).toBe("waiting");
   });
 
   it("keeps subagent, unmatched command, truncated, and screen-cutoff hook cards strictly [Allow once, Deny]", async () => {
@@ -656,12 +728,7 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
     await vi.waitFor(() => expect(rig.hookPermissions()).toHaveLength(2));
     const reissuedCard = rig.hookPermissions()[1]!;
     expect(reissuedCard.id).toBe(`${initialCard.id}#1`);
-    expect(reissuedCard.actions!.map((a) => a.label)).toEqual([
-      "Allow once",
-      "Always allow (#2 · persistent)",
-      "Always allow (#3 · persistent)",
-      "Deny",
-    ]);
+    expect(reissuedCard.actions!.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow access to /tmp/pmx-workspace from this project", "Deny"]);
 
     // Stale secondary option on initial cardId is rejected with zero broker replies and zero keys sent.
     const staleRes = await rig.runtime.approvalSupport.resolveApproval!(

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isActionableNonOnceOption } from "../../approvals-actions.js";
 import { isOptionLabelTruncated } from "../approval-options.js";
 import { sanitizeHookText } from "../kit/hook-text-sanitize.js";
 import { computeAllowScope, type ParsedDialog } from "../tui-approval-dialog.js";
@@ -548,10 +549,9 @@ export function matchHookScreenDialog(
   ) {
     return null;
   }
-  const hasNonOnce = dialog.options.some(
-    (opt) => (opt.scope === "session" || opt.scope === "persistent") && opt.workspaceTrust !== true,
-  );
-  if (!hasNonOnce) return null;
+  // Bind only when the card could offer a button: a narrow rule whose verbatim text fits (never a mode change, such as
+  // switching to auto mode or accept edits, and never workspace trust).
+  if (!dialog.options.some((opt) => isActionableNonOnceOption(opt))) return null;
 
   const matched =
     target.kind === "bash"

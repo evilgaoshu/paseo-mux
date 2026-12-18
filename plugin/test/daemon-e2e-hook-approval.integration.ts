@@ -973,13 +973,9 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       );
       expect(hookCard.metadata?.mux?.transport).toBe("hook");
       expect(hookCard.metadata?.mux?.allowScope).toBe("once");
-      // Main-thread Bash hook card matches the live terminal dialog and offers its recognised persistent secondary button;
-      // still no `Deny & stop` button (§7.4).
-      expect(hookCard.actions?.map((a) => a.label)).toEqual([
-        "Allow once",
-        "Always allow (persistent)",
-        "Deny",
-      ]);
+      // Main-thread Bash hook card matches the live terminal dialog and offers its per-command rule (#2) labelled with the
+      // CLI's own text; the auto-mode switch (#3) stays read-only; still no `Deny & stop` button (§7.4).
+      expect(hookCard.actions?.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow similar commands in this project", "Deny"]);
       expect(hookCard.actions?.some((a) => a.id === "deny_stop")).toBe(false);
 
       // Req 5 privacy isolation: overview summary must never leak raw `tool_input` / command text.
@@ -1034,7 +1030,7 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       expect(confirmedRow.data.confirmation).toBe("confirmed");
     }, 60_000);
 
-    it("2b. Case A2 (Hook card secondary option handoff): clicking Always allow (persistent) on a main-thread Bash hook card releases the hook via fallback, selects #2 via guarded arrows + Enter, and confirms via PostToolUse", async () => {
+    it("2b. Case A2 (Hook card secondary option handoff): clicking the per-command rule (#2, CLI text) on a main-thread Bash hook card releases the hook via fallback, selects #2 via guarded arrows + Enter, and confirms via PostToolUse", async () => {
       await ensureViewingLease();
 
       const command = "echo hook-card-persistent-case-a2";
@@ -1061,13 +1057,12 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       expect(hookCard.metadata?.mux?.allowScope).toBe("once");
       expect(hookCard.description).toContain("Persistent options save permission beyond this session.");
       expect(hookCard.description).not.toContain("one-time allow only");
-      expect(hookCard.actions?.map((a) => a.label)).toEqual([
-        "Allow once",
-        "Always allow (persistent)",
-        "Deny",
-      ]);
+      expect(hookCard.actions?.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow similar commands in this project", "Deny"]);
+      // The auto-mode switch (#3) is listed read-only, with no button and no action id.
+      expect(hookCard.description).toContain("3. Yes, and switch to auto mode · auto mode handles these prompts for you [Mode change · terminal only]");
+      expect(hookCard.actions?.some((a) => a.id?.startsWith("allow-opt:3:") || a.label?.includes("auto mode"))).toBe(false);
 
-      const persistentAction = hookCard.actions?.find((a) => a.label === "Always allow (persistent)");
+      const persistentAction = hookCard.actions?.find((a) => a.label === "Yes, and always allow similar commands in this project");
       expect(persistentAction?.id).toMatch(/^allow-opt:2:persistent:[0-9a-f]{8}$/);
 
       // Privacy isolation: overview summary must never leak raw `tool_input` / command text.
