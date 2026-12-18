@@ -1681,6 +1681,23 @@ esac
     expect(controlsRes.error ?? null).toBeNull();
     expect(controlsRes.options?.muxOrigin).toEqual(originBefore);
 
+    // Real Claude transcripts record the permission mode; without it the origin mode is unknown and the draft's
+    // default mode would (correctly) need a restart on the first message.
+    const modeInit = [...eventsBefore].reverse().find((e) => e.event === "session_init" && e.transcriptPath);
+    expect(modeInit?.transcriptPath).toBeTruthy();
+    await appendFile(
+      modeInit!.transcriptPath!,
+      `${JSON.stringify({ type: "permission-mode", permissionMode: "default", sessionId: modeInit!.newSessionId ?? modeInit!.sessionId })}\n`,
+      "utf8",
+    );
+    await waitFor("muxOrigin carries the transcript permission mode before /clear", async () => {
+      const snap = await client.fetchAgent(fakeClaudeAgentId);
+      const options =
+        (snap as { agent?: { options?: Record<string, unknown> }; options?: Record<string, unknown> }).agent?.options ??
+        (snap as { options?: Record<string, unknown> }).options;
+      return (options?.muxOrigin as { mode?: string } | undefined)?.mode === "default" ? true : undefined;
+    });
+
     // 3. Trigger real Paseo `/clear` in the Web UI composer.
     const composer = desktopPage.locator("textarea:visible").first();
     await composer.waitFor({ state: "visible", timeout: 15_000 });
@@ -1716,6 +1733,20 @@ esac
       20_000,
     );
     await composer.waitFor({ state: "visible", timeout: 15_000 });
+
+    // Eager `/clear`: the pane resets as soon as the draft opens, so closing the draft unsent still leaves a fresh
+    // conversation in the terminal. Stage 1 logs `reset_completed`; Stage 2 relaunches with a new PID.
+    const resetBeforeSend = await waitFor(
+      "origin pane reset before the first message is sent",
+      async () => {
+        const events = await readFakeClaudeEvents(eventLogPath);
+        const resets = events.filter((e) => e.event === "reset_completed" && e.command === "/clear").length;
+        const lastInit = [...events].reverse().find((e) => e.event === "session_init");
+        if (!(resets > resetsBefore || (lastInit && lastInit.pid !== pidBefore))) return undefined;
+        return { resets, pid: lastInit?.pid };
+      },
+      20_000,
+    );
 
     const postClearPrompt = "after-webui-clear-438";
     await composer.click();
@@ -1767,6 +1798,9 @@ esac
     // Either Stage 1 kept pidBefore with `reset_completed`, or Stage 2 cleanly relaunched in the same pane.
     const resetsAfter = eventsAfter.filter((e) => e.event === "reset_completed" && e.command === "/clear").length;
     expect(resetsAfter > resetsBefore || handledAfter!.pid !== pidBefore).toBe(true);
+    // The first message reused the eager reset instead of clearing the pane a second time.
+    expect(resetsAfter).toBe(resetBeforeSend.resets);
+    expect(handledAfter!.pid).toBe(resetBeforeSend.pid);
 
     await waitFor(
       "native Paseo composer model selector shows claude-sonnet-4-5 after /clear",

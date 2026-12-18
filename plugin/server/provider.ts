@@ -31,6 +31,7 @@ import {
 } from "./provider-catalog.js";
 import { handleSessionOpen, type PinnedSessionDeps } from "./provider-open.js";
 import { createConsumedOriginTracker } from "./provider-origin.js";
+import { createPreResetStore } from "./origin-pre-reset.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 
 export interface ProviderHooks {
@@ -111,6 +112,7 @@ export function createMuxProvider(
     ...(adapter.permissionModes ? { permissionModes: adapter.permissionModes } : {}),
   });
   const consumedOrigins = createConsumedOriginTracker();
+  const preResets = createPreResetStore();
   const installation = buildProviderInstallation(adapter, hooks);
   return {
     id: `mux-${adapter.id}`,
@@ -272,6 +274,7 @@ export function createMuxProvider(
         sessions,
         claims,
         consumedOrigins,
+        preResets,
         modelCache,
         hooks,
         isClosed,

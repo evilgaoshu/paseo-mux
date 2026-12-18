@@ -13,6 +13,7 @@ import type { SessionDeps } from "./session-types.js";
 import type { OpenSessions } from "./bound-sessions.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
+import { takePreReset, type PreResetStore } from "./origin-pre-reset.js";
 import type { PaseoSessionApi } from "./host.js";
 import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -286,6 +287,8 @@ export interface WrapLaunchWithOriginReuseParams {
   /** Whether `NATIVE_DEFAULT_MODEL` is a selectable catalog entry (default `true`). */
   nativeDefaultSelectable?: boolean;
   modelCache?: ModelCache;
+  /** Eager `/clear` resets started from the draft probe, reused here instead of resetting a second time. */
+  preResets?: PreResetStore;
   isClosed: () => boolean;
 }
 
@@ -347,6 +350,7 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
     requestedNativeDefaultModel,
     nativeDefaultSelectable,
     modelCache,
+    preResets,
     isClosed,
   } = params;
   const launch = deps.launch!;
@@ -361,7 +365,12 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
           requestedNativeDefaultModel && config.model === undefined
             ? { ...config, model: NATIVE_DEFAULT_MODEL }
             : config;
-        const reused = await resetInPane(resetConfig, eligibleOrigin, signal);
+        const freshSessionRef = await takePreReset(preResets, eligibleOrigin.agentId, signal);
+        const reused = await resetInPane(
+          resetConfig,
+          freshSessionRef ? { ...eligibleOrigin, freshSessionRef } : eligibleOrigin,
+          signal,
+        );
         if (reused) {
           if (!isClosed() && !signal.aborted && reused.terminalId !== eligibleOrigin.terminalId) {
             if (!deps.claimPane?.(reused.terminalId)) {

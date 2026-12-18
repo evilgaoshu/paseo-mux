@@ -10,6 +10,11 @@ export interface ResetOrigin {
   readonly thinkingOption?: string;
   /** Previous Paseo session's effective permission mode, used to detect whether `/clear` / `/new` changed it. */
   readonly mode?: string;
+  /**
+   * The conversation an eager `/clear` already left in the pane (`origin-pre-reset.ts`). While the pane still runs it
+   * and the requested config needs no restart, the reset binds it instead of clearing the pane a second time.
+   */
+  readonly freshSessionRef?: { readonly kind: string; readonly value: string };
 }
 
 export function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
