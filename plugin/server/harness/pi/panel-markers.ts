@@ -1,5 +1,5 @@
 import { createPanelMarkerDetector } from "../kit/panel-markers.js";
-import { parseDialog } from "../tui-approval-dialog.js";
+import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
 
 /** Pi selector/panel footer ending with `Escape/Ctrl+C to cancel` or `escape/ctrl+c close` (e.g. `/model`, `/thinking`, `/settings`, `/mcp`, `/trust`). */
 const PI_ESCAPE_CTRL_C_FOOTER_RE =
@@ -32,6 +32,6 @@ export const hasPiPanelMarker: (screenText: string) => boolean = createPanelMark
       (line) => PI_TRUST_PROMPT_EXCLUDE_RE.test(line),
       (line) => PI_APPROVAL_EXCLUDE_RE.test(line),
     ],
-    excludeScreen: (plain) => parseDialog(plain, "Pi", "pi").key !== null,
+    excludeScreen: hasApprovalDialogOnScreen,
   },
 );

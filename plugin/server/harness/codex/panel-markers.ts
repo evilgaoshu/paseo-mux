@@ -1,5 +1,5 @@
 import { createPanelMarkerDetector } from "../kit/panel-markers.js";
-import { parseDialog } from "../tui-approval-dialog.js";
+import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
 
 /** Composer horizontal rule terminated by a right-hand split sidebar divider (`───────────│`, e.g. `/diff`, `/btw`, `/side`). */
 const CODEX_SPLIT_SIDEBAR_RULE_RE = /^\s*[─━═]{20,}│/;
@@ -32,6 +32,6 @@ export const hasCodexPanelMarker: (screenText: string) => boolean = createPanelM
   ],
   {
     excludeComposerInterior: true,
-    excludeScreen: (plain) => parseDialog(plain, "Codex", "codex").key !== null,
+    excludeScreen: hasApprovalDialogOnScreen,
   },
 );

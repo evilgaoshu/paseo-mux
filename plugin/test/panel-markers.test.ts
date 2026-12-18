@@ -8,6 +8,7 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
+import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import type { HarnessAdapter, TerminalOverlayState } from "../server/harness/types.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
@@ -333,5 +334,65 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     expect(piAdapter.detectTerminalPanelMarker!(`User: Do you want to allow this?\n${piModelPanel}`)).toBe(true);
     const claudeFastPanel = await readFixtureScreen("claude/slash-fast-5.0s.screen.txt");
     expect(claudeAdapter.detectTerminalPanelMarker!(`● Do you want to proceed?\n${claudeFastPanel}`)).toBe(true);
+  });
+
+  it("rejects unclear approval dialogs with extra trailing status lines as non-panels (derived from claude/approval-bash-nav-deny.01-after-down-1 and sibling captures)", async () => {
+    const extraStatusRows = [
+      "  Update available: run /upgrade",
+      "  Background indexing in progress",
+    ];
+
+    // Claude: real approval-bash-nav-deny step 1 (cursor on option 2, standalone `esc to cancel`) + 2 unrecognised trailing status rows -> anchor verdict `unclear`.
+    const claudeApprovalNav = stripAnsi(
+      await readFixtureScreen("claude/approval-bash-nav-deny.01-after-down-1.screen.txt"),
+    );
+    const claudeUnclear = [claudeApprovalNav, ...extraStatusRows].join("\n");
+    const claudeParsed = parseDialog(claudeUnclear, "Claude Code", "claude");
+    expect(claudeParsed.key).toBeNull();
+    expect(claudeParsed.anchorReason).toBe("unclear");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeUnclear)).toBe(false);
+
+    // Codex sibling: real approval-command-nav-deny step 1 with panel-like `enter select · esc cancel` footer + 2 unrecognised trailing status rows -> `unclear`.
+    const codexApprovalNav = stripAnsi(
+      await readFixtureScreen("codex/approval-command-nav-deny.01-after-down.screen.txt"),
+    );
+    const codexUnclear = [
+      codexApprovalNav.replace("Press enter to confirm or esc to cancel", "enter select · esc cancel"),
+      ...extraStatusRows,
+    ].join("\n");
+    const codexParsed = parseDialog(codexUnclear, "Codex", "codex");
+    expect(codexParsed.key).toBeNull();
+    expect(codexParsed.anchorReason).toBe("unclear");
+    expect(codexAdapter.detectTerminalPanelMarker!(codexUnclear)).toBe(false);
+
+    // Antigravity sibling: real approval-command-nav-deny step 1 with panel-like `  esc Close` footer + 2 unrecognised trailing status rows -> `unclear`.
+    const agyApprovalNav = stripAnsi(
+      await readFixtureScreen("agy/approval-command-nav-deny.01-after-down.screen.txt"),
+    );
+    const agyUnclear = [
+      agyApprovalNav.replace(/^esc to cancel.*$/m, "  esc Close"),
+      ...extraStatusRows,
+    ].join("\n");
+    const agyParsed = parseDialog(agyUnclear, "Antigravity", "agy");
+    expect(agyParsed.key).toBeNull();
+    expect(agyParsed.anchorReason).toBe("unclear");
+    expect(agyAdapter.detectTerminalPanelMarker!(agyUnclear)).toBe(false);
+
+    // Pi sibling: real trust-prompt with approval wording outside `PI_*_EXCLUDE_RE` + 2 unrecognised trailing status rows -> `unclear`.
+    const piTrust = stripAnsi(await readFixtureScreen("pi/trust-prompt.screen.txt"));
+    const piUnclear = [
+      piTrust.replace("Trust project folder?", "Would you like to run this command?"),
+      ...extraStatusRows,
+    ].join("\n");
+    const piParsed = parseDialog(piUnclear, "Pi", "pi");
+    expect(piParsed.key).toBeNull();
+    expect(piParsed.anchorReason).toBe("unclear");
+    expect(piAdapter.detectTerminalPanelMarker!(piUnclear)).toBe(false);
+
+    // Superseded transcript question above a real panel must still allow panel detection.
+    const claudeFastPanel = stripAnsi(await readFixtureScreen("claude/slash-fast-5.0s.screen.txt"));
+    const claudeSuperseded = `● Do you want to proceed?\n${claudeFastPanel}`;
+    expect(parseDialog(claudeSuperseded, "Claude Code", "claude").anchorReason).toBe("superseded");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeSuperseded)).toBe(true);
   });
 });

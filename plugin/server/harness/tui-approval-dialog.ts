@@ -340,6 +340,18 @@ function unrecognizedDialog(lines: readonly string[], label: string, anchorReaso
   };
 }
 
+/**
+ * True when an approval or workspace-trust dialog anchor is present on `plainScreen` and has not
+ * been superseded by a later prompt or quoted as conversation prose — including `"unclear"`
+ * dialogs where extra status rows sit below the options. Used by panel-marker detectors so a live
+ * approval dialog is never mistaken for a closable panel (`Esc` would deny it).
+ */
+export function hasApprovalDialogOnScreen(plainScreen: string): boolean {
+  const lines = plainScreen.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
+  const anchor = locateApprovalDialog(lines);
+  return anchor !== null && anchor.verdict !== "superseded";
+}
+
 export function parseDialog(screenText: string, label: string, harness?: ApprovalHarnessId): ParsedDialog {
   const lines = screenText.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
 

@@ -1,5 +1,5 @@
 import { createPanelMarkerDetector } from "../kit/panel-markers.js";
-import { parseDialog } from "../tui-approval-dialog.js";
+import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
 
 /** `Keyboard:` action footer used by below-composer pickers/sliders (e.g. `/effort`, `/model`). */
 const AGY_KEYBOARD_ESC_FOOTER_RE =
@@ -31,6 +31,6 @@ export const hasAgyPanelMarker: (screenText: string) => boolean = createPanelMar
   ],
   {
     excludeComposerInterior: true,
-    excludeScreen: (plain) => parseDialog(plain, "Antigravity", "agy").key !== null,
+    excludeScreen: hasApprovalDialogOnScreen,
   },
 );
