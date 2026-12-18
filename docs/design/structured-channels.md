@@ -314,7 +314,7 @@ Any implementation following this design MUST enforce every invariant below:
 2. **Data minimization (no prompt/secret leakage to disk)**:
    - Never persist `prompt` (Codex `UserPromptSubmit`), `lastUserInput` (`agy`), `tool_response` (Codex `PostToolUse`), `error` (`agy` `PostToolUse`/`Stop`), or `last_assistant_message` (Codex `Stop`).
    - Only `PermissionRequest` (Claude and Codex) may store `toolInput`, strictly capped at 8 KiB (`toolInputTruncated: true` on overflow; never silently truncated) and immediately unlinked on resolving events (`PostToolUse`, `Stop`, `Interrupt`, `UserPromptSubmit`).
-   - Any hook-enriched approval card MUST sanitize control/ANSI/bidi/zero-width characters (`sanitizeHookCommand`) and populate `overviewSummarySource` so raw hook command text never leaks into overview rows, diagnostics, timeline rows, or logs.
+   - Any hook-enriched approval card MUST sanitize control/ANSI/bidi/zero-width characters (`sanitizeHookText`) and populate `overviewSummarySource` so raw hook command text never leaks into overview rows, diagnostics, timeline rows, or logs.
 3. **Atomic private filesystem hygiene**:
    - Event and state directories created `0700`; per-event immutable JSON files written via `mkstemp` + `chmod 0o600` + `os.replace` (never read-modify-write on a shared file); `lstat` symlink refusal on both writer and reader; bounded retention (30 min TTL, max 24 files/pane, max 256 files/dir).
 4. **No security-control bypass**:

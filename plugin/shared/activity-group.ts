@@ -24,7 +24,6 @@ export const ActivityStepStatusSchema = z.enum([
   "failed",
   "canceled",
 ]);
-export type ActivityStepStatus = z.infer<typeof ActivityStepStatusSchema>;
 
 export const ActivityStepSchema = z.object({
   id: z.string(),

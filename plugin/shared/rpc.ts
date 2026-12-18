@@ -41,7 +41,6 @@ export function backendSupportsTerminalAttach(backend: BackendKind | null | unde
 }
 
 export const backendModeSchema = z.enum(["auto", "herdr-core", "tmux", "rex"]);
-export type BackendModeWire = z.infer<typeof backendModeSchema>;
 
 export const launchBackendSchema = z.enum(["auto", "herdr-core", "rex", "tmux"]);
 export type LaunchBackendWire = z.infer<typeof launchBackendSchema>;
@@ -130,7 +129,6 @@ export const overviewLastReplySchema = z.object({
   text: z.string().max(200),
   at: z.string().max(40).nullable(),
 });
-export type OverviewLastReply = z.infer<typeof overviewLastReplySchema>;
 
 export const paneCloseSessionRefSchema = z.object({
   kind: z.string().min(1).max(64),
@@ -442,7 +440,6 @@ export const cliVersionsSchema = z.object({
 export type CliVersions = z.infer<typeof cliVersionsSchema>;
 
 export const compatWarningReasonSchema = z.enum(["older", "major-mismatch", "unparsable"]);
-export type CompatWarningReason = z.infer<typeof compatWarningReasonSchema>;
 
 /** Non-blocking upstream dependency version drift warning surfaced in `mux.diagnostics`. */
 export const compatWarningSchema = z.object({
@@ -458,7 +455,6 @@ export const compatWarningSchema = z.object({
 export type CompatWarning = z.infer<typeof compatWarningSchema>;
 
 export const sessionHookStateSchema = z.enum(["not_installed", "current", "outdated", "unknown"]);
-export type SessionHookState = z.infer<typeof sessionHookStateSchema>;
 
 /** Per-adapter optional session hook inspection status surfaced in `mux.diagnostics`. */
 export const sessionHookStatusSchema = z.object({
@@ -721,7 +717,6 @@ export const muxPaneCloseRpc = defineRpc({
 });
 
 export const folderSourceSchema = z.enum(["backend", "paseo", "filesystem"]);
-export type FolderSource = z.infer<typeof folderSourceSchema>;
 export const folderSuggestionSchema = z.object({ path: z.string(), source: folderSourceSchema });
 export type FolderSuggestion = z.infer<typeof folderSuggestionSchema>;
 
@@ -744,14 +739,12 @@ export const quotaWindowSchema = z.object({
   resetsAt: z.number().int().positive().optional(),
   label: z.string().max(120).optional(),
 });
-export type QuotaWindowWire = z.infer<typeof quotaWindowSchema>;
 
 export const quotaGroupSchema = z.object({
   label: z.string().min(1).max(120),
   fiveHour: quotaWindowSchema.optional(),
   weekly: quotaWindowSchema.optional(),
 });
-export type QuotaGroupWire = z.infer<typeof quotaGroupSchema>;
 
 /**
  * The input companion (today only Pi's): read its status, install/replace it, or reload a running local agent so it
@@ -776,7 +769,6 @@ export const quotaSnapshotSchema = z.object({
   groups: z.array(quotaGroupSchema).optional(),
   updatedAt: z.string().optional(),
 });
-export type QuotaSnapshotWire = z.infer<typeof quotaSnapshotSchema>;
 
 /**
  * Manual-only quota refresh for a harness adapter exposing `refreshQuota` (never called on timers or startup).

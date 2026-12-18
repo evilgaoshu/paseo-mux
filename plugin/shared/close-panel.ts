@@ -12,7 +12,6 @@ export const ChatClosePanelResultKindSchema = z.enum([
   "refused",
   "unknown",
 ]);
-export type ChatClosePanelResultKind = z.infer<typeof ChatClosePanelResultKindSchema>;
 
 export const ChatClosePanelOutputSchema = z.object({
   result: ChatClosePanelResultKindSchema,

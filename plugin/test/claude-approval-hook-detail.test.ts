@@ -21,10 +21,9 @@ import {
 } from "../server/harness/claude/hook-approval-detail.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
+import { formatHeadTailCommand, sanitizeHookText } from "../server/harness/kit/hook-text-sanitize.js";
 import {
-  formatHeadTailCommand,
   matchesHookCommandOnScreen,
-  sanitizeHookCommand,
   type HookApprovalDetailLookupResult,
   type TuiApprovalHookDetailSource,
 } from "../server/harness/tui-approval-hook.js";
@@ -238,7 +237,7 @@ describe("hook command sanitization and head+tail formatting", () => {
       "bidi:\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\n" +
       "invis:\u200b\u200c\u200d\u2028\u2029\u2060\ufeff\uD800ok🚀";
 
-    const clean = sanitizeHookCommand(hostile);
+    const clean = sanitizeHookText(hostile);
 
     // Preserves LF, TAB, and well-formed emoji; normalizes CRLF -> LF.
     expect(clean).toContain("\n\techo ");

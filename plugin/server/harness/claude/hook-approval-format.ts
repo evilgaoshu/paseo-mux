@@ -29,7 +29,6 @@ export {
   computeHookToolInputHash,
   evaluateConfirmationTransition,
   type HookConfirmationTracker,
-  type HookTurnBoundary,
 } from "./hook-confirmation.js";
 
 export const DEFAULT_HOOK_APPROVAL_WAIT_SECONDS = 30;
@@ -685,40 +684,6 @@ export function buildHookPendingApproval(
     ...(waitMs !== undefined ? { waitMs } : {}),
     createdAt: new Date(admittedAt).toISOString(),
   };
-}
-
-/** Return request IDs of waiting hook entries resolved by validated disk lifecycle events (FIFO per tool event). */
-export function findExternallyResolvedHookIds(
-  waiting: ReadonlyArray<{
-    readonly requestId: string;
-    readonly agentId: string;
-    readonly toolName: string;
-    readonly toolInputHash?: string;
-    readonly ts: number;
-  }>,
-  events: readonly HookEventRecord[],
-): string[] {
-  const ordered = [...waiting].sort((a, b) => a.ts - b.ts);
-  const consumedToolEventIdx = new Set<number>();
-  const resolvedIds: string[] = [];
-  for (const entry of ordered) {
-    let resolved = false;
-    for (let i = 0; i < events.length; i++) {
-      const ev = events[i]!;
-      if (ev.ts < entry.ts) continue;
-      if (isMatchingStopEvent(ev, entry.agentId)) {
-        resolved = true;
-        break;
-      }
-      if (!consumedToolEventIdx.has(i) && isMatchingToolCompletionEvent(ev, entry.agentId, entry.toolName, entry.toolInputHash)) {
-        consumedToolEventIdx.add(i);
-        resolved = true;
-        break;
-      }
-    }
-    if (resolved) resolvedIds.push(entry.requestId);
-  }
-  return resolvedIds;
 }
 
 /**

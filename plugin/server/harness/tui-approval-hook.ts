@@ -4,11 +4,7 @@ import { liveForegroundPids } from "../backend/hook-store.js";
 import { PaneProcessInfoResultSchema } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger, extractErrorCode } from "../log.js";
-import {
-  formatHeadTailCommand,
-  sanitizeHookCommand,
-  sanitizeHookText,
-} from "./kit/hook-text-sanitize.js";
+import { formatHeadTailCommand, sanitizeHookText } from "./kit/hook-text-sanitize.js";
 import { MAX_DIALOG_CHARS } from "./tui-approval-detail.js";
 import {
   computeAllowScope,
@@ -65,8 +61,6 @@ export type HookApprovalDetailLookupResult =
 export interface TuiApprovalHookDetailSource {
   readPendingCommand(query: HookApprovalDetailQuery): Promise<HookApprovalDetailLookupResult>;
 }
-
-export { formatHeadTailCommand, sanitizeHookCommand, sanitizeHookText };
 
 /**
  * Strictly verify that a hook record's raw command matches the command currently visible on screen.
@@ -132,7 +126,7 @@ export function buildHookEnrichedPresentation(
   allowScope: ApprovalAllowScope;
   overviewSummarySource: NonNullable<PendingApproval["overviewSummarySource"]>;
 } {
-  const sanitized = sanitizeHookCommand(match.command);
+  const sanitized = sanitizeHookText(match.command);
   const header = dialog.commandCandidate?.header ?? `${match.toolName} command`;
   const titleLine = dialog.titleLine?.trim() || "";
   const prefix = header ? `${header}\n` : "";

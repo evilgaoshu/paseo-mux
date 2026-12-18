@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { isShellPs1Title } from "../../shared/labels.js";
-import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import type { AgentProbeTable } from "../backend/agent-probes.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
 import { isPlainShellForeground } from "../shell.js";
@@ -108,14 +108,6 @@ export interface HcSpaceDoc {
 
 export function defaultResolveTty(pid: number, deps?: ResolveLocalTtyDeps): Promise<string | null> {
   return resolveLocalProcessTty(pid, deps);
-}
-
-/** Normalize `herdr-core` OSC 7501 `status.app` names to canonical backend/paseo-mux agent kinds. */
-export function mapHcAppToAgentKind(
-  app: string | null | undefined,
-  probes: AgentProbeTable = getDefaultAgentProbes(),
-): string | null {
-  return probes.mapAppHint(app);
 }
 
 export interface HcStatusClassification {

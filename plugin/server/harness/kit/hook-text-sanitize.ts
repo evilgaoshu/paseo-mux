@@ -61,9 +61,6 @@ export function sanitizeHookText(raw: string): string {
   return out;
 }
 
-/** Alias retained for callers that refer to command-specific hook sanitization. */
-export const sanitizeHookCommand = sanitizeHookText;
-
 function safeHeadEnd(text: string, limit: number): number {
   let end = Math.min(text.length, Math.max(0, limit));
   if (end > 0 && end < text.length) {

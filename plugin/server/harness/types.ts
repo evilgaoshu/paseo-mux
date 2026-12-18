@@ -17,7 +17,7 @@ export type {
   DecisionConfirmation,
   InputMode,
 };
-export { InputValidationFreezeError, type InputValidationFreezeReason } from "../backend/types.js";
+export { InputValidationFreezeError } from "../backend/types.js";
 
 export type NativeTurnEnd = "completed" | "aborted" | "error" | "unknown";
 

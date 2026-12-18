@@ -69,18 +69,10 @@ import { HerdrCoreObserver } from "./observer.js";
 import { HerdrCoreAgents } from "./agents.js";
 export {
   DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
-  DEFAULT_HC_MAX_BUFFER_BYTES,
-  DEFAULT_HC_MAX_EVENT_QUEUE,
   HC_FRAME_KIND,
   encodeHcFrame,
   resolveHerdrCoreSocketPath,
 } from "./transport.js";
-export {
-  parseHcWhereLabel,
-  mapHcAppToAgentKind,
-  classifyHcStatusState,
-  mapHcStatusState,
-} from "./parse.js";
 export type { HerdrCoreClientOptions } from "./core.js";
 
 export {

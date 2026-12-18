@@ -2,14 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_MAX_HOOK_TEXT_CHARS,
   formatHeadTailCommand,
-  sanitizeHookCommand,
   sanitizeHookText,
 } from "../server/harness/kit/hook-text-sanitize.js";
-import {
-  formatHeadTailCommand as reexportedFormatHeadTailCommand,
-  sanitizeHookCommand as reexportedSanitizeHookCommand,
-  sanitizeHookText as reexportedSanitizeHookText,
-} from "../server/harness/tui-approval-hook.js";
 import type {
   ApprovalTransport,
   DecisionConfirmation,
@@ -24,11 +18,7 @@ import {
 } from "../shared/decision.js";
 
 describe("kit/hook-text-sanitize", () => {
-  it("exports sanitizeHookText with sanitizeHookCommand as an exact alias and re-exports from tui-approval-hook", () => {
-    expect(sanitizeHookCommand).toBe(sanitizeHookText);
-    expect(reexportedSanitizeHookText).toBe(sanitizeHookText);
-    expect(reexportedSanitizeHookCommand).toBe(sanitizeHookText);
-    expect(reexportedFormatHeadTailCommand).toBe(formatHeadTailCommand);
+  it("caps hook text at 1200 characters by default", () => {
     expect(DEFAULT_MAX_HOOK_TEXT_CHARS).toBe(1200);
   });
 

@@ -22,7 +22,6 @@ export const hookSkippedEventSchema = z.object({
   eventKey: z.string(),
   minVersion: z.string(),
 });
-export type HookSkippedEvent = z.infer<typeof hookSkippedEventSchema>;
 
 export const hookAgentStatusSchema = z.object({
   id: z.string(),
@@ -51,10 +50,8 @@ export const hookActionResultSchema = z.object({
   message: z.string(),
   filesChanged: z.array(z.string()),
 });
-export type HookActionResult = z.infer<typeof hookActionResultSchema>;
 
 export const muxHooksActionSchema = z.enum(["status", "install", "remove"]);
-export type MuxHooksAction = z.infer<typeof muxHooksActionSchema>;
 
 export const muxHooksInputSchema = z.object({
   action: muxHooksActionSchema,

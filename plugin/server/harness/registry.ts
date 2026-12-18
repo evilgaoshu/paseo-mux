@@ -12,7 +12,7 @@ import {
   type AgentProcessProbe,
 } from "../backend/agent-probes.js";
 
-export { createResolver, adapterAcceptsKind, type AdapterResolver } from "./resolve.js";
+export { createResolver } from "./resolve.js";
 
 /** Dedicated adapters win for their backend agent kinds; the generic adapter is the single `"any"` fallback (resolve.ts). */
 export const harnesses: readonly HarnessAdapter[] = [piAdapter, claudeAdapter, codexAdapter, agyAdapter, genericAdapter];

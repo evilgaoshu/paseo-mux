@@ -98,27 +98,23 @@ export const approvalScreenRefusalsSchema = z.object({
   total: nonNegInt(),
   byCode: z.record(z.string(), nonNegInt()).optional(),
 });
-export type ApprovalScreenRefusals = z.infer<typeof approvalScreenRefusalsSchema>;
 
 export const approvalHookDecisionsSchema = z.object({
   allow: nonNegInt(),
   deny: nonNegInt(),
   uncertain: nonNegInt(),
 });
-export type ApprovalHookDecisions = z.infer<typeof approvalHookDecisionsSchema>;
 
 export const approvalHookFallbacksSchema = z.object({
   total: nonNegInt(),
   byReason: z.record(z.string(), nonNegInt()).optional(),
 });
-export type ApprovalHookFallbacks = z.infer<typeof approvalHookFallbacksSchema>;
 
 export const approvalHookConfirmationsSchema = z.object({
   confirmed: nonNegInt(),
   unconfirmed: nonNegInt(),
   contradicted: nonNegInt(),
 });
-export type ApprovalHookConfirmations = z.infer<typeof approvalHookConfirmationsSchema>;
 
 export const approvalStatsSchema = z.object({
   blindCards: nonNegInt(),

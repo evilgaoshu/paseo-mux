@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { withDeadline } from "../server/rpc.js";
-import { FULL_READ_LIMIT, MAX_READ_BYTES, TranscriptSummaryCache, cleanIso, cleanModel, confinedSessionPath, lexicallyInside, foldTranscriptLines, EMPTY_SUMMARY } from "../server/activity.js";
+import { MAX_READ_BYTES, TranscriptSummaryCache, cleanIso, cleanModel, confinedSessionPath, lexicallyInside, foldTranscriptLines, EMPTY_SUMMARY } from "../server/activity.js";
 
 const run = promisify(execFile);
 const line = (o: object) => JSON.stringify(o);
@@ -50,7 +50,7 @@ describe("bounded reads", () => {
     const cache = new TranscriptSummaryCache();
     await cache.read(path, roots);
     const before = cache.bytesRequested;
-    await truncate(path, FULL_READ_LIMIT * 4);
+    await truncate(path, MAX_READ_BYTES * 4);
     await cache.read(path, roots);
     expect(cache.bytesRequested - before).toBeLessThanOrEqual(MAX_READ_BYTES);
   });
