@@ -12,7 +12,9 @@
  *   traversal, nested directories, zip bombs, and bad CRCs) followed by strict
  *   `lstat` + PNG magic/IHDR/CRC/dimension/size/count validation.
  * - Publishes validated PNGs to the dedicated orphan branch `ui-previews` under
- *   `pr-<number>/<short-sha>/`, pruning stale older SHA folders for that PR.
+ *   `pr-<number>/<short-sha>/`, pruning stale older SHA folders for that PR and the
+ *   `pr-<n>/` folders of PRs that are no longer open. Every publish force-pushes ONE
+ *   parentless commit, so the branch never accumulates history.
  * - Maintains ONE sticky PR comment delimited by HTML markers.
  */
 
@@ -790,7 +792,6 @@ export function formatScreenshotLabel(filename) {
  *   repository: string;
  *   prNumber: number;
  *   headSha: string;
- *   previewCommitSha: string;
  *   previewBranch: string;
  *   runId: number | string;
  *   runUrl: string;
@@ -804,7 +805,6 @@ export function renderPreviewSection({
   repository,
   prNumber,
   headSha,
-  previewCommitSha,
   previewBranch,
   runId,
   runUrl,
@@ -817,11 +817,15 @@ export function renderPreviewSection({
   const commitUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commit/${encodeURIComponent(headSha)}`;
   const assetDir = `pr-${prNumber}/${shortSha}`;
 
+  // Branch-path URLs, not commit-SHA URLs: every publish force-pushes a new parentless commit,
+  // so earlier commits become unreachable. `assetDir` already pins the PR head SHA.
+  const branchPath = previewBranch.split("/").map(encodeURIComponent).join("/");
+
   /**
    * @param {string} filename
    */
   const buildImageUrl = (filename) =>
-    `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(previewCommitSha)}/${assetDir}/${encodeURIComponent(filename)}`;
+    `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${branchPath}/${assetDir}/${encodeURIComponent(filename)}`;
 
   const desktop = screenshots.filter((s) => s.group === "desktop");
   const mobile = screenshots.filter((s) => s.group === "mobile");
@@ -998,8 +1002,13 @@ function sleep(ms) {
 }
 
 /**
- * Publish validated screenshots to the orphan `ui-previews` branch at `pr-<prNumber>/<shortSha>/`,
- * pruning older SHA folders under `pr-<prNumber>/` and retrying on non-fast-forward push races.
+ * Publish validated screenshots to the orphan `ui-previews` branch at `pr-<prNumber>/<shortSha>/`.
+ *
+ * Starts from the branch's current tree, prunes older SHA folders under `pr-<prNumber>/` and the
+ * `pr-<n>/` folders of PRs missing from `openPrNumbers` (all other folders are kept when it is
+ * `null`), then force-pushes the result as ONE parentless commit with `--force-with-lease`
+ * against the tip it read, so the branch never accumulates history. A lost lease (another
+ * publish won the race) is retried from the new tip.
  *
  * @param {{
  *   remoteUrl: string;
@@ -1007,6 +1016,7 @@ function sleep(ms) {
  *   prNumber: number;
  *   headSha: string;
  *   screenshots: readonly Pick<ValidatedScreenshot, "name" | "buffer">[];
+ *   openPrNumbers?: ReadonlySet<number> | null;
  *   token?: string;
  *   maxRetries?: number;
  *   onBeforePush?: (attempt: number) => void | Promise<void>;
@@ -1019,6 +1029,7 @@ export async function publishToPreviewBranch({
   prNumber,
   headSha,
   screenshots,
+  openPrNumbers = null,
   token,
   maxRetries = MAX_PUSH_RETRIES,
   onBeforePush,
@@ -1097,15 +1108,26 @@ export async function publishToPreviewBranch({
         }
       }
 
+      // Tip this publish starts from; the push lease expects it (empty = branch must not exist).
+      let leaseSha = "";
       if (fetchedRemote) {
-        runGit(["checkout", "-q", "-B", previewBranch, `refs/remotes/origin/${previewBranch}`], {
-          cwd: workDir,
-        });
+        leaseSha = runGit(["rev-parse", `refs/remotes/origin/${previewBranch}`], { cwd: workDir });
+        runGit(["checkout", "-q", "-B", previewBranch, leaseSha], { cwd: workDir });
       } else {
         runGit(["checkout", "-q", "--orphan", previewBranch], { cwd: workDir });
       }
 
-      // Prune stale older SHA folders for this PR while preserving all other PRs.
+      // Drop folders of PRs that are no longer open. Without a trusted open-PR list, keep them.
+      if (openPrNumbers) {
+        for (const entry of fs.readdirSync(workDir)) {
+          const match = /^pr-([1-9]\d*)$/.exec(entry);
+          if (match && Number(match[1]) !== prNumber && !openPrNumbers.has(Number(match[1]))) {
+            fs.rmSync(path.join(workDir, entry), { recursive: true, force: true });
+          }
+        }
+      }
+
+      // Prune stale older SHA folders for this PR.
       const prDir = path.join(workDir, `pr-${prNumber}`);
       fs.rmSync(prDir, { recursive: true, force: true });
       const targetDir = path.join(prDir, shortSha);
@@ -1128,14 +1150,19 @@ export async function publishToPreviewBranch({
       }
 
       runGit(["add", "-A"], { cwd: workDir });
-      const status = runGit(["status", "--porcelain"], { cwd: workDir });
-      if (status.length === 0 && fetchedRemote) {
-        const commitSha = runGit(["rev-parse", "HEAD"], { cwd: workDir });
-        return { commitSha, assetDir, attempts: attempt };
+      const tree = runGit(["write-tree"], { cwd: workDir });
+      if (fetchedRemote) {
+        const tipTree = runGit(["rev-parse", `${leaseSha}^{tree}`], { cwd: workDir });
+        // Read the raw commit: `rev-list --parents` hides parents of a shallow (`--depth=1`) tip.
+        const tipIsRoot = !/^parent /m.test(runGit(["cat-file", "commit", leaseSha], { cwd: workDir }));
+        if (tree === tipTree && tipIsRoot) {
+          return { commitSha: leaseSha, assetDir, attempts: attempt };
+        }
       }
 
-      runGit(
-        ["commit", "-q", "-m", `chore(ui-preview): publish screenshots for PR #${prNumber} (${shortSha})`],
+      // No `-p`: the new commit replaces the branch instead of extending its history.
+      const commitSha = runGit(
+        ["commit-tree", tree, "-m", `chore(ui-preview): publish screenshots for PR #${prNumber} (${shortSha})`],
         { cwd: workDir },
       );
 
@@ -1143,13 +1170,16 @@ export async function publishToPreviewBranch({
         await onBeforePush(attempt);
       }
 
-      runGit(["push", remoteUrl, `HEAD:refs/heads/${previewBranch}`], {
-        cwd: workDir,
-        env: gitAuthEnv,
-        secrets,
-      });
+      runGit(
+        [
+          "push",
+          `--force-with-lease=refs/heads/${previewBranch}:${leaseSha}`,
+          remoteUrl,
+          `${commitSha}:refs/heads/${previewBranch}`,
+        ],
+        { cwd: workDir, env: gitAuthEnv, secrets },
+      );
 
-      const commitSha = runGit(["rev-parse", "HEAD"], { cwd: workDir });
       return { commitSha, assetDir, attempts: attempt };
     } catch (err) {
       lastError = err;
@@ -1158,6 +1188,7 @@ export async function publishToPreviewBranch({
         msg.includes("non-fast-forward") ||
         msg.includes("fetch first") ||
         msg.includes("[rejected]") ||
+        msg.includes("stale info") ||
         msg.includes("cannot lock ref");
       if (isRace && attempt < maxRetries) {
         const backoffMs = 250 * attempt + Math.floor(Math.random() * 150);
@@ -1406,6 +1437,33 @@ export async function upsertPullRequestComment({ gh, repository, prNumber, secti
 }
 
 /**
+ * List the numbers of all open PRs, or `null` when the list cannot be trusted (request error,
+ * malformed entry). Callers treat `null` as "keep every other PR's folder" (fail safe).
+ *
+ * @param {{ gh: ReturnType<typeof createGitHubClient>; repository: string }} params
+ * @returns {Promise<Set<number> | null>}
+ */
+export async function listOpenPullRequestNumbers({ gh, repository }) {
+  try {
+    const pulls = await gh.paginate(`/repos/${repository}/pulls?state=open`);
+    /** @type {Set<number>} */
+    const numbers = new Set();
+    for (const pr of pulls) {
+      if (pr?.state !== "open" || !Number.isInteger(pr?.number) || pr.number <= 0) {
+        return null;
+      }
+      numbers.add(pr.number);
+    }
+    return numbers;
+  } catch (err) {
+    console.warn(
+      `[ui-preview] Listing open PRs failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+}
+
+/**
  * Parse a strictly positive integer from a string input, or null if empty.
  * @param {string | undefined} raw
  * @param {string} fieldName
@@ -1453,7 +1511,6 @@ function maybeRunLocalDryRun(argv) {
     repository,
     prNumber,
     headSha,
-    previewCommitSha: previewBranch,
     previewBranch,
     runId,
     runUrl: `https://github.com/${repository}/actions/runs/${runId}`,
@@ -1643,6 +1700,11 @@ async function main() {
       return;
     }
 
+    const openPrNumbers = await listOpenPullRequestNumbers({ gh, repository });
+    if (openPrNumbers === null) {
+      console.warn("[ui-preview] Could not list open PRs; keeping every other PR's folder this time.");
+    }
+
     const remoteUrl = `https://github.com/${repository}.git`;
     const published = await publishToPreviewBranch({
       remoteUrl,
@@ -1650,6 +1712,7 @@ async function main() {
       prNumber,
       headSha,
       screenshots: validated.accepted,
+      openPrNumbers,
       token,
     });
     console.log(
@@ -1660,7 +1723,6 @@ async function main() {
       repository,
       prNumber,
       headSha,
-      previewCommitSha: published.commitSha,
       previewBranch,
       runId,
       runUrl,
