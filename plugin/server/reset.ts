@@ -125,6 +125,7 @@ function normalizeResetInputs(
     ...(origin.paneId ? { paneId: origin.paneId } : {}),
     ...(normalizedOrigin.model ? { model: normalizedOrigin.model } : {}),
     ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
+    ...(origin.mode ? { mode: origin.mode } : {}),
   };
   const rawConfigModel = typeof config.model === "string" ? config.model.trim() : "";
   const isNativeDefault = rawConfigModel === NATIVE_DEFAULT_MODEL;
@@ -177,6 +178,11 @@ export async function resetAgentInPane(
     origin,
     deps.catalogModels,
   );
+  try {
+    launch.args(effectiveConfig);
+  } catch (error) {
+    throw new LaunchError(describe(error), "start_rejected");
+  }
   const planOptions =
     deps.nativeDefaultSelectable !== undefined
       ? { nativeDefaultSelectable: deps.nativeDefaultSelectable }

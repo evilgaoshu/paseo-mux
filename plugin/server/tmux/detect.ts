@@ -187,6 +187,7 @@ export function classifyTmuxScreenStatus(
       // The trust question sits above a wrapped explanation and the option list, so look further up than bottom8.
       // Never match the bare "Enter to confirm · Esc to cancel" footer: Claude's own pickers share it.
       bottom12.includes("is this a project you created or one you trust?") ||
+      bottom12.includes("warning: claude code running in bypass permissions mode") ||
       (bottom8.includes("allow once") && bottom8.includes("allow always")) ||
       (bottom8.includes("1. yes") && (bottom8.includes("2. yes") || bottom8.includes("2. no")) && bottom8.includes("esc to cancel"))
     ) {

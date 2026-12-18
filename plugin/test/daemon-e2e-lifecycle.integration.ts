@@ -125,6 +125,7 @@ interface FakeClaudeEvent {
   pid: number;
   sessionId: string;
   event: string;
+  argv?: string[];
   text?: string;
   whileWorking?: boolean;
   command?: string;
@@ -445,7 +446,12 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       });
 
       const env = sandboxEnv(root, paseoHome, socket, stubBinDir, eventLogPath, gateDir, hcSocketPath);
-      const hcServerEnv: NodeJS.ProcessEnv = { ...env };
+      const hcServerEnv: NodeJS.ProcessEnv = {
+        ...env,
+        // Prepend `binDir` so panes spawned by `herdr-core` resolve `claude` -> deterministic `fake-claude`
+        // while keeping `binDir` off Paseo daemon's own PATH.
+        PATH: env.PATH ? `${binDir}${delimiter}${env.PATH}` : binDir,
+      };
       delete hcServerEnv.HC_SOCKET;
 
       const trackedHcPids = new Set<number>();
@@ -1133,6 +1139,61 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       const eventsAfterFreeze = await readEvents(ctx.eventLogPath);
       expect(eventsAfterFreeze.filter((e) => e.event === "prompt_received" && e.text === forbiddenText)).toEqual([]);
       expect(eventsAfterFreeze.filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
+    }, 60_000);
+
+    it("7b. launches mux-claude with selected permission mode (--permission-mode bypassPermissions) and rejects invalid modes cleanly", async () => {
+      const panesBefore = await driver.countBackendPanes(ctx);
+
+      // Invalid permission mode must fail cleanly before spawning any pane.
+      await expect(
+        ctx.client.createAgent({
+          provider: "mux-claude",
+          cwd: ctx.workDir,
+          modeId: "invalid-e2e-mode",
+        }),
+      ).rejects.toThrow();
+      expect(await driver.countBackendPanes(ctx)).toBe(panesBefore);
+
+      // Rex is feature-frozen and macOS Rex blocks reset PATH via `/usr/bin/login`; verify real launch argv on tmux & herdr-core.
+      if (driver.backend === "rex") return;
+
+      if (driver.backend === "tmux") {
+        // Use a non-login `/bin/sh` with `binDir` first on PATH so macOS `/etc/profile` (`path_helper`)
+        // cannot reorder `/opt/homebrew/bin` ahead of the deterministic `fake-claude` binary.
+        await ctx.tmux([
+          "set-option",
+          "-g",
+          "default-command",
+          `env PATH=${JSON.stringify(`${ctx.binDir}${delimiter}${ctx.env.PATH ?? ""}`)} /bin/sh`,
+        ]);
+      }
+
+      try {
+        const existingPids = new Set((await readEvents(ctx.eventLogPath)).map((e) => e.pid));
+        const launched = await ctx.client.createAgent({
+          provider: "mux-claude",
+          cwd: ctx.workDir,
+          modeId: "bypassPermissions",
+        });
+        expect(launched.id).toBeTruthy();
+
+        const modeInit = await waitFor("fake-claude launched with --permission-mode bypassPermissions", async () => {
+          const events = await readEvents(ctx.eventLogPath);
+          return events.find(
+            (e) => e.event === "session_init" && e.reason === "startup" && !existingPids.has(e.pid),
+          );
+        });
+        const argv = modeInit.argv ?? [];
+        const flagIdx = argv.indexOf("--permission-mode");
+        expect(flagIdx, `expected --permission-mode in launched argv: ${JSON.stringify(argv)}`).toBeGreaterThanOrEqual(0);
+        expect(argv[flagIdx + 1]).toBe("bypassPermissions");
+
+        await ctx.client.archiveAgent(launched.id).catch(() => undefined);
+      } finally {
+        if (driver.backend === "tmux") {
+          await ctx.tmux(["set-option", "-gu", "default-command"]).catch(() => undefined);
+        }
+      }
     }, 60_000);
 
     it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {

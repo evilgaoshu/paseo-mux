@@ -2,7 +2,7 @@ import type {
   ProviderCatalog, ProviderConfigChanges, ProviderConfigState, ProviderModel, ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import { InputValidationFreezeError } from "./backend/types.js";
-import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, TranscriptSnapshot } from "./harness/types.js";
+import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, PermissionModesSpec, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
 import { terminalOverlayBlockMessage } from "./slash-commands.js";
@@ -20,6 +20,8 @@ const REFRESH_TIMEOUT_MS = 4000;
 export interface ModelCacheOptions {
   /** Whether the adapter can launch new panes; attach-only adapters use an attach-only fallback label. */
   canLaunch?: boolean;
+  /** Optional permission modes declared by the adapter (exposed even before model discovery completes). */
+  permissionModes?: PermissionModesSpec;
 }
 
 const DEFAULT_FALLBACK_MODEL_LABEL = "Configured default";
@@ -56,11 +58,13 @@ export class ModelCache {
   private readAt = 0;
   private liveRevision = 0;
   private readonly fallbackModelLabel: string;
+  private readonly permissionModes: PermissionModesSpec | undefined;
   private readonly observedRuntime = new Map<string, Set<string>>();
 
   constructor(options?: ModelCacheOptions) {
     this.fallbackModelLabel =
       options?.canLaunch === false ? ATTACH_ONLY_FALLBACK_MODEL_LABEL : DEFAULT_FALLBACK_MODEL_LABEL;
+    this.permissionModes = options?.permissionModes;
   }
   update(config: HarnessConfig, options?: { live?: boolean }): void {
     this.config = config;
@@ -148,7 +152,12 @@ export class ModelCache {
       });
     }
 
-    if (this.observedRuntime.size === 0) return { models, modes: [] };
+    const modeFields = {
+      modes: [...(this.permissionModes?.modes ?? [])],
+      ...(this.permissionModes?.defaultMode ? { defaultMode: this.permissionModes.defaultMode } : {}),
+    };
+
+    if (this.observedRuntime.size === 0) return { models, ...modeFields };
 
     for (const [modelId, levels] of this.observedRuntime) {
       const existingIndex = models.findIndex(
@@ -184,7 +193,7 @@ export class ModelCache {
       });
     }
 
-    return { models, modes: [] };
+    return { models, ...modeFields };
   }
 }
 
@@ -213,13 +222,19 @@ export class ConfigController {
   private emittedKey: string | null = null;
   private initialModel: string | undefined;
   private initialThinkingOption: string | undefined;
+  private initialMode: string | undefined;
   private resetSeed: { model?: string; thinkingOption?: string } | null = null;
   private publishedModel: string | undefined;
   private publishedThinkingOption: string | undefined;
   private readonly answers = new Map<PendingRequest, (message: string, code: string) => void>();
 
   constructor(private readonly session: MuxHarnessSession) {
-    this.cache = session.deps.modelCache ?? new ModelCache({ canLaunch: Boolean(session.adapter.launch) });
+    this.cache =
+      session.deps.modelCache ??
+      new ModelCache({
+        canLaunch: Boolean(session.adapter.launch),
+        ...(session.adapter.permissionModes ? { permissionModes: session.adapter.permissionModes } : {}),
+      });
   }
 
   private normalizeSelection(selection: {
@@ -252,19 +267,23 @@ export class ConfigController {
   }
 
   /** Record the initial Paseo session config so `muxOrigin` reflects what Paseo will clone on `/clear` or `/new`. */
-  seedInitialConfig(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): void {
+  seedInitialConfig(config: Pick<ProviderSessionConfig, "model" | "thinkingOption" | "mode">): void {
     const normalized = this.normalizeSelection(config);
     this.initialModel = normalized.model ?? this.resetSeed?.model;
     this.initialThinkingOption = normalized.thinkingOption ?? this.resetSeed?.thinkingOption;
+    const rawMode = typeof config.mode === "string" ? config.mode.trim() : "";
+    this.initialMode = rawMode || undefined;
   }
 
-  /** Effective Paseo-side model and thinking selection currently known for this session. */
-  effectiveConfig(): { model?: string; thinkingOption?: string } {
+  /** Effective Paseo-side model, thinking, and mode selection currently known for this session. */
+  effectiveConfig(): { model?: string; thinkingOption?: string; mode?: string } {
     const model = this.publishedModel ?? this.initialModel;
     const thinkingOption = this.publishedThinkingOption ?? this.initialThinkingOption;
+    const mode = this.initialMode;
     return {
       ...(model ? { model } : {}),
       ...(thinkingOption ? { thinkingOption } : {}),
+      ...(mode ? { mode } : {}),
     };
   }
 
@@ -329,7 +348,7 @@ export class ConfigController {
       ...(selection?.model ? { model: selection.model } : {}),
       ...(thinkingOption !== undefined ? { thinkingOption } : {}),
       models: [],
-      modes: [],
+      modes: [...(this.adapter.permissionModes?.modes ?? [])],
       thinkingOptions: [],
       ...(providerOptions ? { providerOptions } : {}),
     };
@@ -532,6 +551,9 @@ export class ConfigController {
       ) {
         return fail("The terminal backend cannot be changed after a session has opened", "unsupported");
       }
+      if (changes.mode !== undefined) {
+        return fail("The permission mode of a running terminal session can only be changed in the terminal", "unsupported");
+      }
       if (!supportsConfigure(this.adapter)) return fail("Changing the model or thinking level is not supported", "unsupported");
       if (state.outcome !== "active") return fail("This conversation is read-only; model and thinking level cannot be changed", "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
@@ -539,7 +561,6 @@ export class ConfigController {
       if (overlayMessage) return fail(overlayMessage, "not_written");
       if (state.admitting || state.tracker.activeTurn || state.pending) return fail("The agent is working; change the model between turns", "busy");
       if (
-        (changes.mode !== undefined && changes.mode !== null) ||
         Object.keys(changes.settings ?? {}).length ||
         Object.keys(changes.providerOptions ?? {}).length
       ) {

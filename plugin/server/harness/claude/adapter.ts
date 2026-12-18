@@ -10,6 +10,7 @@ import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
 import { createClaudeHookApprovalRuntime } from "./hook-approval-decision.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
+import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 import type {
   HarnessAdapter,
   HarnessHostContext,
@@ -296,6 +297,7 @@ export const claudeAdapter: ClaudeAdapter = {
     kind: "claude",
     args: (config: ProviderSessionConfig): string[] => claudeLaunchArgs(config),
   },
+  permissionModes: CLAUDE_PERMISSION_MODES,
   readCatalog: (ctx) => readClaudeCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
   getCatalogCacheKey: (options) => claudeCatalogCacheKey(options),
   inProcessResetCommand: "/clear",

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
 import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../types.js";
+import { codexModeLaunchArgs } from "./modes.js";
 import { codexHome } from "./paths.js";
 
 const MAX_MODELS_CACHE_BYTES = 4 * 1024 * 1024;
@@ -36,7 +37,7 @@ export function isSafeCodexModelId(value: string): boolean {
 }
 
 /** Build `codex` launch CLI arguments from a Paseo session config. */
-export function codexLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): string[] {
+export function codexLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption" | "mode">): string[] {
   const args: string[] = [];
   const model = typeof config.model === "string" ? config.model.trim() : "";
   if (model && model !== NATIVE_DEFAULT_MODEL && isSafeCodexModelId(model)) {
@@ -47,6 +48,7 @@ export function codexLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "t
   if (effort && CODEX_EFFORT_SET.has(effort)) {
     args.push("-c", `model_reasoning_effort=${effort}`);
   }
+  args.push(...codexModeLaunchArgs(config.mode));
   return args;
 }
 
@@ -258,6 +260,6 @@ export async function codexCatalogCacheKey(options?: {
     fileStatKey(join(base, "config.toml")),
   ]);
   return createHash("sha256")
-    .update(JSON.stringify(["codex/1", base, modelsCacheStat, configTomlStat]))
+    .update(JSON.stringify(["codex/2", base, modelsCacheStat, configTomlStat]))
     .digest("hex");
 }

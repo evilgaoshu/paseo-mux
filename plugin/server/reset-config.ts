@@ -8,6 +8,8 @@ export interface ResetOrigin {
   readonly model?: string;
   /** Previous Paseo session's effective thinking option, used to detect whether `/clear` / `/new` changed it. */
   readonly thinkingOption?: string;
+  /** Previous Paseo session's effective permission mode, used to detect whether `/clear` / `/new` changed it. */
+  readonly mode?: string;
 }
 
 export function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
@@ -15,19 +17,36 @@ export function sameStringArray(a: readonly string[], b: readonly string[]): boo
 }
 
 /**
- * True when every `[flag, value]` pair in `requiredArgs` is already the active (last) setting
- * for that flag in `argv` (handles `--flag value` and `--flag=value`, stopping at `--`).
+ * True when every flag in `requiredArgs` (either a `[flag, value]` pair or a standalone boolean `--flag`
+ * such as `--approve-for-me`) is already the active setting in `argv` (handles `--flag value`, `--flag=value`,
+ * and standalone boolean flags, stopping at `--`).
  */
-export function argvAlreadyHasFlagPairs(
+export function argvAlreadyHasFlags(
   argv: readonly string[] | null | undefined,
   requiredArgs: readonly string[],
 ): boolean {
   if (requiredArgs.length === 0) return true;
-  if (!argv || argv.length < 2 || requiredArgs.length % 2 !== 0) return false;
-  for (let p = 0; p < requiredArgs.length; p += 2) {
+  if (!argv || argv.length < 2) return false;
+  for (let p = 0; p < requiredArgs.length; ) {
     const flag = requiredArgs[p]!;
-    const value = requiredArgs[p + 1]!;
     if (!flag.startsWith("-")) return false;
+    const next = requiredArgs[p + 1];
+    const isPair = next !== undefined && !next.startsWith("-");
+    if (!isPair) {
+      let found = false;
+      for (let i = 1; i < argv.length; i++) {
+        const token = argv[i]!;
+        if (token === "--") break;
+        if (token === flag && (i + 1 >= argv.length || argv[i + 1]!.startsWith("-"))) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+      p += 1;
+      continue;
+    }
+    const value = next;
     const eqIndex = value.indexOf("=");
     const keyPrefix = eqIndex > 0 ? value.slice(0, eqIndex + 1) : null;
     let lastValue: string | undefined;
@@ -48,6 +67,7 @@ export function argvAlreadyHasFlagPairs(
       }
     }
     if (lastValue !== value) return false;
+    p += 2;
   }
   return true;
 }
@@ -91,7 +111,7 @@ function planField(
     return { unchanged, clear: !unchanged && requestedArgs.length === 0 };
   }
   if (requestedArgs.length === 0) return { unchanged: true, clear: false };
-  return { unchanged: argvAlreadyHasFlagPairs(leaderArgv, requestedArgs), clear: false };
+  return { unchanged: argvAlreadyHasFlags(leaderArgv, requestedArgs), clear: false };
 }
 
 export interface ResetConfigPlanOptions {
@@ -109,7 +129,7 @@ function planFields(
   origin: ResetOrigin,
   leaderArgv: readonly string[] | null | undefined,
   options?: ResetConfigPlanOptions,
-): { model: FieldPlan; thinking: FieldPlan } {
+): { model: FieldPlan; thinking: FieldPlan; mode: FieldPlan } {
   const rawRequestedModel = trimmedString(config.model);
   const requestedModel =
     rawRequestedModel === NATIVE_DEFAULT_MODEL && options?.nativeDefaultSelectable === false
@@ -118,22 +138,31 @@ function planFields(
   const model = planField(
     requestedModel,
     trimmedString(origin.model),
-    (value) => (value === NATIVE_DEFAULT_MODEL ? [] : launchArgsFn({ ...config, model: value, thinkingOption: undefined })),
+    (value) =>
+      value === NATIVE_DEFAULT_MODEL
+        ? []
+        : launchArgsFn({ ...config, model: value, thinkingOption: undefined, mode: undefined }),
     leaderArgv,
   );
   const thinking = planField(
     trimmedString(config.thinkingOption),
     trimmedString(origin.thinkingOption),
-    (value) => launchArgsFn({ ...config, model: undefined, thinkingOption: value }),
+    (value) => launchArgsFn({ ...config, model: undefined, thinkingOption: value, mode: undefined }),
     leaderArgv,
   );
-  return { model, thinking };
+  const mode = planField(
+    trimmedString(config.mode),
+    trimmedString(origin.mode),
+    (value) => launchArgsFn({ ...config, model: undefined, thinkingOption: undefined, mode: value }),
+    leaderArgv,
+  );
+  return { model, thinking, mode };
 }
 
 /**
- * True when `config` does not require changing model or thinking/effort relative to the running
- * session (so Stage 1 in-process `/clear` or `/new` preserves the user's configuration without
- * killing and restarting the agent).
+ * True when `config` does not require changing model, thinking/effort, or permission mode relative
+ * to the running session (so Stage 1 in-process `/clear` or `/new` preserves the user's
+ * configuration without killing and restarting the agent).
  */
 export function isLaunchConfigUnchangedForInProcessReset(
   launchArgsFn: LaunchArgsFn,
@@ -142,8 +171,8 @@ export function isLaunchConfigUnchangedForInProcessReset(
   leaderArgv: readonly string[] | null | undefined,
   options?: ResetConfigPlanOptions,
 ): boolean {
-  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv, options);
-  return model.unchanged && thinking.unchanged;
+  const { model, thinking, mode } = planFields(launchArgsFn, config, origin, leaderArgv, options);
+  return model.unchanged && thinking.unchanged && mode.unchanged;
 }
 
 export interface InPaneResetConfigPlan {
@@ -155,7 +184,7 @@ export interface InPaneResetConfigPlan {
    * Launch-flag kinds a Stage 2 restart must drop from the reused argv (passed to `stripSessionArgsFromArgv`,
    * which knows each agent's flags) because the replacement explicitly went back to the CLI default.
    */
-  readonly clearArgv: { readonly model: boolean; readonly thinking: boolean };
+  readonly clearArgv: { readonly model: boolean; readonly thinking: boolean; readonly mode: boolean };
 }
 
 /**
@@ -172,7 +201,7 @@ export function planInPaneResetConfig(
   const requestedModel = trimmedString(config.model);
   const configureModel = requestedModel && requestedModel !== NATIVE_DEFAULT_MODEL ? requestedModel : undefined;
   const configureThinking = trimmedString(config.thinkingOption) || undefined;
-  const { model, thinking } = planFields(launchArgsFn, config, origin, leaderArgv, options);
+  const { model, thinking, mode } = planFields(launchArgsFn, config, origin, leaderArgv, options);
   const configureChanges =
     configureModel !== undefined || configureThinking !== undefined
       ? {
@@ -181,11 +210,11 @@ export function planInPaneResetConfig(
         }
       : null;
   return {
-    unchanged: model.unchanged && thinking.unchanged,
-    // A live `configure` cannot select "the CLI default"; going back to it needs a restart.
-    canUseLiveConfigure: !(requestedModel === NATIVE_DEFAULT_MODEL && !model.unchanged),
+    unchanged: model.unchanged && thinking.unchanged && mode.unchanged,
+    // A live `configure` cannot select "the CLI default" or change permission mode; either needs a restart.
+    canUseLiveConfigure: !(requestedModel === NATIVE_DEFAULT_MODEL && !model.unchanged) && mode.unchanged,
     configureChanges,
     stage2Config: requestedModel === NATIVE_DEFAULT_MODEL ? { ...config, model: undefined } : config,
-    clearArgv: { model: model.clear, thinking: thinking.clear },
+    clearArgv: { model: model.clear, thinking: thinking.clear, mode: mode.clear },
   };
 }

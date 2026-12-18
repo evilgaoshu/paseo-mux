@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ProviderEventSchema, type ProviderEvent, type ProviderPrompt } from "@getpaseo/plugin/server/provider";
+import { CLAUDE_PERMISSION_MODES } from "../server/harness/claude/modes.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { capabilitiesFor } from "../server/session-types.js";
 import { bindingOf } from "../server/binding.js";
@@ -166,12 +167,41 @@ it("refuses with stable codes: unsupported adapter, mode/settings, busy, disconn
   const unsupported = await setup({ withConfig: false });
   await unsupported.session.configure("u", { model: "x" });
   expect(answers(unsupported.events, "u")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  await unsupported.session.configure("u-mode", { mode: "plan" });
+  expect(answers(unsupported.events, "u-mode")).toMatchObject([
+    {
+      type: "request.failed",
+      error: {
+        code: "unsupported",
+        message: "The permission mode of a running terminal session can only be changed in the terminal",
+      },
+    },
+  ]);
 
   const { session, events, live, store, agent } = await setup();
   await session.configure("mode", { mode: "plan" });
+  await session.configure("mode-null", { mode: null });
   await session.configure("settings", { settings: { a: true } });
-  expect(answers(events, "mode")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(answers(events, "mode")).toMatchObject([
+    {
+      type: "request.failed",
+      error: {
+        code: "unsupported",
+        message: "The permission mode of a running terminal session can only be changed in the terminal",
+      },
+    },
+  ]);
+  expect(answers(events, "mode-null")).toMatchObject([
+    {
+      type: "request.failed",
+      error: {
+        code: "unsupported",
+        message: "The permission mode of a running terminal session can only be changed in the terminal",
+      },
+    },
+  ]);
   expect(answers(events, "settings")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(live.configureCalls).toEqual([]);
 
   // An unfinished native turn (started in the terminal) is busy.
   store.append({ id: "u2", kind: "user", text: "terminal question" });
@@ -195,6 +225,14 @@ it("refuses with stable codes: unsupported adapter, mode/settings, busy, disconn
   await session.configure("ro", { model: "fake/plain" });
   expect(answers(events, "ro")).toMatchObject([{ type: "request.failed", error: { code: "read_only" } }]);
   expect(live.configureCalls).toEqual([]);
+});
+
+it("emits adapter.permissionModes.modes in session.config state even when config is null", async () => {
+  const { session, events, adapter } = await setup({ withConfig: false });
+  (adapter as { permissionModes?: typeof CLAUDE_PERMISSION_MODES }).permissionModes = CLAUDE_PERMISSION_MODES;
+  session.config.publishProviderOptions({ testKey: "v" });
+  const latest = configs(events).at(-1);
+  expect(latest?.modes).toEqual(CLAUDE_PERMISSION_MODES.modes);
 });
 
 it("is busy while another configure or a prompt admission is in progress", async () => {
