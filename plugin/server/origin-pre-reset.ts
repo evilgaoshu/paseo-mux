@@ -1,4 +1,5 @@
-import type { AgentSessionRef } from "./backend/protocol.js";
+import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
+import { sameRef, sessionRefOf } from "./binding.js";
 import type { PaseoSessionApi } from "./host.js";
 
 /**
@@ -18,6 +19,8 @@ export const PRE_RESET_ARCHIVE_WINDOW_MS = 60_000;
 /** Paseo opens the draft before it archives the chat, so the probe may arrive first. */
 const ARCHIVE_WAIT_MS = 5_000;
 const ARCHIVE_POLL_MS = 250;
+/** A Stage 2 restart can return before the backend reports the new session; wait this long for it. */
+const FRESH_REF_WAIT_MS = 10_000;
 /** Upper bound for the whole background reset (Stage 2 restarts wait up to 30 s for the agent to start). */
 export const PRE_RESET_TIMEOUT_MS = 45_000;
 
@@ -31,6 +34,8 @@ export interface PreResetStore {
   /** Reserve `agentId`; `false` when a reset for it already started. */
   start(agentId: string, entry: PreReset): boolean;
   take(agentId: string): PreReset | undefined;
+  /** Drop `entry` if it is still the one stored for `agentId`, so a later probe can start again. */
+  release(agentId: string, entry: PreReset): void;
 }
 
 export function createPreResetStore(): PreResetStore {
@@ -50,6 +55,9 @@ export function createPreResetStore(): PreResetStore {
       const entry = entries.get(agentId);
       entries.delete(agentId);
       return entry;
+    },
+    release(agentId, entry) {
+      if (entries.get(agentId) === entry) entries.delete(agentId);
     },
   };
 }
@@ -94,6 +102,43 @@ export async function archivedRecently(
       return Number.isFinite(at) && now() - at <= PRE_RESET_ARCHIVE_WINDOW_MS;
     }
     if (now() >= deadline) return false;
+    await sleep(ARCHIVE_POLL_MS, signal);
+  }
+}
+
+/** The pane's live session ref (`null` when the pane or its ref is not reported, or the read failed). */
+export async function liveSessionRef(
+  listAgents: (signal?: AbortSignal, terminalId?: string) => Promise<AgentInfo[]>,
+  pane: { terminalId: string; paneId?: string },
+  signal: AbortSignal,
+): Promise<AgentSessionRef | null> {
+  try {
+    const agent = (await listAgents(signal, pane.terminalId)).find(
+      (candidate) => candidate.terminal_id === pane.terminalId && (!pane.paneId || candidate.pane_id === pane.paneId),
+    );
+    return agent ? sessionRefOf(agent) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The session a reset left in the pane. A Stage 2 restart can return before the backend reports it, so poll briefly
+ * for a ref other than the one the pane had before the reset; `null` when none shows up.
+ */
+export async function waitForFreshRef(
+  listAgents: (signal?: AbortSignal, terminalId?: string) => Promise<AgentInfo[]>,
+  pane: { terminalId: string; paneId: string },
+  previous: AgentSessionRef | null,
+  signal: AbortSignal,
+  now: () => number = Date.now,
+): Promise<AgentSessionRef | null> {
+  const deadline = now() + FRESH_REF_WAIT_MS;
+  for (;;) {
+    if (signal.aborted) return null;
+    const ref = await liveSessionRef(listAgents, pane, signal);
+    if (ref && !sameRef(ref, previous)) return ref;
+    if (now() >= deadline) return null;
     await sleep(ARCHIVE_POLL_MS, signal);
   }
 }

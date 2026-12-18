@@ -1,4 +1,5 @@
 import type { AgentSessionRef } from "./backend/protocol.js";
+import { sameRef } from "./binding.js";
 import type { PinnedSessionDeps, ProviderOpenContext, SessionOpenInput } from "./provider-open.js";
 import {
   buildResetInPane,
@@ -6,7 +7,9 @@ import {
   resolveNativeDefaultSelectable,
   type ParsedOrigin,
 } from "./provider-origin.js";
-import { archivedRecently, PRE_RESET_TIMEOUT_MS } from "./origin-pre-reset.js";
+import { archivedRecently, liveSessionRef, PRE_RESET_TIMEOUT_MS, waitForFreshRef } from "./origin-pre-reset.js";
+
+const NOT_ARCHIVED = Symbol("not-archived");
 
 /**
  * Start the eager `/clear` reset for a draft probe that carries `muxOrigin` (see `origin-pre-reset.ts`). Runs in the
@@ -28,8 +31,16 @@ export function startOriginPreReset(
   const result = new Promise<AgentSessionRef | null>((resolve) => {
     settle = resolve;
   });
-  if (!store.start(origin.agentId, { result })) return;
-  void runPreReset(ctx, input, origin, getPaseo).then(settle, () => settle(null));
+  const entry = { result };
+  if (!store.start(origin.agentId, entry)) return;
+  void runPreReset(ctx, input, origin, getPaseo).then(
+    (outcome) => {
+      // No recent archive yet (a probe before `/clear`, or a restored draft): let a later probe try again.
+      if (outcome === NOT_ARCHIVED) store.release(origin.agentId, entry);
+      settle(outcome === NOT_ARCHIVED ? null : outcome);
+    },
+    () => settle(null),
+  );
 }
 
 async function runPreReset(
@@ -37,13 +48,13 @@ async function runPreReset(
   input: SessionOpenInput,
   origin: ParsedOrigin,
   getPaseo: NonNullable<ProviderOpenContext["hooks"]["getPaseo"]>,
-): Promise<AgentSessionRef | null> {
+): Promise<AgentSessionRef | null | typeof NOT_ARCHIVED> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PRE_RESET_TIMEOUT_MS);
   const signal = controller.signal;
   let deps: PinnedSessionDeps | undefined;
   try {
-    if (!(await archivedRecently(getPaseo(), origin.agentId, signal))) return null;
+    if (!(await archivedRecently(getPaseo(), origin.agentId, signal))) return NOT_ARCHIVED;
     if (ctx.isClosed() || signal.aborted) return null;
     deps = await ctx.sessionDeps();
     let nativeDefaultSelectable = true;
@@ -73,8 +84,11 @@ async function runPreReset(
     });
     if (ctx.isClosed() || signal.aborted || ctx.consumedOrigins.has(origin.agentId)) return null;
     // The draft's config as the send path passes it: a carried-over `native-default` stays a launch-only choice.
+    const previous = await liveSessionRef(deps.listAgents, eligible, signal);
     const launched = await resetInPane(input.config, eligible, signal);
-    return launched?.sessionRef ?? null;
+    if (!launched) return null;
+    if (launched.sessionRef && !sameRef(launched.sessionRef, previous)) return launched.sessionRef;
+    return await waitForFreshRef(deps.listAgents, launched, previous, signal);
   } catch {
     return null;
   } finally {

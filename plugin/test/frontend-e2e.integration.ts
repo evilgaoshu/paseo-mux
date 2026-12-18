@@ -1681,6 +1681,23 @@ esac
     expect(controlsRes.error ?? null).toBeNull();
     expect(controlsRes.options?.muxOrigin).toEqual(originBefore);
 
+    // Real Claude transcripts record the permission mode; without it the origin mode is unknown and the draft's
+    // default mode would (correctly) need a restart on the first message.
+    const modeInit = [...eventsBefore].reverse().find((e) => e.event === "session_init" && e.transcriptPath);
+    expect(modeInit?.transcriptPath).toBeTruthy();
+    await appendFile(
+      modeInit!.transcriptPath!,
+      `${JSON.stringify({ type: "permission-mode", permissionMode: "default", sessionId: modeInit!.newSessionId ?? modeInit!.sessionId })}\n`,
+      "utf8",
+    );
+    await waitFor("muxOrigin carries the transcript permission mode before /clear", async () => {
+      const snap = await client.fetchAgent(fakeClaudeAgentId);
+      const options =
+        (snap as { agent?: { options?: Record<string, unknown> }; options?: Record<string, unknown> }).agent?.options ??
+        (snap as { options?: Record<string, unknown> }).options;
+      return (options?.muxOrigin as { mode?: string } | undefined)?.mode === "default" ? true : undefined;
+    });
+
     // 3. Trigger real Paseo `/clear` in the Web UI composer.
     const composer = desktopPage.locator("textarea:visible").first();
     await composer.waitFor({ state: "visible", timeout: 15_000 });

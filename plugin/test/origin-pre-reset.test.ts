@@ -23,7 +23,7 @@ const ORIGIN = { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-1" };
 
 type Archive = { kind: "at"; at: () => string | null } | { kind: "throws" } | { kind: "none" };
 
-async function setupRig(archive: Archive) {
+async function setupRig(archive: Archive, options: { reportRef?: boolean } = {}) {
   const transcript = new FakeTranscript();
   const adapter = makeFakeAdapter(transcript, { launch: { kind: "fake", args: () => [] } });
   let activeSessionId = "sess-old";
@@ -97,7 +97,8 @@ async function setupRig(archive: Archive) {
         workspaceId: "tmux:ws:$0",
         createdWorkspace: false,
         cwd: cfg.cwd,
-        sessionRef: { kind: "path", value: `/sessions/${activeSessionId}.jsonl` },
+        // A Stage 2 restart can return before the backend reports the new session.
+        sessionRef: options.reportRef === false ? null : { kind: "path", value: `/sessions/${activeSessionId}.jsonl` },
       };
     },
     launch: async (cfg) => {
@@ -172,6 +173,15 @@ describe("eager /clear: the draft probe resets the origin pane without waiting f
     });
   });
 
+  it("binds the fresh session on the first message even when the restart returned before its ref was reported", async () => {
+    const rig = await setupRig({ kind: "at", at: recently }, { reportRef: false });
+    await rig.probe();
+    await vi.waitFor(() => expect(rig.resets).toHaveLength(1));
+    await rig.send();
+    expect(rig.resets).toHaveLength(1);
+    expect(rig.reuses).toEqual(["/sessions/sess-new-1.jsonl"]);
+  });
+
   it("waits for an archive that lands after the probe (Paseo opens the draft before archiving)", async () => {
     let archivedAt: string | null = null;
     const rig = await setupRig({ kind: "at", at: () => archivedAt });
@@ -179,6 +189,18 @@ describe("eager /clear: the draft probe resets the origin pane without waiting f
     await vi.waitFor(() => expect(rig.refreshes()).toBeGreaterThan(0));
     expect(rig.resets).toEqual([]);
     archivedAt = recently();
+    await vi.waitFor(() => expect(rig.resets).toHaveLength(1));
+  });
+
+  it("lets a later probe start again when an earlier one saw no recent archive", async () => {
+    let archivedAt: string | null = new Date(Date.now() - PRE_RESET_ARCHIVE_WINDOW_MS - 60_000).toISOString();
+    const rig = await setupRig({ kind: "at", at: () => archivedAt });
+    await rig.probe();
+    await vi.waitFor(() => expect(rig.refreshes()).toBeGreaterThan(0));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(rig.resets).toEqual([]);
+    archivedAt = recently();
+    await rig.probe();
     await vi.waitFor(() => expect(rig.resets).toHaveLength(1));
   });
 
@@ -223,6 +245,12 @@ describe("takePreReset", () => {
     expect(await takePreReset(store, "a1", signal)).toBeNull();
     store.start("a2", { result: Promise.reject(new Error("boom")) });
     expect(await takePreReset(store, "a2", signal)).toBeNull();
+    const mine = { result: Promise.resolve(ref) };
+    store.start("a3", mine);
+    store.release("a3", { result: Promise.resolve(null) });
+    expect(store.has("a3")).toBe(true);
+    store.release("a3", mine);
+    expect(store.has("a3")).toBe(false);
   });
 
   it("stops waiting when the first message is cancelled", async () => {
