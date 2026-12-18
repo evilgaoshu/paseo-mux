@@ -160,9 +160,7 @@ export function buildToolActionsAndMap(
     };
   }
 
-  const validated: Array<ApprovalOptionDescriptor & { readonly scope: "session" | "persistent" }> = [];
-  let sessionCount = 0;
-  let persistentCount = 0;
+  const candidates: Array<ApprovalOptionDescriptor & { readonly scope: "session" | "persistent" }> = [];
   for (const opt of actionableNonOnce) {
     if ((opt.scope === "session" || opt.scope === "persistent") && (opt.truncated || isOptionLabelTruncated(opt.label))) {
       return {
@@ -173,33 +171,24 @@ export function buildToolActionsAndMap(
         hasActionablePersistent: false,
       };
     }
-    if (!isActionableNonOnceOption(opt)) continue;
-    validated.push(opt as ApprovalOptionDescriptor & { readonly scope: "session" | "persistent" });
-    if (opt.scope === "session") sessionCount += 1;
-    else persistentCount += 1;
+    if (isActionableNonOnceOption(opt)) candidates.push(opt as ApprovalOptionDescriptor & { readonly scope: "session" | "persistent" });
   }
-
-  if (validated.length === 0) {
-    return {
-      actions: [primary, deny],
-      actionMap: EMPTY_APPROVAL_ACTION_MAP,
-      actionableNonOnceIndices: EMPTY_INDICES,
-      hasActionableSession: false,
-      hasActionablePersistent: false,
-    };
+  const seenLabels = new Set<string>();
+  const duplicateLabels = new Set<string>();
+  for (const opt of candidates) {
+    if (seenLabels.has(opt.label)) duplicateLabels.add(opt.label);
+    seenLabels.add(opt.label);
   }
 
   const actionMap = new Map<string, ApprovalOptionTarget>();
   const actionableIndices = new Set<number>();
   const secondaryActions: ProviderPermissionAction[] = [];
-  const seenLabels = new Set<string>();
-  const duplicateLabels = new Set<string>();
-  for (const opt of validated) {
-    if (seenLabels.has(opt.label)) duplicateLabels.add(opt.label);
-    seenLabels.add(opt.label);
-  }
-
-  for (const opt of validated) {
+  let sessionCount = 0;
+  let persistentCount = 0;
+  for (const opt of candidates) {
+    // The budget applies to the label as shown, including any disambiguating terminal number.
+    const label = secondaryActionLabel(opt, duplicateLabels);
+    if (label.length > MAX_OPTION_ACTION_LABEL_CHARS) continue;
     const id = buildOptionActionId(entry.id, opt);
     const target: ApprovalOptionTarget = Object.freeze({
       index: opt.index,
@@ -208,12 +197,19 @@ export function buildToolActionsAndMap(
     });
     actionMap.set(id, target);
     actionableIndices.add(opt.index);
-    secondaryActions.push({
-      id,
-      label: secondaryActionLabel(opt, duplicateLabels),
-      behavior: "allow",
-      variant: "secondary",
-    });
+    secondaryActions.push({ id, label, behavior: "allow", variant: "secondary" });
+    if (opt.scope === "session") sessionCount += 1;
+    else persistentCount += 1;
+  }
+
+  if (secondaryActions.length === 0) {
+    return {
+      actions: [primary, deny],
+      actionMap: EMPTY_APPROVAL_ACTION_MAP,
+      actionableNonOnceIndices: EMPTY_INDICES,
+      hasActionableSession: false,
+      hasActionablePersistent: false,
+    };
   }
 
   return {

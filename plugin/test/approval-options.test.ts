@@ -1036,6 +1036,14 @@ describe("mode-changing options (agent-neutral, fail closed)", () => {
       "Yes, allow all edits during this session",
       "Yes, allow every command in /tmp/pmx-workspace",
       "Yes, allow any tool for this session",
+      // Wildcards are not a specific command or path, even inside backticks or after "commands that start with".
+      "Yes, and always allow `*`",
+      "Yes, and always allow `Bash(*)`",
+      "Yes, and don't ask again for commands matching `.*`",
+      "Yes, and don't ask again for commands that start with `*`",
+      "Yes, and always allow access to /tmp/*",
+      // A backtick literal with no word character names nothing.
+      "Yes, and always allow `--`",
       // Trust grants other than the plain workspace-trust answer.
       "Trust parent folder (/tmp)",
       "Trust (this session only)",

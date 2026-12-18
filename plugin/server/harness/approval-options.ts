@@ -167,16 +167,17 @@ const MODE_CHANGE_RE =
  * this request ("this command", "similar commands", "commands that start with …").
  */
 const NARROW_RULE_TARGET_RE =
-  /`[^`]+`|(?:^|[\s("'])(?:~|\.{1,2})?\/[\w.@%+-]+|\b(?:this|these|that|similar) commands?\b|\bcommands? (?:that )?start(?:s|ing)? with\b/i;
+  /`[^`]*\w[^`]*`|(?:^|[\s("'])(?:~|\.{1,2})?\/[\w.@%+-]+|\b(?:this|these|that|similar) commands?\b|\bcommands? (?:that )?start(?:s|ing)? with\b/i;
 
 /**
  * True when a non-once, non-workspace-trust grant switches mode or disables prompting instead of remembering one narrow
- * rule for a specific command or path. Fails closed: wording that names no specific command or path counts as a mode
- * change. Such options stay read-only on every card; the user can still pick them in the terminal.
+ * rule for a specific command or path. Fails closed: wording that names no specific command or path, or that contains
+ * a wildcard (`*`, `Bash(*)`, `.*`), counts as a mode change. Such options stay read-only on every card; the user can
+ * still pick them in the terminal.
  */
 export function isModeChangingOptionLabel(label: string): boolean {
   const text = label.trim();
-  if (MODE_CHANGE_RE.test(text) || TRUST_WORD_RE.test(text)) return true;
+  if (MODE_CHANGE_RE.test(text) || TRUST_WORD_RE.test(text) || text.includes("*")) return true;
   return !NARROW_RULE_TARGET_RE.test(text);
 }
 

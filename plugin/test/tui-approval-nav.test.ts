@@ -406,6 +406,24 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       expect(h.sentKeys).toEqual([["enter"]]);
     });
 
+    it("navigates multi-step to a non-once target across the read-only mode-change option (#4 -> #3 -> #2), one guarded arrow per write", async () => {
+      let cursor: 1 | 2 | 3 | 4 = 4;
+      const h = makeNavHarness(moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 4), {
+        onKeys: (keys, state) => {
+          if (keys[0] === "up") {
+            cursor = Math.max(1, cursor - 1) as 1 | 2 | 3 | 4;
+            state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, cursor);
+          }
+        },
+      });
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, { type: "allow", option: { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" } })).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "approved", optionLabel: BASH_OPT_2_LABEL, optionScope: "persistent" },
+      });
+      expect(h.sentKeys).toEqual([["up"], ["up"], ["enter"]]);
+    });
+
     it("refuses mode-changing targets at both layers: explicitOptionRefusal (label, even without a flag) and matchTargetOption (live option)", () => {
       // Layer 1: the pre-navigation check judges the target by its label, so a stale or crafted target cannot slip through.
       for (const label of [BASH_OPT_3_LABEL, WRITE_OPT_2_LABEL, "Yes, allow all commands for this session", "Always allow"]) {
@@ -699,6 +717,34 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       const [card] = await h.snap();
       expect(await h.resolve(card!.id, { type: "allow", option: opt2 })).toMatchObject({ type: "uncertain" });
       expect(h.sentKeys).toEqual([["down"]]);
+    });
+
+    it("returns uncertain with zero further keys when the cursor skips an option between two arrows, or the PID changes between them", async () => {
+      const opt2: ApprovalOptionTarget = { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" };
+      // 1. Starting on #4, the first `up` lands on #2 instead of #3: never send the second arrow.
+      let jumped = false;
+      const hJump = makeNavHarness(moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 4), {
+        onKeys: (keys, state) => {
+          if (keys[0] !== "up") return;
+          state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, jumped ? 1 : 2);
+          jumped = true;
+        },
+      });
+      const [cJump] = await hJump.snap();
+      expect(await hJump.resolve(cJump!.id, { type: "allow", option: opt2 })).toMatchObject({ type: "uncertain" });
+      expect(hJump.sentKeys).toEqual([["up"]]);
+
+      // 2. The first `up` moves correctly to #3, then the foreground PID changes before the second arrow.
+      const hPid = makeNavHarness(moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 4), {
+        onKeys: (keys, state) => {
+          if (keys[0] !== "up") return;
+          state.screen = moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 3);
+          state.pid = 7777;
+        },
+      });
+      const [cPid] = await hPid.snap();
+      expect(await hPid.resolve(cPid!.id, { type: "allow", option: opt2 })).toMatchObject({ type: "uncertain" });
+      expect(hPid.sentKeys).toEqual([["up"]]);
     });
 
     it("returns uncertain with zero further keys on settle timeout after nav key sent", async () => {

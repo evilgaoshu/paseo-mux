@@ -180,6 +180,16 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     });
     const dup = buildPermissionRequest(dupEntry, { canAttachTerminal: true });
     expect(dup.request.actions!.map((a) => a.label)).toEqual(["Allow once", `${same} (#2)`, `${same} (#3)`, "Deny"]);
+
+    // The budget applies to the label as shown: a duplicate that fits alone but not with " (#N)" gets no button.
+    const nearBudget = `Yes, allow \`${"x".repeat(MAX_OPTION_ACTION_LABEL_CHARS - 30)}\` for this session`;
+    expect(nearBudget).toHaveLength(MAX_OPTION_ACTION_LABEL_CHARS);
+    const nearEntry = makeScreenApproval({
+      options: [options[0]!, { ...options[1]!, label: nearBudget }, { ...options[2]!, label: nearBudget }, { ...options[4]!, index: 4, keySequence: ["4"] }],
+    });
+    const near = buildPermissionRequest(nearEntry, { canAttachTerminal: true });
+    expect(near.request.actions!.map((a) => a.label)).toEqual(["Allow once", "Deny"]);
+    expect(near.actionMap.size).toBe(0);
   });
 
   it("refuses a button whose verbatim CLI text exceeds the label budget instead of shortening it", () => {
