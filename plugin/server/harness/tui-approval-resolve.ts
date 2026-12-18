@@ -25,6 +25,7 @@ import {
   type TuiApprovalHookDetailSource,
 } from "./tui-approval-hook.js";
 import {
+  explicitOptionRefusal,
   navigateAndConfirmOption,
   verifyLiveApprovalProcessIdentity,
   type GuardedKeyWriteAttempt,
@@ -82,6 +83,8 @@ export interface TuiApprovalResolveConfig {
   readonly hookDetailSource?: TuiApprovalHookDetailSource;
   readonly readProcessInstanceId?: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
   readonly navSettleDelaysMs?: readonly number[];
+  /** See `TuiApprovalOptions.allowNonOnceOptionTargets`. */
+  readonly allowNonOnceOptionTargets?: boolean;
 }
 
 function parseAgentInfo(raw: unknown) {
@@ -429,6 +432,7 @@ export async function resolveTuiApproval(
     });
 
   let navOptionTarget: ApprovalOptionTarget | null = decision.type === "allow" ? (decision.option ?? null) : null;
+  const explicitOptionTarget = navOptionTarget !== null;
 
   // Live pre-write safety check #4 (implicit Allow without explicit `decision.option`):
   // Allow must match the scope advertised on the card (`"once"` vs `"trust"`) and NEVER auto-select
@@ -516,6 +520,12 @@ export async function resolveTuiApproval(
   let note: string | undefined;
 
   if (navOptionTarget !== null) {
+    // Last pre-write check for an explicit `decision.option`: it must agree with the scope the card advertised and
+    // never widens a card to session/persistent unless the caller opted in (cards that bind those actions 1:1).
+    if (explicitOptionTarget) {
+      const refusal = explicitOptionRefusal(navOptionTarget, active.pending.allowScope ?? "none", config.allowNonOnceOptionTargets === true);
+      if (refusal) return reject("unsafe_selection", refusal.message, { reason: refusal.reason });
+    }
     const navResult = await runVerifiedNav(navOptionTarget);
     if (!navResult.ok) return navResult.response;
     writeResult = navResult.result;

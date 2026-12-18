@@ -23,6 +23,7 @@ import {
   isOptionLabelTruncated,
   parseHarnessApprovalOptions,
   type ApprovalHarnessId,
+  type ParsedHarnessOptions,
 } from "./approval-options.js";
 import {
   FOLLOWUP_QUESTION_RE,
@@ -135,6 +136,20 @@ export function computeOptionsKey(options: readonly ApprovalOptionDescriptor[]):
       opt.truncated === true,
     ]),
   );
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+/**
+ * Cursor-independent key for an unnumbered menu: its recognised options (label, unadjusted scope, trust, truncation)
+ * in screen order. Unrecognised lines and indices are left out because which of them the sibling scan picks up depends
+ * on the cursor; an unnumbered menu containing one is never navigable, and live identity checks still match the target
+ * by index and label before any key is sent.
+ */
+export function computeUnnumberedOptionsKey(
+  stableOptions: NonNullable<ParsedHarnessOptions["stableOptions"]>,
+): string | null {
+  if (stableOptions.length === 0) return null;
+  const payload = JSON.stringify(["unnumbered", stableOptions.map((opt) => [opt.label, opt.scope, opt.workspaceTrust, opt.truncated])]);
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
 
@@ -442,7 +457,9 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       : previewResult;
   const detailResult = extractDialogDetail(effectiveUpper, titleLine, effectiveBelow, contextPreviewResult.text);
   const commandCandidate = extractCommandCandidate(effectiveUpper, titleLine, effectiveBelow, screenCutOff);
-  const cardTruncated = previewResult.truncated || contextPreviewResult.truncated || detailResult.truncated;
+  // The card shows `contextPreview` and lists the options separately, so only what the card renders counts: the combined
+  // preview overflowing MAX_DIALOG_CHARS does not hide anything from the user (per-option cut-offs are `opt.truncated`).
+  const cardTruncated = contextPreviewResult.truncated || detailResult.truncated;
   const truncated = screenCutOff || cardTruncated;
   const truncationReason: DialogTruncationReason | undefined = screenCutOff
     ? "screen_cutoff"
@@ -451,7 +468,11 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       : undefined;
   const fingerprint = hashPreview(previewResult.text, label);
   const key = [...effectiveUpper.upperLines, titleLine, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
-  const optionsKey = computeOptionsKey(parsedOptions.options);
+  // Unnumbered menus parse differently depending on where the cursor sits, so their key uses `stableOptions`.
+  const optionsKey =
+    parsedOptions.numbered === false && parsedOptions.options.length > 0 && parsedOptions.stableOptions
+      ? computeUnnumberedOptionsKey(parsedOptions.stableOptions)
+      : computeOptionsKey(parsedOptions.options);
   const optionsNavigable = isDialogOptionsNavigable(parsedOptions).navigable;
   return {
     title: formatDialogTitle(label, titleLine, effectiveBelow),

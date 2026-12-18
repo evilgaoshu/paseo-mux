@@ -4,7 +4,15 @@ import { extractErrorCode } from "../log.js";
 import { isDialogOptionsNavigable, isOptionLabelTruncated, type ApprovalHarnessId } from "./approval-options.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "./process-identity.js";
 import { isConfirmableOnceOption, isWorkspaceTrustOption, parseDialog, type ParsedDialog } from "./tui-approval-dialog.js";
-import type { ApprovalOptionDescriptor, ApprovalOptionTarget, BackendCapabilities, BackendRequestFn, ConfigTarget, ResolveResult } from "./types.js";
+import type {
+  ApprovalAllowScope,
+  ApprovalOptionDescriptor,
+  ApprovalOptionTarget,
+  BackendCapabilities,
+  BackendRequestFn,
+  ConfigTarget,
+  ResolveResult,
+} from "./types.js";
 
 /** Default settle polling delays (ms) after each single-step arrow key. */
 export const APPROVAL_NAV_SETTLE_DELAYS_MS = [80, 120, 200, 300, 400] as const;
@@ -27,6 +35,28 @@ export type TargetOptionMatchResult =
 export type GuardedKeyWriteAttempt =
   | { readonly ok: true; readonly result: Extract<GuardedSendKeysResult, { type: "ok" }> }
   | { readonly ok: false; readonly uncertain: boolean; readonly response: ResolveResult };
+
+/**
+ * Refusal for an explicit Allow target that does not agree with the card's advertised scope, or `null` when it may be
+ * navigated to. A card always takes its own answer (a trust card its workspace-trust option, a one-time card its
+ * one-time yes); any other non-trust option only when `allowNonOnce` (cards that bind those actions 1:1). A
+ * workspace-trust option is never accepted on a card that is not a trust card.
+ */
+export function explicitOptionRefusal(
+  option: ApprovalOptionTarget,
+  cardScope: ApprovalAllowScope,
+  allowNonOnce: boolean,
+): { readonly reason: string; readonly message: string } | null {
+  if (cardScope === "none") return { reason: "allow_scope_none", message: "This prompt cannot be allowed from Paseo; decide in the terminal." };
+  if (option.workspaceTrust === true) {
+    return cardScope === "trust" ? null : { reason: "option_outside_card_scope", message: "That option was not offered on this card; decide in the terminal." };
+  }
+  if ((cardScope === "once" && option.scope === "once") || allowNonOnce) return null;
+  return {
+    reason: "grants_beyond_once",
+    message: `"${option.label.slice(0, 80)}" (${option.scope}) is not a one-time allow; decide in the terminal.`,
+  };
+}
 
 function normalizeExpectedInstanceId(instanceId: string): string {
   const stripped = instanceId.startsWith("backend:") ? instanceId.slice("backend:".length) : instanceId;

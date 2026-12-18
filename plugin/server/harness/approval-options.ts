@@ -29,6 +29,12 @@ export interface ParsedHarnessOptions {
   numbered?: boolean;
   /** True when the last option sits on the last visible row with no footer/closing border and no deny option at the end. */
   bottomCutOff?: boolean;
+  /**
+   * Unnumbered menus only: the recognised options with their cursor-independent classification, in screen order.
+   * The parsed `options` of such a menu depend on where the cursor sits (sibling scan stops, highlight-dependent
+   * fail-closed downgrades), so keys are built from this instead.
+   */
+  stableOptions?: ReadonlyArray<{ readonly label: string; readonly scope: ApprovalOptionScope; readonly workspaceTrust: boolean; readonly truncated: boolean }>;
 }
 
 export type OptionsNavigabilityReason =
@@ -199,6 +205,8 @@ interface ScannedRegion {
   totalCursorCount: number;
   ambiguousCursor: boolean;
   hasClosingBorder: boolean;
+  /** Blank rows after the last non-blank line when no closing border was found (the region reaches the read's end). */
+  trailingBlankRows: number;
 }
 
 interface Classified {
@@ -265,6 +273,7 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
   let sawBlank = false;
   let nestedBoxDepth = 0;
 
+  let trailingBlankRows = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (isDialogFrameBoundary(line)) {
@@ -286,6 +295,7 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
     }
     if (!line.trim()) {
       sawBlank = true;
+      trailingBlankRows += 1;
       continue;
     }
     if (ANY_CURSOR_MARKER_RE.test(line)) {
@@ -293,6 +303,7 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
     }
     entries.push({ line, afterBlank: sawBlank });
     sawBlank = false;
+    trailingBlankRows = 0;
   }
 
   // If a real dialog border ends the option scan early, any cursor marker drawn past it must still
@@ -311,6 +322,7 @@ function scanRegion(lines: readonly string[], extraCursorCount = 0): ScannedRegi
     totalCursorCount,
     ambiguousCursor: totalCursorCount > 1,
     hasClosingBorder: boundaryIdx >= 0,
+    trailingBlankRows: boundaryIdx >= 0 ? 0 : trailingBlankRows,
   };
 }
 
@@ -509,13 +521,21 @@ function collectUnnumberedSiblingCandidates(
     : { raw: [], lastOptionEntryIdx: -1 };
 }
 
+/**
+ * Blank rows below the menu needed as evidence that the read continues past it: one blank row may still be a gap
+ * between options with the next one below the visible screen, two cannot be.
+ */
+const MIN_TRAILING_BLANK_ROWS_AFTER_MENU = 2;
+
 function detectBottomEdgeOptionCutOff(
-  entries: ReadonlyArray<{ line: string; afterBlank: boolean }>,
+  region: ScannedRegion,
   lastOptionEntryIdx: number,
-  hasClosingBorder: boolean,
   options: readonly ApprovalOptionDescriptor[],
 ): boolean {
-  if (options.length === 0 || lastOptionEntryIdx < 0 || hasClosingBorder) return false;
+  const { entries } = region;
+  if (options.length === 0 || lastOptionEntryIdx < 0 || region.hasClosingBorder) return false;
+  // The menu ends above the last rows of the screen read, so nothing below it was cut off.
+  if (region.trailingBlankRows >= MIN_TRAILING_BLANK_ROWS_AFTER_MENU) return false;
   for (let i = lastOptionEntryIdx + 1; i < entries.length; i++) {
     const trimmed = entries[i]!.line.trim();
     if (FOOTER_OR_STATUS_LINE_RE.test(trimmed) || SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
@@ -565,8 +585,14 @@ function finishMenu(
   descriptorOptions: DescriptorOptions,
 ): ParsedHarnessOptions {
   const options = buildDescriptors(menu.raw, classify, region.ambiguousCursor, descriptorOptions);
-  const bottomCutOff = detectBottomEdgeOptionCutOff(region.entries, menu.lastOptionEntryIdx, region.hasClosingBorder, options);
-  return finish(harness, options, region.ambiguousCursor, { numbered: menu.numbered, bottomCutOff });
+  const bottomCutOff = detectBottomEdgeOptionCutOff(region, menu.lastOptionEntryIdx, options);
+  const parsed = finish(harness, options, region.ambiguousCursor, { numbered: menu.numbered, bottomCutOff });
+  if (menu.numbered || menu.raw.length === 0) return parsed;
+  const stableOptions = menu.raw.flatMap((item) => {
+    const { scope, workspaceTrust } = classify(item.label);
+    return scope === null ? [] : [{ label: item.label, scope, workspaceTrust, truncated: isOptionLabelTruncated(item.label) }];
+  });
+  return { ...parsed, stableOptions };
 }
 
 function finish(

@@ -83,6 +83,8 @@ interface NavHarnessOptions {
   onRead?: (readCount: number, state: NavHarnessState) => void;
   onBeforeGuardedSend?: (sendCount: number, keys: string[], state: NavHarnessState) => void;
   throwOnRead?: (readCount: number) => boolean;
+  /** Defaults to true here: most cases exercise navigation to session/persistent targets. */
+  allowNonOnceOptionTargets?: boolean;
 }
 
 interface NavHarnessState {
@@ -212,6 +214,7 @@ function makeNavHarness(initialScreen: string, opts: NavHarnessOptions = {}) {
     sleep: opts.sleep ?? (async () => {}),
     readProcessInstanceId: localInstanceReader,
     navSettleDelaysMs: [10, 10, 10],
+    allowNonOnceOptionTargets: opts.allowNonOnceOptionTargets ?? true,
   });
 
   const ctx = (): ApprovalContext => ({
@@ -387,6 +390,30 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       expect(hAgy.sentKeys).toEqual([["up"], ["enter"]]);
     });
 
+    it("refuses an explicit option the card did not offer, with zero keys, unless non-once targets are enabled", async () => {
+      const persistent: ApprovalOptionTarget = { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" };
+      const h = makeNavHarness(CLAUDE_APPROVAL_BASH, { allowNonOnceOptionTargets: false });
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, { type: "allow", option: persistent })).toMatchObject({
+        type: "rejected",
+        code: "unsafe_selection",
+      });
+      expect(await h.resolve(card!.id, { type: "allow", option: { ...persistent, scope: "session" } })).toMatchObject({
+        type: "rejected",
+        code: "unsafe_selection",
+      });
+      expect(
+        await h.resolve(card!.id, { type: "allow", option: { index: 1, label: "Yes, I trust this folder", scope: "persistent", workspaceTrust: true } }),
+      ).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(h.sentKeys).toEqual([]);
+
+      // The card's own one-time yes is still accepted as an explicit target.
+      expect(await h.resolve(card!.id, { type: "allow", option: { index: 1, label: BASH_OPT_1_LABEL, scope: "once" } })).toMatchObject({
+        type: "resolved",
+      });
+      expect(h.sentKeys).toEqual([["enter"]]);
+    });
+
     it("never auto-selects session or persistent options when decision.option is omitted", async () => {
       const h = makeNavHarness(moveClaudeBashCursor(CLAUDE_APPROVAL_BASH, 2));
       const [card] = await h.snap();
@@ -426,8 +453,8 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       expect(cChanged?.kind === "tool" && cChanged.optionsKey).not.toBe(p1.optionsKey);
     });
 
-    it("marks dialog truncated when previewResult truncates because options push total dialog past MAX_DIALOG_CHARS", () => {
-      const longBody = Array.from({ length: 12 }, (_, i) => `  echo "${"a".repeat(85)}-${i}"`).join("\n");
+    it("does not mark the card truncated when only context plus options together exceed MAX_DIALOG_CHARS", () => {
+      const longBody = Array.from({ length: 9 }, (_, i) => `  echo "${"a".repeat(85)}-${i}"`).join("\n");
       const longOption = `Yes, and always allow ${"x".repeat(260)} in this project`;
       const screen = [
         "────────────────────────────────────────",
@@ -440,8 +467,47 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
         "Esc to cancel",
       ].join("\n");
       const parsed = parseDialog(screen, "Claude Code", "claude");
-      expect(parsed.truncated).toBe(true);
-      expect(parsed.truncationReason).toBe("card_truncated");
+      // The card shows the whole context and lists the options separately: nothing is hidden, so Allow stays possible.
+      expect(parsed.truncated).toBe(false);
+      expect(parsed.truncationReason).toBeUndefined();
+      expect(parsed.contextPreview).toContain("-8\"");
+      expect(parsed.options).toHaveLength(3);
+    });
+
+    it("keeps optionsKey stable on cursor moves in an unnumbered menu with an unrecognised line, and changes it when option text changes", () => {
+      const onNo = AGY_TRUST_NAV_DENY_SEQ.steps[1]!.screen.replace("> No, exit\n", "> No, exit\n  See documentation for details\n");
+      const onYes = AGY_TRUST_NAV_DENY_SEQ.steps[2]!.screen.replace("  No, exit\n", "  No, exit\n  See documentation for details\n");
+      expect(onNo).not.toBe(AGY_TRUST_NAV_DENY_SEQ.steps[1]!.screen);
+      expect(onYes).not.toBe(AGY_TRUST_NAV_DENY_SEQ.steps[2]!.screen);
+      const pNo = parseDialog(onNo, "Antigravity", "agy");
+      const pYes = parseDialog(onYes, "Antigravity", "agy");
+      expect(pNo.optionsNumbered).toBe(false);
+      expect(pNo.options.length).toBeGreaterThan(0);
+      expect(pYes.options.length).toBeGreaterThan(0);
+      expect(pNo.key).toBe(pYes.key);
+      expect(pNo.optionsKey).toBeTruthy();
+      expect(pNo.optionsKey).toBe(pYes.optionsKey);
+      const renamed = parseDialog(onYes.replace("  No, exit\n", "  No, quit\n"), "Antigravity", "agy");
+      expect(renamed.optionsKey).toBeTruthy();
+      expect(renamed.optionsKey).not.toBe(pYes.optionsKey);
+    });
+
+    it("does not treat a menu followed only by blank rows as cut off at the bottom edge", () => {
+      // Deny listed first, the trust answer last, no footer: the menu ends well above the bottom of the read.
+      const base = AGY_TRUST_NAV_DENY_SEQ.steps[1]!.screen;
+      const reordered = base
+        .replace("  Yes, I trust this folder\n> No, exit\n", "> No, exit\n  Yes, I trust this folder\n")
+        .replace(/\n[^\n]*Navigate[^\n]*Confirm[^\n]*/, "");
+      expect(reordered).not.toBe(base);
+      const withBlankRows = `${reordered.replace(/\n+$/, "")}\n\n\n\n`;
+      const open = parseDialog(withBlankRows, "Antigravity", "agy");
+      expect(open.options.length).toBe(2);
+      expect(open.optionsBottomCutOff).toBe(false);
+      expect(open.optionsNavigable).toBe(true);
+      // The same menu ending on the very last row of the read is still treated as possibly cut off.
+      const flush = parseDialog(reordered.replace(/\n+$/, ""), "Antigravity", "agy");
+      expect(flush.optionsBottomCutOff).toBe(true);
+      expect(flush.optionsNavigable).toBe(false);
     });
   });
 
@@ -596,12 +662,13 @@ describe("verified multi-option TUI approval navigation (#440 PR 1)", () => {
       const [cNullOpts] = await hNullOpts.snap();
       expect(cNullOpts?.kind === "tool" && cNullOpts.optionsKey).toBeUndefined();
       hNullOpts.state.screen = CLAUDE_APPROVAL_BASH;
+      // The card advertised no Allow at all, so the explicit target is refused before navigation is attempted.
       expect(
         await hNullOpts.resolve(cNullOpts!.id, {
           type: "allow",
           option: { index: 2, label: BASH_OPT_2_LABEL, scope: "persistent" },
         }),
-      ).toMatchObject({ type: "rejected", code: "dialog_changed" });
+      ).toMatchObject({ type: "rejected", code: "unsafe_selection" });
       expect(hNullOpts.sentKeys).toEqual([]);
     });
   });

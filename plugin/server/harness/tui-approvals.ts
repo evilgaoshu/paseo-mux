@@ -58,6 +58,12 @@ export interface TuiApprovalOptions {
   readonly readProcessInstanceId?: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
   /** Optional override for arrow-navigation settle polling delays (ms) in tests. */
   readonly navSettleDelaysMs?: readonly number[];
+  /**
+   * Accept an explicit `decision.option` with `session` / non-trust `persistent` scope on a one-time card. Off by
+   * default: until cards bind such actions 1:1, an explicit option may only be the card's own one-time yes or
+   * workspace-trust answer.
+   */
+  readonly allowNonOnceOptionTargets?: boolean;
 }
 
 /**
@@ -93,6 +99,7 @@ export function createTuiApprovalSupport(
     hookDetailSource: options.hookDetailSource,
     readProcessInstanceId: options.readProcessInstanceId,
     navSettleDelaysMs: options.navSettleDelaysMs,
+    allowNonOnceOptionTargets: options.allowNonOnceOptionTargets === true,
   };
   const sessions = new Map<string, SessionApprovalState>();
 
