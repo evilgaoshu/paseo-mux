@@ -34,10 +34,17 @@ import {
 } from "./hook-approval-format.js";
 import { logHookConfirmationPending, logHookInterruptResult } from "./hook-approval-log.js";
 import {
+  HANDOFF_GHOST_SUPPRESS_MAX_POLLS,
+  HANDOFF_GHOST_SUPPRESS_WINDOW_MS,
   executeHookScreenHandoff,
   hasBoundTargetOption,
+  isUniqueHookScreenMatchForPostFallback,
   parseHookCardId,
+  resolveUniqueHookScreenBinding,
+  verifyHookScreenHandoffPreconditions,
   type HookCardBindingState,
+  type HookScreenCandidateEntry,
+  type HookScreenMatchTarget,
 } from "./hook-approval-screen-handoff.js";
 
 export interface ClaudeHookRequestMeta {
@@ -47,6 +54,12 @@ export interface ClaudeHookRequestMeta {
   readonly pid: number;
   readonly card: HookCardTemplate;
   readonly toolInputHash?: string;
+}
+
+export interface HandoffResolvedDialogState {
+  readonly key: string;
+  readonly expiresAt: number;
+  remainingPolls: number;
 }
 
 export interface SessionHookState {
@@ -60,8 +73,8 @@ export interface SessionHookState {
   readonly hookCards: Map<string, HookCardBindingState>;
   /** Non-zero while a verified hook->screen handoff is executing; suppresses concurrent TUI snapshots. */
   handoffInFlight: number;
-  /** Dialog key just resolved via hook->screen handoff; suppresses ghost TUI cards until status leaves blocked. */
-  handoffResolvedDialogKey: string | null;
+  /** Bounded ghost-TUI suppression state for a dialog just resolved via hook->screen handoff. */
+  handoffResolvedDialog: HandoffResolvedDialogState | null;
 }
 
 export interface ClaudeHookResolverDeps {
@@ -75,6 +88,9 @@ export interface ClaudeHookResolverDeps {
   readonly readHookEvents?: (opts: ReadHookEventsOptions) => Promise<HookEventRecord[] | null>;
   readonly tuiSupport: Pick<HarnessAdapter, "snapshotApprovals" | "resolveApproval">;
   readonly getMeta: (entry: HookPendingEntry<unknown>) => ClaudeHookRequestMeta | null;
+  readonly getScreenMatchTarget: (requestId: string) => HookScreenMatchTarget | undefined;
+  readonly listOwnedMainThreadEntries: (terminalId: string, sessionId: string) => HookScreenCandidateEntry[];
+  readonly hasHandoffInFlight: (terminalId: string) => boolean;
   readonly stateForKey: (terminalId: string, instanceId: string) => SessionHookState;
   readonly pushOutcome: (state: SessionHookState, record: DecisionRecord) => void;
   readonly wakeSessionsForPane: (terminalId: string, sessionId?: string) => void;
@@ -337,6 +353,69 @@ export function createClaudeHookResolver(
           };
         }
 
+        const selfMatchTarget = deps.getScreenMatchTarget(requestId);
+        if (!selfMatchTarget) {
+          deps.wakeSessionsForPane(ctx.pane.terminalId, boundSessionId ?? undefined);
+          return {
+            type: "rejected",
+            code: "unsafe_selection",
+            message: "Could not verify the live terminal dialog match before handing off to the terminal; no keys were sent.",
+            stillPending: true,
+          };
+        }
+
+        const listMainCandidates = () =>
+          boundSessionId ? deps.listOwnedMainThreadEntries(ctx.pane.terminalId, boundSessionId) : [];
+
+        // Phase A (side-effect-free): verify live terminal state, process identity, dialog integrity,
+        // target option, and unique 1:1 match BEFORE releasing the hook via `broker.fallback`.
+        const preCheck = await verifyHookScreenHandoffPreconditions({
+          phase: "pre_fallback",
+          cardId: id,
+          binding: binding!,
+          targetOption: decision.option,
+          paneId: paneId!,
+          target,
+          ctx,
+          signal,
+          readProcessInstanceId: deps.readProcessInstanceId,
+          verifyUniqueMatch: (live) => {
+            const unique = resolveUniqueHookScreenBinding(live, listMainCandidates(), deps.getScreenMatchTarget);
+            return unique !== null && unique.requestId === requestId;
+          },
+        });
+        if (!preCheck.ok) {
+          if (
+            preCheck.response.type === "rejected" &&
+            (preCheck.response.code === "dialog_changed" ||
+              preCheck.response.code === "truncated_dialog" ||
+              preCheck.response.code === "unsafe_selection")
+          ) {
+            deps.wakeSessionsForPane(ctx.pane.terminalId, boundSessionId ?? undefined);
+          }
+          return preCheck.response;
+        }
+
+        // Re-check card revision and broker waiting state after async preflight (still zero side effects).
+        const latestCardState = state.hookCards.get(requestId);
+        if (!latestCardState || latestCardState.cardId !== id) {
+          return {
+            type: "rejected",
+            code: "not_pending",
+            message: "This approval request is no longer active.",
+            ...(latestCardState ? { superseded: true } : {}),
+          };
+        }
+        const latestEntry = deps.broker.get(requestId);
+        if (latestEntry?.state !== "waiting") {
+          return {
+            type: "rejected",
+            code: latestEntry?.state === "resolved" ? "already_resolved" : "not_pending",
+            message: "This approval request is no longer pending.",
+          };
+        }
+
+        // Phase B: release hook via `broker.fallback`, then re-verify live state before sending any key.
         const watchBeforeResolve = state.mainThreadTrackers.get(requestId);
         let shouldWakeFallback = false;
         state.handoffInFlight += 1;
@@ -356,10 +435,22 @@ export function createClaudeHookResolver(
             sleep: deps.sleep,
             navSettleDelaysMs: deps.navSettleDelaysMs,
             readProcessInstanceId: deps.readProcessInstanceId,
+            verifyUniqueMatch: (live) =>
+              isUniqueHookScreenMatchForPostFallback(
+                live,
+                requestId,
+                selfMatchTarget,
+                listMainCandidates(),
+                deps.getScreenMatchTarget,
+              ),
             now: deps.now,
           });
           if (handoff.ok) {
-            state.handoffResolvedDialogKey = handoff.dialogKey;
+            state.handoffResolvedDialog = {
+              key: handoff.dialogKey,
+              expiresAt: handoff.deliveredAt + HANDOFF_GHOST_SUPPRESS_WINDOW_MS,
+              remainingPolls: HANDOFF_GHOST_SUPPRESS_MAX_POLLS,
+            };
             const outcome = recordDeliveredHookDecision(
               state,
               existing,
@@ -426,6 +517,14 @@ export function createClaudeHookResolver(
     ): Promise<HookInterruptResult> {
       if (!ctx?.pane) return { type: "none" };
       const terminalId = ctx.pane.terminalId;
+      if (deps.hasHandoffInFlight(terminalId)) {
+        logHookInterruptResult(terminalId, "pending", 0);
+        return {
+          type: "pending",
+          message:
+            "An approval handoff to the terminal is in progress; no interrupt key was sent. Check the terminal and try Stop again if needed.",
+        };
+      }
       const boundSessionId = resolveClaudeHookSessionId(target.ref);
       if (!boundSessionId) return { type: "none" };
 
@@ -480,6 +579,14 @@ export function createClaudeHookResolver(
       if (outcomes.length > 0) {
         logHookInterruptResult(terminalId, "interrupted", outcomes.length);
         return { type: "interrupted", outcomes };
+      }
+      if (deps.hasHandoffInFlight(terminalId)) {
+        logHookInterruptResult(terminalId, "pending", 0);
+        return {
+          type: "pending",
+          message:
+            "An approval handoff to the terminal is in progress; no interrupt key was sent. Check the terminal and try Stop again if needed.",
+        };
       }
       logHookInterruptResult(terminalId, "rejected", 0);
       return { type: "rejected", message: rejectedMessages[0] ?? "Pending hook approval was rejected before delivery." };

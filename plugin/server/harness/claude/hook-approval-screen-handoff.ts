@@ -7,6 +7,7 @@ import { computeAllowScope, parseDialog, type ParsedDialog } from "../tui-approv
 import { matchesHookCommandOnScreen } from "../tui-approval-hook.js";
 import {
   checkLiveApprovalBlocked,
+  matchTargetOption,
   navigateAndConfirmOption,
   sendGuardedApprovalKeys,
   verifyLiveApprovalProcessIdentity,
@@ -24,6 +25,11 @@ import type { AllowedClaudeHookTool } from "./hook-approval-format.js";
 const approvalsLog = createLogger("approvals");
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const CARD_REV_SUFFIX_RE = /^(.*)#([1-9]\d*)$/;
+
+/** Maximum elapsed time (ms) a just-resolved screen-handoff dialog key may suppress ghost TUI cards. */
+export const HANDOFF_GHOST_SUPPRESS_WINDOW_MS = 3_000;
+/** Maximum poll attempts a just-resolved screen-handoff dialog key may suppress ghost TUI cards. */
+export const HANDOFF_GHOST_SUPPRESS_MAX_POLLS = 3;
 
 const FILE_TOOL_HEADER_RES: Readonly<Record<"Edit" | "Write" | "NotebookEdit", RegExp>> = {
   Write: /^(?:create file|write file|edit file|file edit)$/i,
@@ -179,6 +185,80 @@ export function matchHookScreenDialog(
   };
 }
 
+/** Minimal active main-thread hook entry metadata used for 1:1 live screen disambiguation. */
+export interface HookScreenCandidateEntry {
+  readonly requestId: string;
+  readonly state: string;
+  readonly truncated: boolean;
+}
+
+/** Unique live screen dialog binding matched to exactly one waiting, non-truncated main-thread hook entry. */
+export interface UniqueHookScreenBindingMatch {
+  readonly requestId: string;
+  readonly binding: HookScreenBinding;
+}
+
+export type HookScreenHandoffPreflightPhase = "pre_fallback" | "post_fallback";
+
+export type HookScreenHandoffPreflightResult =
+  | { readonly ok: true; readonly liveScreenText: string; readonly live: ParsedDialog }
+  | { readonly ok: false; readonly response: ResolveResult };
+
+/**
+ * Match a live parsed screen dialog against ALL active owned main-thread hook entries on a session
+ * and return a binding ONLY when the dialog matches a unique entry that is `waiting` and not truncated.
+ *
+ * Fail-closed: if multiple active main-thread entries exist and any lacks a match target, or if >= 2
+ * entries match the live screen dialog, returns `null` so NONE of them bind secondary screen options.
+ */
+export function resolveUniqueHookScreenBinding(
+  dialog: ParsedDialog,
+  mainThreadEntries: readonly HookScreenCandidateEntry[],
+  getMatchTarget: (requestId: string) => HookScreenMatchTarget | undefined,
+): UniqueHookScreenBindingMatch | null {
+  if (mainThreadEntries.length === 0) return null;
+  if (dialog.key === null || dialog.truncated || dialog.screenCutOff) return null;
+  const matches: Array<{ readonly entry: HookScreenCandidateEntry; readonly binding: HookScreenBinding }> = [];
+  for (const entry of mainThreadEntries) {
+    const target = getMatchTarget(entry.requestId);
+    if (!target) {
+      if (mainThreadEntries.length > 1) return null;
+      continue;
+    }
+    const binding = matchHookScreenDialog(dialog, target);
+    if (binding) {
+      matches.push({ entry, binding });
+      if (matches.length > 1) return null;
+    }
+  }
+  if (matches.length !== 1) return null;
+  const single = matches[0]!;
+  if (single.entry.state !== "waiting" || single.entry.truncated) return null;
+  return { requestId: single.entry.requestId, binding: single.binding };
+}
+
+/**
+ * Post-fallback uniqueness check using `selfMatchTarget` snapshotted before `broker.fallback`:
+ * requires `selfMatchTarget` to match `dialog` and ZERO other active main-thread entries to match
+ * (failing closed if any other active entry lacks a match target).
+ */
+export function isUniqueHookScreenMatchForPostFallback(
+  dialog: ParsedDialog,
+  selfRequestId: string,
+  selfMatchTarget: HookScreenMatchTarget,
+  otherMainThreadEntries: readonly HookScreenCandidateEntry[],
+  getMatchTarget: (requestId: string) => HookScreenMatchTarget | undefined,
+): boolean {
+  if (matchHookScreenDialog(dialog, selfMatchTarget) === null) return false;
+  for (const other of otherMainThreadEntries) {
+    if (other.requestId === selfRequestId) continue;
+    const target = getMatchTarget(other.requestId);
+    if (!target) return false;
+    if (matchHookScreenDialog(dialog, target) !== null) return false;
+  }
+  return true;
+}
+
 /** Whether `option` matches a non-once, non-trust option bound on `binding`. */
 export function hasBoundTargetOption(binding: HookScreenBinding, option: ApprovalOptionTarget): boolean {
   if (option.workspaceTrust === true || (option.scope !== "session" && option.scope !== "persistent")) {
@@ -193,13 +273,178 @@ export function hasBoundTargetOption(binding: HookScreenBinding, option: Approva
   );
 }
 
+function recordAndBuildHandoffReject(params: {
+  readonly paneId: string;
+  readonly cardId: string;
+  readonly phase: HookScreenHandoffPreflightPhase;
+  readonly code: string;
+  readonly message: string;
+  readonly stillPending?: boolean;
+  readonly reason?: string;
+  readonly guardedCode?: string;
+  readonly errorCode?: string;
+  readonly mode?: Extract<GuardedSendKeysResult, { type: "rejected" }>["mode"];
+}): { readonly ok: false; readonly response: ResolveResult } {
+  observability.recordApprovalScreenRefusal(params.code);
+  approvalsLog.warn("hook_screen_handoff_refused", {
+    paneId: params.paneId,
+    adapter: "claude",
+    channel: "screen",
+    requestId: params.cardId,
+    action: "allow",
+    phase: params.phase,
+    code: params.code,
+    ...(params.reason ? { reason: params.reason } : {}),
+    ...(params.guardedCode ? { guardedCode: params.guardedCode } : {}),
+    ...(params.errorCode ? { errorCode: params.errorCode } : {}),
+    ...(params.mode ? { mode: params.mode } : {}),
+  });
+  return {
+    ok: false,
+    response: {
+      type: "rejected",
+      code: params.code,
+      message: params.message,
+      ...(params.mode ? { mode: params.mode } : {}),
+      ...(params.stillPending ? { stillPending: true } : {}),
+    },
+  };
+}
+
+/**
+ * Run all side-effect-free live verification checks before releasing the hook (`pre_fallback`)
+ * and again after releasing the hook (`post_fallback`) before sending any keystroke.
+ */
+export async function verifyHookScreenHandoffPreconditions(params: {
+  readonly phase: HookScreenHandoffPreflightPhase;
+  readonly cardId: string;
+  readonly binding: HookScreenBinding;
+  readonly targetOption: ApprovalOptionTarget;
+  readonly paneId: string;
+  readonly target: ConfigTarget;
+  readonly ctx: ApprovalContext;
+  readonly signal?: AbortSignal;
+  readonly readProcessInstanceId: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
+  readonly verifyUniqueMatch: (live: ParsedDialog) => boolean;
+}): Promise<HookScreenHandoffPreflightResult> {
+  const { phase, cardId, binding, targetOption, paneId, target, ctx, signal } = params;
+  const isPre = phase === "pre_fallback";
+  const phaseClause = isPre ? "before handing off to the terminal" : "after handing back to the terminal";
+  const fail = (
+    code: string,
+    message: string,
+    extra: { readonly reason?: string; readonly errorCode?: string } = {},
+  ): HookScreenHandoffPreflightResult =>
+    recordAndBuildHandoffReject({
+      paneId,
+      cardId,
+      phase,
+      code,
+      message,
+      stillPending: isPre,
+      ...extra,
+    });
+
+  if (signal?.aborted) {
+    return fail("unavailable", `Approval was cancelled ${phaseClause}; no keys were sent.`, { reason: "aborted" });
+  }
+
+  const blockedCheck = await checkLiveApprovalBlocked(ctx.pane.request, paneId, signal, {
+    failed: () => `Could not verify live terminal status ${phaseClause}; no keys were sent. Decide in the terminal.`,
+    invalid: `Could not verify live agent status ${phaseClause}; no keys were sent. Decide in the terminal.`,
+    notBlocked: `The agent is no longer waiting for approval ${phaseClause}; no keys were sent.`,
+  });
+  if (!blockedCheck.ok) {
+    return fail(blockedCheck.code, blockedCheck.message, {
+      reason: blockedCheck.reason,
+      errorCode: blockedCheck.errorCode,
+    });
+  }
+
+  const identityCheck = await verifyLiveApprovalProcessIdentity({
+    paneId,
+    terminalId: ctx.pane.terminalId,
+    target,
+    request: ctx.pane.request,
+    capabilities: ctx.capabilities,
+    signal,
+    readProcessInstanceId: ctx.readProcessInstanceId ?? params.readProcessInstanceId,
+  });
+  if (!identityCheck.ok) {
+    const suffix = isPre
+      ? "The hook approval was not handed off and no keys were sent."
+      : "The decision was handed back to the terminal and no keys were sent.";
+    return fail(identityCheck.code, `${identityCheck.message} ${suffix}`, {
+      reason: identityCheck.reason,
+      errorCode: identityCheck.errorCode,
+    });
+  }
+
+  let liveScreenText: string;
+  let live: ParsedDialog;
+  try {
+    liveScreenText = await readVisibleScreen(ctx, paneId, signal);
+    live = parseDialog(liveScreenText, "Claude Code", "claude");
+  } catch (error) {
+    return fail("unavailable", `Could not read the terminal ${phaseClause}; no keys were sent. Decide in the terminal.`, {
+      reason: "screen_read_failed",
+      errorCode: extractErrorCode(error),
+    });
+  }
+
+  if (live.key === null || live.key !== binding.dialogKey) {
+    return fail(
+      "dialog_changed",
+      `The terminal now shows a different request ${phaseClause}; no keys were sent. Review the new card or decide in the terminal.`,
+      { reason: "key_mismatch" },
+    );
+  }
+  if (live.truncated || live.screenCutOff) {
+    return fail(
+      "truncated_dialog",
+      `Part of this approval dialog is cut off in the terminal ${phaseClause}; no keys were sent. Inspect and decide in the terminal.`,
+      { reason: live.truncationReason ?? "screen_cutoff" },
+    );
+  }
+  if ((live.optionsKey ?? null) !== binding.optionsKey) {
+    return fail(
+      "dialog_changed",
+      `The terminal options changed ${phaseClause}; no keys were sent. Review the new card or decide in the terminal.`,
+      { reason: "options_changed" },
+    );
+  }
+
+  const optMatch = matchTargetOption({
+    live,
+    activeKey: binding.dialogKey,
+    activeOptionsKey: binding.optionsKey,
+    target: targetOption,
+  });
+  if (!optMatch.ok) {
+    const suffix = isPre
+      ? "The hook approval was not handed off and no keys were sent."
+      : "The decision was handed back to the terminal and no keys were sent.";
+    return fail(optMatch.code, `${optMatch.message} ${suffix}`, { reason: optMatch.reason });
+  }
+
+  if (!params.verifyUniqueMatch(live)) {
+    return fail(
+      "unsafe_selection",
+      `Could not uniquely match this approval card to the live terminal dialog ${phaseClause}; no keys were sent.${isPre ? "" : " Decide in the terminal."}`,
+      { reason: "ambiguous_or_unmatched_dialog" },
+    );
+  }
+
+  return { ok: true, liveScreenText, live };
+}
+
 /**
  * Execute verified screen-path option selection immediately after `broker.fallback(id, "non_once_option")`.
  *
  * Re-verifies live `agent_status === "blocked"`, uncached foreground PID + fresh `processInstanceId`,
- * and exact `(dialogKey, optionsKey)` match on a freshly read screen before sending any key.
- * Pre-write mismatches send ZERO keys and report an honest terminal handoff; any error after the first
- * key latches `uncertain` and never resends.
+ * exact `(dialogKey, optionsKey)` + target option + unique 1:1 dialog match on a freshly read screen
+ * before sending any key. Pre-write mismatches send ZERO keys and report an honest terminal handoff;
+ * any error after the first key latches `uncertain` and never resends.
  */
 export async function executeHookScreenHandoff(params: {
   readonly cardId: string;
@@ -212,6 +457,7 @@ export async function executeHookScreenHandoff(params: {
   readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly navSettleDelaysMs?: readonly number[];
   readonly readProcessInstanceId: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
+  readonly verifyUniqueMatch: (live: ParsedDialog) => boolean;
   readonly now: () => number;
 }): Promise<HookScreenHandoffResult> {
   const { cardId, binding, targetOption, paneId, target, ctx, signal } = params;
@@ -226,22 +472,8 @@ export async function executeHookScreenHandoff(params: {
       readonly errorCode?: string;
       readonly mode?: Extract<GuardedSendKeysResult, { type: "rejected" }>["mode"];
     } = {},
-  ): { readonly ok: false; readonly response: ResolveResult } => {
-    observability.recordApprovalScreenRefusal(code);
-    approvalsLog.warn("hook_screen_handoff_refused", {
-      paneId,
-      adapter: "claude",
-      channel: "screen",
-      requestId: cardId,
-      action: "allow",
-      code,
-      ...(extra.reason ? { reason: extra.reason } : {}),
-      ...(extra.guardedCode ? { guardedCode: extra.guardedCode } : {}),
-      ...(extra.errorCode ? { errorCode: extra.errorCode } : {}),
-      ...(extra.mode ? { mode: extra.mode } : {}),
-    });
-    return { ok: false, response: { type: "rejected", code, message, ...(extra.mode ? { mode: extra.mode } : {}) } };
-  };
+  ): { readonly ok: false; readonly response: ResolveResult } =>
+    recordAndBuildHandoffReject({ paneId, cardId, phase: "post_fallback", code, message, ...extra });
 
   const uncertain = (reason: string, message: string, errorCode?: string): ResolveResult => {
     observability.recordApprovalScreenRefusal("uncertain");
@@ -257,10 +489,6 @@ export async function executeHookScreenHandoff(params: {
     return { type: "uncertain", message };
   };
 
-  if (signal?.aborted) {
-    return reject("unavailable", "Approval was cancelled after handing back to the terminal; no keys were sent.", { reason: "aborted" });
-  }
-
   const verifyLiveBlocked = () =>
     checkLiveApprovalBlocked(ctx.pane.request, paneId, signal, {
       failed: () => "Could not verify live terminal status after handing back to the terminal; no keys were sent. Decide in the terminal.",
@@ -268,62 +496,20 @@ export async function executeHookScreenHandoff(params: {
       notBlocked: "The agent is no longer waiting for approval after handing back to the terminal; no keys were sent.",
     });
 
-  const blockedCheck = await verifyLiveBlocked();
-  if (!blockedCheck.ok) {
-    return reject(blockedCheck.code, blockedCheck.message, { reason: blockedCheck.reason, errorCode: blockedCheck.errorCode });
-  }
-
-  const identityCheck = await verifyLiveApprovalProcessIdentity({
+  const preflight = await verifyHookScreenHandoffPreconditions({
+    phase: "post_fallback",
+    cardId,
+    binding,
+    targetOption,
     paneId,
-    terminalId: ctx.pane.terminalId,
     target,
-    request: ctx.pane.request,
-    capabilities: ctx.capabilities,
+    ctx,
     signal,
-    readProcessInstanceId: ctx.readProcessInstanceId ?? params.readProcessInstanceId,
+    readProcessInstanceId: params.readProcessInstanceId,
+    verifyUniqueMatch: params.verifyUniqueMatch,
   });
-  if (!identityCheck.ok) {
-    return reject(
-      identityCheck.code,
-      `${identityCheck.message} The decision was handed back to the terminal and no keys were sent.`,
-      { reason: identityCheck.reason, errorCode: identityCheck.errorCode },
-    );
-  }
-
-  let liveScreenText: string;
-  let live: ParsedDialog;
-  try {
-    liveScreenText = await readVisibleScreen(ctx, paneId, signal);
-    live = parseDialog(liveScreenText, "Claude Code", "claude");
-  } catch (error) {
-    return reject(
-      "unavailable",
-      "Could not read the terminal after handing back to the terminal; no keys were sent. Decide in the terminal.",
-      { reason: "screen_read_failed", errorCode: extractErrorCode(error) },
-    );
-  }
-
-  if (live.key === null || live.key !== binding.dialogKey) {
-    return reject(
-      "dialog_changed",
-      "The terminal now shows a different request after handing back to the terminal; no keys were sent. Review the new card or decide in the terminal.",
-      { reason: "key_mismatch" },
-    );
-  }
-  if (live.truncated || live.screenCutOff) {
-    return reject(
-      "truncated_dialog",
-      "Part of this approval dialog is cut off in the terminal after handing back to the terminal; no keys were sent. Inspect and decide in the terminal.",
-      { reason: live.truncationReason ?? "screen_cutoff" },
-    );
-  }
-  if ((live.optionsKey ?? null) !== binding.optionsKey) {
-    return reject(
-      "dialog_changed",
-      "The terminal options changed after handing back to the terminal; no keys were sent. Review the new card or decide in the terminal.",
-      { reason: "options_changed" },
-    );
-  }
+  if (!preflight.ok) return preflight;
+  const { liveScreenText, live } = preflight;
 
   const sendGuardedKeys = (keysToSend: readonly string[], screenSnapshot: string, postWrite = false) =>
     sendGuardedApprovalKeys({

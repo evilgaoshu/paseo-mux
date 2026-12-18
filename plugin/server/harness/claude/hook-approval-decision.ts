@@ -46,8 +46,9 @@ import {
 } from "./hook-approval-resolve.js";
 import {
   extractHookScreenMatchTarget,
-  matchHookScreenDialog,
+  resolveUniqueHookScreenBinding,
   type HookScreenBinding,
+  type HookScreenCandidateEntry,
   type HookScreenMatchTarget,
 } from "./hook-approval-screen-handoff.js";
 
@@ -171,7 +172,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         confirmations: new Map(),
         hookCards: new Map(),
         handoffInFlight: 0,
-        handoffResolvedDialogKey: null,
+        handoffResolvedDialog: null,
       };
       sessions.set(key, state);
     }
@@ -422,10 +423,11 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         card: cardResult.card,
         ...(toolInputHash ? { toolInputHash } : {}),
       };
-      const matchTarget =
-        !agentId && !cardResult.card.truncated
-          ? extractHookScreenMatchTarget(eligibility.toolName, request.toolInput, session.state.binding.cwd || undefined)
-          : null;
+      // Retain runtime-private match targets for ALL admitted main-thread hooks (including truncated ones)
+      // so uniqueness checks stay fail-closed when a truncated and non-truncated request target the same screen dialog.
+      const matchTarget = !agentId
+        ? extractHookScreenMatchTarget(eligibility.toolName, request.toolInput, session.state.binding.cwd || undefined)
+        : null;
       const admitted = deps.broker.admit({
         connection,
         paneId: terminalId,
@@ -449,6 +451,29 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     }
   };
 
+  const listOwnedMainThreadEntries = (terminalId: string, sessionId: string): HookScreenCandidateEntry[] => {
+    const entries: HookScreenCandidateEntry[] = [];
+    for (const entry of deps.broker.listPending({ paneId: terminalId, sessionId })) {
+      if (entry.agentId) continue;
+      const meta = getMeta(entry);
+      if (!meta) continue;
+      entries.push({
+        requestId: entry.requestId,
+        state: entry.state,
+        truncated: Boolean(entry.truncated || meta.card.truncated),
+      });
+    }
+    return entries;
+  };
+
+  const hasHandoffInFlight = (terminalId: string): boolean => {
+    const prefix = `${terminalId}\0`;
+    for (const [key, state] of sessions.entries()) {
+      if (key.startsWith(prefix) && state.handoffInFlight > 0) return true;
+    }
+    return false;
+  };
+
   const resolver = createClaudeHookResolver({
     broker: deps.broker,
     host: deps.host,
@@ -460,6 +485,9 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     readHookEvents: deps.readHookEvents,
     tuiSupport,
     getMeta,
+    getScreenMatchTarget: (requestId) => screenMatchTargets.get(requestId),
+    listOwnedMainThreadEntries,
+    hasHandoffInFlight,
     stateForKey,
     pushOutcome,
     wakeSessionsForPane,
@@ -483,8 +511,13 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
           ? deps.broker.listPending({ paneId: terminalId, sessionId: boundSessionId }).filter((e) => getMeta(e) !== null)
           : [];
 
-      if (ctx.status !== "blocked") {
-        state.handoffResolvedDialogKey = null;
+      if (
+        state.handoffResolvedDialog !== null &&
+        (ctx.status !== "blocked" ||
+          now() >= state.handoffResolvedDialog.expiresAt ||
+          state.handoffResolvedDialog.remainingPolls <= 0)
+      ) {
+        state.handoffResolvedDialog = null;
       }
 
       let activeHookEntries = listOwned();
@@ -614,6 +647,22 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
         if (!activeIdSet.has(cardReqId)) state.hookCards.delete(cardReqId);
       }
 
+      const activeMainEntries: HookScreenCandidateEntry[] = [];
+      for (const entry of activeHookEntries) {
+        if (entry.agentId) continue;
+        const meta = getMeta(entry);
+        if (!meta) continue;
+        activeMainEntries.push({
+          requestId: entry.requestId,
+          state: entry.state,
+          truncated: Boolean(entry.truncated || meta.card.truncated),
+        });
+      }
+      const uniqueMatch =
+        parsedScreenDialog !== undefined
+          ? resolveUniqueHookScreenBinding(parsedScreenDialog, activeMainEntries, (id) => screenMatchTargets.get(id))
+          : undefined;
+
       const hookPending: PendingDecision[] = [];
       let hasActiveMainThreadHook = false;
       for (const entry of activeHookEntries) {
@@ -625,12 +674,12 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
 
         let matchedBinding: HookScreenBinding | null | undefined;
         if (!isSubagent && !meta.card.truncated && entry.state === "waiting") {
-          if (parsedScreenDialog === undefined) {
-            matchedBinding = undefined;
-          } else {
-            const matchTarget = screenMatchTargets.get(entry.requestId);
-            matchedBinding = matchTarget ? matchHookScreenDialog(parsedScreenDialog, matchTarget) : null;
-          }
+          matchedBinding =
+            uniqueMatch === undefined
+              ? undefined
+              : uniqueMatch && uniqueMatch.requestId === entry.requestId
+                ? uniqueMatch.binding
+                : null;
         } else {
           matchedBinding = null;
         }
@@ -679,19 +728,24 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       }
 
       let suppressTuiAfterHandoff = false;
-      if (!hasActiveMainThreadHook && state.handoffInFlight === 0 && state.handoffResolvedDialogKey !== null) {
-        if (ctx.status !== "blocked") {
-          state.handoffResolvedDialogKey = null;
-        } else if (paneId) {
+      if (!hasActiveMainThreadHook && state.handoffInFlight === 0 && state.handoffResolvedDialog !== null) {
+        const resolved = state.handoffResolvedDialog;
+        if (ctx.status !== "blocked" || now() >= resolved.expiresAt || resolved.remainingPolls <= 0 || !paneId) {
+          state.handoffResolvedDialog = null;
+        } else {
+          resolved.remainingPolls -= 1;
           try {
             const liveDialog = parseDialog(await readVisibleScreen(ctx, paneId, signal), "Claude Code", "claude");
-            if (liveDialog.key === state.handoffResolvedDialogKey || liveDialog.key === null) {
+            if (liveDialog.key !== null && liveDialog.key === resolved.key) {
               suppressTuiAfterHandoff = true;
-            } else {
-              state.handoffResolvedDialogKey = null;
+            } else if (liveDialog.key !== null && state.handoffResolvedDialog === resolved) {
+              state.handoffResolvedDialog = null;
             }
           } catch {
-            suppressTuiAfterHandoff = true;
+            // Failed or unparsable screen read is `unknown`: do NOT suppress and do NOT extend the window.
+          }
+          if (state.handoffResolvedDialog === resolved && resolved.remainingPolls <= 0) {
+            state.handoffResolvedDialog = null;
           }
         }
       }

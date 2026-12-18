@@ -756,6 +756,13 @@ export class ApprovalController {
         this.noticeOnce("decision-wire", "Paseo shows a generic outcome for a terminal decision",
           "The conversation lists what was decided, but Paseo's own record of this permission may show your click.");
       }
+    } else if (result.type === "rejected" && result.stillPending === true) {
+      // Pre-fallback verification failed with zero side effects: the hook request is still waiting,
+      // so keep the card open and trigger a poll to refresh or withdraw if state changed.
+      this.reemit(card);
+      this.notice("approval-not-sent", "warning", "Your decision was not sent", result.message || "The agent refused it.");
+      if (IDENTITY_REFUSALS.has(result.code)) void this.session.live.reconcile();
+      this.startLoop();
     } else if (result.type === "rejected" && result.code === "dialog_changed") {
       // Nothing was written; the next poll shows a fresh card for the request now on screen.
       const note = "Card withdrawn: the terminal now shows a different request";

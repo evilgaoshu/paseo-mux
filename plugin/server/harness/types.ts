@@ -354,12 +354,13 @@ export type Decision =
   | { type: "chat" };
 export type ResolveResult =
   | { type: "resolved"; outcome: DecisionRecord; mode?: GuardedWriteMode }
-  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord; mode?: GuardedWriteMode; superseded?: boolean }
+  | { type: "rejected"; code: string; message: string; outcome?: DecisionRecord; mode?: GuardedWriteMode; superseded?: boolean; stillPending?: boolean }
   | { type: "uncertain"; message: string };
 /** Result of attempting to interrupt pending hook-backed approval request(s) on user Stop. */
 export type HookInterruptResult =
   | { readonly type: "none" }
   | { readonly type: "interrupted"; readonly outcomes: readonly DecisionRecord[] }
+  | { readonly type: "pending"; readonly message: string }
   | { readonly type: "rejected"; readonly message?: string }
   | { readonly type: "uncertain"; readonly message: string };
 /** Agent-neutral dependencies injected when creating a per-plugin-instance hook approval runtime. */

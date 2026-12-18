@@ -662,10 +662,10 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
     expect(rig.decisionRows().filter((r) => r.id === reissuedCard.id).at(-1)!.data.transport).toBe("hook");
   });
 
-  it("sends ZERO keys on pre-write mismatches (status changed, PID/instance changed, screen changed, or guarded screen_changed) and wakes fallback screen card", async () => {
+  it("sends ZERO keys on post-fallback / guarded pre-write mismatches (status changed, PID/instance changed, screen changed, or guarded screen_changed) and wakes fallback screen card", async () => {
     for (const scenario of ["not_blocked", "instance_changed", "screen_changed", "guarded_screen_changed"] as const) {
       const rig = await createHandoffRig({ status: "working" });
-      const conn = new FakeHookConnection(`nonce-pre-${scenario}`);
+      const conn = new FakeHookConnection(`nonce-postfb-${scenario}`);
       await rig.runtime.handleRequest(makeWireRequest({ nonce: conn.nonce }), conn);
 
       await vi.waitFor(() => expect(rig.hookPermissions()).toHaveLength(1));
@@ -674,10 +674,20 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
 
       rig.agent.agent_status = "blocked";
       await rig.session.live.reconcile();
-      if (scenario === "not_blocked") rig.agent.agent_status = "working";
-      if (scenario === "instance_changed") rig.state.instanceId = INSTANCE_ID_2;
-      if (scenario === "screen_changed") rig.state.screenOverride = WRITE_FIXTURE;
-      if (scenario === "guarded_screen_changed") rig.state.guardedRejectCode = "screen_changed";
+
+      // Inject post-fallback race right as `broker.fallback` releases the hook, or reject at guarded write.
+      if (scenario === "guarded_screen_changed") {
+        rig.state.guardedRejectCode = "screen_changed";
+      } else {
+        const origFallback = rig.broker.fallback.bind(rig.broker);
+        vi.spyOn(rig.broker, "fallback").mockImplementationOnce(async (requestId, reason) => {
+          const res = await origFallback(requestId, reason);
+          if (scenario === "not_blocked") rig.agent.agent_status = "working";
+          if (scenario === "instance_changed") rig.state.instanceId = INSTANCE_ID_2;
+          if (scenario === "screen_changed") rig.state.screenOverride = WRITE_FIXTURE;
+          return res;
+        });
+      }
 
       await rig.session.approvals.respond(card.id, { behavior: "allow", selectedActionId: opt2.id });
 
