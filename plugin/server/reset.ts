@@ -371,6 +371,15 @@ export async function resetAgentInPane(
       const leader = before.foreground_processes.find((p) => p.pid === pid) ?? before.foreground_processes[0];
       leaderArgv = leader?.argv;
 
+      const resetConfigPlan = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
+      // An eager `/clear` already started this conversation: bind it as is, writing nothing to the terminal.
+      const fresh = origin.freshSessionRef;
+      if (fresh && oldRef && sameRef(oldRef, fresh) && resetConfigPlan.unchanged) {
+        const name = agentName ?? makeName();
+        if (!agentName) await call("agent.rename", { target: target.paneId, name }).catch(() => undefined);
+        return { ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef };
+      }
+
       // Pre-reset terminal draft/mode/dialog guard: never clobber or SIGTERM over an unsent terminal draft.
       const checkInput =
         adapter.checkResetInput?.bind(adapter) ??
@@ -406,13 +415,6 @@ export async function resetAgentInPane(
       // Stage 1: Try in-process native reset (`/clear` or `/new`) when `oldRef` is known and not pinned by CLI argv.
       const resetCmd = adapter.inProcessResetCommand;
       const hasArgvPinnedSession = extractSessionRefFromArgv(kind, leaderArgv) !== null;
-      const resetConfigPlan = planInPaneResetConfig(
-        launch.args,
-        effectiveConfig,
-        effectiveOrigin,
-        leaderArgv,
-        planOptions,
-      );
       let canApplyConfigInProcess = resetConfigPlan.unchanged;
       if (
         !canApplyConfigInProcess &&

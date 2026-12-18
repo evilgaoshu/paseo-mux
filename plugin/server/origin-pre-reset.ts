@@ -1,0 +1,126 @@
+import type { AgentSessionRef } from "./backend/protocol.js";
+import type { PaseoSessionApi } from "./host.js";
+
+/**
+ * Eager `/clear` / `/new`: Paseo archives the chat and opens a client-only draft that carries `muxOrigin`; the plugin
+ * first hears of it when the draft composer probes its controls. Resetting the pane then, instead of on the first
+ * message, means closing the draft without sending still leaves a fresh conversation in the terminal.
+ *
+ * A probe alone is not proof of a `/clear`: a restored draft probes again long after. The reset only starts when
+ * Paseo reports the origin chat archived within {@link PRE_RESET_ARCHIVE_WINDOW_MS}; anything unreadable is unknown and
+ * never resets. The first message hands the fresh session to `resetAgentInPane` (`ResetOrigin.freshSessionRef`), which
+ * binds it without writing while the pane still runs it and the draft's config needs no restart.
+ */
+
+const MAX_ENTRIES = 128;
+/** How recent the origin chat's archive must be for a draft probe to count as the `/clear` that archived it. */
+export const PRE_RESET_ARCHIVE_WINDOW_MS = 60_000;
+/** Paseo opens the draft before it archives the chat, so the probe may arrive first. */
+const ARCHIVE_WAIT_MS = 5_000;
+const ARCHIVE_POLL_MS = 250;
+/** Upper bound for the whole background reset (Stage 2 restarts wait up to 30 s for the agent to start). */
+export const PRE_RESET_TIMEOUT_MS = 45_000;
+
+export interface PreReset {
+  /** The session the eager reset left in the pane; `null` when nothing was reset or it is unknown. Never rejects. */
+  readonly result: Promise<AgentSessionRef | null>;
+}
+
+export interface PreResetStore {
+  has(agentId: string): boolean;
+  /** Reserve `agentId`; `false` when a reset for it already started. */
+  start(agentId: string, entry: PreReset): boolean;
+  take(agentId: string): PreReset | undefined;
+}
+
+export function createPreResetStore(): PreResetStore {
+  const entries = new Map<string, PreReset>();
+  return {
+    has: (agentId) => entries.has(agentId),
+    start(agentId, entry) {
+      if (entries.has(agentId)) return false;
+      if (entries.size >= MAX_ENTRIES) {
+        const oldest = entries.keys().next().value;
+        if (oldest !== undefined) entries.delete(oldest);
+      }
+      entries.set(agentId, entry);
+      return true;
+    },
+    take(agentId) {
+      const entry = entries.get(agentId);
+      entries.delete(agentId);
+      return entry;
+    },
+  };
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * Wait for Paseo to report `agentId` archived and say whether that archive is recent. `false` on anything unknown:
+ * no Paseo handle, no `refresh`, a failed read, a chat that is still live, or an old archive.
+ */
+export async function archivedRecently(
+  paseo: PaseoSessionApi | null,
+  agentId: string,
+  signal: AbortSignal,
+  now: () => number = Date.now,
+): Promise<boolean> {
+  if (!paseo) return false;
+  const deadline = now() + ARCHIVE_WAIT_MS;
+  for (;;) {
+    if (signal.aborted) return false;
+    let archivedAt: string | null | undefined;
+    try {
+      const handle = paseo.agents.ref(agentId);
+      if (typeof handle.refresh !== "function") return false;
+      archivedAt = (await handle.refresh())?.agent?.archivedAt;
+    } catch {
+      return false;
+    }
+    if (archivedAt) {
+      const at = Date.parse(archivedAt);
+      return Number.isFinite(at) && now() - at <= PRE_RESET_ARCHIVE_WINDOW_MS;
+    }
+    if (now() >= deadline) return false;
+    await sleep(ARCHIVE_POLL_MS, signal);
+  }
+}
+
+/**
+ * First message of the replacement chat: wait for the eager reset of `agentId` (if any) and return the fresh session
+ * it left in the pane. `null` when there was none, it failed, or the message was cancelled meanwhile.
+ */
+export async function takePreReset(
+  store: PreResetStore | undefined,
+  agentId: string,
+  signal: AbortSignal,
+): Promise<AgentSessionRef | null> {
+  const entry = store?.take(agentId);
+  if (!entry || signal.aborted) return null;
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    entry.result.then(
+      (ref) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(signal.aborted ? null : ref);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(null);
+      },
+    );
+  });
+}

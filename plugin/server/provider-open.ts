@@ -24,6 +24,8 @@ import {
   type ConsumedOriginTracker,
   type ResetInPaneFn,
 } from "./provider-origin.js";
+import type { PreResetStore } from "./origin-pre-reset.js";
+import { startOriginPreReset } from "./provider-pre-reset.js";
 import { formatBackendChoiceLabel } from "../shared/experimental.js";
 import {
   MUX_BACKEND_OPTION,
@@ -70,6 +72,8 @@ export interface ProviderOpenContext {
   sessions: Map<string, MuxHarnessSession>;
   claims: Map<MuxHarnessSession, () => void>;
   consumedOrigins: ConsumedOriginTracker;
+  /** Eager `/clear` resets started by draft probes; shared by every connection of the provider. */
+  preResets?: PreResetStore;
   modelCache?: ModelCache;
   hooks: {
     createClient?: () => Promise<PaneBackendClient>;
@@ -223,6 +227,13 @@ async function handleDraftControlsProbe(
   }
   if (ctx.isClosed() || reqSignal.aborted) return;
   ctx.emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+  if (
+    origin &&
+    remoteHostOf(origin.terminalId) === null &&
+    (!origin.paneId || remoteHostOf(origin.paneId) === null)
+  ) {
+    startOriginPreReset(ctx, input, origin, flags.hasWorkspaceOption);
+  }
 }
 
 async function handleBindSessionOpen(
@@ -385,6 +396,7 @@ async function handleCreateSessionOpen(
       eligibleOrigin,
       resetInPane,
       consumedOrigins: ctx.consumedOrigins,
+      ...(ctx.preResets ? { preResets: ctx.preResets } : {}),
       pendingSteers: ctx.hooks.pendingSteers,
       requestedNativeDefaultModel,
       nativeDefaultSelectable,
