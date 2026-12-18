@@ -124,7 +124,7 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
       muxPaneCloseRpc.output.parse(await handlers.get(muxPaneCloseRpc.name)!(input, { paseo: makeEmptyPaseo() }));
   }
 
-  it("Rex: mux.pane.close without expected avoids full-host snapshot, remote hosts, pwd, and unrelated blocks, and coalesces ls", async () => {
+  it("Rex: mux.pane.close without expected avoids full snapshot, pwd, and unrelated blocks, and coalesces ls", async () => {
     const calls: string[][] = [];
     const closedBlocks: string[] = [];
     let readArgvCalls = 0;
@@ -132,7 +132,6 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
 
     const rexClient = createRexClient({
       localCacheTtlMs: 1_500,
-      includeRemoteHosts: true,
       readProcessInstanceId: async (pid) => `${pid}@rex-start`,
       readProcArgv: async () => {
         readArgvCalls++;
@@ -145,9 +144,6 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
         if (cleaned[0] === "version") return { stdout: JSON.stringify({ version: "1.0.1" }), stderr: "" };
         if (cleaned[0] === "server" && cleaned[1] === "status") {
           return { stdout: JSON.stringify({ rex_version: "1.0.1", sessions: 2, blocks: liveBlocks.size }), stderr: "" };
-        }
-        if (cleaned[0] === "hosts" && cleaned[1] === "list") {
-          return { stdout: JSON.stringify({ hosts: [{ label: "remote-box" }] }), stderr: "" };
         }
         if (cleaned[0] === "ls") {
           return {
@@ -231,12 +227,10 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
     // Filter out any initial health ping from composite.checkHealth() on first RPC resolution.
     const closeFlow = calls.filter((c) => c[0] !== "version" && !(c[0] === "server" && c[1] === "status"));
     const lsCalls = closeFlow.filter((c) => c[0] === "ls");
-    const hostsCalls = closeFlow.filter((c) => c[0] === "hosts");
     const blockCalls = closeFlow.filter((c) => c[0] === "block" && c[1] === "call");
     const unrelatedBlockCalls = blockCalls.filter((c) => c[5] !== "block:b1");
     const nonProcessBlockCalls = blockCalls.filter((c) => c[6] !== "process");
 
-    expect(hostsCalls).toEqual([]);
     expect(lsCalls).toHaveLength(1);
     expect(unrelatedBlockCalls).toEqual([]);
     expect(nonProcessBlockCalls).toEqual([]);
@@ -261,7 +255,6 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
     const readInstanceId = async (pid: number) => `${pid}@rex-start`;
     const rexClient = createRexClient({
       localCacheTtlMs: 1_500,
-      includeRemoteHosts: true,
       readProcessInstanceId: readInstanceId,
       readProcArgv: async (pid) => {
         for (const info of blockProcs.values()) {
@@ -276,9 +269,6 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
         if (cleaned[0] === "version") return { stdout: JSON.stringify({ version: "1.0.1" }), stderr: "" };
         if (cleaned[0] === "server" && cleaned[1] === "status") {
           return { stdout: JSON.stringify({ rex_version: "1.0.1", sessions: 1, blocks: blockProcs.size }), stderr: "" };
-        }
-        if (cleaned[0] === "hosts" && cleaned[1] === "list") {
-          return { stdout: JSON.stringify({ hosts: [{ label: "remote-box" }] }), stderr: "" };
         }
         if (cleaned[0] === "ls") {
           return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "work" }] }), stderr: "" };
@@ -366,7 +356,6 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
     expect(closedBlocks).toEqual(["block:b1"]);
 
     const agentFlow = calls.filter((c) => c[0] !== "version" && !(c[0] === "server" && c[1] === "status"));
-    expect(agentFlow.filter((c) => c[0] === "hosts")).toEqual([]);
     expect(agentFlow.filter((c) => c[0] === "ls")).toHaveLength(1);
     const agentBlockCalls = agentFlow.filter((c) => c[0] === "block" && c[1] === "call");
     expect(agentBlockCalls.filter((c) => c[5] !== "block:b1")).toEqual([]);
@@ -396,7 +385,6 @@ describe("mux.pane.close targeted single-pane verification & latency (#301)", ()
     expect(closedBlocks).toEqual(["block:b1", "block:b2"]);
 
     const shellFlow = calls.filter((c) => c[0] !== "version" && !(c[0] === "server" && c[1] === "status"));
-    expect(shellFlow.filter((c) => c[0] === "hosts")).toEqual([]);
     expect(shellFlow.filter((c) => c[0] === "ls")).toHaveLength(1);
     const shellBlockCalls = shellFlow.filter((c) => c[0] === "block" && c[1] === "call");
     expect(shellBlockCalls.filter((c) => c[5] !== "block:b2")).toEqual([]);

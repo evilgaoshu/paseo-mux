@@ -748,7 +748,6 @@ it("buildDiagnostics includes allowlisted observability counters and optional ag
   store.recordDedup("merged");
   store.recordDedup("kept_tty_null");
   store.recordPartialListFailure();
-  store.recordRexRemoteEviction();
   store.recordSessionRefHit("hook");
   store.recordSessionRefHit("pidRef");
   store.recordSessionRefMiss("no_match");
@@ -849,7 +848,6 @@ it("buildDiagnostics includes allowlisted observability counters and optional ag
       keptProbeError: 0,
       keptIdentityMismatch: 0,
       partialListFailures: 1,
-      rexRemoteEvictions: 1,
     },
     sessionRef: {
       resolvedByLayer: { hook: 1, pidRef: 1, liveResume: 0, argv: 0, pidId: 0, fallback: 0 },

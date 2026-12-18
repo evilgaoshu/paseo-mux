@@ -261,7 +261,6 @@ describe("SharedObserverHub (#18-5)", () => {
     const statusByBlock: Record<string, string> = { "block:b-1": "idle", "block:b-2": "idle" };
     let lsCalls = 0;
     const client = createRexClient({
-      includeRemoteHosts: false,
       observerPollMs: 20,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -547,7 +546,6 @@ describe("SharedObserverHub (#18-5)", () => {
   it("CompositeBackendClient shares a single underlying observer across multiple panes on the same backend/host", async () => {
     let rexLsCalls = 0;
     const rex = createRexClient({
-      includeRemoteHosts: false,
       observerPollMs: 20,
       execRex: async (args) => {
         if (args.includes("ls")) rexLsCalls += 1;

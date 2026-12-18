@@ -997,7 +997,8 @@ describe("Rex copy attachCommand quoting & backend remote count sync (QA-19, QA-
     const macLocal = macOverview.workspaces[0]!.tabs[0]!.agents[0]!;
     const macRemote = macOverview.workspaces[1]!.tabs[0]!.agents[0]!;
     expect(macLocal.attachCommand).toBe(`'${macPath}' --autostart=false block focus -s session:s1 block:b1`);
-    expect(macRemote.attachCommand).toBe(`'${macPath}' --autostart=false -S homelab block focus -s session:s2 block:b2`);
+    // Rex is local-only: a host-prefixed id from an older version gets no focus command.
+    expect(macRemote.attachCommand).toBe("");
     expect(macLocal.attach).toBeNull();
 
     // 2. Simple absolute path without spaces -> unquoted absolute path.
@@ -1022,7 +1023,7 @@ describe("Rex copy attachCommand quoting & backend remote count sync (QA-19, QA-
     );
   });
 
-  it("syncs remoteTerminals for herdr-core and remoteSessions for Rex in mux.overview without fabricating 0 when Rex remote is unknown (QA-19)", async () => {
+  it("syncs remoteTerminals for herdr-core in mux.overview and keeps Rex counts local (QA-19)", async () => {
     const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const server = {
       handle: ((c: { name: string }, h: (i: unknown, x: unknown) => Promise<unknown>) => {
@@ -1096,8 +1097,6 @@ describe("Rex copy attachCommand quoting & backend remote count sync (QA-19, QA-
       expect(overview.backends?.herdrCore?.terminals).toBe(2);
       expect(overview.backends?.herdrCore?.remoteTerminals).toBe(2);
       expect(overview.backends?.rex?.sessions).toBe(1);
-      // Rex had no cached remote count and no remote workspaces listed -> stays undefined (unknown), never 0.
-      expect(overview.backends?.rex?.remoteSessions).toBeUndefined();
     } finally {
       stop();
     }

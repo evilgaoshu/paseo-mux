@@ -412,7 +412,7 @@ describe("observability: hook-first status across tmux, herdr-core, and rex (#30
     expect(auditPluginLogs([{ stream: "stdout", message: "Plugin ready" }, ...logs.entries])).toEqual([]);
   });
 
-  it("logs hook_applied and remotePane fallback on rex", async () => {
+  it("logs hook_applied on rex", async () => {
     const logs = captureConsole();
     const hookStateDir = join(dir, "rex-sessions");
     const hookEventsDir = join(dir, "rex-events");
@@ -437,12 +437,7 @@ describe("observability: hook-first status across tmux, herdr-core, and rex (#30
     });
 
     const execRex: RexExecFn = async (args) => {
-      const hostIdx = args.indexOf("-S");
-      const host = hostIdx >= 0 ? (args[hostIdx + 1] ?? null) : null;
-      const rest = hostIdx >= 0 ? args.slice(hostIdx + 2) : args[0] === "--autostart=false" ? args.slice(1) : [...args];
-      if (rest[0] === "hosts" && rest[1] === "list") {
-        return { stdout: JSON.stringify([{ label: "mac" }]), stderr: "" };
-      }
+      const rest = args[0] === "--autostart=false" ? args.slice(1) : [...args];
       if (rest[0] === "ls") {
         return { stdout: JSON.stringify([{ id: SESSION_ID, name: "work" }]), stderr: "" };
       }
@@ -481,7 +476,7 @@ describe("observability: hook-first status across tmux, herdr-core, and rex (#30
         if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
         if (method === "program_status") {
           return {
-            stdout: JSON.stringify({ records: [{ id: "1", app: "claude", state: host ? "working" : "idle" }] }),
+            stdout: JSON.stringify({ records: [{ id: "1", app: "claude", state: "idle" }] }),
             stderr: "",
           };
         }
@@ -496,7 +491,6 @@ describe("observability: hook-first status across tmux, herdr-core, and rex (#30
       hookEventsDir,
       home: dir,
       env: {},
-      includeRemoteHosts: true,
       localCacheTtlMs: 0,
       readProcArgv: async () => ["claude"],
       readProcTty: async () => "/dev/ttys003",
@@ -508,19 +502,13 @@ describe("observability: hook-first status across tmux, herdr-core, and rex (#30
 
     const list = await client.agentList();
     expect(list.agents.find((a) => a.pane_id === `rex:${BLOCK_ID}`)?.agent_status).toBe("working");
-    expect(list.agents.find((a) => a.pane_id === `rex:mac/${BLOCK_ID}`)?.agent_status).toBe("working");
 
     expect(logs.stdout.some((l) => l.includes("event=hook_applied") && l.includes("backend=rex") && l.includes("fallbackSource=osc"))).toBe(true);
-    expect(logs.stdout.some((l) => l.includes("event=hook_fallback") && l.includes("backend=rex") && l.includes("reason=remotePane"))).toBe(true);
-    expect(observability.snapshot()?.hookStatus).toMatchObject({
-      applied: 1,
-      fallbacks: 1,
-      fallbacksByReason: { remotePane: 1 },
-    });
+    expect(observability.snapshot()?.hookStatus).toMatchObject({ applied: 1 });
     expect(client.getHookStatusResolution()).toMatchObject({
-      total: 2,
+      total: 1,
       hookHit: 1,
-      fallback: 1,
+      fallback: 0,
     });
     expect(auditPluginLogs([{ stream: "stdout", message: "Plugin ready" }, ...logs.entries])).toEqual([]);
   });

@@ -119,13 +119,12 @@ const connectivityNotices = (events: ProviderEvent[]) =>
   events.flatMap((e) => (e.type === "session.notice" && e.notice.id === "connectivity" ? [e.notice] : []));
 
 describe("connectivity notice formatting", () => {
-  it("labels local/remote herdr-core, Rex, tmux, and fallback terminal ids", () => {
+  it("labels local/remote herdr-core, local Rex, tmux, and fallback terminal ids", () => {
     expect(connectivityTargetLabel("hc:t1n")).toBe("herdr-core");
     expect(connectivityTargetLabel("hc:jpcc/t9")).toBe("herdr-core (jpcc)");
     expect(connectivityTargetLabel("rex:block:abc123")).toBe("Rex");
-    expect(connectivityTargetLabel("rex:yue@100.112.26.64/block:abc123")).toBe("Rex (yue@100.112.26.64)");
-    // A malformed id names no host rather than echoing whatever precedes the slash.
-    expect(connectivityTargetLabel("rex:bad host/block:abc123")).toBe("Rex");
+    // Rex is local-only: a host-prefixed id from an older version names no host.
+    expect(connectivityTargetLabel("rex:yue@100.112.26.64/block:abc123")).toBe("Rex");
     expect(connectivityTargetLabel("tmux:%0")).toBe("tmux");
     expect(connectivityTargetLabel("terminal")).toBe("terminal backend");
   });

@@ -18,7 +18,6 @@ import {
   createRexClient,
   mapRexProgramStatus,
   parseRexFileUrl,
-  parseRexHostsJson,
   parseRexVersionJson,
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
   rexFocusArgs,
@@ -362,12 +361,6 @@ async function replayBundleThroughParsersAndClient(bundle: RexFixtureBundle, wor
   expect(versionJson).toBeDefined();
   expect(parseRexVersionJson(versionJson!.stdout)).toBe(bundle.meta.rexVersion);
 
-  const hostsList = bundle.byId.get("hosts-list");
-  if (hostsList && hostsList.exitCode === 0) {
-    const hosts = parseRexHostsJson(hostsList.stdout);
-    expect(Array.isArray(hosts)).toBe(true);
-  }
-
   const blockProc = bundle.byId.get("block-call-process");
   if (blockProc && blockProc.exitCode === 0 && blockProc.parsed !== null) {
     const proc = parseProcessPayload("rex:block:fixture-b1", blockProc.parsed, null);
@@ -404,7 +397,6 @@ async function replayBundleThroughParsersAndClient(bundle: RexFixtureBundle, wor
     home: workDir,
     hookStateDir: join(workDir, "hooks"),
     env: {},
-    includeRemoteHosts: false,
     promptEnterDelayMs: 0,
     readProcArgv: async () => null,
     execRex: handle.execRex,

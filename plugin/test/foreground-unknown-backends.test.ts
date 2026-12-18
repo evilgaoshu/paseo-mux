@@ -603,7 +603,6 @@ describe("rex foreground_unknown handling (#271)", () => {
       home: tempDir,
       env: {},
       localCacheTtlMs: 0,
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       readProcTty: async () => "/dev/pts/8",
       readProcessInstanceId: async (pid) => `${pid}@t0`,

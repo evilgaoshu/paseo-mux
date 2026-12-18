@@ -121,7 +121,7 @@ export function backendStatusRows(
   if (backends.rex) {
     const rex = backends.rex;
     pushRow("rex", "Rex", rex, () =>
-      detailFor("rex", rex.sessions, "session", rex.remoteSessions),
+      detailFor("rex", rex.sessions, "session"),
     );
   }
 

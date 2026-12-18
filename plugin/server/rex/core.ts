@@ -11,22 +11,15 @@ import {
 } from "../backend/hook-status.js";
 import { createLogger } from "../log.js";
 import type { RexHookStoreOptions } from "./hooks.js";
-import { parseRexPaneTarget } from "./ids.js";
 import { DEFAULT_POLL_MS } from "../backend/poll-observer.js";
 import {
-  DEFAULT_HOST_LIST_CACHE_TTL_MS,
   DEFAULT_LOCAL_CACHE_TTL_MS,
   DEFAULT_PROMPT_ENTER_DELAY_MS,
-  DEFAULT_REMOTE_CACHE_TTL_MS,
-  DEFAULT_REMOTE_COLD_WAIT_MS,
-  DEFAULT_REMOTE_MAX_STALE_MS,
   DEFAULT_REX_TIMEOUT_MS,
   defaultExecRex,
   defaultReadProcArgv,
   defaultReadProcTty,
   expandHomePath,
-  MAX_REMOTE_STALE_FAILURES,
-  REMOTE_REX_TIMEOUT_MS,
   REX_ABORT_MESSAGE,
   resolveRexBin,
   REX_BLOCK_EVENT_ARGV_MAX_BYTES,
@@ -50,20 +43,10 @@ export interface RexClientOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** Override platform for binary discovery tests. */
   platform?: NodeJS.Platform;
-  /** Discover configured remote Rex hosts via `rex hosts list --json` (default `true`). */
-  includeRemoteHosts?: boolean;
-  /** Snapshot cache TTL for local host in ms (default 1500ms in production, 0ms with injected `execRex`). */
+  /** Snapshot cache TTL in ms (default 1500ms in production, 0ms with injected `execRex`). */
   localCacheTtlMs?: number;
-  /** Snapshot cache TTL for remote hosts in ms (default 15000ms in production, 0ms with injected `execRex`). */
-  remoteCacheTtlMs?: number;
-  /** Max age (ms) stale remote snapshot or preserved block data may be served before degrading (default 60000ms). */
-  remoteMaxStaleMs?: number;
-  /** Max time a cold remote host refresh blocks the caller before returning cached/empty while warming in background. */
-  remoteColdWaitMs?: number;
   /** Clock in ms (for deterministic tests; defaults to `Date.now`). */
   now?: () => number;
-  /** Cache TTL for `rex hosts list --json` in ms (default 15000ms in production, 0ms with injected `execRex`). */
-  hostListCacheTtlMs?: number;
   /** Observer poll interval in ms (default `DEFAULT_POLL_MS`, idle backoff up to 4x). */
   observerPollMs?: number;
   /** Delay between paste event and Enter key on `agent.prompt` (default 80ms). */
@@ -219,12 +202,7 @@ export interface RexCoreConfig {
   /** The injected command runner (tests); without one the transport builds the default runner. */
   readonly injectedExecRex?: RexExecFn;
   readonly hookOpts: RexHookStoreOptions;
-  readonly includeRemoteHosts: boolean;
   readonly localCacheTtlMs: number;
-  readonly remoteCacheTtlMs: number;
-  readonly remoteMaxStaleMs: number;
-  readonly remoteColdWaitMs: number;
-  readonly hostListCacheTtlMs: number;
   readonly now: () => number;
   readonly observerPollMs: number;
   readonly promptEnterDelayMs: number;
@@ -245,11 +223,6 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
   const injectedRunner = Boolean(options.execRex);
   const explicitProbes = options.probes;
   const preferHookStatusSetting = options.preferHookStatus;
-  const remoteCacheTtlMs = options.remoteCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_REMOTE_CACHE_TTL_MS);
-  const remoteMaxStaleMs =
-    options.remoteMaxStaleMs !== undefined
-      ? Math.max(0, options.remoteMaxStaleMs)
-      : Math.max(DEFAULT_REMOTE_MAX_STALE_MS, remoteCacheTtlMs * MAX_REMOTE_STALE_FAILURES);
   return {
     homeDir,
     platform: options.platform ?? process.platform,
@@ -262,12 +235,7 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
       home: options.home,
       env: options.env,
     },
-    includeRemoteHosts: options.includeRemoteHosts ?? true,
     localCacheTtlMs: options.localCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_LOCAL_CACHE_TTL_MS),
-    remoteCacheTtlMs,
-    remoteMaxStaleMs,
-    remoteColdWaitMs: options.remoteColdWaitMs ?? (injectedRunner ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REMOTE_COLD_WAIT_MS),
-    hostListCacheTtlMs: options.hostListCacheTtlMs ?? (injectedRunner ? 0 : DEFAULT_HOST_LIST_CACHE_TTL_MS),
     now: options.now ?? Date.now,
     observerPollMs: options.observerPollMs ?? DEFAULT_POLL_MS,
     promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
@@ -299,8 +267,8 @@ export class RexBlockRegistry {
    * from post-`/new` `[]` (suppress stale launch `argv`).
    */
   readonly liveResumePidByBlock = new Map<string, number>();
-  /** Hosts (`""` = local) known not to support `program_resume_records` (`api_revision < 24` or `method_not_found`). */
-  readonly hostResumeUnsupported = new Set<string>();
+  /** Whether the local server is known not to support `program_resume_records` (`api_revision < 24` or `method_not_found`). */
+  resumeUnsupported = false;
   /** Whether the local Rex server was started with `--restore=false`, or `null` when unknown. */
   localRestoreDisabled: boolean | null = null;
 
@@ -331,24 +299,13 @@ export class RexBlockRegistry {
     }
   }
 
-  /** Drop entries of `host` whose block is gone, and pending launches (of any host) older than 60s. */
-  pruneHost(host: string | null, livePaneIds: ReadonlySet<string>): void {
+  /** Drop entries whose block is gone, and pending launches older than 60s. */
+  prune(livePaneIds: ReadonlySet<string>): void {
     const nowMs = Date.now();
     for (const [key, entry] of this.pendingLaunches) {
       if (nowMs - entry.startedAt >= 60_000) this.pendingLaunches.delete(key);
     }
-    this.dropKeys((key) => parseRexPaneTarget(key)?.host === host && !livePaneIds.has(key));
-  }
-
-  /** Drop entries of remote hosts that are no longer configured. */
-  pruneRemovedHosts(liveHosts: ReadonlySet<string>): void {
-    this.dropKeys((key) => {
-      const parsedHost = parseRexPaneTarget(key)?.host;
-      return Boolean(parsedHost && !liveHosts.has(parsedHost));
-    });
-    for (const host of [...this.hostResumeUnsupported]) {
-      if (host && !liveHosts.has(host)) this.hostResumeUnsupported.delete(host);
-    }
+    this.dropKeys((key) => !livePaneIds.has(key));
   }
 
   nextRevision(paneKey: string): number {
@@ -360,7 +317,7 @@ export class RexBlockRegistry {
   /** Dispose: drop every per-block entry, the status counters included. */
   clear(): void {
     for (const store of this.stores()) store.clear();
-    this.hostResumeUnsupported.clear();
+    this.resumeUnsupported = false;
     this.localRestoreDisabled = null;
   }
 }
@@ -395,7 +352,7 @@ export function parseRexServerRestoreDisabled(argv: readonly string[] | null | u
   return disabled;
 }
 
-/** `rex` binary discovery and CLI invocation (`--autostart=false`, `-S <host>`, per-host timeouts, dispose signal). */
+/** `rex` binary discovery and CLI invocation (`--autostart=false`, timeout, dispose signal). */
 export class RexTransport {
   readonly execRex: RexExecFn;
   private resolvedRexBin: string | null = null;
@@ -447,16 +404,14 @@ export class RexTransport {
     return "rex";
   }
 
-  runServerFor(
-    host: string | null,
+  /** Run a `rex --autostart=false …` command against the local server. */
+  run(
     args: readonly string[],
     options?: { stdin?: string; signal?: AbortSignal; timeoutMs?: number; maxBuffer?: number },
   ): Promise<{ stdout: string; stderr: string }> {
-    const prefix = host ? ["--autostart=false", "-S", host] : ["--autostart=false"];
-    const timeoutMs = options?.timeoutMs ?? (host ? REMOTE_REX_TIMEOUT_MS : DEFAULT_REX_TIMEOUT_MS);
-    return this.execRex([...prefix, ...args], {
+    return this.execRex(["--autostart=false", ...args], {
       ...options,
-      timeoutMs,
+      timeoutMs: options?.timeoutMs ?? DEFAULT_REX_TIMEOUT_MS,
       env: this.config.baseEnv,
     });
   }
@@ -467,17 +422,17 @@ export class RexTransport {
    * without stdin params support fails that large call with an explicit `payload_too_large` error instead.
    */
   async callBlockEvent(
-    block: { host: string | null; sessionId: string },
+    block: { sessionId: string },
     eventJson: string,
     signal?: AbortSignal,
   ): Promise<void> {
     const bytes = Buffer.byteLength(eventJson, "utf8");
     if (bytes <= REX_BLOCK_EVENT_ARGV_MAX_BYTES) {
-      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", eventJson], { signal });
+      await this.run(["api", "call", "-s", block.sessionId, "block.event", eventJson], { signal });
       return;
     }
     try {
-      await this.runServerFor(block.host, ["api", "call", "-s", block.sessionId, "block.event", "-"], {
+      await this.run(["api", "call", "-s", block.sessionId, "block.event", "-"], {
         stdin: eventJson,
         signal,
       });

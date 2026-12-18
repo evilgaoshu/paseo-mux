@@ -119,23 +119,12 @@ export function createCompositeHealthChecker(
           ? caps.rexVersion.trim()
           : pong.version;
         let sessions: number;
-        let remoteSessions: number | undefined;
-        if (typeof caps?.remoteSessions === "number" && Number.isFinite(caps.remoteSessions) && caps.remoteSessions >= 0) {
-          remoteSessions = Math.floor(caps.remoteSessions);
-        }
         if (typeof caps?.sessions === "number" && Number.isFinite(caps.sessions)) {
           sessions = caps.sessions;
         } else {
           try {
             const ws = WorkspaceListResultSchema.parse(await rex.request("workspace.list", {}, reqOptions));
-            let localCount = 0;
-            let remoteCount = 0;
-            for (const workspace of ws.workspaces) {
-              if (remoteHostOf(workspace.workspace_id) !== null) remoteCount += 1;
-              else localCount += 1;
-            }
-            sessions = localCount;
-            if (remoteSessions === undefined && remoteCount > 0) remoteSessions = remoteCount;
+            sessions = ws.workspaces.length;
           } catch {
             sessions = 0;
           }
@@ -148,7 +137,6 @@ export function createCompositeHealthChecker(
           wasAvailable: true,
           version,
           sessions,
-          ...(remoteSessions !== undefined ? { remoteSessions } : {}),
           error: null,
         };
       } catch (error) {

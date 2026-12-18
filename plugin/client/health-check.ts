@@ -235,7 +235,7 @@ function buildBackendRows(diagnostics: Diagnostics): HealthCheckBackendRow[] {
       "Rex",
       "rex",
       rex,
-      formatBackendCountDetail(rex.sessions, "session", rex.remoteSessions),
+      formatBackendCountDetail(rex.sessions, "session"),
     );
   }
   pushRow(

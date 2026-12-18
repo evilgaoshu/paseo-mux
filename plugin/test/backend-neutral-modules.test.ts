@@ -492,7 +492,6 @@ describe("shared neutral backend modules (#25 F)", () => {
         hookStateDir: join(dir, "rex-hooks"),
         home: dir,
         env: {},
-        includeRemoteHosts: false,
         execRex: async (args) => {
           const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
           const cmd = rest[0];

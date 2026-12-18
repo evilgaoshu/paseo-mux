@@ -575,36 +575,28 @@ describe("ID-keyed Map pruning against live IDs (#17-5)", () => {
     expect(internals.lastTtyByAddr.size).toBe(0);
   });
 
-  it("RexClient prunes customNames, revisionByBlock, pendingLaunches, and removed remote hosts as blocks close", async () => {
+  it("RexClient prunes customNames, revisionByBlock, and pendingLaunches as blocks close", async () => {
     let localBlocks = ["block:b1", "block:b2", "block:b3"];
-    let remoteHosts = ["box"];
     let localUnreachable = false;
 
     const client = createRexClient({
       home: tmpdir(),
       env: {},
       localCacheTtlMs: 0,
-      remoteCacheTtlMs: 0,
-      hostListCacheTtlMs: 0,
       execRex: async (args) => {
-        const hostIdx = args.indexOf("-S");
-        const host = hostIdx >= 0 ? args[hostIdx + 1] : null;
-        const cmdArgs = hostIdx >= 0 ? args.slice(hostIdx + 2) : args.slice(1);
+        const cmdArgs = args.slice(1);
         const [cmd, sub] = cmdArgs;
 
-        if (cmd === "hosts" && sub === "list") {
-          return { stdout: JSON.stringify({ hosts: remoteHosts.map((name) => ({ name })) }), stderr: "" };
-        }
         if (cmd === "ls") {
-          if (!host && localUnreachable) {
+          if (localUnreachable) {
             throw new Error("no server running");
           }
-          const blocks = host ? (remoteHosts.includes(host) ? ["block:r1"] : []) : localBlocks;
+          const blocks = localBlocks;
           const sessions = blocks.length > 0 ? [{ session_id: "session:s1", label: "main" }] : [];
           return { stdout: JSON.stringify({ sessions }), stderr: "" };
         }
         if (cmd === "window" && sub === "ls") {
-          const blocks = host ? (remoteHosts.includes(host) ? ["block:r1"] : []) : localBlocks;
+          const blocks = localBlocks;
           return {
             stdout: JSON.stringify({
               windows: [
@@ -666,20 +658,20 @@ describe("ID-keyed Map pruning against live IDs (#17-5)", () => {
       };
     }).blocks;
 
-    // Populate maps across local blocks b1/b2/b3 and remote host block box/block:r1.
-    for (const id of ["rex:block:b1", "rex:block:b2", "rex:block:b3", "rex:box/block:r1"]) {
+    // Populate maps across blocks b1/b2/b3.
+    for (const id of ["rex:block:b1", "rex:block:b2", "rex:block:b3"]) {
       await client.startAgent({ paneId: id, kind: "claude", name: `name-${id}` });
     }
-    expect(internals.customNames.size).toBe(4);
-    expect(internals.revisionByBlock.size).toBe(4);
-    expect(internals.pendingLaunches.size).toBe(4);
+    expect(internals.customNames.size).toBe(3);
+    expect(internals.revisionByBlock.size).toBe(3);
+    expect(internals.pendingLaunches.size).toBe(3);
 
     // 1. closePane immediately prunes b2.
     await client.closePane("rex:block:b2");
     expect(internals.customNames.has("rex:block:b2")).toBe(false);
     expect(internals.revisionByBlock.has("rex:block:b2")).toBe(false);
     expect(internals.pendingLaunches.has("rex:block:b2")).toBe(false);
-    expect(internals.customNames.size).toBe(3);
+    expect(internals.customNames.size).toBe(2);
 
     // 2. Transient local server outage must NOT wipe b1/b3 entries.
     localUnreachable = true;
@@ -688,9 +680,8 @@ describe("ID-keyed Map pruning against live IDs (#17-5)", () => {
     expect(internals.customNames.has("rex:block:b3")).toBe(true);
     localUnreachable = false;
 
-    // 3. Snapshot with b3 gone and remote host "box" removed prunes b3 and box/r1, retaining only b1.
+    // 3. Snapshot with b3 gone prunes b3, retaining only b1.
     localBlocks = ["block:b1"];
-    remoteHosts = [];
     await client.listPanes();
     expect([...internals.customNames.keys()]).toEqual(["rex:block:b1"]);
     expect([...internals.revisionByBlock.keys()]).toEqual(["rex:block:b1"]);

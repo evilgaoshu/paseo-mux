@@ -164,7 +164,6 @@ function makeRexHarness(initialScreen: string, initialPid = 5678) {
   const calls: string[][] = [];
   const client = createRexClient({
     rexBin: "/usr/local/bin/rex",
-    includeRemoteHosts: false,
     execRex: async (args) => {
       const rest = args.filter((a) => !a.startsWith("--autostart"));
       calls.push([...rest]);

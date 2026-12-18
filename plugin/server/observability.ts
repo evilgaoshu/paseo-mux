@@ -116,7 +116,6 @@ export class ObservabilityStore {
     keptProbeError: 0,
     keptIdentityMismatch: 0,
     partialListFailures: 0,
-    rexRemoteEvictions: 0,
   };
 
   private sessionRefLayers: SessionRefLayerCounts = {
@@ -226,10 +225,6 @@ export class ObservabilityStore {
     this.dedup.partialListFailures += 1;
   }
 
-  recordRexRemoteEviction(): void {
-    this.dedup.rexRemoteEvictions += 1;
-  }
-
   recordSessionRefHit(layer: SessionRefLayer): void {
     this.sessionRefLayers[layer] += 1;
   }
@@ -335,7 +330,6 @@ export class ObservabilityStore {
       keptProbeError: 0,
       keptIdentityMismatch: 0,
       partialListFailures: 0,
-      rexRemoteEvictions: 0,
     };
     this.sessionRefLayers = {
       hook: 0,
@@ -428,8 +422,7 @@ export class ObservabilityStore {
       this.dedup.keptProbeTimeout > 0 ||
       this.dedup.keptProbeError > 0 ||
       this.dedup.keptIdentityMismatch > 0 ||
-      this.dedup.partialListFailures > 0 ||
-      this.dedup.rexRemoteEvictions > 0;
+      this.dedup.partialListFailures > 0;
     if (hasDedup) {
       out.dedup = { ...this.dedup };
     }

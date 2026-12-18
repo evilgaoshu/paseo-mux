@@ -217,7 +217,7 @@ The **Terminal** button (and **Open in terminal** inside **⋯** details) runs t
 
 ## Remote host chats can't attach
 
-Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and Rex (Experimental) (`rex:<host>/block:…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by an explicit **remote host alias** or exact host label.
+Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by an explicit **remote host alias** or exact host label. Rex (Experimental) lists local panes only; a chat bound to a remote Rex pane (`rex:<host>/block:…`) from an older version reports the pane as gone.
 
 | Message | Fix |
 |---|---|
@@ -230,7 +230,7 @@ Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) and Rex (Exp
 | paseo-mux on Paseo host `<label>` has no terminal backend available … | Ensure `herdr-core`, `rex`, or `tmux` is running and reachable by the remote Paseo daemon's user. |
 | Chat attached on the other host. Its history can take a few seconds to appear. | Normal on the first cross-host attach: Paseo's cross-host client cannot call `mux.chat.ready` directly, so the remote daemon flushes replayed history after its 5 s fallback delay. |
 
-When checking **⋯** details or diagnostics, note that remote workspace/tab IDs include their machine/host prefix (`hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`, `rex:<host>/session:<uuid>`, `rex:<host>/window:<uuid>`). Remote panes cannot be restarted from the local daemon (closing a remote pane via `herdr-core` or `Rex` is supported with live verification).
+When checking **⋯** details or diagnostics, note that remote workspace/tab IDs include their machine prefix (`hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`). Remote panes cannot be restarted from the local daemon (closing a remote `herdr-core` pane is supported with live verification).
 
 ## Paseo daemon usage polling warning
 

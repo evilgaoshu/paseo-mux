@@ -14,14 +14,7 @@ import { BackendError } from "../backend/types.js";
 /** Message of Rex's `BackendError("aborted", ...)`, passed to the shared `raceAbort`. */
 export const REX_ABORT_MESSAGE = "rex request aborted";
 export const DEFAULT_REX_TIMEOUT_MS = 5000;
-export const REMOTE_REX_TIMEOUT_MS = 15_000;
 export const DEFAULT_LOCAL_CACHE_TTL_MS = 1500;
-export const DEFAULT_REMOTE_CACHE_TTL_MS = 15_000;
-export const DEFAULT_REMOTE_COLD_WAIT_MS = 3500;
-export const DEFAULT_HOST_LIST_CACHE_TTL_MS = 15_000;
-export const MAX_REMOTE_STALE_FAILURES = 3;
-/** Upper age bound (ms) for serving stale remote Rex snapshot/block data during background refresh or transient failures. */
-export const DEFAULT_REMOTE_MAX_STALE_MS = DEFAULT_REMOTE_CACHE_TTL_MS * (MAX_REMOTE_STALE_FAILURES + 1);
 export const DEFAULT_PROMPT_ENTER_DELAY_MS = 80;
 export const CAPTURE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_CAPTURE_MAX_LINES = 2000;

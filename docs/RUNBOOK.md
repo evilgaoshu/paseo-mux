@@ -12,7 +12,7 @@ Collect these three artefacts first:
 1. **Redacted diagnostics JSON** (`mux.diagnostics` RPC, or **Settings → Plugins → Mux → Diagnostics → Bug report info → Copy diagnostics**). Allowlisted fields are constructed in `plugin/server/diagnostics.ts` (schema in `plugin/shared/rpc.ts`, handler in `plugin/server/rpc-overview.ts`):
    - `pluginVersion`, `nodeVersion`, `piEnabled`, `enabledHarnesses`
    - `backend`: `{ connected, version, error }` (`error` capped at 300 chars)
-   - `backends`: `{ mode, herdrCore?, tmux, rex? }` (`rex` is Experimental) — per backend: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `version`, `terminals` / `sessions`, `remoteTerminals` / `remoteSessions`, `error`
+   - `backends`: `{ mode, herdrCore?, tmux, rex? }` (`rex` is Experimental) — per backend: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `version`, `terminals` / `sessions`, `remoteTerminals` (herdr-core), `error`
    - `companion` and `companions[id]`: `{ state: "current" | "outdated" | "missing" | "foreign" | "unknown", path? }`
    - `sessionHooks[id]`: `{ state: "not_installed" | "current" | "outdated" | "unknown", available }`
    - `paseoUsageGuard`: `{ configPath, usageEnabled, safe, warning }`
@@ -357,15 +357,13 @@ Expected `Via hook` card fell back to terminal/screen, or hook decision did not 
      - `level=debug event=dedup_merged` (`droppedPaneId`, `keptPaneId`, `backend`, `pid`) — lower-priority duplicate merged away.
    - `[paseo-mux:backend]`:
      - `level=warn event=backend_partial_list_failed` (`method`, `backend`, `backendErrorCode`, `succeededCount`) — one backend's list RPC failed while >=1 other backend succeeded.
-     - `level=warn event=rex_remote_fetch_failed` (`host`, `failures`, `ageMs`, `evicted`, `backendErrorCode`) and `event=rex_remote_evicted` (`host`, `failures`, `ageMs`, `backendErrorCode`) — remote Rex host refresh failed or evicted its stale snapshot.
-     - `level=warn event=rex_remote_snapshot_error` (`host`, `reason="fresh_fetch_failed"|"cold_wait_timeout"|"hosts_list_failed"`, `backendErrorCode`) — remote Rex fresh fetch, cold wait, or host discovery failed.
      - `level=warn event=hc_spaces_fetch_failed` (`backendErrorCode`) — `herdr-core` `mux-app` spaces document fetch failed.
      - `level=debug` events: `targeted_list_fallback` (`backend`, `backendErrorCode`), `hc_tty_resolve_failed` (`paneId`, `pid`, `backendErrorCode`), `tmux_pane_stale_foreground_unknown` (`paneId`, `preservedAgent`), `tmux_capture_pane_failed` (`paneId`, `backendErrorCode`).
 2. Check `mux.diagnostics`:
    - `backends.mode` (`auto`, `herdr-core`, `tmux`, `rex`)
-   - `backends.{herdrCore, tmux, rex}`: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `terminals` / `sessions`, `remoteTerminals` / `remoteSessions`, `error`
+   - `backends.{herdrCore, tmux, rex}`: `enabled`, `available`, `reason` (`"ready" | "not_installed" | "not_running" | "failed"`), `configured`, `wasAvailable`, `terminals` / `sessions`, `remoteTerminals` (herdr-core), `error`
    - `enabledHarnesses`
-   - `observability.dedup`: `{ merged, keptTtyNull, keptProbeTimeout, keptProbeError, keptIdentityMismatch, partialListFailures, rexRemoteEvictions }`
+   - `observability.dedup`: `{ merged, keptTtyNull, keptProbeTimeout, keptProbeError, keptIdentityMismatch, partialListFailures }`
    - `agents[]` (lists non-plain targets only, with `{ paneId, inputReady, inputMode, blockingSubprocess?, agent, status, plain, pid?, tty? }` — `pid` and `tty` come from cached process info without extra subprocesses; `tty: null` flags panes that cannot deduplicate)
 3. Run the backend CLIs directly as the daemon user: `tmux ls`, `hc` / socket check, `rex --autostart=false server status`.
 
@@ -387,7 +385,7 @@ Overview pane list is wrong
 │  │  └─ Check sort mode: default wide sort is `DEFAULT_OVERVIEW_SORT = { by: "project", dir: "asc" }` (`plugin/client/view.ts`), which groups distinct panes/workspaces sharing a derived project name.
 │  └─ Same ID colliding across hosts?
 │     └─ Check remote ID prefixes in `plugin/shared/remote.ts` and `plugin/server/herdr-core/ids.ts`:
-│        `herdr-core` remote ids MUST carry `<machine>/` (`hc:<machine>/<addr>`, `hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`); `rex` uses `rex:<host>/block:<uuid>`. Also check `resolveRemoteHost()` (`plugin/shared/remote.ts`) for `"ambiguous"` or `"offline"` alias/label matches.
+│        `herdr-core` remote ids MUST carry `<machine>/` (`hc:<machine>/<addr>`, `hc:<machine>/ws:<space>`, `hc:<machine>/tab:<space>:<tab>`). Rex is local-only (`rex:block:<uuid>`). Also check `resolveRemoteHost()` (`plugin/shared/remote.ts`) for `"ambiguous"` or `"offline"` alias/label matches.
 │
 └─ Panes are missing from Overview (or Import picker)
    ├─ Missing from **Import picker** only, still visible in Overview?
@@ -399,20 +397,20 @@ Overview pane list is wrong
    │  │  ├─ `reason: "not_installed"` / `"not_running"` / `"failed"` → check exact backend health error (`plugin/server/herdr-core/client.ts`, `plugin/server/rex/client.ts`, `plugin/server/tmux/client.ts`, `plugin/client/backend-health.ts`). Note: Rex requires Superlogical `rex` (`rex version --json`) and never auto-starts (`--autostart=false`).
    │  │  └─ `available: true` yet panes from one backend vanish while another backend works:
    │  │     `requestCompositeListWithSources` (`plugin/server/backend/composite-merge.ts`) uses `Promise.allSettled` and logs `[paseo-mux:backend] level=warn event=backend_partial_list_failed` + increments `observability.dedup.partialListFailures` when a backend fails while >=1 other backend succeeds, while health is cached for `DEFAULT_HEALTH_CACHE_TTL_MS = 10_000` ms (`mux.diagnostics` passes `recheckUnavailable: true`, `mux.overview` does not).
-   │  ├─ Remote **Rex (Experimental)** panes vanished while local Rex panes remain?
-   │  │  └─ `RexHostSnapshots` (`plugin/server/rex/snapshot.ts`, `plugin/server/rex/transport.ts`) evicts a remote host to `emptyHostSnapshot(host)` after `MAX_REMOTE_STALE_FAILURES = 3` failures or `DEFAULT_REMOTE_MAX_STALE_MS = 60_000` ms while `backends.rex.available` stays `true` (emits `[paseo-mux:backend] level=warn event=rex_remote_fetch_failed` and `event=rex_remote_evicted`, and increments `observability.dedup.rexRemoteEvictions`).
+   │  ├─ **Rex (Experimental)** agent rows flip to `stale` or vanish?
+   │  │  └─ A failed block probe reuses the block's previous state, marked `stale`, for up to `MAX_STALE_PROBE_FAILURES = 3` consecutive failures (`plugin/server/rex/block-inspect.ts`); then the agent row is dropped until a probe succeeds. Rex lists local blocks only.
    │  ├─ Pane appears in Overview with no chat action / `harness: null`?
    │  │  └─ Harness is disabled in `diagnostics.enabledHarnesses` (`plugin/server/rpc-overview.ts`), or pane is a plain shell (`plain: true`, `plugin/server/backend/targets.ts`).
    │  └─ Whole Overview stuck stale or stopped updating?
    │     └─ Overview subscription hub closes after `DEFAULT_MAX_OVERVIEW_BUILD_FAILURES = 4` (`"Overview snapshot failed after N consecutive attempts: ..."`), caps at `MAX_OVERVIEW_SUBSCRIPTIONS = 32` / `MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT = 4` (`plugin/server/rpc-overview-sub.ts`); client shows stale notice after `RECONNECT_GRACE_MS = 1_500` ms (`plugin/client/overview-freshness.ts`).
    └─ Snapshot freshness lag?
-      └─ Backend `SnapshotCache` TTLs (`plugin/server/backend/snapshot-cache.ts`): `herdr-core` 1200 ms, `tmux` 1500 ms, `rex` local 1500 ms / remote 15 000 ms; overview push coalesce 250 ms / safety snapshot 30 000 ms.
+      └─ Backend `SnapshotCache` TTLs (`plugin/server/backend/snapshot-cache.ts`): `herdr-core` 1200 ms, `tmux` 1500 ms, `rex` 1500 ms; overview push coalesce 250 ms / safety snapshot 30 000 ms.
 ```
 
 ### How to reproduce
 
 - **Duplicates:** run an agent in `tmux` inside a `herdr-core` or `Rex` terminal with one backend returning `tty: null` or timing out (>1500 ms) on `pane.process_identity`.
-- **Missing panes:** switch `backendMode` to a single backend, stop `herdr-core`/`Rex`, trigger 3 remote Rex failures, or leave a chip/host/backend/search filter active in the Overview.
+- **Missing panes:** switch `backendMode` to a single backend, stop `herdr-core`/`Rex`, or leave a chip/host/backend/search filter active in the Overview.
 
 ### Existing tests to consult
 
@@ -421,7 +419,7 @@ Overview pane list is wrong
 - `plugin/test/observability-dedup.test.ts`
 - `plugin/test/backend-health-reasons.test.ts`
 - `plugin/test/server-health-diagnostics.test.ts`
-- `plugin/test/rex-remote-stale-facts.test.ts`
+- `plugin/test/rex-stale-facts.test.ts`
 - `plugin/test/remote-pid-isolation.test.ts`
 - `plugin/test/overview-subscription.test.ts`
 - `plugin/test/client-view.test.ts`

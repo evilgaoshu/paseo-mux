@@ -54,16 +54,12 @@ import {
 import {
   isRexId,
   isValidRexBlockId,
-  isValidRexHost,
   isValidRexSessionId,
   isValidRexUuid,
   isValidRexWindowId,
   parseRexPaneId,
-  parseRexPaneTarget,
   parseRexTabId,
-  parseRexTabTarget,
   parseRexWorkspaceId,
-  parseRexWorkspaceTarget,
   REX_ID_PREFIX,
   rexFocusArgs,
   rexFocusCommand,
@@ -71,7 +67,6 @@ import {
   toRexPaneId,
   toRexTabId,
   toRexWorkspaceId,
-  type RexTarget,
 } from "./ids.js";
 import { isEnoentBinaryError, isRexServerUnreachable } from "./transport.js";
 import {
@@ -108,7 +103,6 @@ export {
 } from "./transport.js";
 export {
   parseRexVersionJson,
-  parseRexHostsJson,
   parseRexFileUrl,
   parseRexFormatPayload,
   parseRexBlobReadPayload,
@@ -133,16 +127,12 @@ export {
   clearRexSessionHook,
   isRexId,
   isValidRexBlockId,
-  isValidRexHost,
   isValidRexSessionId,
   isValidRexUuid,
   isValidRexWindowId,
   parseRexPaneId,
-  parseRexPaneTarget,
   parseRexTabId,
-  parseRexTabTarget,
   parseRexWorkspaceId,
-  parseRexWorkspaceTarget,
   readRexSessionHook,
   REX_ID_PREFIX,
   rexEventsStateDir,
@@ -156,21 +146,16 @@ export {
   toRexWorkspaceId,
   writeRexSessionHook,
   type RexHookStoreOptions,
-  type RexTarget,
 };
 
 export interface RexStatusInfo {
   installed: boolean;
   running: boolean;
   version: string | null;
-  /** Local Rex session count. */
+  /** Rex session count. */
   sessions: number;
-  /** Local Rex block count. */
+  /** Rex block count. */
   blocks: number;
-  /** Cached remote Rex session count across already-cached remote hosts; omitted when unknown. */
-  remoteSessions?: number;
-  /** Cached remote Rex block count across already-cached remote hosts; omitted when unknown. */
-  remoteBlocks?: number;
   reason?: BackendProbeFailureReason;
   diagnostic?: string;
 }
@@ -215,13 +200,8 @@ export class RexClient implements PaneBackend {
     });
   }
 
-  capabilities(paneId?: string): BackendCapabilities {
-    const target = paneId ? parseRexPaneTarget(paneId) : null;
-    const hostKey = target?.host ?? "";
-    const liveSessionRef = !(
-      this.blocks.hostResumeUnsupported.has(hostKey) ||
-      (hostKey === "" && this.blocks.localRestoreDisabled === true)
-    );
+  capabilities(_paneId?: string): BackendCapabilities {
+    const liveSessionRef = !(this.blocks.resumeUnsupported || this.blocks.localRestoreDisabled === true);
     return {
       closePane: true,
       processIdentity: { local: true, remote: false },
@@ -237,7 +217,7 @@ export class RexClient implements PaneBackend {
 
   /** Drop cached local snapshots so the next read observes updated runtime settings immediately. */
   invalidateSnapshots(): void {
-    this.snapshots.invalidateHostCache(null);
+    this.snapshots.invalidate();
   }
 
   /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
@@ -301,7 +281,7 @@ export class RexClient implements PaneBackend {
     }
 
     try {
-      const { stdout } = await this.transport.runServerFor(null, ["server", "status", "--json"], { signal: options.signal });
+      const { stdout } = await this.transport.run(["server", "status", "--json"], { signal: options.signal });
       const statusObj = asRecord(parseJsonSafe(stdout));
       if (stdout.trim().length > 0 && statusObj === null) {
         this.blocks.localRestoreDisabled = null;
@@ -317,8 +297,7 @@ export class RexClient implements PaneBackend {
       }
       const apiRevision = asNumber(statusObj?.api_revision);
       if (apiRevision !== undefined) {
-        if (apiRevision < 24) this.blocks.hostResumeUnsupported.add("");
-        else this.blocks.hostResumeUnsupported.delete("");
+        this.blocks.resumeUnsupported = apiRevision < 24;
       }
       const serverPid = asNumber(statusObj?.pid);
       if (serverPid !== undefined && Number.isSafeInteger(serverPid) && serverPid > 0) {
@@ -337,37 +316,23 @@ export class RexClient implements PaneBackend {
       }
       const reportedSessions = asNumber(statusObj?.sessions) ?? asNumber(statusObj?.session_count);
       const reportedBlocks = asNumber(statusObj?.blocks) ?? asNumber(statusObj?.block_count);
-      const localSessions = reportedSessions === undefined ? (await this.snapshots.rawListSessionsFor(null, options).catch(() => [])).length : reportedSessions;
+      const localSessions = reportedSessions === undefined ? (await this.snapshots.rawListSessions(options).catch(() => [])).length : reportedSessions;
       let localBlocks: number | undefined;
       if (reportedBlocks !== undefined) {
         localBlocks = reportedBlocks;
       } else if (localSessions === 0) {
         localBlocks = 0;
       } else if (includeBlockCount) {
-        localBlocks = (await this.snapshots.rawListBlocksFor(null, options).catch(() => [])).length;
+        localBlocks = (await this.snapshots.rawListBlocks(options).catch(() => [])).length;
       } else {
-        localBlocks = this.snapshots.freshHostSnapshot("")?.blocks.length;
+        localBlocks = this.snapshots.freshSnapshot()?.blocks.length;
       }
-      const remoteSnaps = this.snapshots.cachedRemoteSnapshots();
-      let remoteSessions: number | undefined;
-      let remoteBlocks: number | undefined;
-      if (remoteSnaps.length > 0) {
-        remoteSessions = 0;
-        remoteBlocks = 0;
-        for (const snap of remoteSnaps) {
-          remoteSessions += snap.sessions.length;
-          remoteBlocks += snap.blocks.length;
-        }
-      }
-      this.snapshots.warmRemoteHostsInBackground();
       return {
         installed: true,
         running: true,
         version: asString(statusObj?.rex_version)?.trim() || asString(statusObj?.version)?.trim() || version,
         sessions: localSessions,
         ...(localBlocks !== undefined ? { blocks: localBlocks } : {}),
-        ...(remoteSessions !== undefined ? { remoteSessions } : {}),
-        ...(remoteBlocks !== undefined ? { remoteBlocks } : {}),
       };
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
@@ -414,8 +379,6 @@ export class RexClient implements PaneBackend {
         running: status.running,
         sessions: status.sessions,
         ...(status.blocks !== undefined ? { blocks: status.blocks } : {}),
-        ...(status.remoteSessions !== undefined ? { remoteSessions: status.remoteSessions } : {}),
-        ...(status.remoteBlocks !== undefined ? { remoteBlocks: status.remoteBlocks } : {}),
       },
     };
   }
@@ -475,7 +438,7 @@ export class RexClient implements PaneBackend {
     return this.snapshots.listPanes(options, fresh, paneId);
   }
 
-  /** Capture full pane + agent snapshot across local and configured remote Rex hosts. */
+  /** Capture full pane + agent snapshot of the local Rex server. */
   snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
     return this.snapshots.snapshotState(options, fresh);
   }
@@ -537,8 +500,8 @@ export class RexClient implements PaneBackend {
     if (effective.aborted) {
       throw this.scope.abortError("guardedSendKeys aborted before verification", effective);
     }
-    const target = parseRexPaneTarget(paneId);
-    if (!target) {
+    const blockId = parseRexPaneId(paneId);
+    if (!blockId) {
       return {
         type: "rejected",
         mode: "best-effort",
@@ -550,7 +513,7 @@ export class RexClient implements PaneBackend {
     try {
       const block = await this.inspector.resolveBlockTarget(paneId, reqOptions);
       const inputMode = await this.inspector.inspectInputMode(block, reqOptions);
-      const blockReason = rexPaneWriteBlockReason(toRexPaneId(block.id, block.host), inputMode);
+      const blockReason = rexPaneWriteBlockReason(toRexPaneId(block.id), inputMode);
       if (blockReason) {
         return {
           type: "rejected",
@@ -578,7 +541,7 @@ export class RexClient implements PaneBackend {
       // Same accounting as `agentPrompt` after its Enter: advance the pane's `state_change_seq` and write epoch
       // (without forging `working`) so turn accounting sees the submit and an in-flight inspection cannot undo it.
       // `paneSendKeys` already invalidated the host cache.
-      this.blocks.blockStates.recordPromptSubmitted(toRexPaneId(target.id, target.host));
+      this.blocks.blockStates.recordPromptSubmitted(toRexPaneId(blockId));
     }
     return result;
   }
@@ -587,11 +550,7 @@ export class RexClient implements PaneBackend {
     return this.agents.sendText(paneId, text, options, bracketed);
   }
 
-  /**
-   * With `terminalId` (a session validating its bound pane) the list is read live from the pane's own host, bypassing
-   * the overview cache. A remote host that cannot be reached throws instead of yielding an empty list: an outage must
-   * surface as a disconnect, never as "agent unavailable".
-   */
+  /** With `terminalId` (a session validating its bound pane) the list is read live, bypassing the overview cache. */
   agentList(options: RequestOptions = {}, terminalId?: string, paneOnly = false): Promise<AgentListResult> {
     return this.agents.agentList(options, terminalId, paneOnly);
   }

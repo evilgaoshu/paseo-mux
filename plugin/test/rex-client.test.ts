@@ -24,20 +24,15 @@ import {
   defaultRexCandidatePaths,
   isRexId,
   isRexPasswordInputMode,
-  isValidRexHost,
   mapRexKeyName,
   mapRexProgramStatus,
   parseRexFileUrl,
-  parseRexHostsJson,
   parseRexInputModePayload,
   parseRexModesPayload,
   parseRexPaneId,
-  parseRexPaneTarget,
   parseRexTabId,
-  parseRexTabTarget,
   parseRexVersionJson,
   parseRexWorkspaceId,
-  parseRexWorkspaceTarget,
   readRexSessionHook,
   resolveRexBin,
   REX_FORMAT_MAX_BYTES,
@@ -731,435 +726,49 @@ describe("RexClient (mocked execRex runner)", () => {
     ).toBeNull();
   });
 
-  it("validates remote host Rex IDs, focus/read hints, host parsing, and shared remoteMachine detection", () => {
-    expect(isValidRexHost("root@jp.evilgaoshu.com")).toBe(true);
-    expect(isValidRexHost("yue@100.112.26.64")).toBe(true);
-    expect(isValidRexHost("-bad")).toBe(false);
-    expect(isValidRexHost("a/../b")).toBe(false);
-    expect(isValidRexHost("a/b")).toBe(false);
-    expect(isValidRexHost("has space")).toBe(false);
-
-    expect(toRexWorkspaceId("session:s-1", "root@jp.evilgaoshu.com")).toBe("rex:root@jp.evilgaoshu.com/session:s-1");
-    expect(toRexTabId("window:w-1", "root@jp.evilgaoshu.com")).toBe("rex:root@jp.evilgaoshu.com/window:w-1");
-    expect(toRexPaneId("block:b-1", "yue@100.112.26.64")).toBe("rex:yue@100.112.26.64/block:b-1");
-
-    expect(parseRexWorkspaceTarget("rex:root@jp.evilgaoshu.com/session:s-1")).toEqual({
-      host: "root@jp.evilgaoshu.com",
-      id: "session:s-1",
-    });
-    expect(parseRexTabTarget("rex:root@jp.evilgaoshu.com/window:w-1")).toEqual({
-      host: "root@jp.evilgaoshu.com",
-      id: "window:w-1",
-    });
-    expect(parseRexPaneTarget("rex:yue@100.112.26.64/block:b-1")).toEqual({
-      host: "yue@100.112.26.64",
-      id: "block:b-1",
-    });
-    expect(parseRexPaneTarget("rex:block:b-1")).toEqual({ host: null, id: "block:b-1" });
-    expect(parseRexPaneTarget("rex:-bad/block:b-1")).toBeNull();
-    expect(sanitizeRexBlockFilename("rex:yue@100.112.26.64/block:b-1")).toBeNull();
-
-    expect(remoteHostOf("rex:yue@100.112.26.64/block:b-1")).toBe("yue@100.112.26.64");
-    expect(remoteHostOf("rex:root@jp.evilgaoshu.com/session:s-1")).toBe("root@jp.evilgaoshu.com");
-    expect(remoteHostOf("rex:block:b-1")).toBeNull();
-
-    expect(rexFocusArgs("rex:yue@100.112.26.64/block:b-1", "rex:yue@100.112.26.64/session:s-1")).toEqual([
-      "--autostart=false",
-      "-S",
-      "yue@100.112.26.64",
-      "block",
-      "focus",
-      "-s",
-      "session:s-1",
-      "block:b-1",
-    ]);
-    expect(() => rexFocusArgs("rex:yue@100.112.26.64/block:b-1", "rex:root@jp.evilgaoshu.com/session:s-1")).toThrow();
-    expect(readHint("rex:yue@100.112.26.64/block:b-1")).toBe(
-      "rex --autostart=false -S 'yue@100.112.26.64' capture -b 'block:b-1'",
-    );
-
-    expect(
-      parseRexHostsJson(
-        JSON.stringify({
-          hosts: [
-            { host: { label: "root@jp.evilgaoshu.com", endpoints: ["ssh://root@jp.evilgaoshu.com"] } },
-            { host: { label: "yue@100.112.26.64", endpoints: ["ssh://yue@100.112.26.64"] } },
-            { host: { label: "yue@100.112.26.64", endpoints: ["ssh://yue@100.112.26.64"] } },
-            { host: { label: "-invalid-flag" } },
-          ],
-        }),
-      ),
-    ).toEqual(["root@jp.evilgaoshu.com", "yue@100.112.26.64"]);
+  it("treats host-prefixed Rex ids from older versions as unknown, never as a local block", () => {
+    const oldRemotePane = "rex:yue@100.112.26.64/block:b-1";
+    expect(parseRexPaneId(oldRemotePane)).toBeNull();
+    expect(parseRexWorkspaceId("rex:root@jp.evilgaoshu.com/session:s-1")).toBeNull();
+    expect(parseRexTabId("rex:root@jp.evilgaoshu.com/window:w-1")).toBeNull();
+    expect(sanitizeRexBlockFilename(oldRemotePane)).toBeNull();
+    expect(() => rexFocusArgs(oldRemotePane)).toThrow();
+    expect(readHint(oldRemotePane)).toBeNull();
+    expect(readHint("rex:block:b-1")).toBe("rex --autostart=false capture -b 'block:b-1'");
+    // Still classified as remote, so session recovery never routes it to a local pane.
+    expect(remoteHostOf(oldRemotePane)).toBe("yue@100.112.26.64");
   });
 
-  it("discovers local + configured remote Rex hosts, isolates unreachable hosts, skips local PID/hook lookups on remotes, and coalesces concurrent overview calls", async () => {
-    const fakeHome = join(dir, "multi-home");
-    const hookStateDir = join(dir, "multi-hooks");
-    // Write a local Claude PID session file for PID 7777 — must NOT bleed onto a remote block that happens to have PID 7777!
-    await mkdir(join(fakeHome, ".claude", "sessions"), { recursive: true });
-    await writeFile(join(fakeHome, ".claude", "sessions", "7777.json"), JSON.stringify({ sessionId: "local-secret-sess" }));
-    await writeRexSessionHook({ blockId: "block:b-rem", agent: "pi", kind: "id", value: "local-hook-leak" }, { hookStateDir });
-
-    const seenCalls: string[][] = [];
-    let procArgvCalls = 0;
-
-    const client = createRexClient({
-      home: fakeHome,
-      hookStateDir,
-      env: {},
-      localCacheTtlMs: 2000,
-      remoteCacheTtlMs: 5000,
-      hostListCacheTtlMs: 5000,
-      readProcArgv: async () => {
-        procArgvCalls += 1;
-        return null;
-      },
-      execRex: async (args) => {
-        seenCalls.push([...args]);
-        let idx = args[0] === "--autostart=false" ? 1 : 0;
-        if (args[idx] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
-        let host: string | null = null;
-        if (args[idx] === "-S") {
-          host = args[idx + 1] ?? null;
-          idx += 2;
-        }
-        const rest = args.slice(idx);
-
-        if (!host && rest[0] === "hosts" && rest[1] === "list") {
-          return {
-            stdout: JSON.stringify({
-              hosts: [
-                { host: { label: "root@jp.evilgaoshu.com" } },
-                { host: { label: "yue@100.112.26.64" } },
-                { host: { label: "offline.example.com" } },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (host === "offline.example.com") {
-          throw Object.assign(new Error("ssh connection refused"), { code: 4 });
-        }
-        if (rest[0] === "server" && rest[1] === "status") {
-          return { stdout: JSON.stringify({ rex_version: "1.0.1", session_count: 1 }), stderr: "" };
-        }
-        if (rest[0] === "ls") {
-          if (!host) return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-loc", label: "Onboarding" }] }), stderr: "" };
-          if (host === "root@jp.evilgaoshu.com") {
-            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-jp", label: "twilight-river" }] }), stderr: "" };
-          }
-          if (host === "yue@100.112.26.64") {
-            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-deb", label: "crisp-bay" }] }), stderr: "" };
-          }
-        }
-        // Return Rex 1.0.1 window ls with embedded layers[].blocks[] — should NOT trigger a separate `block ls` call!
-        if (rest[0] === "window" && rest[1] === "ls") {
-          if (!host) {
-            return {
-              stdout: JSON.stringify({
-                active_window_id: "window:w-loc",
-                windows: [
-                  {
-                    window_id: "window:w-loc",
-                    label: "Main",
-                    focused_block_id: "block:b-loc",
-                    layers: [{ blocks: [{ block_id: "block:b-loc", label: "shell", creator_name: "com.superlogical.terminal" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-          if (host === "root@jp.evilgaoshu.com") {
-            return {
-              stdout: JSON.stringify({
-                active_window_id: "window:w-jp",
-                windows: [
-                  {
-                    window_id: "window:w-jp",
-                    label: "WinJP",
-                    focused_block_id: "block:b-jp",
-                    layers: [{ blocks: [{ block_id: "block:b-jp", label: "shell", creator_name: "com.superlogical.terminal" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-          if (host === "yue@100.112.26.64") {
-            return {
-              stdout: JSON.stringify({
-                active_window_id: "window:w-deb",
-                windows: [
-                  {
-                    window_id: "window:w-deb",
-                    label: "WinDeb",
-                    focused_block_id: "block:b-rem",
-                    layers: [{ blocks: [{ block_id: "block:b-rem", label: "shell", creator_name: "com.superlogical.terminal" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-        }
-        if (rest[0] === "block" && rest[1] === "ls") {
-          throw new Error("block ls should not be called when window ls includes layers");
-        }
-        if (rest[0] === "block" && rest[1] === "call") {
-          const method = rest[rest.indexOf("-b") + 2];
-          if (!host) {
-            if (method === "process") return { stdout: JSON.stringify({ child: { pid: 100 }, foreground: { pid: 101, name: "zsh", argv0: "-zsh", cwd: "/Users/yue" } }), stderr: "" };
-            if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://MacBook-Pro.local/Users/yue" }), stderr: "" };
-            if (method === "title") return { stdout: JSON.stringify({ title: "yue@MacBook-Pro:~" }), stderr: "" };
-            if (method === "program_status") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
-          if (host === "root@jp.evilgaoshu.com") {
-            if (method === "process") return { stdout: JSON.stringify({ child: { pid: 500 }, foreground: { pid: 500, name: "bash", argv0: "-bash", cwd: "/root" } }), stderr: "" };
-            if (method === "pwd") return { stdout: "{}", stderr: "" };
-            if (method === "title") return { stdout: JSON.stringify({ title: "" }), stderr: "" };
-            if (method === "program_status") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
-          if (host === "yue@100.112.26.64") {
-            if (method === "process") return { stdout: JSON.stringify({ child: { pid: 7770 }, foreground: { pid: 7777, name: "node", argv0: "pi", cwd: "/home/yue/repo/rex" } }), stderr: "" };
-            if (method === "pwd") return { stdout: "{}", stderr: "" };
-            if (method === "title") return { stdout: JSON.stringify({ title: "π - rex" }), stderr: "" };
-            if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: "done" }] }), stderr: "" };
-            if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
-        }
-        if (rest[0] === "capture") {
-          return { stdout: `captured from ${host ?? "local"}`, stderr: "" };
-        }
-        return { stdout: "", stderr: "" };
-      },
-    });
-
-    // Concurrent overview fan-out should coalesce into ONE pass across all hosts
-    const [ws, tabs, panes, agents] = await Promise.all([
-      client.listWorkspaces(),
-      client.listTabs(),
-      client.listPanes(),
-      client.agentList(),
-    ]);
-
-    expect(ws.workspaces.map((w) => [w.workspace_id, w.label])).toEqual([
-      ["rex:session:s-loc", "Onboarding"],
-      ["rex:root@jp.evilgaoshu.com/session:s-jp", "twilight-river"],
-      ["rex:yue@100.112.26.64/session:s-deb", "crisp-bay"],
-    ]);
-    expect(tabs.tabs.map((t) => t.tab_id)).toEqual([
-      "rex:window:w-loc",
-      "rex:root@jp.evilgaoshu.com/window:w-jp",
-      "rex:yue@100.112.26.64/window:w-deb",
-    ]);
-    expect(panes.panes.map((p) => [p.pane_id, p.agent, p.cwd])).toEqual([
-      ["rex:block:b-loc", null, "/Users/yue"],
-      ["rex:root@jp.evilgaoshu.com/block:b-jp", null, "/root"],
-      ["rex:yue@100.112.26.64/block:b-rem", "pi", "/home/yue/repo/rex"],
-    ]);
-    expect(agents.agents).toHaveLength(1);
-    expect(agents.agents[0]).toMatchObject({
-      pane_id: "rex:yue@100.112.26.64/block:b-rem",
-      agent: "pi",
-      agent_status: "done",
-      title: "π - rex",
-      agent_session: null, // Must NOT have picked up local hook file or local PID file!
-    });
-
-    // Only the local block should have consulted local `/proc` argv enrichment
-    expect(procArgvCalls).toBe(1);
-    // Coalesced: `ls --json` ran once per host (local + jp + deb + offline = 4 total, NOT 16!)
-    const lsCalls = seenCalls.filter((c) => c.includes("ls") && !c.includes("window") && !c.includes("hosts"));
-    expect(lsCalls).toHaveLength(4);
-
-    // An overview (`cached`) `pane.process_info` serves from the snapshot cache without another SSH call
-    const callsBeforeProc = seenCalls.length;
-    const procInfo = await client.paneProcessInfo("rex:yue@100.112.26.64/block:b-rem", {}, true);
-    expect(procInfo.process_info.foreground_process_group_id).toBe(7777);
-    expect(seenCalls.length).toBe(callsBeforeProc);
-    // An identity check (the default) reads the host live
-    const liveProc = await client.paneProcessInfo("rex:yue@100.112.26.64/block:b-rem");
-    expect(liveProc.process_info.foreground_process_group_id).toBe(7777);
-    expect(seenCalls.length).toBeGreaterThan(callsBeforeProc);
-
-    // Targeted remote action (`pane.read`) routes with `-S <host>`
-    const captured = await client.readPane("rex:root@jp.evilgaoshu.com/block:b-jp");
-    expect(captured.read).toEqual({
-      pane_id: "rex:root@jp.evilgaoshu.com/block:b-jp",
-      text: "captured from root@jp.evilgaoshu.com",
-    });
-  });
-
-  it("bounds cold-start wait for slow remote hosts while finishing background cache warm-up", async () => {
-    let releaseSlow!: () => void;
-    const slowGate = new Promise<void>((resolve) => {
-      releaseSlow = resolve;
-    });
-
+  it("answers a host-prefixed pane id from an older version with pane_not_found and no agents, without running rex", async () => {
+    const calls: string[][] = [];
     const client = createRexClient({
       home: dir,
       env: {},
-      localCacheTtlMs: 5000,
-      remoteCacheTtlMs: 5000,
-      hostListCacheTtlMs: 5000,
-      remoteColdWaitMs: 30,
       execRex: async (args) => {
-        const hostIdx = args.indexOf("-S");
-        const host = hostIdx !== -1 ? args[hostIdx + 1] : null;
-        if (!host && args.includes("hosts")) {
-          return { stdout: JSON.stringify({ hosts: [{ host: { label: "slow.example.com" } }] }), stderr: "" };
-        }
-        if (host === "slow.example.com") {
-          await slowGate;
-          if (args.includes("ls") && !args.includes("window")) {
-            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-slow", label: "slow-ws" }] }), stderr: "" };
-          }
-          if (args.includes("window")) {
-            return {
-              stdout: JSON.stringify({
-                windows: [
-                  {
-                    window_id: "window:w-slow",
-                    label: "W",
-                    focused_block_id: "block:b-slow",
-                    layers: [{ blocks: [{ block_id: "block:b-slow", label: "shell", creator_name: "com.superlogical.terminal" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-          return { stdout: "{}", stderr: "" };
-        }
-        if (args.includes("ls") && !args.includes("window")) {
-          return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
-        }
-        return { stdout: "{}", stderr: "" };
+        calls.push([...args]);
+        return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
       },
     });
-
-    // First cold call returns promptly after 30ms without blocking on slow remote host
-    const first = await client.listWorkspaces();
-    expect(first.workspaces).toEqual([]);
-
-    // Once background fetch completes, next call immediately returns the cached slow remote host
-    releaseSlow();
-    await new Promise((r) => setTimeout(r, 25));
-    const second = await client.listWorkspaces();
-    expect(second.workspaces.map((w) => w.workspace_id)).toEqual(["rex:slow.example.com/session:s-slow"]);
+    const oldRemotePane = "rex:yue@100.112.26.64/block:b-1";
+    await expect(client.request("pane.process_info", { pane_id: oldRemotePane })).rejects.toMatchObject({ code: "pane_not_found" });
+    await expect(client.request("pane.process_identity", { pane_id: oldRemotePane })).rejects.toMatchObject({ code: "pane_not_found" });
+    await expect(client.request("pane.send_text", { pane_id: oldRemotePane, text: "x" })).rejects.toThrow();
+    expect(AgentListResultSchema.parse(await client.request("agent.list", { terminal_id: oldRemotePane })).agents).toEqual([]);
+    await expect(client.request("agent.get", { target: oldRemotePane })).rejects.toMatchObject({ code: "agent_not_found" });
+    expect(calls.filter((c) => c.includes("send") || c.includes("send-key"))).toEqual([]);
+    expect(calls.some((c) => c.includes("-S"))).toBe(false);
   });
 
-  it("preserves warm remote cache across transient SSH failures, expires after 3 consecutive failures, and caches cold offline backoff", async () => {
-    let remoteHealthy = true;
-    let offlineAttempts = 0;
-
-    const client = createRexClient({
-      home: dir,
-      env: {},
-      localCacheTtlMs: 20,
-      remoteCacheTtlMs: 25,
-      hostListCacheTtlMs: 5000,
-      remoteColdWaitMs: 200,
-      execRex: async (args) => {
-        const hostIdx = args.indexOf("-S");
-        const host = hostIdx !== -1 ? args[hostIdx + 1] : null;
-        if (!host && args.includes("hosts")) {
-          return {
-            stdout: JSON.stringify({
-              hosts: [
-                { host: { label: "flaky.example.com" } },
-                { host: { label: "offline.example.com" } },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (host === "offline.example.com") {
-          offlineAttempts += 1;
-          throw Object.assign(new Error("ssh timeout"), { code: 4 });
-        }
-        if (host === "flaky.example.com") {
-          if (!remoteHealthy) throw Object.assign(new Error("transient ssh hiccup"), { code: 4 });
-          if (args.includes("ls") && !args.includes("window")) {
-            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-flaky", label: "flaky-ws" }] }), stderr: "" };
-          }
-          if (args.includes("window")) {
-            return {
-              stdout: JSON.stringify({
-                windows: [
-                  {
-                    window_id: "window:w-flaky",
-                    label: "W",
-                    focused_block_id: "block:b-flaky",
-                    layers: [{ blocks: [{ block_id: "block:b-flaky", label: "shell", creator_name: "com.superlogical.terminal" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-          return { stdout: "{}", stderr: "" };
-        }
-        if (args.includes("ls") && !args.includes("window")) {
-          return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
-        }
-        return { stdout: "{}", stderr: "" };
-      },
-    });
-
-    // Warm up flaky host; offline host fails cold and gets cached empty backoff
-    const warm = await client.listWorkspaces();
-    expect(warm.workspaces.map((w) => w.workspace_id)).toEqual(["rex:flaky.example.com/session:s-flaky"]);
-    expect(offlineAttempts).toBe(1);
-
-    // Immediate next poll within TTL should NOT retry offline host
-    await client.listWorkspaces();
-    expect(offlineAttempts).toBe(1);
-
-    // Trigger failure #1 & #2 after TTL expiry -> warm cache must still be preserved
-    remoteHealthy = false;
-    await new Promise((r) => setTimeout(r, 35));
-    await client.listWorkspaces(); // triggers bg failure #1
-    await new Promise((r) => setTimeout(r, 15));
-    const afterFail1 = await client.listWorkspaces();
-    expect(afterFail1.workspaces.map((w) => w.workspace_id)).toEqual(["rex:flaky.example.com/session:s-flaky"]);
-
-    await new Promise((r) => setTimeout(r, 35));
-    await client.listWorkspaces(); // triggers bg failure #2
-    await new Promise((r) => setTimeout(r, 15));
-    const afterFail2 = await client.listWorkspaces();
-    expect(afterFail2.workspaces.map((w) => w.workspace_id)).toEqual(["rex:flaky.example.com/session:s-flaky"]);
-
-    // Failure #3 -> permanently dead host clears stale snapshot
-    await new Promise((r) => setTimeout(r, 35));
-    await client.listWorkspaces(); // triggers bg failure #3
-    await new Promise((r) => setTimeout(r, 15));
-    const afterFail3 = await client.listWorkspaces();
-    expect(afterFail3.workspaces).toEqual([]);
-  });
-
-  it("isolates caller AbortSignal on shared in-flight hosts and local snapshot fetches", async () => {
+  it("isolates caller AbortSignal on a shared in-flight snapshot fetch", async () => {
     let releaseLocal!: () => void;
     const localGate = new Promise<void>((resolve) => {
       releaseLocal = resolve;
     });
-    let releaseHosts!: () => void;
-    const hostsGate = new Promise<void>((resolve) => {
-      releaseHosts = resolve;
-    });
-
     const client = createRexClient({
       home: dir,
       env: {},
       localCacheTtlMs: 2000,
-      remoteCacheTtlMs: 2000,
-      hostListCacheTtlMs: 2000,
       execRex: async (args) => {
-        if (args.includes("hosts")) {
-          await hostsGate;
-          return { stdout: JSON.stringify({ hosts: [] }), stderr: "" };
-        }
         if (args.includes("ls") && !args.includes("window")) {
           await localGate;
           return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-shared", label: "shared" }] }), stderr: "" };
@@ -1187,35 +796,26 @@ describe("RexClient (mocked execRex runner)", () => {
     const callerA = client.listWorkspaces({ signal: abortA.signal });
     const callerB = client.listPanes();
 
-    // Caller A aborts while both local snapshot and remote host list are in flight
+    // Caller A aborts while the shared snapshot fetch is in flight
     abortA.abort();
     await expect(callerA).rejects.toMatchObject({ code: "aborted" });
 
     // Caller B sharing those in-flight promises must still succeed once backend replies
-    releaseHosts();
     releaseLocal();
     const panesB = await callerB;
     expect(panesB.panes.map((p) => p.pane_id)).toEqual(["rex:block:b-shared"]);
   });
 });
 
-describe("RexClient live validation reads and per-host subscriptions", () => {
-  const REMOTE = "yue@100.112.26.64";
-  const PANE = `rex:${REMOTE}/block:b-1`;
+describe("RexClient live validation reads", () => {
+  const PANE = "rex:block:b-1";
 
-  /** One remote host with one Pi agent in `block:b-1`; status, pid and reachability are mutable. */
-  function remoteFixture() {
+  /** One Pi agent in `block:b-1`; status, pid and reachability are mutable. */
+  function liveFixture() {
     const state = { healthy: true, status: "done", pid: 7777 };
     const execRex = async (args: readonly string[]) => {
-      const hostIdx = args.indexOf("-S");
-      const host = hostIdx !== -1 ? args[hostIdx + 1] : null;
-      const rest = args.filter((arg, i) => arg !== "--autostart=false" && arg !== "-S" && (hostIdx === -1 || i !== hostIdx + 1));
-      if (!host) {
-        if (rest[0] === "hosts") return { stdout: JSON.stringify({ hosts: [{ host: { label: REMOTE } }] }), stderr: "" };
-        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
-        return { stdout: "{}", stderr: "" };
-      }
-      if (!state.healthy) throw Object.assign(new Error("ssh: connect to host timed out"), { code: 255 });
+      const rest = args.filter((arg) => arg !== "--autostart=false");
+      if (!state.healthy) throw Object.assign(new Error("rex: request timed out"), { code: 1 });
       if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
       if (rest[0] === "window") {
         return {
@@ -1237,16 +837,15 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     return { state, execRex };
   }
 
-  it("validates against live remote state: status and pid changes show through a warm cache, and an outage throws", async () => {
-    const { state, execRex } = remoteFixture();
+  it("validates against live state: status and pid changes show through a warm cache, and an outage throws", async () => {
+    const { state, execRex } = liveFixture();
     const client = createRexClient({
       home: dir,
       env: {},
+      readProcArgv: async () => null,
+      readProcTty: async () => null,
       execRex,
       localCacheTtlMs: 60_000,
-      remoteCacheTtlMs: 60_000,
-      hostListCacheTtlMs: 60_000,
-      remoteColdWaitMs: 5_000,
     });
     const warm = AgentListResultSchema.parse(await client.request("agent.list", {}));
     expect(warm.agents.map((a) => [a.terminal_id, a.agent_status])).toEqual([[PANE, "done"]]);
@@ -1280,8 +879,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       home: dir,
       env: {},
       localCacheTtlMs: 60_000,
-      hostListCacheTtlMs: 60_000,
-      includeRemoteHosts: false,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
         if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
@@ -1320,7 +917,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       home: dir,
       hookStateDir: join(dir, "fg-check-hooks"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -1399,7 +995,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       hookStateDir: join(dir, "seq-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -1540,7 +1135,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       hookStateDir: join(dir, "race-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -1601,7 +1195,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       hookStateDir: join(dir, "mark-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -1668,7 +1261,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       hookStateDir: join(dir, "turn-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -1776,7 +1368,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       home: dir,
       hookStateDir: join(dir, "hardening-hooks"),
       env: {},
-      includeRemoteHosts: false,
       promptEnterDelayMs: 0,
       readProcArgv: async () => null,
       execRex: async (args, opts) => {
@@ -1884,7 +1475,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       home: dir,
       hookStateDir: join(dir, "live-resume-hooks"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
@@ -2138,7 +1728,7 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
     expect(blankScriptProc.foreground_processes[0]?.argv).toEqual(["node"]);
   });
 
-  it("enriches local Rex blocks with macOS ps argv + TTY (preserving foreground.script on short argv, upgrading on fuller argv, skipping remote)", async () => {
+  it("enriches local Rex blocks with macOS ps argv + TTY (preserving foreground.script on short argv, upgrading on fuller argv)", async () => {
     const lstart = "Thu Oct 30 22:13:44 2026";
     const claudeResumeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const psCache = new PsTableCache({
@@ -2160,9 +1750,7 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       home: dir,
       hookStateDir: join(dir, "enrich-hooks"),
       env: {},
-      includeRemoteHosts: true,
       localCacheTtlMs: 2000,
-      remoteCacheTtlMs: 2000,
       readProcArgv: async (pid) => {
         argvCalls.push(pid);
         return defaultReadProcArgv(pid, { platform: "darwin", psTableCache: psCache });
@@ -2180,9 +1768,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
         }
         const rest = args.slice(idx);
         if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
-        if (!host && rest[0] === "hosts" && rest[1] === "list") {
-          return { stdout: JSON.stringify({ hosts: [{ host: { label: "devbox" } }] }), stderr: "" };
-        }
         if (rest[0] === "ls") {
           return {
             stdout: JSON.stringify({
@@ -2288,12 +1873,7 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       const localShort = agents.agents.find((a) => a.pane_id === "rex:block:b-short");
       expect(localShort?.agent).toBe("codex");
 
-      // 3. Remote block skipped local enrichment completely, yet still detected claude via foreground.script!
-      const remoteClaude = agents.agents.find((a) => a.pane_id === "rex:devbox/block:br-1");
-      expect(remoteClaude?.agent).toBe("claude");
-      expect(remoteClaude?.agent_session).toBeNull();
-
-      // 4. Local pane_process_info carries enriched macOS canonical TTYs; remote stays tty: null.
+      // 3. Local pane_process_info carries enriched macOS canonical TTYs.
       const richProc = await client.paneProcessInfo("rex:block:b-rich", {}, true);
       expect(richProc.process_info.tty).toBe("/dev/ttys007");
       const shortProc = await client.paneProcessInfo("rex:block:b-short", {}, true);
@@ -2303,9 +1883,7 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
         "/opt/lib/@openai/codex/bin/codex.js",
       ]);
 
-      const remoteProc = await client.paneProcessInfo("rex:devbox/block:br-1", {}, true);
-      expect(remoteProc.process_info.tty).toBeNull();
-      // Local enrichment only ever ran for the two local PIDs (6001 and 6011), never for the remote block.
+      // Local enrichment ran once for each of the two local PIDs (6001 and 6011).
       expect(argvCalls.sort()).toEqual([6001, 6011]);
       expect(ttyCalls.sort()).toEqual([6001, 6011]);
     } finally {
@@ -2319,7 +1897,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       home: dir,
       hookStateDir: join(dir, "tty-fallback-hooks"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       readProcTty: async (pid) => {
         ttyLookups.push(pid);
@@ -2380,7 +1957,6 @@ describe("RexClient live validation reads and per-host subscriptions", () => {
       home: dir,
       hookStateDir: join(dir, "dedup-rex-hooks"),
       env: {},
-      includeRemoteHosts: false,
       localCacheTtlMs: 2000,
       readProcArgv: (pid) => defaultReadProcArgv(pid, { platform: "darwin", psTableCache: psCache }),
       readProcTty: (pid) => defaultReadProcTty(pid, { platform: "darwin", psTableCache: psCache }),
@@ -2545,7 +2121,6 @@ describe("RexClient security hardening (issue #154)", () => {
       hookStateDir: join(dir, "forged-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -2649,7 +2224,6 @@ describe("RexClient security hardening (issue #154)", () => {
       promptEnterDelayMs: 0,
       localCacheTtlMs: 60_000,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -2738,7 +2312,6 @@ describe("RexClient security hardening (issue #154)", () => {
       hookStateDir: join(dir, "wrapper-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       // Simulate real local Rex omitting full argv on b-script, enriched via readProcArgv
       readProcArgv: async (pid) => (pid === 4201 ? ["/bin/bash", "/usr/local/bin/claude-wrapper.sh", "--resume"] : null),
       execRex: async (args) => {
@@ -2819,9 +2392,9 @@ describe("RexClient security hardening (issue #154)", () => {
     expect(writes.filter((w) => w[0] === "send-key")).toHaveLength(2);
   });
 
-  it("validates expected_pid on remote Rex blocks and fails closed when live PID is missing", async () => {
+  it("validates expected_pid on Rex blocks and fails closed when live PID is missing", async () => {
     const writes: string[][] = [];
-    let remoteProc: unknown = {
+    let liveProc: unknown = {
       child: { pid: 7770, name: "bash" },
       foreground: { pid: 7777, name: "node", argv0: "pi", cwd: "/repo" },
     };
@@ -2830,14 +2403,11 @@ describe("RexClient security hardening (issue #154)", () => {
       hookStateDir: join(dir, "pid-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: true,
       readProcArgv: async () => null,
+      readProcTty: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
-        const isRemote = rest[0] === "-S" && rest[1] === "devbox";
-        const cmdArgs = isRemote ? rest.slice(2) : rest;
-        if (cmdArgs[0] === "hosts") return { stdout: JSON.stringify([{ label: "devbox" }]), stderr: "" };
-        if (!isRemote) return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
+        const cmdArgs = rest;
         if (cmdArgs[0] === "api" || cmdArgs[0] === "send-key") writes.push([...cmdArgs]);
         if (cmdArgs[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
         if (cmdArgs[0] === "window") {
@@ -2857,11 +2427,11 @@ describe("RexClient security hardening (issue #154)", () => {
         }
         if (cmdArgs[0] === "block" && cmdArgs[1] === "call") {
           const method = cmdArgs[cmdArgs.indexOf("-b") + 2]!;
-          if (method === "pwd") return { stdout: JSON.stringify("file://devbox/repo"), stderr: "" };
+          if (method === "pwd") return { stdout: JSON.stringify("file:///repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("pi"), stderr: "" };
           if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: "done" }] }), stderr: "" };
-          if (method === "process") return { stdout: JSON.stringify(remoteProc), stderr: "" };
+          if (method === "process") return { stdout: JSON.stringify(liveProc), stderr: "" };
         }
         return { stdout: "{}", stderr: "" };
       },
@@ -2869,21 +2439,21 @@ describe("RexClient security hardening (issue #154)", () => {
 
     // Matching PID succeeds
     const ok = AgentPromptedResultSchema.parse(
-      await client.request("agent.prompt", { target: "rex:devbox/block:b-1", text: "Ship it", expected_pid: 7777 }),
+      await client.request("agent.prompt", { target: "rex:block:b-1", text: "Ship it", expected_pid: 7777 }),
     );
     expect(ok.agent.agent).toBe("pi");
     expect(writes).toHaveLength(2);
 
     // Mismatched PID rejects with process_changed and performs zero writes
     await expect(
-      client.request("agent.prompt", { target: "rex:devbox/block:b-1", text: "Stale pid", expected_pid: 7778 }),
+      client.request("agent.prompt", { target: "rex:block:b-1", text: "Stale pid", expected_pid: 7778 }),
     ).rejects.toMatchObject({ code: "process_changed", message: "The foreground process in the terminal changed" });
     expect(writes).toHaveLength(2);
 
     // Missing live PID (empty process payload) fails closed with process_changed
-    remoteProc = {};
+    liveProc = {};
     await expect(
-      client.request("agent.prompt", { target: "rex:devbox/block:b-1", text: "Missing pid", expected_pid: 7777 }),
+      client.request("agent.prompt", { target: "rex:block:b-1", text: "Missing pid", expected_pid: 7777 }),
     ).rejects.toMatchObject({ code: "process_changed", message: "The foreground process in the terminal changed" });
     expect(writes).toHaveLength(2);
   });
@@ -2895,7 +2465,6 @@ describe("RexClient security hardening (issue #154)", () => {
       hookStateDir: join(dir, "ctrl-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -2985,7 +2554,6 @@ describe("RexClient security hardening (issue #154)", () => {
         hookStateDir: join(dir, "c1-hooks"),
         promptEnterDelayMs: 0,
         env: {},
-        includeRemoteHosts: false,
         readProcArgv: async () => null,
         execRex: async (args) => {
           cliCalls.push([...args]);
@@ -3081,7 +2649,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       home: dir,
       hookStateDir: join(dir, "capture-hooks"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -3255,7 +2822,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       hookStateDir: join(dir, "modes-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args, opts) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -3446,7 +3012,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       hookStateDir: join(dir, "tui-prompt-hooks"),
       promptEnterDelayMs: 0,
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args, opts) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -3659,7 +3224,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       home: dir,
       hookStateDir: join(dir, "rename-hooks-1"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: makeExecRex(),
     });
@@ -3690,7 +3254,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       home: dir,
       hookStateDir: join(dir, "rename-hooks-2"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: makeExecRex(),
     });
@@ -3719,96 +3282,12 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       home: dir,
       hookStateDir: join(dir, "rename-hooks-3"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: makeExecRex(),
     });
     const afterClear = AgentInfoResultSchema.parse(await client3.agentGet("rex:block:89abcdef-1234"));
     expect(afterClear.agent.name).toBeNull();
     client3.dispose();
-  });
-
-  it("rexStatus() and ping() keep sessions/blocks local-only and expose cached remoteSessions separately without issuing SSH calls (QA-19)", async () => {
-    const calls: string[][] = [];
-    const client = createRexClient({
-      home: dir,
-      hookStateDir: join(dir, "status-hooks"),
-      env: {},
-      includeRemoteHosts: true,
-      localCacheTtlMs: 30_000,
-      remoteCacheTtlMs: 30_000,
-      hostListCacheTtlMs: 30_000,
-      readProcArgv: async () => null,
-      execRex: async (args) => {
-        calls.push([...args]);
-        if (args.includes("version")) return { stdout: JSON.stringify({ version: "1.0.1" }), stderr: "" };
-        if (args.includes("server") && args.includes("status")) {
-          return { stdout: JSON.stringify({ version: "1.0.1", sessions: 2, blocks: 5 }), stderr: "" };
-        }
-        if (args.includes("hosts") && args.includes("list")) {
-          return { stdout: JSON.stringify({ hosts: [{ label: "box-a" }] }), stderr: "" };
-        }
-        const hostIdx = args.indexOf("-S");
-        const host = hostIdx >= 0 ? args[hostIdx + 1] : null;
-        if (args.includes("ls") && !args.includes("window") && !args.includes("block")) {
-          if (host === "box-a") {
-            return {
-              stdout: JSON.stringify([
-                { id: "session:rs-1", label: "remote-1" },
-                { id: "session:rs-2", label: "remote-2" },
-                { id: "session:rs-3", label: "remote-3" },
-              ]),
-              stderr: "",
-            };
-          }
-          return {
-            stdout: JSON.stringify([
-              { id: "session:ls-1", label: "local-1" },
-              { id: "session:ls-2", label: "local-2" },
-            ]),
-            stderr: "",
-          };
-        }
-        if (args.includes("window") && args.includes("ls")) {
-          return { stdout: JSON.stringify([]), stderr: "" };
-        }
-        if (args.includes("block") && args.includes("ls")) {
-          return { stdout: JSON.stringify([]), stderr: "" };
-        }
-        return { stdout: JSON.stringify({}), stderr: "" };
-      },
-    });
-    try {
-      // 1. Cold (no remote snapshots cached yet): remoteSessions is omitted (unknown), sessions is local-only (2).
-      const cold = await client.rexStatus();
-      expect(cold.sessions).toBe(2);
-      expect(cold.blocks).toBe(5);
-      expect(cold.remoteSessions).toBeUndefined();
-      expect(cold.remoteBlocks).toBeUndefined();
-
-      // 2. Populate remote host cache via listWorkspaces().
-      await client.listWorkspaces();
-      calls.length = 0;
-
-      // 3. Warm: rexStatus() & ping() keep local sessions=2, expose remoteSessions=3 separately, and make zero `-S` SSH calls!
-      const warm = await client.rexStatus();
-      expect(warm.sessions).toBe(2);
-      expect(warm.blocks).toBe(5);
-      expect(warm.remoteSessions).toBe(3);
-      expect(warm.remoteBlocks).toBe(0);
-      expect(calls.filter((c) => c.includes("-S"))).toEqual([]);
-
-      const pong = PingResultSchema.parse(await client.ping());
-      expect(pong.capabilities).toMatchObject({
-        backend: "rex",
-        sessions: 2,
-        blocks: 5,
-        remoteSessions: 3,
-        remoteBlocks: 0,
-      });
-    } finally {
-      client.dispose();
-    }
   });
 
   it("ping() skips raw block enumeration when `rex server status --json` omits `blocks`, and `agentList()` skips `program_resume_records` when `--restore=false`", async () => {
@@ -3818,7 +3297,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       home: dir,
       hookStateDir: join(dir, "ping-fast-hooks"),
       env: {},
-      includeRemoteHosts: false,
       localCacheTtlMs: 0,
       readProcArgv: async (pid) => (pid === 4242 ? serverArgv : null),
       execRex: async (args) => {
@@ -3898,7 +3376,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       home: dir,
       hookStateDir: join(dir, "codex-nodaemon-hooks"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args, opts) => {
         sent.push({ args: [...args], stdin: opts?.stdin });
@@ -4004,7 +3481,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       home: dir,
       hookStateDir: join(dir, "send-text-pid-hooks"),
       env: {},
-      includeRemoteHosts: false,
       promptEnterDelayMs: 0,
       readProcArgv: async () => null,
       execRex: async (args) => {
@@ -4140,7 +3616,6 @@ describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures re
       home: dir,
       hookStateDir: join(dir, "golden-hooks"),
       env: {},
-      includeRemoteHosts: false,
       promptEnterDelayMs: 0,
       readProcArgv: async () => null,
       execRex: handle.execRex,

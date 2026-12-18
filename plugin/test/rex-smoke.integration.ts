@@ -234,8 +234,6 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       env: rexEnv,
       hookStateDir: join(stateDir, "paseo-mux", "rex-sessions"),
       localCacheTtlMs: 0,
-      remoteCacheTtlMs: 0,
-      hostListCacheTtlMs: 0,
       observerPollMs: 50,
     });
   }, 20_000);
@@ -480,8 +478,6 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       env: rexEnv,
       hookStateDir: join(rexRoot, "s", "paseo-mux", "rex-sessions-direct"),
       localCacheTtlMs: 0,
-      remoteCacheTtlMs: 0,
-      hostListCacheTtlMs: 0,
       observerPollMs: 50,
       probes: createAgentProbeTable([
         {

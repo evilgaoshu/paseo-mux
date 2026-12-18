@@ -483,7 +483,6 @@ describe("reactive settings backend client retirement (#194 Track 2)", () => {
         seenBins.push(rexBin);
         return createRexClient({
           rexBin,
-          includeRemoteHosts: false,
           observerPollMs: 10,
           execRex: (args, opts) => {
             if (rexBin === "/custom/rex-1" && hangBin1) {

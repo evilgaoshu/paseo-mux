@@ -411,7 +411,6 @@ describe("pane.send_keys write-guard contract across tmux and Rex (#271 P0-3)", 
       home: dir,
       hookStateDir: join(dir, "rex-send-keys"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       execRex: async (args) => {
         const rest = args.filter((arg) => arg !== "--autostart=false");
@@ -657,7 +656,6 @@ describe("Stop fallback write guards with real TmuxClient and RexClient (#271 P0
       home: dir,
       hookStateDir: join(dir, "stop-rex"),
       env: {},
-      includeRemoteHosts: false,
       readProcArgv: async () => null,
       readProcessInstanceId: async (pid) => `${pid}@start`,
       execRex: async (args) => {

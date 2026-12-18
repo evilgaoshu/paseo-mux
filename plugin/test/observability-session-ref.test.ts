@@ -490,14 +490,14 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
       readProcTty: async () => null,
     } as unknown as RexCoreConfig;
     const blocks = new RexBlockRegistry();
-    const block = { id: "block:b1", sessionId: "s1", host: null } as unknown as Parameters<
+    const block = { id: "block:b1", sessionId: "s1" } as unknown as Parameters<
       typeof resolveBlockSessionRef
     >[1];
     const proc = makeProc({ pane_id: "rex:block:b1" });
 
     let mode: "unsupported" | "failed" | "cleared" | "ambiguous" = "unsupported";
     const transport: RexTransport = {
-      runServerFor: async () => {
+      run: async () => {
         if (mode === "unsupported") {
           throw Object.assign(new Error(`method_not_found ${CANARIES.errorMessage}`), { stderr: "method_not_found" });
         }

@@ -27,10 +27,10 @@ export function resolveLocalBlockSessionRef(
 ): Promise<AgentSessionInfo | null> {
   const fgProc = proc.foreground_processes[0];
   return resolveLayeredSessionRef({
-    paneId: toRexPaneId(block.id, block.host),
+    paneId: toRexPaneId(block.id),
     agentKind,
     argvSourcePrefix: "rex",
-    isLocal: !block.host,
+    isLocal: true,
     readHook: (livePids) => readRexSessionHook(block.id, agentKind, config.hookOpts, livePids),
     foregroundArgv: fgProc?.argv,
     proc,
@@ -50,34 +50,32 @@ export async function resolveBlockSessionRef(
 ): Promise<AgentSessionInfo | null> {
   const { config, transport, blocks } = deps;
   const fgProc = proc.foreground_processes[0];
-  const paneId = toRexPaneId(block.id, block.host);
+  const paneId = toRexPaneId(block.id);
   const fgPid = fgProc?.pid ?? proc.foreground_process_group_id ?? null;
   return resolveLayeredSessionRef({
     paneId,
     agentKind,
     argvSourcePrefix: "rex",
-    isLocal: !block.host,
+    isLocal: true,
     readHook: (livePids) => readRexSessionHook(block.id, agentKind, config.hookOpts, livePids),
     readLiveResume: async (livePids) => {
-      if (!block.host && blocks.localRestoreDisabled === true && !behavior.explicitResumeEvent) {
+      if (blocks.localRestoreDisabled === true && !behavior.explicitResumeEvent) {
         return { kind: "absent" };
       }
-      // Native OSC 7577 `program_resume_records` (works for both local and remote Rex using Rex's own `proc` PIDs).
+      // Native OSC 7577 `program_resume_records` (uses Rex's own `proc` PIDs).
       const resumeRes = await blockCallJsonResult(
         transport,
-        block.host,
         block.sessionId,
         block.id,
         "program_resume_records",
         options,
       );
-      const hostKey = block.host ?? "";
       if (resumeRes.status === "unsupported") {
-        blocks.hostResumeUnsupported.add(hostKey);
+        blocks.resumeUnsupported = true;
         log.debug(
           "rex_resume_records",
           { paneId, agent: agentKind, reason: "unsupported" },
-          { key: `rex_resume:${hostKey || "local"}:unsupported`, ...REX_SESSION_REF_LOG_RATE_LIMIT },
+          { key: "rex_resume:local:unsupported", ...REX_SESSION_REF_LOG_RATE_LIMIT },
         );
         return { kind: "absent" };
       }
@@ -96,7 +94,7 @@ export async function resolveBlockSessionRef(
         return { kind: "absent" };
       }
       if (resumeRes.status !== "ok") return { kind: "absent" };
-      blocks.hostResumeUnsupported.delete(hostKey);
+      blocks.resumeUnsupported = false;
       const probes = config.getProbes();
       const matches: Array<{ chosen: boolean; info: AgentSessionInfo }> = [];
       for (const rec of extractResumeRecords(resumeRes.value)) {

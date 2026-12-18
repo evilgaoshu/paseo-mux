@@ -101,7 +101,7 @@ describe("parseWindowsAndEmbeddedBlocks ID normalization (#320)", () => {
       ],
     });
 
-    const parsed = parseWindowsAndEmbeddedBlocks(null, "session:s-1", stdout);
+    const parsed = parseWindowsAndEmbeddedBlocks("session:s-1", stdout);
     expect(parsed.hasEmbeddedLayers).toBe(true);
     expect(parsed.windows).toMatchObject([
       { id: "window:w-1", active: false },
@@ -120,7 +120,6 @@ describe("parseWindowsAndEmbeddedBlocks ID normalization (#320)", () => {
       home: dir,
       hookStateDir: join(dir, "hooks"),
       env: {},
-      includeRemoteHosts: false,
       localCacheTtlMs: 0,
       readProcArgv: async () => null,
       execRex: async (args) => {
@@ -184,8 +183,8 @@ describe("parseWindowsAndEmbeddedBlocks ID normalization (#320)", () => {
   });
 });
 
-describe("rawListSessionLayoutFor / rawListWindowsFor local error propagation (#320)", () => {
-  it("rethrows unexpected local errors from window ls and block ls while preserving unreachable/ENOENT/remote-non-strict empty fallback", async () => {
+describe("rawListSessionLayout / rawListWindows local error propagation (#320)", () => {
+  it("rethrows unexpected local errors from window ls and block ls while preserving unreachable/ENOENT empty fallback", async () => {
     let windowError: Error | null = null;
     let blockError: Error | null = null;
     let windowHasLayers = false;
@@ -194,7 +193,6 @@ describe("rawListSessionLayoutFor / rawListWindowsFor local error propagation (#
       home: dir,
       hookStateDir: join(dir, "hooks"),
       env: {},
-      includeRemoteHosts: false,
       localCacheTtlMs: 0,
       readProcArgv: async () => null,
       execRex: async (args) => {
@@ -278,44 +276,6 @@ describe("rawListSessionLayoutFor / rawListWindowsFor local error propagation (#
     windowError = Object.assign(new Error("spawn rex ENOENT"), { code: "ENOENT" });
     const enoentPanes = PaneListResultSchema.parse(await client.request("pane.list", {}));
     expect(enoentPanes.panes).toEqual([]);
-
-    // 5. Remote host: non-strict overview/fresh pane.list preserves empty fallback, while strict targeted agent.list throws.
-    const remoteClient = createRexClient({
-      home: dir,
-      hookStateDir: join(dir, "remote-hooks"),
-      env: {},
-      includeRemoteHosts: true,
-      localCacheTtlMs: 0,
-      remoteCacheTtlMs: 0,
-      remoteColdWaitMs: 500,
-      hostListCacheTtlMs: 0,
-      readProcArgv: async () => null,
-      execRex: async (args) => {
-        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
-        if (rest[0] === "hosts" && rest[1] === "list") {
-          return { stdout: JSON.stringify({ hosts: [{ label: "devbox", reachable: true }] }), stderr: "" };
-        }
-        const isRemote = rest[0] === "-S" && rest[1] === "devbox";
-        const sub = isRemote ? rest.slice(2) : rest;
-        if (sub[0] === "ls") {
-          return {
-            stdout: JSON.stringify({ sessions: isRemote ? [{ session_id: "session:rs-1", label: "Remote" }] : [] }),
-            stderr: "",
-          };
-        }
-        if (isRemote && sub[0] === "window" && sub[1] === "ls") {
-          throw Object.assign(new Error("ssh window ls failed"), { code: 255 });
-        }
-        return { stdout: "{}", stderr: "" };
-      },
-    });
-    cleanups.push(() => remoteClient.dispose());
-
-    const remoteNonStrict = PaneListResultSchema.parse(await remoteClient.request("pane.list", {}));
-    expect(remoteNonStrict.panes).toEqual([]);
-    await expect(remoteClient.request("agent.list", { terminal_id: "rex:devbox/block:rb-1" })).rejects.toThrow(
-      /ssh window ls failed/,
-    );
   });
 
   it("never freezes an open MuxHarnessSession when local rex layout listing throws transiently; disconnects and recovers on next reconcile", async () => {
@@ -326,7 +286,6 @@ describe("rawListSessionLayoutFor / rawListWindowsFor local error propagation (#
       home: dir,
       hookStateDir: join(dir, "session-hooks"),
       env: {},
-      includeRemoteHosts: false,
       localCacheTtlMs: 0,
       readProcArgv: async () => ["claude", "--resume", "11111111-2222-3333-4444-555555555555"],
       readProcTty: async () => "/dev/pts/9",
@@ -472,7 +431,6 @@ describe("rawListSessionLayoutFor / rawListWindowsFor local error propagation (#
       hookStateDir: join(dir, "overview-hooks"),
       env: {},
       now: () => clock,
-      includeRemoteHosts: false,
       localCacheTtlMs: 0,
       readProcArgv: async () => ["claude", "--resume", sessionRef.value],
       readProcTty: async () => "/dev/pts/10",
