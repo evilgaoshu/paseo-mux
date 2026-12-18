@@ -556,7 +556,12 @@ export class RexAgents {
     const block = blocks.find((b) => b.id === target.id);
     if (block) {
       const item = await this.inspector.inspectBlock(block, options, { live: true });
-      if (item?.agent) return [item.agent];
+      if (item?.agent) {
+        // A status change seen here, between two polls, must reach subscribers soon: wake a backed-off poll.
+        const polled = this.snapshots.freshHostSnapshot(block.host ?? "")?.agents.find((a) => a.pane_id === item.pane.pane_id);
+        if (polled && polled.state_change_seq !== item.agent.state_change_seq) this.snapshots.wake();
+        return [item.agent];
+      }
       if (item?.proc.foreground_unknown) {
         throw new BackendError(
           "unavailable",

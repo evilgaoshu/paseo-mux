@@ -178,6 +178,11 @@ export class RexHostSnapshots {
     return out;
   }
 
+  /** Wake a backed-off poll loop without dropping the cache. */
+  wake(): void {
+    for (const listener of this.activityListeners) listener();
+  }
+
   invalidateHostCache(host: string | null, options: { structural?: boolean } = {}): void {
     // Callers arriving after a write must not join a fetch that started before it.
     const key = host ?? "";
@@ -192,7 +197,7 @@ export class RexHostSnapshots {
       }
     }
     if (host) this.remoteFailureCount.delete(host);
-    for (const listener of this.activityListeners) listener();
+    this.wake();
   }
 
   generationOf(key: string): number {

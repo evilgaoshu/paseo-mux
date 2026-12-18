@@ -37,6 +37,8 @@ interface PaneFingerprint {
   workspaceId: string;
   agent: string | null;
   status: string;
+  /** The agent's status counters: they also move when a full turn ran between two polls (status unchanged). */
+  statusSeq: string;
   sessionKey: string | null;
   title: string | null;
   cwd: string | null;
@@ -50,6 +52,7 @@ function fingerprintOf(pane: PaneInfo, agent?: AgentInfo): PaneFingerprint {
     workspaceId: pane.workspace_id,
     agent: agent?.agent ?? pane.agent ?? null,
     status: agent?.agent_status ?? pane.agent_status,
+    statusSeq: `${agent?.state_change_seq ?? ""}:${agent?.completion_seq ?? ""}`,
     sessionKey: session ? `${session.kind}:${session.value}` : null,
     title: agent?.title ?? pane.title ?? null,
     cwd: agent?.cwd ?? pane.cwd ?? null,
@@ -200,7 +203,7 @@ export function createPollObserver(
               });
             }
 
-            if (prev.status !== fp.status) {
+            if (prev.status !== fp.status || prev.statusSeq !== fp.statusSeq) {
               events.push({
                 event: "pane.agent_status_changed",
                 data: {
