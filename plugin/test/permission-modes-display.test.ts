@@ -13,7 +13,11 @@ import {
   parseClaudeTranscript,
 } from "../server/harness/claude/transcript.js";
 import { openCodexTranscript } from "../server/harness/codex/adapter.js";
-import { CODEX_PERMISSION_MODES, resolveCodexPermissionMode } from "../server/harness/codex/modes.js";
+import {
+  CODEX_PERMISSION_MODES,
+  resolveCodexPermissionFromRecord,
+  resolveCodexPermissionMode,
+} from "../server/harness/codex/modes.js";
 import { createCodexIncrementalParser, parseCodexSnapshot } from "../server/harness/codex/transcript.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { pendingBinding } from "../server/session-types.js";
@@ -354,6 +358,974 @@ describe("Codex live permission mode parsing", () => {
       expect(snap.mode).toBeUndefined();
     } finally {
       reader.close();
+    }
+  });
+
+  const readOnlyProfile = () => ({
+    type: "managed",
+    network: "restricted",
+    file_system: {
+      type: "restricted",
+      entries: [{ path: { type: "special", value: { kind: "root" } }, access: "read" }],
+    },
+  });
+
+  const materializedWorkspaceEntries = (cwd: string) => [
+    { path: { type: "special" as const, value: { kind: "root" as const } }, access: "read" as const },
+    { path: { type: "path" as const, path: cwd }, access: "write" as const },
+    { path: { type: "path" as const, path: `${cwd}/.git` }, access: "read" as const, missing_path_behavior: "skip" as const },
+    { path: { type: "path" as const, path: `${cwd}/.agents` }, access: "read" as const, missing_path_behavior: "skip" as const },
+    { path: { type: "path" as const, path: `${cwd}/.codex` }, access: "read" as const, missing_path_behavior: "skip" as const },
+    { path: { type: "path" as const, path: `${cwd}/.aws` }, access: "read" as const, missing_path_behavior: "skip" as const },
+    { path: { type: "special" as const, value: { kind: "slash_tmp" as const } }, access: "write" as const },
+    { path: { type: "special" as const, value: { kind: "tmpdir" as const } }, access: "write" as const },
+  ];
+
+  const materializedWorkspaceProfile = (cwd: string) => ({
+    type: "managed",
+    network: "restricted",
+    file_system: {
+      type: "restricted",
+      entries: materializedWorkspaceEntries(cwd),
+    },
+  });
+
+  const templateWorkspaceProfile = () => ({
+    type: "managed",
+    network: "restricted",
+    file_system: {
+      type: "restricted",
+      entries: [
+        { path: { type: "special", value: { kind: "root" } }, access: "read" },
+        { path: { type: "special", value: { kind: "project_roots" } }, access: "write" },
+        { path: { type: "special", value: { kind: "project_roots", subpath: ".git" } }, access: "read", missing_path_behavior: "skip" },
+        { path: { type: "special", value: { kind: "project_roots", subpath: ".agents" } }, access: "read", missing_path_behavior: "skip" },
+        { path: { type: "special", value: { kind: "project_roots", subpath: ".codex" } }, access: "read", missing_path_behavior: "skip" },
+        { path: { type: "special", value: { kind: "project_roots", subpath: ".aws" } }, access: "read", missing_path_behavior: "skip" },
+        { path: { type: "special", value: { kind: "slash_tmp" } }, access: "write" },
+        { path: { type: "special", value: { kind: "tmpdir" } }, access: "write" },
+      ],
+    },
+  });
+
+  it("maps Codex >= 0.170 permission_profile across all 4 modes (with/without active_permission_profile, materialized & template)", () => {
+    // No policy/profile fields -> undefined (untouched)
+    expect(resolveCodexPermissionFromRecord({ model: "gpt-5.4", cwd: "/work/app" })).toBeUndefined();
+
+    // 1. read-only (CLI -s launch omits active_permission_profile; profile launch includes ":read-only")
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: readOnlyProfile(),
+        cwd: "/work/app",
+      }),
+    ).toBe("read-only");
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        permission_profile: readOnlyProfile(),
+        active_permission_profile: { id: ":read-only" },
+      }),
+    ).toBe("read-only");
+
+    // 2. auto (materialized, reordered entries, trailing slash cwd, unmaterialized template, with/without :workspace)
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: materializedWorkspaceProfile("/work/app"),
+        cwd: "/work/app",
+      }),
+    ).toBe("auto");
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: {
+          type: "managed",
+          network: "restricted",
+          file_system: {
+            type: "restricted",
+            entries: [...materializedWorkspaceEntries("/work/app")].reverse(),
+          },
+        },
+        active_permission_profile: { id: ":workspace" },
+        cwd: "/work/app/",
+      }),
+    ).toBe("auto");
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        permission_profile: templateWorkspaceProfile(),
+        active_permission_profile: { id: ":workspace" },
+      }),
+    ).toBe("auto");
+
+    // 3. auto-review ("auto_review" and legacy "guardian_subagent", materialized & template)
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        approvals_reviewer: "auto_review",
+        permission_profile: materializedWorkspaceProfile("/work/app"),
+        cwd: "/work/app",
+      }),
+    ).toBe("auto-review");
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        approvals_reviewer: "guardian_subagent",
+        permission_profile: templateWorkspaceProfile(),
+        active_permission_profile: { id: ":workspace" },
+      }),
+    ).toBe("auto-review");
+
+    // 4. full-access (PermissionProfile::Disabled, with/without :danger-full-access)
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "never",
+        approvals_reviewer: "user",
+        permission_profile: { type: "disabled" },
+      }),
+    ).toBe("full-access");
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "never",
+        permission_profile: { type: "disabled" },
+        active_permission_profile: { id: ":danger-full-access" },
+      }),
+    ).toBe("full-access");
+
+    // cwd normalization edge cases: root "/" and Windows backslash paths with trailing separator
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: {
+          type: "managed",
+          network: "restricted",
+          file_system: {
+            type: "restricted",
+            entries: [
+              { path: { type: "special", value: { kind: "root" } }, access: "read" },
+              { path: { type: "path", path: "/" }, access: "write" },
+              { path: { type: "path", path: "/.git" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "path", path: "/.agents" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "path", path: "/.codex" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "path", path: "/.aws" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "special", value: { kind: "slash_tmp" } }, access: "write" },
+              { path: { type: "special", value: { kind: "tmpdir" } }, access: "write" },
+            ],
+          },
+        },
+        cwd: "/",
+      }),
+    ).toBe("auto");
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: {
+          type: "managed",
+          network: "restricted",
+          file_system: {
+            type: "restricted",
+            entries: [
+              { path: { type: "special", value: { kind: "root" } }, access: "read" },
+              { path: { type: "path", path: "C:\\work\\app" }, access: "write" },
+              { path: { type: "path", path: "C:\\work\\app\\.git" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "path", path: "C:\\work\\app\\.agents" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "path", path: "C:\\work\\app\\.codex" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "path", path: "C:\\work\\app\\.aws" }, access: "read", missing_path_behavior: "skip" },
+              { path: { type: "special", value: { kind: "slash_tmp" } }, access: "write" },
+              { path: { type: "special", value: { kind: "tmpdir" } }, access: "write" },
+            ],
+          },
+        },
+        cwd: "C:\\work\\app\\",
+      }),
+    ).toBe("auto");
+
+    // Legacy workspace-write with explicit default falsy/empty optional fields
+    expect(
+      resolveCodexPermissionFromRecord({
+        approval_policy: "on-request",
+        sandbox_policy: {
+          type: "workspace-write",
+          network_access: false,
+          writable_roots: [],
+          exclude_tmpdir_env_var: false,
+          exclude_slash_tmp: false,
+        },
+      }),
+    ).toBe("auto");
+  });
+
+  it("fails closed to null for all Codex >= 0.170 and legacy customization / mismatch edge cases", () => {
+    const cwd = "/work/app";
+    const cases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+      // 1. Custom profile id, extends, or active_permission_profile mismatch
+      [
+        "custom active_permission_profile id",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: { id: "my-custom" },
+          cwd,
+        },
+      ],
+      [
+        "active_permission_profile with extends",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: { id: ":workspace", extends: ":read-only" },
+          cwd,
+        },
+      ],
+      [
+        "active_permission_profile disagrees with permission_profile",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: { id: ":read-only" },
+          cwd,
+        },
+      ],
+      [
+        "active_permission_profile :workspace with extra writable root",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [...materializedWorkspaceEntries(cwd), { path: { type: "path", path: "/extra" }, access: "write" }],
+            },
+          },
+          active_permission_profile: { id: ":workspace" },
+          cwd,
+        },
+      ],
+
+      // 2. Network enabled (new & legacy)
+      [
+        "read-only with network enabled",
+        {
+          approval_policy: "on-request",
+          permission_profile: { ...readOnlyProfile(), network: "enabled" },
+          cwd,
+        },
+      ],
+      [
+        "workspace-write with network enabled",
+        {
+          approval_policy: "on-request",
+          permission_profile: { ...materializedWorkspaceProfile(cwd), network: "enabled" },
+          cwd,
+        },
+      ],
+      [
+        "legacy read-only with network_access: true",
+        {
+          approval_policy: "on-request",
+          sandbox_policy: { type: "read-only", network_access: true },
+        },
+      ],
+      [
+        "legacy workspace-write with network_access: true",
+        {
+          approval_policy: "on-request",
+          sandbox_policy: { type: "workspace-write", network_access: true },
+        },
+      ],
+
+      // 3. Extra writable roots, mismatched cwd, or tmp exclusions (new & legacy)
+      [
+        "materialized write path does not match cwd",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile("/other/dir"),
+          cwd,
+        },
+      ],
+      [
+        "workspace-write missing slash_tmp",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).filter(
+                (e) => !(e.path.type === "special" && e.path.value.kind === "slash_tmp"),
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "legacy workspace-write with writable_roots",
+        {
+          approval_policy: "on-request",
+          sandbox_policy: { type: "workspace-write", writable_roots: ["/extra"] },
+        },
+      ],
+      [
+        "legacy workspace-write with exclude_slash_tmp",
+        {
+          approval_policy: "on-request",
+          sandbox_policy: { type: "workspace-write", exclude_slash_tmp: true },
+        },
+      ],
+      [
+        "legacy workspace-write with exclude_tmpdir_env_var",
+        {
+          approval_policy: "on-request",
+          sandbox_policy: { type: "workspace-write", exclude_tmpdir_env_var: true },
+        },
+      ],
+
+      // 4. Deny rules, globs, glob_scan_max_depth, missing carveouts, special kinds, legacy file_system_sandbox_policy
+      [
+        "deny entry in workspace-write",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).map((e) =>
+                e.path.type === "path" && e.path.path === `${cwd}/.aws` ? { ...e, access: "deny" } : e,
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "glob_pattern entry",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [{ path: { type: "glob_pattern", pattern: "**/*.env" }, access: "read" }],
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "glob_scan_max_depth set",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [{ path: { type: "special", value: { kind: "root" } }, access: "read" }],
+              glob_scan_max_depth: 4,
+            },
+          },
+        },
+      ],
+      [
+        "missing protected .git carveout",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).filter(
+                (e) => !(e.path.type === "path" && e.path.path === `${cwd}/.git`),
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "protected carveout without missing_path_behavior skip",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).map((e) =>
+                e.path.type === "path" && e.path.path === `${cwd}/.codex` ? { path: e.path, access: "read" } : e,
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "mixed materialized and template entries",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [
+                ...materializedWorkspaceEntries(cwd).filter((e) => !(e.path.type === "path" && e.path.path === cwd)),
+                { path: { type: "special", value: { kind: "project_roots" } }, access: "write" },
+              ],
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "special minimal path",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [{ path: { type: "special", value: { kind: "minimal" } }, access: "read" }],
+            },
+          },
+        },
+      ],
+      [
+        "legacy record with file_system_sandbox_policy",
+        {
+          approval_policy: "on-request",
+          sandbox_policy: { type: "workspace-write" },
+          file_system_sandbox_policy: { type: "restricted", entries: [] },
+        },
+      ],
+      [
+        "legacy record with active_permission_profile but no permission_profile",
+        {
+          approval_policy: "on-request",
+          sandbox_policy: { type: "workspace-write" },
+          active_permission_profile: { id: ":workspace" },
+        },
+      ],
+
+      // 5. External permission_profile
+      [
+        "external permission_profile",
+        {
+          approval_policy: "on-request",
+          permission_profile: { type: "external", network: "restricted" },
+        },
+      ],
+
+      // 6. Managed with unrestricted file_system (not disabled)
+      [
+        "managed unrestricted file_system",
+        {
+          approval_policy: "never",
+          permission_profile: {
+            type: "managed",
+            network: "enabled",
+            file_system: { type: "unrestricted" },
+          },
+        },
+      ],
+
+      // 7. Other approval_policy values
+      [
+        "untrusted approval_policy with permission_profile",
+        {
+          approval_policy: "untrusted",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          cwd,
+        },
+      ],
+      [
+        "granular approval_policy with permission_profile",
+        {
+          approval_policy: { granular: { sandbox_approval: true } },
+          permission_profile: materializedWorkspaceProfile(cwd),
+          cwd,
+        },
+      ],
+
+      // 8. Mismatched combos
+      [
+        "never + read-only profile",
+        {
+          approval_policy: "never",
+          permission_profile: readOnlyProfile(),
+        },
+      ],
+      [
+        "on-request + disabled profile",
+        {
+          approval_policy: "on-request",
+          permission_profile: { type: "disabled" },
+        },
+      ],
+      [
+        "auto_review + read-only profile",
+        {
+          approval_policy: "on-request",
+          approvals_reviewer: "auto_review",
+          permission_profile: readOnlyProfile(),
+        },
+      ],
+      [
+        "auto_review + disabled profile",
+        {
+          approval_policy: "never",
+          approvals_reviewer: "auto_review",
+          permission_profile: { type: "disabled" },
+        },
+      ],
+
+      // 9. Materialized workspace-write without cwd
+      [
+        "materialized workspace-write without cwd",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+        },
+      ],
+
+      // 10. Unknown/malformed permission_profile MUST NOT fall back to legacy compat sandbox_policy
+      [
+        "unknown permission_profile ignores compat sandbox_policy",
+        {
+          approval_policy: "on-request",
+          permission_profile: { type: "future_variant" },
+          sandbox_policy: { type: "workspace-write" },
+          cwd,
+        },
+      ],
+      [
+        "external permission_profile ignores compat sandbox_policy fallback",
+        {
+          approval_policy: "on-request",
+          permission_profile: { type: "external", network: "restricted" },
+          sandbox_policy: { type: "workspace-write" },
+          cwd,
+        },
+      ],
+      [
+        "null permission_profile ignores compat sandbox_policy",
+        {
+          approval_policy: "on-request",
+          permission_profile: null,
+          sandbox_policy: { type: "read-only" },
+        },
+      ],
+
+      // 11. Unexpected keys on special.value and subpath on non-project_roots specials
+      [
+        "unexpected extra key on special root",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [{ path: { type: "special", value: { kind: "root", extra: true } }, access: "read" }],
+            },
+          },
+        },
+      ],
+      [
+        "unexpected key on special project_roots",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: templateWorkspaceProfile().file_system.entries.map((e) =>
+                e.path.value.kind === "project_roots" && !("subpath" in e.path.value)
+                  ? { ...e, path: { type: "special", value: { kind: "project_roots", exclude: [".env"] } } }
+                  : e,
+              ),
+            },
+          },
+        },
+      ],
+      [
+        "subpath on special root",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [{ path: { type: "special", value: { kind: "root", subpath: ".git" } }, access: "read" }],
+            },
+          },
+        },
+      ],
+      [
+        "subpath on special slash_tmp",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).map((e) =>
+                e.path.type === "special" && e.path.value.kind === "slash_tmp"
+                  ? { ...e, path: { type: "special", value: { kind: "slash_tmp", subpath: "sub" } } }
+                  : e,
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "subpath on special tmpdir",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).map((e) =>
+                e.path.type === "special" && e.path.value.kind === "tmpdir"
+                  ? { ...e, path: { type: "special", value: { kind: "tmpdir", subpath: "sub" } } }
+                  : e,
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+
+      // 12. Duplicate entries in file_system.entries
+      [
+        "8 entries with duplicate root:read replacing .aws",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).map((e) =>
+                e.path.type === "path" && e.path.path === `${cwd}/.aws`
+                  ? { path: { type: "special", value: { kind: "root" } }, access: "read" }
+                  : e,
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "2 duplicate root:read entries",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [
+                { path: { type: "special", value: { kind: "root" } }, access: "read" },
+                { path: { type: "special", value: { kind: "root" } }, access: "read" },
+              ],
+            },
+          },
+        },
+      ],
+
+      // 13. missing_path_behavior: "skip" on non-carveout entries
+      [
+        "read-only root with missing_path_behavior skip",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [
+                { path: { type: "special", value: { kind: "root" } }, access: "read", missing_path_behavior: "skip" },
+              ],
+            },
+          },
+        },
+      ],
+      [
+        "workspace cwd write with missing_path_behavior skip",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).map((e) =>
+                e.path.type === "path" && e.path.path === cwd ? { ...e, missing_path_behavior: "skip" } : e,
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+      [
+        "workspace slash_tmp write with missing_path_behavior skip",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: materializedWorkspaceEntries(cwd).map((e) =>
+                e.path.type === "special" && e.path.value.kind === "slash_tmp"
+                  ? { ...e, missing_path_behavior: "skip" }
+                  : e,
+              ),
+            },
+          },
+          cwd,
+        },
+      ],
+
+      // 14. glob_scan_max_depth 0 and null
+      [
+        "glob_scan_max_depth 0",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [{ path: { type: "special", value: { kind: "root" } }, access: "read" }],
+              glob_scan_max_depth: 0,
+            },
+          },
+        },
+      ],
+      [
+        "glob_scan_max_depth null",
+        {
+          approval_policy: "on-request",
+          permission_profile: {
+            type: "managed",
+            network: "restricted",
+            file_system: {
+              type: "restricted",
+              entries: [{ path: { type: "special", value: { kind: "root" } }, access: "read" }],
+              glob_scan_max_depth: null,
+            },
+          },
+        },
+      ],
+
+      // 15. active_permission_profile null / extends empty or null
+      [
+        "active_permission_profile null",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: null,
+          cwd,
+        },
+      ],
+      [
+        "active_permission_profile extends empty string",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: { id: ":workspace", extends: "" },
+          cwd,
+        },
+      ],
+      [
+        "active_permission_profile extends null",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: { id: ":workspace", extends: null },
+          cwd,
+        },
+      ],
+
+      // 16. Whitespace cwd for materialized workspace-write
+      [
+        "materialized workspace-write with whitespace cwd",
+        {
+          approval_policy: "on-request",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          cwd: "   ",
+        },
+      ],
+
+      // 17. Standalone approvals_reviewer without other policy fields clears to null
+      [
+        "standalone approvals_reviewer auto_review",
+        {
+          approvals_reviewer: "auto_review",
+        },
+      ],
+      [
+        "standalone approvals_reviewer null",
+        {
+          approvals_reviewer: null,
+        },
+      ],
+    ];
+
+    for (const [label, payload] of cases) {
+      expect(resolveCodexPermissionFromRecord(payload), label).toBeNull();
+    }
+  });
+
+  it("parses Codex >= 0.170 turn_context and event_msg thread_settings_applied identically across full, incremental, and file-tail parsers", async () => {
+    const cwd = "/work/repo";
+    // Real >= 0.170 turn_context carries both authoritative permission_profile and compat sandbox_policy.
+    const tcReadOnly = JSON.stringify({
+      type: "turn_context",
+      payload: {
+        model: "gpt-5.4",
+        cwd,
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: readOnlyProfile(),
+        sandbox_policy: { type: "read-only" },
+      },
+    });
+    // Live TUI /permissions switch emits event_msg thread_settings_applied with NO sandbox_policy at all.
+    const tsaAuto = JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "thread_settings_applied",
+        thread_settings: {
+          model: "gpt-5.4",
+          cwd,
+          approval_policy: "on-request",
+          approvals_reviewer: "user",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: { id: ":workspace" },
+        },
+      },
+    });
+    // Model/effort-only thread_settings_applied leaves existing mode untouched.
+    const tsaModelOnly = JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "thread_settings_applied",
+        thread_settings: {
+          model: "gpt-5.4-mini",
+          reasoning_effort: "high",
+        },
+      },
+    });
+    const tsaAutoReview = JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "thread_settings_applied",
+        thread_settings: {
+          cwd,
+          approval_policy: "on-request",
+          approvals_reviewer: "auto_review",
+          permission_profile: materializedWorkspaceProfile(cwd),
+          active_permission_profile: { id: ":workspace" },
+        },
+      },
+    });
+    const tsaFullAccess = JSON.stringify({
+      type: "event_msg",
+      payload: {
+        type: "thread_settings_applied",
+        thread_settings: {
+          cwd,
+          approval_policy: "never",
+          approvals_reviewer: "user",
+          permission_profile: { type: "disabled" },
+          active_permission_profile: { id: ":danger-full-access" },
+        },
+      },
+    });
+    // Customized profile with compat sandbox_policy MUST clear stale mode to null.
+    const tcCustomized = JSON.stringify({
+      type: "turn_context",
+      payload: {
+        cwd,
+        approval_policy: "on-request",
+        approvals_reviewer: "user",
+        permission_profile: { ...materializedWorkspaceProfile(cwd), network: "enabled" },
+        sandbox_policy: { type: "workspace-write" },
+      },
+    });
+
+    const steps: ReadonlyArray<readonly [string, string | null | undefined]> = [
+      [tsaModelOnly, undefined],
+      [tcReadOnly, "read-only"],
+      [tsaAuto, "auto"],
+      [tsaModelOnly, "auto"],
+      [tsaAutoReview, "auto-review"],
+      [tsaFullAccess, "full-access"],
+      [tcCustomized, null],
+    ];
+
+    // Full parser vs incremental parser parity at every step
+    const inc = createCodexIncrementalParser({ namespace: "codex:s0170" });
+    const state = inc.createState({ path: "/tmp/rollout-0170.jsonl" });
+    const accumulated: string[] = [];
+    for (let i = 0; i < steps.length; i++) {
+      const [line, expectedMode] = steps[i]!;
+      accumulated.push(line);
+      const fullSnap = parseCodexSnapshot(accumulated, { namespace: "codex:s0170" });
+      inc.fold(state, [line], i, { path: "/tmp/rollout-0170.jsonl" });
+      const incSnap = inc.toSnapshot(state, { path: "/tmp/rollout-0170.jsonl" });
+      expect(fullSnap.mode, `step ${i} full`).toBe(expectedMode);
+      expect(incSnap.mode, `step ${i} incremental`).toBe(expectedMode);
+    }
+
+    // Live file-tail check: appending standalone thread_settings_applied refreshes snapshot.mode live
+    const dir = await makeTempDir();
+    const rolloutFile = join(dir, "rollout-0170-live.jsonl");
+    await writeFile(rolloutFile, `${tcReadOnly}\n`, "utf8");
+    const liveReader = openCodexTranscript({ path: rolloutFile, nativeSessionKey: "s-0170-live" });
+    try {
+      const s1 = await liveReader.snapshot();
+      expect(s1.mode).toBe("read-only");
+
+      await writeFile(rolloutFile, `${tcReadOnly}\n${tsaAuto}\n`, "utf8");
+      const s2 = await liveReader.snapshot();
+      expect(s2).not.toBe(s1);
+      expect(s2.mode).toBe("auto");
+      expect(s2.extendsPrevious(s1)).toBe(true);
+
+      await writeFile(rolloutFile, `${tcReadOnly}\n${tsaAuto}\n${tsaFullAccess}\n`, "utf8");
+      const s3 = await liveReader.snapshot();
+      expect(s3.mode).toBe("full-access");
+      expect(s3.extendsPrevious(s2)).toBe(true);
+
+      await writeFile(rolloutFile, `${tcReadOnly}\n${tsaAuto}\n${tsaFullAccess}\n${tcCustomized}\n`, "utf8");
+      const s4 = await liveReader.snapshot();
+      expect(s4.mode).toBeNull();
+      expect(s4.extendsPrevious(s3)).toBe(true);
+    } finally {
+      liveReader.close();
     }
   });
 });

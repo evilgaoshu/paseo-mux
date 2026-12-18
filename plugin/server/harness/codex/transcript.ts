@@ -7,7 +7,7 @@ import {
 } from "../jsonl-tail.js";
 import type { NativeTurnEnd, QuotaSnapshot, QuotaWindow, TranscriptUsage } from "../types.js";
 import { extractCodexUserMessageText } from "./message-text.js";
-import { resolveCodexPermissionMode } from "./modes.js";
+import { resolveCodexPermissionFromRecord } from "./modes.js";
 import {
   codexTimelineSnapshot,
   createCodexTimelineState,
@@ -239,9 +239,8 @@ function readModelAndEffort(records: readonly JsonlRecord[]): {
       if (!m && cm) model = cm;
       const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
-      if (Object.hasOwn(payload, "approval_policy") || Object.hasOwn(payload, "sandbox_policy")) {
-        mode = resolveCodexPermissionMode(payload.approval_policy, payload.sandbox_policy, payload.approvals_reviewer);
-      }
+      const observedMode = resolveCodexPermissionFromRecord(payload);
+      if (observedMode !== undefined) mode = observedMode;
     } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
       const settings = record(payload.thread_settings);
       if (!settings) continue;
@@ -249,6 +248,8 @@ function readModelAndEffort(records: readonly JsonlRecord[]): {
       if (m) model = m;
       const effort = nonEmptyString(settings.reasoning_effort);
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+      const observedMode = resolveCodexPermissionFromRecord(settings);
+      if (observedMode !== undefined) mode = observedMode;
     }
   }
   return {
@@ -476,13 +477,8 @@ export function foldCodexIncrementalState(
         if (!m && cm) state.model = cm;
         const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
         if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
-        if (Object.hasOwn(payload, "approval_policy") || Object.hasOwn(payload, "sandbox_policy")) {
-          state.mode = resolveCodexPermissionMode(
-            payload.approval_policy,
-            payload.sandbox_policy,
-            payload.approvals_reviewer,
-          );
-        }
+        const observedMode = resolveCodexPermissionFromRecord(payload);
+        if (observedMode !== undefined) state.mode = observedMode;
       } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
         const settings = record(payload.thread_settings);
         if (settings) {
@@ -490,6 +486,8 @@ export function foldCodexIncrementalState(
           if (m) state.model = m;
           const effort = nonEmptyString(settings.reasoning_effort);
           if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
+          const observedMode = resolveCodexPermissionFromRecord(settings);
+          if (observedMode !== undefined) state.mode = observedMode;
         }
       }
 
