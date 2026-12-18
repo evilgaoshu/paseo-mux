@@ -304,13 +304,9 @@ export {
   type RemoteAgentSnapshot,
   type RemoteBoundChat,
   type RemoteBoundChats,
-  type RemoteHostAliases,
-  type RemoteHostAliasValidation,
   type RemoteHostConnectionStatus,
   type RemoteHostResolution,
   type RemoteHostSummary,
-  type RemoteProviderEntry,
-  type RemoteSessionRef,
 } from "../shared/remote.js";
 
 // Re-exports retained for ratcheted client modules (home.tsx, overview.tsx, settings.tsx, ui/pane-sheet.tsx, ui/remote-hosts.ts, view.ts).

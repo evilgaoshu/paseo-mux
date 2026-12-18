@@ -130,7 +130,6 @@ export const PingResultSchema = z.object({
 export type PingResult = z.infer<typeof PingResultSchema>;
 
 export const integrationStateSchema = z.enum(["not_installed", "current", "outdated", "unknown"]);
-export type IntegrationState = z.infer<typeof integrationStateSchema>;
 
 export const IntegrationInfoSchema = z.object({
   target: z.string(),
@@ -236,7 +235,6 @@ export const GuardedSendKeysRejectionCodeSchema = z.enum([
   "process_changed",
   "unavailable",
 ]);
-export type GuardedSendKeysRejectionCode = z.infer<typeof GuardedSendKeysRejectionCodeSchema>;
 
 export const GuardedSendKeysResultSchema = z.discriminatedUnion("type", [
   z.object({
@@ -253,7 +251,6 @@ export const GuardedSendKeysResultSchema = z.discriminatedUnion("type", [
 export type GuardedSendKeysResult = z.infer<typeof GuardedSendKeysResultSchema>;
 
 export const PaneInterruptOutcomeSchema = z.enum(["stopped", "exited", "still_working", "unknown"]);
-export type PaneInterruptOutcome = z.infer<typeof PaneInterruptOutcomeSchema>;
 
 export const PaneInterruptResultSchema = z.object({
   type: z.literal("pane_interrupted"),
@@ -354,12 +351,6 @@ export const subscriptionEventSchema = z.union([
     data: z.unknown(),
   }),
 ]);
-export type SubscriptionEvent = z.infer<typeof subscriptionEventSchema>;
-
-export interface MuxResult {
-  type: string;
-  [key: string]: unknown;
-}
 
 /* ---- P3.7B overview listings ---- */
 

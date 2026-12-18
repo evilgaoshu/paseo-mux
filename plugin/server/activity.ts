@@ -195,12 +195,13 @@ interface CacheEntry {
   summary: TranscriptSummary;
 }
 
-/** Past this size the first read takes the file's head (header and first model) and its tail, not the whole file. */
-export const FULL_READ_LIMIT = 4 * 1024 * 1024;
+/**
+ * No single read allocates more than this. Past this size the first read takes the file's head (header and first model)
+ * and its tail, not the whole file; growth beyond it is folded from the tail window only.
+ */
+export const MAX_READ_BYTES = 4 * 1024 * 1024;
 const HEAD_BYTES = 64 * 1024;
 const TAIL_BYTES = 1024 * 1024;
-/** No single read allocates more than this: growth beyond it is folded from the tail window only. */
-export const MAX_READ_BYTES = FULL_READ_LIMIT;
 /** After a failed read, leave the file alone this long (an unchanged file stays left alone until it changes). */
 const FAIL_BACKOFF_MS = 30_000;
 const MAX_CONCURRENT_READS = 2;
@@ -460,7 +461,7 @@ export class TranscriptSummaryCache {
         // new mtime, which is an in-place rewrite) is read afresh; a same-size touch of a file past the full-read limit keeps
         // the summary, since a fresh read there would cost the head and tail windows for what is almost surely a header edit.
         const sameFile = cached !== undefined && sameFolder && cached.ino === info.ino;
-        const entry = cached && sameFile && info.size === cached.size && info.size > FULL_READ_LIMIT ? { ...cached }
+        const entry = cached && sameFile && info.size === cached.size && info.size > MAX_READ_BYTES ? { ...cached }
           : cached && sameFile && info.size > cached.size ? await this.extend(handle, cached, info.size, fold)
           : await this.initial(handle, info.size, fold);
         entry.size = info.size;
@@ -509,7 +510,7 @@ export class TranscriptSummaryCache {
   }
 
   private async initial(handle: FileHandle, size: number, fold: TranscriptLineFolder): Promise<CacheEntry> {
-    if (size <= FULL_READ_LIMIT) {
+    if (size <= MAX_READ_BYTES) {
       const { lines, bytes } = completeLines(await this.window(handle, 0, size));
       return { size, mtimeMs: 0, ino: 0, offset: bytes, fold, summary: fold(EMPTY_SUMMARY, lines) };
     }

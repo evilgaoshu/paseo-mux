@@ -32,7 +32,6 @@ export {
   type HookScreenBinding,
   type HookScreenCandidateEntry,
   type HookScreenMatchTarget,
-  type UniqueHookScreenBindingMatch,
 } from "./hook-approval-screen-match.js";
 
 const approvalsLog = createLogger("approvals");

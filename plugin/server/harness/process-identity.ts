@@ -2,7 +2,6 @@
 export {
   processInstanceId,
   readLiveLocalProcess,
-  type LiveLocalProcess,
   type ProcessIdentityDeps,
   type ProcessIdentityReadOptions,
 } from "../backend/process-instance.js";

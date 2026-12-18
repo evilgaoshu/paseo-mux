@@ -69,7 +69,6 @@ export {
   REMOTE_HOST_QUERY_KEY_PREFIX,
   REMOTE_HOST_REFETCH_MS,
   remoteHostQueryKey,
-  remoteHostQueryOptions,
 } from "./remote-hosts-probe.js";
 export type { RemoteMachineStatus } from "./remote-hosts-stability.js";
 export {
@@ -80,7 +79,6 @@ export {
   useOpenAgentInFlight,
 } from "./remote-open.js";
 export {
-  isWindowFocused,
   useWindowAttention,
   WINDOW_ATTENTION_CHECK_MS,
   WINDOW_IDLE_MS,

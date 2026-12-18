@@ -16,7 +16,6 @@ const CLI_VERSIONS_CACHE_MAX_ENTRIES = 128;
 const SAFE_AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export const BACKEND_CLI_KEYS = ["herdrCore", "rex", "tmux"] as const;
-export type BackendCliKey = (typeof BACKEND_CLI_KEYS)[number];
 
 export interface AgentCliVersionTarget {
   /** Adapter id (e.g. from `HarnessAdapter.id`). */

@@ -16,7 +16,6 @@ import type {
   HarnessHostContext,
   TranscriptLocator,
   TranscriptReader,
-  TranscriptSnapshot,
 } from "../types.js";
 import { foldClaudeTranscriptLines } from "./activity.js";
 import { classifyClaudeSlashInput, listClaudeCommands, type ClaudeCommand } from "./commands.js";
@@ -63,10 +62,6 @@ export interface ClaudeTranscriptLocator extends TranscriptLocator {
   readonly pathContext?: ClaudePathContext;
   /** True when `path` was already confirmed on disk during `resolveTranscript`. */
   readonly resolved?: boolean;
-}
-
-export interface ClaudeTranscriptSnapshot extends TranscriptSnapshot {
-  readonly usage?: ClaudeUsageSummary;
 }
 
 const NODE_NAMES = new Set(["node", "nodejs", "bun"]);

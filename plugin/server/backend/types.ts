@@ -122,25 +122,3 @@ export interface AgentPromptParams {
   /** Expected foreground process group PID of the target pane, re-verified live before writing (tmux and Rex). */
   expectedPid?: number;
 }
-
-/**
- * Parse a `x.y.z` version into `[major, minor, patch]` when it is a plain
- * dotted triple (an optional build suffix `-…`/`+…` is accepted and ignored).
- * Returns `null` for anything else, so callers never mis-classify.
- */
-export function parseVersion(version: string): [number, number, number] | null {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:$|[-+])/.exec(version);
-  if (!match) return null;
-  const parts = match.slice(1).map((part) => Number(part));
-  if (parts.some((part) => !Number.isSafeInteger(part))) return null;
-  return [parts[0]!, parts[1]!, parts[2]!];
-}
-
-/** `a >= b` for dotted version triples. */
-export function versionAtLeast(a: [number, number, number], b: [number, number, number]): boolean {
-  for (let i = 0; i < 3; i++) {
-    if (a[i]! > b[i]!) return true;
-    if (a[i]! < b[i]!) return false;
-  }
-  return true;
-}

@@ -10,7 +10,6 @@ export const pendingSteerItemSchema = z.object({
   /** ISO-8601 timestamp recorded when the steer was accepted by the harness. */
   queuedAt: z.string(),
 });
-export type PendingSteerItem = z.infer<typeof pendingSteerItemSchema>;
 
 export const pendingSteersSnapshotSchema = z.object({
   agentId: z.string(),

@@ -345,16 +345,6 @@ export function subscribeOverviewSubscriptionStatus(
   };
 }
 
-/** React hook tracking the host's singleton overview subscription status. */
-export function useOverviewSubscriptionStatus(): OverviewSubscriptionStatus {
-  const [current, setCurrent] = useState<OverviewSubscriptionStatus>(getOverviewSubscriptionStatus);
-  useEffect(() => {
-    setCurrent(getOverviewSubscriptionStatus());
-    return subscribeOverviewSubscriptionStatus(setCurrent);
-  }, []);
-  return current;
-}
-
 export interface OverviewSubscriptionSnapshot {
   readonly status: OverviewSubscriptionStatus;
   readonly transientFallback: boolean;

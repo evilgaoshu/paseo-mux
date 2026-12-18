@@ -185,7 +185,6 @@ const BackendsSheet = () => null;
 const HooksSheet = () => null;
 const FilterSheet = () => null;
 const SortSheet = () => null;
-const RemoteHostAliasSheet = () => null;
 const RefreshButton = () => null;
 
 vi.mock("../client/ui/primitives.js", () => ({ AgentGroupBadge, BackendIcon, Badge, Banner, Button, Chip, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon, StatusSectionIcon }));
@@ -198,7 +197,6 @@ vi.mock("../client/ui/backends-sheet.js", () => ({ BackendsSheet }));
 vi.mock("../client/ui/hooks-sheet.js", () => ({ HooksSheet }));
 vi.mock("../client/ui/filter-sheet.js", () => ({ FilterSheet }));
 vi.mock("../client/ui/sort-sheet.js", () => ({ SortSheet }));
-vi.mock("../client/ui/remote-host-alias-picker.js", () => ({ RemoteHostAliasSheet }));
 
 interface ElementNode {
   type: unknown;

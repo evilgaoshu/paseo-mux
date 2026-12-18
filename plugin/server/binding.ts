@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ProviderPersistence, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import type { ProviderPersistence } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { DecisionRowSchema, type DecisionRowData } from "../shared/decision.js";
@@ -134,11 +134,4 @@ function storedDecisionsOf(raw: unknown[]): StoredDecision[] {
 
 export function sameRef(a: { kind: string; value: string } | null, b: { kind: string; value: string } | null): boolean {
   return a?.kind === b?.kind && a?.value === b?.value;
-}
-
-/** Attach the optimistic `clientMessageId` to a committed native user row. */
-export function correlateItem(item: ProviderTimelineItem, submittedMessages: Record<string, string>): ProviderTimelineItem {
-  if (item.type !== "user_message") return item;
-  const clientMessageId = submittedMessages[item.id];
-  return clientMessageId ? { ...item, clientMessageId } : item;
 }
