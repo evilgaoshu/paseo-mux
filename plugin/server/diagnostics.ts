@@ -482,9 +482,6 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
                 ...copyHealthMeta(input.backends.rex),
                 version: input.backends.rex.version,
                 sessions: input.backends.rex.sessions,
-                ...(input.backends.rex.remoteSessions !== undefined
-                  ? { remoteSessions: input.backends.rex.remoteSessions }
-                  : {}),
                 error: input.backends.rex.error === null ? null : short(input.backends.rex.error).slice(0, MAX_ERROR_CHARS),
               },
             }
@@ -621,7 +618,6 @@ export function buildDiagnostics(input: DiagnosticsInput): Diagnostics {
         keptProbeError: safeNonNegInt(raw.dedup.keptProbeError),
         keptIdentityMismatch: safeNonNegInt(raw.dedup.keptIdentityMismatch),
         partialListFailures: safeNonNegInt(raw.dedup.partialListFailures),
-        rexRemoteEvictions: safeNonNegInt(raw.dedup.rexRemoteEvictions),
       };
     }
     if (raw.sessionRef && typeof raw.sessionRef === "object") {

@@ -1,16 +1,13 @@
 import { fileURLToPath } from "node:url";
 import type { AgentInfo, AgentSessionInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
-import { isValidRexHost } from "./ids.js";
 import type { RexProgramStatus } from "./parse-inspect.js";
 
 export interface RawRexSession {
-  host: string | null;
   id: string;
   label: string;
 }
 
 export interface RawRexWindow {
-  host: string | null;
   id: string;
   sessionId: string;
   label: string;
@@ -19,7 +16,6 @@ export interface RawRexWindow {
 }
 
 export interface RawRexBlock {
-  host: string | null;
   id: string;
   sessionId: string;
   windowId: string;
@@ -39,14 +35,11 @@ export interface RexBlockInspectState {
   agentSession: AgentSessionInfo | null;
   /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */
   stale?: boolean;
-  /** Timestamp (ms) of the last fresh `process` + `program_status` inspection for this block. */
-  lastFreshAt?: number;
   /** Consecutive probe failures while preserving prior known block state. */
   consecutiveFailures?: number;
 }
 
 export interface HostSnapshot {
-  host: string | null;
   sessions: RawRexSession[];
   windows: RawRexWindow[];
   blocks: RawRexBlock[];
@@ -55,10 +48,6 @@ export interface HostSnapshot {
   processByPaneId: Map<string, PaneProcessInfo>;
   blockStateByPaneId: Map<string, RexBlockInspectState>;
   fetchedAt: number;
-  /** Timestamp (ms) of the last real successful host fetch (not reset by failure-backoff re-stamping). */
-  lastFreshAt?: number;
-  /** True when this snapshot is preserved from a prior fetch after a remote refresh failure. */
-  stale?: boolean;
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
@@ -271,30 +260,6 @@ export function parseRexVersionJson(stdout: string): string | null {
   return null;
 }
 
-/**
- * Parse `rex hosts list --json` (or `rex api call hosts.list`) into validated, deduplicated remote host labels.
- */
-export function parseRexHostsJson(stdout: string): string[] {
-  const parsed = parseJsonSafe(stdout.trim());
-  const rawList = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(asRecord(parsed)?.hosts)
-      ? (asRecord(parsed)!.hosts as unknown[])
-      : [];
-  const seen = new Set<string>();
-  const labels: string[] = [];
-  for (const entry of rawList) {
-    const rec = asRecord(entry);
-    if (!rec) continue;
-    const hostRec = asRecord(rec.host) ?? rec;
-    const label = asString(hostRec.label)?.trim();
-    if (!label || !isValidRexHost(label) || seen.has(label)) continue;
-    seen.add(label);
-    labels.push(label);
-  }
-  return labels;
-}
-
 /** Convert Rex's OSC 7 `file://host/path` URL (or plain path) to a local POSIX path. */
 export function parseRexFileUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -357,19 +322,4 @@ export function mapRexKeyName(key: string): string {
     }
   });
   return mapped.join("+");
-}
-
-export function emptyHostSnapshot(host: string | null): HostSnapshot {
-  return {
-    host,
-    sessions: [],
-    windows: [],
-    blocks: [],
-    panes: [],
-    agents: [],
-    processByPaneId: new Map(),
-    blockStateByPaneId: new Map(),
-    fetchedAt: 0,
-    lastFreshAt: 0,
-  };
 }

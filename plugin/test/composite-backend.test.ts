@@ -1788,7 +1788,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     }
   });
 
-  it("checkHealth propagates optional remoteTerminals and remoteSessions separately from local counts and stays backwards compatible (QA-19)", async () => {
+  it("checkHealth propagates optional remoteTerminals separately from local counts and stays backwards compatible (QA-19)", async () => {
     const composite = createCompositeBackend({
       mode: "auto",
       herdrCore: mockBackend({
@@ -1804,7 +1804,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
           type: "pong",
           version: "1.0.1",
           protocol: 1,
-          capabilities: { backend: "rex", rexVersion: "1.0.1", sessions: 2, remoteSessions: 4 },
+          capabilities: { backend: "rex", rexVersion: "1.0.1", sessions: 2 },
         }),
       }),
       tmux: mockBackend({
@@ -1837,7 +1837,6 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       wasAvailable: true,
       version: "1.0.1",
       sessions: 2,
-      remoteSessions: 4,
       error: null,
     });
     expect(health.tmux).toEqual({
@@ -1881,7 +1880,6 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     });
     const coldHealth = await coldComposite.checkHealth({ force: true });
     expect(coldHealth.herdrCore?.remoteTerminals).toBeUndefined();
-    expect(coldHealth.rex?.remoteSessions).toBeUndefined();
   });
 
   it("checkHealth preserves wasAvailable: true after a previously reachable backend drops", async () => {

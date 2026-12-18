@@ -1,5 +1,5 @@
 import { hcAttachCommand, parseHcPaneId } from "../herdr-core/ids.js";
-import { parseRexPaneTarget, rexFocusCommand } from "../rex/ids.js";
+import { parseRexPaneId, rexFocusCommand } from "../rex/ids.js";
 import { parseTmuxPaneId, tmuxAttachCommand } from "../tmux/ids.js";
 import { posixSingleQuote } from "./shell-quote.js";
 
@@ -26,11 +26,8 @@ export function readHint(paneId: string): string | null {
   if (hc) return `herdr-core read ${posixSingleQuote(hc)}`;
   const tmux = paneId.startsWith("tmux:") ? parseTmuxPaneId(paneId) : null;
   if (tmux) return `tmux capture-pane -p -t ${posixSingleQuote(tmux)}`;
-  const rex = paneId.startsWith("rex:") ? parseRexPaneTarget(paneId) : null;
-  if (rex) {
-    const serverFlag = rex.host ? ` -S ${posixSingleQuote(rex.host)}` : "";
-    return `rex --autostart=false${serverFlag} capture -b ${posixSingleQuote(rex.id)}`;
-  }
+  const rex = paneId.startsWith("rex:") ? parseRexPaneId(paneId) : null;
+  if (rex) return `rex --autostart=false capture -b ${posixSingleQuote(rex)}`;
   return null;
 }
 
@@ -50,10 +47,7 @@ export function connectivityTargetLabel(terminalId: string): string {
     const slash = raw?.indexOf("/") ?? -1;
     return raw && slash > 0 ? `herdr-core (${raw.slice(0, slash)})` : "herdr-core";
   }
-  if (terminalId.startsWith("rex:")) {
-    const host = parseRexPaneTarget(terminalId)?.host;
-    return host ? `Rex (${host})` : "Rex";
-  }
+  if (terminalId.startsWith("rex:")) return "Rex";
   if (terminalId.startsWith("tmux:")) return "tmux";
   return "terminal backend";
 }

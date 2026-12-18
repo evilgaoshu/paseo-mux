@@ -517,7 +517,6 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     let livePid = 301;
 
     const rexClient = createRexClient({
-      includeRemoteHosts: false,
       localCacheTtlMs: 60_000,
       home: tmpdir(),
       hookStateDir: join(tmpdir(), "nonexistent-rex-identity-70"),
@@ -617,7 +616,7 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
 
     // 3. Same-harness process replacement within cache TTL (same sessionRef, new PID) MUST freeze immediately
     // via live `pane.process_info` / `pane.process_identity`, even when the overview cache still holds the old PID.
-    (rexClient as unknown as { snapshots: { invalidateHostCache(host: string | null): void } }).snapshots.invalidateHostCache(null);
+    (rexClient as unknown as { snapshots: { invalidate(): void } }).snapshots.invalidate();
     const rewarmed = await rexClient.request("agent.list", {});
     expect(rewarmed.agents[0]!.agent_session?.value).toBe("session-new");
     expect((await rexClient.request("pane.process_info", { pane_id: "rex:block:b1", cached: true })).process_info.foreground_process_group_id).toBe(302);
@@ -728,98 +727,5 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
       new Promise<{ kind: "timeout" }>((resolve) => setTimeout(() => resolve({ kind: "timeout" }), 50)),
     ]);
     expect(race.kind).toBe("timeout");
-  });
-
-  it("RexClient: targeted remote agent.list always throws on remote outage via strict liveAgentsFor", async () => {
-    let remoteDown = false;
-
-    const client = createRexClient({
-      includeRemoteHosts: true,
-      localCacheTtlMs: 1500,
-      remoteCacheTtlMs: 15_000,
-      remoteColdWaitMs: 500,
-      hostListCacheTtlMs: 15_000,
-      home: tmpdir(),
-      hookStateDir: join(tmpdir(), "nonexistent-rex-remote-hooks-70"),
-      execRex: async (args) => {
-        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
-        if (rest[0] === "hosts" && rest[1] === "list") {
-          return { stdout: JSON.stringify({ hosts: [{ label: "devbox", reachable: true }] }), stderr: "" };
-        }
-        const isRemote = rest[0] === "-S" && rest[1] === "devbox";
-        const sub = isRemote ? rest.slice(2) : rest;
-        if (isRemote && remoteDown) {
-          throw Object.assign(new Error("ssh connection refused"), { code: 255 });
-        }
-        if (sub[0] === "ls") {
-          if (!isRemote) return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
-          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:rs1", label: "remote" }] }), stderr: "" };
-        }
-        if (sub[0] === "window" && sub[1] === "ls") {
-          return {
-            stdout: JSON.stringify({
-              revision: 1,
-              session_id: "session:rs1",
-              label: "remote",
-              active_window_id: "window:rw1",
-              windows: [{ window_id: "window:rw1", label: "main", focused_block_id: "block:rb1" }],
-            }),
-            stderr: "",
-          };
-        }
-        if (sub[0] === "block" && sub[1] === "ls") {
-          return {
-            stdout: JSON.stringify({
-              blocks: [
-                {
-                  block_id: "block:rb1",
-                  window_id: "window:rw1",
-                  creator_name: "com.superlogical.terminal",
-                  label: "claude",
-                  placement: "placed",
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (sub[0] === "block" && sub[1] === "call") {
-          const bIdx = sub.indexOf("-b");
-          const method = sub[bIdx + 2]!;
-          if (method === "pwd") return { stdout: JSON.stringify("file://devbox/repo"), stderr: "" };
-          if (method === "title") return { stdout: JSON.stringify({ title: "remote-claude" }), stderr: "" };
-          if (method === "program_status") {
-            return { stdout: JSON.stringify({ records: [{ state: "done", app: "claude-code" }] }), stderr: "" };
-          }
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          if (method === "process") {
-            return {
-              stdout: JSON.stringify({
-                child: { pid: 500, name: "bash" },
-                foreground: { pid: 501, name: "claude", argv0: "claude", cwd: "/repo" },
-              }),
-              stderr: "",
-            };
-          }
-        }
-        return { stdout: "{}", stderr: "" };
-      },
-    });
-    cleanups.push(() => client.dispose());
-
-    // Warm remote host cache while healthy.
-    const initial = await client.request("agent.list", {});
-    expect(initial.agents.map((a) => a.terminal_id)).toEqual(["rex:devbox/block:rb1"]);
-
-    // Simulate persistent remote outage so `startRemoteHostFetch` records failure count / empty snapshot in `hostSnapshots`.
-    remoteDown = true;
-    for (let i = 0; i < 3; i++) {
-      await (client as unknown as { snapshots: { startRemoteHostFetch(host: string): Promise<unknown> } }).snapshots.startRemoteHostFetch("devbox");
-    }
-
-    // Targeted agent.list MUST query strict liveAgentsFor and throw (disconnect, never freeze).
-    await expect(
-      client.request("agent.list", { terminal_id: "rex:devbox/block:rb1" }),
-    ).rejects.toThrow(/ssh connection refused/i);
   });
 });

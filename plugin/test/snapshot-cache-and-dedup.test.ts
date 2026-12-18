@@ -1000,21 +1000,14 @@ describe("Snapshot cache store ordering and clock steps in every backend (#109 f
     return { client, terminalLists, agentTitle };
   }
 
-  function rexClient(label: () => string, pass: () => Promise<void>, includeRemoteHosts: boolean) {
-    const counts = { ls: 0, hosts: 0 };
+  function rexClient(label: () => string, pass: () => Promise<void>) {
+    const counts = { ls: 0 };
     const client = createRexClient({
       home: tmpdir(),
       env: {},
-      includeRemoteHosts,
       localCacheTtlMs: 5_000,
-      remoteCacheTtlMs: 5_000,
-      hostListCacheTtlMs: 5_000,
       execRex: async (args) => {
         const command = args.filter((a) => !a.startsWith("--autostart"));
-        if (command[0] === "hosts") {
-          counts.hosts++;
-          return { stdout: JSON.stringify({ hosts: [] }), stderr: "" };
-        }
         if (command[0] === "ls") {
           counts.ls++;
           const snapshotLabel = label();
@@ -1105,23 +1098,23 @@ describe("Snapshot cache store ordering and clock steps in every backend (#109 f
     expect(terminalLists()).toBe(2);
   });
 
-  it("rex: a backward clock step makes the host snapshot and the host list stale (rex used to keep them fresh)", async () => {
+  it("rex: a backward clock step makes the snapshot stale (rex used to keep it fresh)", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(new Date("2026-12-10T12:00:00.000Z"));
       let label = "v1";
-      const { counts, workspaceLabel } = rexClient(() => label, async () => {}, true);
+      const { counts, workspaceLabel } = rexClient(() => label, async () => {});
       expect(await workspaceLabel()).toBe("v1");
       expect(await workspaceLabel()).toBe("v1");
-      expect(counts).toEqual({ ls: 1, hosts: 1 });
+      expect(counts).toEqual({ ls: 1 });
 
       label = "v2";
       vi.setSystemTime(new Date("2026-12-10T11:00:00.000Z")); // the wall clock steps back an hour
       expect(await workspaceLabel()).toBe("v2");
-      expect(counts).toEqual({ ls: 2, hosts: 2 });
-      // Stamped in the new clock frame, so both are cached normally again.
+      expect(counts).toEqual({ ls: 2 });
+      // Stamped in the new clock frame, so it is cached normally again.
       expect(await workspaceLabel()).toBe("v2");
-      expect(counts).toEqual({ ls: 2, hosts: 2 });
+      expect(counts).toEqual({ ls: 2 });
     } finally {
       vi.useRealTimers();
     }

@@ -20,18 +20,17 @@ export interface RexListingDeps {
 }
 
 export interface RexListingBehavior {
-  throwOnRemoteError?: boolean;
+  /** Cleared when a listing failed, so a partial snapshot never prunes per-block state. */
   listingState?: { ok: boolean };
 }
 
-export async function rawListSessionsFor(
+export async function rawListSessions(
   deps: RexListingDeps,
-  host: string | null,
   options: RequestOptions,
   behavior: RexListingBehavior = {},
 ): Promise<RawRexSession[]> {
   try {
-    const { stdout } = await deps.transport.runServerFor(host, ["ls", "--json"], { signal: options.signal });
+    const { stdout } = await deps.transport.run(["ls", "--json"], { signal: options.signal });
     const parsed = parseJsonSafe(stdout);
     const list = Array.isArray(parsed)
       ? parsed
@@ -46,16 +45,12 @@ export async function rawListSessionsFor(
       if (!rawId) continue;
       const id = rawId.startsWith("session:") ? rawId : `session:${rawId}`;
       if (!isValidRexSessionId(id)) continue;
-      out.push({ host, id, label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "" });
+      out.push({ id, label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "" });
     }
     return out;
   } catch (error) {
     if (isAbortedOrRetiredError(error)) throw error;
     if (behavior.listingState) behavior.listingState.ok = false;
-    if (host !== null) {
-      if (behavior.throwOnRemoteError) throw error;
-      return [];
-    }
     if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
     throw error;
   }
@@ -74,7 +69,6 @@ function normalizeBlockId(raw: string | undefined): string | null {
 }
 
 export function parseWindowsAndEmbeddedBlocks(
-  host: string | null,
   sessionId: string,
   stdout: string,
 ): { windows: RawRexWindow[]; blocks: RawRexBlock[]; hasEmbeddedLayers: boolean; focusedBlockIds: Set<string> } {
@@ -102,7 +96,6 @@ export function parseWindowsAndEmbeddedBlocks(
       focusedBlockIds.add(focusedBlock);
     }
     windows.push({
-      host,
       id,
       sessionId,
       label: asString(rec.label)?.trim() ?? asString(rec.name)?.trim() ?? "",
@@ -125,7 +118,6 @@ export function parseWindowsAndEmbeddedBlocks(
           if (!blockId || seenBlockIds.has(blockId)) continue;
           seenBlockIds.add(blockId);
           blocks.push({
-            host,
             id: blockId,
             sessionId,
             windowId: id,
@@ -140,20 +132,18 @@ export function parseWindowsAndEmbeddedBlocks(
   return { windows, blocks, hasEmbeddedLayers, focusedBlockIds };
 }
 
-export async function rawListSessionLayoutFor(
+export async function rawListSessionLayout(
   deps: RexListingDeps,
-  host: string | null,
   sessionId: string,
   options: RequestOptions,
   behavior: RexListingBehavior = {},
 ): Promise<{ windows: RawRexWindow[]; blocks: RawRexBlock[] }> {
   if (deps.scope.disposed || options.signal?.aborted) throw deps.scope.abortError(REX_ABORT_MESSAGE, options.signal);
   try {
-    const winRes = await deps.transport.runServerFor(host, ["window", "ls", "-s", sessionId, "--json"], {
+    const winRes = await deps.transport.run(["window", "ls", "-s", sessionId, "--json"], {
       signal: options.signal,
     });
     const { windows, blocks, hasEmbeddedLayers, focusedBlockIds } = parseWindowsAndEmbeddedBlocks(
-      host,
       sessionId,
       winRes.stdout,
     );
@@ -161,7 +151,7 @@ export async function rawListSessionLayoutFor(
       return { windows, blocks };
     }
 
-    const blkRes = await deps.transport.runServerFor(host, ["block", "ls", "-s", sessionId, "--json"], {
+    const blkRes = await deps.transport.run(["block", "ls", "-s", sessionId, "--json"], {
       signal: options.signal,
     });
     const parsed = parseJsonSafe(blkRes.stdout);
@@ -180,7 +170,6 @@ export async function rawListSessionLayoutFor(
       const windowId = normalizeWindowId(asString(rec.window_id) ?? asString(rec.windowId));
       if (!id || !windowId) continue;
       fallbackBlocks.push({
-        host,
         id,
         sessionId,
         windowId,
@@ -193,46 +182,42 @@ export async function rawListSessionLayoutFor(
   } catch (error) {
     if (isAbortedOrRetiredError(error)) throw error;
     if (behavior.listingState) behavior.listingState.ok = false;
-    if (host !== null && behavior.throwOnRemoteError) throw error;
-    if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
+    if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) {
       return { windows: [], blocks: [] };
     }
     throw error;
   }
 }
 
-export async function rawListWindowsFor(
+export async function rawListWindows(
   deps: RexListingDeps,
-  host: string | null,
   options: RequestOptions,
 ): Promise<RawRexWindow[]> {
-  const sessions = await rawListSessionsFor(deps, host, options);
+  const sessions = await rawListSessions(deps, options);
   const out: RawRexWindow[] = [];
   for (const session of sessions) {
     if (deps.scope.disposed || options.signal?.aborted) throw deps.scope.abortError(REX_ABORT_MESSAGE, options.signal);
     try {
-      const { stdout } = await deps.transport.runServerFor(host, ["window", "ls", "-s", session.id, "--json"], {
+      const { stdout } = await deps.transport.run(["window", "ls", "-s", session.id, "--json"], {
         signal: options.signal,
       });
-      out.push(...parseWindowsAndEmbeddedBlocks(host, session.id, stdout).windows);
+      out.push(...parseWindowsAndEmbeddedBlocks(session.id, stdout).windows);
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
-      if (host !== null || isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
+      if (isRexServerUnreachable(error) || isEnoentBinaryError(error)) return [];
       throw error;
     }
   }
   return out;
 }
 
-export async function rawListBlocksFor(
+export async function rawListBlocks(
   deps: RexListingDeps,
-  host: string | null,
   options: RequestOptions,
-  behavior: { throwOnRemoteError?: boolean } = {},
 ): Promise<RawRexBlock[]> {
-  const sessions = await rawListSessionsFor(deps, host, options, behavior);
-  const layouts = await mapConcurrent(sessions, host ? 2 : 6, (session) =>
-    rawListSessionLayoutFor(deps, host, session.id, options, behavior),
+  const sessions = await rawListSessions(deps, options);
+  const layouts = await mapConcurrent(sessions, 6, (session) =>
+    rawListSessionLayout(deps, session.id, options),
   );
   return layouts.flatMap((layout) => layout.blocks);
 }

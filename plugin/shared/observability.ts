@@ -42,7 +42,6 @@ export const dedupStatsSchema = z.object({
   keptProbeError: nonNegInt(),
   keptIdentityMismatch: nonNegInt(),
   partialListFailures: nonNegInt(),
-  rexRemoteEvictions: nonNegInt(),
 });
 export type DedupStats = z.infer<typeof dedupStatsSchema>;
 

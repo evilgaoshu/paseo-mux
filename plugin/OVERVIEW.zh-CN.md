@@ -68,7 +68,7 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 - **`herdr-core` 草稿防护**：`herdr-core` 在读取屏幕时会剥离 ANSI 样式，因此发送前无法拦截终端中未识别的单行残留草稿（多行草稿与已打开的菜单仍会被拦截）。
 - **Rex (Experimental)**：仅支持 Chat，在 Paseo 内不提供交互式终端附着；采用仅连接模式，绝不自动启动。
 - **Codex 守护模式**：在 `tmux` 中手动启动且连接到共享后台守护进程的 Codex 会话（或携带跳过审批标志启动的会话）无法上报会话 ID，从而导致 Chat 中隐藏回复；请通过 **+ New** 启动（会自动附加 `--no-daemon`），或手动使用 `codex --no-daemon` 启动。
-- **远程面板**：附着到远程 `herdr-core` 和 **Rex (Experimental)** 面板的交互式对话，要求该远程主机已安装包含 `paseo-mux` 插件的 Paseo，并通过精确主机名或 **Remote host aliases** 完成匹配。无法从本地 Daemon 启动、重启远程面板或向其发送本地附件。
+- **远程面板**：附着到远程 `herdr-core` 面板的交互式对话，要求该远程主机已安装包含 `paseo-mux` 插件的 Paseo，并通过精确主机名或 **Remote host aliases** 完成匹配。无法从本地 Daemon 启动、重启远程面板或向其发送本地附件。**Rex (Experimental)** 仅列出本地面板。
 - **未安装 Companion 时的 Pi**：回退到降级后端投递模式，不具备精确草稿与弹窗防护、原生中止以及实时模型与思考控制。
 - **Generic (Mux · Experimental)**：仅支持附着模式的屏幕采样，不支持原生时间线、**+ New** 启动、附件、运行中 Steer 或审批卡片。
 - **附件**：仅支持本地面板，涵盖图片（PNG、JPEG、WEBP、GIF，单张上限 10 MiB，每次提示词最多 8 张）、上传文件以及结构化文本附件（单个上限 128 KiB）。

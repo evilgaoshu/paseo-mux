@@ -343,10 +343,9 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
   });
 
   describe("Rex OSC 7577 program_resume_records resolution", () => {
-    it("(a,b,d) matches owner.pid, overrides stale argv after /new, rejects stale PIDs & ambiguity, and keeps remote panes off local ps", async () => {
+    it("(a,b,d) matches owner.pid, overrides stale argv after /new, rejects stale PIDs & ambiguity", async () => {
       const oldId = "01a26a41-1111-7000-8000-000000000001";
       const newId = "01a26a41-2222-7000-8000-000000000002";
-      const remoteId = "01a26a41-3333-7000-8000-000000000003";
       let resumeB1: unknown = { records: [] };
       const resumeB2: unknown = {
         records: [
@@ -367,7 +366,6 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
         home: dir,
         hookStateDir: join(dir, "rex-hooks"),
         env: {},
-        includeRemoteHosts: true,
         readProcArgv: async (pid) => {
           localProcProbeCalls++;
           if (pid === 15041) return ["codex", "resume", oldId];
@@ -376,22 +374,16 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
         readProcTty: async () => null,
         execRex: async (args) => {
           const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
-          const isRemote = rest[0] === "-S";
-          const cmd = isRemote ? rest.slice(2) : rest;
-          if (cmd[0] === "hosts" && cmd[1] === "list") {
-            return { stdout: JSON.stringify([{ label: "lab" }]), stderr: "" };
-          }
+          const cmd = rest;
           if (cmd[0] === "ls") {
             return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
           }
           if (cmd[0] === "window" && cmd[1] === "ls") {
-            const blocks = isRemote
-              ? [{ block_id: "block:b-remote", label: "codex", creator_name: "com.superlogical.terminal" }]
-              : [
-                  { block_id: "block:b-1", label: "codex", creator_name: "com.superlogical.terminal" },
-                  { block_id: "block:b-2", label: "codex", creator_name: "com.superlogical.terminal" },
-                  { block_id: "block:b-3", label: "codex", creator_name: "com.superlogical.terminal" },
-                ];
+            const blocks = [
+              { block_id: "block:b-1", label: "codex", creator_name: "com.superlogical.terminal" },
+              { block_id: "block:b-2", label: "codex", creator_name: "com.superlogical.terminal" },
+              { block_id: "block:b-3", label: "codex", creator_name: "com.superlogical.terminal" },
+            ];
             return {
               stdout: JSON.stringify({
                 active_window_id: "window:w-1",
@@ -407,15 +399,6 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
             if (method === "title") return { stdout: JSON.stringify({ title: "codex" }), stderr: "" };
             if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "codex", state: "idle" }] }), stderr: "" };
             if (method === "process") {
-              if (bid === "block:b-remote") {
-                return {
-                  stdout: JSON.stringify({
-                    child: { pid: 10, name: "bash" },
-                    foreground: { pid: 22222, name: "codex", argv0: "codex", cwd: "/remote/repo" },
-                  }),
-                  stderr: "",
-                };
-              }
               const pidMap: Record<string, number> = { "block:b-1": 15041, "block:b-2": 15042, "block:b-3": 15043 };
               return {
                 stdout: JSON.stringify({
@@ -426,17 +409,6 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
               };
             }
             if (method === "program_resume_records") {
-              if (bid === "block:b-remote") {
-                return {
-                  stdout: JSON.stringify({
-                    records: [
-                      { owner: { pid: 11111, name: "codex" }, program: "codex", chosen: false, command: ["codex", "resume", "wrong-remote-pid"] },
-                      { owner: { pid: 22222, name: "codex" }, program: "codex", chosen: true, command: ["codex", "resume", remoteId] },
-                    ],
-                  }),
-                  stderr: "",
-                };
-              }
               if (bid === "block:b-1") return { stdout: JSON.stringify(resumeB1), stderr: "" };
               if (bid === "block:b-2") return { stdout: JSON.stringify(resumeB2), stderr: "" };
               if (bid === "block:b-3") return { stdout: JSON.stringify(resumeB3), stderr: "" };
@@ -450,7 +422,6 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
         // 1. Cold start: b-1 has `codex resume <oldId>` and empty program_resume_records -> argv resolves <oldId>.
         //    b-2 has stale owner.pid 15000 != live 15042 -> null.
         //    b-3 has ambiguous conflicting records for 15043 -> null.
-        //    remote lab/block:b-remote uses Rex's own remote foreground PID (22222) without touching local readProcArgv.
         const snap1 = await client.agentList();
         expect(snap1.agents.find((a) => a.pane_id === "rex:block:b-1")?.agent_session).toEqual({
           source: "rex:codex",
@@ -460,13 +431,6 @@ describe("Codex daemon-mode sessionRef resolution (#246)", () => {
         });
         expect(snap1.agents.find((a) => a.pane_id === "rex:block:b-2")?.agent_session).toBeNull();
         expect(snap1.agents.find((a) => a.pane_id === "rex:block:b-3")?.agent_session).toBeNull();
-        expect(snap1.agents.find((a) => a.pane_id === "rex:lab/block:b-remote")?.agent_session).toEqual({
-          source: "rex:resume:codex",
-          agent: "codex",
-          kind: "id",
-          value: remoteId,
-        });
-        // Local readProcArgv called for 3 local blocks only, never for remote PID 22222.
         expect(localProcProbeCalls).toBe(3);
 
         // 2. Turn 1 on b-1 emits live OSC 7577 for PID 15041

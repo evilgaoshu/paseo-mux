@@ -247,7 +247,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       expect(composite.capabilities().liveSessionRef).toBe(true);
     });
 
-    it("RexClient tracks local --restore=false, api_revision < 24, and per-host program_resume_records support (#281)", async () => {
+    it("RexClient tracks --restore=false and api_revision < 24 for program_resume_records support (#281)", async () => {
       let serverRunning = true;
       let apiRevision = 31;
       let serverArgv: string[] | null = ["rex", "server", "run", "--restore=false", "--no-fs"];
@@ -278,13 +278,11 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       // Before any status probe, default is optimistic true.
       expect(rex.capabilities().liveSessionRef).toBe(true);
       expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
-      expect(rex.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
 
-      // Local --restore=false flips local panes to false, leaving remote panes unaffected.
+      // Local --restore=false flips panes to false.
       await rex.ping();
       expect(rex.capabilities().liveSessionRef).toBe(false);
       expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
-      expect(rex.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
 
       // Last --restore flag before `--` wins (`--restore=false --restore=true` -> enabled; `-- --restore=false` ignored).
       serverArgv = ["rex", "server", "run", "--restore=false", "--restore=true", "--", "--restore=false"];
@@ -301,106 +299,17 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       await rex.rexStatus();
       expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
 
-      // Old Rex server (`api_revision < 24`) disables local liveSessionRef, leaving remote panes true.
+      // Old Rex server (`api_revision < 24`) disables liveSessionRef.
       serverRunning = true;
       apiRevision = 23;
       serverArgv = ["rex", "server", "run"];
       await rex.rexStatus();
       expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(false);
-      expect(rex.capabilities("rex:box/block:b1").liveSessionRef).toBe(true);
 
       // Upgrade to `api_revision >= 24` restores local liveSessionRef.
       apiRevision = 24;
       await rex.rexStatus();
       expect(rex.capabilities("rex:block:b1").liveSessionRef).toBe(true);
-
-      rex.dispose();
-    });
-
-    it("RexClient marks a remote host's liveSessionRef false when program_resume_records returns method_not_found (#281)", async () => {
-      let remoteResumeSupported = false;
-      const rex = createRexClient({
-        includeRemoteHosts: true,
-        execRex: async (args) => {
-          const serverIdx = args.indexOf("-S");
-          const host = serverIdx >= 0 ? args[serverIdx + 1] : null;
-          const rest = args.filter((a, i) => a !== "--autostart=false" && a !== "-S" && i !== serverIdx + 1);
-          if (rest[0] === "hosts") {
-            return { stdout: JSON.stringify({ hosts: [{ label: "box" }] }), stderr: "" };
-          }
-          if (rest[0] === "ls") {
-            return {
-              stdout: JSON.stringify({
-                sessions: host === "box" ? [{ session_id: "session:s-remote", label: "remote" }] : [],
-              }),
-              stderr: "",
-            };
-          }
-          if (rest[0] === "window" && rest[1] === "ls") {
-            return {
-              stdout: JSON.stringify({
-                active_window_id: "window:w-remote",
-                windows: [
-                  {
-                    window_id: "window:w-remote",
-                    label: "main",
-                    focused_block_id: "block:b-remote",
-                    layers: [
-                      {
-                        blocks: [
-                          {
-                            block_id: "block:b-remote",
-                            creator_name: "com.superlogical.terminal",
-                            label: "codex",
-                          },
-                        ],
-                      },
-                    ],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-          if (rest[0] === "block" && rest[1] === "call") {
-            const method = rest[rest.indexOf("-b") + 2];
-            if (method === "process") {
-              return {
-                stdout: JSON.stringify({
-                  child: { pid: 100, name: "bash" },
-                  foreground: { pid: 200, name: "codex", argv: ["codex"] },
-                }),
-                stderr: "",
-              };
-            }
-            if (method === "pwd") return { stdout: JSON.stringify({ pwd: "/repo" }), stderr: "" };
-            if (method === "title") return { stdout: JSON.stringify({ title: "Codex" }), stderr: "" };
-            if (method === "program_status") {
-              return { stdout: JSON.stringify({ records: [{ app: "codex", state: "idle" }] }), stderr: "" };
-            }
-            if (method === "program_resume_records") {
-              if (!remoteResumeSupported) {
-                const err = Object.assign(new Error("method_not_found"), { stderr: "no handler for method program_resume_records" });
-                throw err;
-              }
-              return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-            }
-          }
-          return { stdout: "{}", stderr: "" };
-        },
-      });
-
-      expect(rex.capabilities("rex:block:b-local").liveSessionRef).toBe(true);
-      expect(rex.capabilities("rex:box/block:b-remote").liveSessionRef).toBe(true);
-
-      await rex.agentList({}, "rex:box/block:b-remote");
-      expect(rex.capabilities("rex:box/block:b-remote").liveSessionRef).toBe(false);
-      expect(rex.capabilities("rex:block:b-local").liveSessionRef).toBe(true);
-
-      // Recovers once the remote server answers `program_resume_records` cleanly.
-      remoteResumeSupported = true;
-      await rex.agentList({}, "rex:box/block:b-remote");
-      expect(rex.capabilities("rex:box/block:b-remote").liveSessionRef).toBe(true);
 
       rex.dispose();
     });
@@ -439,102 +348,6 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
       });
       expect(readId).toHaveBeenCalledTimes(1);
       expect(readId).toHaveBeenCalledWith(process.pid);
-    });
-
-    it("RexClient.inspectProcessIdentity never reads local /proc on remote panes and reports them unsupported, even if a token-like field appears", async () => {
-      const readId = vi.fn(async (pid: number) => `${pid}@local-start`);
-      const collisionPid = process.pid;
-      let includeRemoteToken = false;
-
-      const client = createRexClient({
-        readProcessInstanceId: readId,
-        execRex: async (args) => {
-          const serverIdx = args.indexOf("-S");
-          const host = serverIdx >= 0 ? args[serverIdx + 1] : null;
-          const rest = args.filter((a, i) => a !== "--autostart=false" && a !== "-S" && i !== serverIdx + 1);
-          if (rest[0] === "hosts") {
-            return { stdout: JSON.stringify({ hosts: [{ label: "remote-box" }] }), stderr: "" };
-          }
-          if (rest[0] === "ls") {
-            return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "main" }] }), stderr: "" };
-          }
-          if (rest[0] === "window" && rest[1] === "ls") {
-            const blockId = host ? "block:b-remote" : "block:b-local";
-            return {
-              stdout: JSON.stringify({
-                active_window_id: "window:w-1",
-                windows: [
-                  {
-                    window_id: "window:w-1",
-                    label: "win",
-                    focused_block_id: blockId,
-                    layers: [{ blocks: [{ block_id: blockId, label: "sh", creator_name: "com.superlogical.terminal" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-          if (rest[0] === "block" && rest[1] === "call") {
-            const method = rest[rest.indexOf("-b") + 2];
-            if (method === "process") {
-              return {
-                stdout: JSON.stringify({
-                  child: { pid: collisionPid, name: "bash" },
-                  tty: "/dev/pts/1",
-                  foreground: {
-                    pid: collisionPid,
-                    name: "claude",
-                    argv0: "claude",
-                    cwd: "/work",
-                    ...(host && includeRemoteToken ? { started_at: "boot9:888001" } : {}),
-                  },
-                }),
-                stderr: "",
-              };
-            }
-            if (method === "pwd") return { stdout: JSON.stringify({ pwd: "/work" }), stderr: "" };
-            if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
-            if (method === "program_status") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
-          return { stdout: "{}", stderr: "" };
-        },
-      });
-
-      // 1. Remote pane WITHOUT start/instance token (current Rex 1.0.1 schema) -> supported: false, NEVER reads local /proc
-      const remoteUnsupported = await client.inspectProcessIdentity("rex:remote-box/block:b-remote");
-      expect(remoteUnsupported).toMatchObject({
-        type: "pane_process_identity",
-        supported: false,
-        remote: true,
-        host: "remote-box",
-        pid: collisionPid,
-        instanceId: null,
-        tty: "/dev/pts/1",
-      });
-      expect(remoteUnsupported.reason).toMatch(/start-time|instance identity/i);
-      expect(readId).not.toHaveBeenCalled();
-
-      // 2. A field that merely looks like a start token is NOT parsed: remote identity stays unsupported until
-      //    Rex ships a documented token and the capability is switched on together with its parsing.
-      includeRemoteToken = true;
-      const remoteWithTokenLikeField = await client.inspectProcessIdentity("rex:remote-box/block:b-remote");
-      expect(remoteWithTokenLikeField).toMatchObject({ supported: false, remote: true, host: "remote-box", instanceId: null });
-      expect(client.capabilities("rex:remote-box/block:b-remote").processIdentity.remote).toBe(false);
-      expect(readId).not.toHaveBeenCalled();
-
-      // 3. Local pane -> reads local process identity normally
-      const localId = await client.inspectProcessIdentity("rex:block:b-local");
-      expect(localId).toEqual({
-        type: "pane_process_identity",
-        supported: true,
-        remote: false,
-        host: null,
-        pid: collisionPid,
-        instanceId: `${collisionPid}@local-start`,
-        tty: "/dev/pts/1",
-      });
-      expect(readId).toHaveBeenCalledTimes(1);
     });
 
     it("HerdrCoreClient.inspectProcessIdentity never reads local /proc or resolveTty on remote terminals (ignores terminal emulator identity & created_ms)", async () => {
@@ -672,7 +485,6 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
     it("CompositePaneBackend never collapses a remote pane with a local pane sharing process.pid + same tty, and never reads local /proc for the remote pane", async () => {
       const collisionPid = process.pid;
       const localReadId = vi.fn(async (pid: number) => `${pid}@local-boot`);
-      const remoteReadId = vi.fn(async (pid: number) => `${pid}@must-not-be-called`);
 
       const paneLine = ["%1", "$0", "dev", "@0", "main", "0", "1", "/local", String(collisionPid), "/dev/pts/1", "claude", "claude"].join(TMUX_FIELD_SEP);
       const tmux = createTmuxClient({
@@ -692,63 +504,38 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         readProcessInstanceId: localReadId,
       });
 
-      const rex = createRexClient({
-        readProcessInstanceId: remoteReadId,
-        execRex: async (args) => {
-          const serverIdx = args.indexOf("-S");
-          const host = serverIdx >= 0 ? args[serverIdx + 1] : null;
-          const rest = args.filter((a, i) => a !== "--autostart=false" && a !== "-S" && i !== serverIdx + 1);
-          if (rest[0] === "hosts") return { stdout: JSON.stringify({ hosts: [{ label: "remote-box" }] }), stderr: "" };
-          if (rest[0] === "ls") {
+      // A remote herdr-core terminal with the EXACT same PID (process.pid) and even the same tty string "/dev/pts/1".
+      const remoteProcess = {
+        pane_id: "hc:box/t1",
+        shell_pid: collisionPid,
+        foreground_process_group_id: collisionPid,
+        tty: "/dev/pts/1",
+        foreground_processes: [{ pid: collisionPid, name: "claude" }],
+      };
+      const herdrCore: PaneBackendClient = {
+        request: mockBackendRequest(async (method) => {
+          if (method === "pane.list") {
             return {
-              stdout: JSON.stringify({ sessions: host ? [{ session_id: "session:rs1", label: "r" }] : [] }),
-              stderr: "",
+              type: "pane_list",
+              panes: [{ pane_id: "hc:box/t1", terminal_id: "hc:box/t1", workspace_id: "hc:box/ws:1", tab_id: "hc:box/tab:1:1", focused: false, cwd: "/remote", agent_status: "idle", revision: 1 }],
             };
           }
-          if (rest[0] === "window" && rest[1] === "ls") {
-            return {
-              stdout: JSON.stringify({
-                active_window_id: "window:rw1",
-                windows: [
-                  {
-                    window_id: "window:rw1",
-                    label: "w",
-                    focused_block_id: "block:rb1",
-                    layers: [{ blocks: [{ block_id: "block:rb1", label: "claude", creator_name: "com.superlogical.terminal" }] }],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
+          if (method === "pane.process_info") return { type: "pane_process_info", process_info: remoteProcess };
+          if (method === "pane.process_identity") {
+            return { type: "pane_process_identity", supported: false, remote: true, host: "box", pid: collisionPid, instanceId: null, tty: "/dev/pts/1", reason: "remote" };
           }
-          if (rest[0] === "block" && rest[1] === "call") {
-            const method = rest[rest.indexOf("-b") + 2];
-            // Remote pane has the EXACT same PID (process.pid) and even the same tty string "/dev/pts/1"!
-            if (method === "process") {
-              return {
-                stdout: JSON.stringify({
-                  child: { pid: collisionPid, name: "bash" },
-                  tty: "/dev/pts/1",
-                  foreground: { pid: collisionPid, name: "claude", argv0: "claude", cwd: "/remote" },
-                }),
-                stderr: "",
-              };
-            }
-            if (method === "pwd") return { stdout: JSON.stringify({ pwd: "/remote" }), stderr: "" };
-            if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
-            if (method === "program_status") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
-          return { stdout: "{}", stderr: "" };
-        },
-      });
+          throw new Error(`unhandled ${method}`);
+        }),
+        ping: async () => ({ type: "pong", version: "0.1.23", protocol: 1 }),
+        integrationList: async () => ({ type: "integration_list", integrations: [] }),
+        subscribe: () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      };
 
-      const composite = createCompositeBackend({ mode: "auto", rex, tmux });
+      const composite = createCompositeBackend({ mode: "auto", herdrCore, tmux });
       const listed = (await composite.request("pane.list")) as { panes: Array<{ pane_id: string }> };
 
       // Both panes MUST survive deduplication!
-      expect(listed.panes.map((p) => p.pane_id)).toEqual(["rex:remote-box/block:rb1", "tmux:%1"]);
-      // Remote backend MUST NEVER have called local processInstanceId!
-      expect(remoteReadId).not.toHaveBeenCalled();
+      expect(listed.panes.map((p) => p.pane_id)).toEqual(["hc:box/t1", "tmux:%1"]);
       // Dedup probes are cached: pid + tty + host already separate the panes, so no start time is read at all.
       expect(localReadId).not.toHaveBeenCalled();
     });

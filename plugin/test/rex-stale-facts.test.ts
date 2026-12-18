@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { PluginNotificationSendInput, PluginNotifications } from "@getpaseo/plugin/server";
 import {
   AgentInfoResultSchema,
@@ -14,15 +14,14 @@ import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { harnesses } from "../server/harness/registry.js";
 import { createMuxNotifier } from "../server/notifications.js";
 import { createRexClient } from "../server/rex/client.js";
-import { MAX_REMOTE_STALE_FAILURES } from "../server/rex/transport.js";
+import { MAX_STALE_PROBE_FAILURES } from "../server/rex/block-inspect.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { muxOverviewRpc } from "../shared/rpc.js";
 
-const REMOTE = "dev@remote.example.com";
-const SHELL_PANE = `rex:${REMOTE}/block:b-shell`;
-const AGENT_PANE = `rex:${REMOTE}/block:b-claude`;
+const SHELL_PANE = "rex:block:b-shell";
+const AGENT_PANE = "rex:block:b-claude";
 
-interface RemoteFixtureState {
+interface FixtureState {
   lsError: Error | null;
   windowError: Error | null;
   blockErrors: Partial<Record<string, Partial<Record<string, Error | null>>>>;
@@ -35,17 +34,14 @@ interface RemoteFixtureState {
     titlePayload: Record<string, unknown>;
     resumePayload: Record<string, unknown>;
   }>;
-  /** Optional gate that pauses remote SSH calls while testing stale-while-revalidate. */
-  remoteGate: Promise<void> | null;
-  calls: Array<{ host: string | null; rest: string[] }>;
+  calls: Array<{ rest: string[] }>;
 }
 
-function makeRemoteFixture() {
-  const state: RemoteFixtureState = {
+function makeFixture() {
+  const state: FixtureState = {
     lsError: null,
     windowError: null,
     blockErrors: {},
-    remoteGate: null,
     calls: [],
     blocks: [
       {
@@ -57,7 +53,7 @@ function makeRemoteFixture() {
           tty: "/dev/pts/3",
         },
         programStatusPayload: { records: [] },
-        pwdPayload: { pwd: "file://remote.example.com/srv/app" },
+        pwdPayload: { pwd: "file:///srv/app" },
         titlePayload: { title: "zsh" },
         resumePayload: { records: [] },
       },
@@ -70,7 +66,7 @@ function makeRemoteFixture() {
           tty: "/dev/pts/4",
         },
         programStatusPayload: { records: [{ app: "claude", state: "working", title: "Refactoring" }] },
-        pwdPayload: { pwd: "file://remote.example.com/srv/app" },
+        pwdPayload: { pwd: "file:///srv/app" },
         titlePayload: { title: "Claude" },
         resumePayload: {
           records: [{ program: "claude", argv: ["claude", "--resume", "11111111-2222-3333-4444-555555555555"], chosen: true }],
@@ -80,32 +76,16 @@ function makeRemoteFixture() {
   };
 
   const execRex = async (args: readonly string[]) => {
-    const hostIdx = args.indexOf("-S");
-    const host = hostIdx !== -1 ? (args[hostIdx + 1] ?? null) : null;
-    const rest = args.filter(
-      (arg, i) => arg !== "--autostart=false" && arg !== "-S" && (hostIdx === -1 || i !== hostIdx + 1),
-    );
-    state.calls.push({ host, rest });
+    const rest = args.filter((arg) => arg !== "--autostart=false");
+    state.calls.push({ rest });
 
-    if (!host) {
-      if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "0.9.0" }), stderr: "" };
-      if (rest[0] === "server" && rest[1] === "status") {
-        return { stdout: JSON.stringify({ rex_version: "0.9.0", sessions: 0, blocks: 0 }), stderr: "" };
-      }
-      if (rest[0] === "hosts") {
-        return { stdout: JSON.stringify({ hosts: [{ host: { label: REMOTE } }] }), stderr: "" };
-      }
-      if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
-      return { stdout: "{}", stderr: "" };
+    if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "0.9.0" }), stderr: "" };
+    if (rest[0] === "server" && rest[1] === "status") {
+      return { stdout: JSON.stringify({ rex_version: "0.9.0", sessions: 1, blocks: 2 }), stderr: "" };
     }
-
-    if (state.remoteGate) {
-      await state.remoteGate;
-    }
-
     if (rest[0] === "ls") {
       if (state.lsError) throw state.lsError;
-      return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "remote-ws" }] }), stderr: "" };
+      return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
     }
     if (rest[0] === "window") {
       if (state.windowError) throw state.windowError;
@@ -159,7 +139,14 @@ function makeRemoteFixture() {
   return { state, execRex };
 }
 
-describe("Rex remote stale facts, probe failure resilience, and stale-status safety (#248)", () => {
+/** Local process probes stay deterministic: the fixture's Rex `process` payload is the only source of truth. */
+const LOCAL_PROBES = {
+  readProcArgv: async () => null,
+  readProcTty: async () => null,
+  readProcessInstanceId: async (pid: number) => `${pid}@start`,
+};
+
+describe("Rex stale facts, probe failure resilience, and stale-status safety (#248)", () => {
   let dir: string;
 
   beforeEach(() => {
@@ -168,95 +155,17 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
-    vi.useRealTimers();
   });
 
-  it("serves stale cached pane.process_info and pane.process_identity after TTL expiry without blocking on slow SSH, while refreshing in background", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-12T12:00:00.000Z"));
-    const { state, execRex } = makeRemoteFixture();
-    const client = createRexClient({
-      home: dir,
-      env: {},
-      localCacheTtlMs: 1_500,
-      remoteCacheTtlMs: 15_000,
-      remoteMaxStaleMs: 60_000,
-      hostListCacheTtlMs: 60_000,
-      remoteColdWaitMs: 5_000,
-      execRex,
-    });
-
-    // 1. Cold warm-up populates the cache.
-    const initialPanes = PaneListResultSchema.parse(await client.request("pane.list", {}));
-    expect(initialPanes.panes.map((p) => p.pane_id)).toEqual([SHELL_PANE, AGENT_PANE]);
-    expect(initialPanes.panes[0]?.stale).toBeUndefined();
-
-    // 2. Advance wall clock past TTL (15s) while within max stale age (60s), and stall SSH behind a gate.
-    vi.setSystemTime(new Date("2026-12-12T12:00:20.000Z"));
-    let releaseSsh!: () => void;
-    state.remoteGate = new Promise<void>((resolve) => {
-      releaseSsh = resolve;
-    });
-    // Change remote state so we can observe the background refresh completing later.
-    state.blocks[0]!.processPayload = {
-      child: { pid: 4000, name: "zsh" },
-      foreground: { pid: 4055, name: "vim", argv0: "vim", cwd: "/srv/app" },
-      tty: "/dev/pts/3",
-    };
-    state.calls.length = 0;
-
-    // 3. `cached: true` calls MUST resolve immediately from stale data (well under FACTS_DEADLINE_MS) without
-    //    awaiting the stalled SSH gate, and trigger one background refresh.
-    const timed = <T>(p: Promise<T>): Promise<T> =>
-      Promise.race([
-        p,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("stalled on live SSH after TTL expiry")), 150)),
-      ]);
-    const cachedProc = PaneProcessInfoResultSchema.parse(
-      await timed(client.request("pane.process_info", { pane_id: SHELL_PANE, cached: true })),
-    );
-    expect(cachedProc.process_info.foreground_process_group_id).toBe(4000);
-    expect(cachedProc.process_info.foreground_processes[0]?.name).toBe("zsh");
-
-    const cachedId = PaneProcessIdentityResultSchema.parse(
-      await timed(client.request("pane.process_identity", { pane_id: AGENT_PANE, cached: true })),
-    );
-    expect(cachedId).toMatchObject({ remote: true, host: REMOTE, pid: 5100, tty: "/dev/pts/4" });
-
-    // `pane.list` / `agent.list` also serve stale-while-revalidate and mark rows `stale: true`.
-    const staleAgents = AgentListResultSchema.parse(await timed(client.request("agent.list", {})));
-    expect(staleAgents.agents).toHaveLength(1);
-    expect(staleAgents.agents[0]?.stale).toBe(true);
-
-    // Only one remote background fetch started (`ls` coalesced); zero extra per-pane `block call process` calls ran yet.
-    expect(state.calls.filter((c) => c.host === REMOTE && c.rest[0] === "ls")).toHaveLength(1);
-    expect(state.calls.filter((c) => c.host === REMOTE && c.rest[0] === "block")).toHaveLength(0);
-
-    // 4. Release the SSH gate and let the background refresh settle; next cached read reflects the fresh process (`vim`).
-    state.remoteGate = null;
-    releaseSsh();
-    await vi.waitFor(async () => {
-      const refreshed = PaneProcessInfoResultSchema.parse(
-        await client.request("pane.process_info", { pane_id: SHELL_PANE, cached: true }),
-      );
-      expect(refreshed.process_info.foreground_process_group_id).toBe(4055);
-      expect(refreshed.process_info.foreground_processes[0]?.name).toBe("vim");
-    });
-    const freshAgents = AgentListResultSchema.parse(await client.request("agent.list", {}));
-    expect(freshAgents.agents[0]?.stale).toBeUndefined();
-  });
-
-  it("preserves known agent identity, proc, progStatus, and sessionRef across single SSH block-call failures without erasing them", async () => {
+  it("preserves known agent identity, proc, progStatus, and sessionRef across a single block-call failure without erasing them", async () => {
     let clock = 100_000;
-    const { state, execRex } = makeRemoteFixture();
+    const { state, execRex } = makeFixture();
     const client = createRexClient({
       home: dir,
       env: {},
+      ...LOCAL_PROBES,
       now: () => clock,
       localCacheTtlMs: 0,
-      remoteCacheTtlMs: 0,
-      remoteMaxStaleMs: 60_000,
-      hostListCacheTtlMs: 0,
       execRex,
     });
 
@@ -271,11 +180,11 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
     });
     expect(initial.agents[0]?.stale).toBeUndefined();
 
-    // Single SSH failure on `process` AND `program_status` for the agent block, and `process` for the shell block.
+    // Single failure on `process` AND `program_status` for the agent block, and `process` for the shell block.
     clock += 5_000;
-    const sshErr = Object.assign(new Error("ssh: connection reset by peer"), { code: 255 });
-    state.blockErrors["block:b-claude"] = { process: sshErr, program_status: sshErr };
-    state.blockErrors["block:b-shell"] = { process: sshErr };
+    const probeErr = Object.assign(new Error("rex: connection reset by peer"), { code: 1 });
+    state.blockErrors["block:b-claude"] = { process: probeErr, program_status: probeErr };
+    state.blockErrors["block:b-shell"] = { process: probeErr };
 
     const afterSingleFail = AgentListResultSchema.parse(await client.request("agent.list", {}));
     expect(afterSingleFail.agents).toHaveLength(1);
@@ -289,7 +198,7 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
 
     // Partial failure: `process` succeeds (still claude), only `program_status` fails -> preserves `progStatus` with `stale: true`.
     clock += 5_000;
-    state.blockErrors["block:b-claude"] = { process: null, program_status: sshErr };
+    state.blockErrors["block:b-claude"] = { process: null, program_status: probeErr };
     const afterStatusFail = AgentListResultSchema.parse(await client.request("agent.list", {}));
     expect(afterStatusFail.agents).toHaveLength(1);
     expect(afterStatusFail.agents[0]).toMatchObject({
@@ -299,7 +208,7 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
       stale: true,
     });
 
-    // Recovery: SSH succeeds again -> fresh data, `stale` cleared.
+    // Recovery: probes succeed again -> fresh data, `stale` cleared.
     clock += 5_000;
     state.blockErrors = {};
     state.blocks[1]!.programStatusPayload = { records: [{ app: "claude", state: "done", title: "Done" }] };
@@ -313,77 +222,47 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
     expect(recovered.agents[0]?.stale).toBeUndefined();
   });
 
-  it("degrades after MAX_REMOTE_STALE_FAILURES consecutive block-probe failures and enforces remoteMaxStaleMs upper age bound", async () => {
+  it("degrades after MAX_STALE_PROBE_FAILURES consecutive block-probe failures", async () => {
     let clock = 100_000;
-    const { state, execRex } = makeRemoteFixture();
+    const { state, execRex } = makeFixture();
     const client = createRexClient({
       home: dir,
       env: {},
+      ...LOCAL_PROBES,
       now: () => clock,
       localCacheTtlMs: 0,
-      remoteCacheTtlMs: 0,
-      remoteMaxStaleMs: 60_000,
-      hostListCacheTtlMs: 0,
       execRex,
     });
 
     // Warm up cleanly.
     expect(AgentListResultSchema.parse(await client.request("agent.list", {})).agents).toHaveLength(1);
 
-    // Consecutive block-level SSH failures: failures 1..MAX-1 preserve, failure #MAX degrades.
-    const sshErr = Object.assign(new Error("ssh: broken pipe"), { code: 255 });
-    state.blockErrors["block:b-claude"] = { process: sshErr, program_status: sshErr };
+    // Consecutive block-level failures: failures 1..MAX-1 preserve, failure #MAX degrades.
+    const probeErr = Object.assign(new Error("rex: broken pipe"), { code: 1 });
+    state.blockErrors["block:b-claude"] = { process: probeErr, program_status: probeErr };
 
-    for (let attempt = 1; attempt < MAX_REMOTE_STALE_FAILURES; attempt++) {
+    for (let attempt = 1; attempt < MAX_STALE_PROBE_FAILURES; attempt++) {
       clock += 5_000;
       const res = AgentListResultSchema.parse(await client.request("agent.list", {}));
       expect(res.agents).toHaveLength(1);
       expect(res.agents[0]).toMatchObject({ pane_id: AGENT_PANE, agent: "claude", stale: true });
     }
 
-    // Failure #3 (= MAX_REMOTE_STALE_FAILURES): degrades cleanly (no stale claude left).
+    // Failure #3 (= MAX_STALE_PROBE_FAILURES): degrades cleanly (no stale claude left).
     clock += 5_000;
     const degraded = AgentListResultSchema.parse(await client.request("agent.list", {}));
     expect(degraded.agents).toEqual([]);
-
-    // Now verify `remoteMaxStaleMs` upper age bound on TTL-cached remote snapshots & `cached: true` reads.
-    let ttlClock = 200_000;
-    const ttlFixture = makeRemoteFixture();
-    const ttlClient = createRexClient({
-      home: dir,
-      env: {},
-      now: () => ttlClock,
-      localCacheTtlMs: 1_500,
-      remoteCacheTtlMs: 10_000,
-      remoteMaxStaleMs: 30_000,
-      hostListCacheTtlMs: 60_000,
-      remoteColdWaitMs: 20,
-      execRex: ttlFixture.execRex,
-    });
-
-    await ttlClient.request("pane.list", {});
-    // Advance past `remoteMaxStaleMs` (30s) even with ZERO prior failures, and fail SSH.
-    ttlClock += 35_000;
-    ttlFixture.state.lsError = Object.assign(new Error("ssh timeout"), { code: 255 });
-
-    // `cached: true` must NOT return stale data past `remoteMaxStaleMs`, and `pane.list` must degrade to empty.
-    const pastMaxAgePanes = PaneListResultSchema.parse(await ttlClient.request("pane.list", {}));
-    expect(pastMaxAgePanes.panes).toEqual([]);
-    await expect(ttlClient.request("pane.process_info", { pane_id: SHELL_PANE, cached: true })).rejects.toThrow();
-    await expect(ttlClient.request("pane.process_identity", { pane_id: AGENT_PANE, cached: true })).rejects.toThrow();
   });
 
   it("updates/clears state immediately on genuine process exit or block disappearance (never confuses empty/exit with failure)", async () => {
     let clock = 100_000;
-    const { state, execRex } = makeRemoteFixture();
+    const { state, execRex } = makeFixture();
     const client = createRexClient({
       home: dir,
       env: {},
+      ...LOCAL_PROBES,
       now: () => clock,
       localCacheTtlMs: 0,
-      remoteCacheTtlMs: 0,
-      remoteMaxStaleMs: 60_000,
-      hostListCacheTtlMs: 0,
       execRex,
     });
 
@@ -414,7 +293,7 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
 
     clock += 2_000;
     state.blocks[1]!.processPayload = { last_exit: 0, child: null, foreground: null };
-    state.blockErrors["block:b-claude"] = { program_status: Object.assign(new Error("ssh glitch"), { code: 255 }) };
+    state.blockErrors["block:b-claude"] = { program_status: Object.assign(new Error("rex glitch"), { code: 1 }) };
     expect(AgentListResultSchema.parse(await client.request("agent.list", {})).agents).toEqual([]);
 
     // 2. Confirmed block disappearance (block closed in `window ls` OR `block call` returns exit code 3 not found).
@@ -436,16 +315,13 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
 
   it("never serves stale data on live (cached: false / omitted) validation, identity, launch, or write paths, and fails on probe errors", async () => {
     const clock = 100_000;
-    const { state, execRex } = makeRemoteFixture();
+    const { state, execRex } = makeFixture();
     const client = createRexClient({
       home: dir,
       env: {},
+      ...LOCAL_PROBES,
       now: () => clock,
       localCacheTtlMs: 60_000,
-      remoteCacheTtlMs: 60_000,
-      remoteMaxStaleMs: 120_000,
-      hostListCacheTtlMs: 60_000,
-      remoteColdWaitMs: 5_000,
       execRex,
     });
 
@@ -475,11 +351,11 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
     expect(liveAgent.agent.agent_status).toBe("idle");
     expect(liveAgent.agent.stale).toBeUndefined();
 
-    // Now break ONLY `block call process` / `program_status` over SSH (`ls` and `window ls` still succeed!).
+    // Now break ONLY `block call process` / `program_status` (`ls` and `window ls` still succeed!).
     // All live paths MUST throw instead of returning stale cached data or empty process info.
-    const sshErr = Object.assign(new Error("ssh: connect failed"), { code: 255 });
-    state.blockErrors["block:b-claude"] = { process: sshErr, program_status: sshErr };
-    state.blockErrors["block:b-shell"] = { process: sshErr };
+    const probeErr = Object.assign(new Error("rex: connect failed"), { code: 1 });
+    state.blockErrors["block:b-claude"] = { process: probeErr, program_status: probeErr };
+    state.blockErrors["block:b-shell"] = { process: probeErr };
 
     await expect(client.request("pane.process_info", { pane_id: AGENT_PANE })).rejects.toThrow(/connect failed/);
     await expect(client.request("pane.process_info", { pane_id: AGENT_PANE, cached: false })).rejects.toThrow(/connect failed/);
@@ -501,13 +377,12 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
     const promptClient = createRexClient({
       home: dir,
       env: {},
+      ...LOCAL_PROBES,
       now: () => clock,
       localCacheTtlMs: 60_000,
-      remoteCacheTtlMs: 60_000,
-      hostListCacheTtlMs: 60_000,
       execRex: async (args) => {
         if (args.includes("program_status") && ++progStatusCalls >= 2) {
-          throw sshErr;
+          throw probeErr;
         }
         return execRex(args);
       },
@@ -597,16 +472,13 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
 
     // Part B: End-to-end `mux.overview` with real `RexClient` + `FinishedUnseenStore` + `PluginNotifications`.
     let clock = 500_000;
-    const { state, execRex } = makeRemoteFixture();
+    const { state, execRex } = makeFixture();
     const rexClient = createRexClient({
       home: dir,
       env: {},
+      ...LOCAL_PROBES,
       now: () => clock,
       localCacheTtlMs: 1_500,
-      remoteCacheTtlMs: 15_000,
-      remoteMaxStaleMs: 60_000,
-      hostListCacheTtlMs: 60_000,
-      remoteColdWaitMs: 5_000,
       execRex,
     });
     const overviewSent: PluginNotificationSendInput[] = [];
@@ -648,7 +520,7 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
       };
 
     try {
-      // 1. Initial fresh overview at t=500_000: remote claude is `working`, remote shell is `zsh` (`isShell: true`).
+      // 1. Initial fresh overview at t=500_000: claude is `working`, shell is `zsh` (`isShell: true`).
       const ov1 = await callOverview();
       const rows1 = ov1.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
       const shellRow1 = rows1.find((r) => r.terminalId === SHELL_PANE);
@@ -661,53 +533,42 @@ describe("Rex remote stale facts, probe failure resilience, and stale-status saf
       overviewUnseen.clearTerminal(AGENT_PANE);
       expect(overviewUnseen.isUnseen(AGENT_PANE, { kind: "id", value: "11111111-2222-3333-4444-555555555555" }, "claude")).toBe(false);
 
-      // 3. TTL expires (clock += 20s) while SSH is stalled: overview serves stale snapshot (`working` for claude, `zsh` for shell).
+      // 3. TTL expires (clock += 20s) and the claude block's `program_status` probe fails: overview serves the
+      //    preserved (stale) `working` state for claude and keeps the shell row as `zsh`.
       //    - Shell row MUST NOT flicker to `program: null` ("Terminal")!
-      //    - Stale `working` snapshot MUST NOT roll `overviewUnseen` baseline back from `done` to `working`!
+      //    - Stale `working` MUST NOT roll `overviewUnseen` baseline back from `done` to `working`!
       clock += 20_000;
-      let releaseRefresh!: () => void;
-      state.remoteGate = new Promise<void>((resolve) => {
-        releaseRefresh = resolve;
-      });
-      state.blocks[1]!.programStatusPayload = { records: [{ app: "claude", state: "done", title: "Finished" }] };
-
+      state.blockErrors["block:b-claude"] = { program_status: Object.assign(new Error("rex glitch"), { code: 1 }) };
       const ov2 = await callOverview();
       const rows2 = ov2.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
       expect(rows2.find((r) => r.terminalId === SHELL_PANE)).toMatchObject({ plain: true, program: "zsh", isShell: true });
       expect(rows2.find((r) => r.terminalId === AGENT_PANE)).toMatchObject({ plain: false, status: "working", finishedUnseen: false });
       expect(overviewSent).toHaveLength(0);
 
-      // 4. Background refresh finishes with `done` (the turn already marked completed & seen in step 2).
+      // 4. The probe recovers with `done` (the turn already marked completed & seen in step 2).
       //    Because step 3's stale `working` did NOT roll back the baseline, step 4 MUST NOT raise a false unseen dot or notification!
-      state.remoteGate = null;
-      releaseRefresh();
-      await vi.waitFor(async () => {
-        const ov3 = await callOverview();
-        const claudeRow3 = ov3.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((r) => r.terminalId === AGENT_PANE);
-        expect(claudeRow3?.status).toBe("done");
-        expect(claudeRow3?.finishedUnseen).toBe(false);
-      });
+      clock += 20_000;
+      state.blockErrors = {};
+      state.blocks[1]!.programStatusPayload = { records: [{ app: "claude", state: "done", title: "Finished" }] };
+      const ov3 = await callOverview();
+      const claudeRow3 = ov3.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((r) => r.terminalId === AGENT_PANE);
+      expect(claudeRow3?.status).toBe("done");
+      expect(claudeRow3?.finishedUnseen).toBe(false);
       expect(overviewSent).toHaveLength(0);
 
       // 5. Now start a genuine new turn (`working` -> `done`) on fresh reads -> MUST mark finished-unseen and notify!
       clock += 20_000;
       state.blocks[1]!.programStatusPayload = { records: [{ app: "claude", state: "working", title: "Turn 2" }] };
-      await callOverview(); // triggers bg refresh to working
-      await vi.waitFor(async () => {
-        const ovW = await callOverview();
-        const row = ovW.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((r) => r.terminalId === AGENT_PANE);
-        expect(row?.status).toBe("working");
-      });
+      const ovW = await callOverview();
+      const rowW = ovW.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((r) => r.terminalId === AGENT_PANE);
+      expect(rowW?.status).toBe("working");
 
       clock += 20_000;
       state.blocks[1]!.programStatusPayload = { records: [{ app: "claude", state: "done", title: "Turn 2 done" }] };
-      await callOverview(); // triggers bg refresh to done
-      await vi.waitFor(async () => {
-        const ovD = await callOverview();
-        const row = ovD.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((r) => r.terminalId === AGENT_PANE);
-        expect(row?.status).toBe("done");
-        expect(row?.finishedUnseen).toBe(true);
-      });
+      const ovD = await callOverview();
+      const rowD = ovD.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((r) => r.terminalId === AGENT_PANE);
+      expect(rowD?.status).toBe("done");
+      expect(rowD?.finishedUnseen).toBe(true);
       expect(overviewSent).toHaveLength(1);
       expect(overviewSent[0]?.title).toContain("finished");
     } finally {

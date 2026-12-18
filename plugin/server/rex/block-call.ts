@@ -32,14 +32,13 @@ export function isRexBlockNotFoundError(error: unknown): boolean {
 
 export async function blockCallJsonResult(
   transport: RexTransport,
-  host: string | null,
   sessionId: string,
   blockId: string,
   method: string,
   options: RequestOptions,
 ): Promise<BlockCallResult<unknown>> {
   try {
-    const { stdout } = await transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, method], {
+    const { stdout } = await transport.run(["block", "call", "-s", sessionId, "-b", blockId, method], {
       signal: options.signal,
     });
     return { status: "ok", value: parseJsonSafe(stdout) };
@@ -53,25 +52,23 @@ export async function blockCallJsonResult(
 
 export async function blockCallJson(
   transport: RexTransport,
-  host: string | null,
   sessionId: string,
   blockId: string,
   method: string,
   options: RequestOptions,
 ): Promise<unknown> {
-  const res = await blockCallJsonResult(transport, host, sessionId, blockId, method, options);
+  const res = await blockCallJsonResult(transport, sessionId, blockId, method, options);
   return res.status === "ok" ? res.value : null;
 }
 
 export async function blockCallPwdResult(
   transport: RexTransport,
-  host: string | null,
   sessionId: string,
   blockId: string,
   options: RequestOptions,
 ): Promise<BlockCallResult<string | null>> {
   try {
-    const { stdout } = await transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "pwd"], {
+    const { stdout } = await transport.run(["block", "call", "-s", sessionId, "-b", blockId, "pwd"], {
       signal: options.signal,
     });
     const trimmed = stdout.trim();
@@ -91,13 +88,12 @@ export async function blockCallPwdResult(
 
 export async function blockCallTitleResult(
   transport: RexTransport,
-  host: string | null,
   sessionId: string,
   blockId: string,
   options: RequestOptions,
 ): Promise<BlockCallResult<string | null>> {
   try {
-    const { stdout } = await transport.runServerFor(host, ["block", "call", "-s", sessionId, "-b", blockId, "title"], {
+    const { stdout } = await transport.run(["block", "call", "-s", sessionId, "-b", blockId, "title"], {
       signal: options.signal,
     });
     const trimmed = stdout.trim();

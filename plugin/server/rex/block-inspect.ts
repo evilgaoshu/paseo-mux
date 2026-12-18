@@ -7,7 +7,7 @@ import {
   type HookEventDirListing,
   type HookStatusReadResult,
 } from "../backend/hook-status.js";
-import type { AgentInfo, AgentSessionInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import type { RequestOptions } from "../backend/types.js";
 import { isPlainShellForeground } from "../shell.js";
@@ -29,7 +29,6 @@ import {
   parseProgramStatusPayload,
 } from "./parse-inspect.js";
 import type { RexBlockInspectOptions } from "./snapshot.js";
-import { MAX_REMOTE_STALE_FAILURES } from "./transport.js";
 
 export interface InspectedRexBlock {
   pane: PaneInfo;
@@ -65,13 +64,13 @@ export async function resolveRexLocalHookStatus(
   dirListing?: HookEventDirListing,
 ): Promise<HookStatusReadResult | undefined> {
   if (!config.preferHookStatus()) return undefined;
-  if (state.block.host !== null || state.agentKind === null || state.stale) {
+  if (state.agentKind === null || state.stale) {
     return undefined;
   }
   if (state.proc.foreground_unknown) {
     return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "foregroundUnknown" };
   }
-  const paneId = toRexPaneId(state.block.id, state.block.host);
+  const paneId = toRexPaneId(state.block.id);
   const expectedSessionId = state.agentSession?.kind === "id" ? state.agentSession.value : null;
   return readLocalPaneHookStatusDetailed({
     paneId,
@@ -96,9 +95,9 @@ export function buildInspectedBlock(
 ): InspectedRexBlock {
   const { config, blocks } = deps;
   const { block, pwd, titleRaw, progStatus, proc, agentKind, agentSession } = state;
-  const paneId = toRexPaneId(block.id, block.host);
-  const workspaceId = toRexWorkspaceId(block.sessionId, block.host);
-  const tabId = toRexTabId(block.windowId, block.host);
+  const paneId = toRexPaneId(block.id);
+  const workspaceId = toRexWorkspaceId(block.sessionId);
+  const tabId = toRexTabId(block.windowId);
   const classified =
     agentKind !== null ? classifyRexProgramStatus(progStatus) : { status: "unknown" as const, rule: "no_agent" };
   const fallbackStatus: AgentStatus = classified.status;
@@ -111,14 +110,7 @@ export function buildInspectedBlock(
       agent: agentKind,
       fallbackSource: "osc" as const,
     };
-    if (block.host !== null) {
-      config.hookResolution.recordFallback("remotePane");
-      observeHookStatusDecision(
-        hookDecisionCtx,
-        { status: fallbackStatus, source: "fallback", fallbackReason: "remotePane" },
-        fallbackStatus,
-      );
-    } else if (state.stale) {
+    if (state.stale) {
       config.hookResolution.recordFallback("stalePane");
       observeHookStatusDecision(
         hookDecisionCtx,
@@ -255,22 +247,14 @@ export function buildInspectedBlock(
   return { pane, agent, proc, state };
 }
 
-export function stalePreservationCheck(
-  config: Pick<RexCoreConfig, "now" | "remoteMaxStaleMs">,
-  prevState: RexBlockInspectState | undefined,
-  hostFailures = 0,
-): { canPreserve: boolean; withinAge: boolean; nextFailures: number; origin: number } {
-  const prevFailures = Math.max(prevState?.consecutiveFailures ?? 0, hostFailures);
-  const nextFailures = prevFailures + 1;
-  const nowMs = config.now();
-  const origin = prevState?.lastFreshAt ?? 0;
-  const maxAge = config.remoteMaxStaleMs;
-  const age = origin > 0 ? nowMs - origin : Number.POSITIVE_INFINITY;
-  const withinAge = Boolean(prevState) && maxAge > 0 && age >= 0 && age < maxAge;
-  const canPreserve = withinAge && nextFailures < MAX_REMOTE_STALE_FAILURES;
-  return { canPreserve, withinAge, nextFailures, origin };
-}
+/** Consecutive probe failures for which a block's previous state is still reused (marked stale). */
+export const MAX_STALE_PROBE_FAILURES = 3;
 
+/**
+ * Inspect one block. A live inspection (validation and write checks) throws on a failed probe; an overview
+ * inspection reuses the block's previous state, marked stale, for up to {@link MAX_STALE_PROBE_FAILURES} failures,
+ * because a failed read never proves that an agent is gone.
+ */
 export async function inspectRexBlock(
   deps: RexBlockInspectDeps,
   block: RawRexBlock,
@@ -278,209 +262,70 @@ export async function inspectRexBlock(
   inspectOptions: RexBlockInspectOptions = {},
 ): Promise<InspectedRexBlock | null> {
   const { config, transport, blocks } = deps;
-  const paneId = toRexPaneId(block.id, block.host);
+  const paneId = toRexPaneId(block.id);
   const startWriteEpoch = blocks.blockStates.writeEpochOf(paneId);
 
   const [procRes, pwdRes, titleRes, progStatusRes] = await Promise.all([
-    blockCallJsonResult(transport, block.host, block.sessionId, block.id, "process", options),
-    blockCallPwdResult(transport, block.host, block.sessionId, block.id, options),
-    blockCallTitleResult(transport, block.host, block.sessionId, block.id, options),
-    blockCallJsonResult(transport, block.host, block.sessionId, block.id, "program_status", options),
+    blockCallJsonResult(transport, block.sessionId, block.id, "process", options),
+    blockCallPwdResult(transport, block.sessionId, block.id, options),
+    blockCallTitleResult(transport, block.sessionId, block.id, options),
+    blockCallJsonResult(transport, block.sessionId, block.id, "program_status", options),
   ]);
-
-  if (
-    procRes.status === "not_found" ||
-    pwdRes.status === "not_found" ||
-    titleRes.status === "not_found" ||
-    progStatusRes.status === "not_found"
-  ) {
-    return null;
-  }
-
-  const nowMs = config.now();
-
+  if ([procRes, pwdRes, titleRes, progStatusRes].some((res) => res.status === "not_found")) return null;
   if (inspectOptions.live) {
     if (procRes.status === "failed") throw procRes.error;
     if (progStatusRes.status === "failed") throw progStatusRes.error;
-    const procRaw = procRes.status === "ok" ? procRes.value : null;
-    const pwd = pwdRes.status === "ok" ? pwdRes.value : null;
-    const titleRaw = titleRes.status === "ok" ? titleRes.value : null;
-    const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
-
-    const proc = parseProcessPayload(paneId, procRaw, pwd);
-    if (!block.host) {
-      await enrichLocalProcess(config, proc, procRaw);
-    }
-    const progStatus = parseProgramStatusPayload([...extractProgramStatusRecordsMap(progStatusRaw).values()]);
-    const probes = config.getProbes();
-    const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-
-    let agentSession: AgentSessionInfo | null = null;
-    if (agentKind) {
-      agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options);
-    }
-
-    const nextState: RexBlockInspectState = {
-      block,
-      pwd,
-      titleRaw,
-      progStatus,
-      proc,
-      agentKind,
-      agentSession,
-      stale: false,
-      lastFreshAt: nowMs,
-      consecutiveFailures: 0,
-    };
-    const hookResult = config.preferHookStatus()
-      ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing)
-      : undefined;
-    return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult);
   }
 
-  const prevState = inspectOptions.prevState;
-  const { canPreserve, withinAge, nextFailures, origin } = stalePreservationCheck(
-    config,
-    prevState,
-    inspectOptions.hostFailures ?? 0,
-  );
-
-  const pwd =
-    pwdRes.status === "ok"
-      ? pwdRes.value
-      : pwdRes.status === "failed" && withinAge && prevState
-        ? prevState.pwd
-        : null;
+  const prevState = inspectOptions.live ? undefined : inspectOptions.prevState;
+  const nextFailures = (prevState?.consecutiveFailures ?? 0) + 1;
+  const canPreserve = prevState !== undefined && nextFailures < MAX_STALE_PROBE_FAILURES;
+  const pwd = pwdRes.status === "ok" ? pwdRes.value : pwdRes.status === "failed" && canPreserve ? prevState.pwd : null;
   const titleRaw =
-    titleRes.status === "ok"
-      ? titleRes.value
-      : titleRes.status === "failed" && withinAge && prevState
-        ? prevState.titleRaw
-        : null;
+    titleRes.status === "ok" ? titleRes.value : titleRes.status === "failed" && canPreserve ? prevState.titleRaw : null;
 
   if (procRes.status === "failed") {
-    if (canPreserve && prevState) {
+    if (canPreserve) {
       return buildInspectedBlock(
         deps,
-        {
-          ...prevState,
-          block,
-          pwd,
-          titleRaw,
-          stale: true,
-          lastFreshAt: origin,
-          consecutiveFailures: nextFailures,
-        },
+        { ...prevState, block, pwd, titleRaw, stale: true, consecutiveFailures: nextFailures },
         startWriteEpoch,
       );
     }
     const proc = parseProcessPayload(paneId, null, pwd);
-    return buildInspectedBlock(
-      deps,
-      {
-        block,
-        pwd,
-        titleRaw,
-        progStatus: null,
-        proc,
-        agentKind: null,
-        agentSession: null,
-        stale: false,
-        lastFreshAt: 0,
-        consecutiveFailures: nextFailures,
-      },
-      startWriteEpoch,
-    );
+    const state = { block, pwd, titleRaw, progStatus: null, proc, agentKind: null, agentSession: null };
+    return buildInspectedBlock(deps, { ...state, stale: false, consecutiveFailures: nextFailures }, startWriteEpoch);
   }
 
   const procRaw = procRes.status === "ok" ? procRes.value : null;
   const proc = parseProcessPayload(paneId, procRaw, pwd);
-  if (!block.host) {
-    await enrichLocalProcess(config, proc, procRaw);
-  }
+  await enrichLocalProcess(config, proc, procRaw);
   const probes = config.getProbes();
 
+  let progStatus: RexBlockInspectState["progStatus"] = null;
+  let stale = false;
+  let failures = 0;
   if (progStatusRes.status === "failed") {
     const confirmedChildExited =
-      procRes.status === "ok" &&
-      proc.foreground_processes.length === 0 &&
-      asRecord(procRaw)?.last_exit != null;
-    if (isPlainShellForeground(proc) || confirmedChildExited) {
-      return buildInspectedBlock(
-        deps,
-        {
-          block,
-          pwd,
-          titleRaw,
-          progStatus: null,
-          proc,
-          agentKind: null,
-          agentSession: null,
-          stale: false,
-          lastFreshAt: nowMs,
-          consecutiveFailures: 0,
-        },
-        startWriteEpoch,
-      );
-    }
-    const detectedFromProc = probes.detectFromProcess(proc);
-    const kindConflict = Boolean(detectedFromProc && prevState?.agentKind && detectedFromProc !== prevState.agentKind);
-    if (canPreserve && prevState && !kindConflict) {
-      const progStatus = prevState.progStatus;
-      const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-      let agentSession: AgentSessionInfo | null = null;
-      if (agentKind) {
-        agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, prevState);
+      procRes.status === "ok" && proc.foreground_processes.length === 0 && asRecord(procRaw)?.last_exit != null;
+    if (!isPlainShellForeground(proc) && !confirmedChildExited) {
+      const detectedFromProc = probes.detectFromProcess(proc);
+      const kindConflict = Boolean(detectedFromProc && prevState?.agentKind && detectedFromProc !== prevState.agentKind);
+      if (canPreserve && !kindConflict) {
+        progStatus = prevState.progStatus;
+        stale = true;
       }
-      return buildInspectedBlock(
-        deps,
-        {
-          block,
-          pwd,
-          titleRaw,
-          progStatus,
-          proc,
-          agentKind,
-          agentSession,
-          stale: true,
-          lastFreshAt: origin,
-          consecutiveFailures: nextFailures,
-        },
-        startWriteEpoch,
-      );
+      failures = kindConflict ? 0 : nextFailures;
     }
-    const agentKind = detectRexAgentKind(proc, null, probes);
-    let agentSession: AgentSessionInfo | null = null;
-    if (agentKind) {
-      agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, withinAge ? prevState : undefined);
-    }
-    const nextState: RexBlockInspectState = {
-      block,
-      pwd,
-      titleRaw,
-      progStatus: null,
-      proc,
-      agentKind,
-      agentSession,
-      stale: false,
-      lastFreshAt: kindConflict ? nowMs : 0,
-      consecutiveFailures: kindConflict ? 0 : nextFailures,
-    };
-    const hookResult = config.preferHookStatus()
-      ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing)
-      : undefined;
-    return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult);
+  } else {
+    const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
+    progStatus = parseProgramStatusPayload([...extractProgramStatusRecordsMap(progStatusRaw).values()]);
   }
 
-  const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
-  const progStatus = parseProgramStatusPayload([...extractProgramStatusRecordsMap(progStatusRaw).values()]);
   const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-
-  let agentSession: AgentSessionInfo | null = null;
-  if (agentKind) {
-    agentSession = await resolveBlockSessionRef(deps, block, agentKind, proc, options, withinAge ? prevState : undefined);
-  }
-
+  const agentSession = agentKind
+    ? await resolveBlockSessionRef(deps, block, agentKind, proc, options, canPreserve ? prevState : undefined)
+    : null;
   const nextState: RexBlockInspectState = {
     block,
     pwd,
@@ -489,9 +334,8 @@ export async function inspectRexBlock(
     proc,
     agentKind,
     agentSession,
-    stale: false,
-    lastFreshAt: nowMs,
-    consecutiveFailures: 0,
+    stale,
+    consecutiveFailures: failures,
   };
   const hookResult = config.preferHookStatus()
     ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing)

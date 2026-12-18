@@ -10,8 +10,6 @@ import { buildDiagnostics } from "../server/diagnostics.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { resetLogRateLimitsForTests } from "../server/log.js";
 import { observability } from "../server/observability.js";
-import { createRexClient } from "../server/rex/client.js";
-import { MAX_REMOTE_STALE_FAILURES } from "../server/rex/transport.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { harnesses } from "../server/harness/registry.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
@@ -270,7 +268,6 @@ describe("Observability Area 3: cross-backend dedup, partial list failures, and 
       keptProbeError: 0,
       keptIdentityMismatch: 0,
       partialListFailures: 0,
-      rexRemoteEvictions: 0,
     });
     expect(
       logs.stdout.some(
@@ -419,7 +416,6 @@ describe("Observability Area 3: cross-backend dedup, partial list failures, and 
       keptProbeError: 1,
       keptIdentityMismatch: 1,
       partialListFailures: 0,
-      rexRemoteEvictions: 0,
     });
 
     expect(
@@ -577,149 +573,6 @@ describe("Observability Area 3: cross-backend dedup, partial list failures, and 
     expect(auditPluginLogs(logs.toPluginLogEntries())).toEqual([]);
   });
 
-  it("records rexRemoteEvictions and logs rex_remote_fetch_failed / rex_remote_evicted after MAX_REMOTE_STALE_FAILURES", async () => {
-    const logs = captureConsoleLogs();
-    const dir = await mkdtemp(join(tmpdir(), "rex-obs-evict-"));
-    cleanups.push(() => rm(dir, { recursive: true, force: true }));
-
-    let clock = 100_000;
-    const remoteHost = "dev@remote.example.com";
-    let remoteLsErr: Error | null = null;
-    let hostsListErr: Error | null = null;
-
-    const client = createRexClient({
-      home: dir,
-      env: {},
-      now: () => clock,
-      localCacheTtlMs: 1_500,
-      remoteCacheTtlMs: 5_000,
-      remoteMaxStaleMs: 60_000,
-      hostListCacheTtlMs: 60_000,
-      remoteColdWaitMs: 50,
-      execRex: async (args) => {
-        const hostIdx = args.indexOf("-S");
-        const host = hostIdx !== -1 ? (args[hostIdx + 1] ?? null) : null;
-        const rest = args.filter(
-          (arg, i) => arg !== "--autostart=false" && arg !== "-S" && (hostIdx === -1 || i !== hostIdx + 1),
-        );
-        if (!host) {
-          if (rest[0] === "hosts") {
-            if (hostsListErr) throw hostsListErr;
-            return { stdout: JSON.stringify({ hosts: [{ host: { label: remoteHost } }] }), stderr: "" };
-          }
-          if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [] }), stderr: "" };
-          return { stdout: "{}", stderr: "" };
-        }
-        if (rest[0] === "ls") {
-          if (remoteLsErr) throw remoteLsErr;
-          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "ws" }] }), stderr: "" };
-        }
-        if (rest[0] === "window") {
-          return {
-            stdout: JSON.stringify({
-              windows: [
-                {
-                  window_id: "window:w-1",
-                  label: "Main",
-                  focused_block_id: "block:b-1",
-                  layers: [{ blocks: [{ block_id: "block:b-1", label: "claude", creator_name: "com.superlogical.terminal" }] }],
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (rest[0] === "block" && rest[1] === "call") {
-          const method = rest[rest.indexOf("-b") + 2];
-          if (method === "process") {
-            return {
-              stdout: JSON.stringify({
-                child: { pid: 5000, name: "zsh" },
-                foreground: { pid: 5100, name: "claude", argv0: "claude", argv: ["claude"], cwd: "/srv/app" },
-                tty: "/dev/pts/4",
-              }),
-              stderr: "",
-            };
-          }
-          if (method === "program_status") {
-            return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle", title: CANARIES[1] }] }), stderr: "" };
-          }
-          if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://remote.example.com/srv/app" }), stderr: "" };
-          if (method === "title") return { stdout: JSON.stringify({ title: CANARIES[1] }), stderr: "" };
-          return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-        }
-        return { stdout: "{}", stderr: "" };
-      },
-    });
-    cleanups.push(() => client.dispose());
-
-    // 1. Warm the remote host cache.
-    const warm = (await client.request("pane.list", {})) as { panes: PaneInfo[] };
-    expect(warm.panes).toHaveLength(1);
-    expect(observability.snapshot()?.dedup).toBeUndefined();
-
-    // 2. Fail SSH 3 consecutive times past TTL (using startRemoteHostFetch via stale-while-revalidate).
-    remoteLsErr = new BackendError("rex_ssh_failed", `ssh broken pipe ${CANARIES[2]}`);
-    for (let attempt = 1; attempt < MAX_REMOTE_STALE_FAILURES; attempt++) {
-      clock += 6_000;
-      const stale = (await client.request("pane.list", {})) as { panes: PaneInfo[] };
-      expect(stale.panes).toHaveLength(1);
-      // Let background refresh settle before advancing clock.
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(observability.snapshot()?.dedup?.rexRemoteEvictions ?? 0).toBe(0);
-    expect(
-      logs.stdout.some(
-        (l) =>
-          l.includes("[paseo-mux:backend]") &&
-          l.includes("event=rex_remote_fetch_failed") &&
-          l.includes(`host=${remoteHost}`) &&
-          l.includes("evicted=false"),
-      ),
-    ).toBe(true);
-
-    // 3. Failure #3 (= MAX_REMOTE_STALE_FAILURES): evicts remote host snapshot!
-    clock += 6_000;
-    await client.request("pane.list", {});
-    await new Promise((r) => setTimeout(r, 10));
-    expect(observability.snapshot()?.dedup?.rexRemoteEvictions).toBe(1);
-    expect(
-      logs.stdout.some(
-        (l) =>
-          l.includes("[paseo-mux:backend]") &&
-          l.includes("event=rex_remote_evicted") &&
-          l.includes(`host=${remoteHost}`) &&
-          l.includes("failures=3"),
-      ),
-    ).toBe(true);
-
-    // 4. Subsequent failure #4 while already evicted must NOT double-count rexRemoteEvictions.
-    clock += 6_000;
-    const evictedList = (await client.request("pane.list", {})) as { panes: PaneInfo[] };
-    expect(evictedList.panes).toEqual([]);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(observability.snapshot()?.dedup?.rexRemoteEvictions).toBe(1);
-
-    // 5. Hosts list failure emits rex_remote_snapshot_error.
-    clock += 65_000;
-    hostsListErr = new BackendError("rex_failed", `hosts list boom ${CANARIES[3]}`);
-    await client.request("pane.list", {});
-    expect(
-      logs.stdout.some(
-        (l) =>
-          l.includes("[paseo-mux:backend]") &&
-          l.includes("event=rex_remote_snapshot_error") &&
-          l.includes("reason=hosts_list_failed"),
-      ),
-    ).toBe(true);
-
-    for (const canary of CANARIES) {
-      expect(logs.all.join("\n")).not.toContain(canary);
-    }
-    expect(logs.stderr).toEqual([]);
-    expect(auditPluginLogs(logs.toPluginLogEntries())).toEqual([]);
-  });
-
   it("emits sibling snapshot logs in herdr-core (hc_tty_resolve_failed, hc_spaces_fetch_failed) and tmux (tmux_pane_stale_foreground_unknown, tmux_capture_pane_failed) without leaking canaries", async () => {
     process.env.PASEO_MUX_DEBUG = "backend";
     const logs = captureConsoleLogs();
@@ -856,7 +709,6 @@ describe("Observability Area 3: cross-backend dedup, partial list failures, and 
     observability.recordDedup("merged");
     observability.recordDedup("kept_tty_null");
     observability.recordPartialListFailure();
-    observability.recordRexRemoteEviction();
 
     const hcClient = mockBackend({
       ping: async () => ({ type: "pong", version: "0.2.0", protocol: 1, capabilities: { terminals: 2 } }),
@@ -964,7 +816,6 @@ describe("Observability Area 3: cross-backend dedup, partial list failures, and 
       keptProbeError: 0,
       keptIdentityMismatch: 0,
       partialListFailures: 1,
-      rexRemoteEvictions: 1,
     });
 
     const built = buildDiagnostics({

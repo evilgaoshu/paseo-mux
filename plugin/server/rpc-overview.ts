@@ -525,23 +525,10 @@ export async function buildOverviewSnapshot(
         }
         nextHc = { ...nextHc, remoteTerminals: remoteHcTerminals };
       }
-      let nextRex = overviewBackends.rex;
-      if (nextRex?.available) {
-        let remoteRexSessions = 0;
-        for (const ws of workspaces) {
-          if (backendKindOfId(ws.workspace_id) === "rex" && remoteHostOf(ws.workspace_id) !== null) {
-            remoteRexSessions += 1;
-          }
-        }
-        if (remoteRexSessions > 0 || nextRex.remoteSessions !== undefined) {
-          nextRex = { ...nextRex, remoteSessions: remoteRexSessions };
-        }
-      }
-      if (nextHc !== overviewBackends.herdrCore || nextRex !== overviewBackends.rex) {
+      if (nextHc !== overviewBackends.herdrCore) {
         overviewBackends = {
           ...overviewBackends,
           ...(nextHc ? { herdrCore: nextHc } : {}),
-          ...(nextRex ? { rex: nextRex } : {}),
         };
       }
     }

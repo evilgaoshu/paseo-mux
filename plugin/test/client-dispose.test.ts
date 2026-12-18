@@ -100,7 +100,6 @@ describe("client dispose lifecycle (#25 D)", () => {
     let hangExec = false;
 
     const client = createRexClient({
-      includeRemoteHosts: false,
       execRex: (_args, opts) => {
         execCalls += 1;
         if (!hangExec) {

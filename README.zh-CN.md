@@ -39,7 +39,7 @@
 ### 1. 三大终端后端一网打尽
 **`tmux` · `herdr-core` · `Rex`**
 
-默认同时接入三大后端并自动跨后端去重（优先级 `herdr-core > Rex > tmux`）。统一纳管**本地**面板与**远程 `herdr-core` / `Rex` 主机**（支持跨主机附着 Chat），SSH 或脚本拉起的历史会话也能直接接管。
+默认同时接入三大后端并自动跨后端去重（优先级 `herdr-core > Rex > tmux`）。统一纳管**本地**面板与**远程 `herdr-core` 主机**（支持跨主机附着 Chat），SSH 或脚本拉起的历史会话也能直接接管。
 
 </td>
 <td width="33%" valign="top">
@@ -114,7 +114,7 @@
 | **Pi (Mux)** | Pi 会话文件 | Pi Input Companion UDS（或后端回退 + `Esc` 停止） | 安装 Companion 后支持实时模型/思考深度控制与原生中止 |
 | **Generic (Mux · Experimental)** | 终端可见屏幕采样 | 面板输入；`Esc` 停止 | 仅附着发现白名单通用 CLI（`omp`、`opencode`、`gemini`、`aider`） |
 
-**支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（**Experimental** —— 仅连接模式 CLI（轮询），支持本地与远程主机，Chat） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，Chat + 实时 Terminal）。
+**支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（**Experimental** —— 仅连接模式 CLI（轮询），仅限本地，Chat） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，Chat + 实时 Terminal）。
 
 > **Experimental**（**Rex** 与 **Generic**）表示功能可用且尽力支持，但已功能冻结（仅修复安全问题），覆盖面和稳定性低于 `tmux` / `herdr-core` 与 Claude Code / Codex / Antigravity（`agy`） / Pi，接口或行为可能变化。详见[已知限制](#已知限制)。
 
@@ -170,7 +170,7 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 | **`Generic (Mux · Experimental)`** | 仅做可见屏幕采样（无原生时间线与历史记录）；仅附着发现白名单 CLI（`omp`、`opencode`、`gemini`、`aider`）；不支持 `+ New` 启动、重启、图片/文件、运行中 Steer 或审批卡片。 | 通用 CLI 无专用日志解析器与 TUI 协议适配器，Mux 仅在打开时及每回合结束时至多采样一次屏幕。 | 需要持续输出、审批或交互控制时请打开该面板的 **Terminal**。见[Generic (Experimental) 屏幕采样](docs/USAGE.md#generic-experimental-screen-samples)。 |
 | **权限审批（全部）** | 终端弹窗无法识别、顶部被截断、卡片预览被截短或没有单次允许/信任目录选项时，卡片回退为仅提供 **`[Deny]`**（隐藏 Allow）。已识别的会话级与持久级选项仅在完整弹窗、警告提示和全部可操作选项文本都未经截断地放入卡片时才作为次级按钮提供（否则自动抑制）。发送按键前若屏幕、弹窗或进程发生变化，Allow 会被拒绝且零按键发送。在 Claude Code 同步 Hook 路径中，Hook 协议本身仍仅发出单次允许（`behavior: "allow"`）；当主线程 Hook 卡片匹配到实时可见、未截断的终端弹窗时，也可提供已识别的会话级/持久级次级按钮，点击后先释放 Hook 再经由受保护屏幕按键路径完成，子 Agent 或未匹配弹窗的 Hook 卡片则保持仅单次允许；不支持的工具（含 `AskUserQuestion`、`ExitPlanMode`、MCP/技能工具）、超大输入（> 8 KiB）、超时、断连或无人正在查看聊天时均会平滑回退到终端弹窗。 | 安全不变量：Mux 保持 **`Allow once`** 为主按钮（工作区信任弹窗保持 **`Trust folder`**），在回车前通过实时进程身份（`processInstanceId`）、屏幕哈希与逐键受保护方向键导航校验精确的 `(index, label, scope)` 高亮项，并在发出首个按键后严格锁存为 `uncertain`；已决策记录会标注选项范围、投递通道（`via hook` / `via screen`）与确认状态（`Awaiting confirmation` / `Confirmed` / `Unconfirmed` / `Not applied`）。 | 请直接在终端内查看并操作，或点击 **Deny**。见[Allow 或 Deny 被拒绝](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused)。 |
 | **附件类型（全部）** | 仅支持图片、文件与文本（图片/文件支持 Claude Code、Codex 与 Antigravity），不支持其他附件类型。 | 消息经由终端 TUI 投递，终端仅接受文本、粘贴图片或文件路径。 | 其他资源请以本地文件路径形式传入。见[限制说明](docs/USAGE.md#limits)。 |
-| **远程面板（`herdr-core` 与 `Rex (Experimental)`）** | 跨主机附着 Chat 要求远程主机已运行安装 `paseo-mux` 的 Paseo Daemon，并通过显式别名或精确区分大小写的主机标签匹配。无法从本地 Daemon 重启或启动（`+ New`）远程面板（经 `herdr-core` 或 `Rex` 实时校验后支持关闭远程面板），且首次跨主机附着的历史记录约需 5 秒显示。 | 本地 Daemon 不猜测远程主机，也不执行远程重启或启动；首次跨主机附着时 Paseo 多主机客户端无法直接调用 `mux.chat.ready`，远端 Daemon 会在 5 秒回退延迟后回放历史。 | 使用 **Map host** / **Remote host aliases** 映射主机，并在对应主机的 Paseo 中重启或启动远程面板（`herdr-core` 的 **Open in terminal** 无需远程 Daemon）。见[远程主机 Chat 无法附着](docs/TROUBLESHOOTING.md#remote-host-chats-cant-attach)与[远程主机说明](docs/USAGE.md#remote-hosts-herdr-core--rex-experimental)。 |
+| **远程面板（`herdr-core`）** | 跨主机附着 Chat 要求远程主机已运行安装 `paseo-mux` 的 Paseo Daemon，并通过显式别名或精确区分大小写的主机标签匹配。无法从本地 Daemon 重启或启动（`+ New`）远程面板（经 `herdr-core` 实时校验后支持关闭远程面板；Rex (Experimental) 仅列出本地面板），且首次跨主机附着的历史记录约需 5 秒显示。 | 本地 Daemon 不猜测远程主机，也不执行远程重启或启动；首次跨主机附着时 Paseo 多主机客户端无法直接调用 `mux.chat.ready`，远端 Daemon 会在 5 秒回退延迟后回放历史。 | 使用 **Map host** / **Remote host aliases** 映射主机，并在对应主机的 Paseo 中重启或启动远程面板（`herdr-core` 的 **Open in terminal** 无需远程 Daemon）。见[远程主机 Chat 无法附着](docs/TROUBLESHOOTING.md#remote-host-chats-cant-attach)与[远程主机说明](docs/USAGE.md#remote-hosts-herdr-core)。 |
 
 ---
 
@@ -260,7 +260,7 @@ paseo plugin remove paseo-mux
 
 | 文档 | 内容说明 |
 |---|---|
-| **[USAGE.md](docs/USAGE.md)** | Mux 界面详解、Chat 与 Terminal 使用、远程主机（`herdr-core` 与 `Rex`）、只读冻结原因、设置项及 `agent.metadata.mux` 编排契约 |
+| **[USAGE.md](docs/USAGE.md)** | Mux 界面详解、Chat 与 Terminal 使用、远程 `herdr-core` 主机、只读冻结原因、设置项及 `agent.metadata.mux` 编排契约 |
 | **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** | 常见提示排查、连接故障处理与 Pi Companion 配置 |
 | **[INSTALL-FOR-AGENTS.md](docs/INSTALL-FOR-AGENTS.md)** | 给编码 Agent 看的逐步安装说明，含安全规则与检查项 |
 | **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 贡献者地图、模块边界、回合生命周期与投递错误码 |

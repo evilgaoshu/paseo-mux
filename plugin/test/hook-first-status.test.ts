@@ -2523,7 +2523,6 @@ describe("rex hook-first status (Phase 2b)", () => {
     readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
     now?: () => number;
     localCacheTtlMs?: number;
-    includeRemoteHosts?: boolean;
   }) {
     const hookStateDir = join(dir, `rex-sessions-${Math.random().toString(36).slice(2, 6)}`);
     const hookEventsDir = join(dir, `rex-events-${Math.random().toString(36).slice(2, 6)}`);
@@ -2533,19 +2532,12 @@ describe("rex hook-first status (Phase 2b)", () => {
       command: "claude",
       argv: ["claude"],
     };
-    let remoteHost: string | null = null;
-    let remoteProgState = "working";
     let screenText = "❯ \n";
     const writeCalls: string[][] = [];
 
     const execRex: RexExecFn = async (args) => {
-      const hostIdx = args.indexOf("-S");
-      const host = hostIdx >= 0 ? args[hostIdx + 1] ?? null : null;
-      const rest = hostIdx >= 0 ? args.slice(hostIdx + 2) : args[0] === "--autostart=false" ? args.slice(1) : [...args];
+      const rest = args[0] === "--autostart=false" ? args.slice(1) : [...args];
 
-      if (rest[0] === "hosts" && rest[1] === "list") {
-        return { stdout: JSON.stringify(remoteHost ? [{ label: remoteHost }] : []), stderr: "" };
-      }
       if (rest[0] === "ls") {
         return { stdout: JSON.stringify([{ id: SESSION_ID, name: "work" }]), stderr: "" };
       }
@@ -2571,9 +2563,7 @@ describe("rex hook-first status (Phase 2b)", () => {
       if (rest[0] === "block" && rest[1] === "call") {
         const method = rest[6];
         if (method === "process") {
-          const fg = host
-            ? { pid: 6200, name: "claude", argv: ["claude", "--resume", SESSION_A] }
-            : { pid: localFg.pid, name: localFg.command, argv: localFg.argv };
+          const fg = { pid: localFg.pid, name: localFg.command, argv: localFg.argv };
           return {
             stdout: JSON.stringify({
               shell: { pid: 100, name: "zsh" },
@@ -2590,7 +2580,7 @@ describe("rex hook-first status (Phase 2b)", () => {
           return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
         }
         if (method === "program_status") {
-          const st = host ? remoteProgState : localProgState;
+          const st = localProgState;
           return { stdout: JSON.stringify({ records: [{ id: "1", app: "claude", state: st }] }), stderr: "" };
         }
         if (method === "program_resume_records") {
@@ -2626,7 +2616,6 @@ describe("rex hook-first status (Phase 2b)", () => {
       hookEventsDir,
       home: dir,
       env: {},
-      includeRemoteHosts: opts.includeRemoteHosts ?? false,
       localCacheTtlMs: opts.localCacheTtlMs ?? 0,
       readProcArgv: async () => localFg.argv,
       readProcTty: async () => "/dev/ttys003",
@@ -2649,12 +2638,6 @@ describe("rex hook-first status (Phase 2b)", () => {
       },
       setLocalFg(fg: { pid: number; command: string; argv: string[] }) {
         localFg = fg;
-      },
-      setRemoteHost(host: string | null) {
-        remoteHost = host;
-      },
-      setRemoteProgState(state: string) {
-        remoteProgState = state;
       },
       setScreenText(text: string) {
         screenText = text;
@@ -2752,39 +2735,6 @@ describe("rex hook-first status (Phase 2b)", () => {
       state_change_seq: 3,
       completion_seq: 3,
     });
-  });
-
-  it("isolates remote Rex blocks (rex:mac/block:...): never reads local rex-events or calls readProcessStartTimeMs", async () => {
-    const startSpy = vi.fn(async () => PROC_START_MS);
-    const h = makeRexHarness({
-      preferHookStatus: true,
-      includeRemoteHosts: true,
-      readProcessStartTimeMs: startSpy,
-    });
-    h.setRemoteHost("mac");
-    h.setRemoteProgState("working");
-    // Put a valid local rex-events file matching BLOCK_ID
-    await writeEventFile(h.hookEventsDir, `block-${BLOCK_UUID}-${BASE_NOW_MS - 100}-ev-800-2222aaaa.json`, {
-      v: 1,
-      blockId: BLOCK_ID,
-      agent: "claude",
-      event: "Stop",
-      sessionId: SESSION_A,
-      ts: BASE_NOW_MS - 100,
-      pid: 800,
-      ancestors: [800, 6200],
-    });
-
-    // Query both targeted remote agentGet AND full snapshotState (exercises fetchHostSnapshot(remoteHost))
-    const remoteAgent = await h.client.agentGet(`rex:mac/${BLOCK_ID}`);
-    expect(remoteAgent.agent).toMatchObject({
-      pane_id: `rex:mac/${BLOCK_ID}`,
-      agent_status: "working",
-    });
-    const fullSnap = await h.client.snapshotState({}, true);
-    const remoteInSnap = fullSnap.agents.find((a) => a.pane_id === `rex:mac/${BLOCK_ID}`);
-    expect(remoteInSnap?.agent_status).toBe("working");
-    expect(startSpy).not.toHaveBeenCalled();
   });
 
   it("falls back cleanly to Rex OSC 7501 status on invalid/expired/mismatched/corrupt/timed-out hook events", async () => {
@@ -2946,28 +2896,8 @@ describe("rex hook-first status (Phase 2b)", () => {
     expect(h.writeCalls).toHaveLength(0);
   });
 
-  it("records hookHit, local fallbackReasons, remotePane (0 local PID lookups), and stalePane in rex getHookStatusResolution()", async () => {
-    // 1. Remote host block -> remotePane with ZERO local PID lookups
-    const remoteStartSpy = vi.fn(async () => PROC_START_MS);
-    const remoteH = makeRexHarness({
-      preferHookStatus: true,
-      includeRemoteHosts: true,
-      readProcessStartTimeMs: remoteStartSpy,
-    });
-    remoteH.setRemoteHost("mac");
-    await remoteH.client.agentGet(`rex:mac/${BLOCK_ID}`);
-    expect(remoteStartSpy).not.toHaveBeenCalled();
-    expect(remoteH.client.getHookStatusResolution()).toEqual({
-      total: 1,
-      hookHit: 0,
-      fallback: 1,
-      fallbackReasons: {
-        ...emptyHookStatusFallbackReasons(),
-        remotePane: 1,
-      },
-    });
-
-    // 2. Local block: hookHit + fallbackBlockedGuard + stalePane (preserved on transient process failure)
+  it("records hookHit, fallbackBlockedGuard, and stalePane in rex getHookStatusResolution()", async () => {
+    // Local block: hookHit + fallbackBlockedGuard + stalePane (preserved on transient process failure)
     let failLocalProcess = false;
     const staleStateDir = join(dir, "rex-stale-sessions");
     const staleEventsDir = join(dir, "rex-stale-events");
@@ -3021,7 +2951,6 @@ describe("rex hook-first status (Phase 2b)", () => {
       hookEventsDir: staleEventsDir,
       home: dir,
       env: {},
-      includeRemoteHosts: false,
       localCacheTtlMs: 0,
       readProcArgv: async () => ["claude"],
       readProcTty: async () => "/dev/ttys003",
@@ -3331,7 +3260,6 @@ describe("createBackendRegistry live preferHookStatus toggle", () => {
           hookEventsDir: rexEventsDir,
           home: dir,
           env: {},
-          includeRemoteHosts: false,
           localCacheTtlMs: 60_000,
           readProcArgv: async () => ["claude"],
           readProcTty: async () => "/dev/ttys003",
@@ -3508,7 +3436,6 @@ describe("createBackendRegistry live preferHookStatus toggle", () => {
           hookEventsDir: rexEventsDir,
           home: dir,
           env: {},
-          includeRemoteHosts: false,
           localCacheTtlMs: 0,
           readProcArgv: async () => ["claude"],
           readProcTty: async () => "/dev/ttys003",

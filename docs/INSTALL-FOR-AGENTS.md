@@ -85,7 +85,7 @@ paseo plugin logs paseo-mux
 ```
 
 - `paseo-mux` should show `STATUS running`, `ENABLED yes` and the revision you installed.
-- In the logs, warnings that a backend is missing are expected for backends the user does not run, such as `rex_remote_snapshot_error ... ENOENT` when Rex is not installed. An `ERROR` column in `paseo plugin ls`, or a status other than `running` after a restart, is a real problem. Report it with the log lines.
+- In the logs, warnings that a backend is missing are expected for backends the user does not run. An `ERROR` column in `paseo plugin ls`, or a status other than `running` after a restart, is a real problem. Report it with the log lines.
 
 ## 8. Tell the user what is next
 

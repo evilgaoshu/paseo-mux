@@ -355,12 +355,12 @@ describe("BackendsSheet", () => {
     const withRemote = backendStatusRows({
       mode: "auto",
       herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 7, remoteTerminals: 17, error: null },
-      rex: { enabled: true, available: true, version: "1.0.1", sessions: 2, remoteSessions: 5, error: null },
+      rex: { enabled: true, available: true, version: "1.0.1", sessions: 2, error: null },
       tmux: { enabled: true, available: true, version: "3.4", sessions: 3, error: null },
     });
     expect(withRemote.map((row) => ({ backend: row.backend, version: row.version, detail: row.detail }))).toEqual([
       { backend: "herdr-core", version: "0.2.0", detail: "7 terminals (+17 remote)" },
-      { backend: "rex", version: "1.0.1", detail: "2 sessions (+5 remote)" },
+      { backend: "rex", version: "1.0.1", detail: "2 sessions" },
       { backend: "tmux", version: "3.4", detail: "3 sessions" },
     ]);
 

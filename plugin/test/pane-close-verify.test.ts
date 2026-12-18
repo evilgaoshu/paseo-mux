@@ -951,7 +951,6 @@ describe("mux.pane.close + real backend clients (TmuxClient, HerdrCoreClient, Re
     const readInstanceId = async (pid: number) => `${pid}@rex-start`;
     const rexClient = createRexClient({
       localCacheTtlMs: 60_000,
-      includeRemoteHosts: false,
       readProcessInstanceId: readInstanceId,
       readProcArgv: async () => [fgCmd],
       readProcTty: async () => "/dev/ttys011",
