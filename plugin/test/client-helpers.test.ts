@@ -1,18 +1,17 @@
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import { describe, expect, it } from "vitest";
-import { agentLabel, agentSpeech, errorMessage, harnessBadgeSpec, remoteHostOf, statusFilterIconName, statusFilterIconTone, statusGlyph, statusLabel, statusTone } from "../client/helpers.js";
-import { backendIconSvg, describeBackends } from "../client/helpers-backend.js";
+import { agentLabel, agentSpeech, errorMessage, harnessBadgeSpec, remoteHostOf, statusFilterIconName, statusFilterIconTone, statusLabel, statusTone } from "../client/helpers.js";
+import { backendIconSvg } from "../client/helpers-backend.js";
 import { companionNotice, isLocalPiAgent, offersPiInputEnable, showCompanionBanner } from "../client/helpers-companion.js";
 import { archiveDuplicatesLabel, archiveFailureMessage, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, paneCloseToast } from "../client/helpers-pane-actions.js";
 import { folderFieldValue, needsHomeExpansion, paneText, plainRowTitle, plainState, tabText, validateFolder, workspaceText } from "../client/helpers-place.js";
 import { agentBlockedReason, primaryRowAction, rowActions } from "../client/helpers-row-actions.js";
 
 describe("client helpers", () => {
-  it("labels, tones, and text-selector glyphs for statuses", () => {
+  it("labels and tones for statuses", () => {
     expect(statusLabel("blocked")).toBe("Blocked");
     expect(statusTone("working")).toBe("accent");
     expect(statusTone("unknown")).toBe("muted");
-    expect(statusGlyph("working")).toBe("▶\uFE0E");
   });
   it("maps status filter chips to Lucide icon names and semantic tones (keeping All iconless)", () => {
     expect(statusFilterIconName("all")).toBeNull();
@@ -311,38 +310,6 @@ describe("agentBlockedReason", () => {
     expect(agentBlockedReason({ cwd: null, remoteMachines: [] })).toMatch(/no folder/);
     expect(agentBlockedReason({ id: "rex:homelab/session:s1", backend: "rex", cwd: "/srv/app", remoteMachines: ["homelab"] })).toContain("Create a pane in Rex instead");
     expect(agentBlockedReason({ id: "hc:homelab/ws:sp1", backend: "herdr-core", cwd: "/srv/app", remoteMachines: ["homelab"] })).toContain("Open a terminal here instead");
-  });
-});
-
-describe("describeBackends", () => {
-  it("shows local primary counts with separate (+M remote) when positive and omits 0 or unknown remote counts (QA-19)", () => {
-    expect(
-      describeBackends({
-        mode: "auto",
-        herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 7, remoteTerminals: 17, error: null },
-        rex: { enabled: true, available: true, version: "1.0.0", sessions: 2, remoteSessions: 3, error: null },
-        tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
-      }),
-    ).toEqual([
-      "Backend mode: Auto (herdr-core + Rex (Experimental) + tmux)",
-      "herdr-core: connected (0.2.0) · 7 terminals (+17 remote)",
-      "Rex (Experimental): connected (1.0.0) · 2 sessions (+3 remote)",
-      "tmux: available (3.4) · 1 session",
-    ]);
-
-    expect(
-      describeBackends({
-        mode: "auto",
-        herdrCore: { enabled: true, available: true, version: "0.2.0", terminals: 1, remoteTerminals: 0, error: null },
-        rex: { enabled: true, available: true, version: "1.0.0", sessions: 1, error: null },
-        tmux: { enabled: true, available: true, version: "3.4", sessions: 0, error: null },
-      }),
-    ).toEqual([
-      "Backend mode: Auto (herdr-core + Rex (Experimental) + tmux)",
-      "herdr-core: connected (0.2.0) · 1 terminal",
-      "Rex (Experimental): connected (1.0.0) · 1 session",
-      "tmux: available (3.4) · 0 sessions",
-    ]);
   });
 });
 

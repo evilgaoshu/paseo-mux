@@ -18,19 +18,14 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
-import {
-  createHerdrCoreClient,
-  encodeHcFrame,
-  HC_FRAME_KIND,
-  resolveHerdrCoreSocketPath,
-} from "../server/herdr-core/client.js";
+import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
 import { detectHcAgentKind } from "../server/herdr-core/parse.js";
 import { isPlainShellForeground } from "../server/shell.js";
 import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
-import { HC_SEND_TIMEOUT_MS, PROMPT_REQUEST_TIMEOUT_MS } from "../server/herdr-core/transport.js";
+import { HC_SEND_TIMEOUT_MS, encodeHcFrame, HC_FRAME_KIND, resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
 
 interface RpcCall {
@@ -1702,7 +1697,6 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
   });
 
   it("allows terminal.send to exceed 15s draft_wait up to HC_SEND_TIMEOUT_MS without timing out as delivery_uncertain (#193)", async () => {
-    expect(PROMPT_REQUEST_TIMEOUT_MS).toBe(15_000);
     expect(HC_SEND_TIMEOUT_MS).toBeGreaterThan(60_000);
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

@@ -10,9 +10,7 @@ import {
   filterCounts,
   flattenOverview,
   LOCAL_HOST,
-  matchesBackend,
   matchesFilter,
-  matchesHost,
   matchesQuery,
   OVERVIEW_GROUP_OPTIONS,
   PANE_FILTERS,
@@ -46,6 +44,15 @@ import {
 } from "../client/view-sections.js";
 import { backendSummary } from "../client/view-summary.js";
 import type { RemoteHostResolution } from "../shared/remote.js";
+
+// Reference predicates for the Host and Backend filters, built on the production `paneHost` / `paneBackend`.
+const matchesHost = (a: Pick<OverviewAgent, "terminalId">, hostFilter: HostFilter): boolean =>
+  hostFilter === "all" || paneHost(a) === hostFilter;
+const matchesBackend = (
+  a: Pick<OverviewAgent, "backend" | "terminalId">,
+  backendFilter: BackendFilter,
+  workspace?: { backend?: BackendKind; id?: string; workspaceId?: string },
+): boolean => backendFilter === "all" || paneBackend(a, workspace) === backendFilter;
 
 function agent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
   return overviewAgentSchema.parse({

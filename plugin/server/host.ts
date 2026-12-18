@@ -24,9 +24,6 @@ export interface PaseoSessionApi {
   };
 }
 
-/** Backwards-compatible alias kept for existing callers and tests. */
-export type PermissionResponder = PaseoSessionApi;
-
 const MAX_REMEMBERED_ARCHIVED_AGENTS = 512;
 
 /**

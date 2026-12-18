@@ -12,7 +12,6 @@ import { muxPaneSeenRpc } from "../shared/rpc.js";
 import { publishCrossHostView, releaseCrossHostView, setLocalHostId } from "./cross-host-viewer.js";
 import { useAppForeground } from "./ui/hooks.js";
 import {
-  isWindowFocused,
   useWindowAttention,
   WINDOW_ATTENTION_CHECK_MS,
   WINDOW_IDLE_MS,
@@ -118,8 +117,6 @@ export const CHAT_VIEWER_IDLE_MS = WINDOW_IDLE_MS;
  * sends no `focus` or outer DOM input.
  */
 export const CHAT_VIEWER_ATTENTION_CHECK_MS = WINDOW_ATTENTION_CHECK_MS;
-
-export { isWindowFocused };
 
 let nextViewerSeq = 0;
 

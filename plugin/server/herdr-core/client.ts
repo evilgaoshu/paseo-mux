@@ -67,12 +67,6 @@ import { HerdrCoreRpc } from "./rpc.js";
 import { HerdrCoreSnapshots } from "./snapshot.js";
 import { HerdrCoreObserver } from "./observer.js";
 import { HerdrCoreAgents } from "./agents.js";
-export {
-  DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS,
-  HC_FRAME_KIND,
-  encodeHcFrame,
-  resolveHerdrCoreSocketPath,
-} from "./transport.js";
 export type { HerdrCoreClientOptions } from "./core.js";
 
 export {

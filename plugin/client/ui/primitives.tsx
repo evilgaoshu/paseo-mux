@@ -3,8 +3,8 @@ import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-nat
 import type { PluginSvgIcon } from "@getpaseo/plugin";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import type { BackendKind, PaneAgentStatus } from "../../shared/rpc.js";
-import { harnessBadgeSpec, statusFilterIconName, statusTone, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
+import type { BackendKind } from "../../shared/rpc.js";
+import { harnessBadgeSpec, statusFilterIconName, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
 import { backendIconSvg } from "../helpers-backend.js";
 import type { OverviewGroupBy, SortDirection, StatusSectionBucket } from "../view.js";
 import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
@@ -257,25 +257,6 @@ export function Banner({ tone, title, children, action, styles, theme }: {
         </View>
       </View>
       {action ? <View style={styles.actions}>{action}</View> : null}
-    </View>
-  );
-}
-
-const STATUS_GLYPH_ICONS: Record<PaneAgentStatus, string> = {
-  working: "Play",
-  blocked: "CircleAlert",
-  done: "CircleCheck",
-  idle: "Circle",
-  unknown: "CircleHelp",
-};
-
-/** Status is never colour alone: a Lucide icon here, and the word in the row's text and spoken label. */
-export function StatusGlyph({ status, plain, styles, theme }: { status: PaneAgentStatus; plain: boolean; styles: Styles; theme: Theme }) {
-  const color = plain ? theme.colors.foregroundMuted : toneColor(theme, statusTone(status));
-  const name = plain ? "Terminal" : STATUS_GLYPH_ICONS[status];
-  return (
-    <View style={styles.glyph} accessibilityElementsHidden importantForAccessibility="no">
-      <Icon name={name} size={14} color={color} />
     </View>
   );
 }

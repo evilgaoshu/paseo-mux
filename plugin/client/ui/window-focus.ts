@@ -54,7 +54,7 @@ function getFocusWindow(): FocusWindow | undefined {
  * (React Native mobile, where `useAppForeground()` already tracks active/inactive/background).
  * `hasFocus()` stays true while focus is inside a frame embedded in the window.
  */
-export function isWindowFocused(doc: FocusDocument | undefined = getFocusDocument()): boolean {
+function isWindowFocused(doc: FocusDocument | undefined = getFocusDocument()): boolean {
   return typeof doc?.hasFocus === "function" ? Boolean(doc.hasFocus()) : true;
 }
 

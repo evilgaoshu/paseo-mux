@@ -159,22 +159,6 @@ function planFields(
   return { model, thinking, mode };
 }
 
-/**
- * True when `config` does not require changing model, thinking/effort, or permission mode relative
- * to the running session (so Stage 1 in-process `/clear` or `/new` preserves the user's
- * configuration without killing and restarting the agent).
- */
-export function isLaunchConfigUnchangedForInProcessReset(
-  launchArgsFn: LaunchArgsFn,
-  config: ProviderSessionConfig,
-  origin: ResetOrigin,
-  leaderArgv: readonly string[] | null | undefined,
-  options?: ResetConfigPlanOptions,
-): boolean {
-  const { model, thinking, mode } = planFields(launchArgsFn, config, origin, leaderArgv, options);
-  return model.unchanged && thinking.unchanged && mode.unchanged;
-}
-
 export interface InPaneResetConfigPlan {
   readonly unchanged: boolean;
   readonly canUseLiveConfigure: boolean;

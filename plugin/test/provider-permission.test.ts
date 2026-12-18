@@ -25,7 +25,7 @@ import { createTuiApprovalSupport, UNRECOGNIZED_BLIND_CARD_POLLS } from "../serv
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
 import { loadStaticTuiFixture } from "./support/tui-replay.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
-import type { PermissionResponder } from "../server/host.js";
+import type { PaseoSessionApi } from "../server/host.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { ApprovalOptionDescriptor, PendingApproval, PendingQuestion, ResolveResult } from "../server/harness/types.js";
@@ -98,7 +98,7 @@ async function setup(options: { approvals?: boolean; status?: AgentInfo["agent_s
         if (paseoState.fail) throw new Error("paseo is gone");
         await session.approvals.respond(requestId, response);
       },
-    }) } } satisfies PermissionResponder) : null,
+    }) } } satisfies PaseoSessionApi) : null,
     approvalSleep: (ms, signal) => new Promise<void>((resolve) => {
       sleeps.push(ms);
       const done = () => resolve();
@@ -1223,7 +1223,7 @@ async function setupTuiController(options: {
           },
         }),
       },
-    } satisfies PermissionResponder),
+    } satisfies PaseoSessionApi),
     approvalSleep: (ms, signal) => new Promise<void>((resolve) => {
       sleeps.push(ms);
       const done = () => resolve();

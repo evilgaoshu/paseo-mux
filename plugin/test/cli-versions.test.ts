@@ -14,7 +14,7 @@ import {
   type CliVersionTarget,
 } from "../server/cli-versions.js";
 import { MAX_CLI_VERSION_CHARS } from "../server/diagnostics.js";
-import { buildAgentCliVersionTargets, defaultAgentCliVersionTargets, harnesses } from "../server/harness/registry.js";
+import { buildAgentCliVersionTargets, harnesses } from "../server/harness/registry.js";
 
 const tempDirs: string[] = [];
 
@@ -70,7 +70,6 @@ describe("sanitizeCliVersion", () => {
 describe("probeCliVersions", () => {
   it("derives agent CLI targets from the harness registry (skipping adapters without cliVersion)", () => {
     const derived = buildAgentCliVersionTargets(harnesses);
-    expect(derived).toEqual(defaultAgentCliVersionTargets);
     expect(derived.map((t) => [t.id, t.command, t.args])).toEqual([
       ["pi", "pi", ["--version"]],
       ["claude", "claude", ["--version"]],
@@ -107,7 +106,7 @@ describe("probeCliVersions", () => {
     const result = await probeCliVersions({
       env: { PATH: "/usr/bin" },
       home: "/Users/bob",
-      agents: defaultAgentCliVersionTargets,
+      agents: buildAgentCliVersionTargets(harnesses),
       run,
     });
 

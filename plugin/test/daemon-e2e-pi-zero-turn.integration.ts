@@ -33,7 +33,7 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
-import { resolveHerdrCoreSocketPath } from "../server/herdr-core/client.js";
+import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
 import { parseRexVersionJson } from "../server/rex/client.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import {

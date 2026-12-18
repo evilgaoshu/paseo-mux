@@ -19,10 +19,9 @@ import {
   type HookDerivedStatus,
 } from "../server/backend/hook-events.js";
 import {
-  listHookEventFilesBounded,
   listHookEventFilesBoundedDetailed,
   observeHookStatusDecision,
-  readLocalPaneHookStatus,
+  readLocalPaneHookStatusDetailed,
   resetHookStatusObservabilityForTests,
 } from "../server/backend/hook-status.js";
 import type { PaneProcessInfo } from "../server/backend/protocol.js";
@@ -683,24 +682,24 @@ describe("observability: hook event validation rejections, timeouts, and rate-li
     expect(await listHookEventFiles(join(dir, "does-not-exist-dir"))).toEqual([]);
     expect(observability.snapshot()?.hookStatus?.validationRejections?.read_failed).toBe(beforeReadFailed);
 
-    // 12. listHookEventFilesBoundedDetailed & listHookEventFilesBounded timeout + failure, and readLocalPaneHookStatus timeout
+    // 12. listHookEventFilesBoundedDetailed timeout + failure, and readLocalPaneHookStatusDetailed timeout
     expect(await listHookEventFilesBoundedDetailed(eventsDir, 20, () => new Promise(() => {}))).toEqual({
       ok: false,
       reason: "timeout",
     });
     expect(logs.stdout.some((l) => l.includes("event=hook_events_list_timeout"))).toBe(true);
     expect(
-      await listHookEventFilesBounded(eventsDir, 50, async () => {
+      await listHookEventFilesBoundedDetailed(eventsDir, 50, async () => {
         throw Object.assign(new Error("boom"), { code: "EIO" });
       }),
-    ).toEqual([]);
+    ).toEqual({ ok: false, reason: "parseOrReadError" });
     expect(logs.stdout.some((l) => l.includes("event=hook_events_list_failed") && l.includes("errorCode=EIO"))).toBe(true);
 
     const timeoutDir = join(dir, "timeout-events");
     await writeEventFile(timeoutDir, `pane-9-${BASE_NOW_MS - 100}-ev-200-bbbbbbbb.json`, {
       v: 1, paneId: "%9", agent: "claude", event: "Stop", sessionId: SESSION_A, ts: BASE_NOW_MS - 100, pid: 200, ancestors: [200, 4200],
     });
-    const timedOut = await readLocalPaneHookStatus({
+    const { hook: timedOut } = await readLocalPaneHookStatusDetailed({
       paneId: "tmux:%9",
       expectedAgent: "claude",
       expectedSessionId: SESSION_A,
@@ -925,7 +924,7 @@ describe("observability: hookStatus diagnostics allowlist & privacy canaries (#3
     clock += 2_000;
     await client.snapshotState({}, true);
 
-    await listHookEventFilesBounded(eventsDir, 50, async () => {
+    await listHookEventFilesBoundedDetailed(eventsDir, 50, async () => {
       throw new Error(CANARIES.errorMsg);
     });
 

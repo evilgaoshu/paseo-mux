@@ -7,17 +7,9 @@ import type { BackendSubscription, SubscriptionDescriptor, SubscriptionEventEnve
 import { persistenceOf } from "../server/binding.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { DEFAULT_VIEWER_LEASE_TTL_MS } from "../server/finished-unseen-identity.js";
-import {
-  DEFAULT_MAX_OVERVIEW_BUILD_FAILURES,
-  DEFAULT_OVERVIEW_PUSH_COALESCE_MS,
-  DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS,
-  MAX_OVERVIEW_SUBSCRIPTIONS,
-  MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT,
-  MAX_VIEWER_SUBSCRIPTIONS,
-  MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT,
-  registerManagementRpcs,
-  type ManagementDeps,
-} from "../server/rpc.js";
+import { DEFAULT_MAX_OVERVIEW_BUILD_FAILURES, DEFAULT_OVERVIEW_PUSH_COALESCE_MS, DEFAULT_OVERVIEW_SAFETY_SNAPSHOT_MS, MAX_OVERVIEW_SUBSCRIPTIONS, MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT } from "../server/rpc-overview-sub.js";
+import { MAX_VIEWER_SUBSCRIPTIONS, MAX_VIEWER_SUBSCRIPTIONS_PER_CLIENT } from "../server/rpc-pane-seen.js";
+import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import { isUnsupportedSubscriptionError } from "../client/subscription-support.js";
 import {
   muxOverviewRpc,

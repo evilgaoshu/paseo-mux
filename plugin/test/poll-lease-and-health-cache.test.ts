@@ -4,11 +4,8 @@ import {
   type PaneBackendClient,
 } from "../server/backend/composite.js";
 import { DEFAULT_HEALTH_CACHE_TTL_MS } from "../server/backend/composite-health.js";
-import {
-  DEFAULT_STATE_POLL_LEASE_MS,
-  registerManagementRpcs,
-  type ManagementDeps,
-} from "../server/rpc.js";
+import { DEFAULT_STATE_POLL_LEASE_MS } from "../server/rpc-state-poll.js";
+import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import { harnesses } from "../server/harness/registry.js";
 import { diagnosticsSchema, muxOverviewRpc } from "../shared/rpc.js";
 import type { BackendMode } from "../shared/settings.js";

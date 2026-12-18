@@ -15,14 +15,6 @@ export const isShellProcess = (process: { name: string }): boolean => Object.has
 export const looksLikeShell = (process: { name: string; argv0?: string | null }): boolean =>
   [process.name, process.argv0].some((value) => Object.hasOwn(COMMAND_SHELLS, programName(value)));
 
-/** True when the pane's foreground process group leader is a recognized command shell (kernel name only). */
-export function isShellForeground(proc: Pick<PaneProcessInfo, "foreground_process_group_id" | "foreground_processes">): boolean {
-  const pgid = proc.foreground_process_group_id;
-  if (!pgid) return false;
-  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
-  return leader ? isShellProcess(leader) : false;
-}
-
 const SHELL_COMMAND_FLAG_RE = /^-[A-Za-z]*c[A-Za-z]*$/;
 const SHELL_COMMAND_LONG_FLAGS = new Set(["--command", "-command", "-file"]);
 const SHELL_OPTION_WITH_ARG = new Set([

@@ -48,19 +48,6 @@ export interface ReconnectConditionInput {
   readonly subscriptionTransientFallback: boolean;
 }
 
-/**
- * True when cached overview data is currently behind a host disconnect/reconnect or a transient
- * overview-subscription drop waiting to retry. Never true before the first snapshot loads (`!hasData`)
- * and never true for a permanently unsupported older daemon (`fallback` with `subscriptionTransientFallback: false`).
- */
-export function isReconnectConditionActive(input: ReconnectConditionInput): boolean {
-  if (!input.hasData) return false;
-  if (input.hostStatus !== null && input.hostStatus !== "online") return true;
-  if (input.subscriptionStatus === "connecting") return true;
-  if (input.subscriptionStatus === "fallback" && input.subscriptionTransientFallback) return true;
-  return false;
-}
-
 export interface ReconnectEpisode {
   readonly sinceMs: number;
   readonly baselineUpdatedAt: number;

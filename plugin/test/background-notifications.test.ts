@@ -7,12 +7,8 @@ import { OpenSessions } from "../server/bound-sessions.js";
 import { persistenceOf } from "../server/binding.js";
 import { harnesses } from "../server/harness/registry.js";
 import { createMuxNotifier } from "../server/notifications.js";
-import {
-  DEFAULT_BACKGROUND_STATE_POLL_MS,
-  DEFAULT_STATE_POLL_LEASE_MS,
-  registerManagementRpcs,
-  type ManagementDeps,
-} from "../server/rpc.js";
+import { DEFAULT_BACKGROUND_STATE_POLL_MS, DEFAULT_STATE_POLL_LEASE_MS } from "../server/rpc-state-poll.js";
+import { registerManagementRpcs, type ManagementDeps } from "../server/rpc.js";
 import type { MuxHarnessSession } from "../server/session.js";
 import { OVERVIEW_SCREEN_ID } from "../shared/notifications.js";
 import { muxOverviewRpc, muxOverviewSub, type MuxOverview } from "../shared/rpc.js";

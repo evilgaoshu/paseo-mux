@@ -3,7 +3,7 @@ import { overviewAgentSchema } from "../shared/rpc.js";
 import { clockText, clockTextMs, cacheColdAtMs, classifyCache, cacheText, stateDurationText, tickIntervalMs } from "../client/time.js";
 import { detailLines, formatBlockingSubprocess, rowTexts, rowTickIntervalMs } from "../client/row.js";
 import type { FlatAgent } from "../client/view.js";
-import { agentLabel, agentRowSummary, agentSpeech, blockedBannerText } from "../client/helpers.js";
+import { agentLabel, agentRowSummary, agentSpeech } from "../client/helpers.js";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 const item = (extra: object = {}, id = "t1"): FlatAgent => ({
@@ -576,48 +576,6 @@ describe("overview pendingDecision and lastReply helpers (#280)", () => {
         }).agent,
       ),
     ).toBeNull();
-  });
-
-  it("blockedBannerText formats 1 agent, 2-3 agents, >3 agents with truncation and clean label fallback", () => {
-    expect(blockedBannerText([])).toBe("");
-
-    const singleWithSummary = item({
-      title: "Fix tests",
-      status: "blocked",
-      pendingDecision: { kind: "approval", summary: "Run npm test", observedAt: "2026-11-12T11:59:00Z" },
-    });
-    expect(blockedBannerText([singleWithSummary])).toBe("Fix tests: Run npm test");
-
-    const singleNoSummary = item({ title: "Fix tests", status: "blocked", pendingDecision: null });
-    expect(blockedBannerText([singleNoSummary])).toBe("Fix tests");
-
-    const longSingleSummary = "A".repeat(120);
-    const singleTruncated = blockedBannerText([
-      item({
-        title: "Long",
-        status: "blocked",
-        pendingDecision: { kind: "approval", summary: longSingleSummary, observedAt: "2026-11-12T11:59:00Z" },
-      }),
-    ]);
-    expect(singleTruncated).toBe(`Long: ${"A".repeat(99)}…`);
-    expect(singleTruncated.slice("Long: ".length).length).toBeLessThanOrEqual(100);
-
-    const a1 = item({
-      title: "Alpha",
-      status: "blocked",
-      pendingDecision: { kind: "approval", summary: "B".repeat(60), observedAt: "2026-11-12T11:59:00Z" },
-    }, "t1");
-    const a2 = item({ title: "Beta", status: "blocked", pendingDecision: null }, "t2");
-    const a3 = item({
-      title: "Gamma",
-      status: "blocked",
-      pendingDecision: { kind: "question", summary: "Which branch?", observedAt: "2026-11-12T11:59:00Z" },
-    }, "t3");
-    const a4 = item({ title: "Delta", status: "blocked", pendingDecision: null }, "t4");
-
-    expect(blockedBannerText([a1, a2])).toBe(`Alpha (${"B".repeat(47)}…), Beta`);
-    expect(blockedBannerText([a1, a2, a3])).toBe(`Alpha (${"B".repeat(47)}…), Beta, Gamma (Which branch?)`);
-    expect(blockedBannerText([a1, a2, a3, a4])).toBe(`Alpha (${"B".repeat(47)}…), Beta, Gamma (Which branch?), …`);
   });
 
   it("agentSpeech announces approval decisions, question decisions, and last replies", () => {

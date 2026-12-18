@@ -1,13 +1,6 @@
 import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
-import { asCount, asNonEmptyString } from "./transcript.js";
-
-export interface AgyActivityUsage {
-  model: string | null;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-}
+import { asNonEmptyString } from "./transcript.js";
 
 /**
  * Pure JSONL line folder for Antigravity transcripts, used by `TranscriptSummaryCache`
@@ -42,35 +35,6 @@ export function foldAgyTranscriptLines(previous: TranscriptSummary, lines: Itera
         next.lastAssistantExcerptAt = at;
       }
     }
-  }
-  return next;
-}
-
-/**
- * Pure JSONL line folder for Antigravity model and token counts (`input_tokens`, `output_tokens`,
- * `cache_read_tokens` from `PLANNER_RESPONSE` entries).
- */
-export function foldAgyUsageLines(
-  previous: AgyActivityUsage = { model: null, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
-  lines: Iterable<string>,
-): AgyActivityUsage {
-  const next: AgyActivityUsage = { ...previous };
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let entry: Record<string, unknown>;
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
-      entry = parsed as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    if (entry.type !== "PLANNER_RESPONSE") continue;
-    const model = cleanModel(entry.model);
-    if (model) next.model = model;
-    next.inputTokens += asCount(entry.input_tokens) ?? 0;
-    next.outputTokens += asCount(entry.output_tokens) ?? 0;
-    next.cacheReadTokens += asCount(entry.cache_read_tokens) ?? 0;
   }
   return next;
 }

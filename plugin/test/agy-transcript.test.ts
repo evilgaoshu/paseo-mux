@@ -3,13 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EMPTY_SUMMARY, TranscriptSummaryCache } from "../server/activity.js";
-import { foldAgyTranscriptLines, foldAgyUsageLines } from "../server/harness/agy/activity.js";
+import { foldAgyTranscriptLines } from "../server/harness/agy/activity.js";
 import { openAgyTranscript } from "../server/harness/agy/adapter.js";
 import { agyBrainRoot } from "../server/harness/agy/paths.js";
 import { cleanAgyUserContent, mapAgyEntriesToProviderItems } from "../server/harness/agy/to-provider-items.js";
 import {
   agyContextWindowMaxTokens,
-  extractAgyThinkingLevel,
   observeAgyEntries,
   parseAgyEntries,
 } from "../server/harness/agy/transcript.js";
@@ -744,15 +743,6 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       lastAssistantExcerptAt: "2026-12-06T08:20:04.000Z",
     });
 
-    // Direct usage folding verifies token sums.
-    const usage = foldAgyUsageLines(undefined, text.split("\n"));
-    expect(usage).toEqual({
-      model: "gemini-3.1-pro",
-      inputTokens: 1200,
-      outputTokens: 150,
-      cacheReadTokens: 1000,
-    });
-
     // Ignores malformed lines safely.
     expect(foldAgyTranscriptLines(EMPTY_SUMMARY, ["not json", '{"type":"USER_INPUT","created_at":"2026-12-06T08:21:00.000Z"}'])).toEqual({
       sessionStartedAt: "2026-12-06T08:21:00.000Z",
@@ -824,10 +814,10 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
   });
 
   it("extracts thinkingLevel from model suffixes and computes latest context window usage + cumulative totals", async () => {
-    expect(extractAgyThinkingLevel("gemini-4-neon-high")).toBe("high");
-    expect(extractAgyThinkingLevel("gemini-3.1-pro-medium")).toBe("medium");
-    expect(extractAgyThinkingLevel("claude-opus-4-6-low")).toBe("low");
-    expect(extractAgyThinkingLevel("gemini-3.1-pro")).toBeUndefined();
+    expect(splitAgyModelEffort("gemini-4-neon-high").thinkingLevel).toBe("high");
+    expect(splitAgyModelEffort("gemini-3.1-pro-medium").thinkingLevel).toBe("medium");
+    expect(splitAgyModelEffort("claude-opus-4-6-low").thinkingLevel).toBe("low");
+    expect(splitAgyModelEffort("gemini-3.1-pro").thinkingLevel).toBeUndefined();
 
     expect(agyContextWindowMaxTokens("gemini-4-neon-high")).toBe(1_000_000);
     expect(agyContextWindowMaxTokens("claude-sonnet-4-6")).toBe(200_000);
@@ -879,8 +869,8 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
     expect(splitAgyModelEffort("high")).toEqual({ model: "high" });
     expect(splitAgyModelEffort("provider/high")).toEqual({ model: "provider/high" });
     expect(splitAgyModelEffort("provider/-high")).toEqual({ model: "provider/-high" });
-    expect(extractAgyThinkingLevel("high")).toBeUndefined();
-    expect(extractAgyThinkingLevel("provider/high")).toBeUndefined();
+    expect(splitAgyModelEffort("high").thinkingLevel).toBeUndefined();
+    expect(splitAgyModelEffort("provider/high").thinkingLevel).toBeUndefined();
 
     // normalizeAgyModelConfig preserves exact catalog matches and lets explicit thinkingOption win.
     expect(normalizeAgyModelConfig({ model: "gemini-4-neon-high" })).toEqual({

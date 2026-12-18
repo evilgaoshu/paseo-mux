@@ -17,12 +17,8 @@ import {
   createClaudeHookApprovalRuntime,
 } from "../server/harness/claude/hook-approval-decision.js";
 import { computeHookToolInputHash } from "../server/harness/claude/hook-approval-format.js";
-import {
-  hasBoundTargetOption,
-  matchHookFileDialogOnScreen,
-  matchHookScreenDialog,
-  parseHookCardId,
-} from "../server/harness/claude/hook-approval-screen-handoff.js";
+import { matchHookFileDialogOnScreen, matchHookScreenDialog } from "../server/harness/claude/hook-approval-screen-match.js";
+import { hasBoundTargetOption, parseHookCardId } from "../server/harness/claude/hook-approval-screen-handoff.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import type { HarnessAdapter, HookApprovalRuntime } from "../server/harness/types.js";
 import { HOOK_REQUEST_ID_PREFIX, HookDecisionBroker } from "../server/hook-decision-broker.js";

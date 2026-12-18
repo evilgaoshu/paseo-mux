@@ -24,11 +24,7 @@ import type { HookScreenBinding } from "./hook-approval-screen-match.js";
 export {
   extractHookScreenMatchTarget,
   isUniqueHookScreenMatchForPostFallback,
-  matchHookBashDialogOnScreen,
-  matchHookFileDialogOnScreen,
-  matchHookScreenDialog,
   resolveUniqueHookScreenBinding,
-  type HookFileScreenMatchTarget,
   type HookScreenBinding,
   type HookScreenCandidateEntry,
   type HookScreenMatchTarget,

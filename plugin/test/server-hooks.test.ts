@@ -3,19 +3,19 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { assertPluginCompatibility, validatePluginRequirements } from "@getpaseo/protocol/plugin-requirements";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
-import { PaseoHost, type PermissionResponder } from "../server/host.js";
+import { PaseoHost, type PaseoSessionApi } from "../server/host.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-type HookHandler = (payload: unknown, context: { paseo: PermissionResponder; signal: AbortSignal }) => Promise<unknown> | unknown;
+type HookHandler = (payload: unknown, context: { paseo: PaseoSessionApi; signal: AbortSignal }) => Promise<unknown> | unknown;
 
 const fakePaseo = {
   agents: {
     ref: () => ({ respondToPermission: async () => {} }),
   },
-} satisfies PermissionResponder;
+} satisfies PaseoSessionApi;
 const signal = new AbortController().signal;
 
 function contributeWith(lifecycle: Record<string, unknown>) {

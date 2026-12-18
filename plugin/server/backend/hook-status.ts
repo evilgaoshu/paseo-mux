@@ -13,7 +13,6 @@ import {
   deriveHookStatus,
   HOOK_EVENT_MAX_FUTURE_SKEW_MS,
   HOOK_EVENT_TTL_MS,
-  listHookEventFiles,
   listHookEventFilesDetailed,
   readValidatedHookEventsDetailed,
   resolveLocalPaneHookEventsTarget,
@@ -332,76 +331,6 @@ export async function listHookEventFilesBoundedDetailed(
   }
 }
 
-/**
- * List hook event filenames in `eventsDir` with a bounded timeout (`timeoutMs ?? DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS`;
- * `0` disables timeout). On error or timeout returns `[]` so snapshots never stall and callers fall back cleanly.
- */
-export async function listHookEventFilesBounded(
-  eventsDir: string,
-  timeoutMs: number = DEFAULT_HOOK_STATUS_READ_TIMEOUT_MS,
-  listFn: (dir: string) => Promise<string[]> = listHookEventFiles,
-): Promise<string[]> {
-  const dir = safeFileName(eventsDir);
-  let settled = false;
-  let readPromise: Promise<string[]>;
-  try {
-    readPromise = listFn(eventsDir).then(
-      (entries) => {
-        settled = true;
-        return entries;
-      },
-      (err) => {
-        settled = true;
-        const errorCode = extractErrorCode(err);
-        observability.recordHookValidationRejection("read_failed");
-        log.warn(
-          "hook_events_list_failed",
-          { dir, errorCode },
-          { key: `list_failed:${dir}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
-        );
-        return [];
-      },
-    );
-  } catch (err) {
-    const errorCode = extractErrorCode(err);
-    observability.recordHookValidationRejection("read_failed");
-    log.warn(
-      "hook_events_list_failed",
-      { dir, errorCode },
-      { key: `list_failed:${dir}:${errorCode}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
-    );
-    return [];
-  }
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return readPromise;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      readPromise,
-      new Promise<string[]>((resolve) => {
-        timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            observability.recordHookValidationRejection("timeout");
-            log.warn(
-              "hook_events_list_timeout",
-              { dir, timeoutMs },
-              { key: `list_timeout:${dir}`, windowMs: HOOK_DECISION_RATE_WINDOW_MS, maxInWindow: 1 },
-            );
-          }
-          resolve([]);
-        }, timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
-}
-
 /** Active synchronous hook permission wait snapshot returned by an agent-neutral broker lookup. */
 export interface ActiveHookPermission {
   readonly ts: number;
@@ -703,14 +632,6 @@ export async function readLocalPaneHookStatusDetailed(
       clearTimeout(timer);
     }
   }
-}
-
-/**
- * Read and strictly validate local lifecycle hook events for one pane, deriving a `HookDerivedStatus`.
- */
-export async function readLocalPaneHookStatus(params: ReadLocalPaneHookStatusParams): Promise<HookDerivedStatus> {
-  const result = await readLocalPaneHookStatusDetailed(params);
-  return result.hook;
 }
 
 /** Create a zeroed `HookStatusFallbackReasons` record. */

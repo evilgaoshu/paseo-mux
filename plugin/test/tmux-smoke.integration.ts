@@ -22,7 +22,7 @@ import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
 import { launchAgent } from "../server/launch.js";
 import { RestartError, restartAgent } from "../server/restart.js";
-import { isPlainShellForeground, isShellForeground } from "../server/shell.js";
+import { isPlainShellForeground, isShellProcess } from "../server/shell.js";
 import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
 import {
   launchTmuxReplayPane,
@@ -1058,13 +1058,14 @@ describe("TmuxClient real tmux integration smoke", () => {
       workspaceId = `tmux:ws:${wsRaw}`;
       const paneId = `tmux:${paneRaw}`;
 
-      // Wait until process inspection observes a non-plain shell leader (`isShellForeground` true,
+      // Wait until process inspection observes a non-plain shell leader (the leader is a shell process,
       // `isPlainShellForeground` false — e.g. macOS reports ucomm="bash" for `/bin/sh -c`).
       const deadline = Date.now() + 5000;
       let observedNonPlainShell = false;
       while (Date.now() < deadline) {
         const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
-        if (isShellForeground(proc) && !isPlainShellForeground(proc)) {
+        const leader = proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id);
+        if (leader && isShellProcess(leader) && !isPlainShellForeground(proc)) {
           observedNonPlainShell = true;
           break;
         }

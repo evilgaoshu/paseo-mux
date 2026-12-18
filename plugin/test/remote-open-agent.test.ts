@@ -411,9 +411,10 @@ vi.mock("@tanstack/react-query", () => ({
 }));
 
 async function loadHooks(): Promise<HooksModule> {
-  // Computed specifier keeps react-native ambient imports out of server tsconfig.json.
-  const modPath = "../client/ui/hooks.js";
-  return (await import(modPath)) as HooksModule;
+  // Computed specifiers keep react-native ambient imports out of server tsconfig.json.
+  const modPaths = ["../client/ui/hooks.js", "../client/ui/remote-hosts-probe.js", "../client/ui/remote-open.js", "../client/ui/window-focus.js"];
+  const modules = await Promise.all(modPaths.map((modPath) => import(modPath) as Promise<Record<string, unknown>>));
+  return Object.assign({}, ...modules) as HooksModule;
 }
 
 function makeAgent(overrides: Partial<OverviewAgent> = {}): OverviewAgent {
