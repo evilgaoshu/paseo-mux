@@ -548,12 +548,6 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [{ state: "done", app: "claude-code" }] }), stderr: "" };
           }
-          if (method === "program_resume_records") {
-            return {
-              stdout: JSON.stringify({ records: [{ argv: ["claude", "--resume", liveSessionId] }] }),
-              stderr: "",
-            };
-          }
           if (method === "process") {
             return {
               stdout: JSON.stringify({

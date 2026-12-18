@@ -308,7 +308,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
-        liveSessionRef: true,
+        liveSessionRef: false,
       });
       expect(hc.capabilities("hc:t1")).toEqual({
         closePane: true,
@@ -492,7 +492,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
-        liveSessionRef: true,
+        liveSessionRef: false,
       });
       expect(composite.capabilities("tmux:%1")).toEqual({
         closePane: true,

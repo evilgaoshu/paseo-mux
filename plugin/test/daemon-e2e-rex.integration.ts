@@ -23,7 +23,7 @@ import { createHostClient } from "@getpaseo/client/node";
 import type { PluginRpcContract } from "@getpaseo/plugin";
 import type { z, ZodType } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { parseRexVersionJson } from "../server/rex/client.js";
+import { parseRexVersionJson } from "../server/rex/parse.js";
 import { MUX_BACKEND_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import {
   muxOverviewRpc,

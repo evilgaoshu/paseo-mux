@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { MAX_HOOK_FILE_BYTES, readHookSessionRecord } from "../server/backend/hook-store.js";
-import type { AgentSessionInfo, PaneProcessInfo } from "../server/backend/protocol.js";
+import type { AgentSessionInfo } from "../server/backend/protocol.js";
 import {
   clearSessionRefLayerCacheForTests,
   resolveDiagnosticsSessionRefLayer,
@@ -20,8 +20,6 @@ import { discoverPiSessionRef, type PiInputDeps } from "../server/harness/pi/inp
 import { readHcPersistedResumeState } from "../server/herdr-core/session-resolve.js";
 import { resetLogRateLimitsForTests } from "../server/log.js";
 import { observability } from "../server/observability.js";
-import { resolveBlockSessionRef } from "../server/rex/block-session-ref.js";
-import { RexBlockRegistry, type RexCoreConfig, type RexTransport } from "../server/rex/core.js";
 import { readTmuxSessionHook } from "../server/tmux/hooks.js";
 import { muxDiagnosticsRpc, diagnosticsSchema, type Diagnostics } from "../shared/rpc.js";
 import { FakeBackend } from "./fake-backend.js";
@@ -46,17 +44,6 @@ function assertNoCanaries(haystack: string): void {
   for (const canary of ALL_CANARIES) {
     expect(haystack).not.toContain(canary);
   }
-}
-
-function makeProc(overrides: Partial<PaneProcessInfo> = {}): PaneProcessInfo {
-  return {
-    pane_id: "tmux:%1",
-    shell_pid: 100,
-    foreground_process_group_id: 200,
-    tty: "/dev/ttys001",
-    foreground_processes: [{ pid: 200, name: "claude" }],
-    ...overrides,
-  };
 }
 
 async function startMockPiCompanionSocket(
@@ -446,7 +433,7 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
     expect(auditCaptured(capturedLogs)).toEqual([]);
   });
 
-  it("logs herdr-core terminals.json failures / resume state and Rex resume record outcomes without leaking paths or errors", async () => {
+  it("logs herdr-core terminals.json failures / resume state without leaking paths or errors", async () => {
     process.env.PASEO_MUX_DEBUG = "session-ref";
     const hcDir = await makeTempDir("hc-obs-");
 
@@ -482,64 +469,11 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
     expect(await readHcPersistedResumeState("t2", "codex", null, { hcStateDir: hcDir })).toEqual({ kind: "ambiguous" });
     expect(observability.snapshot()?.sessionRef?.misses?.hc_terminals_unreadable).toBe(1);
 
-    // 4. Rex sibling: unsupported, failed (with secret message + code), cleared, ambiguous
-    const rexConfig: RexCoreConfig = {
-      hookOpts: { hookStateDir: join(hcDir, "no-hooks") },
-      getProbes: () => createAgentProbeTable([]),
-      readProcArgv: async () => null,
-      readProcTty: async () => null,
-    } as unknown as RexCoreConfig;
-    const blocks = new RexBlockRegistry();
-    const block = { id: "block:b1", sessionId: "s1" } as unknown as Parameters<
-      typeof resolveBlockSessionRef
-    >[1];
-    const proc = makeProc({ pane_id: "rex:block:b1" });
-
-    let mode: "unsupported" | "failed" | "cleared" | "ambiguous" = "unsupported";
-    const transport: RexTransport = {
-      run: async () => {
-        if (mode === "unsupported") {
-          throw Object.assign(new Error(`method_not_found ${CANARIES.errorMessage}`), { stderr: "method_not_found" });
-        }
-        if (mode === "failed") {
-          throw Object.assign(new Error(`boom ${CANARIES.errorMessage}`), { code: "ETIMEDOUT" });
-        }
-        if (mode === "cleared") {
-          return { stdout: JSON.stringify([]), stderr: "" };
-        }
-        return {
-          stdout: JSON.stringify([
-            { program: "codex", argv: ["codex", "resume", "rex-id-1"], chosen: false, owner_pid: 200 },
-            { program: "codex", argv: ["codex", "resume", "rex-id-2"], chosen: false, owner_pid: 200 },
-          ]),
-          stderr: "",
-        };
-      },
-    } as unknown as RexTransport;
-
-    mode = "unsupported";
-    await resolveBlockSessionRef({ config: rexConfig, transport, blocks }, block, "codex", proc, {});
-
-    mode = "failed";
-    await resolveBlockSessionRef({ config: rexConfig, transport, blocks }, block, "codex", proc, {});
-
-    mode = "cleared";
-    await resolveBlockSessionRef({ config: rexConfig, transport, blocks }, block, "codex", proc, {}, undefined, {
-      explicitResumeEvent: true,
-    });
-
-    mode = "ambiguous";
-    await resolveBlockSessionRef({ config: rexConfig, transport, blocks }, block, "codex", proc, {});
-
     const joined = capturedLogs.map((e) => e.message).join("\n");
     expect(joined).toContain("level=warn event=hc_terminals_file_unreadable reason=invalid_json");
     expect(joined).toContain("level=debug event=hc_resume_state paneId=hc:t1 agent=codex state=cleared stale=false");
     expect(joined).toContain("level=debug event=hc_resume_state paneId=hc:t1 agent=codex state=stale stale=true");
     expect(joined).toContain("level=debug event=hc_resume_state paneId=hc:t2 agent=codex state=ambiguous stale=true");
-    expect(joined).toContain("level=debug event=rex_resume_records paneId=rex:block:b1 agent=codex reason=unsupported");
-    expect(joined).toContain("level=debug event=rex_resume_records paneId=rex:block:b1 agent=codex reason=failed backendErrorCode=ETIMEDOUT");
-    expect(joined).toContain("level=debug event=rex_resume_records paneId=rex:block:b1 agent=codex reason=cleared");
-    expect(joined).toContain("level=debug event=rex_resume_records paneId=rex:block:b1 agent=codex reason=ambiguous");
     assertNoCanaries(joined);
     expect(auditCaptured(capturedLogs)).toEqual([]);
   });

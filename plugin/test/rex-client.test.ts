@@ -18,38 +18,40 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
+import { clearRexSessionHook, readRexSessionHook, writeRexSessionHook } from "../server/rex/hooks.js";
+import { createRexClient } from "../server/rex/client.js";
 import {
-  clearRexSessionHook,
-  createRexClient,
-  defaultRexCandidatePaths,
   isRexId,
-  isRexPasswordInputMode,
-  mapRexKeyName,
-  mapRexProgramStatus,
-  parseRexFileUrl,
-  parseRexInputModePayload,
-  parseRexModesPayload,
   parseRexPaneId,
   parseRexTabId,
-  parseRexVersionJson,
   parseRexWorkspaceId,
-  readRexSessionHook,
-  resolveRexBin,
-  REX_FORMAT_MAX_BYTES,
   REX_ID_PREFIX,
-  rexBlockLabelName,
   rexFocusArgs,
   rexFocusCommand,
   sanitizeRexBlockFilename,
-  sliceTailLines,
   toRexPaneId,
   toRexTabId,
   toRexWorkspaceId,
-  writeRexSessionHook,
-} from "../server/rex/client.js";
-import { extractResumeArgvs, extractResumeRecords, parseProcessPayload } from "../server/rex/parse-inspect.js";
+} from "../server/rex/ids.js";
+import {
+  isRexPasswordInputMode,
+  mapRexKeyName,
+  parseRexFileUrl,
+  parseRexInputModePayload,
+  parseRexModesPayload,
+  parseRexVersionJson,
+  rexBlockLabelName,
+  sliceTailLines,
+} from "../server/rex/parse.js";
+import { mapRexProgramStatus, parseProcessPayload } from "../server/rex/parse-inspect.js";
 import { isPlainShellForeground } from "../server/shell.js";
-import { defaultReadProcArgv, defaultReadProcTty } from "../server/rex/transport.js";
+import {
+  defaultReadProcArgv,
+  defaultReadProcTty,
+  defaultRexCandidatePaths,
+  resolveRexBin,
+  REX_FORMAT_MAX_BYTES,
+} from "../server/rex/transport.js";
 import { createCompositeBackend } from "../server/backend/composite.js";
 import { PsTableCache } from "../server/backend/ps-table-cache.js";
 import { readHint } from "../server/backend/attach.js";
@@ -187,76 +189,6 @@ describe("Rex ids, helpers, and $REX_BLOCK hook store", () => {
       value: "12345678-1234-1234-1234-1234567890ab",
     });
   });
-
-  it("extracts live Rex program_resume_records `command` arrays, prioritizes chosen/trusted, and preserves legacy argv/words shapes", () => {
-    const livePayload = {
-      records: [
-        {
-          owner: { pid: 2429469, name: "node" },
-          program: "pi",
-          cwd: "/home/yue/repo/rex",
-          reported_at: "2026-12-07T13:04:30Z",
-          chosen: true,
-          trusted: true,
-          rule: "pi",
-          command: ["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"],
-        },
-      ],
-    };
-    expect(extractResumeArgvs(livePayload)).toEqual([["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"]]);
-    expect(extractResumeRecords(livePayload)).toEqual([
-      {
-        argv: ["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"],
-        program: "pi",
-        chosen: true,
-        trusted: true,
-        ownerPid: 2429469,
-        ownerName: "node",
-      },
-    ]);
-
-    // Multiple records: `chosen: true` comes first, then `trusted: true`, then unspecified, then `trusted: false`
-    const multiPayload = {
-      records: [
-        { program: "pi", chosen: false, trusted: false, command: ["pi", "--session", "untrusted-id"] },
-        { program: "pi", chosen: false, command: ["pi", "--session", "unspecified-id"] },
-        { program: "pi", chosen: false, trusted: true, command: ["pi", "--session", "trusted-unchosen-id"] },
-        { program: "pi", chosen: true, trusted: true, command: ["pi", "--session", "chosen-id"] },
-        { program: "pi", chosen: false, trusted: true, command: [] },
-      ],
-    };
-    expect(extractResumeArgvs(multiPayload)).toEqual([
-      ["pi", "--session", "chosen-id"],
-      ["pi", "--session", "trusted-unchosen-id"],
-      ["pi", "--session", "unspecified-id"],
-      ["pi", "--session", "untrusted-id"],
-    ]);
-
-    // Backward compatibility with legacy `argv`, `record`, `words`, and plain string arrays
-    expect(extractResumeArgvs({ records: [{ argv: ["pi", "--session", "/a/b.jsonl"] }] })).toEqual([
-      ["pi", "--session", "/a/b.jsonl"],
-    ]);
-    expect(extractResumeArgvs({ record: { command: ["claude", "--resume", "abc-1234"] } })).toEqual([
-      ["claude", "--resume", "abc-1234"],
-    ]);
-    expect(
-      extractResumeArgvs({
-        words: {
-          "100": { argv: ["codex", "resume", "cx-1111"] },
-          "200": ["pi", "--session", "pi-2222"],
-        },
-      }),
-    ).toEqual([
-      ["codex", "resume", "cx-1111"],
-      ["pi", "--session", "pi-2222"],
-    ]);
-    // When both `command` and `argv` are present on the same record, prefer `command` without duplicating
-    expect(
-      extractResumeArgvs({
-        records: [{ command: ["pi", "--session", "from-command"], argv: ["pi", "--session", "from-argv"] }],
-      }),
-    ).toEqual([["pi", "--session", "from-command"]]);
-  });
 });
 
 describe("RexClient (mocked execRex runner)", () => {
@@ -365,12 +297,6 @@ describe("RexClient (mocked execRex runner)", () => {
           if (method === "pwd") return { stdout: JSON.stringify("file://host/home/u/my%20repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify({ title: blockId }), stderr: "" };
           if (method === "program_status") return { stdout: JSON.stringify({ records: statusByBlock[blockId] ? [statusByBlock[blockId]] : [] }), stderr: "" };
-          if (method === "program_resume_records") {
-            if (blockId === "block:b-pi") {
-              return { stdout: JSON.stringify({ records: [{ argv: ["pi", "--session", "/home/u/.pi/s1.jsonl"] }] }), stderr: "" };
-            }
-            return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          }
           if (method === "process") {
             if (blockId === "block:b-claude") {
               return { stdout: JSON.stringify({ child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
@@ -379,7 +305,7 @@ describe("RexClient (mocked execRex runner)", () => {
               return { stdout: JSON.stringify({ child: { pid: 4200, name: "bash" }, foreground: { pid: 4201, name: "agy", argv0: "agy", cwd: "/repo" } }), stderr: "" };
             }
             if (blockId === "block:b-pi") {
-              return { stdout: JSON.stringify({ child: { pid: 4300, name: "bash" }, foreground: { pid: 4301, name: "pi", argv0: "pi", cwd: "/repo" } }), stderr: "" };
+              return { stdout: JSON.stringify({ child: { pid: 4300, name: "bash" }, foreground: { pid: 4301, name: "pi", argv0: "pi", argv: ["pi", "--session", "/home/u/.pi/s1.jsonl"], cwd: "/repo" } }), stderr: "" };
             }
             return { stdout: JSON.stringify({ child: { pid: 4400, name: "dash" }, foreground: { pid: 4400, name: "dash", argv0: "/bin/sh", cwd: "/repo" } }), stderr: "" };
           }
@@ -425,7 +351,7 @@ describe("RexClient (mocked execRex runner)", () => {
     expect(agents.agents.map((a) => [a.pane_id, a.agent, a.agent_status, a.agent_session?.source, a.agent_session?.value])).toEqual([
       ["rex:block:b-claude", "claude", "done", "rex:claude-pid", "33333333-4444-4555-8666-777777777777"],
       ["rex:block:b-agy", "agy", "working", "rex:agy", "22222222-3333-4444-8555-666666666666"],
-      ["rex:block:b-pi", "pi", "blocked", "rex:resume:pi", "/home/u/.pi/s1.jsonl"],
+      ["rex:block:b-pi", "pi", "blocked", "rex:pi", "/home/u/.pi/s1.jsonl"],
     ]);
 
     // Process info
@@ -594,7 +520,6 @@ describe("RexClient (mocked execRex runner)", () => {
           const method = rest[rest.indexOf("-b") + 2];
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("agy"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           const booted = pollCount >= 2;
           if (method === "program_status") {
             pollCount += 1;
@@ -829,7 +754,6 @@ describe("RexClient live validation reads", () => {
         if (method === "process") return { stdout: JSON.stringify({ child: { pid: state.pid - 7 }, foreground: { pid: state.pid, name: "node", argv0: "pi", cwd: "/repo" } }), stderr: "" };
         if (method === "title") return { stdout: JSON.stringify({ title: "π" }), stderr: "" };
         if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: state.status }] }), stderr: "" };
-        if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
         return { stdout: "{}", stderr: "" };
       }
       return { stdout: "", stderr: "" };
@@ -1033,7 +957,6 @@ describe("RexClient live validation reads", () => {
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: statusByBlock[blockId] ? [statusByBlock[blockId]] : [] }), stderr: "" };
           }
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "process") return { stdout: JSON.stringify(procByBlock[blockId] ?? {}), stderr: "" };
         }
         return { stdout: "{}", stderr: "" };
@@ -1152,7 +1075,6 @@ describe("RexClient live validation reads", () => {
           const method = rest[rest.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "process") {
             return { stdout: JSON.stringify({ child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
           }
@@ -1217,7 +1139,6 @@ describe("RexClient live validation reads", () => {
           const method = rest[rest.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "process") {
             return { stdout: JSON.stringify({ child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
           }
@@ -1278,7 +1199,6 @@ describe("RexClient live validation reads", () => {
           const method = rest[rest.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "process") {
             return { stdout: JSON.stringify({ child: { pid: 4000, name: "bash" }, foreground: { pid: 4100, name: "claude", argv0: "claude", cwd: "/repo" } }), stderr: "" };
           }
@@ -1468,127 +1388,6 @@ describe("RexClient live validation reads", () => {
     // Ordinary key lists keep the original argv (no `--`)
     await client.request("pane.send_keys", { pane_id: "rex:block:b-1", keys: ["enter"] });
     expect(recorded.at(-1)?.args).toEqual(["--autostart=false", "send-key", "-s", "session:s-1", "-b", "block:b-1", "enter"]);
-  });
-
-  it("resolves live Rex `program_resume_records` (`command` + `chosen`) for Pi and skips mismatched agent program records", async () => {
-    const client = createRexClient({
-      home: dir,
-      hookStateDir: join(dir, "live-resume-hooks"),
-      env: {},
-      readProcArgv: async () => null,
-      execRex: async (args) => {
-        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
-        if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
-        if (rest[0] === "ls") {
-          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
-        }
-        if (rest[0] === "window" && rest[1] === "ls") {
-          return {
-            stdout: JSON.stringify({
-              active_window_id: "window:w-1",
-              windows: [
-                {
-                  window_id: "window:w-1",
-                  label: "Main",
-                  focused_block_id: "block:fde355",
-                  layers: [
-                    {
-                      blocks: [
-                        { block_id: "block:fde355", label: "pi", creator_name: "com.superlogical.terminal" },
-                        { block_id: "block:stale", label: "pi", creator_name: "com.superlogical.terminal" },
-                      ],
-                    },
-                  ],
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (rest[0] === "block" && rest[1] === "call") {
-          const bIdx = rest.indexOf("-b");
-          const blockId = rest[bIdx + 1]!;
-          const method = rest[bIdx + 2]!;
-          if (method === "pwd") return { stdout: JSON.stringify("file://host/home/yue/repo/rex"), stderr: "" };
-          if (method === "title") return { stdout: JSON.stringify({ title: "pi" }), stderr: "" };
-          if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: "idle" }] }), stderr: "" };
-          if (method === "process") {
-            return {
-              stdout: JSON.stringify({
-                child: { pid: 2429362, name: "bash" },
-                foreground: { pid: 2429469, name: "node", argv0: "pi", cwd: "/home/yue/repo/rex" },
-              }),
-              stderr: "",
-            };
-          }
-          if (method === "program_resume_records") {
-            if (blockId === "block:fde355") {
-              return {
-                stdout: JSON.stringify({
-                  records: [
-                    {
-                      owner: { pid: 2429000, name: "codex" },
-                      program: "codex",
-                      chosen: false,
-                      trusted: true,
-                      command: ["codex", "--session", "codex-old-session"],
-                    },
-                    {
-                      owner: { pid: 2429400, name: "node" },
-                      program: "pi",
-                      chosen: false,
-                      trusted: true,
-                      command: ["pi", "--session", "older-pi-session-id"],
-                    },
-                    {
-                      owner: { pid: 2429469, name: "node" },
-                      program: "pi",
-                      cwd: "/home/yue/repo/rex",
-                      reported_at: "2026-12-07T13:04:30Z",
-                      chosen: true,
-                      trusted: true,
-                      rule: "pi",
-                      command: ["pi", "--session", "01a2509b-0737-7189-abf0-f96735dcb049"],
-                    },
-                  ],
-                }),
-                stderr: "",
-              };
-            }
-            // Only a foreign program's record (codex) on a block now running pi: must NOT be misread as Pi's session
-            return {
-              stdout: JSON.stringify({
-                records: [
-                  {
-                    owner: { pid: 2429000, name: "codex" },
-                    program: "codex",
-                    chosen: true,
-                    trusted: true,
-                    command: ["codex", "--session", "codex-foreign-id"],
-                  },
-                ],
-              }),
-              stderr: "",
-            };
-          }
-        }
-        return { stdout: "{}", stderr: "" };
-      },
-    });
-    try {
-      const agents = AgentListResultSchema.parse(await client.request("agent.list"));
-      const piMain = agents.agents.find((a) => a.pane_id === "rex:block:fde355");
-      expect(piMain?.agent_session).toEqual({
-        source: "rex:resume:pi",
-        agent: "pi",
-        kind: "id",
-        value: "01a2509b-0737-7189-abf0-f96735dcb049",
-      });
-      const piStale = agents.agents.find((a) => a.pane_id === "rex:block:stale");
-      expect(piStale?.agent_session).toBeNull();
-    } finally {
-      client.dispose();
-    }
   });
 
   it("takes the shell below macOS `/usr/bin/login` as shell_pid, so an idle login shell reads as idle", () => {
@@ -1802,7 +1601,7 @@ describe("RexClient live validation reads", () => {
           const method = rest[rest.indexOf("-b") + 2];
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify({ title: bid }), stderr: "" };
-          if (method === "program_status" || method === "program_resume_records") {
+          if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           }
           if (method === "process") {
@@ -1979,7 +1778,7 @@ describe("RexClient live validation reads", () => {
           const method = rest[rest.indexOf("-b") + 2];
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
-          if (method === "program_status" || method === "program_resume_records") {
+          if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           }
           if (method === "process") {
@@ -2156,7 +1955,6 @@ describe("RexClient security hardening (issue #154)", () => {
           const method = rest[bIdx + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify(blockId), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") {
             return {
               stdout: JSON.stringify({
@@ -2250,7 +2048,6 @@ describe("RexClient security hardening (issue #154)", () => {
           const method = rest[rest.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") return { stdout: JSON.stringify({ records: currentStatus ? [currentStatus] : [] }), stderr: "" };
           if (method === "process") return { stdout: JSON.stringify(currentProc), stderr: "" };
         }
@@ -2346,7 +2143,6 @@ describe("RexClient security hardening (issue #154)", () => {
           const method = rest[bIdx + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [{ app: "claude-code", state: "idle", title: "Claude" }] }), stderr: "" };
           }
@@ -2429,7 +2225,6 @@ describe("RexClient security hardening (issue #154)", () => {
           const method = cmdArgs[cmdArgs.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file:///repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("pi"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "pi", state: "done" }] }), stderr: "" };
           if (method === "process") return { stdout: JSON.stringify(liveProc), stderr: "" };
         }
@@ -2489,7 +2284,6 @@ describe("RexClient security hardening (issue #154)", () => {
           const method = rest[rest.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify("claude"), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle" }] }), stderr: "" };
           if (method === "process") {
             return {
@@ -2625,7 +2419,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     expect(sliceTailLines("L1\nL2\n", 5)).toBe("L1\nL2\n");
   });
 
-  it("caps capture via terminal.format max_bytes, honors source: 'visible' via terminal.size, and reads bounded tail via blob_read", async () => {
+  it("caps capture via terminal.format max_bytes, honors source: 'visible' via terminal.size, and reads the tail with one bounded blob_read", async () => {
     const formatCalls: Array<Record<string, unknown>> = [];
     const blobCalls: Array<Record<string, unknown>> = [];
     let captureFallbackCount = 0;
@@ -2641,7 +2435,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     const vtLines = Array.from({ length: 12 }, (_, idx) => `\x1b[32mrow-${idx + 1}\x1b[0m`);
     const vtContent = `${vtLines.join("\n")}\n`;
 
-    let scenario: "single-vt" | "huge-blob" | "huge-blob-no-total" | "multibyte-chunked" | "fallback" = "single-vt";
+    let scenario: "single-vt" | "huge-blob" | "huge-blob-no-total" | "multibyte-chunked" | "short-tail" | "fallback" = "single-vt";
     const utf8Text = "你好世界-line-1\n🚀表情符号-line-2\n最終行-line-3\n";
     const utf8Buf = Buffer.from(utf8Text, "utf8");
 
@@ -2719,10 +2513,8 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
             const id = parsedArg.id as number;
             const offset = (parsedArg.offset as number) ?? 0;
             if (id === 9) {
-              const nextEnd = Math.min(utf8Buf.length, offset + 18);
-              // Snap to valid UTF-8 boundary (don't split inside a multi-byte char)
-              let end = nextEnd;
-              while (end < utf8Buf.length && (utf8Buf[end]! & 0xc0) === 0x80) end += 1;
+              // `short-tail`: the server returns less than asked for, so the read must not be shown as the end.
+              const end = scenario === "short-tail" ? Math.min(utf8Buf.length, offset + 18) : utf8Buf.length;
               const data = utf8Buf.subarray(offset, end).toString("utf8");
               return {
                 stdout: JSON.stringify({ id, data, total: utf8Buf.length, eof: end >= utf8Buf.length }),
@@ -2761,14 +2553,14 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     );
     expect(visibleLimited.read.text).toBe("row-11\nrow-12\n");
 
-    // 3. Huge ~2 MiB scrollback with `source: "visible"`: jumps straight to tail in 1 `blob_read` call (never streaming 2 MiB!).
+    // 3. Huge ~2 MiB scrollback with `source: "visible"`: one `blob_read` straight at the tail (never streaming 2 MiB).
     scenario = "huge-blob";
     blobCalls.length = 0;
     const hugeVisible = PaneReadResultSchema.parse(
       await client.readPane("rex:block:b-1", { source: "visible", stripAnsi: true }),
     );
-    expect(blobCalls.length).toBeLessThanOrEqual(2);
-    expect((blobCalls[0]?.offset as number)).toBeGreaterThan(hugeBuf.length - 300_000);
+    expect(blobCalls).toHaveLength(1);
+    expect(blobCalls[0]).toMatchObject({ id: 7, offset: hugeBuf.length - REX_FORMAT_MAX_BYTES, max_bytes: REX_FORMAT_MAX_BYTES });
     expect(hugeVisible.read.text.trimEnd().split("\n")).toEqual([
       `line-19997:${lineBody}`,
       `line-19998:${lineBody}`,
@@ -2776,32 +2568,33 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       `line-20000:${lineBody}`,
     ]);
 
-    // 4. Older server omitting `total` & `eof` on `format` still discovers `total` on first `blob_read` and jumps to tail.
+    // 4. A server that omits `total` on `format` gets no `blob_read`: the read falls back to `rex capture`.
     scenario = "huge-blob-no-total";
     blobCalls.length = 0;
-    const hugeNoTotal = PaneReadResultSchema.parse(
-      await client.readPane("rex:block:b-1", { source: "recent-unwrapped", lines: 2, stripAnsi: true }),
-    );
+    await client.readPane("rex:block:b-1", { source: "recent-unwrapped", lines: 2, stripAnsi: true });
     expect(formatCalls.at(-1)).toMatchObject({ format: "text", trim: true, unwrap: true, max_bytes: REX_FORMAT_MAX_BYTES });
-    expect(blobCalls.length).toBeLessThanOrEqual(4);
-    expect(hugeNoTotal.read.text.trimEnd().split("\n")).toEqual([
-      `line-19999:${lineBody}`,
-      `line-20000:${lineBody}`,
-    ]);
+    expect(blobCalls).toHaveLength(0);
+    expect(captureFallbackCount).toBe(1);
 
-    // 5. Multi-byte UTF-8 chunked `blob_read` advances offset by UTF-8 byte length (not UTF-16 `.length`).
+    // 5. The tail continues right after the multi-byte UTF-8 head: offset is its UTF-8 byte length (not UTF-16 `.length`).
     scenario = "multibyte-chunked";
     blobCalls.length = 0;
     const utf8Read = PaneReadResultSchema.parse(await client.readPane("rex:block:b-1", { stripAnsi: true }));
     expect(utf8Read.read.text).toBe(utf8Text);
-    expect(blobCalls[0]?.offset).toBe(12);
+    expect(blobCalls).toEqual([{ id: 9, offset: 12, max_bytes: utf8Buf.length - 12 }]);
 
-    // 6. Fallback to `rex capture` when `block call format` returns `method_not_found`.
+    // 6. A short tail read is never shown as the end of the screen: fall back to `rex capture`.
+    scenario = "short-tail";
+    const shortTail = PaneReadResultSchema.parse(await client.readPane("rex:block:b-1", { stripAnsi: true }));
+    expect(captureFallbackCount).toBe(2);
+    expect(shortTail.read.text).toContain("fallback-5");
+
+    // 7. Fallback to `rex capture` when `block call format` returns `method_not_found`.
     scenario = "fallback";
     const fallbackRead = PaneReadResultSchema.parse(
       await client.readPane("rex:block:b-1", { source: "visible", stripAnsi: true }),
     );
-    expect(captureFallbackCount).toBe(1);
+    expect(captureFallbackCount).toBe(3);
     expect(fallbackRead.read.text).toBe("fallback-2\nfallback-3\nfallback-4\nfallback-5\n");
   });
 
@@ -2847,7 +2640,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
           const method = rest[rest.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://localhost/repo" }), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: fgIsShell ? [] : [{ app: "claude", state: "idle" }] }), stderr: "" };
           }
@@ -3037,7 +2829,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
           const method = rest[rest.indexOf("-b") + 2]!;
           if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://localhost/repo" }), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           if (method === "program_status") {
             return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle" }] }), stderr: "" };
           }
@@ -3195,7 +2986,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         const method = rest[rest.indexOf("-b") + 2]!;
         if (method === "pwd") return { stdout: JSON.stringify({ pwd: "file://localhost/repo" }), stderr: "" };
         if (method === "title") return { stdout: JSON.stringify({ title: "Claude" }), stderr: "" };
-        if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
         if (method === "program_status") {
           return { stdout: JSON.stringify({ records: [{ app: "claude", state: "idle" }] }), stderr: "" };
         }
@@ -3290,9 +3080,9 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     client3.dispose();
   });
 
-  it("ping() skips raw block enumeration when `rex server status --json` omits `blocks`, and `agentList()` skips `program_resume_records` when `--restore=false`", async () => {
+  it("ping() skips raw block enumeration when `rex server status --json` omits `blocks`, and `agentList()` never reads `program_resume_records`", async () => {
     const calls: string[][] = [];
-    let serverArgv: string[] = ["rex", "server", "run", "--restore=false"];
+    const serverArgv: string[] = ["rex", "server", "run"];
     const client = createRexClient({
       home: dir,
       hookStateDir: join(dir, "ping-fast-hooks"),
@@ -3341,7 +3131,6 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
           if (method === "pwd") return { stdout: JSON.stringify("file://host/work"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify({ title: "claude" }), stderr: "" };
           if (method === "program_status") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
-          if (method === "program_resume_records") return { stdout: JSON.stringify({ records: [] }), stderr: "" };
           return { stdout: JSON.stringify({}), stderr: "" };
         }
         return { stdout: JSON.stringify({}), stderr: "" };
@@ -3354,17 +3143,10 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       expect((pong.capabilities as Record<string, unknown>).blocks).toBeUndefined();
       expect(calls.some((c) => c.includes("ls"))).toBe(false);
 
-      // 2. With `--restore=false` observed during ping(), agentList() must NOT call `program_resume_records`.
+      // 2. agentList() resolves session refs from local evidence only and never asks for `program_resume_records`.
       calls.length = 0;
       await client.agentList();
       expect(calls.some((c) => c.includes("program_resume_records"))).toBe(false);
-
-      // 3. When restore is enabled on the server, agentList() calls `program_resume_records` again.
-      serverArgv = ["rex", "server", "run", "--restore=true"];
-      await client.ping();
-      calls.length = 0;
-      await client.agentList();
-      expect(calls.some((c) => c.includes("program_resume_records"))).toBe(true);
     } finally {
       client.dispose();
     }

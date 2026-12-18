@@ -6,12 +6,7 @@ import type {
   PaneProcessInfoResult,
 } from "../backend/protocol.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
-import {
-  blockCallJson,
-  blockCallJsonResult,
-  blockCallPwdResult,
-  enrichLocalProcess,
-} from "./block-call.js";
+import { blockCallJson, blockCallJsonResult, blockCallPwdResult, enrichLocalProcess } from "./block-call.js";
 import {
   detectRexAgentKind,
   inspectRexBlock,
@@ -29,11 +24,7 @@ import {
   type RexTerminalModes,
   type RexTerminalSize,
 } from "./parse.js";
-import {
-  mapRexProgramStatus,
-  parseProcessPayload,
-  parseProgramStatusPayload,
-} from "./parse-inspect.js";
+import { mapRexProgramStatus, parseProcessPayload, parseProgramStatusPayload } from "./parse-inspect.js";
 import type { RexBlockInspectOptions, RexHostSnapshots } from "./snapshot.js";
 
 export type { InspectedRexBlock } from "./block-inspect.js";
@@ -54,11 +45,7 @@ export class RexInspector {
     this.config = deps.config;
     this.transport = deps.transport;
     this.snapshots = deps.snapshots;
-    this.inspectDeps = {
-      config: deps.config,
-      transport: deps.transport,
-      blocks: deps.blocks,
-    };
+    this.inspectDeps = { config: deps.config, transport: deps.transport, blocks: deps.blocks };
   }
 
   /**
@@ -70,24 +57,22 @@ export class RexInspector {
     const hit = cached ? this.snapshots.freshSnapshot()?.processByPaneId.get(paneId) : undefined;
     if (hit) return { type: "pane_process_info", process_info: hit };
     const block = await this.resolveBlockTarget(paneId, options, !cached);
-    const [procRes, pwdRes] = await Promise.all([
-      blockCallJsonResult(this.transport, block.sessionId, block.id, "process", options),
+    const [procRaw, pwdRes] = await Promise.all([
+      this.readProcess(block, options),
       blockCallPwdResult(this.transport, block.sessionId, block.id, options),
     ]);
-    if (procRes.status === "not_found" || pwdRes.status === "not_found") {
-      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
-    }
-    if (procRes.status === "failed") {
-      throw procRes.error;
-    }
-    const procRaw = procRes.status === "ok" ? procRes.value : null;
-    const pwd = pwdRes.status === "ok" ? pwdRes.value : null;
-    const proc = parseProcessPayload(toRexPaneId(block.id), procRaw, pwd);
+    if (pwdRes.status === "not_found") throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    const proc = parseProcessPayload(toRexPaneId(block.id), procRaw, pwdRes.status === "ok" ? pwdRes.value : null);
     await enrichLocalProcess(this.config, proc, procRaw);
-    return {
-      type: "pane_process_info",
-      process_info: proc,
-    };
+    return { type: "pane_process_info", process_info: proc };
+  }
+
+  /** Live `block call process` payload; a missing block is `pane_not_found` and a failed read throws (never a fact). */
+  private async readProcess(block: Pick<RawRexBlock, "sessionId" | "id">, options: RequestOptions): Promise<unknown> {
+    const res = await blockCallJsonResult(this.transport, block.sessionId, block.id, "process", options);
+    if (res.status === "not_found") throw new BackendError("pane_not_found", `Rex block not found: ${toRexPaneId(block.id)}`);
+    if (res.status === "failed") throw res.error;
+    return res.status === "ok" ? res.value : null;
   }
 
   async inspectProcessIdentity(paneId: string, options: RequestOptions = {}, cached = false): Promise<PaneProcessIdentityResult> {
@@ -102,14 +87,7 @@ export class RexInspector {
       });
     }
     const block = await this.resolveBlockTarget(paneId, options, !cached);
-    const procRes = await blockCallJsonResult(this.transport, block.sessionId, block.id, "process", options);
-    if (procRes.status === "not_found") {
-      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
-    }
-    if (procRes.status === "failed") {
-      throw procRes.error;
-    }
-    const procRaw = procRes.status === "ok" ? procRes.value : null;
+    const procRaw = await this.readProcess(block, options);
     const proc = parseProcessPayload(toRexPaneId(block.id), procRaw, null);
     if (!cached && proc.foreground_unknown) {
       throw new BackendError("unavailable", `Could not verify foreground process identity for Rex pane ${paneId}`);
@@ -137,8 +115,7 @@ export class RexInspector {
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<RexInputMode | null> {
-    const raw = await blockCallJson(this.transport, block.sessionId, block.id, "input_mode", options);
-    return parseRexInputModePayload(raw);
+    return parseRexInputModePayload(await blockCallJson(this.transport, block.sessionId, block.id, "input_mode", options));
   }
 
   /** Query `com.superlogical.terminal.modes` (`screen: primary|alternate`, `bracketed_paste`); `null` when unsupported. */
@@ -146,8 +123,7 @@ export class RexInspector {
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<RexTerminalModes | null> {
-    const raw = await blockCallJson(this.transport, block.sessionId, block.id, "modes", options);
-    return parseRexModesPayload(raw);
+    return parseRexModesPayload(await blockCallJson(this.transport, block.sessionId, block.id, "modes", options));
   }
 
   /** Query `input_mode` and `modes` in parallel right before automated writes. */
@@ -167,8 +143,7 @@ export class RexInspector {
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<RexTerminalSize | null> {
-    const raw = await blockCallJson(this.transport, block.sessionId, block.id, "size", options);
-    return parseRexSizePayload(raw);
+    return parseRexSizePayload(await blockCallJson(this.transport, block.sessionId, block.id, "size", options));
   }
 
   /** Live, uncached foreground process payload check (`block call process` only, without `program_status` or `ps` argv scan). */
@@ -176,15 +151,7 @@ export class RexInspector {
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<PaneProcessInfo> {
-    const paneId = toRexPaneId(block.id);
-    const procRes = await blockCallJsonResult(this.transport, block.sessionId, block.id, "process", options);
-    if (procRes.status === "not_found") {
-      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
-    }
-    if (procRes.status === "failed") {
-      throw procRes.error;
-    }
-    return parseProcessPayload(paneId, procRes.status === "ok" ? procRes.value : null, null);
+    return parseProcessPayload(toRexPaneId(block.id), await this.readProcess(block, options), null);
   }
 
   /** Live, uncached foreground process group check performed immediately before guarded text writes. */
@@ -202,20 +169,12 @@ export class RexInspector {
     options: RequestOptions,
   ): Promise<{ proc: PaneProcessInfo; agentKind: string | null; status: AgentStatus }> {
     const paneId = toRexPaneId(block.id);
-    const [procRes, progStatusRes] = await Promise.all([
-      blockCallJsonResult(this.transport, block.sessionId, block.id, "process", options),
+    const [procRaw, progStatusRes] = await Promise.all([
+      this.readProcess(block, options),
       blockCallJsonResult(this.transport, block.sessionId, block.id, "program_status", options),
     ]);
-    if (procRes.status === "not_found" || progStatusRes.status === "not_found") {
-      throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
-    }
-    if (procRes.status === "failed") {
-      throw procRes.error;
-    }
-    if (progStatusRes.status === "failed") {
-      throw progStatusRes.error;
-    }
-    const procRaw = procRes.status === "ok" ? procRes.value : null;
+    if (progStatusRes.status === "not_found") throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    if (progStatusRes.status === "failed") throw progStatusRes.error;
     const progStatusRaw = progStatusRes.status === "ok" ? progStatusRes.value : null;
     const proc = parseProcessPayload(paneId, procRaw, null);
     await enrichLocalProcess(this.config, proc, procRaw, { skipTty: true });

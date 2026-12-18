@@ -31,7 +31,7 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
-import { parseRexVersionJson } from "../server/rex/client.js";
+import { parseRexVersionJson } from "../server/rex/parse.js";
 import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { muxPendingSteersRpc, type PendingSteersSnapshot, pendingSteersSnapshotSchema } from "../shared/pending-steers.js";
 import {

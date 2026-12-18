@@ -64,9 +64,7 @@ export async function resolveRexLocalHookStatus(
   dirListing?: HookEventDirListing,
 ): Promise<HookStatusReadResult | undefined> {
   if (!config.preferHookStatus()) return undefined;
-  if (state.agentKind === null || state.stale) {
-    return undefined;
-  }
+  if (state.agentKind === null || state.stale) return undefined;
   if (state.proc.foreground_unknown) {
     return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "foregroundUnknown" };
   }
@@ -147,100 +145,77 @@ export function buildInspectedBlock(
   const fgCwd = proc.foreground_processes[0]?.cwd ?? cwd;
   const revision = blocks.revisionByBlock.get(paneId) ?? 1;
 
-  const pane: PaneInfo = {
+  // Fields shared by the pane row and its agent (or pending launch) row.
+  const common = {
     pane_id: paneId,
     terminal_id: paneId,
     workspace_id: workspaceId,
     tab_id: tabId,
     focused: block.focused,
-    number: block.index + 1,
     cwd,
     foreground_cwd: fgCwd,
+    terminal_title: titleRaw,
+    terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
+    state_labels: {},
+    tokens: {},
+    revision,
+    ...(state.stale ? { stale: true } : {}),
+  };
+  const pane: PaneInfo = {
+    ...common,
+    number: block.index + 1,
     restore_error: null,
     label: customName ?? rawTitle,
     agent: agentKind,
     title: rawTitle,
-    terminal_title: titleRaw,
-    terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
     display_agent: agentKind,
     agent_status: status,
-    state_labels: {},
-    tokens: {},
     agent_session: agentSession,
     scroll: null,
-    revision,
-    ...(state.stale ? { stale: true } : {}),
   };
 
   if (agentKind !== null) {
     blocks.pendingLaunches.delete(paneId);
   }
-  const rawPending = blocks.pendingLaunches.get(paneId);
-  let pendingLaunch: typeof rawPending;
-  if (rawPending && config.now() - rawPending.startedAt < 60_000) {
-    pendingLaunch = rawPending;
-  } else if (rawPending) {
+  let pendingLaunch = blocks.pendingLaunches.get(paneId);
+  if (pendingLaunch && config.now() - pendingLaunch.startedAt >= 60_000) {
     blocks.pendingLaunches.delete(paneId);
+    pendingLaunch = undefined;
   }
 
   const seqState = blocks.blockStates.observe(paneId, status, startWriteEpoch, {
     stale: Boolean(state.stale),
     rule: statusRule,
   });
+  const seqs = { state_change_seq: seqState.stateChangeSeq, completion_seq: seqState.completionSeq };
 
   const agent: AgentInfo | null = agentKind
     ? {
-        terminal_id: paneId,
+        ...common,
+        ...seqs,
         name: customName,
         agent: agentKind,
         title: rawTitle,
-        terminal_title: titleRaw,
-        terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
         display_agent: agentKind,
         agent_status: status,
         screen_detection_skipped: Boolean(progStatus?.state),
-        state_labels: {},
-        tokens: {},
         agent_session: agentSession,
-        workspace_id: workspaceId,
-        tab_id: tabId,
-        pane_id: paneId,
-        focused: block.focused,
         launch_pending: false,
         interactive_ready: status === "idle" || status === "done",
-        state_change_seq: seqState.stateChangeSeq,
-        completion_seq: seqState.completionSeq,
-        cwd,
-        foreground_cwd: fgCwd,
-        revision,
-        ...(state.stale ? { stale: true } : {}),
       }
     : pendingLaunch
       ? {
-          terminal_id: paneId,
+          ...common,
+          ...seqs,
           name: customName ?? pendingLaunch.name,
           agent: null,
           title: rawTitle ?? pendingLaunch.name,
-          terminal_title: titleRaw,
-          terminal_title_stripped: titleRaw ? stripAnsi(titleRaw) : null,
           display_agent: pendingLaunch.kind,
           agent_status: "unknown",
           screen_detection_skipped: false,
-          state_labels: {},
-          tokens: {},
           agent_session: null,
-          workspace_id: workspaceId,
-          tab_id: tabId,
-          pane_id: paneId,
-          focused: block.focused,
           launch_pending: true,
           interactive_ready: false,
-          state_change_seq: seqState.stateChangeSeq,
-          completion_seq: seqState.completionSeq,
-          cwd,
-          foreground_cwd: fgCwd,
-          revision,
-          ...(state.stale ? { stale: true } : {}),
         }
       : null;
 
@@ -323,9 +298,7 @@ export async function inspectRexBlock(
   }
 
   const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-  const agentSession = agentKind
-    ? await resolveBlockSessionRef(deps, block, agentKind, proc, options, canPreserve ? prevState : undefined)
-    : null;
+  const agentSession = agentKind ? await resolveBlockSessionRef(config, block, agentKind, proc) : null;
   const nextState: RexBlockInspectState = {
     block,
     pwd,
@@ -337,8 +310,6 @@ export async function inspectRexBlock(
     stale,
     consecutiveFailures: failures,
   };
-  const hookResult = config.preferHookStatus()
-    ? await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing)
-    : undefined;
+  const hookResult = await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing);
   return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult);
 }

@@ -198,7 +198,7 @@ function defaultCapabilitiesForSlot(slot: BackendSlot, paneId?: string): Backend
     terminalAttach: slot !== "rex",
     ansiScreenRead: slot !== "herdr-core",
     nativeInterrupt: slot === "herdr-core",
-    liveSessionRef: slot === "rex" || (slot === "herdr-core" && (!paneId || remoteHostOf(paneId) === null)),
+    liveSessionRef: slot === "herdr-core" && (!paneId || remoteHostOf(paneId) === null),
     requireRecognisedInputBox: slot === "herdr-core",
   };
 }

@@ -14,15 +14,11 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
-import {
-  createRexClient,
-  mapRexProgramStatus,
-  parseRexFileUrl,
-  parseRexVersionJson,
-  REX_BLOCK_EVENT_ARGV_MAX_BYTES,
-  rexFocusArgs,
-} from "../server/rex/client.js";
-import { extractResumeArgvs, parseProcessPayload, parseProgramStatusPayload } from "../server/rex/parse-inspect.js";
+import { createRexClient } from "../server/rex/client.js";
+import { parseRexFileUrl, parseRexVersionJson } from "../server/rex/parse.js";
+import { REX_BLOCK_EVENT_ARGV_MAX_BYTES } from "../server/rex/transport.js";
+import { rexFocusArgs } from "../server/rex/ids.js";
+import { mapRexProgramStatus, parseProcessPayload, parseProgramStatusPayload } from "../server/rex/parse-inspect.js";
 import {
   createNormalizationContext,
   main as runRecordRexFixtures,
@@ -246,10 +242,6 @@ if (rest[0] === "block" && rest[1] === "call") {
     process.stdout.write(JSON.stringify({ records: [] }) + "\\n");
     process.exit(0);
   }
-  if (method === "program_resume_records") {
-    process.stdout.write(JSON.stringify({ records: [] }) + "\\n");
-    process.exit(0);
-  }
   process.stderr.write("unknown block method: " + method + "\\n");
   process.exit(1);
 }
@@ -384,11 +376,6 @@ async function replayBundleThroughParsersAndClient(bundle: RexFixtureBundle, wor
   if (blockStatus && blockStatus.exitCode === 0) {
     const st = parseProgramStatusPayload(blockStatus.parsed);
     expect(["unknown", "idle", "working", "blocked", "done"]).toContain(mapRexProgramStatus(st));
-  }
-
-  const blockResume = bundle.byId.get("block-call-program-resume-records");
-  if (blockResume && blockResume.exitCode === 0) {
-    expect(Array.isArray(extractResumeArgvs(blockResume.parsed))).toBe(true);
   }
 
   // 2. End-to-end replay through `createRexClient`.

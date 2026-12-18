@@ -32,7 +32,9 @@ import { HookDecisionBroker } from "../server/hook-decision-broker.js";
 import type { HookDecisionConnection, HookDecisionReply } from "../server/hook-decision-server.js";
 import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-core/client.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
-import { createRexClient, type RexClient, type RexExecFn, writeRexSessionHook } from "../server/rex/client.js";
+import { createRexClient, type RexClient } from "../server/rex/client.js";
+import type { RexExecFn } from "../server/rex/transport.js";
+import { writeRexSessionHook } from "../server/rex/hooks.js";
 import { createTmuxClient, TMUX_FIELD_SEP, type TmuxClient, type TmuxExecFn } from "../server/tmux/client.js";
 import { writeTmuxSessionHook } from "../server/tmux/hooks.js";
 import { muxSettings } from "../shared/settings.js";
@@ -2582,9 +2584,6 @@ describe("rex hook-first status (Phase 2b)", () => {
         if (method === "program_status") {
           const st = localProgState;
           return { stdout: JSON.stringify({ records: [{ id: "1", app: "claude", state: st }] }), stderr: "" };
-        }
-        if (method === "program_resume_records") {
-          return { stdout: JSON.stringify({ records: [] }), stderr: "" };
         }
         if (method === "input_mode") {
           return { stdout: JSON.stringify({ echo: true, canonical: false, signals: true }), stderr: "" };

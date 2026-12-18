@@ -261,17 +261,6 @@ export class RexBlockRegistry {
   readonly revisionByBlock = new Map<string, number>();
   readonly blockStates = new RexBlockStateTracker();
   readonly pendingLaunches = new Map<string, { name: string; kind: string; startedAt: number }>();
-  /**
-   * Foreground PID for which this Rex block has already observed a live OSC 7577 resume record or an explicit
-   * `program_resume_changed` event. Lets `resolveBlockSessionRef` distinguish cold-start `[]` (keep launch `argv`)
-   * from post-`/new` `[]` (suppress stale launch `argv`).
-   */
-  readonly liveResumePidByBlock = new Map<string, number>();
-  /** Whether the local server is known not to support `program_resume_records` (`api_revision < 24` or `method_not_found`). */
-  resumeUnsupported = false;
-  /** Whether the local Rex server was started with `--restore=false`, or `null` when unknown. */
-  localRestoreDisabled: boolean | null = null;
-
   /** Every per-block store; all are keyed by Rex pane id. */
   private stores(): ReadonlyArray<{ keys(): Iterable<string>; delete(key: string): boolean; clear(): void }> {
     return [
@@ -280,7 +269,6 @@ export class RexBlockRegistry {
       this.revisionByBlock,
       this.blockStates,
       this.pendingLaunches,
-      this.liveResumePidByBlock,
     ];
   }
 
@@ -317,39 +305,7 @@ export class RexBlockRegistry {
   /** Dispose: drop every per-block entry, the status counters included. */
   clear(): void {
     for (const store of this.stores()) store.clear();
-    this.resumeUnsupported = false;
-    this.localRestoreDisabled = null;
   }
-}
-
-/**
- * Inspect a local Rex server process's `argv` for `--restore` boolean flags before `--`.
- * Returns `true` when the last `--restore` flag disables restore (`--restore=false|0|f`),
- * `false` when restore is enabled (default or `--restore` / `--restore=true|1|t`),
- * or `null` when `argv` is unavailable or contains an unrecognised `--restore=` value.
- */
-export function parseRexServerRestoreDisabled(argv: readonly string[] | null | undefined): boolean | null {
-  if (!argv || argv.length === 0) return null;
-  let disabled: boolean | null = false;
-  for (let i = 1; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (token === "--") break;
-    if (token === "--restore") {
-      disabled = false;
-      continue;
-    }
-    if (token.startsWith("--restore=")) {
-      const value = token.slice("--restore=".length).trim().toLowerCase();
-      if (value === "false" || value === "0" || value === "f") {
-        disabled = true;
-      } else if (value === "true" || value === "1" || value === "t") {
-        disabled = false;
-      } else {
-        disabled = null;
-      }
-    }
-  }
-  return disabled;
 }
 
 /** `rex` binary discovery and CLI invocation (`--autostart=false`, timeout, dispose signal). */
