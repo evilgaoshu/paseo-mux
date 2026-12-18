@@ -18,9 +18,12 @@ import {
   hasMatchingBoxBottom,
   inferApprovalHarness,
   isDialogBoundary,
+  isDialogOptionsNavigable,
   isFooterOrStatusLine,
+  isOptionLabelTruncated,
   parseHarnessApprovalOptions,
   type ApprovalHarnessId,
+  type ParsedHarnessOptions,
 } from "./approval-options.js";
 import {
   FOLLOWUP_QUESTION_RE,
@@ -80,6 +83,14 @@ export interface ParsedDialog {
   highlighted: string | null;
   /** Structured TUI options parsed by the harness-specific parser (empty when unrecognized or unknown harness). */
   options: ApprovalOptionDescriptor[];
+  /** Cursor-stripped deterministic hash of `options`, or `null` when no options were parsed. */
+  optionsKey?: string | null;
+  /** True when `options` came from a numbered menu (`1. ...` / `1) ...`). */
+  optionsNumbered?: boolean;
+  /** True when the last option sits flush on the bottom visible row without a footer/border or trailing deny option. */
+  optionsBottomCutOff?: boolean;
+  /** True when `options` passed structural navigability checks. */
+  optionsNavigable?: boolean;
   /** Uniquely highlighted option descriptor, or `null` when none or ambiguous. */
   highlightedOption: ApprovalOptionDescriptor | null;
   /** True when more than one selection cursor glyph was detected in the scan region. */
@@ -108,6 +119,38 @@ function hashPreview(preview: string, label: string): string {
     .update(preview || label)
     .digest("hex")
     .slice(0, 16);
+}
+
+/**
+ * Cursor-stripped deterministic hash over the parsed option list (`index`, `label`, `scope`, `workspaceTrust`, `truncated`).
+ * Remains invariant across cursor movement while changing whenever any option's index, label, or scope changes.
+ */
+export function computeOptionsKey(options: readonly ApprovalOptionDescriptor[]): string | null {
+  if (options.length === 0) return null;
+  const payload = JSON.stringify(
+    options.map((opt) => [
+      opt.index,
+      opt.label,
+      opt.scope,
+      opt.workspaceTrust === true,
+      opt.truncated === true,
+    ]),
+  );
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+/**
+ * Cursor-independent key for an unnumbered menu: its recognised options (label, unadjusted scope, trust, truncation)
+ * in screen order. Unrecognised lines and indices are left out because which of them the sibling scan picks up depends
+ * on the cursor; an unnumbered menu containing one is never navigable, and live identity checks still match the target
+ * by index and label before any key is sent.
+ */
+export function computeUnnumberedOptionsKey(
+  stableOptions: NonNullable<ParsedHarnessOptions["stableOptions"]>,
+): string | null {
+  if (stableOptions.length === 0) return null;
+  const payload = JSON.stringify(["unnumbered", stableOptions.map((opt) => [opt.label, opt.scope, opt.workspaceTrust, opt.truncated])]);
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
 
 function buildLowerPreview(
@@ -285,6 +328,10 @@ function unrecognizedDialog(lines: readonly string[], label: string, anchorReaso
     anchorReason,
     highlighted: null,
     options: [],
+    optionsKey: null,
+    optionsNumbered: false,
+    optionsBottomCutOff: false,
+    optionsNavigable: false,
     highlightedOption: null,
     ambiguousCursor: false,
     truncated: false,
@@ -368,10 +415,14 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       : below;
   const titleLine = lines[titleIdx]!;
   const isBelowBodyDialog = isSelfContainedBelowBodyDialog(titleLine, upper, effectiveBelow.length > 0);
-  const screenCutOff = isApprovalDialogScreenCutOff(titleLine, upper, {
-    hasBelowContext: effectiveBelow.length > 0,
-    hasLowerScrollIndicator,
-  });
+  const bottomCutOffWithoutDeny =
+    Boolean(parsedOptions.bottomCutOff) &&
+    !parsedOptions.options.some((opt) => opt.scope === "deny");
+  const screenCutOff =
+    isApprovalDialogScreenCutOff(titleLine, upper, {
+      hasBelowContext: effectiveBelow.length > 0,
+      hasLowerScrollIndicator,
+    }) || bottomCutOffWithoutDeny;
   let effectiveUpper: UpperDialogContext;
   if (isBelowBodyDialog) {
     effectiveUpper = {
@@ -406,6 +457,8 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       : previewResult;
   const detailResult = extractDialogDetail(effectiveUpper, titleLine, effectiveBelow, contextPreviewResult.text);
   const commandCandidate = extractCommandCandidate(effectiveUpper, titleLine, effectiveBelow, screenCutOff);
+  // The card shows `contextPreview` and lists the options separately, so only what the card renders counts: the combined
+  // preview overflowing MAX_DIALOG_CHARS does not hide anything from the user (per-option cut-offs are `opt.truncated`).
   const cardTruncated = contextPreviewResult.truncated || detailResult.truncated;
   const truncated = screenCutOff || cardTruncated;
   const truncationReason: DialogTruncationReason | undefined = screenCutOff
@@ -415,6 +468,12 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       : undefined;
   const fingerprint = hashPreview(previewResult.text, label);
   const key = [...effectiveUpper.upperLines, titleLine, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
+  // Unnumbered menus parse differently depending on where the cursor sits, so their key uses `stableOptions`.
+  const optionsKey =
+    parsedOptions.numbered === false && parsedOptions.options.length > 0 && parsedOptions.stableOptions
+      ? computeUnnumberedOptionsKey(parsedOptions.stableOptions)
+      : computeOptionsKey(parsedOptions.options);
+  const optionsNavigable = isDialogOptionsNavigable(parsedOptions).navigable;
   return {
     title: formatDialogTitle(label, titleLine, effectiveBelow),
     titleLine: titleLine.trim(),
@@ -425,6 +484,10 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     key,
     highlighted,
     options: parsedOptions.options,
+    optionsKey,
+    optionsNumbered: parsedOptions.numbered === true,
+    optionsBottomCutOff: parsedOptions.bottomCutOff === true,
+    optionsNavigable,
     highlightedOption: parsedOptions.highlightedOption,
     ambiguousCursor: parsedOptions.ambiguousCursor,
     truncated,
@@ -453,11 +516,24 @@ export function isOneTimeAllowOption(option: string | null): boolean {
 }
 
 export function isConfirmableOnceOption(opt: ApprovalOptionDescriptor | null | undefined): boolean {
-  return Boolean(opt && opt.scope === "once" && !opt.readOnly && isOneTimeAllowOption(opt.label));
+  return Boolean(
+    opt &&
+      opt.scope === "once" &&
+      !opt.readOnly &&
+      !opt.truncated &&
+      !isOptionLabelTruncated(opt.label) &&
+      isOneTimeAllowOption(opt.label),
+  );
 }
 
 export function isWorkspaceTrustOption(opt: ApprovalOptionDescriptor | null | undefined): boolean {
-  return opt?.workspaceTrust === true && opt.scope === "persistent" && !opt.readOnly;
+  return Boolean(
+    opt?.workspaceTrust === true &&
+      opt.scope === "persistent" &&
+      !opt.readOnly &&
+      !opt.truncated &&
+      !isOptionLabelTruncated(opt.label),
+  );
 }
 
 /**

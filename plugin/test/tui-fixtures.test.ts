@@ -188,6 +188,7 @@ function makeApprovalHarness(
     label: HARNESS_LABELS[agent],
     harness: agent,
     sleep: async () => {},
+    readProcessInstanceId: async (livePid) => `${livePid}@1`,
   });
   return { support, target, ctx, signal: controller.signal, sentKeys };
 }
@@ -415,13 +416,13 @@ describe("real captured TUI screen fixtures", () => {
     });
     expect(moved.sentKeys).toEqual([["down"], ["enter"]]);
 
-    // Fail-closed path: if the terminal drops Down and stays on "No, exit", Allow MUST NOT send Enter.
+    // Fail-closed path: if the terminal drops Down and stays on "No, exit", Allow MUST NOT send Enter
+    // and MUST report `uncertain` because Down was already written to the terminal.
     const stuck = makeApprovalHarness(fixture!.screen, "claude");
     const stuckSnap = await stuck.support.snapshotApprovals!(stuck.target, null, stuck.signal, stuck.ctx);
     const stuckPending = stuckSnap !== "unsupported" ? stuckSnap.pending[0]! : null;
     expect(await stuck.support.resolveApproval!(stuck.target, stuckPending!.id, { type: "allow" }, stuck.signal, stuck.ctx)).toMatchObject({
-      type: "rejected",
-      code: "unsafe_selection",
+      type: "uncertain",
     });
     expect(stuck.sentKeys).toEqual([["down"]]);
   });

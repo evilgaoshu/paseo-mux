@@ -569,7 +569,10 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       };
       const target: ConfigTarget = { pid: 1234, ref: { kind: "id", value: "s-1" }, instanceId: "1234@1" };
       const ctx: ApprovalContext = { pane, status: "blocked" };
-      const support = createTuiApprovalSupport({ label: "Claude Code" });
+      const support = createTuiApprovalSupport({
+        label: "Claude Code",
+        readProcessInstanceId: async (livePid) => `${livePid}@1`,
+      });
 
       // 1. Snapshot dialogA -> resolveApproval -> screen swaps to dialogB between pane.read and guardedSendKeys -> rejected!
       const snap1 = await support.snapshotApprovals!(target, null, controller.signal, ctx);
@@ -1020,7 +1023,10 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       };
       const target: ConfigTarget = { pid: 1234, ref: { kind: "id", value: "s-spin" }, instanceId: "1234@1" };
       const ctx: ApprovalContext = { pane, status: "blocked" };
-      const support = createTuiApprovalSupport({ label: "Claude Code" });
+      const support = createTuiApprovalSupport({
+        label: "Claude Code",
+        readProcessInstanceId: async (livePid) => `${livePid}@1`,
+      });
 
       // 1. Spinner + outside-dialog noise mutate between resolveApproval's readVisibleScreen and guardedSendKeys -> MUST SUCCEED!
       const snap1 = await support.snapshotApprovals!(target, null, controller.signal, ctx);

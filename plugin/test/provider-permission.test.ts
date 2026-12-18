@@ -892,7 +892,11 @@ it("emits a clean Antigravity TUI approval card with shell detail, no history/fo
   const agent = makeAgent("blocked");
   const store = new FakeTranscript();
   store.set([{ id: "u1", kind: "user", text: "switch gh account" }]);
-  const tuiApprovals = createTuiApprovalSupport({ label: "Antigravity", harness: "agy" });
+  const tuiApprovals = createTuiApprovalSupport({
+    label: "Antigravity",
+    harness: "agy",
+    readProcessInstanceId: async () => "fake-instance",
+  });
   const adapter = {
     ...makeFakeAdapter(store),
     label: "Antigravity",
@@ -1143,7 +1147,12 @@ async function setupTuiController(options: {
   const adapter = {
     ...makeFakeAdapter(store),
     label: options.label,
-    ...createTuiApprovalSupport({ label: options.label, harness: options.harness, sleep: async () => {} }),
+    ...createTuiApprovalSupport({
+      label: options.label,
+      harness: options.harness,
+      sleep: async () => {},
+      readProcessInstanceId: async () => "fake-instance",
+    }),
   };
   const events: ProviderEvent[] = [];
   const sentKeys: string[][] = [];

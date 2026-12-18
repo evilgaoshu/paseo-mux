@@ -129,10 +129,14 @@ export class ApprovalController {
     return null;
   }
   private approvalContext(): ApprovalContext {
+    const paneId = this.session.observation.paneId() ?? (this.session.state.binding.terminalId || undefined);
+    const capabilities = this.session.deps.capabilities?.(paneId);
     return {
       pane: this.session.observation,
       status: this.session.state.status,
       ...(this.session.deps.host ? { host: this.session.deps.host } : {}),
+      ...(capabilities ? { capabilities } : {}),
+      ...(this.session.deps.readProcessInstanceId ? { readProcessInstanceId: this.session.deps.readProcessInstanceId } : {}),
     };
   }
   private canAttachTerminal(): boolean {

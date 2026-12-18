@@ -2,6 +2,7 @@ import { sleep as defaultSleep } from "../backend/async.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { observability } from "../observability.js";
 import type { ApprovalHarnessId } from "./approval-options.js";
+import type { ProcessIdentityReadOptions } from "./process-identity.js";
 import {
   classifyAllowScopeDegradeReason,
   computeAllowScope,
@@ -53,6 +54,16 @@ export interface TuiApprovalOptions {
   readonly hookDetailSource?: TuiApprovalHookDetailSource;
   /** Optional override for bounded wait delays before first card emission when local hooks are installed. */
   readonly hookWaitDelaysMs?: readonly number[];
+  /** Optional injectable local OS process identity reader for tests (defaults to `processInstanceId`). */
+  readonly readProcessInstanceId?: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
+  /** Optional override for arrow-navigation settle polling delays (ms) in tests. */
+  readonly navSettleDelaysMs?: readonly number[];
+  /**
+   * Accept an explicit `decision.option` with `session` / non-trust `persistent` scope on a one-time card. Off by
+   * default: until cards bind such actions 1:1, an explicit option may only be the card's own one-time yes or
+   * workspace-trust answer.
+   */
+  readonly allowNonOnceOptionTargets?: boolean;
 }
 
 /**
@@ -86,6 +97,9 @@ export function createTuiApprovalSupport(
     denyKeys,
     sleep,
     hookDetailSource: options.hookDetailSource,
+    readProcessInstanceId: options.readProcessInstanceId,
+    navSettleDelaysMs: options.navSettleDelaysMs,
+    allowNonOnceOptionTargets: options.allowNonOnceOptionTargets === true,
   };
   const sessions = new Map<string, SessionApprovalState>();
 
@@ -183,17 +197,26 @@ export function createTuiApprovalSupport(
         (active.hookDetail === null
           ? active.truncated !== dialog.truncated || active.truncationReason !== dialog.truncationReason
           : dialog.truncated && (!active.truncated || (dialog.screenCutOff && active.truncationReason !== "screen_cutoff")));
+      const dialogOptionsKey = dialog.optionsKey ?? null;
+      const optionsKeyChanged =
+        active !== null &&
+        active.key !== null &&
+        dialog.key !== null &&
+        active.key === dialog.key &&
+        dialogOptionsKey !== null &&
+        active.optionsKey !== dialogOptionsKey;
       // Paseo never re-renders a card it already shows, so a different decision — including a blind card
       // (`active.key === null`) upgrading to a recognised dialog (`dialog.key !== null`), an actionable
-      // scope change (`none -> once`, `none -> trust`, `once <-> trust`), or a dialog's cut-off/truncated
-      // state changing — must get a fresh `pending.id`. A transient unrecognised flicker after a recognised
-      // card (`active.key !== null`, `dialog.key === null`), a non-truncated drop to `"none"` (`once -> none`,
-      // `trust -> none`), cursor movement on the same dialog, and repeated unrecognised frames (`null` -> `null`)
-      // keep their existing id and fixed `allowScope`.
+      // scope change (`none -> once`, `none -> trust`, `once <-> trust`), a parsed option-list change
+      // (`optionsKeyChanged`), or a dialog's cut-off/truncated state changing — must get a fresh `pending.id`.
+      // A transient unrecognised flicker after a recognised card (`active.key !== null`, `dialog.key === null`),
+      // a non-truncated drop to `"none"` (`once -> none`, `trust -> none`), cursor movement on the same dialog,
+      // and repeated unrecognised frames (`null` -> `null`) keep their existing id and fixed `allowScope`.
       const sameDecision =
         active !== null &&
         !scopeReissue &&
         !screenTruncationDiffers &&
+        !optionsKeyChanged &&
         (dialog.key === null || (active.key !== null && active.key === dialog.key));
 
       let lateHookUpgradeMatch: HookApprovalDetailMatch | null = null;
@@ -241,8 +264,12 @@ export function createTuiApprovalSupport(
         if (!keepTitle) {
           if (dialog.options.length > 0) {
             nextPending.options = dialog.options;
+            if (dialog.optionsKey) nextPending.optionsKey = dialog.optionsKey;
+            nextPending.optionsNavigable = dialog.optionsNavigable === true;
           } else {
             delete nextPending.options;
+            delete nextPending.optionsKey;
+            delete nextPending.optionsNavigable;
           }
           if (nextDetail) {
             nextPending.detail = nextDetail;
@@ -259,6 +286,7 @@ export function createTuiApprovalSupport(
         }
         state.active = {
           key: active.key,
+          optionsKey: active.optionsKey,
           truncated: active.truncated,
           ...(active.truncationReason ? { truncationReason: active.truncationReason } : {}),
           hookDetail: null,
@@ -348,7 +376,12 @@ export function createTuiApprovalSupport(
       const supersededId =
         active &&
         dialog.key !== null &&
-        (active.key === null || scopeReissue || screenTruncationDiffers || upgradedFromTruncated || Boolean(lateHookUpgradeMatch))
+        (active.key === null ||
+          scopeReissue ||
+          screenTruncationDiffers ||
+          optionsKeyChanged ||
+          upgradedFromTruncated ||
+          Boolean(lateHookUpgradeMatch))
           ? active.pending.id
           : undefined;
       const pendingId = `tui-approval:${++state.nextId}:${dialog.fingerprint.slice(0, 8)}`;
@@ -392,6 +425,7 @@ export function createTuiApprovalSupport(
       state.lastResolvedFingerprint = null;
       state.active = {
         key: dialog.key,
+        optionsKey: dialog.optionsKey ?? null,
         truncated: effectiveTruncated,
         ...(effectiveTruncationReason ? { truncationReason: effectiveTruncationReason } : {}),
         hookDetail: matchedHook ? { recordId: matchedHook.recordId, command: matchedHook.command } : null,
@@ -405,7 +439,13 @@ export function createTuiApprovalSupport(
           ...(effectiveReason ? { reason: effectiveReason } : {}),
           ...(effectiveDetail ? { detail: effectiveDetail } : {}),
           ...(overviewSummarySource ? { overviewSummarySource } : {}),
-          ...(dialog.options.length > 0 ? { options: dialog.options } : {}),
+          ...(dialog.options.length > 0
+            ? {
+                options: dialog.options,
+                ...(dialog.optionsKey ? { optionsKey: dialog.optionsKey } : {}),
+                optionsNavigable: dialog.optionsNavigable === true,
+              }
+            : {}),
           ...(effectiveTruncated
             ? { truncated: true, ...(effectiveTruncationReason ? { truncationReason: effectiveTruncationReason } : {}) }
             : {}),

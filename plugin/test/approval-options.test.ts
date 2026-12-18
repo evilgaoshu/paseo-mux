@@ -4,15 +4,20 @@ import { describe, expect, it } from "vitest";
 import * as approvalAnchor from "../server/backend/approval-anchor.js";
 import * as approvalOptions from "../server/harness/approval-options.js";
 import {
+  hasContiguousIndices,
   inferApprovalHarness,
   isDialogBoundary,
+  isDialogOptionsNavigable,
   isFooterOrStatusLine,
+  isOptionLabelTruncated,
   parseAgyApprovalOptions,
   parseClaudeApprovalOptions,
   parseCodexApprovalOptions,
   parseHarnessApprovalOptions,
   parsePiApprovalOptions,
 } from "../server/harness/approval-options.js";
+import { parseDialog } from "../server/harness/tui-approval-dialog.js";
+import { HARNESS_LABELS, loadStaticTuiFixture } from "./support/tui-replay.js";
 
 describe("inferApprovalHarness", () => {
   it("maps known harness labels and ids case-insensitively", () => {
@@ -857,5 +862,143 @@ describe("single-source dialog box-border contract (#271)", () => {
         `approval-options.ts must import from approval-anchor.ts instead of matching ${pattern}`,
       ).toBeNull();
     }
+  });
+});
+
+describe("option integrity, truncation, and navigability guards (#440)", () => {
+  it("validates ALL real captured approval and trust fixtures without false truncation flags", () => {
+    const cleanFixtures = [
+      ["claude", "approval-bash"],
+      ["claude", "approval-write"],
+      ["claude", "trust-prompt"],
+      ["codex", "approval-command"],
+      ["codex", "trust-prompt"],
+      ["agy", "trust-prompt"],
+      ["pi", "trust-prompt"],
+    ] as const;
+
+    for (const [agent, scenario] of cleanFixtures) {
+      const { screen } = loadStaticTuiFixture(agent, scenario);
+      const dialog = parseDialog(screen, HARNESS_LABELS[agent], agent);
+      expect(dialog.key, `${agent}/${scenario}`).not.toBeNull();
+      expect(dialog.truncated, `${agent}/${scenario}`).toBe(false);
+      expect(dialog.options.length, `${agent}/${scenario}`).toBeGreaterThanOrEqual(2);
+      expect(hasContiguousIndices(dialog.options), `${agent}/${scenario}`).toBe(true);
+      expect(dialog.optionsBottomCutOff, `${agent}/${scenario}`).toBe(false);
+      expect(dialog.optionsNavigable, `${agent}/${scenario}`).toBe(true);
+      for (const opt of dialog.options) {
+        expect(isOptionLabelTruncated(opt.label), `${agent}/${scenario}: ${opt.label}`).toBe(false);
+        expect(opt.truncated, `${agent}/${scenario}: ${opt.label}`).toBeUndefined();
+      }
+    }
+
+    // Real cut-off fixture IS caught as truncated (`screen_cutoff`).
+    const cutoff = loadStaticTuiFixture("claude", "approval-bash-cutoff");
+    const parsedCutoff = parseDialog(cutoff.screen, "Claude Code", "claude");
+    expect(parsedCutoff.truncated).toBe(true);
+    expect(parsedCutoff.truncationReason).toBe("screen_cutoff");
+  });
+
+  it("detects truncated option labels (trailing ellipsis, unclosed backtick/quote/paren/bracket) without flagging contractions or valid ranges", () => {
+    for (const bad of [
+      "",
+      "   ",
+      "Yes, always allow for /very/long/path…",
+      "Yes, always allow for /very/long/path...",
+      "Yes, and don't ask again for `touch foo…` (p)",
+      "Yes, and don't ask again for `touch foo...` (p)",
+      "Yes, and don't ask again for `touch PASEO_TUI_FIXTURE.txt",
+      'Yes, allow "git commit -m foo',
+      "Yes, allow 'git commit -m foo",
+      "Yes, allow for this session (shift+t",
+      "Yes, allow [y/n",
+    ]) {
+      expect(isOptionLabelTruncated(bad), bad).toBe(true);
+    }
+
+    for (const ok of [
+      "Yes",
+      "Yes, and don't ask again for `git diff main...HEAD` (p)",
+      "Yes, and always allow in this conversation for commands that start with 'gh'",
+      "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+      "Trust parent folder (/tmp)",
+    ]) {
+      expect(isOptionLabelTruncated(ok), ok).toBe(false);
+    }
+  });
+
+  it("rejects non-contiguous numbered indices in hasContiguousIndices and isDialogOptionsNavigable", () => {
+    const gap = parseClaudeApprovalOptions([
+      "❯ 1. Yes",
+      "  3. Yes, always allow this command",
+      "  4. No",
+      "Esc to cancel",
+    ]);
+    expect(hasContiguousIndices(gap.options)).toBe(false);
+    expect(isDialogOptionsNavigable(gap)).toEqual({ navigable: false, reason: "non_contiguous_indices" });
+
+    const missingFirst = parseCodexApprovalOptions([
+      "› 2. Yes, and don't ask again for `cargo test`",
+      "  3. No (esc)",
+      "Press enter to confirm or esc to cancel",
+    ]);
+    expect(hasContiguousIndices(missingFirst.options)).toBe(false);
+    expect(isDialogOptionsNavigable(missingFirst)).toEqual({ navigable: false, reason: "non_contiguous_indices" });
+  });
+
+  it("hardens unnumbered menus when ANY sibling option has scope: null (wrapped non-highlighted continuation line)", () => {
+    // Non-highlighted once option followed by wrapped continuation line "for the rest of this session":
+    const wrappedNonHighlighted = parseAgyApprovalOptions([
+      "> Yes, allow once",
+      "  Yes, allow this command",
+      "  for the rest of this session",
+      "  No, exit",
+      "  ↑/↓ Navigate · enter Confirm",
+    ]);
+    // Option #2 must be downgraded to scope: null (never misclassified as "once") AND menu must be non-navigable.
+    expect(wrappedNonHighlighted.options[1]).toMatchObject({ label: "Yes, allow this command", scope: null, readOnly: true });
+    expect(isDialogOptionsNavigable(wrappedNonHighlighted)).toEqual({
+      navigable: false,
+      reason: "unnumbered_unrecognized_option",
+    });
+
+    // Even when a persistent option is followed by a scope: null sibling, unnumbered menu stays non-navigable.
+    const withUnrecognizedSibling = parseAgyApprovalOptions([
+      "> Yes, allow once",
+      "  Always allow",
+      "  Custom review step",
+      "  No, exit",
+      "  ↑/↓ Navigate · enter Confirm",
+    ]);
+    expect(isDialogOptionsNavigable(withUnrecognizedSibling)).toEqual({
+      navigable: false,
+      reason: "unnumbered_unrecognized_option",
+    });
+  });
+
+  it("flags bottom-edge viewport cut-off when last option sits on final visible row with no footer/border and no trailing deny", () => {
+    const cutOff = parseClaudeApprovalOptions([
+      "❯ 1. Yes",
+      "  2. Yes, and always allow access to /tmp/pmx-workspace",
+    ]);
+    expect(cutOff.bottomCutOff).toBe(true);
+    expect(isDialogOptionsNavigable(cutOff)).toEqual({ navigable: false, reason: "bottom_cutoff" });
+
+    // With a trailing deny option, bottomCutOff is false.
+    const withDeny = parseClaudeApprovalOptions([
+      "❯ 1. Yes",
+      "  2. Yes, and always allow access to /tmp/pmx-workspace",
+      "  3. No",
+    ]);
+    expect(withDeny.bottomCutOff).toBeUndefined();
+    expect(isDialogOptionsNavigable(withDeny)).toEqual({ navigable: true });
+
+    // With a footer below a non-deny last option (e.g. Claude trust prompt), bottomCutOff is false.
+    const withFooter = parseClaudeApprovalOptions(
+      ["❯ No, exit", "  Yes, I trust this folder", "Enter to confirm · Esc to cancel"],
+      { questionLine: "Is this a project you created or one you trust?" },
+    );
+    expect(withFooter.bottomCutOff).toBeUndefined();
+    expect(isDialogOptionsNavigable(withFooter)).toEqual({ navigable: true });
   });
 });
