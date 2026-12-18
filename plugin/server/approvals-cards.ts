@@ -204,6 +204,7 @@ function toolDescriptionPreface(
 function transportDescriptionPreface(
   entry: PendingApproval,
   allowScope: ApprovalAllowScope | undefined,
+  hasActionableNonOnce = false,
 ): string {
   if (entry.transport === "hook") {
     const waitSeconds =
@@ -211,7 +212,7 @@ function transportDescriptionPreface(
         ? Math.max(1, Math.round(entry.waitMs / 1000))
         : null;
     const waitSuffix = waitSeconds !== null ? ` in ${waitSeconds}s` : "";
-    const scopePart = !entry.truncated && allowScope === "once" ? " · one-time allow only" : "";
+    const scopePart = !entry.truncated && allowScope === "once" && !hasActionableNonOnce ? " · one-time allow only" : "";
     return entry.subagent === true
       ? `Via hook (subagent)${scopePart} · falls back to terminal${waitSuffix}.`
       : `Via hook${scopePart} · falls back to terminal${waitSuffix} (or decide in the terminal).`;
@@ -244,7 +245,7 @@ function buildFullMultiOptionDescription(
     : actionPlan.hasActionableSession
       ? SESSION_OPTION_NOTE
       : "";
-  const channelPreface = transportDescriptionPreface(entry, allowScope);
+  const channelPreface = transportDescriptionPreface(entry, allowScope, actionPlan.actionableNonOnceIndices.size > 0);
   const preface = scopePreface && channelPreface ? `${scopePreface}\n${channelPreface}` : scopePreface || channelPreface;
   const optionsBlock = formatApprovalOptions(entry.options, allowScope, {
     actionableNonOnceIndices: actionPlan.actionableNonOnceIndices,

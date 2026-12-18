@@ -797,6 +797,18 @@ export class ApprovalController {
         await this.withdraw(card, note, note, { inHandler: true, transport: seen.transport });
       } else if (seen.source === "paseo") await this.settleOwn(card, seen);
       else await this.external(card, seen, { inHandler: true });
+    } else if (card.native.kind === "tool" && card.native.transport === "hook") {
+      // A hook card whose delivery or post-fallback screen handoff ended uncertain is already finalized
+      // in the broker and cannot be re-answered; withdraw immediately with an explicit warning.
+      const note = result.message || "Your decision could not be confirmed; check the terminal";
+      await this.withdraw(card, note, note, { inHandler: true, transport: "hook" });
+      this.notice(
+        "approval-uncertain",
+        "warning",
+        "Your decision may not have reached the agent",
+        result.message || "Could not confirm whether your decision reached the agent. Check the terminal.",
+      );
+      this.startLoop();
     } else {
       card.state = "open";
       card.visible = false;

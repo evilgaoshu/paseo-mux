@@ -9,6 +9,7 @@ import {
 import type { ProcessIdentityReadOptions } from "../process-identity.js";
 import type {
   ApprovalContext,
+  ApprovalOptionScope,
   ConfigTarget,
   Decision,
   DecisionRecord,
@@ -32,6 +33,12 @@ import {
   type MainThreadWatchState,
 } from "./hook-approval-format.js";
 import { logHookConfirmationPending, logHookInterruptResult } from "./hook-approval-log.js";
+import {
+  executeHookScreenHandoff,
+  hasBoundTargetOption,
+  parseHookCardId,
+  type HookCardBindingState,
+} from "./hook-approval-screen-handoff.js";
 
 export interface ClaudeHookRequestMeta {
   readonly token: symbol;
@@ -49,12 +56,20 @@ export interface SessionHookState {
   outcomes: DecisionRecord[];
   readonly mainThreadTrackers: Map<string, MainThreadWatchState>;
   readonly confirmations: Map<string, HookConfirmationTracker>;
+  /** Active emitted card identity & optional live screen binding per broker `requestId`. */
+  readonly hookCards: Map<string, HookCardBindingState>;
+  /** Non-zero while a verified hook->screen handoff is executing; suppresses concurrent TUI snapshots. */
+  handoffInFlight: number;
+  /** Dialog key just resolved via hook->screen handoff; suppresses ghost TUI cards until status leaves blocked. */
+  handoffResolvedDialogKey: string | null;
 }
 
 export interface ClaudeHookResolverDeps {
   readonly broker: HookApprovalRuntimeDeps["broker"];
   readonly host?: HookApprovalRuntimeDeps["host"];
   readonly now: () => number;
+  readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly navSettleDelaysMs?: readonly number[];
   readonly readProcessInstanceId: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
   readonly readProcessStartTimeMs: (pid: number) => Promise<number | null>;
   readonly readHookEvents?: (opts: ReadHookEventsOptions) => Promise<HookEventRecord[] | null>;
@@ -62,6 +77,7 @@ export interface ClaudeHookResolverDeps {
   readonly getMeta: (entry: HookPendingEntry<unknown>) => ClaudeHookRequestMeta | null;
   readonly stateForKey: (terminalId: string, instanceId: string) => SessionHookState;
   readonly pushOutcome: (state: SessionHookState, record: DecisionRecord) => void;
+  readonly wakeSessionsForPane: (terminalId: string, sessionId?: string) => void;
 }
 
 /**
@@ -170,37 +186,51 @@ export function createClaudeHookResolver(
   const recordDeliveredHookDecision = (
     state: SessionHookState,
     entry: HookPendingEntry<unknown> | undefined,
-    requestId: string,
+    cardId: string,
     action: "allow" | "deny",
     deliveredAt: number,
     writeStartedAt: number,
     ctx: ApprovalContext,
     watchBeforeResolve?: MainThreadWatchState,
+    extra?: {
+      readonly transport?: "hook" | "screen";
+      readonly optionLabel?: string;
+      readonly optionScope?: ApprovalOptionScope;
+    },
   ): DecisionRecord => {
+    const transport = extra?.transport ?? "hook";
+    const optionScope = extra?.optionScope ?? (action === "allow" ? "once" : "deny");
     const outcome: DecisionRecord = {
       seq: ++state.seq,
-      id: requestId,
+      id: cardId,
       kind: "tool",
       outcome: action === "allow" ? "approved" : "denied",
       source: "paseo",
-      optionScope: action === "allow" ? "once" : "deny",
-      transport: "hook",
+      ...(extra?.optionLabel ? { optionLabel: extra.optionLabel } : {}),
+      optionScope,
+      transport,
       confirmation: "pending",
       at: new Date(deliveredAt).toISOString(),
     };
     deps.pushOutcome(state, outcome);
     if (entry) {
       const watch = watchBeforeResolve ?? state.mainThreadTrackers.get(entry.requestId);
+      // On verified screen handoff (`transport === "screen"`), live `agent.get === "blocked"` and the
+      // guarded `approval_dialog` write just succeeded, so a stale cached `ctx.status` flap must not
+      // mark the decision as resolved in the terminal before write.
       const terminalResolvedBeforeWrite = Boolean(
-        !entry.agentId && watch?.sawBlocked && ctx.status !== "blocked" && ctx.status !== "unknown",
+        transport === "hook" && !entry.agentId && watch?.sawBlocked && ctx.status !== "blocked" && ctx.status !== "unknown",
       );
       state.mainThreadTrackers.delete(entry.requestId);
       const toolInputHash = deps.getMeta(entry)?.toolInputHash;
       state.confirmations.set(entry.requestId, {
         requestId: entry.requestId,
+        cardId,
         action,
         outcome: outcome.outcome as "approved" | "denied",
-        optionScope: outcome.optionScope!,
+        ...(extra?.optionLabel ? { optionLabel: extra.optionLabel } : {}),
+        optionScope,
+        transport,
         agentId: entry.agentId,
         toolName: entry.toolName,
         ...(toolInputHash ? { toolInputHash } : {}),
@@ -231,10 +261,11 @@ export function createClaudeHookResolver(
       if (!id.startsWith(HOOK_REQUEST_ID_PREFIX)) {
         const boundSessionId = resolveClaudeHookSessionId(target.ref);
         if (
-          boundSessionId &&
-          deps.broker
-            .listPending({ paneId: ctx.pane.terminalId, sessionId: boundSessionId })
-            .some((e) => deps.getMeta(e) !== null && !e.agentId)
+          state.handoffInFlight > 0 ||
+          (boundSessionId &&
+            deps.broker
+              .listPending({ paneId: ctx.pane.terminalId, sessionId: boundSessionId })
+              .some((e) => deps.getMeta(e) !== null && !e.agentId))
         ) {
           return { type: "rejected", code: "not_pending", message: HOOK_REPLACED_TUI_WITHDRAW_NOTE };
         }
@@ -256,9 +287,20 @@ export function createClaudeHookResolver(
         return { type: "rejected", code: "invalid_decision", message: "Only Allow and Deny are supported for hook approvals." };
       }
 
-      const existing = deps.broker.get(id);
+      const { requestId, rev } = parseHookCardId(id);
+      const existing = deps.broker.get(requestId);
       if (existing && existing.paneId !== ctx.pane.terminalId) {
         return { type: "rejected", code: "identity_mismatch", message: "This approval request does not belong to this terminal." };
+      }
+
+      const cardState = state.hookCards.get(requestId);
+      if (rev < 0 || (cardState ? cardState.cardId !== id : rev !== 0)) {
+        return {
+          type: "rejected",
+          code: "not_pending",
+          message: "This approval request is no longer active.",
+          ...(cardState ? { superseded: true } : {}),
+        };
       }
 
       if (decision.type === "allow" && decision.option && (decision.option.scope !== "once" || decision.option.workspaceTrust === true)) {
@@ -269,15 +311,80 @@ export function createClaudeHookResolver(
         if (existing && (!boundSessionId || existing.sessionId !== boundSessionId)) {
           return { type: "rejected", code: "identity_mismatch", message: "The bound Claude Code session changed." };
         }
-        const fb = await deps.broker.fallback(id, "non_once_option");
-        if (fb.type === "rejected") {
-          return { type: "rejected", code: fb.code, message: fb.message };
+
+        const binding = cardState?.binding ?? null;
+        const paneId = ctx.pane.paneId();
+        const isLocalPane = Boolean(paneId && remoteHostOf(paneId) === null && remoteHostOf(ctx.pane.terminalId) === null);
+        const canHandoffToScreen = Boolean(
+          existing &&
+            existing.state === "waiting" &&
+            !existing.agentId &&
+            binding &&
+            hasBoundTargetOption(binding, decision.option) &&
+            isLocalPane,
+        );
+
+        if (!canHandoffToScreen) {
+          const fb = await deps.broker.fallback(requestId, "non_once_option");
+          if (fb.type === "rejected") {
+            return { type: "rejected", code: fb.code, message: fb.message };
+          }
+          deps.wakeSessionsForPane(ctx.pane.terminalId, boundSessionId ?? undefined);
+          return {
+            type: "rejected",
+            code: "unsafe_selection",
+            message: "Hook approvals only support one-time allow; falling back to the terminal dialog.",
+          };
         }
-        return {
-          type: "rejected",
-          code: "unsafe_selection",
-          message: "Hook approvals only support one-time allow; falling back to the terminal dialog.",
-        };
+
+        const watchBeforeResolve = state.mainThreadTrackers.get(requestId);
+        let shouldWakeFallback = false;
+        state.handoffInFlight += 1;
+        try {
+          const fb = await deps.broker.fallback(requestId, "non_once_option");
+          if (fb.type === "rejected") {
+            return { type: "rejected", code: fb.code, message: fb.message };
+          }
+          const handoff = await executeHookScreenHandoff({
+            cardId: id,
+            binding: binding!,
+            targetOption: decision.option,
+            paneId: paneId!,
+            target,
+            ctx,
+            signal,
+            sleep: deps.sleep,
+            navSettleDelaysMs: deps.navSettleDelaysMs,
+            readProcessInstanceId: deps.readProcessInstanceId,
+            now: deps.now,
+          });
+          if (handoff.ok) {
+            state.handoffResolvedDialogKey = handoff.dialogKey;
+            const outcome = recordDeliveredHookDecision(
+              state,
+              existing,
+              id,
+              "allow",
+              handoff.deliveredAt,
+              handoff.writeStartedAt,
+              ctx,
+              watchBeforeResolve,
+              {
+                transport: "screen",
+                optionLabel: handoff.matched.label,
+                optionScope: handoff.matched.scope ?? decision.option.scope,
+              },
+            );
+            return { type: "resolved", outcome, mode: handoff.writeResult.mode };
+          }
+          shouldWakeFallback = handoff.response.type === "rejected";
+          return handoff.response;
+        } finally {
+          state.handoffInFlight = Math.max(0, state.handoffInFlight - 1);
+          if (shouldWakeFallback) {
+            deps.wakeSessionsForPane(ctx.pane.terminalId, boundSessionId ?? undefined);
+          }
+        }
       }
 
       const brokerDecision: HookBrokerDecision =
@@ -285,9 +392,9 @@ export function createClaudeHookResolver(
           ? { type: "allow" }
           : { type: "deny", message: sanitizeDenyFeedback(decision.feedback) || DEFAULT_DENY_MESSAGE };
 
-      const watchBeforeResolve = state.mainThreadTrackers.get(id);
+      const watchBeforeResolve = state.mainThreadTrackers.get(requestId);
       let writeStartedAt: number | undefined;
-      const res = await deps.broker.resolve(id, brokerDecision, {
+      const res = await deps.broker.resolve(requestId, brokerDecision, {
         verify: (entry) =>
           verifyBeforeDelivery(entry, target, ctx, signal, (ts) => {
             writeStartedAt = ts;
@@ -297,8 +404,8 @@ export function createClaudeHookResolver(
       if (res.type === "resolved") {
         const outcome = recordDeliveredHookDecision(
           state,
-          deps.broker.get(id) ?? existing,
-          res.requestId,
+          deps.broker.get(requestId) ?? existing,
+          id,
           res.action,
           res.deliveredAt,
           writeStartedAt ?? res.deliveredAt,
@@ -333,6 +440,7 @@ export function createClaudeHookResolver(
       const rejectedMessages: string[] = [];
 
       for (const entry of waiting) {
+        const activeCardId = state.hookCards.get(entry.requestId)?.cardId ?? entry.requestId;
         const watchBeforeResolve = state.mainThreadTrackers.get(entry.requestId);
         let writeStartedAt: number | undefined;
         const res = await deps.broker.resolve(
@@ -350,7 +458,7 @@ export function createClaudeHookResolver(
             recordDeliveredHookDecision(
               state,
               entry,
-              res.requestId,
+              activeCardId,
               "deny",
               res.deliveredAt,
               writeStartedAt ?? res.deliveredAt,

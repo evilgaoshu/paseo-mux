@@ -973,8 +973,14 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       );
       expect(hookCard.metadata?.mux?.transport).toBe("hook");
       expect(hookCard.metadata?.mux?.allowScope).toBe("once");
-      // §7.4: strictly two buttons (`allow` and `deny`); no third `Deny & stop` button.
-      expect(hookCard.actions?.map((a) => a.id)).toEqual(["allow", "deny"]);
+      // Main-thread Bash hook card matches the live terminal dialog and offers its recognised persistent secondary button;
+      // still no `Deny & stop` button (§7.4).
+      expect(hookCard.actions?.map((a) => a.label)).toEqual([
+        "Allow once",
+        "Always allow (persistent)",
+        "Deny",
+      ]);
+      expect(hookCard.actions?.some((a) => a.id === "deny_stop")).toBe(false);
 
       // Req 5 privacy isolation: overview summary must never leak raw `tool_input` / command text.
       const overview = await ctx.call(muxOverviewRpc, {});
@@ -1025,6 +1031,108 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       expect(confirmedRow.data.outcome).toBe("approved");
       expect(confirmedRow.data.source).toBe("paseo");
       expect(confirmedRow.data.transport).toBe("hook");
+      expect(confirmedRow.data.confirmation).toBe("confirmed");
+    }, 60_000);
+
+    it("2b. Case A2 (Hook card secondary option handoff): clicking Always allow (persistent) on a main-thread Bash hook card releases the hook via fallback, selects #2 via guarded arrows + Enter, and confirms via PostToolUse", async () => {
+      await ensureViewingLease();
+
+      const command = "echo hook-card-persistent-case-a2";
+      const promptText = `APPROVE_HOOK:Bash:${command}`;
+      const beforeEvents = await readEvents(ctx.eventLogPath);
+      const beforeTurnCount = beforeEvents.filter((e) => e.event === "turn_completed" && e.text === promptText).length;
+
+      await ctx.client.sendMessage(agentId, promptText, { messageId: nextMessageId("case-a2") });
+
+      const hookCard = await waitFor(
+        "Case A2 main-thread Bash hook card with secondary persistent option",
+        async () => {
+          const snap = await ctx.client.fetchAgent(agentId);
+          return extractPendingPermissions(snap).find(
+            (p) =>
+              p.id.startsWith("hook-approval:") &&
+              p.metadata?.mux?.transport === "hook" &&
+              (p.actions?.length ?? 0) === 3,
+          );
+        },
+        15_000,
+      );
+      expect(hookCard.metadata?.mux?.transport).toBe("hook");
+      expect(hookCard.metadata?.mux?.allowScope).toBe("once");
+      expect(hookCard.description).toContain("Persistent options save permission beyond this session.");
+      expect(hookCard.description).not.toContain("one-time allow only");
+      expect(hookCard.actions?.map((a) => a.label)).toEqual([
+        "Allow once",
+        "Always allow (persistent)",
+        "Deny",
+      ]);
+
+      const persistentAction = hookCard.actions?.find((a) => a.label === "Always allow (persistent)");
+      expect(persistentAction?.id).toMatch(/^allow-opt:2:persistent:[0-9a-f]{8}$/);
+
+      // Privacy isolation: overview summary must never leak raw `tool_input` / command text.
+      const overview = await ctx.call(muxOverviewRpc, {});
+      expect(JSON.stringify(overview)).not.toContain(command);
+
+      await ctx.client.respondToPermission(agentId, hookCard.id, {
+        behavior: "allow",
+        selectedActionId: persistentAction!.id,
+      });
+
+      const fallbackEvent = await waitFor(
+        "Case A2 hook_fallback_to_tui (exit 0, empty stdout)",
+        async () => {
+          const events = await readEvents(ctx.eventLogPath);
+          return events.find((e) => e.event === "hook_fallback_to_tui" && e.command === command);
+        },
+        15_000,
+      );
+      expect(fallbackEvent.exitCode).toBe(0);
+      expect(fallbackEvent.stdout).toBe("");
+
+      const answered = await waitFor(
+        "Case A2 terminal_dialog_answered on option #2",
+        async () => {
+          const events = await readEvents(ctx.eventLogPath);
+          return events.find((e) => e.event === "terminal_dialog_answered" && e.command === command);
+        },
+        15_000,
+      );
+      expect(answered.answer).toBe("allow");
+      expect(answered.selectedOptionIndex).toBe(2);
+
+      const executed = await waitFor(
+        "Case A2 tool_executed via terminal after screen handoff",
+        async () => {
+          const events = await readEvents(ctx.eventLogPath);
+          return events.find((e) => e.event === "tool_executed" && e.command === command);
+        },
+        15_000,
+      );
+      expect(executed.source).toBe("terminal");
+
+      // Never emitted any hook_decision_received (zero updatedPermissions / updatedInput / hook allow).
+      const allEvents = await readEvents(ctx.eventLogPath);
+      expect(allEvents.some((e) => e.event === "hook_decision_received" && e.command === command)).toBe(false);
+
+      await waitForTurnCompleted(promptText, beforeTurnCount, 20_000);
+
+      // DecisionRow under hookCard.id records transport: "screen", optionScope: "persistent", and settles to confirmed via PostToolUse.
+      const confirmedRow = await waitFor(
+        "Case A2 confirmed persistent DecisionRow",
+        async () => {
+          const tl = await ctx.client.fetchAgentTimeline(agentId);
+          const matching = extractDecisionRows(tl).filter((r) => r.id === hookCard.id);
+          const latest = matching.at(-1);
+          return latest && latest.data.confirmation === "confirmed" ? latest : undefined;
+        },
+        15_000,
+      );
+      expect(confirmedRow.data.outcome).toBe("approved");
+      expect(confirmedRow.data.source).toBe("paseo");
+      expect(confirmedRow.data.transport).toBe("screen");
+      expect(confirmedRow.data.optionScope).toBe("persistent");
+      expect(confirmedRow.data.optionLabel).toBe("Yes, and always allow similar commands in this project");
       expect(confirmedRow.data.confirmation).toBe("confirmed");
     }, 60_000);
 

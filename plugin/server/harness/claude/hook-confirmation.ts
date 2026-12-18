@@ -10,9 +10,13 @@ export interface HookTurnBoundary {
 
 export interface HookConfirmationTracker {
   readonly requestId: string;
+  /** Active emitted card ID when reissued (defaults to `requestId`). */
+  readonly cardId?: string;
   readonly action: "allow" | "deny";
   readonly outcome: "approved" | "denied";
+  readonly optionLabel?: string;
   readonly optionScope: ApprovalOptionScope;
+  readonly transport?: "hook" | "screen";
   readonly agentId: string;
   readonly toolName: string;
   readonly toolInputHash?: string;
