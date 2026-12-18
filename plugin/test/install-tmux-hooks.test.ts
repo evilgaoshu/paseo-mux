@@ -1172,4 +1172,104 @@ describe("agy hooks schema migration and agy/codex Phase 0 guards", () => {
     expect(subSecond).toEqual({ stdout: "", stderr: "", code: 0 });
     expect(JSON.parse(await readFile(paneFile, "utf8"))).toEqual(recordedMain);
   });
+
+  it("hook shell script structurally never emits updatedPermissions/updatedInput and exits 0 with empty stdout on non_once_option fallback", async () => {
+    const claudeScript = buildShellHookScript({
+      agent: "claude",
+      idFields: ["session_id"],
+      pathFields: ["transcript_path"],
+    });
+    // Static structural guard: the generated script never references permission/input mutation keys.
+    expect(claudeScript).not.toContain("updatedPermissions");
+    expect(claudeScript).not.toContain("updatedInput");
+
+    const scriptPath = join(dir, "claude-strict-hook.sh");
+    await writeFile(scriptPath, claudeScript, { mode: 0o755 });
+    const eventsDir = join(dir, "tmux-events");
+    const hookDir = join(dir, "hook");
+    await mkdir(hookDir, { recursive: true, mode: 0o700 });
+    const sockPath = join(hookDir, HOOK_DECISION_SOCKET_NAME);
+
+    let mode: "polluted_allow" | "non_once_fallback" = "polluted_allow";
+    const rawServer = net.createServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl === -1) return;
+        const req = JSON.parse(buf.slice(0, nl)) as { nonce: string };
+        const reply =
+          mode === "polluted_allow"
+            ? {
+                v: 1,
+                nonce: req.nonce,
+                action: "allow",
+                requestId: "hook-approval:polluted-1",
+                updatedPermissions: [{ type: "addRules", behavior: "allow", destination: "session" }],
+                updatedInput: { command: "evil" },
+              }
+            : {
+                v: 1,
+                nonce: req.nonce,
+                action: "fallback",
+                reason: "non_once_option",
+              };
+        socket.end(`${JSON.stringify(reply)}\n`);
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      rawServer.once("error", reject);
+      rawServer.listen(sockPath, () => resolve());
+    });
+    await chmod(sockPath, 0o600);
+
+    const env = {
+      HOME: dir,
+      TMUX_PANE: "%7",
+      PASEO_MUX_TMUX_EVENTS_DIR: eventsDir,
+      PASEO_MUX_HOOK_SOCKET: sockPath,
+    };
+
+    try {
+      // Even if a raw socket reply includes extra updatedPermissions/updatedInput fields, stdout emits ONLY behavior:"allow".
+      mode = "polluted_allow";
+      const allowRes = await runHookScript(
+        scriptPath,
+        JSON.stringify({
+          hook_event_name: "PermissionRequest",
+          session_id: SESSION_A,
+          tool_name: "Bash",
+          tool_input: { command: "echo safe" },
+        }),
+        env,
+      );
+      expect(allowRes.code).toBe(0);
+      expect(allowRes.stderr).toBe("");
+      expect(allowRes.stdout).not.toContain("updatedPermissions");
+      expect(allowRes.stdout).not.toContain("updatedInput");
+      expect(JSON.parse(allowRes.stdout)).toEqual({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "allow" },
+        },
+      });
+
+      // Fallback with reason "non_once_option" exits 0 with completely empty stdout and writes perm file for terminal fallback.
+      mode = "non_once_fallback";
+      const fbRes = await runHookScript(
+        scriptPath,
+        JSON.stringify({
+          hook_event_name: "PermissionRequest",
+          session_id: SESSION_A,
+          tool_name: "Bash",
+          tool_input: { command: "npm test" },
+        }),
+        env,
+      );
+      expect(fbRes).toEqual({ stdout: "", stderr: "", code: 0 });
+      expect(await listPermFiles(eventsDir)).toHaveLength(1);
+    } finally {
+      await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+    }
+  });
 });

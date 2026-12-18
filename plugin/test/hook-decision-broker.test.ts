@@ -7,7 +7,9 @@ import {
   DEFAULT_MAX_HOOK_REQUESTS_PER_PANE,
   HOOK_REQUEST_ID_PREFIX,
   HookDecisionBroker,
+  type HookBrokerChangeEvent,
 } from "../server/hook-decision-broker.js";
+import { formatHookWireResponse } from "../server/hook-decision-protocol.js";
 import { HookDecisionServer, type HookDecisionConnection, type HookDecisionReply } from "../server/hook-decision-server.js";
 
 class FakeHookConnection implements HookDecisionConnection {
@@ -704,5 +706,145 @@ describe("HookDecisionBroker", () => {
     });
     await broker.stop();
     expect(broker.getActivePermission("hc:t3", "sess-hc3")).toBeNull();
+  });
+
+  it("fallback() releases a waiting entry with zero allow bytes, handles concurrency/terminal states, and survives send errors", async () => {
+    const broker = new HookDecisionBroker();
+    const events: HookBrokerChangeEvent[] = [];
+    broker.onChange((event) => events.push(event));
+
+    // 1. Waiting entry -> sends { action: "fallback", reason }, finalizes to cancelled, clears active/permission state.
+    const conn1 = new FakeHookConnection("n-fb-1");
+    const a1 = broker.admit({
+      connection: conn1,
+      paneId: "tmux:%1",
+      sessionId: "sess-1",
+      toolName: "Bash",
+      ts: 1000,
+    });
+    expect(a1.admitted).toBe(true);
+    if (!a1.admitted) return;
+
+    const [fb1, fbDup, resolveRace] = await Promise.all([
+      broker.fallback(a1.entry.requestId, "non_once_option"),
+      broker.fallback(a1.entry.requestId, "non_once_option"),
+      broker.resolve(a1.entry.requestId, { type: "allow" }),
+    ]);
+    expect(fb1).toEqual({ type: "fallback", requestId: a1.entry.requestId });
+    expect(fbDup).toMatchObject({ type: "rejected", code: "not_pending" });
+    expect(resolveRace).toMatchObject({ type: "rejected", code: "not_pending" });
+    expect(conn1.sent).toEqual([{ action: "fallback", reason: "non_once_option" }]);
+    expect(broker.listPending({ paneId: "tmux:%1" })).toEqual([]);
+    expect(broker.getActivePermission("tmux:%1", "sess-1")).toBeNull();
+    expect(broker.get(a1.entry.requestId)).toMatchObject({
+      state: "cancelled",
+      terminalReason: "non_once_option",
+    });
+    expect(events.filter((e) => e.requestId === a1.entry.requestId).map((e) => [e.type, e.reason])).toEqual([
+      ["admitted", undefined],
+      ["cancelled", "non_once_option"],
+    ]);
+    expect(broker.stats()).toMatchObject({ active: 0, allowed: 0, denied: 0, fallbacks: 1 });
+
+    // 2. Missing / expired / disconnected entries -> rejected with not_pending.
+    expect(await broker.fallback(`${HOOK_REQUEST_ID_PREFIX}unknown`, "non_once_option")).toMatchObject({
+      type: "rejected",
+      code: "not_pending",
+    });
+    const connDisc = new FakeHookConnection("n-fb-disc");
+    const aDisc = broker.admit({
+      connection: connDisc,
+      paneId: "tmux:%1",
+      sessionId: "sess-1",
+      toolName: "Bash",
+      ts: 1001,
+    });
+    if (!aDisc.admitted) return;
+    connDisc.simulateDisconnect();
+    expect(await broker.fallback(aDisc.entry.requestId, "non_once_option")).toMatchObject({
+      type: "rejected",
+      code: "not_pending",
+    });
+
+    // 3. Already resolved or in-flight verifying entries -> rejected with already_resolved without clobbering.
+    const connRes = new FakeHookConnection("n-fb-res");
+    const aRes = broker.admit({
+      connection: connRes,
+      paneId: "tmux:%1",
+      sessionId: "sess-1",
+      toolName: "Bash",
+      ts: 1002,
+    });
+    if (!aRes.admitted) return;
+    let releaseVerify!: () => void;
+    const inFlight = broker.resolve(
+      aRes.entry.requestId,
+      { type: "allow" },
+      {
+        verify: async () => {
+          await new Promise<void>((r) => {
+            releaseVerify = r;
+          });
+          return { ok: true };
+        },
+      },
+    );
+    expect(await broker.fallback(aRes.entry.requestId, "non_once_option")).toMatchObject({
+      type: "rejected",
+      code: "already_resolved",
+    });
+    releaseVerify();
+    expect((await inFlight).type).toBe("resolved");
+    expect(await broker.fallback(aRes.entry.requestId, "non_once_option")).toMatchObject({
+      type: "rejected",
+      code: "already_resolved",
+    });
+    expect(connRes.sent).toEqual([{ action: "allow", requestId: aRes.entry.requestId }]);
+
+    // 4. send("fallback") transport error -> destroys socket cleanly, finalizes to cancelled, zero allow bytes.
+    const connErr = new FakeHookConnection("n-fb-err");
+    connErr.failNextSendWith = new Error("EPIPE");
+    let destroyed = false;
+    const origDestroy = connErr.destroy.bind(connErr);
+    connErr.destroy = () => {
+      destroyed = true;
+      origDestroy();
+    };
+    const aErr = broker.admit({
+      connection: connErr,
+      paneId: "tmux:%1",
+      sessionId: "sess-1",
+      toolName: "Edit",
+      ts: 1003,
+    });
+    if (!aErr.admitted) return;
+    const fbErr = await broker.fallback(aErr.entry.requestId, "non_once_option");
+    expect(fbErr).toEqual({ type: "fallback", requestId: aErr.entry.requestId });
+    expect(destroyed).toBe(true);
+    expect(connErr.sent).toEqual([{ action: "fallback", reason: "non_once_option" }]);
+    expect(broker.get(aErr.entry.requestId)).toMatchObject({
+      state: "cancelled",
+      terminalReason: "non_once_option",
+    });
+  });
+
+  it("formatHookWireResponse structurally omits updatedPermissions and updatedInput on allow replies", () => {
+    const pollutedAllow = {
+      action: "allow" as const,
+      requestId: `${HOOK_REQUEST_ID_PREFIX}strict-1`,
+      updatedPermissions: [{ type: "addRules", behavior: "allow", destination: "session" }],
+      updatedInput: { command: "rm -rf /" },
+    } as unknown as HookDecisionReply;
+
+    const wire = formatHookWireResponse("nonce-strict", pollutedAllow);
+    expect(wire).toEqual({
+      v: 1,
+      nonce: "nonce-strict",
+      action: "allow",
+      requestId: `${HOOK_REQUEST_ID_PREFIX}strict-1`,
+    });
+    expect(Object.keys(wire).sort()).toEqual(["action", "nonce", "requestId", "v"]);
+    expect(Object.hasOwn(wire, "updatedPermissions")).toBe(false);
+    expect(Object.hasOwn(wire, "updatedInput")).toBe(false);
   });
 });

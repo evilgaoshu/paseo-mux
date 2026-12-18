@@ -3,13 +3,7 @@ import type { HookEventRecord, ReadHookEventsOptions } from "../../backend/hook-
 import { liveForegroundPids } from "../../backend/hook-store.js";
 import { readLocalProcessStartTimeMs } from "../../backend/process-start-time.js";
 import { PaneProcessInfoResultSchema } from "../../backend/protocol.js";
-import {
-  HOOK_REQUEST_ID_PREFIX,
-  type HookBrokerChangeEvent,
-  type HookBrokerDecision,
-  type HookBrokerVerifyResult,
-  type HookPendingEntry,
-} from "../../hook-decision-broker.js";
+import type { HookBrokerChangeEvent, HookPendingEntry } from "../../hook-decision-broker.js";
 import type { HookDecisionConnection, HookWireRequest } from "../../hook-decision-protocol.js";
 import type { MuxHarnessSession } from "../../session.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
@@ -20,36 +14,35 @@ import type {
   ApprovalContext,
   ApprovalSnapshot,
   ConfigTarget,
-  Decision,
   DecisionRecord,
   HarnessAdapter,
   HookApprovalRuntime,
   HookApprovalRuntimeDeps,
-  HookInterruptResult,
   PendingDecision,
-  ResolveResult,
 } from "../types.js";
 import { extractErrorCode } from "../../log.js";
 import { claudeHookApprovalDetailSource, resolveClaudeHookSessionId } from "./hook-approval-detail.js";
 import {
   findExternallyResolvedHookEntries,
-  logHookConfirmationPending,
   logHookConfirmationSettled,
   logHookExternalCancel,
-  logHookInterruptResult,
   logHookProcessInfoFailed,
   logHookRequestFallback,
   logHookRequestReceived,
 } from "./hook-approval-log.js";
 import {
-  DEFAULT_DENY_MESSAGE, DEFAULT_HOOK_APPROVAL_WAIT_SECONDS, DEFAULT_HOOK_CONFIRM_WINDOW_MS, DEFAULT_STOP_MESSAGE,
+  DEFAULT_HOOK_APPROVAL_WAIT_SECONDS, DEFAULT_HOOK_CONFIRM_WINDOW_MS,
   HOOK_CANCELLED_WITHDRAW_NOTE, HOOK_DISCONNECTED_WITHDRAW_NOTE, HOOK_MAX_CLOCK_SKEW_MS, HOOK_REPLACED_TUI_WITHDRAW_NOTE,
   HOOK_TIMEOUT_WITHDRAW_NOTE, advanceMainThreadWatch, buildHookPendingApproval, checkClaudeHookToolEligibility,
-  computeHookToolInputHash, evaluateConfirmationTransition, formatClaudeHookApprovalCard, hasResolvingLifecycleEvent,
+  computeHookToolInputHash, evaluateConfirmationTransition, formatClaudeHookApprovalCard,
   isValidHookAncestors, readClaudeLifecycleEvents, resolveCandidateLocalTerminalIds, resolveHookWaitMs,
-  sanitizeDenyFeedback, verifyLiveHookIdentity, type HookCardTemplate, type HookConfirmationTracker,
-  type LifecycleReadResult, type MainThreadWatchState,
+  verifyLiveHookIdentity, type LifecycleReadResult,
 } from "./hook-approval-format.js";
+import {
+  createClaudeHookResolver,
+  type ClaudeHookRequestMeta,
+  type SessionHookState,
+} from "./hook-approval-resolve.js";
 
 export {
   CLAUDE_HOOK_ALLOWED_TOOLS,
@@ -86,24 +79,6 @@ export interface ClaudeHookApprovalRuntimeDeps extends HookApprovalRuntimeDeps {
   readonly tuiSupport?: Pick<HarnessAdapter, "snapshotApprovals" | "resolveApproval">;
   /** Injectable env map (for `PASEO_MUX_HOOK_WAIT_MS`); defaults to `host?.env ?? process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
-}
-
-interface ClaudeHookRequestMeta {
-  readonly token: symbol;
-  readonly terminalId: string;
-  readonly instanceId: string;
-  readonly pid: number;
-  readonly card: HookCardTemplate;
-  readonly toolInputHash?: string;
-}
-
-interface SessionHookState {
-  seq: number;
-  tuiCursor: number | null;
-  activeTuiPendingIds: string[];
-  outcomes: DecisionRecord[];
-  readonly mainThreadTrackers: Map<string, MainThreadWatchState>;
-  readonly confirmations: Map<string, HookConfirmationTracker>;
 }
 
 async function sendFallback(connection: HookDecisionConnection, reason: string): Promise<void> {
@@ -259,82 +234,6 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       state.mainThreadTrackers.delete(event.requestId);
     }
   });
-
-  const verifyBeforeDelivery = async (
-    entry: HookPendingEntry<unknown>,
-    target: ConfigTarget,
-    ctx: ApprovalContext,
-    signal?: AbortSignal,
-    onVerified?: (verifiedAt: number) => void,
-  ): Promise<HookBrokerVerifyResult> => {
-    const paneId = ctx.pane.paneId();
-    const terminalId = ctx.pane.terminalId;
-    if (!paneId || remoteHostOf(paneId) !== null || remoteHostOf(terminalId) !== null) {
-      return { ok: false, code: "unavailable", cancelAction: "fallback", cancelReason: "remote_pane", message: "The terminal pane is not a local pane." };
-    }
-    if (entry.paneId !== terminalId) {
-      return { ok: false, code: "identity_mismatch", cancelAction: "fallback", cancelReason: "pane_mismatch", message: "The terminal pane does not match this hook approval request." };
-    }
-    const boundSessionId = resolveClaudeHookSessionId(target.ref);
-    if (!boundSessionId || boundSessionId !== entry.sessionId) {
-      return { ok: false, code: "identity_mismatch", cancelAction: "fallback", cancelReason: "session_mismatch", message: "The bound Claude Code session changed." };
-    }
-
-    const identity = await verifyLiveHookIdentity({
-      paneId,
-      request: ctx.pane.request,
-      signal,
-      expectedPid: target.pid,
-      expectedInstanceId: target.instanceId,
-      ancestors: entry.ancestors,
-      ts: entry.ts,
-      checkSymmetricSkew: false,
-      readProcessInstanceId: readProcInstanceId,
-      readProcessStartTimeMs: readProcStartTimeMs,
-      now,
-    });
-    if (!identity.ok) {
-      return {
-        ok: false,
-        code: identity.code,
-        cancelAction: "fallback",
-        cancelReason: identity.reason,
-        message: identity.message,
-      };
-    }
-
-    const lifecycle = await readClaudeLifecycleEvents({
-      target,
-      ctx,
-      paneId,
-      boundSessionId,
-      livePids: identity.livePids,
-      defaultHost: deps.host,
-      readHookEvents: deps.readHookEvents,
-      readProcessStartTimeMs: readProcStartTimeMs,
-      now,
-    });
-    const toolInputHash = getMeta(entry)?.toolInputHash;
-    if (
-      lifecycle.readable &&
-      hasResolvingLifecycleEvent(lifecycle.events, {
-        agentId: entry.agentId,
-        toolName: entry.toolName,
-        ...(toolInputHash ? { toolInputHash } : {}),
-        minTs: entry.ts,
-      })
-    ) {
-      return {
-        ok: false,
-        code: "already_resolved",
-        cancelAction: "cancelled",
-        cancelReason: "resolved_in_terminal",
-        message: "The request was already resolved in the terminal.",
-      };
-    }
-    onVerified?.(now());
-    return { ok: true };
-  };
 
   const handleRequest = async (request: HookWireRequest, connection: HookDecisionConnection): Promise<void> => {
     const isSubagent = Boolean(request.agentId?.trim());
@@ -514,53 +413,18 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     }
   };
 
-  const recordDeliveredHookDecision = (
-    state: SessionHookState,
-    entry: HookPendingEntry<unknown> | undefined,
-    requestId: string,
-    action: "allow" | "deny",
-    deliveredAt: number,
-    writeStartedAt: number,
-    ctx: ApprovalContext,
-    watchBeforeResolve?: MainThreadWatchState,
-  ): DecisionRecord => {
-    const outcome: DecisionRecord = {
-      seq: ++state.seq,
-      id: requestId,
-      kind: "tool",
-      outcome: action === "allow" ? "approved" : "denied",
-      source: "paseo",
-      optionScope: action === "allow" ? "once" : "deny",
-      transport: "hook",
-      confirmation: "pending",
-      at: new Date(deliveredAt).toISOString(),
-    };
-    pushOutcome(state, outcome);
-    if (entry) {
-      const watch = watchBeforeResolve ?? state.mainThreadTrackers.get(entry.requestId);
-      const terminalResolvedBeforeWrite = Boolean(
-        !entry.agentId && watch?.sawBlocked && ctx.status !== "blocked" && ctx.status !== "unknown",
-      );
-      state.mainThreadTrackers.delete(entry.requestId);
-      const toolInputHash = getMeta(entry)?.toolInputHash;
-      state.confirmations.set(entry.requestId, {
-        requestId: entry.requestId,
-        action,
-        outcome: outcome.outcome as "approved" | "denied",
-        optionScope: outcome.optionScope!,
-        agentId: entry.agentId,
-        toolName: entry.toolName,
-        ...(toolInputHash ? { toolInputHash } : {}),
-        entryTs: entry.ts,
-        writeStartedAt,
-        deliveredAt,
-        terminalResolvedBeforeWrite,
-        leftBlocked: false,
-      });
-      logHookConfirmationPending(entry.requestId, ctx.pane.terminalId, action, entry.toolName);
-    }
-    return outcome;
-  };
+  const resolver = createClaudeHookResolver({
+    broker: deps.broker,
+    host: deps.host,
+    now,
+    readProcessInstanceId: readProcInstanceId,
+    readProcessStartTimeMs: readProcStartTimeMs,
+    readHookEvents: deps.readHookEvents,
+    tuiSupport,
+    getMeta,
+    stateForKey,
+    pushOutcome,
+  });
 
   const approvalSupport: HookApprovalRuntime["approvalSupport"] = {
     async snapshotApprovals(
@@ -754,134 +618,8 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       return { pending: [...hookPending, ...tuiPending], outcomes, cursor: state.seq, lost: lost || tuiLost };
     },
 
-    async resolveApproval(
-      target: ConfigTarget,
-      id: string,
-      decision: Decision,
-      signal?: AbortSignal,
-      ctx?: ApprovalContext,
-    ): Promise<ResolveResult> {
-      if (!ctx?.pane) {
-        return { type: "rejected", code: "unavailable", message: "Terminal observation is unavailable." };
-      }
-      const state = stateForKey(ctx.pane.terminalId, target.instanceId);
-
-      if (!id.startsWith(HOOK_REQUEST_ID_PREFIX)) {
-        const boundSessionId = resolveClaudeHookSessionId(target.ref);
-        if (boundSessionId && deps.broker.listPending({ paneId: ctx.pane.terminalId, sessionId: boundSessionId }).some((e) => getMeta(e) !== null && !e.agentId)) {
-          return { type: "rejected", code: "not_pending", message: HOOK_REPLACED_TUI_WITHDRAW_NOTE };
-        }
-        if (!tuiSupport.resolveApproval) {
-          return { type: "rejected", code: "unavailable", message: "Terminal approval support is unavailable." };
-        }
-        const tuiResult = await tuiSupport.resolveApproval(target, id, decision, signal, ctx);
-        if (tuiResult.type === "resolved") {
-          state.activeTuiPendingIds = state.activeTuiPendingIds.filter((activeId) => activeId !== id);
-          state.tuiCursor = Math.max(state.tuiCursor ?? 0, tuiResult.outcome.seq);
-          const remapped: DecisionRecord = { ...tuiResult.outcome, seq: ++state.seq };
-          pushOutcome(state, remapped);
-          return { ...tuiResult, outcome: remapped };
-        }
-        return tuiResult;
-      }
-
-      if (decision.type !== "allow" && decision.type !== "deny") {
-        return { type: "rejected", code: "invalid_decision", message: "Only Allow and Deny are supported for hook approvals." };
-      }
-
-      const existing = deps.broker.get(id);
-      if (existing && existing.paneId !== ctx.pane.terminalId) {
-        return { type: "rejected", code: "identity_mismatch", message: "This approval request does not belong to this terminal." };
-      }
-
-      const brokerDecision: HookBrokerDecision =
-        decision.type === "allow"
-          ? { type: "allow" }
-          : { type: "deny", message: sanitizeDenyFeedback(decision.feedback) || DEFAULT_DENY_MESSAGE };
-
-      const watchBeforeResolve = state.mainThreadTrackers.get(id);
-      let writeStartedAt: number | undefined;
-      const res = await deps.broker.resolve(id, brokerDecision, {
-        verify: (entry) => verifyBeforeDelivery(entry, target, ctx, signal, (ts) => { writeStartedAt = ts; }),
-      });
-
-      if (res.type === "resolved") {
-        const outcome = recordDeliveredHookDecision(
-          state,
-          deps.broker.get(id) ?? existing,
-          res.requestId,
-          res.action,
-          res.deliveredAt,
-          writeStartedAt ?? res.deliveredAt,
-          ctx,
-          watchBeforeResolve,
-        );
-        return { type: "resolved", outcome };
-      }
-
-      if (res.type === "rejected") return { type: "rejected", code: res.code, message: res.message };
-      return { type: "uncertain", message: res.message };
-    },
-
-    async interruptPendingHookApprovals(
-      target: ConfigTarget,
-      signal?: AbortSignal,
-      ctx?: ApprovalContext,
-    ): Promise<HookInterruptResult> {
-      if (!ctx?.pane) return { type: "none" };
-      const terminalId = ctx.pane.terminalId;
-      const boundSessionId = resolveClaudeHookSessionId(target.ref);
-      if (!boundSessionId) return { type: "none" };
-
-      const waiting = deps.broker
-        .listPending({ paneId: terminalId, sessionId: boundSessionId })
-        .filter((entry) => entry.state === "waiting" && getMeta(entry) !== null);
-      if (waiting.length === 0) return { type: "none" };
-
-      const state = stateForKey(terminalId, target.instanceId);
-      const outcomes: DecisionRecord[] = [];
-      const uncertainMessages: string[] = [];
-      const rejectedMessages: string[] = [];
-
-      for (const entry of waiting) {
-        const watchBeforeResolve = state.mainThreadTrackers.get(entry.requestId);
-        let writeStartedAt: number | undefined;
-        const res = await deps.broker.resolve(
-          entry.requestId,
-          { type: "deny", message: DEFAULT_STOP_MESSAGE, interrupt: true },
-          { verify: (pending) => verifyBeforeDelivery(pending, target, ctx, signal, (ts) => { writeStartedAt = ts; }) },
-        );
-        if (res.type === "resolved") {
-          outcomes.push(
-            recordDeliveredHookDecision(
-              state,
-              entry,
-              res.requestId,
-              "deny",
-              res.deliveredAt,
-              writeStartedAt ?? res.deliveredAt,
-              ctx,
-              watchBeforeResolve,
-            ),
-          );
-        } else if (res.type === "uncertain") {
-          uncertainMessages.push(res.message);
-        } else {
-          rejectedMessages.push(res.message);
-        }
-      }
-
-      if (uncertainMessages.length > 0) {
-        logHookInterruptResult(terminalId, "uncertain", outcomes.length);
-        return { type: "uncertain", message: uncertainMessages[0]! };
-      }
-      if (outcomes.length > 0) {
-        logHookInterruptResult(terminalId, "interrupted", outcomes.length);
-        return { type: "interrupted", outcomes };
-      }
-      logHookInterruptResult(terminalId, "rejected", 0);
-      return { type: "rejected", message: rejectedMessages[0] ?? "Pending hook approval was rejected before delivery." };
-    },
+    resolveApproval: resolver.resolveApproval,
+    interruptPendingHookApprovals: resolver.interruptPendingHookApprovals,
 
     cancelPendingHookApprovals(terminalId: string, reason: string, action: "cancelled" | "fallback" = "fallback"): void {
       deps.broker.cancelAllForPane(terminalId, reason, action);

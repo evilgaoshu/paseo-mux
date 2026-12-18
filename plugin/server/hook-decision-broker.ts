@@ -101,6 +101,10 @@ export type HookBrokerResolveResult =
   | { readonly type: "rejected"; readonly code: string; readonly message: string }
   | { readonly type: "uncertain"; readonly message: string };
 
+export type HookBrokerFallbackResult =
+  | { readonly type: "fallback"; readonly requestId: string }
+  | { readonly type: "rejected"; readonly code: "already_resolved" | "not_pending"; readonly message: string };
+
 export interface HookRequestFilter {
   readonly paneId?: string;
   readonly sessionId?: string;
@@ -308,14 +312,7 @@ export class HookDecisionBroker<TMeta = unknown> {
       isSubagent: entry.agentId.length > 0,
     });
     const snap = snapshotOf(entry);
-    this.emit({
-      type: "admitted",
-      requestId,
-      paneId: entry.paneId,
-      sessionId: entry.sessionId,
-      agentId: entry.agentId,
-      entry: snap,
-    });
+    this.emitEntryEvent("admitted", snap);
     return { admitted: true, entry: snap };
   }
 
@@ -326,51 +323,15 @@ export class HookDecisionBroker<TMeta = unknown> {
   ): Promise<HookBrokerResolveResult> {
     // Synchronous lookup & waiting -> verifying transition BEFORE the first await.
     const actionLabel = decisionActionLabel(decision);
-    const entry = this.active.get(requestId);
-    if (!entry) {
-      const prior = this.terminal.get(requestId);
-      if (prior && (prior.state === "resolved" || prior.state === "uncertain")) {
-        hookLog.warn("decision_rejected", { requestId, action: actionLabel, code: "already_resolved" });
-        return {
-          type: "rejected",
-          code: "already_resolved",
-          message: "Approval request was already resolved.",
-        };
-      }
-      hookLog.warn("decision_rejected", {
-        requestId,
-        action: actionLabel,
-        code: "not_pending",
-        ...(prior ? { reason: prior.state } : {}),
-      });
-      return {
-        type: "rejected",
-        code: "not_pending",
-        message: prior ? `Approval request is no longer pending (${prior.state}).` : "Approval request is not pending.",
-      };
-    }
-
-    if (entry.state !== "waiting") {
-      hookLog.warn("decision_rejected", {
-        requestId,
-        paneId: entry.paneId,
-        action: actionLabel,
-        code: "already_resolved",
-        reason: entry.state,
-      });
-      return {
-        type: "rejected",
-        code: "already_resolved",
-        message: "Approval request is already being resolved.",
-      };
-    }
+    const lookup = this.lookupWaiting(requestId, actionLabel);
+    if (!lookup.ok) return lookup.rejection;
+    const entry = lookup.entry;
 
     // Claim the entry synchronously so any concurrent duplicate call is rejected immediately.
     entry.state = "verifying";
 
     if (decision.type === "allow" && (entry.truncated || entry.allowScope !== "once")) {
-      const snap = this.finalizeActive(entry, "cancelled", "truncated_dialog");
-      this.counters.fallbacks += 1;
+      const snap = this.finalizeCancel(entry, "fallback", "truncated_dialog");
       hookLog.warn("decision_rejected", {
         requestId: entry.requestId,
         paneId: entry.paneId,
@@ -378,17 +339,8 @@ export class HookDecisionBroker<TMeta = unknown> {
         code: "truncated_dialog",
         reason: "truncated_dialog",
       });
-      observability.recordApprovalHookFallback("truncated_dialog");
       await this.sendBestEffort(entry.connection, { action: "fallback", reason: "truncated_dialog" });
-      this.emit({
-        type: "cancelled",
-        requestId: entry.requestId,
-        paneId: entry.paneId,
-        sessionId: entry.sessionId,
-        agentId: entry.agentId,
-        reason: "truncated_dialog",
-        entry: snap,
-      });
+      this.emitEntryEvent("cancelled", snap, "truncated_dialog");
       return {
         type: "rejected",
         code: "truncated_dialog",
@@ -407,15 +359,7 @@ export class HookDecisionBroker<TMeta = unknown> {
         reason: "client_disconnected",
       });
       observability.recordApprovalHookFallback("client_disconnected");
-      this.emit({
-        type: "disconnected",
-        requestId: entry.requestId,
-        paneId: entry.paneId,
-        sessionId: entry.sessionId,
-        agentId: entry.agentId,
-        reason: "client_disconnected",
-        entry: snap,
-      });
+      this.emitEntryEvent("disconnected", snap, "client_disconnected");
       return {
         type: "rejected",
         code: "not_pending",
@@ -429,8 +373,7 @@ export class HookDecisionBroker<TMeta = unknown> {
         verifyResult = await options.verify(snapshotOf(entry));
       } catch (error) {
         if (entry.state === "verifying") {
-          const snap = this.finalizeActive(entry, "cancelled", "verification_error");
-          this.counters.fallbacks += 1;
+          const snap = this.finalizeCancel(entry, "fallback", "verification_error");
           hookLog.warn("decision_rejected", {
             requestId: entry.requestId,
             paneId: entry.paneId,
@@ -439,17 +382,8 @@ export class HookDecisionBroker<TMeta = unknown> {
             reason: "verification_error",
             errorCode: extractErrorCode(error),
           });
-          observability.recordApprovalHookFallback("verification_error");
           await this.sendBestEffort(entry.connection, { action: "fallback", reason: "verification_error" });
-          this.emit({
-            type: "cancelled",
-            requestId: entry.requestId,
-            paneId: entry.paneId,
-            sessionId: entry.sessionId,
-            agentId: entry.agentId,
-            reason: "verification_error",
-            entry: snap,
-          });
+          this.emitEntryEvent("cancelled", snap, "verification_error");
         }
         return {
           type: "rejected",
@@ -477,13 +411,7 @@ export class HookDecisionBroker<TMeta = unknown> {
       if (!verifyResult.ok) {
         const cancelAction = verifyResult.cancelAction ?? "fallback";
         const cancelReason = verifyResult.cancelReason ?? verifyResult.code;
-        const snap = this.finalizeActive(entry, "cancelled", cancelReason);
-        if (cancelAction === "fallback") {
-          this.counters.fallbacks += 1;
-          observability.recordApprovalHookFallback(cancelReason);
-        } else {
-          this.counters.cancelled += 1;
-        }
+        const snap = this.finalizeCancel(entry, cancelAction, cancelReason);
         hookLog.warn("decision_rejected", {
           requestId: entry.requestId,
           paneId: entry.paneId,
@@ -492,15 +420,7 @@ export class HookDecisionBroker<TMeta = unknown> {
           reason: cancelReason,
         });
         await this.sendBestEffort(entry.connection, { action: cancelAction, reason: cancelReason });
-        this.emit({
-          type: "cancelled",
-          requestId: entry.requestId,
-          paneId: entry.paneId,
-          sessionId: entry.sessionId,
-          agentId: entry.agentId,
-          reason: cancelReason,
-          entry: snap,
-        });
+        this.emitEntryEvent("cancelled", snap, cancelReason);
         return {
           type: "rejected",
           code: verifyResult.code,
@@ -520,15 +440,7 @@ export class HookDecisionBroker<TMeta = unknown> {
         reason: "client_disconnected",
       });
       observability.recordApprovalHookFallback("client_disconnected");
-      this.emit({
-        type: "disconnected",
-        requestId: entry.requestId,
-        paneId: entry.paneId,
-        sessionId: entry.sessionId,
-        agentId: entry.agentId,
-        reason: "client_disconnected",
-        entry: snap,
-      });
+      this.emitEntryEvent("disconnected", snap, "client_disconnected");
       return {
         type: "rejected",
         code: "not_pending",
@@ -563,15 +475,7 @@ export class HookDecisionBroker<TMeta = unknown> {
         durationMs: Math.max(0, this.now() - entry.admittedAt),
       });
       observability.recordApprovalHookDecision("uncertain");
-      this.emit({
-        type: "uncertain",
-        requestId: entry.requestId,
-        paneId: entry.paneId,
-        sessionId: entry.sessionId,
-        agentId: entry.agentId,
-        reason: "delivery_error",
-        entry: snap,
-      });
+      this.emitEntryEvent("uncertain", snap, "delivery_error");
       return {
         type: "uncertain",
         message: "Approval decision write failed after delivery started; check the terminal.",
@@ -590,15 +494,7 @@ export class HookDecisionBroker<TMeta = unknown> {
       isSubagent: entry.agentId.length > 0,
     });
     observability.recordApprovalHookDecision(decision.type);
-    this.emit({
-      type: "resolved",
-      requestId: entry.requestId,
-      paneId: entry.paneId,
-      sessionId: entry.sessionId,
-      agentId: entry.agentId,
-      reason: decision.type,
-      entry: snap,
-    });
+    this.emitEntryEvent("resolved", snap, decision.type);
     return {
       type: "resolved",
       requestId: entry.requestId,
@@ -607,18 +503,33 @@ export class HookDecisionBroker<TMeta = unknown> {
     };
   }
 
+  /**
+   * Release a waiting hook request back to the terminal dialog by sending `{ action: "fallback", reason }`
+   * without ever entering the decision-delivery path.
+   */
+  async fallback(requestId: string, reason: string): Promise<HookBrokerFallbackResult> {
+    const lookup = this.lookupWaiting(requestId, "fallback");
+    if (!lookup.ok) return lookup.rejection;
+    const entry = lookup.entry;
+
+    const snap = this.finalizeCancel(entry, "fallback", reason);
+    hookLog.info("request_fallback", {
+      requestId: entry.requestId,
+      paneId: entry.paneId,
+      reason,
+      durationMs: Math.max(0, this.now() - entry.admittedAt),
+    });
+    await this.sendBestEffort(entry.connection, { action: "fallback", reason });
+    this.emitEntryEvent("cancelled", snap, reason);
+    return { type: "fallback", requestId: entry.requestId };
+  }
+
   cancel(requestId: string, reason = "cancelled", action: "cancelled" | "fallback" = "cancelled"): boolean {
     const entry = this.active.get(requestId);
     if (!entry || (entry.state !== "waiting" && entry.state !== "verifying")) {
       return false;
     }
-    const snap = this.finalizeActive(entry, "cancelled", reason);
-    if (action === "fallback") {
-      this.counters.fallbacks += 1;
-      observability.recordApprovalHookFallback(reason);
-    } else {
-      this.counters.cancelled += 1;
-    }
+    const snap = this.finalizeCancel(entry, action, reason);
     hookLog.info("request_cancelled", {
       requestId: entry.requestId,
       paneId: entry.paneId,
@@ -627,15 +538,7 @@ export class HookDecisionBroker<TMeta = unknown> {
       durationMs: Math.max(0, this.now() - entry.admittedAt),
     });
     void this.sendBestEffort(entry.connection, { action, reason });
-    this.emit({
-      type: "cancelled",
-      requestId: entry.requestId,
-      paneId: entry.paneId,
-      sessionId: entry.sessionId,
-      agentId: entry.agentId,
-      reason,
-      entry: snap,
-    });
+    this.emitEntryEvent("cancelled", snap, reason);
     return true;
   }
 
@@ -741,24 +644,108 @@ export class HookDecisionBroker<TMeta = unknown> {
         this.clearEntryHooks(entry);
         continue;
       }
-      const snap = this.finalizeActive(entry, "cancelled", reason);
-      this.counters.fallbacks += 1;
-      observability.recordApprovalHookFallback(reason);
+      const snap = this.finalizeCancel(entry, "fallback", reason);
       pendingSends.push(this.sendBestEffort(entry.connection, { action: "fallback", reason }));
-      this.emit({
-        type: "cancelled",
-        requestId: entry.requestId,
-        paneId: entry.paneId,
-        sessionId: entry.sessionId,
-        agentId: entry.agentId,
-        reason,
-        entry: snap,
-      });
+      this.emitEntryEvent("cancelled", snap, reason);
     }
     if (pendingSends.length > 0) {
       hookLog.info("broker_stopped", { count: pendingSends.length, reason });
       await Promise.allSettled(pendingSends);
     }
+  }
+
+  private lookupWaiting(
+    requestId: string,
+    actionLabel: string,
+  ):
+    | { readonly ok: true; readonly entry: InternalEntry<TMeta> }
+    | {
+        readonly ok: false;
+        readonly rejection: {
+          readonly type: "rejected";
+          readonly code: "already_resolved" | "not_pending";
+          readonly message: string;
+        };
+      } {
+    const entry = this.active.get(requestId);
+    if (!entry) {
+      const prior = this.terminal.get(requestId);
+      if (prior && (prior.state === "resolved" || prior.state === "uncertain")) {
+        hookLog.warn("decision_rejected", { requestId, action: actionLabel, code: "already_resolved" });
+        return {
+          ok: false,
+          rejection: {
+            type: "rejected",
+            code: "already_resolved",
+            message: "Approval request was already resolved.",
+          },
+        };
+      }
+      hookLog.warn("decision_rejected", {
+        requestId,
+        action: actionLabel,
+        code: "not_pending",
+        ...(prior ? { reason: prior.state } : {}),
+      });
+      return {
+        ok: false,
+        rejection: {
+          type: "rejected",
+          code: "not_pending",
+          message: prior ? `Approval request is no longer pending (${prior.state}).` : "Approval request is not pending.",
+        },
+      };
+    }
+
+    if (entry.state !== "waiting") {
+      hookLog.warn("decision_rejected", {
+        requestId,
+        paneId: entry.paneId,
+        action: actionLabel,
+        code: "already_resolved",
+        reason: entry.state,
+      });
+      return {
+        ok: false,
+        rejection: {
+          type: "rejected",
+          code: "already_resolved",
+          message: "Approval request is already being resolved.",
+        },
+      };
+    }
+    return { ok: true, entry };
+  }
+
+  private finalizeCancel(
+    entry: InternalEntry<TMeta>,
+    action: "cancelled" | "fallback",
+    reason: string,
+  ): HookPendingEntry<TMeta> {
+    const snap = this.finalizeActive(entry, "cancelled", reason);
+    if (action === "fallback") {
+      this.counters.fallbacks += 1;
+      observability.recordApprovalHookFallback(reason);
+    } else {
+      this.counters.cancelled += 1;
+    }
+    return snap;
+  }
+
+  private emitEntryEvent(
+    type: HookBrokerChangeEvent<TMeta>["type"],
+    entry: HookPendingEntry<TMeta>,
+    reason?: string,
+  ): void {
+    this.emit({
+      type,
+      requestId: entry.requestId,
+      paneId: entry.paneId,
+      sessionId: entry.sessionId,
+      agentId: entry.agentId,
+      ...(reason !== undefined ? { reason } : {}),
+      entry,
+    });
   }
 
   private activeCountForPane(paneId: string): number {
@@ -782,15 +769,7 @@ export class HookDecisionBroker<TMeta = unknown> {
     });
     observability.recordApprovalHookFallback("timeout");
     void this.sendBestEffort(entry.connection, { action: "fallback", reason: "timeout" });
-    this.emit({
-      type: "expired",
-      requestId: entry.requestId,
-      paneId: entry.paneId,
-      sessionId: entry.sessionId,
-      agentId: entry.agentId,
-      reason: "timeout",
-      entry: snap,
-    });
+    this.emitEntryEvent("expired", snap, "timeout");
   }
 
   private handleDisconnect(entry: InternalEntry<TMeta>): void {
@@ -803,15 +782,7 @@ export class HookDecisionBroker<TMeta = unknown> {
       durationMs: Math.max(0, this.now() - entry.admittedAt),
     });
     observability.recordApprovalHookFallback("client_disconnected");
-    this.emit({
-      type: "disconnected",
-      requestId: entry.requestId,
-      paneId: entry.paneId,
-      sessionId: entry.sessionId,
-      agentId: entry.agentId,
-      reason: "client_disconnected",
-      entry: snap,
-    });
+    this.emitEntryEvent("disconnected", snap, "client_disconnected");
   }
 
   private clearEntryHooks(entry: InternalEntry<TMeta>): void {
