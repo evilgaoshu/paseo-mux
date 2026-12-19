@@ -1,9 +1,10 @@
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { createPreResetStore, PRE_RESET_ARCHIVE_WINDOW_MS, takePreReset } from "../server/origin-pre-reset.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
 import { resetAgentInPane } from "../server/reset.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -352,5 +353,133 @@ describe("resetAgentInPane with freshSessionRef", () => {
       resetAgentInPane(deps, adapter, { ...config, model: "opus" }, origin, new AbortController().signal),
     ).rejects.toThrow(/not writable before restart/);
     expect(prompts).toEqual([]);
+  });
+
+  it("re-syncs Pi companion config on freshSessionRef bind only when live config drifted, skips degraded and native-default", async () => {
+    const freshPi = { kind: "path" as const, value: "/sessions/pi-fresh.jsonl" };
+    const runPiFresh = async (scenario: {
+      liveModel: string | null;
+      liveThinking: string | null;
+      config: ProviderSessionConfig;
+      origin: { terminalId: string; paneId: string; model?: string; thinkingOption?: string };
+      degraded?: boolean;
+      nativeDefaultSelectable?: boolean;
+    }) => {
+      const prompts: Array<Record<string, unknown>> = [];
+      const signals: number[] = [];
+      const configured: Array<{ model?: string; thinkingLevel?: string }> = [];
+      let clock = 0;
+      const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [{ pane_id: "hc:p1", terminal_id: "hc:p1", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+          };
+        }
+        if (method === "agent.list") {
+          return {
+            type: "agent_list",
+            agents: [{ terminal_id: "hc:p1", name: "pi-main", agent: "pi", agent_status: "idle", agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: freshPi.value }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:p1", focused: true, interactive_ready: true, cwd: "/repo", revision: 1 }],
+          };
+        }
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: { pane_id: "hc:p1", shell_pid: 10, foreground_process_group_id: 210, foreground_processes: [{ pid: 210, name: "node", argv0: "pi", argv: ["pi"] }] },
+          };
+        }
+        if (method === "pane.process_identity") {
+          return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 210, instanceId: "210@1", tty: null };
+        }
+        if (method === "agent.prompt") {
+          prompts.push(params ?? {});
+          return { type: "agent_prompted", agent: {} };
+        }
+        throw new Error(`unexpected method: ${method}`);
+      });
+
+      const adapter = {
+        ...realPiAdapter,
+        inspectInput: async ({ pid }: { pid: number }) => ({
+          pid,
+          instanceId: scenario.degraded ? `backend:${pid}@1` : `pi-inst-${pid}`,
+        }),
+        readConfig: async () => ({ model: scenario.liveModel, thinkingLevel: scenario.liveThinking, models: [] }),
+        configure: async (_target: unknown, changes: { model?: string; thinkingLevel?: string }) => {
+          configured.push(changes);
+          return { type: "configured" as const, config: { model: changes.model ?? scenario.liveModel, thinkingLevel: changes.thinkingLevel ?? scenario.liveThinking, models: [] } };
+        },
+      };
+
+      const result = await resetAgentInPane(
+        {
+          request,
+          now: () => clock,
+          sleep: async (ms: number) => {
+            clock += ms;
+          },
+          signal: (pid: number) => signals.push(pid),
+          checkDirectory: async () => {},
+          readProcessInstanceId: async (pid: number) => `${pid}@1`,
+          ...(scenario.nativeDefaultSelectable !== undefined ? { nativeDefaultSelectable: scenario.nativeDefaultSelectable } : {}),
+        },
+        adapter,
+        scenario.config,
+        { ...scenario.origin, freshSessionRef: freshPi },
+        new AbortController().signal,
+      );
+      return { result, prompts, signals, configured };
+    };
+
+    // 1. Background pre-reset left Pi on startup default -> freshSessionRef bind re-syncs both without `/new` or SIGTERM.
+    const driftedBoth = await runPiFresh({
+      liveModel: "anthropic/claude-opus-5-5",
+      liveThinking: "medium",
+      config: { ...config, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      origin: { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+    });
+    expect(driftedBoth.prompts).toEqual([]);
+    expect(driftedBoth.signals).toEqual([]);
+    expect(driftedBoth.configured).toEqual([{ model: "anthropic/claude-fable-5", thinkingLevel: "high" }]);
+    expect(driftedBoth.result?.sessionRef).toEqual(freshPi);
+
+    // 2. Only thinking drifted -> re-syncs thinkingLevel only.
+    const driftedThinking = await runPiFresh({
+      liveModel: "anthropic/claude-fable-5",
+      liveThinking: "medium",
+      config: { ...config, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      origin: { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+    });
+    expect(driftedThinking.prompts).toEqual([]);
+    expect(driftedThinking.configured).toEqual([{ thinkingLevel: "high" }]);
+
+    // 3. Background pre-reset already synced -> zero extra configure calls.
+    const alreadySynced = await runPiFresh({
+      liveModel: "anthropic/claude-fable-5",
+      liveThinking: "high",
+      config: { ...config, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      origin: { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+    });
+    expect(alreadySynced.prompts).toEqual([]);
+    expect(alreadySynced.configured).toEqual([]);
+
+    // 4. Degraded Pi -> zero configure calls.
+    const degraded = await runPiFresh({
+      liveModel: "anthropic/claude-opus-5-5",
+      liveThinking: "medium",
+      config: { ...config, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      origin: { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      degraded: true,
+    });
+    expect(degraded.configured).toEqual([]);
+
+    // 5. Legacy origin + native-default -> never passes `native-default` to `configure`.
+    const nativeDefault = await runPiFresh({
+      liveModel: "anthropic/claude-opus-5-5",
+      liveThinking: "medium",
+      config: { ...config, model: NATIVE_DEFAULT_MODEL },
+      origin: { terminalId: "hc:p1", paneId: "hc:p1" },
+    });
+    expect(nativeDefault.configured).toEqual([]);
   });
 });

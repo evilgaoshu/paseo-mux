@@ -722,6 +722,156 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
     expect(nativeWithThinking?.sessionRef).toEqual({ kind: "path", value: "/sessions/pi-new.jsonl" });
   });
 
+  it("re-syncs Pi model and thinking after /new even when unchanged from origin, respects companion caps, and never sends native-default", async () => {
+    const signals: number[] = [];
+    const prompts: Array<Record<string, unknown>> = [];
+    const configured: Array<{ model?: string; thinkingLevel?: string }> = [];
+    let sessionPath = "/sessions/pi-old-1.jsonl";
+    let nextIndex = 1;
+    let clock = 0;
+
+    const makeAdapter = (overrides: Partial<HarnessAdapter> = {}): HarnessAdapter => ({
+      ...realPiAdapter,
+      checkResetInput: async () => null,
+      inputReachable: async () => "companion" as const,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `pi-inst-${pid}` }),
+      configure: async (_target: unknown, changes: { model?: string; thinkingLevel?: string }) => {
+        configured.push(changes);
+        return {
+          type: "configured" as const,
+          config: { model: changes.model ?? null, thinkingLevel: changes.thinkingLevel ?? null, models: [] },
+        };
+      },
+      ...overrides,
+    });
+
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [{ pane_id: "hc:p1", terminal_id: "hc:p1", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "agent.list") {
+        return {
+          type: "agent_list",
+          agents: [{ terminal_id: "hc:p1", name: "pi-main", agent: "pi", agent_status: "idle", agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: sessionPath }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:p1", focused: true, interactive_ready: true, cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "pane.process_info") {
+        return { type: "pane_process_info", process_info: { pane_id: "hc:p1", shell_pid: 10, foreground_process_group_id: 210, foreground_processes: [{ pid: 210, name: "node", argv0: "pi", argv: ["pi"] }] } };
+      }
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 210, instanceId: "210@1", tty: null };
+      }
+      if (method === "agent.prompt") {
+        prompts.push(params ?? {});
+        if (params?.text === "/new") sessionPath = `/sessions/pi-new-${nextIndex++}.jsonl`;
+        return {
+          type: "agent_prompted",
+          agent: { terminal_id: "hc:p1", name: "pi-main", agent: "pi", agent_status: "idle", agent_session: { source: "hc:pi", agent: "pi", kind: "path", value: sessionPath }, workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo", pane_id: "hc:p1", focused: true, interactive_ready: true, revision: 2 },
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const runCase = async (
+      config: ProviderSessionConfig,
+      origin: { terminalId: string; paneId: string; model?: string; thinkingOption?: string },
+      opts?: { adapter?: HarnessAdapter; nativeDefaultSelectable?: boolean },
+    ) => {
+      configured.length = 0;
+      prompts.length = 0;
+      signals.length = 0;
+      const result = await resetAgentInPane(
+        {
+          request,
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          signal: (pid) => signals.push(pid),
+          checkDirectory: async () => {},
+          readProcessInstanceId: async (pid) => `${pid}@1`,
+          ...(opts?.nativeDefaultSelectable !== undefined ? { nativeDefaultSelectable: opts.nativeDefaultSelectable } : {}),
+        },
+        opts?.adapter ?? makeAdapter(),
+        config,
+        origin,
+        new AbortController().signal,
+      );
+      return { result, configured: [...configured], prompts: [...prompts], signals: [...signals] };
+    };
+
+    // 1. Both model & thinking match origin (switched live before `/clear`): must still re-sync after `/new`.
+    const bothUnchanged = await runCase(
+      { ...BASE_CONFIG, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+    );
+    expect(bothUnchanged.signals).toEqual([]);
+    expect(bothUnchanged.prompts).toEqual([{ target: "hc:p1", text: "/new", expected_pid: 210 }]);
+    expect(bothUnchanged.configured).toEqual([{ model: "anthropic/claude-fable-5", thinkingLevel: "high" }]);
+
+    // 2. Model-only unchanged from origin.
+    const modelOnly = await runCase(
+      { ...BASE_CONFIG, model: "anthropic/claude-fable-5" },
+      { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5" },
+    );
+    expect(modelOnly.signals).toEqual([]);
+    expect(modelOnly.configured).toEqual([{ model: "anthropic/claude-fable-5" }]);
+
+    // 3. Thinking-only unchanged from origin.
+    const thinkingOnly = await runCase(
+      { ...BASE_CONFIG, thinkingOption: "high" },
+      { terminalId: "hc:p1", paneId: "hc:p1", thinkingOption: "high" },
+    );
+    expect(thinkingOnly.signals).toEqual([]);
+    expect(thinkingOnly.configured).toEqual([{ thinkingLevel: "high" }]);
+
+    // 4. Draft config omitting model/thinking or carrying non-selectable native-default still re-syncs origin,
+    //    never passing `native-default` to `adapter.configure`.
+    const carriedNativeDefault = await runCase(
+      { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL },
+      { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      { nativeDefaultSelectable: false },
+    );
+    expect(carriedNativeDefault.signals).toEqual([]);
+    expect(carriedNativeDefault.configured).toEqual([{ model: "anthropic/claude-fable-5", thinkingLevel: "high" }]);
+
+    const omittedDraftConfig = await runCase(
+      { ...BASE_CONFIG },
+      { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+    );
+    expect(omittedDraftConfig.signals).toEqual([]);
+    expect(omittedDraftConfig.configured).toEqual([{ model: "anthropic/claude-fable-5", thinkingLevel: "high" }]);
+
+    // 5. Legacy origin + native-default: never passes `native-default` to `adapter.configure`.
+    const legacyNativeDefault = await runCase(
+      { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL },
+      { terminalId: "hc:p1", paneId: "hc:p1" },
+    );
+    expect(legacyNativeDefault.signals).toEqual([]);
+    expect(legacyNativeDefault.configured).toEqual([]);
+
+    // 6. Non-companion (`tui-slash`) adapter does not call `adapter.configure` on Stage 1 `/new`.
+    const tuiSlash = await runCase(
+      { ...BASE_CONFIG, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      { adapter: makeAdapter({ configureCapabilities: { model: true, thinking: false, transport: "tui-slash" } }) },
+    );
+    expect(tuiSlash.signals).toEqual([]);
+    expect(tuiSlash.configured).toEqual([]);
+
+    // 7. Model-only companion adapter filters out unsupported thinkingLevel during post-`/new` sync.
+    const modelOnlyCompanion = await runCase(
+      { ...BASE_CONFIG, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      { terminalId: "hc:p1", paneId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" },
+      { adapter: makeAdapter({ configureCapabilities: { model: true, thinking: false, transport: "companion" } }) },
+    );
+    expect(modelOnlyCompanion.signals).toEqual([]);
+    expect(modelOnlyCompanion.configured).toEqual([{ model: "anthropic/claude-fable-5" }]);
+  });
+
   it("falls back to Stage 2 in-pane restart when in-process /new does not switch sessionRef (e.g. Codex without hooks)", async () => {
     const signals: number[] = [];
     const starts: Array<Record<string, unknown>> = [];
