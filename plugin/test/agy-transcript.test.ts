@@ -1,12 +1,21 @@
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EMPTY_SUMMARY, TranscriptSummaryCache } from "../server/activity.js";
 import { foldAgyTranscriptLines } from "../server/harness/agy/activity.js";
-import { openAgyTranscript } from "../server/harness/agy/adapter.js";
+import {
+  createAgyIncrementalParser,
+  openAgyTranscript,
+  parseAgySnapshot,
+} from "../server/harness/agy/adapter.js";
 import { agyBrainRoot } from "../server/harness/agy/paths.js";
-import { cleanAgyUserContent, mapAgyEntriesToProviderItems } from "../server/harness/agy/to-provider-items.js";
+import {
+  cleanAgyUserContent,
+  mapAgyEntriesToProviderItems,
+  mapAgyToolDetail,
+} from "../server/harness/agy/to-provider-items.js";
 import {
   agyContextWindowMaxTokens,
   observeAgyEntries,
@@ -64,7 +73,8 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
           { name: "run_command", args: { CommandLine: "npm test", WaitMsBeforeAsync: 5000 } },
           { name: "edit_file", args: { Path: "/work/a.ts", Target: "old", Replacement: "new" } },
           { name: "write_file", args: { Path: "/work/b.ts", Content: "export const x = 1;\n" } },
-          { name: "search_web", args: { query: "paseo", apiToken: "secret-should-hide" } },
+          { name: "search_web", args: { query: "paseo" } },
+          { name: "custom_lookup", args: { query: "paseo", apiToken: "secret-should-hide" } },
         ],
       }),
       // Intervening SYSTEM_MESSAGE mid-batch must NOT break FIFO pairing or leak into items.
@@ -120,6 +130,14 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       JSON.stringify({
         step_index: 9,
         source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-06T08:00:08.500Z",
+        content: "Custom lookup ok",
+      }),
+      JSON.stringify({
+        step_index: 10,
+        source: "MODEL",
         type: "PLANNER_RESPONSE",
         status: "DONE",
         created_at: "2026-12-06T08:00:09.000Z",
@@ -131,7 +149,7 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       }),
       // Trailing SYSTEM_MESSAGE must keep turnState idle.
       JSON.stringify({
-        step_index: 10,
+        step_index: 11,
         source: "SYSTEM",
         type: "SYSTEM_MESSAGE",
         status: "DONE",
@@ -152,6 +170,7 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       "user_message",
       "reasoning",
       "assistant_message",
+      "tool_call",
       "tool_call",
       "tool_call",
       "tool_call",
@@ -189,17 +208,25 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
     });
     expect(items[7]).toMatchObject({
       type: "tool_call",
+      id: 'agy:s1:[2,"tool",4]',
       name: "search_web",
       status: "completed",
-      detail: { type: "unknown", input: { query: "paseo" }, output: "Found 3 results" },
+      detail: { type: "search", toolName: "web_search", query: "paseo", content: "Found 3 results" },
     });
+    expect(items[8]).toMatchObject({
+      type: "tool_call",
+      name: "custom_lookup",
+      status: "completed",
+      detail: { type: "unknown", input: { query: "paseo" }, output: "Custom lookup ok" },
+    });
+    expect(items[8].type === "tool_call" && items[8].detail.type === "unknown" ? items[8].detail.input : undefined).not.toHaveProperty("apiToken");
 
-    expect(items[8]).toMatchObject({ type: "assistant_message", text: "All done — one test failed." });
+    expect(items[9]).toMatchObject({ type: "assistant_message", text: "All done — one test failed." });
     expect(timestamps[items[0].id]).toBe("2026-12-06T08:00:01.000Z");
 
     expect(observed.turnState).toBe("idle");
     expect(observed.lastTurnEnd).toBe("completed");
-    expect(observed.lastTurnEndId).toBe("9");
+    expect(observed.lastTurnEndId).toBe("10");
     expect(observed.model).toBe("gemini-3.1-pro");
     expect(observed.usage).toEqual({ input: 2700, output: 270, cacheRead: 2000 });
   });
@@ -1119,5 +1146,235 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
     } finally {
       reader.close();
     }
+  });
+
+  it("maps search_web across running, completed, failed, canceled, and blank-query fallback with incremental parity", () => {
+    const webOutput = [
+      "Created At: 2026-12-19T15:09:35+08:00",
+      "Completed At: 2026-12-19T15:09:38+08:00",
+      'The search for "RFC 2606" returned the following summary:',
+      "**RFC 2606** reserves example.com and .test[1][2].",
+      "",
+      "Sources:",
+      "[1] [ietf.org](https://ietf.org/rfc/rfc2606.txt)",
+      "[2] [rfc-editor.org](http://rfc-editor.org/rfc/rfc2606)",
+      "[3] [duplicate](https://ietf.org/rfc/rfc2606.txt)",
+      "[4] [unsafe](javascript:alert(1))",
+      "[5] [local](file:///etc/passwd)",
+      "",
+      "Note: Source URLs are HTTP redirects; check where they resolve if you need the direct link.",
+    ].join("\n");
+
+    const lines = [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-19T07:09:31Z", content: "Search RFC 2606" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-19T07:09:32Z",
+        tool_calls: [
+          { name: "search_web", args: { query: "RFC 2606", domain: "ietf.org" } },
+          { name: "search_web", args: { query: "rate-limited query", domain: "example.com" } },
+          { name: "search_web", args: { query: "canceled query" } },
+          { name: "search_web", args: { query: "   " } },
+          { name: "search_web", args: { query: 42 } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-19T07:09:38Z",
+        content: webOutput,
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "GENERIC",
+        status: "ERROR",
+        error: "upstream timeout",
+        created_at: "2026-12-19T07:09:39Z",
+        content: [
+          "Created At: 2026-12-19T15:09:35+08:00",
+          "Completed At: 2026-12-19T15:09:39+08:00",
+          "Encountered error in step execution: upstream timeout",
+          "",
+          "Sources:",
+          "[1] [should-not-parse](https://bad.example)",
+        ].join("\n"),
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "GENERIC",
+        status: "CANCELED",
+        created_at: "2026-12-19T07:09:40Z",
+        content: "Canceled by user",
+      }),
+      JSON.stringify({
+        step_index: 5,
+        type: "GENERIC",
+        status: "ERROR",
+        error: "search query cannot be empty",
+        created_at: "2026-12-19T07:09:41Z",
+        content: "Encountered error in step execution: search query cannot be empty",
+      }),
+      JSON.stringify({
+        step_index: 6,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-19T07:09:42Z",
+        content: "unexpected",
+      }),
+    ];
+
+    // Running state right after PLANNER_RESPONSE: item IDs match completed IDs and valid queries map to search.
+    const runningSnap = parseAgySnapshot(lines.slice(0, 2), "agy:web");
+    for (const item of runningSnap.items) {
+      expect(() => ProviderEventSchema.parse({ type: "timeline.item", sessionId: "test-session", item })).not.toThrow();
+    }
+    const runningTools = runningSnap.items.filter((i) => i.type === "tool_call");
+    expect(runningTools).toHaveLength(5);
+    expect(runningTools[0]).toMatchObject({
+      id: 'agy:web:[1,"tool",0]',
+      status: "running",
+      detail: { type: "search", toolName: "web_search", query: "RFC 2606", annotations: ["ietf.org"] },
+    });
+    expect(runningTools[3]).toMatchObject({
+      id: 'agy:web:[1,"tool",3]',
+      status: "running",
+      detail: { type: "unknown", input: { query: "   " }, output: null },
+    });
+    expect(runningTools[4]).toMatchObject({
+      id: 'agy:web:[1,"tool",4]',
+      status: "running",
+      detail: { type: "unknown", input: { query: 42 }, output: null },
+    });
+
+    // Full parse after all GENERIC results arrive.
+    const fullSnap = parseAgySnapshot(lines, "agy:web");
+    for (const item of fullSnap.items) {
+      expect(() => ProviderEventSchema.parse({ type: "timeline.item", sessionId: "test-session", item })).not.toThrow();
+    }
+    const tools = fullSnap.items.filter((i) => i.type === "tool_call");
+    expect(tools[0]).toEqual({
+      type: "tool_call",
+      id: 'agy:web:[1,"tool",0]',
+      callId: 'agy:web:[1,"tool",0]',
+      name: "search_web",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "search",
+        toolName: "web_search",
+        query: "RFC 2606",
+        annotations: ["ietf.org"],
+        content: "**RFC 2606** reserves example.com and .test[1][2].",
+        webResults: [
+          { title: "ietf.org", url: "https://ietf.org/rfc/rfc2606.txt" },
+          { title: "rfc-editor.org", url: "http://rfc-editor.org/rfc/rfc2606" },
+        ],
+        durationMs: 3_000,
+      },
+    });
+    // Must never fabricate numFiles or numMatches.
+    if (tools[0]!.detail.type !== "search") throw new Error("expected search detail");
+    expect(tools[0]!.detail.numFiles).toBeUndefined();
+    expect(tools[0]!.detail.numMatches).toBeUndefined();
+
+    // Failed search_web keeps search detail without parsing error text into content/webResults/durationMs.
+    expect(tools[1]).toEqual({
+      type: "tool_call",
+      id: 'agy:web:[1,"tool",1]',
+      callId: 'agy:web:[1,"tool",1]',
+      name: "search_web",
+      status: "failed",
+      error: "upstream timeout",
+      detail: {
+        type: "search",
+        toolName: "web_search",
+        query: "rate-limited query",
+        annotations: ["example.com"],
+      },
+    });
+
+    // Canceled search_web keeps search detail without parsing output.
+    expect(tools[2]).toEqual({
+      type: "tool_call",
+      id: 'agy:web:[1,"tool",2]',
+      callId: 'agy:web:[1,"tool",2]',
+      name: "search_web",
+      status: "canceled",
+      error: null,
+      detail: {
+        type: "search",
+        toolName: "web_search",
+        query: "canceled query",
+      },
+    });
+
+    // Blank & non-string queries stay unknown even after GENERIC completes/fails.
+    expect(tools[3]).toMatchObject({
+      id: 'agy:web:[1,"tool",3]',
+      status: "failed",
+      error: "search query cannot be empty",
+      detail: { type: "unknown" },
+    });
+    expect(tools[4]).toMatchObject({
+      id: 'agy:web:[1,"tool",4]',
+      status: "completed",
+      detail: { type: "unknown" },
+    });
+
+    // Incremental 1-line fold parity against full parseAgySnapshot at every prefix.
+    const parser = createAgyIncrementalParser("agy:web");
+    const incState = parser.createState({ path: "/tmp/agy-web.jsonl" });
+    for (let i = 0; i < lines.length; i++) {
+      parser.fold(incState, [lines[i]!], i, { updatedAt: "2026-12-19T07:10:00Z", path: "/tmp/agy-web.jsonl" });
+      expect(parser.toSnapshot(incState, { updatedAt: "2026-12-19T07:10:00Z", path: "/tmp/agy-web.jsonl" })).toEqual(
+        parseAgySnapshot(lines.slice(0, i + 1), "agy:web", "2026-12-19T07:10:00Z"),
+      );
+    }
+  });
+
+  it("bounds search_web strings/arrays, guards timestamp skew, and preserves prose containing Sources:", () => {
+    // 1. Oversized summary (>8192) still parses trailing Sources:, capped at 50 results, with bounded fields.
+    const longSummary = "S".repeat(9_000);
+    const manySources = Array.from({ length: 60 }, (_, idx) => `[${idx + 1}] [${"T".repeat(600)}](https://example.com/${idx}/${"p".repeat(2_200)})`);
+    const hugeOutput = [
+      "Created At: 2026-12-19T15:00:00+08:00",
+      "Completed At: 2026-12-19T15:00:00+08:00",
+      'The search for "big" returned the following summary:',
+      longSummary,
+      "",
+      "Sources:",
+      ...manySources,
+    ].join("\n");
+
+    const boundedDetail = mapAgyToolDetail("search_web", { query: "Q".repeat(9_000), domain: "d".repeat(3_000) }, hugeOutput, "completed");
+    expect(boundedDetail.type).toBe("search");
+    if (boundedDetail.type !== "search") throw new Error("expected search");
+    expect(boundedDetail.query.length).toBe(8_192);
+    expect(boundedDetail.annotations).toHaveLength(1);
+    expect(boundedDetail.annotations![0]!.length).toBe(2_048);
+    expect(boundedDetail.content!.length).toBe(8_192);
+    expect(boundedDetail.durationMs).toBe(0);
+    expect(boundedDetail.webResults).toHaveLength(50);
+    expect(boundedDetail.webResults![0]!.title.length).toBe(512);
+    expect(boundedDetail.webResults![0]!.url.length).toBe(2_048);
+
+    // 2. Clock skew (Completed At < Created At) and invalid timestamps omit durationMs; prose after "Sources:" is preserved.
+    const skewedOutput = [
+      "Created At: 2026-12-19T15:10:00+08:00",
+      "Completed At: 2026-12-19T15:09:00+08:00",
+      "Overview:",
+      "Sources:",
+      "This is normal prose, not a link list.",
+    ].join("\n");
+    const skewedDetail = mapAgyToolDetail("search_web", { query: "skew", domain: "   " }, skewedOutput, "completed");
+    expect(skewedDetail).toEqual({
+      type: "search",
+      toolName: "web_search",
+      query: "skew",
+      content: "Overview:\nSources:\nThis is normal prose, not a link list.",
+    });
   });
 });
