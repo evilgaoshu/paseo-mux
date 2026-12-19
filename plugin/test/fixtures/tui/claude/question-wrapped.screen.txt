@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.345
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /tmp/pmx-workspace
+
+
+❯ ask
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Migration
+
+  │ Which schema migration strategy should we apply across the primary database and read replicas while keeping
+  │ zero-downtime backwards compatibility with running workers?
+  ❯ 1. Expand-and-contract dual-write rollout across two coordinated releases with automated row-level backfill
+       verification and checksum validation
+       Add nullable columns first, backfill historical rows in throttled batches, deploy dual-reading consumers, and
+       drop legacy columns after confirming zero errors.
+    2. Shadow table rebuild with online trigger replication and atomic metadata rename during low traffic
+       Create a clean destination table, mirror writes via triggers, copy existing rows incrementally, and swap table
+       names inside a brief lock.
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

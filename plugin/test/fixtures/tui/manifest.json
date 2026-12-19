@@ -979,6 +979,60 @@
       "expectedStatus": "blocked",
       "expectedDialog": true,
       "cliVersion": "1.5.32"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-single-select",
+      "screenFile": "claude/question-single-select.screen.txt",
+      "metaFile": "claude/question-single-select.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-wrapped",
+      "screenFile": "claude/question-wrapped.screen.txt",
+      "metaFile": "claude/question-wrapped.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-overflow",
+      "screenFile": "claude/question-overflow.screen.txt",
+      "metaFile": "claude/question-overflow.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-multi-question",
+      "screenFile": "claude/question-multi-question.screen.txt",
+      "metaFile": "claude/question-multi-question.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-multi-select",
+      "screenFile": "claude/question-multi-select.screen.txt",
+      "metaFile": "claude/question-multi-select.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-other-cursor",
+      "screenFile": "claude/question-other-cursor.screen.txt",
+      "metaFile": "claude/question-other-cursor.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.345 (Claude Code)"
     }
   ],
   "sequences": [
@@ -1072,6 +1126,34 @@
       "metaFile": "codex/approval-command-nav-deny.meta.json",
       "stepCount": 4,
       "cliVersion": "codex-cli 0.178.0"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-single-nav-answer",
+      "metaFile": "claude/question-single-nav-answer.meta.json",
+      "stepCount": 5,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-single-esc",
+      "metaFile": "claude/question-single-esc.meta.json",
+      "stepCount": 2,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-single-other-esc",
+      "metaFile": "claude/question-single-other-esc.meta.json",
+      "stepCount": 5,
+      "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-multi-question-flow",
+      "metaFile": "claude/question-multi-question-flow.meta.json",
+      "stepCount": 4,
+      "cliVersion": "2.1.345 (Claude Code)"
     }
   ],
   "cliVersions": {

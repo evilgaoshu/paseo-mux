@@ -543,6 +543,7 @@ export function normalizeScreenForDiff(text) {
       .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<UUID>")
       .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<TIMESTAMP>")
       .replace(/\b\d{2}:\d{2}:\d{2}\b/g, "<TIME>")
+      .replace(/^[·✢✳✶✻✽]\s+[A-Z][A-Za-z]+ for \d+(?:\.\d+)?s(?:\s*·\s*done\s+\d{1,2}:\d{2}\s*[AP]M)?$/gm, "✻ <TURN_DONE>")
       .replace(/\/(?:private\/)?tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace")
       .replace(/\/(?:Users|home)\/[A-Za-z0-9._-]+/g, "/home/fixture-user")
       .replace(/(?:\/opt\/homebrew|\/usr\/local|\/usr)\/[^\s]*\/@earendil-works\/pi-coding-agent\//g, "<PI_PKG>/")
@@ -1589,6 +1590,206 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             return liveScreen;
           },
         });
+
+        // Safe-mode zero-token Claude Code AskUserQuestion TUI fixtures (local loopback fake Anthropic API).
+        /**
+         * @param {string} scenario
+         * @param {string} description
+         * @param {Record<string, unknown>} toolInput
+         * @param {{
+         *   rows?: number;
+         *   waitPattern?: RegExp;
+         *   afterOpen?: (ctx: InteractContext) => Promise<string | null>;
+         * }} [cfg]
+         * @returns {ScenarioSpec}
+         */
+        const claudeQuestionScenario = (scenario, description, toolInput, cfg = {}) => ({
+          agent: "claude",
+          scenario,
+          description,
+          expectedStatus: "blocked",
+          expectedDialog: false,
+          expectedInputBox: { kind: "unknown" },
+          captureMode: "safe",
+          isolatedConfig: true,
+          ...(cfg.rows ? { rows: cfg.rows } : {}),
+          argv: ["claude", "--permission-mode", "default"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+            const srv = await startFakeAnthropicMessagesServer({
+              ask: [{ name: "AskUserQuestion", input: toolInput }],
+            });
+            fakeServers.set(configDir, srv.close);
+            return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+          },
+          teardown: async ({ configDir }) => {
+            const close = fakeServers.get(configDir);
+            fakeServers.delete(configDir);
+            if (close) await close();
+          },
+          interact: async (ctx) => {
+            if ((await ctx.waitFor(/Try "|^❯/m, 12_000)) === null) return null;
+            await ctx.sendText("ask");
+            await ctx.sendKeys(["Enter"]);
+            let screen = await waitForDialog(ctx.capture, cfg.waitPattern ?? /esc to cancel/i, 20_000);
+            if (screen === null) return null;
+            if (cfg.afterOpen) {
+              screen = await cfg.afterOpen(ctx);
+              if (screen === null) return null;
+            }
+            await ctx.sendKeys(["Escape"]);
+            return screen;
+          },
+        });
+
+        const singleSelectQuestionInput = {
+          questions: [
+            {
+              question: "Which database should we use for local storage?",
+              header: "Database",
+              options: [
+                { label: "SQLite", description: "Lightweight embedded database stored in a single file" },
+                { label: "PostgreSQL", description: "Full-featured relational database server" },
+                { label: "DuckDB", description: "In-process analytical SQL database" },
+              ],
+              multiSelect: false,
+            },
+          ],
+        };
+
+        specs.push(
+          claudeQuestionScenario(
+            "question-single-select",
+            "Single-question single-select AskUserQuestion dialog with option descriptions and initial cursor on option 1 (loopback fake API, zero tokens)",
+            singleSelectQuestionInput,
+            { waitPattern: /Which database should we use for local storage\?/ },
+          ),
+          claudeQuestionScenario(
+            "question-wrapped",
+            "Single-question single-select AskUserQuestion with long multi-line wrapped question (│ prefix), wrapped option labels, and wrapped descriptions (loopback fake API, zero tokens)",
+            {
+              questions: [
+                {
+                  question:
+                    "Which schema migration strategy should we apply across the primary database and read replicas while keeping zero-downtime backwards compatibility with running workers?",
+                  header: "Migration",
+                  options: [
+                    {
+                      label:
+                        "Expand-and-contract dual-write rollout across two coordinated releases with automated row-level backfill verification and checksum validation",
+                      description:
+                        "Add nullable columns first, backfill historical rows in throttled batches, deploy dual-reading consumers, and drop legacy columns after confirming zero errors.",
+                    },
+                    {
+                      label:
+                        "Shadow table rebuild with online trigger replication and atomic metadata rename during low traffic",
+                      description:
+                        "Create a clean destination table, mirror writes via triggers, copy existing rows incrementally, and swap table names inside a brief lock.",
+                    },
+                  ],
+                  multiSelect: false,
+                },
+              ],
+            },
+            { waitPattern: /Expand-and-contract dual-write rollout/ },
+          ),
+          claudeQuestionScenario(
+            "question-overflow",
+            "Single-question single-select AskUserQuestion overflowing a 120x14 pane with scroll indicator (↓) and `+2 more options` (loopback fake API, zero tokens)",
+            {
+              questions: [
+                {
+                  question: "Which database should we use for local storage?",
+                  header: "Database",
+                  options: [
+                    { label: "SQLite", description: "Lightweight embedded single-file database" },
+                    { label: "PostgreSQL", description: "Full-featured relational database server" },
+                    { label: "DuckDB", description: "In-process analytical SQL database" },
+                    { label: "LibSQL", description: "SQLite fork with embedded replicas" },
+                  ],
+                  multiSelect: false,
+                },
+              ],
+            },
+            { rows: 14, waitPattern: /\+\d+ more options/ },
+          ),
+          claudeQuestionScenario(
+            "question-multi-question",
+            "Multi-question AskUserQuestion dialog with 2 question tabs plus Submit tab (`←/→ to switch` footer; loopback fake API, zero tokens)",
+            {
+              questions: [
+                {
+                  question: "Which database should we use?",
+                  header: "Database",
+                  options: [
+                    { label: "SQLite", description: "Embedded single-file DB" },
+                    { label: "PostgreSQL", description: "Client-server relational DB" },
+                  ],
+                  multiSelect: false,
+                },
+                {
+                  question: "Which test runner should we configure?",
+                  header: "Testing",
+                  options: [
+                    { label: "Vitest", description: "Fast Vite-native test runner" },
+                    { label: "Node test", description: "Built-in node:test runner" },
+                  ],
+                  multiSelect: false,
+                },
+              ],
+            },
+            { waitPattern: /←\/→ to switch/ },
+          ),
+          claudeQuestionScenario(
+            "question-multi-select",
+            "Multi-select (`multiSelect: true`) AskUserQuestion dialog with `[ ]` checkboxes, Submit row, and `space to toggle` footer (loopback fake API, zero tokens)",
+            {
+              questions: [
+                {
+                  question: "Which features should we enable?",
+                  header: "Features",
+                  options: [
+                    { label: "Logging", description: "Structured JSON log output" },
+                    { label: "Metrics", description: "Prometheus counters and histograms" },
+                    { label: "Tracing", description: "OpenTelemetry span export" },
+                  ],
+                  multiSelect: true,
+                },
+              ],
+            },
+            { waitPattern: /space to toggle/ },
+          ),
+          claudeQuestionScenario(
+            "question-other-cursor",
+            "Single-question single-select AskUserQuestion with cursor moved onto `Type something else` free-text option (footer switches to `enter to submit · ctrl+g to edit in Vim`; loopback fake API, zero tokens)",
+            singleSelectQuestionInput,
+            {
+              waitPattern: /Which database should we use for local storage\?/,
+              afterOpen: async ({ sendKeys, sleep, waitFor }) => {
+                await sendKeys(["Down"]);
+                await sleep(200);
+                await sendKeys(["Down"]);
+                await sleep(200);
+                await sendKeys(["Down"]);
+                return waitFor(/❯\s*4\.\s*Type something else/, 10_000);
+              },
+            },
+          ),
+        );
       }
       if (includePrompts) {
         /**
@@ -2688,6 +2889,233 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
             "Interactive Write tool approval arrow-navigation & Esc sequence: initial (❯ 1. Yes) -> Down (❯ 2.) -> Down (❯ 3.) -> Up (❯ 2.) -> Esc (dialog dismissed, idle; zero tokens via loopback fake API)",
             "write",
             /do you want to (?:create|make this edit to) [^?\n]*\?/i,
+          ),
+        );
+
+        /**
+         * Safe-mode zero-token interactive AskUserQuestion sequences using the local loopback fake Anthropic API.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {Record<string, unknown>} toolInput
+         * @param {RegExp} dialogPattern
+         * @param {SequenceActionSpec[]} actions
+         * @returns {SequenceSpec}
+         */
+        const claudeQuestionSeq = (scenario, description, toolInput, dialogPattern, actions) => ({
+          agent: "claude",
+          scenario,
+          description,
+          captureMode: "safe",
+          isolatedConfig: true,
+          argv: ["claude", "--permission-mode", "default"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+            const srv = await startFakeAnthropicMessagesServer({
+              ask: [{ name: "AskUserQuestion", input: toolInput }],
+            });
+            seqFakeServers.set(configDir, srv.close);
+            return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+          },
+          teardown: async ({ configDir }) => {
+            const close = seqFakeServers.get(configDir);
+            seqFakeServers.delete(configDir);
+            if (close) await close();
+          },
+          prepareInitial: async ({ sendText, sendKeys, waitFor, capture }) => {
+            if ((await waitFor(/Try "|^❯/m, 12_000)) === null) return null;
+            await sendText("ask");
+            await sendKeys(["Enter"]);
+            return waitForDialog(capture, dialogPattern, 20_000);
+          },
+          initialExpectedStatus: "blocked",
+          initialExpectedDialog: false,
+          actions,
+        });
+
+        const seqSingleSelectInput = {
+          questions: [
+            {
+              question: "Which database should we use for local storage?",
+              header: "Database",
+              options: [
+                { label: "SQLite", description: "Lightweight embedded database stored in a single file" },
+                { label: "PostgreSQL", description: "Full-featured relational database server" },
+                { label: "DuckDB", description: "In-process analytical SQL database" },
+              ],
+              multiSelect: false,
+            },
+          ],
+        };
+
+        const seqMultiQuestionInput = {
+          questions: [
+            {
+              question: "Which database should we use?",
+              header: "Database",
+              options: [
+                { label: "SQLite", description: "Embedded single-file DB" },
+                { label: "PostgreSQL", description: "Client-server relational DB" },
+              ],
+              multiSelect: false,
+            },
+            {
+              question: "Which test runner should we configure?",
+              header: "Testing",
+              options: [
+                { label: "Vitest", description: "Fast Vite-native test runner" },
+                { label: "Node test", description: "Built-in node:test runner" },
+              ],
+              multiSelect: false,
+            },
+          ],
+        };
+
+        specs.push(
+          claudeQuestionSeq(
+            "question-single-nav-answer",
+            "Interactive single-select AskUserQuestion navigation & Enter answer sequence: initial (❯ 1. SQLite) -> Down (❯ 2. PostgreSQL) -> Up (❯ 1. SQLite) -> Down (❯ 2. PostgreSQL) -> Enter (submits immediately, turn finishes, idle prompt; zero tokens via loopback fake API)",
+            seqSingleSelectInput,
+            /Which database should we use for local storage\?/,
+            [
+              {
+                label: "after-down",
+                keys: ["down"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /^\s*❯\s*2\.\s*PostgreSQL/m,
+                settleMs: 600,
+              },
+              {
+                label: "after-up",
+                keys: ["up"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /^\s*❯\s*1\.\s*SQLite/m,
+                settleMs: 600,
+              },
+              {
+                label: "after-down-select",
+                keys: ["down"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /^\s*❯\s*2\.\s*PostgreSQL/m,
+                settleMs: 600,
+              },
+              {
+                label: "after-enter",
+                keys: ["enter"],
+                expectedStatus: "idle",
+                expectedDialog: false,
+                waitNotMatch: /enter to select · esc to cancel/i,
+                waitFor: /Answered Claude's questions:/,
+                settleMs: 1500,
+              },
+            ],
+          ),
+          claudeQuestionSeq(
+            "question-single-esc",
+            "Interactive single-select AskUserQuestion Esc cancellation sequence: initial (❯ 1. SQLite) -> Esc (declines question, cancels turn, idle prompt; zero tokens via loopback fake API)",
+            seqSingleSelectInput,
+            /Which database should we use for local storage\?/,
+            [
+              {
+                label: "after-esc",
+                keys: ["esc"],
+                expectedStatus: "idle",
+                expectedDialog: false,
+                waitNotMatch: /enter to select · esc to cancel/i,
+                waitFor: /Declined to answer Claude's questions:/,
+                settleMs: 1200,
+              },
+            ],
+          ),
+          claudeQuestionSeq(
+            "question-single-other-esc",
+            "Interactive single-select AskUserQuestion navigation to `Type something else` + Esc sequence: initial (❯ 1.) -> Down (❯ 2.) -> Down (❯ 3.) -> Down (❯ 4. Type something else) -> Esc (declined & idle; zero tokens via loopback fake API)",
+            seqSingleSelectInput,
+            /Which database should we use for local storage\?/,
+            [
+              {
+                label: "after-down-1",
+                keys: ["down"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /^\s*❯\s*2\.\s*PostgreSQL/m,
+                settleMs: 500,
+              },
+              {
+                label: "after-down-2",
+                keys: ["down"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /^\s*❯\s*3\.\s*DuckDB/m,
+                settleMs: 500,
+              },
+              {
+                label: "after-down-other",
+                keys: ["down"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /^\s*❯\s*4\.\s*Type something else/m,
+                settleMs: 600,
+              },
+              {
+                label: "after-esc",
+                keys: ["esc"],
+                expectedStatus: "idle",
+                expectedDialog: false,
+                waitNotMatch: /ctrl\+g to edit in Vim/i,
+                waitFor: /Declined to answer Claude's questions:/,
+                settleMs: 1200,
+              },
+            ],
+          ),
+          claudeQuestionSeq(
+            "question-multi-question-flow",
+            "Interactive multi-question AskUserQuestion tab & Submit review sequence: initial (Database tab) -> Enter (Testing tab, Database ✔) -> Enter (Submit review tab, ❯ 1. Submit answers) -> Esc (declined & idle; zero tokens via loopback fake API)",
+            seqMultiQuestionInput,
+            /←\/→ to switch/,
+            [
+              {
+                label: "after-enter-q1",
+                keys: ["enter"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /Which test runner should we configure\?/,
+                settleMs: 600,
+              },
+              {
+                label: "after-enter-q2",
+                keys: ["enter"],
+                expectedStatus: "blocked",
+                expectedDialog: false,
+                waitFor: /Submit answers/,
+                settleMs: 600,
+              },
+              {
+                label: "after-esc",
+                keys: ["esc"],
+                expectedStatus: "idle",
+                expectedDialog: false,
+                waitNotMatch: /Submit answers/,
+                waitFor: /Declined to answer Claude's questions:/,
+                settleMs: 1200,
+              },
+            ],
           ),
         );
       }

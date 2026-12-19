@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.345
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /tmp/pmx-workspace
+
+
+❯ ask
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Features
+
+  Which features should we enable?
+  ❯ 1. [ ] Logging
+           Structured JSON log output
+    2. [ ] Metrics
+           Prometheus counters and histograms
+    3. [ ] Tracing
+           OpenTelemetry span export
+    4. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel

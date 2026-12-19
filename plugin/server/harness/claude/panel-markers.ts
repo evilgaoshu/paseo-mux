@@ -24,6 +24,9 @@ const CLAUDE_SETTINGS_TAB_HEADER_RE = /^\s*Settings\s+Status\s+Config\s+Usage\s+
 
 const CLAUDE_APPROVAL_AMEND_RE = /\btab\s+to\s+amend\b/i;
 
+/** Active Claude Code `AskUserQuestion` header (`Ask · <header>` or `Ask  <Tab1>   <Tab2>   Submit`). */
+const CLAUDE_ASK_USER_QUESTION_HEADER_RE = /^\s*Ask(?:\s+·\s+\S|\s{2,}\S.*\s{2,}Submit\s*$)/;
+
 /**
  * Detect interactive Claude Code TUI panels/modals from real screen chrome and footers,
  * including floating panels drawn above an intact composer (such as `/diff`).
@@ -39,6 +42,8 @@ export const hasClaudePanelMarker: (screenText: string) => boolean = createPanel
   {
     excludeComposerInterior: true,
     allowFloatingBoxAboveComposer: true,
+    // Active AskUserQuestion dialogs share the `↑/↓ to navigate · … · esc to cancel` footer but must never be treated as closable slash panels (`Esc` cancels the turn).
+    exclude: [(line) => CLAUDE_ASK_USER_QUESTION_HEADER_RE.test(line)],
     // Active approval / workspace-trust dialogs (including unclear anchors) must never be reported as closable panels (`Esc` would deny them).
     excludeScreen: hasApprovalDialogOnScreen,
   },
