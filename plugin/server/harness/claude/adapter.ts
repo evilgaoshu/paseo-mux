@@ -23,6 +23,7 @@ import { hasClaudePanelMarker } from "./panel-markers.js";
 import { lstat } from "node:fs/promises";
 import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
 import {
+  claudePlansDir,
   claudeSessionRoots,
   isValidClaudeSessionId,
   normalizeClaudeSessionPath,
@@ -31,6 +32,11 @@ import {
   resolveClaudeSessionFile,
   type ClaudePathContext,
 } from "./paths.js";
+import {
+  buildClaudePlanToolItem,
+  readConfinedClaudePlanFile,
+  type UnresolvedClaudePlanFile,
+} from "./plan-tools.js";
 import { unwrapClaudePrompt } from "./recorded-prompt.js";
 import {
   createClaudeTimelineState,
@@ -60,6 +66,8 @@ export interface ClaudeTranscriptLocator extends TranscriptLocator {
   readonly ref?: AgentSessionRef;
   readonly cwd?: string;
   readonly pathContext?: ClaudePathContext;
+  /** True when the bound pane is on a remote host (local fallback file reads are forbidden). */
+  readonly remote?: boolean;
   /** True when `path` was already confirmed on disk during `resolveTranscript`. */
   readonly resolved?: boolean;
 }
@@ -148,7 +156,12 @@ interface ClaudeSnapshotRevision {
   readonly trailingUnanswered: TrailingUnansweredUser | null;
 }
 
-export function createClaudeIncrementalParser(namespace: string): IncrementalJsonlParser<ClaudeIncrementalState> {
+export function createClaudeIncrementalParser(
+  namespace: string,
+  options?: {
+    unresolvedPlanFilesByChain?: WeakMap<readonly string[], readonly UnresolvedClaudePlanFile[]>;
+  },
+): IncrementalJsonlParser<ClaudeIncrementalState> {
   // Keyed on each snapshot's fresh `chainIds` array reference (preserved by `openJsonlTranscript`'s finalizeSnapshot).
   const revisions = new WeakMap<readonly string[], ClaudeSnapshotRevision>();
   return {
@@ -205,6 +218,9 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
         chainGeneration,
         trailingUnanswered,
       });
+      if (options?.unresolvedPlanFilesByChain && state.timeline.unresolvedPlanFiles?.size) {
+        options.unresolvedPlanFilesByChain.set(chainIds, [...state.timeline.unresolvedPlanFiles.values()]);
+      }
 
       return {
         items: [...state.timeline.items],
@@ -246,30 +262,87 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
 
 export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: { pollMs?: number } = {}): TranscriptReader {
   const namespace = `claude:${locator.nativeSessionKey}`;
-  const incremental = createClaudeIncrementalParser(namespace);
+  const unresolvedPlanFilesByChain = locator.remote === true
+    ? undefined
+    : new WeakMap<readonly string[], readonly UnresolvedClaudePlanFile[]>();
+  const incremental = createClaudeIncrementalParser(namespace, { unresolvedPlanFilesByChain });
 
-  if (locator.ref?.kind === "id" && !locator.resolved) {
-    const ref = locator.ref;
-    const cwd = locator.cwd ?? "";
-    const pathContext = locator.pathContext;
-    return openJsonlTranscript({
-      resolvePath: (signal) => resolveClaudeSessionFile(ref, { ...pathContext, cwd, signal }),
-      incremental,
-      pollMs: options.pollMs,
-    });
-  }
+  const inner =
+    locator.ref?.kind === "id" && !locator.resolved
+      ? (() => {
+          const ref = locator.ref;
+          const cwd = locator.cwd ?? "";
+          const pathContext = locator.pathContext;
+          return openJsonlTranscript({
+            resolvePath: (signal) => resolveClaudeSessionFile(ref, { ...pathContext, cwd, signal }),
+            incremental,
+            pollMs: options.pollMs,
+          });
+        })()
+      : openJsonlTranscript({
+          path: locator.path,
+          incremental,
+          pollMs: options.pollMs,
+        });
 
-  return openJsonlTranscript({
-    path: locator.path,
-    incremental,
-    pollMs: options.pollMs,
-  });
+  if (!unresolvedPlanFilesByChain) return inner;
+
+  const planRoots = [claudePlansDir(locator.pathContext)];
+  let cachedInner: Awaited<ReturnType<TranscriptReader["snapshot"]>> | undefined;
+  let cachedEnriched: Awaited<ReturnType<TranscriptReader["snapshot"]>> | undefined;
+  return {
+    async snapshot(signal) {
+      const snap = await inner.snapshot(signal);
+      if (snap === cachedInner && cachedEnriched !== undefined) return cachedEnriched;
+      const unresolved = unresolvedPlanFilesByChain.get(snap.chainIds);
+      if (!unresolved || unresolved.length === 0) {
+        cachedInner = undefined;
+        cachedEnriched = undefined;
+        return snap;
+      }
+
+      let nextItems: typeof snap.items | undefined;
+      let hasRunningUnreadable = false;
+      for (const entry of unresolved) {
+        const current = snap.items[entry.position];
+        if (!current || current.id !== entry.itemId) continue;
+        const planText = await readConfinedClaudePlanFile(entry.planFilePath, planRoots, { signal });
+        if (!planText) {
+          if (entry.status === "running") hasRunningUnreadable = true;
+          continue;
+        }
+        nextItems ??= [...snap.items];
+        nextItems[entry.position] = buildClaudePlanToolItem({
+          id: entry.itemId,
+          callId: entry.callId,
+          text: planText,
+          status: entry.status,
+          ...(entry.approved !== undefined ? { approved: entry.approved } : {}),
+        });
+      }
+      const result = nextItems ? { ...snap, items: nextItems } : snap;
+      if (hasRunningUnreadable) {
+        cachedInner = undefined;
+        cachedEnriched = undefined;
+      } else {
+        cachedInner = snap;
+        cachedEnriched = result;
+      }
+      return result;
+    },
+    subscribe: (listener) => inner.subscribe(listener),
+    close() {
+      cachedInner = undefined;
+      cachedEnriched = undefined;
+      inner.close();
+    },
+  };
 }
 
 type ClaudeAdapter = HarnessAdapter & {
   resolveTranscript(
     ref: AgentSessionRef | null,
-    ctx: ClaudePathContext & { cwd: string },
+    ctx: ClaudePathContext & { cwd: string; remote?: boolean },
   ): Promise<ClaudeTranscriptLocator | null>;
   openTranscript(locator: ClaudeTranscriptLocator): TranscriptReader;
   listCommands(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly ClaudeCommand[]>;
@@ -319,6 +392,7 @@ export const claudeAdapter: ClaudeAdapter = {
           ref,
           cwd: ctx.cwd,
           pathContext: ctx,
+          ...(ctx.remote ? { remote: true } : {}),
           resolved: true,
         };
       }
@@ -333,6 +407,7 @@ export const claudeAdapter: ClaudeAdapter = {
           ref,
           cwd: ctx.cwd,
           pathContext: ctx,
+          ...(ctx.remote ? { remote: true } : {}),
           resolved: false,
         };
       }
@@ -347,6 +422,7 @@ export const claudeAdapter: ClaudeAdapter = {
         ref,
         cwd: ctx.cwd,
         pathContext: ctx,
+        ...(ctx.remote ? { remote: true } : {}),
         resolved: true,
       };
     }
@@ -359,6 +435,7 @@ export const claudeAdapter: ClaudeAdapter = {
       ref,
       cwd: ctx.cwd,
       pathContext: ctx,
+      ...(ctx.remote ? { remote: true } : {}),
       resolved: false,
     };
   },

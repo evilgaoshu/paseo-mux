@@ -1,5 +1,12 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import {
+  buildClaudePlanToolItem,
+  extractClaudePlanFilePath,
+  extractClaudePlanText,
+  isClaudeExitPlanModeTool,
+  type UnresolvedClaudePlanFile,
+} from "./plan-tools.js";
+import {
   applyTaskCreate,
   applyTaskUpdate,
   classifyTodoTool,
@@ -36,6 +43,15 @@ function apiErrorMessage(entry: ClaudeEntry): string | undefined {
 
 export type PendingClaudeTool =
   | { kind: "tool_call"; position: number; name: string; input: unknown }
+  | {
+      kind: "exit_plan_mode";
+      position: number;
+      itemId: string;
+      name: string;
+      input: unknown;
+      planText?: string;
+      planFilePath?: string;
+    }
   | { kind: "todo_write"; position: number; itemId: string; name: string; input: unknown }
   | { kind: "task_create"; name: string; input: unknown; parsed: ParsedTaskCreate }
   | { kind: "task_update"; name: string; input: unknown; parsed: ParsedTaskUpdate }
@@ -47,6 +63,11 @@ export interface ClaudeTimelineState {
   timestamps: Record<string, string>;
   /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
   uncutUserText?: Record<string, string>;
+  /**
+   * `ExitPlanMode` calls that carried no inline `input.plan` / `toolUseResult.plan` but named a
+   * session-owned `planFilePath`, eligible for strictly confined local fallback reading.
+   */
+  unresolvedPlanFiles?: Map<string, UnresolvedClaudePlanFile>;
   pending: Map<string, PendingClaudeTool>;
   tasks: ClaudeTaskTracker;
   turnActive: boolean;
@@ -150,7 +171,37 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           const call = toolUseId ? pending.get(toolUseId) : undefined;
           if (toolUseId && call) pending.delete(toolUseId);
 
-          if (call && call.kind !== "tool_call") {
+          if (call && call.kind === "exit_plan_mode") {
+            const isInterrupted = toolUseResult?.interrupted === true;
+            const planText = call.planText ?? extractClaudePlanText(call.input, blockToolUseResult);
+            const callId = toolUseId ?? call.itemId;
+            const resolvedStatus = isInterrupted ? "canceled" : "completed";
+            const approved = isInterrupted ? undefined : part.is_error !== true;
+            if (planText !== undefined) {
+              state.unresolvedPlanFiles?.delete(call.itemId);
+              items[call.position] = buildClaudePlanToolItem({
+                id: call.itemId,
+                callId,
+                text: planText,
+                status: resolvedStatus,
+                ...(approved !== undefined ? { approved } : {}),
+              });
+              return;
+            }
+            const planFilePath = call.planFilePath ?? extractClaudePlanFilePath(call.input, blockToolUseResult);
+            if (planFilePath !== undefined) {
+              (state.unresolvedPlanFiles ??= new Map()).set(call.itemId, {
+                position: call.position,
+                itemId: call.itemId,
+                callId,
+                planFilePath,
+                status: resolvedStatus,
+                ...(approved !== undefined ? { approved } : {}),
+              });
+            }
+          }
+
+          if (call && call.kind !== "tool_call" && call.kind !== "exit_plan_mode") {
             const isInterrupted = toolUseResult?.interrupted === true;
             const isError = !isInterrupted && part.is_error === true;
             if (isInterrupted || isError) {
@@ -223,10 +274,16 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         // Mark any still-running tool calls from the interrupted turn as canceled, and do not
         // emit the synthetic interrupt marker as a user prompt row.
         for (const call of pending.values()) {
-          if (call.kind !== "tool_call") continue;
+          if (call.kind !== "tool_call" && call.kind !== "exit_plan_mode") continue;
           const existing = items[call.position];
           if (existing && existing.type === "tool_call" && existing.status === "running") {
             items[call.position] = { ...existing, status: "canceled", error: null };
+          }
+          if (call.kind === "exit_plan_mode") {
+            const unresolved = state.unresolvedPlanFiles?.get(call.itemId);
+            if (unresolved && unresolved.status === "running") {
+              state.unresolvedPlanFiles!.set(call.itemId, { ...unresolved, status: "canceled", approved: undefined });
+            }
           }
         }
         pending.clear();
@@ -288,6 +345,45 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
             }
           } else if (todoKind === "task_list") {
             pending.set(part.id, { kind: "task_list", name: part.name, input: part.input });
+            return;
+          }
+
+          if (isClaudeExitPlanModeTool(part.name)) {
+            const itemId = id("tool", index);
+            const planText = extractClaudePlanText(part.input);
+            const planFilePath = planText === undefined ? extractClaudePlanFilePath(part.input) : undefined;
+            const position = items.length;
+            pending.set(part.id, {
+              kind: "exit_plan_mode",
+              position,
+              itemId,
+              name: part.name,
+              input: part.input,
+              ...(planText !== undefined ? { planText } : {}),
+              ...(planFilePath !== undefined ? { planFilePath } : {}),
+            });
+            if (planText !== undefined) {
+              emit(buildClaudePlanToolItem({ id: itemId, callId: part.id, text: planText, status: "running" }));
+              return;
+            }
+            if (planFilePath !== undefined) {
+              (state.unresolvedPlanFiles ??= new Map()).set(itemId, {
+                position,
+                itemId,
+                callId: part.id,
+                planFilePath,
+                status: "running",
+              });
+            }
+            emit({
+              type: "tool_call",
+              id: itemId,
+              callId: part.id,
+              name: bounded(part.name, 256)!,
+              detail: extractToolDetail(part.name, part.input),
+              status: "running",
+              error: null,
+            });
             return;
           }
 
