@@ -82,7 +82,8 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
             { type: "tool_use", id: "tu-edit", name: "Edit", input: { file_path: "/repo/auth.ts", old_string: "a", new_string: "b" } },
             { type: "tool_use", id: "tu-medit", name: "MultiEdit", input: { file_path: "/repo/auth.ts", edits: [{ old_string: "c", new_string: "d" }] } },
             { type: "tool_use", id: "tu-write", name: "Write", input: { file_path: "/repo/new.ts", content: "export {};" } },
-            { type: "tool_use", id: "tu-grep", name: "Grep", input: { pattern: "login", path: "/repo", base64Secret: "skip-me" } },
+            { type: "tool_use", id: "tu-grep", name: "Grep", input: { pattern: "login", path: "/repo" } },
+            { type: "tool_use", id: "tu-custom", name: "CustomInspect", input: { target: "auth.ts", base64Secret: "skip-me" } },
           ],
           stop_reason: "tool_use",
           usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 500, cache_creation_input_tokens: 20 },
@@ -110,6 +111,7 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
             { type: "tool_result", tool_use_id: "tu-medit", content: "multi-edited" },
             { type: "tool_result", tool_use_id: "tu-write", content: "disk full", is_error: true },
             { type: "tool_result", tool_use_id: "tu-grep", content: "auth.ts:10" },
+            { type: "tool_result", tool_use_id: "tu-custom", content: "inspected ok" },
           ],
         },
       }),
@@ -165,6 +167,7 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
       "tool_call",
       "tool_call",
       "tool_call",
+      "tool_call",
       "assistant_message",
     ]);
 
@@ -199,8 +202,16 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
     expect(tools[5]).toMatchObject({
       name: "Grep",
       status: "completed",
-      detail: { type: "unknown", input: { pattern: "login", path: "/repo" }, output: "auth.ts:10" },
+      detail: { type: "search", query: "login", toolName: "grep", content: "auth.ts:10" },
     });
+    expect(tools[6]).toMatchObject({
+      name: "CustomInspect",
+      status: "completed",
+      detail: { type: "unknown", input: { target: "auth.ts" }, output: "inspected ok" },
+    });
+    if (tools[6]?.type === "tool_call" && tools[6].detail.type === "unknown") {
+      expect(tools[6].detail.input).not.toHaveProperty("base64Secret");
+    }
   });
 
   it("reconstructs active branch via parentUuid and preserves history across compact_boundary logicalParentUuid", () => {
