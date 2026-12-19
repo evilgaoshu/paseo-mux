@@ -984,4 +984,58 @@ describe("Claude AskUserQuestion single-choice answering & safety invariants (PR
       });
     }
   });
+
+  it("answers option 2 end-to-end on the real wrapped CJK fixture via snapshotApprovals + resolveApproval on a local pane", async () => {
+    const cjkQuestion =
+      "我们应该在主数据库和所有只读副本之间采用哪种模式迁移策略，以在保持正在运行的工作进程向后兼容的同时实现零停机发布并保证全量数据一致性？";
+    const cjkOpt1 =
+      "采用双写扩展与收缩分阶段滚动发布方案并在两次协同发布窗口之间持续执行自动化行级历史数据回填校验与全量摘要校验和验证机制";
+    const cjkOpt1Desc = "先添加可空列并分批回填历史数据，再部署双读消费者，确认零错误后再清理旧列。";
+    const cjkOpt2 =
+      "通过在线触发器增量同步构建独立影子目标表并在业务低峰期执行原子元数据重命名切换同时保留快速回滚通道与实时延迟监控告警";
+    const cjkOpt2Desc = "创建全新目标表并通过触发器镜像写入，增量复制历史行后在极短锁窗口内交换表名。";
+
+    const screen1 = readClaudeFixture("question-wrapped-cjk");
+    const screen2 = screen1
+      .replace("  ❯ 1. ", "    1. ")
+      .replace("    2. ", "  ❯ 2. ");
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({
+      id: "toolu_cjk_e2e",
+      header: "迁移策略",
+      question: cjkQuestion,
+      options: [
+        { label: cjkOpt1, description: cjkOpt1Desc },
+        { label: cjkOpt2, description: cjkOpt2Desc },
+      ],
+    }))], async ({ cwd, host }) => {
+      let curScreen = screen1;
+      const rig = makeRig({
+        screen: () => curScreen,
+        cwd,
+        host,
+        onGuardedSend: (keys) => {
+          if (keys.length === 1 && keys[0] === "down") curScreen = screen2;
+          return { type: "ok", mode: "best-effort" };
+        },
+      });
+      const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(card?.kind).toBe("question");
+      if (card?.kind === "question") {
+        expect(card.capabilities?.answerable).toBe(true);
+        expect(card.questions[0]!.question).toBe(cjkQuestion);
+        expect(card.questions[0]!.options.map((o) => o.label)).toEqual([cjkOpt1, cjkOpt2]);
+        const res = await rig.support.resolveApproval!(
+          rig.target,
+          card.id,
+          { type: "answer", answers: [{ id: "toolu_cjk_e2e", selectedOptions: [cjkOpt2] }] },
+          rig.signal,
+          rig.ctx(),
+        );
+        expect(res.type).toBe("resolved");
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["down"], ["enter"]]);
+      }
+    });
+  });
 });
