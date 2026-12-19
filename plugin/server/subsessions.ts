@@ -204,6 +204,7 @@ export class SubsessionManager {
             parentSessionId: node.parentSessionId,
             discovered: node.discovered,
             depth: node.depth,
+            canParentNested,
             snapshot: node.snapshot,
             timeline: emitStats.timeline,
             emittedItems: emitStats.count,

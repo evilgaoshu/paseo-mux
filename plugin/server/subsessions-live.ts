@@ -40,6 +40,7 @@ export interface LiveSubsessionSeed {
   readonly parentSessionId: string;
   readonly discovered: DiscoveredSubagent;
   readonly depth: number;
+  readonly canParentNested: boolean;
   readonly snapshot: TranscriptSnapshot | null;
   readonly timeline: TimelineState;
   readonly emittedItems: number;
@@ -57,6 +58,7 @@ interface LiveSubsession {
   readonly sessionId: string;
   readonly parentSessionId: string;
   readonly depth: number;
+  readonly canParentNested: boolean;
   discovered: DiscoveredSubagent;
   locator: TranscriptLocator;
   reader: TranscriptReader | null;
@@ -71,6 +73,7 @@ interface LiveSubsession {
   settledChainHead: string | null;
   closed: boolean;
   cancelledWithParentTurn: boolean;
+  pendingParentCancel: boolean;
   hasDiscoveredChildren: boolean;
   readonly childLinks: Map<string, string>;
   unreadableNotified: boolean;
@@ -98,7 +101,7 @@ export class LiveSubsessionRunner {
   private dirWatchStop: (() => void) | null = null;
   private watchLocatorPath: string | null = null;
   private discoverTimer: NodeJS.Timeout | undefined;
-  private flushTimer: NodeJS.Timeout | undefined;
+  private readonly pendingFlushes = new Set<{ timer: NodeJS.Timeout; finish: () => void }>();
   private discoverInFlight = false;
   private discoverQueued = false;
   private closingOrFrozen = false;
@@ -118,6 +121,7 @@ export class LiveSubsessionRunner {
       sessionId: seed.sessionId,
       parentSessionId: seed.parentSessionId,
       depth: seed.depth,
+      canParentNested: seed.canParentNested,
       discovered: seed.discovered,
       locator: seed.discovered.locator,
       reader: null,
@@ -132,6 +136,7 @@ export class LiveSubsessionRunner {
       settledChainHead: seed.settled ? (seed.snapshot?.chainHead ?? null) : null,
       closed: false,
       cancelledWithParentTurn: seed.cancelledWithParentTurn,
+      pendingParentCancel: false,
       hasDiscoveredChildren: seed.hasDiscoveredChildren,
       childLinks: seed.childLinks,
       unreadableNotified: seed.unreadableNotified,
@@ -197,26 +202,38 @@ export class LiveSubsessionRunner {
     return wasClosed;
   }
 
-  /** Freeze/rebind teardown: bounded ≤ 250ms final flush for live readable unsettled children, else sync. */
+  /** Freeze/rebind teardown: snapshot old children synchronously, flush readable unsettled ones (≤ 250ms), never race with a new conversation. */
   teardownWithFinalFlush(cancelMessage: string, resetForRebind: boolean): void {
     this.stopDirWatch();
     this.clearDiscoverTimer();
     if (!resetForRebind) this.closingOrFrozen = true;
-    const toFlush = [...this.byId.values()].filter((c) => !c.closed && !c.settled && !c.unreadableNotified);
+    const oldChildren = [...this.byId.values()];
+    this.byId.clear();
+    this.byCanonical.clear();
+    if (resetForRebind) {
+      this.parentLocator = null;
+      this.parentSnapshot = null;
+    }
+    const toFlush = oldChildren.filter((c) => !c.closed && !c.settled && !c.unreadableNotified);
     if (toFlush.length === 0) {
-      this.teardownNow(cancelMessage, resetForRebind);
+      this.teardownChildren(oldChildren, cancelMessage);
       return;
     }
     let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
-      this.teardownNow(cancelMessage, resetForRebind);
+    const entry: { timer: NodeJS.Timeout; finish: () => void } = {
+      timer: undefined as unknown as NodeJS.Timeout,
+      finish: () => {
+        if (done) return;
+        done = true;
+        clearTimeout(entry.timer);
+        this.pendingFlushes.delete(entry);
+        this.teardownChildren(oldChildren, cancelMessage);
+      },
     };
-    this.flushTimer = setTimeout(finish, FINAL_FLUSH_MS);
-    this.flushTimer.unref?.();
-    void Promise.all(toFlush.map((c) => this.flushOneBeforeFreeze(c))).finally(finish);
+    entry.timer = setTimeout(entry.finish, FINAL_FLUSH_MS);
+    entry.timer.unref?.();
+    this.pendingFlushes.add(entry);
+    void Promise.all(toFlush.map((c) => this.flushOneBeforeFreeze(c))).finally(entry.finish);
   }
 
   /** Immediate synchronous teardown (used on `session.close()`). */
@@ -224,8 +241,11 @@ export class LiveSubsessionRunner {
     this.closingOrFrozen = true;
     this.stopDirWatch();
     this.clearDiscoverTimer();
-    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
-    this.teardownNow(undefined, false);
+    for (const pf of [...this.pendingFlushes]) pf.finish();
+    const remaining = [...this.byId.values()];
+    this.byId.clear();
+    this.byCanonical.clear();
+    this.teardownChildren(remaining, undefined);
   }
 
   private hasUnsettled(): boolean {
@@ -237,7 +257,7 @@ export class LiveSubsessionRunner {
     const spawns = this.parentSnapshot?.subagentSpawns;
     if (spawns?.some((s) => !this.byCanonical.has(s.toolCallId))) return true;
     for (const c of this.byId.values()) {
-      if (!c.closed && c.snapshot?.subagentSpawns?.some((s) => !this.byCanonical.has(s.toolCallId))) return true;
+      if (!c.closed && c.canParentNested && c.snapshot?.subagentSpawns?.some((s) => !this.byCanonical.has(s.toolCallId))) return true;
     }
     return false;
   }
@@ -331,7 +351,7 @@ export class LiveSubsessionRunner {
         if (!existing.settled && child.statusHint && child.statusHint !== prevHint) {
           void this.pollChild(existing);
         }
-        if (support.supportsNesting && existing.snapshot && !existing.snapshot.unreadable && existing.snapshot.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
+        if (existing.canParentNested && existing.snapshot && !existing.snapshot.unreadable && existing.snapshot.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
           await this.discoverTree(existing.locator, existing.snapshot, existing.discovered.canonicalId, existing.discovered.childAgentId ?? null, existing.sessionId, depth + 1, existing);
         }
         continue;
@@ -370,27 +390,16 @@ export class LiveSubsessionRunner {
     const canParentNested = depth < MAX_SUBAGENT_DEPTH && Boolean(support.supportsNesting) && (!isTerminal || hasNestedSpawns);
 
     const node: LiveSubsession = {
-      sessionId, parentSessionId, depth, discovered, locator: discovered.locator,
+      sessionId, parentSessionId, depth, canParentNested, discovered, locator: discovered.locator,
       reader: null, unsubscribe: null, snapshot: childSnap, timeline: emptyTimelineState(),
       emittedItems: 0, emittedBytes: 0, truncated: false, turnNumber: 1,
       settled: isTerminal, settledChainHead: isTerminal ? (childSnap?.chainHead ?? null) : null,
       closed: false, cancelledWithParentTurn: discovered.cancelledWithParentTurn ?? parentSpawn?.cancelledWithParentTurn ?? false,
-      hasDiscoveredChildren: false, childLinks: new Map(), unreadableNotified: false,
+      pendingParentCancel: false, hasDiscoveredChildren: false, childLinks: new Map(), unreadableNotified: false,
       readInFlight: false, readQueued: false,
     };
     this.byId.set(sessionId, node);
     this.byCanonical.set(discovered.canonicalId, node);
-
-    // Link & upsert parent's `sub_agent` tool card so it gains `detail.childSessionId` live.
-    if (discovered.parentTimelineItemId) {
-      if (parentNode) {
-        parentNode.hasDiscoveredChildren = true;
-        parentNode.childLinks.set(discovered.parentTimelineItemId, sessionId);
-        this.emitUpdatedChildLinks(parentNode);
-      } else if (this.host.recordRootLink(discovered.parentTimelineItemId, sessionId)) {
-        this.session.refreshParentSubagentItems();
-      }
-    }
 
     this.session.emit({
       type: "session.opened", sessionId, parentSessionId,
@@ -411,6 +420,17 @@ export class LiveSubsessionRunner {
     }
     this.session.emit({ type: "session.ready", sessionId });
 
+    // Link & upsert parent's `sub_agent` tool card AFTER child `session.opened` + `session.ready` (no dangling childSessionId).
+    if (discovered.parentTimelineItemId) {
+      if (parentNode) {
+        parentNode.hasDiscoveredChildren = true;
+        parentNode.childLinks.set(discovered.parentTimelineItemId, sessionId);
+        this.emitUpdatedChildLinks(parentNode);
+      } else if (this.host.recordRootLink(discovered.parentTimelineItemId, sessionId)) {
+        this.session.refreshParentSubagentItems();
+      }
+    }
+
     if (isTerminal || node.unreadableNotified) {
       reader.close();
     } else {
@@ -418,7 +438,7 @@ export class LiveSubsessionRunner {
       node.unsubscribe = reader.subscribe(() => { void this.pollChild(node); });
     }
 
-    if (support.supportsNesting && childSnap && !childSnap.unreadable && childSnap.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
+    if (node.canParentNested && childSnap && !childSnap.unreadable && childSnap.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
       await this.discoverTree(node.locator, childSnap, node.discovered.canonicalId, node.discovered.childAgentId ?? null, node.sessionId, depth + 1, node);
     }
   }
@@ -473,7 +493,7 @@ export class LiveSubsessionRunner {
         this.attachReader(node);
         this.syncWatcher();
       }
-      if (support.supportsNesting && snap.subagentSpawns?.length && node.depth < MAX_SUBAGENT_DEPTH) {
+      if (node.canParentNested && snap.subagentSpawns?.length && node.depth < MAX_SUBAGENT_DEPTH) {
         this.scheduleDiscover();
       }
     } finally {
@@ -491,21 +511,24 @@ export class LiveSubsessionRunner {
 
   private async pollChild(node: LiveSubsession, opts?: { settleOnParentCancel?: boolean }): Promise<void> {
     if (node.closed || this.closingOrFrozen || this.session.isAborted) return;
+    if (opts?.settleOnParentCancel) node.pendingParentCancel = true;
     if (node.readInFlight) { node.readQueued = true; return; }
     node.readInFlight = true;
     try {
       do {
         node.readQueued = false;
-        await this.readAndApplyChild(node, opts);
+        await this.readAndApplyChild(node);
       } while (node.readQueued && !node.closed && !node.settled && !this.closingOrFrozen && !this.session.isAborted);
     } finally {
       node.readInFlight = false;
     }
   }
 
-  private async readAndApplyChild(node: LiveSubsession, opts?: { settleOnParentCancel?: boolean }): Promise<void> {
+  private async readAndApplyChild(node: LiveSubsession): Promise<void> {
     const support = this.session.adapter.subagents;
     if (!support || node.closed || this.session.isAborted) return;
+    const cancelIfUnsettled = node.pendingParentCancel;
+    node.pendingParentCancel = false;
     let snap: TranscriptSnapshot | null = null;
     if (node.reader) {
       snap = await node.reader.snapshot(this.session.signal).catch(() => null);
@@ -523,7 +546,11 @@ export class LiveSubsessionRunner {
           item: { type: "notification", id: `${node.sessionId}:unreadable`, level: "warning", message: unreadableChildMessage(snap, snap === null) },
         });
       }
-      if (opts?.settleOnParentCancel && !node.settled) {
+      if (snap?.unreadable) {
+        this.detachReader(node);
+        this.syncWatcher();
+      }
+      if (cancelIfUnsettled && !node.settled) {
         this.settleChild(node, "canceled", "Parent turn was stopped.");
       }
       return;
@@ -538,6 +565,7 @@ export class LiveSubsessionRunner {
         });
       }
       this.detachReader(node);
+      this.syncWatcher();
       return;
     }
 
@@ -551,11 +579,11 @@ export class LiveSubsessionRunner {
     });
     if (turnState === "completed" || turnState === "failed" || turnState === "canceled") {
       this.settleChild(node, turnState);
-    } else if (opts?.settleOnParentCancel && !node.settled) {
+    } else if (cancelIfUnsettled && !node.settled) {
       this.settleChild(node, "canceled", "Parent turn was stopped.");
     }
 
-    if (support.supportsNesting && snap.subagentSpawns?.length && node.depth < MAX_SUBAGENT_DEPTH) {
+    if (node.canParentNested && snap.subagentSpawns?.length && node.depth < MAX_SUBAGENT_DEPTH) {
       this.scheduleDiscover();
     }
   }
@@ -623,8 +651,8 @@ export class LiveSubsessionRunner {
     }
   }
 
-  private teardownNow(cancelMessage: string | undefined, resetForRebind: boolean): void {
-    for (const child of [...this.byId.values()]) {
+  private teardownChildren(children: readonly LiveSubsession[], cancelMessage: string | undefined): void {
+    for (const child of children) {
       this.detachReader(child);
       if (child.closed) continue;
       if (cancelMessage && !child.settled) {
@@ -634,12 +662,6 @@ export class LiveSubsessionRunner {
       child.closed = true;
       this.session.emit({ type: "session.closed", sessionId: child.sessionId });
       this.session.deps.subsessionRegistry?.release(child.sessionId);
-    }
-    this.byId.clear();
-    this.byCanonical.clear();
-    if (resetForRebind) {
-      this.parentLocator = null;
-      this.parentSnapshot = null;
     }
   }
 }

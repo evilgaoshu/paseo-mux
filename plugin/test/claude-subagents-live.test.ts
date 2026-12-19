@@ -183,8 +183,9 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
       // Worker 2 opens live; Worker 1 stays unlinked while meta is corrupt.
       await waitFor(() => events.some((e) => e.type === "session.opened" && e.sessionId === "tu-p2"));
       expect(events.some((e) => e.type === "session.opened" && e.sessionId === "tu-p1")).toBe(false);
-      // Parent's sub_agent card for tu-p2 was upserted live with childSessionId!
-      const p2Upsert = events.find(
+      // Parent's sub_agent card for tu-p2 was upserted live with childSessionId AFTER child session.opened & session.ready!
+      const p2ReadyIdx = events.findIndex((e) => e.type === "session.ready" && e.sessionId === "tu-p2");
+      const p2UpsertIdx = events.findIndex(
         (e) =>
           e.type === "timeline.item" &&
           e.sessionId === "claude-live" &&
@@ -193,7 +194,8 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
           e.item.detail.type === "sub_agent" &&
           e.item.detail.childSessionId === "tu-p2",
       );
-      expect(p2Upsert).toBeDefined();
+      expect(p2ReadyIdx).toBeGreaterThan(-1);
+      expect(p2UpsertIdx).toBeGreaterThan(p2ReadyIdx);
 
       // 3. Atomically replace Worker 1's corrupt meta with valid meta -> watcher discovers & opens Worker 1!
       const tmpMeta = join(env.subagentsDir, "agent-ap1.meta.json.tmp.abc");
@@ -430,6 +432,90 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
       await conn.close();
       if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    }
+  });
+
+  it("never opens a nested grandchild under a resumed capabilities:[] leaf child, and isolates rebind final-flush from the new conversation", async () => {
+    // 1. Leaf child completed Turn 1 (opened with capabilities: []). Resuming it in Turn 2 with a nested Agent spawn
+    //    MUST NOT emit a grandchild session.opened with parentSessionId pointing to the capabilities:[] leaf!
+    const sid1 = "sess-leaf-resume";
+    const env1 = await makeTempClaudeEnv(sid1);
+    await mkdir(env1.subagentsDir, { recursive: true });
+    await writeFile(
+      env1.sessionPath,
+      `${[
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Run leaf" } }),
+        j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-leaf", name: "Agent", input: { description: "Leaf" } }] } }),
+        j({ type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false, toolUseResult: { status: "completed", agentId: "aleaf" }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-leaf", content: "done" }] } }),
+      ].join("\n")}\n`,
+    );
+    await writeFile(join(env1.subagentsDir, "agent-aleaf.meta.json"), j({ toolUseId: "tu-leaf", finished: true }));
+    await writeFile(
+      join(env1.subagentsDir, "agent-aleaf.jsonl"),
+      `${[
+        j({ type: "user", uuid: "l-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "leaf t1" } }),
+        j({ type: "assistant", uuid: "l-a1", parentUuid: "l-u1", isSidechain: true, message: { id: "lm1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "leaf done" }] } }),
+      ].join("\n")}\n`,
+    );
+
+    const { session, events, pushParentUpdate } = await openLiveClaudeSession({ sessionId: sid1, cwd: env1.cwd, configDir: env1.configDir });
+    try {
+      const leafOpen = events.find((e): e is Extract<ProviderEvent, { type: "session.opened" }> => e.type === "session.opened" && e.sessionId === "tu-leaf");
+      expect(leafOpen?.capabilities).toEqual([]);
+
+      // Trigger active parent turn so watcher arms, then resume leaf with a nested Agent spawn + depth-2 files.
+      await appendFile(env1.sessionPath, `${j({ type: "user", uuid: "u2", parentUuid: "r1", isSidechain: false, message: { role: "user", content: "follow up" } })}\n`);
+      await pushParentUpdate();
+
+      await appendFile(
+        join(env1.subagentsDir, "agent-aleaf.jsonl"),
+        `${[
+          j({ type: "user", uuid: "l-u2", parentUuid: "l-a1", isSidechain: true, message: { role: "user", content: "now spawn" } }),
+          j({ type: "assistant", uuid: "l-a2", parentUuid: "l-u2", isSidechain: true, message: { id: "lm2", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-bad-d2", name: "Agent", input: { description: "illegal nested" } }] } }),
+        ].join("\n")}\n`,
+      );
+      await writeFile(join(env1.subagentsDir, "agent-abadd2.meta.json"), j({ toolUseId: "tu-bad-d2", parentAgentId: "aleaf", finished: true }));
+      await writeFile(join(env1.subagentsDir, "agent-abadd2.jsonl"), `${j({ type: "user", uuid: "b-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "bad" } })}\n`);
+      await writeFile(join(env1.subagentsDir, "agent-aleaf.meta.json"), j({ toolUseId: "tu-leaf", finished: false }));
+
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "tu-leaf" && e.turnId === "tu-leaf:turn:2"));
+      await new Promise((r) => setTimeout(r, 150));
+      expect(events.some((e) => e.type === "session.opened" && e.sessionId === "tu-bad-d2")).toBe(false);
+
+      // 2. Rebind race: trigger onParentRebind() while `tu-leaf` turn 2 is running, immediately feed a NEW conversation
+      //    snapshot with its own child `tu-new`, and verify the old conversation's flush closes ONLY `tu-leaf` and leaves `tu-new` open!
+      const sid2 = "sess-rebind-new";
+      const env2 = await makeTempClaudeEnv(sid2, env1.cwd);
+      await mkdir(env2.subagentsDir, { recursive: true });
+      await writeFile(
+        env2.sessionPath,
+        `${[
+          j({ type: "user", uuid: "n-u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "new conv" } }),
+          j({ type: "assistant", uuid: "n-a1", parentUuid: "n-u1", isSidechain: false, message: { id: "nm1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-new", name: "Agent", input: { description: "New conv child" } }] } }),
+        ].join("\n")}\n`,
+      );
+      await writeFile(join(env2.subagentsDir, "agent-anew.meta.json"), j({ toolUseId: "tu-new", requestShape: "background" }));
+      await writeFile(join(env2.subagentsDir, "agent-anew.jsonl"), `${j({ type: "user", uuid: "nc-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "new child task" } })}\n`);
+
+      const newLocator = { path: env2.sessionPath, nativeSessionKey: sid2, pathContext: { home: env2.configDir, env: { CLAUDE_CONFIG_DIR: env2.configDir } } };
+      const newReader = claudeAdapter.openTranscript(newLocator);
+      const newSnap = await newReader.snapshot();
+      newReader.close();
+
+      session.subsessions.onParentRebind();
+      // Immediately switch host/locator and push new conversation snapshot before old 250ms flush finishes.
+      session.deps.host = { home: env2.configDir, env: { CLAUDE_CONFIG_DIR: env2.configDir } };
+      session.state.locator = newLocator;
+      session.state.snapshot = newSnap;
+      session.subsessions.onParentSnapshot(newLocator, newSnap);
+
+      await waitFor(() => events.some((e) => e.type === "session.opened" && e.sessionId === "tu-new"));
+      await waitFor(() => events.some((e) => e.type === "session.closed" && e.sessionId === "tu-leaf"));
+      await new Promise((r) => setTimeout(r, 320));
+      // Old child closed, new conversation child MUST STILL BE OPEN (never closed by old flush)!
+      expect(events.some((e) => e.type === "session.closed" && e.sessionId === "tu-new")).toBe(false);
+    } finally {
+      session.close();
     }
   });
 });
