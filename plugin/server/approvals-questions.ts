@@ -28,6 +28,15 @@ export function readOnlyQuestionNotice(canAttachTerminal: boolean): string {
   return `This question can only be answered in the terminal${canAttachTerminal ? " (use Terminal from the chat input)" : ""}.`;
 }
 
+function formatReadOnlyQuestionText(question: string, notice: string): string {
+  const banner = `> **Read-only:** ${notice.replace(/\r?\n/g, " ").trim()}`;
+  return question.trim().length > 0 ? `${banner}\n\n${question}` : banner;
+}
+
+function invalidAnswerMessage(redacted: boolean, redactedMessage: string, detailedMessage: string): { invalid: string } {
+  return { invalid: redacted ? redactedMessage : detailedMessage };
+}
+
 export function buildQuestionPermissionRequest(
   entry: PendingQuestion,
   headers: string[],
@@ -35,15 +44,20 @@ export function buildQuestionPermissionRequest(
 ): { request: ProviderPermissionRequest; headers: string[]; actionMap: typeof EMPTY_APPROVAL_ACTION_MAP } {
   const caps = resolveQuestionCapabilities(entry.capabilities);
   const description = entry.description ?? (!caps.answerable ? readOnlyQuestionNotice(options.canAttachTerminal) : undefined);
+  // Paseo's QuestionFormCard does not render `request.description` (and hides `header` on single-question cards),
+  // so surface the read-only notice directly inside each rendered `question` Markdown block while keeping options visible.
+  const readOnlyNotice = !caps.answerable ? (description ?? readOnlyQuestionNotice(options.canAttachTerminal)) : undefined;
   const request: ProviderPermissionRequest = {
     id: entry.id, name: entry.toolName, kind: "question",
     title: entry.questions[0]?.question ?? "Question",
     ...(description ? { description } : {}),
     input: {
       questions: entry.questions.map((item, i) => ({
-        question: item.question, header: headers[i],
+        question: readOnlyNotice ? formatReadOnlyQuestionText(item.question, readOnlyNotice) : item.question,
+        header: headers[i],
         options: item.options.map((o) => ({ label: o.label, ...(o.description ? { description: o.description } : {}) })),
         multiSelect: item.multi, allowOther: caps.allowOther, allowEmpty: caps.allowEmpty ?? item.multi,
+        ...(readOnlyNotice && item.options.length === 0 ? { placeholder: "Answer in the terminal" } : {}),
         ...(caps.dismissLabel ? { dismissLabel: caps.dismissLabel } : {}),
       })),
     },
@@ -75,29 +89,106 @@ export function parseQuestionPermissionDecision(
   if (response.behavior !== "allow") return { invalid: "Unsupported permission response behavior." };
   if (native.questions.length === 0) return { invalid: "This question card has no questions." };
   if (!isPlainObject(response.updatedInput?.answers)) return { invalid: "Missing or invalid question answers payload." };
-  const redact = native.redactDecisionRow === true;
+  const redacted = native.redactDecisionRow === true;
   const given = response.updatedInput.answers;
-  const headerSet = new Set(headers);
+  const resolvedHeaders = native.questions.map((_, i) => headers[i] ?? "Question");
+  const headerOwner = new Map<string, number>();
+  const questionOwners = new Map<string, number[]>();
+  for (let i = 0; i < native.questions.length; i++) {
+    const header = resolvedHeaders[i]!;
+    if (headerOwner.has(header)) return { invalid: "Ambiguous question headers." };
+    headerOwner.set(header, i);
+    const qText = native.questions[i]!.question;
+    const owners = questionOwners.get(qText);
+    if (owners) owners.push(i);
+    else questionOwners.set(qText, [i]);
+  }
   for (const key of Object.keys(given)) {
-    if (!headerSet.has(key)) return { invalid: redact ? "Unexpected answer key." : `Unexpected answer key "${key}".` };
+    const isHeader = headerOwner.has(key);
+    const qOwners = questionOwners.get(key);
+    if (!isHeader && !qOwners) {
+      return invalidAnswerMessage(redacted, "Unexpected answer key.", `Unexpected answer key "${key}".`);
+    }
+    const raw = given[key];
+    if (raw !== undefined && typeof raw !== "string") {
+      return invalidAnswerMessage(redacted, "Invalid answer value.", `Invalid answer value for "${key}".`);
+    }
+    // Paseo >=0.21 writes both `answers[header]` and `answers[question]`; when multiple questions share the same
+    // question text (and it is not any question's header), Paseo lets the later question overwrite the earlier one,
+    // so accept the key as a known alias only when at least one sharing header is present and never extract from it.
+    if (!isHeader && qOwners && qOwners.length > 1 && raw !== undefined) {
+      const hasAnyOwnerHeader = qOwners.some((idx) => {
+        const h = resolvedHeaders[idx]!;
+        return Object.hasOwn(given, h) && given[h] !== undefined;
+      });
+      if (!hasAnyOwnerHeader) {
+        return invalidAnswerMessage(redacted, "Ambiguous answer key.", `Ambiguous answer key "${key}".`);
+      }
+    }
   }
   const answers: QuestionAnswer[] = [];
   for (let i = 0; i < native.questions.length; i++) {
     const item = native.questions[i]!;
-    const header = headers[i] ?? "Question";
-    const refLabel = redact ? `#${i + 1}` : `"${header}"`;
+    const header = resolvedHeaders[i]!;
     const allowEmpty = caps.allowEmpty ?? item.multi;
-    if (!Object.hasOwn(given, header) || given[header] === undefined) {
-      if (!allowEmpty) return { invalid: `No answer was given for ${refLabel}.` };
+    const hasHeader = Object.hasOwn(given, header) && given[header] !== undefined;
+    const qText = item.question;
+    const uniqueAlias =
+      qText !== header && (questionOwners.get(qText)?.length ?? 0) === 1 && !headerOwner.has(qText)
+        ? qText
+        : undefined;
+    const hasAlias = uniqueAlias !== undefined && Object.hasOwn(given, uniqueAlias) && given[uniqueAlias] !== undefined;
+    const collidingOthers = (questionOwners.get(header) ?? []).filter((j) => j !== i);
+    if (hasHeader && collidingOthers.length > 0 && !hasAlias) {
+      for (const j of collidingOthers) {
+        const otherHeader = resolvedHeaders[j]!;
+        const hasOtherHeader = Object.hasOwn(given, otherHeader) && given[otherHeader] !== undefined;
+        if (!hasOtherHeader || given[otherHeader] === given[header]) {
+          return invalidAnswerMessage(redacted, "Ambiguous answer key.", `Ambiguous answer key "${header}".`);
+        }
+      }
+    }
+    let value: string;
+    if (hasHeader && hasAlias) {
+      if (given[header] !== given[uniqueAlias]) {
+        return invalidAnswerMessage(
+          redacted,
+          "Conflicting answers were given for a question.",
+          `Conflicting answers were given for "${header}".`,
+        );
+      }
+      value = given[header] as string;
+    } else if (hasHeader) {
+      value = given[header] as string;
+    } else if (hasAlias) {
+      value = given[uniqueAlias] as string;
+    } else {
+      if (!allowEmpty) {
+        return invalidAnswerMessage(
+          redacted,
+          "No answer was given for a required question.",
+          `No answer was given for "${header}".`,
+        );
+      }
       answers.push({ id: item.id, selectedOptions: [] });
       continue;
     }
-    const value = given[header];
-    if (typeof value !== "string") return { invalid: `Invalid answer value for ${refLabel}.` };
     const parsed = parseAnswerFn(value, item.options.map((o) => o.label), item.multi);
     if (parsed.custom && !caps.allowOther) return { invalid: "Custom free-text answers are not supported for this question card." };
-    if (!allowEmpty && !parsed.selected.length && !parsed.custom) return { invalid: `No answer was given for ${refLabel}.` };
-    if (!item.multi && !parsed.custom && parsed.selected.length > 1) return { invalid: `Only one option may be selected for ${refLabel}.` };
+    if (!allowEmpty && !parsed.selected.length && !parsed.custom) {
+      return invalidAnswerMessage(
+        redacted,
+        "No answer was given for a required question.",
+        `No answer was given for "${header}".`,
+      );
+    }
+    if (!item.multi && !parsed.custom && parsed.selected.length > 1) {
+      return invalidAnswerMessage(
+        redacted,
+        "Only one option may be selected.",
+        `Only one option may be selected for "${header}".`,
+      );
+    }
     answers.push({ id: item.id, selectedOptions: parsed.selected, ...(parsed.custom ? { customInput: parsed.custom } : {}) });
   }
   return { type: "answer", answers };

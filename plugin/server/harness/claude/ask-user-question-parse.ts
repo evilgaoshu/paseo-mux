@@ -6,7 +6,7 @@ import { stripAnsi } from "../../backend/shell-quote.js";
 const SINGLE_QUESTION_HEADER_RE = /^\s*Ask\s+·\s+(\S.*)$/;
 const MULTI_QUESTION_HEADER_RE = /^\s*Ask\s{2,}(.+?)\s{2,}Submit\s*$/;
 const QUESTION_FOOTER_RE =
-  /^\s*↑\/↓\s+to\s+navigate\s*·\s*(?:←\/→\s+to\s+switch\s*·\s*)?(?:enter\s+to\s+select|space\s+to\s+toggle|enter\s+to\s+submit(?:\s*·\s*ctrl\+g\s+to\s+edit\s+in\s+Vim)?)\s*·\s*esc\s+to\s+cancel\s*$/i;
+  /^\s*↑\/↓\s+to\s+navigate\s*·\s*(?:←\/→\s+to\s+switch\s*·\s*)?(?:enter\s+to\s+select|space\s+to\s+toggle|enter\s+to\s+submit(?:\s*·\s*ctrl[+-]g\s+to\s+edit\s+in\s+[^\s·│\n](?:[^·│\n]*[^\s·│\n])?)?)\s*·\s*esc\s+to\s+cancel\s*$/i;
 const NUMBERED_OPTION_RE = /^\s*(?:([❯↑↓])\s*)?(\d+)\.\s+(.*)$/;
 const CHECKBOX_PREFIX_RE = /^\[([ ✔xX])\]\s+(.*)$/;
 const SUBMIT_ROW_RE = /^\s*(?:(❯)\s*)?Submit\s*$/;
@@ -15,7 +15,7 @@ const SYNTHETIC_OPTION_RE = /^(?:type something else|type something\.?|other|cha
 const APPROVAL_AMEND_RE = /\btab\s+to\s+amend\b/i;
 const TRUST_DIALOG_RE = /(?:is this a project you created or one you trust\?|do you trust the files in this folder\?)/i;
 const COMPOSER_PROMPT_RE = /^\s*❯(?:\s|$)/;
-const VIM_EDIT_FOOTER_RE = /\bctrl\+g\s+to\s+edit\s+in\s+vim\b/i;
+const EDITOR_EDIT_FOOTER_RE = /\bctrl[+-]g\s+to\s+edit\s+in\s+[^\s·│\n](?:[^·│\n]*[^\s·│\n])?(?=\s*(?:·|$))/i;
 const SWITCH_TABS_FOOTER_RE = /←\/→\s+to\s+switch/i;
 const MULTI_SELECT_FOOTER_RE = /\bspace\s+to\s+toggle\b/i;
 const UPWARD_SCROLL_RE = /[↑▲]|\babove\b/i;
@@ -133,7 +133,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   const footerLine = footerIdx >= 0 ? lines[footerIdx]! : "";
   if (SWITCH_TABS_FOOTER_RE.test(footerLine)) multiQuestion = true;
   let multiSelect = MULTI_SELECT_FOOTER_RE.test(footerLine);
-  const vimEditActive = VIM_EDIT_FOOTER_RE.test(footerLine);
+  const editorEditActive = EDITOR_EDIT_FOOTER_RE.test(footerLine);
 
   const questionLines: string[] = [];
   const options: Array<{ index: number; label: string; continuationLines: string[]; highlighted: boolean; checked?: boolean; synthetic: boolean }> = [];
@@ -162,7 +162,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
       if (highlighted) cursorCount++;
       const cbMatch = CHECKBOX_PREFIX_RE.exec(label);
       if (cbMatch) { multiSelect = true; checked = cbMatch[1] !== " "; label = cbMatch[2]!.trim(); }
-      const synthetic = isSyntheticQuestionOptionLabel(label) || (highlighted && vimEditActive);
+      const synthetic = isSyntheticQuestionOptionLabel(label) || (highlighted && editorEditActive);
       options.push({ index, label, continuationLines: [], highlighted, ...(checked !== undefined ? { checked } : {}), synthetic });
       continue;
     }
