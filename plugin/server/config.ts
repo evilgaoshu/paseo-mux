@@ -606,7 +606,15 @@ export class ConfigController {
       if (changes.mode !== undefined) {
         return fail("The permission mode of a running terminal session can only be changed in the terminal", "unsupported");
       }
-      if (!supportsConfigure(this.adapter)) return fail("Changing the model or thinking level is not supported", "unsupported");
+      if (!supportsConfigure(this.adapter)) {
+        if (changes.model !== undefined || changes.thinkingOption !== undefined) {
+          return fail(
+            "The model or thinking level of a running terminal session can only be changed in the terminal",
+            "unsupported",
+          );
+        }
+        return fail("This setting cannot be changed on a running terminal session", "unsupported");
+      }
       if (state.outcome !== "active") return fail("This conversation is read-only; model and thinking level cannot be changed", "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
       const overlayMessage = terminalOverlayBlockMessage(state.terminalOverlay);

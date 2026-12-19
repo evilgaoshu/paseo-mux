@@ -50,9 +50,12 @@ async function setup(options: { withConfig?: boolean; open?: boolean; agent?: Pa
   return { session, store, agent, adapter, live: live!, events, delivered };
 }
 
-it("advertises session.configure only for an adapter that can read and change config", async () => {
+it("advertises session.configure for configurable adapters and permission-mode adapters only", async () => {
   expect(capabilitiesFor(makeFakeAdapter())).not.toContain("session.configure");
   expect(capabilitiesFor(makeFakeAdapter(undefined, { config: new FakeConfig() }))).toContain("session.configure");
+  expect(
+    capabilitiesFor(makeFakeAdapter(undefined, { permissionModes: CLAUDE_PERMISSION_MODES })),
+  ).toContain("session.configure");
   const half = { ...makeFakeAdapter(undefined, { config: new FakeConfig() }), configure: undefined };
   expect(capabilitiesFor(half)).not.toContain("session.configure");
   const plain = await setup({ withConfig: false });
@@ -166,7 +169,35 @@ it("does not re-announce a configured change when the transcript records it late
 it("refuses with stable codes: unsupported adapter, mode/settings, busy, disconnected, read-only", async () => {
   const unsupported = await setup({ withConfig: false });
   await unsupported.session.configure("u", { model: "x" });
-  expect(answers(unsupported.events, "u")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(answers(unsupported.events, "u")).toMatchObject([
+    {
+      type: "request.failed",
+      error: {
+        code: "unsupported",
+        message: "The model or thinking level of a running terminal session can only be changed in the terminal",
+      },
+    },
+  ]);
+  await unsupported.session.configure("u-thinking", { thinkingOption: "high" });
+  expect(answers(unsupported.events, "u-thinking")).toMatchObject([
+    {
+      type: "request.failed",
+      error: {
+        code: "unsupported",
+        message: "The model or thinking level of a running terminal session can only be changed in the terminal",
+      },
+    },
+  ]);
+  await unsupported.session.configure("u-settings", { settings: { a: true } });
+  expect(answers(unsupported.events, "u-settings")).toMatchObject([
+    {
+      type: "request.failed",
+      error: {
+        code: "unsupported",
+        message: "This setting cannot be changed on a running terminal session",
+      },
+    },
+  ]);
   await unsupported.session.configure("u-mode", { mode: "plan" });
   expect(answers(unsupported.events, "u-mode")).toMatchObject([
     {

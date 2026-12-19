@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { ModelCache } from "../server/config.js";
+import { ModelCache, supportsConfigure } from "../server/config.js";
 import { launchAgent, LaunchError } from "../server/launch.js";
 import { createMuxProvider } from "../server/provider.js";
+import { capabilitiesFor } from "../server/session-types.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { agyLaunchArgs } from "../server/harness/agy/models.js";
 import { AGY_PERMISSION_MODES, agyModeLaunchArgs } from "../server/harness/agy/modes.js";
@@ -167,6 +168,17 @@ describe("permission mode catalogs", () => {
       expect(catalog.modes, adapter.id).toEqual([]);
       expect(catalog.defaultMode, adapter.id).toBeUndefined();
     }
+  });
+
+  it("advertises session.configure on permission-mode adapters so Paseo surfaces the friendly refusal instead of a raw capability error", () => {
+    for (const adapter of [claudeAdapter, codexAdapter, agyAdapter]) {
+      expect(capabilitiesFor(adapter), adapter.id).toContain("session.configure");
+      expect(supportsConfigure(adapter), adapter.id).toBe(false);
+    }
+    expect(capabilitiesFor(piAdapter)).toContain("session.configure");
+    expect(supportsConfigure(piAdapter)).toBe(true);
+    expect(capabilitiesFor(genericAdapter)).not.toContain("session.configure");
+    expect(supportsConfigure(genericAdapter)).toBe(false);
   });
 
   it("propagates permissionModes in ModelCache.catalog() even before model discovery and with observed runtime models", () => {
