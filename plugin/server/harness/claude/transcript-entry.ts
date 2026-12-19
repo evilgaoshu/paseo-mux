@@ -1,7 +1,7 @@
 import { record, string, type ClaudeEntry, type Row } from "./transcript.js";
 
 const SYNTHETIC_USER_PREFIX_RE =
-  /^<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name|bash-input|bash-stdout|bash-stderr)(?:\s*\/?>|\s)/;
+  /^<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name|bash-input|bash-stdout|bash-stderr|task-notification)(?:\s*\/?>|\s)/;
 
 const INTERRUPT_ESC_TEXT = "[Request interrupted by user]";
 const INTERRUPT_TOOL_USE_TEXT = "[Request interrupted by user for tool use]";
@@ -131,6 +131,9 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   }
   if (entry.type !== "user") return undefined;
   if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return undefined;
+  if (record(entry.raw.origin)?.kind === "task-notification" || entry.raw.turnOrigin === "task_notification") {
+    return undefined;
+  }
   const message = record(entry.raw.message);
   if (!message) return undefined;
   const content = message.content;

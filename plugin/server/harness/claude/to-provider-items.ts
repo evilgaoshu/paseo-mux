@@ -1,4 +1,5 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import type { ParentSubagentSpawn, SubagentTerminalStatus } from "../subagent-types.js";
 import {
   applyTaskCreate,
   applyTaskUpdate,
@@ -22,6 +23,56 @@ import {
 } from "./transcript-entry.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+
+const CLAUDE_SUBAGENT_TOOLS = new Set(["Agent", "Task"]);
+const TASK_NOTIF_TOOL_ID_RE = /<tool-use-id>\s*([^\s<]+)\s*<\/tool-use-id>/;
+const TASK_NOTIF_TASK_ID_RE = /<task-id>\s*([^\s<]+)\s*<\/task-id>/;
+const TASK_NOTIF_STATUS_RE = /<status>\s*([^\s<]+)\s*<\/status>/i;
+
+interface MutableSubagentSpawn {
+  readonly toolCallId: string;
+  readonly timelineItemId: string;
+  readonly title?: string;
+  readonly description?: string;
+  cancelledWithParentTurn: boolean;
+  parentOutcome: SubagentTerminalStatus | null;
+  linkedChildId?: string;
+}
+
+function mapTaskNotificationStatus(raw: string | undefined): SubagentTerminalStatus | null {
+  const lower = raw?.toLowerCase();
+  if (lower === "completed" || lower === "done") return "completed";
+  if (lower === "failed" || lower === "error") return "failed";
+  if (lower === "killed" || lower === "canceled" || lower === "cancelled" || lower === "stopped") return "canceled";
+  return null;
+}
+
+function applyTaskNotificationText(spawns: Map<string, MutableSubagentSpawn>, text: string | undefined): void {
+  if (!text?.includes("<task-notification>")) return;
+  const status = mapTaskNotificationStatus(TASK_NOTIF_STATUS_RE.exec(text)?.[1]);
+  if (!status) return;
+  const toolUseId = TASK_NOTIF_TOOL_ID_RE.exec(text)?.[1]?.trim();
+  const taskId = TASK_NOTIF_TASK_ID_RE.exec(text)?.[1]?.trim();
+  const target =
+    (toolUseId ? spawns.get(toolUseId) : undefined) ??
+    (!toolUseId && taskId ? [...spawns.values()].find((s) => s.linkedChildId === taskId) : undefined);
+  if (!target) return;
+  target.parentOutcome = status;
+  if (taskId && !target.linkedChildId) target.linkedChildId = taskId;
+}
+
+export function serializeSubagentSpawns(spawns: ReadonlyMap<string, MutableSubagentSpawn>): ParentSubagentSpawn[] | undefined {
+  if (spawns.size === 0) return undefined;
+  return [...spawns.values()].map((s) => ({
+    toolCallId: s.toolCallId,
+    timelineItemId: s.timelineItemId,
+    ...(s.title ? { title: s.title } : {}),
+    ...(s.description ? { description: s.description } : {}),
+    cancelledWithParentTurn: s.cancelledWithParentTurn,
+    parentOutcome: s.parentOutcome,
+    ...(s.linkedChildId ? { linkedChildId: s.linkedChildId } : {}),
+  }));
+}
 
 function apiErrorMessage(entry: ClaudeEntry): string | undefined {
   const errObj = record(entry.raw.error);
@@ -48,6 +99,7 @@ export interface ClaudeTimelineState {
   /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
   uncutUserText?: Record<string, string>;
   pending: Map<string, PendingClaudeTool>;
+  subagentSpawns: Map<string, MutableSubagentSpawn>;
   tasks: ClaudeTaskTracker;
   turnActive: boolean;
   lastEntryWasRejectedToolResult: boolean;
@@ -59,6 +111,7 @@ export function createClaudeTimelineState(namespace: string): ClaudeTimelineStat
     items: [],
     timestamps: {},
     pending: new Map(),
+    subagentSpawns: new Map(),
     tasks: createClaudeTaskTracker(),
     turnActive: false,
     lastEntryWasRejectedToolResult: false,
@@ -117,9 +170,12 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     }
 
     if (entry.type === "attachment") {
+      const attachment = record(entry.raw.attachment);
+      if (attachment?.type === "queued_command" && typeof attachment.prompt === "string") {
+        applyTaskNotificationText(state.subagentSpawns, attachment.prompt);
+      }
       const text = extractUserPromptText(entry);
       if (text) {
-        const attachment = record(entry.raw.attachment);
         const messageId = string(attachment?.source_uuid) ?? entry.id;
         emitUser(id("queued-user"), messageId, text);
         state.turnActive = true;
@@ -191,7 +247,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           const name = call?.name ?? "tool";
           const itemId = call ? items[call.position]!.id : id("tool-result", index);
           const callId = toolUseId ?? itemId;
-          const isInterrupted = toolUseResult?.interrupted === true;
+          const isInterrupted =
+            toolUseResult?.interrupted === true || entry.raw.toolCallEnded === "stopped_during_run";
           const detail = extractToolDetail(name, call?.input, part, blockToolUseResult, { interrupted: isInterrupted });
           const base = {
             type: "tool_call" as const,
@@ -211,7 +268,30 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 
           if (call) items[call.position] = item;
           else emit(item);
+
+          const spawn = toolUseId ? state.subagentSpawns.get(toolUseId) : undefined;
+          if (spawn) {
+            const linkedAgentId = string(blockToolUseResult?.agentId)?.trim();
+            if (linkedAgentId) spawn.linkedChildId = linkedAgentId;
+            const isAsyncLaunch =
+              blockToolUseResult?.isAsync === true || blockToolUseResult?.status === "async_launched";
+            if (isAsyncLaunch) {
+              // Async launch acknowledgement is NOT completion; agent keeps running independently of parent Esc.
+              spawn.cancelledWithParentTurn = false;
+            } else if (isInterrupted) {
+              spawn.parentOutcome = "canceled";
+            } else if (part.is_error === true) {
+              spawn.parentOutcome = "failed";
+            } else {
+              spawn.parentOutcome = "completed";
+            }
+          }
         });
+      }
+
+      const rawNotifText = contentText(content, 16_384);
+      if (rawNotifText?.includes("<task-notification>")) {
+        applyTaskNotificationText(state.subagentSpawns, rawNotifText);
       }
 
       const interruptKind = classifyClaudeInterruptEntry(entry, {
@@ -222,11 +302,15 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       if (interruptKind !== null) {
         // Mark any still-running tool calls from the interrupted turn as canceled, and do not
         // emit the synthetic interrupt marker as a user prompt row.
-        for (const call of pending.values()) {
+        for (const [toolId, call] of pending.entries()) {
           if (call.kind !== "tool_call") continue;
           const existing = items[call.position];
           if (existing && existing.type === "tool_call" && existing.status === "running") {
             items[call.position] = { ...existing, status: "canceled", error: null };
+          }
+          const spawn = state.subagentSpawns.get(toolId);
+          if (spawn && spawn.parentOutcome === null && spawn.cancelledWithParentTurn) {
+            spawn.parentOutcome = "canceled";
           }
         }
         pending.clear();
@@ -293,6 +377,19 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 
           const itemId = id("tool", index);
           pending.set(part.id, { kind: "tool_call", position: items.length, name: part.name, input: part.input });
+          if (CLAUDE_SUBAGENT_TOOLS.has(part.name)) {
+            const args = record(part.input);
+            const title = bounded(args?.subagent_type ?? args?.name, 256)?.trim() || undefined;
+            const description = bounded(args?.description ?? args?.prompt, 2048)?.trim() || undefined;
+            state.subagentSpawns.set(part.id, {
+              toolCallId: part.id,
+              timelineItemId: itemId,
+              ...(title ? { title } : {}),
+              ...(description ? { description } : {}),
+              cancelledWithParentTurn: args?.run_in_background !== true,
+              parentOutcome: null,
+            });
+          }
           emit({
             type: "tool_call",
             id: itemId,
@@ -336,5 +433,6 @@ export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], n
     items: state.items,
     timestamps: state.timestamps,
     ...(state.uncutUserText ? { uncutUserText: state.uncutUserText } : {}),
+    ...(state.subagentSpawns.size > 0 ? { subagentSpawns: serializeSubagentSpawns(state.subagentSpawns) } : {}),
   };
 }

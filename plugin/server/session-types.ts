@@ -26,6 +26,7 @@ import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import type { SubmittedPrompt } from "./submitted-prompt.js";
 import type { StaleWorkingGuard } from "./busy-verdict.js";
+import type { SubsessionRegistry } from "./subsession-registry.js";
 
 export interface SessionDeps {
   adapter: HarnessAdapter;
@@ -109,6 +110,16 @@ export interface SessionDeps {
   configurePollMs?: number;
   /** Tests: override live local process identity reader (default `processInstanceId`). */
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
+  /** Connection-scoped read-only subsession registry shared with `provider.ts`. */
+  subsessionRegistry?: SubsessionRegistry;
+  /** Returns true when `id` is an active main session on the provider connection. */
+  isMainSession?: (id: string) => boolean;
+  /** Tests: override max sub-agents admitted per parent session (default `DEFAULT_MAX_SUBAGENTS`). */
+  subsessionMaxCount?: number;
+  /** Tests: override max timeline items emitted per subsession (default `DEFAULT_MAX_SUBAGENT_ITEMS`). */
+  subsessionMaxItems?: number;
+  /** Tests: override max serialized bytes emitted per subsession (default `DEFAULT_MAX_SUBAGENT_BYTES`). */
+  subsessionMaxBytes?: number;
 }
 
 /**
@@ -218,6 +229,7 @@ export function capabilitiesFor(adapter: HarnessAdapter): readonly string[] {
     ...(typeof adapter.listCommands === "function" ? ["prompt.command"] : []),
     ...(supportsConfigure(adapter) || Boolean(adapter.permissionModes) ? ["session.configure"] : []),
     ...(supportsApprovals(adapter) ? ["permission"] : []),
+    ...(adapter.subagents ? ["session.subsession"] : []),
   ];
 }
 

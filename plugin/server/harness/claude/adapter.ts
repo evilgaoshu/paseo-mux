@@ -1,6 +1,11 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
-import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnapshot } from "../jsonl-tail.js";
+import {
+  DEFAULT_MAX_JSONL_LINES,
+  openJsonlTranscript,
+  type IncrementalJsonlParser,
+  type ParsedJsonlSnapshot,
+} from "../jsonl-tail.js";
 import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
@@ -36,14 +41,17 @@ import {
   createClaudeTimelineState,
   foldClaudeTimeline,
   mapClaudeBranchToProviderItems,
+  serializeSubagentSpawns,
   type ClaudeTimelineState,
 } from "./to-provider-items.js";
 import {
   createClaudeTranscriptState,
   foldClaudeTranscriptLinesIncremental,
   parseClaudeTranscript,
+  type ClaudeTranscriptParseOptions,
   type ClaudeTranscriptState,
 } from "./transcript.js";
+import { createClaudeSubagentSupport, MAX_CLAUDE_SUBAGENT_FILE_BYTES } from "./subagents.js";
 import {
   claudeObservationFromState,
   createClaudeObservationState,
@@ -102,9 +110,10 @@ export function parseClaudeSnapshot(
   lines: readonly string[],
   namespace: string,
   updatedAt?: string,
+  options?: ClaudeTranscriptParseOptions,
 ): ParsedJsonlSnapshot & { usage?: ClaudeUsageSummary } {
-  const parsed = parseClaudeTranscript(lines);
-  const { items, timestamps, uncutUserText } = mapClaudeBranchToProviderItems(parsed.branch, namespace);
+  const parsed = parseClaudeTranscript(lines, options);
+  const { items, timestamps, uncutUserText, subagentSpawns } = mapClaudeBranchToProviderItems(parsed.branch, namespace);
   const observation = observeClaudeBranch(parsed.branch, {
     fallbackModel: parsed.fallbackModel,
     totalCostUsd: parsed.totalCostUsd,
@@ -116,6 +125,7 @@ export function parseClaudeSnapshot(
     items,
     timestamps,
     ...(uncutUserText ? { uncutUserText } : {}),
+    ...(subagentSpawns ? { subagentSpawns } : {}),
     ...(parsed.title ? { title: parsed.title } : {}),
     ...(updatedAt ? { updatedAt } : {}),
     chainHead: chainIds.at(-1) ?? null,
@@ -148,7 +158,10 @@ interface ClaudeSnapshotRevision {
   readonly trailingUnanswered: TrailingUnansweredUser | null;
 }
 
-export function createClaudeIncrementalParser(namespace: string): IncrementalJsonlParser<ClaudeIncrementalState> {
+export function createClaudeIncrementalParser(
+  namespace: string,
+  options?: ClaudeTranscriptParseOptions,
+): IncrementalJsonlParser<ClaudeIncrementalState> {
   // Keyed on each snapshot's fresh `chainIds` array reference (preserved by `openJsonlTranscript`'s finalizeSnapshot).
   const revisions = new WeakMap<readonly string[], ClaudeSnapshotRevision>();
   return {
@@ -162,7 +175,7 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
       chainGeneration: 0,
     }),
     fold(state, newLines, startLineIndex) {
-      const result = foldClaudeTranscriptLinesIncremental(state.transcript, newLines, startLineIndex);
+      const result = foldClaudeTranscriptLinesIncremental(state.transcript, newLines, startLineIndex, options);
       if (result.kind === "noop" || result.kind === "metadata") return;
       if (result.kind === "append") {
         foldClaudeTimeline(state.timeline, result.entries);
@@ -206,10 +219,12 @@ export function createClaudeIncrementalParser(namespace: string): IncrementalJso
         trailingUnanswered,
       });
 
+      const subagentSpawns = serializeSubagentSpawns(state.timeline.subagentSpawns);
       return {
         items: [...state.timeline.items],
         timestamps: { ...state.timeline.timestamps },
         ...(state.timeline.uncutUserText ? { uncutUserText: { ...state.timeline.uncutUserText } } : {}),
+        ...(subagentSpawns ? { subagentSpawns } : {}),
         ...(state.transcript.title ? { title: state.transcript.title } : {}),
         ...(updatedAt ? { updatedAt } : {}),
         chainHead: chainIds.at(-1) ?? null,
@@ -263,6 +278,19 @@ export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: 
     path: locator.path,
     incremental,
     pollMs: options.pollMs,
+  });
+}
+
+function openClaudeSubagentTranscript(
+  locator: TranscriptLocator,
+  options: { pollMs?: number } = {},
+): TranscriptReader {
+  return openJsonlTranscript({
+    path: locator.path,
+    incremental: createClaudeIncrementalParser(`claude:${locator.nativeSessionKey}`, { includeSidechain: true }),
+    pollMs: options.pollMs,
+    maxBytes: MAX_CLAUDE_SUBAGENT_FILE_BYTES,
+    maxLines: DEFAULT_MAX_JSONL_LINES,
   });
 }
 
@@ -388,6 +416,7 @@ export const claudeAdapter: ClaudeAdapter = {
     allowNonOnceOptionTargets: true,
   }),
   createHookApprovalRuntime: (deps) => createClaudeHookApprovalRuntime(deps),
+  subagents: createClaudeSubagentSupport(openClaudeSubagentTranscript),
   isOccupant: isClaudeProcess,
   blockedHint: "Claude Code needs approval in the terminal — run: <attach command>",
 };

@@ -16,6 +16,7 @@ import { launchAgent, type LaunchResult } from "./launch.js";
 import type { ResetOrigin } from "./reset.js";
 import { MuxHarnessSession } from "./session.js";
 import { capabilitiesFor, type SessionDeps } from "./session-types.js";
+import { SubsessionRegistry } from "./subsession-registry.js";
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
@@ -133,6 +134,7 @@ export function createMuxProvider(
       const capabilities = negotiateProviderCapabilities(request.capabilities, capabilitiesFor(adapter));
       const listeners = new Set<(event: ProviderEvent) => void>();
       const sessions = new Map<string, MuxHarnessSession>();
+      const subsessions = new SubsessionRegistry();
       const claims = new Map<MuxHarnessSession, () => void>();
       const cancellable = new Map<string, AbortController>();
       const controller = new AbortController();
@@ -179,6 +181,8 @@ export function createMuxProvider(
             modelCache,
             negotiatedCapabilities: capabilities,
             compactTimeline,
+            subsessionRegistry: subsessions,
+            isMainSession: (id) => sessions.has(id),
             ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
             ...(hooks.finishedUnseen ? { finishedUnseen: hooks.finishedUnseen } : {}),
             ...(hooks.pendingSteers ? { pendingSteers: hooks.pendingSteers } : {}),
@@ -286,6 +290,8 @@ export function createMuxProvider(
 
       const dispatch = async (input: ProviderInput, reqSignal: AbortSignal): Promise<void> => {
         if (closed || reqSignal.aborted) return;
+        // Read-only subsessions are routed before main sessions and never touch any terminal/backend.
+        if (subsessions.handleInput(input, emit)) return;
         switch (input.type) {
           case "request.cancel":
             return;
@@ -406,6 +412,7 @@ export function createMuxProvider(
           cancellable.clear();
           for (const session of sessions.values()) session.close();
           sessions.clear();
+          subsessions.clear();
           listeners.clear();
         },
       } satisfies ProviderConnection;

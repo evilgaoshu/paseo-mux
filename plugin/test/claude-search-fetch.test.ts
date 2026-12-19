@@ -540,7 +540,7 @@ describe("Claude search and fetch tool-call detail mapping", () => {
     });
   });
 
-  it("falls back to unknown on missing/blank required fields, leaves ToolSearch/Task/Agent/MCP unmapped, and bounds large payloads", () => {
+  it("falls back to unknown on missing/blank required fields, leaves ToolSearch/MCP unmapped, maps Task to sub_agent, and bounds large payloads", () => {
     const manyFiles = Array.from({ length: 250 }, (_, i) => `dir/${"x".repeat(2100)}-${i}.ts`);
     const manyLinks = Array.from({ length: 65 }, (_, i) => ({
       title: `Title ${"t".repeat(600)} ${i}`,
@@ -612,7 +612,7 @@ describe("Claude search and fetch tool-call detail mapping", () => {
     expect(byCallId.get("tu-blank-fetch")?.detail.type).toBe("unknown");
     expect(byCallId.get("tu-nonstring-ws")?.detail.type).toBe("unknown");
     expect(byCallId.get("tu-toolsearch")?.detail.type).toBe("unknown");
-    expect(byCallId.get("tu-task")?.detail.type).toBe("unknown");
+    expect(byCallId.get("tu-task")?.detail.type).toBe("sub_agent");
     expect(byCallId.get("tu-mcp")?.detail.type).toBe("unknown");
     expect(byCallId.get("tu-bash-rg")?.detail.type).toBe("shell");
 
