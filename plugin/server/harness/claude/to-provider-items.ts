@@ -112,10 +112,19 @@ export type PendingClaudeTool =
   | { kind: "todo_write"; position: number; itemId: string; name: string; input: unknown }
   | { kind: "task_create"; name: string; input: unknown; parsed: ParsedTaskCreate }
   | { kind: "task_update"; name: string; input: unknown; parsed: ParsedTaskUpdate }
-  | { kind: "task_list"; name: string; input: unknown };
+  | { kind: "task_list"; name: string; input: unknown }
+  | {
+      kind: "subagent_handback";
+      itemId: string;
+      name: string;
+      input: unknown;
+      message: string;
+      timestamp?: string;
+    };
 
 export interface ClaudeTimelineState {
   readonly namespace: string;
+  readonly isSubagent: boolean;
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
   /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
@@ -132,9 +141,13 @@ export interface ClaudeTimelineState {
   lastEntryWasRejectedToolResult: boolean;
 }
 
-export function createClaudeTimelineState(namespace: string): ClaudeTimelineState {
+export function createClaudeTimelineState(
+  namespace: string,
+  options?: { isSubagent?: boolean },
+): ClaudeTimelineState {
   return {
     namespace,
+    isSubagent: options?.isSubagent === true,
     items: [],
     timestamps: {},
     pending: new Map(),
@@ -268,7 +281,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           }
 
           if (call && call.kind !== "tool_call" && call.kind !== "exit_plan_mode") {
-            const isInterrupted = toolUseResult?.interrupted === true;
+            const isInterrupted =
+              toolUseResult?.interrupted === true || entry.raw.toolCallEnded === "stopped_during_run";
             const isError = !isInterrupted && part.is_error === true;
             if (isInterrupted || isError) {
               const itemId = id("tool-result", index);
@@ -301,6 +315,10 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
               if (applyTaskUpdate(state.tasks, call.parsed, blockToolUseResult)) {
                 emit({ type: "todo", id: id("todo", index), items: serializeTrackedTasks(state.tasks) });
               }
+            } else if (call.kind === "subagent_handback") {
+              const ts = call.timestamp ?? entry.timestamp;
+              if (ts) timestamps[call.itemId] = ts;
+              items.push({ type: "assistant_message", id: call.itemId, text: call.message });
             }
             return;
           }
@@ -450,6 +468,22 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
             return;
           }
 
+          const isSubagentEntry = state.isSubagent || entry.raw.isSidechain === true;
+          if (isSubagentEntry && part.name === "SubagentHandback") {
+            const handbackMessage = string(record(part.input)?.message);
+            if (handbackMessage && handbackMessage.trim().length > 0) {
+              pending.set(part.id, {
+                kind: "subagent_handback",
+                itemId: id("assistant", index),
+                name: part.name,
+                input: part.input,
+                message: handbackMessage,
+                timestamp: entry.timestamp,
+              });
+              return;
+            }
+          }
+
           if (isClaudeExitPlanModeTool(part.name)) {
             const itemId = id("tool", index);
             const planText = extractClaudePlanText(part.input);
@@ -540,8 +574,12 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
  * - Pairs `tool_use` and `tool_result` blocks in place by `tool_use_id`.
  * - Handles Claude 2.1.x multi-line assistant messages (one JSONL line per content block).
  */
-export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], namespace: string) {
-  const state = createClaudeTimelineState(namespace);
+export function mapClaudeBranchToProviderItems(
+  branch: readonly ClaudeEntry[],
+  namespace: string,
+  options?: { isSubagent?: boolean },
+) {
+  const state = createClaudeTimelineState(namespace, options);
   foldClaudeTimeline(state, branch);
   return {
     items: state.items,

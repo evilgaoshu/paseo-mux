@@ -121,7 +121,9 @@ export function parseClaudeSnapshot(
   options?: ClaudeTranscriptParseOptions,
 ): ParsedJsonlSnapshot & { usage?: ClaudeUsageSummary } {
   const parsed = parseClaudeTranscript(lines, options);
-  const { items, timestamps, uncutUserText, subagentSpawns } = mapClaudeBranchToProviderItems(parsed.branch, namespace);
+  const { items, timestamps, uncutUserText, subagentSpawns } = mapClaudeBranchToProviderItems(parsed.branch, namespace, {
+    isSubagent: options?.includeSidechain === true,
+  });
   const observation = observeClaudeBranch(parsed.branch, {
     fallbackModel: parsed.fallbackModel,
     totalCostUsd: parsed.totalCostUsd,
@@ -182,7 +184,7 @@ export function createClaudeIncrementalParser(
       stateToken: Symbol("claude-transcript-state"),
       namespace,
       transcript: createClaudeTranscriptState(),
-      timeline: createClaudeTimelineState(namespace),
+      timeline: createClaudeTimelineState(namespace, { isSubagent: options?.includeSidechain === true }),
       observation: createClaudeObservationState(),
       chainIds: [],
       chainGeneration: 0,
@@ -200,7 +202,7 @@ export function createClaudeIncrementalParser(
       }
       // Tree branch changed (e.g. first tree link, `/rewind`, or parallel tool DAG):
       // re-fold the active branch from in-memory nodes without re-running JSON.parse.
-      state.timeline = createClaudeTimelineState(state.namespace);
+      state.timeline = createClaudeTimelineState(state.namespace, { isSubagent: state.timeline.isSubagent });
       state.observation = createClaudeObservationState();
       state.chainIds = [];
       foldClaudeTimeline(state.timeline, result.branch);
