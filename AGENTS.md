@@ -26,6 +26,7 @@ npx vitest run test/turns.test.ts -t "part of a test name"
 | Release gate (`release-gate.yml`) | everything above, plus the real-CLI canary against the latest agent CLIs (`real-cli-canary.yml`, blocking) | no: runs on `v*` tags and on demand before a release; see [docs/RELEASING.md](docs/RELEASING.md) |
 
 - The herdr-core, Rex and e2e suites **skip** when a tool is missing, and a skip is not a pass. `PASEO_MUX_E2E_REQUIRED=1` (set in CI) turns a skip into a failure.
+- A PR that changes only `.md` files skips the smoke and e2e jobs in `ci.yml` (a skip that counts as passed); `lint`, `typecheck` and `test` still run. Pushes to `main` and the release gate always run everything.
 - `.github/workflows/ci-macos.yml` (unit tests, the real tmux, Rex and herdr-core smokes and the daemon e2e, on arm64) is not a merge gate and only runs on PRs that touch certain paths. `npm audit` is advisory.
 - Unit tests do not see how Paseo bundles the plugin. Run `test:e2e:daemon` after changing entry points, imports or registered components.
 
