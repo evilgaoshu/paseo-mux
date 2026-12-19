@@ -1,6 +1,7 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
+import { codexPlanSignature, extractCodexPlanItems, isCodexUpdatePlanTool } from "./plan.js";
 import {
   cancelPendingCodexTools,
   turnBoundary,
@@ -14,14 +15,15 @@ type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 
 /**
  * Map Codex rollout JSONL records into `ProviderTimelineItem`s while deduplicating
- * `event_msg` mirrors (`user_message`, `agent_message`, `agent_reasoning`) that also
- * appear as authoritative `response_item` records within the same turn.
+ * `event_msg` mirrors (`user_message`, `agent_message`, `agent_reasoning`, `plan_update`)
+ * that also appear as authoritative `response_item` records within the same turn.
  */
 export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], namespace: string): MappedCodexTimeline {
-  // Pass 1: record which (turnIdx, kind, trimmedText) exist in primary `response_item` entries.
+  // Pass 1: record which (turnIdx, kind, trimmedText/signature) exist in primary `response_item` entries.
   const responseUserByTurn = new Map<number, Set<string>>();
   const responseAssistantByTurn = new Map<number, Set<string>>();
   const responseReasoningByTurn = new Map<number, Set<string>>();
+  const responsePlanByTurn = new Map<number, Set<string>>();
   const addSeen = (map: Map<number, Set<string>>, turn: number, text: string) => {
     let set = map.get(turn);
     if (!set) {
@@ -49,6 +51,13 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
     } else if (payload.type === "reasoning") {
       const text = extractReasoningText(payload);
       if (text) addSeen(responseReasoningByTurn, scanTurn, text);
+    } else if (payload.type === "function_call") {
+      const name = nonEmptyString(payload.name);
+      const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id);
+      if (name && callId && isCodexUpdatePlanTool(name)) {
+        const planItems = extractCodexPlanItems(parseJsonObject(payload.arguments));
+        if (planItems) addSeen(responsePlanByTurn, scanTurn, codexPlanSignature(planItems));
+      }
     }
   }
 
@@ -118,6 +127,17 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id);
           if (!name || !callId) break;
           const input = parseJsonObject(payload.arguments);
+          if (isCodexUpdatePlanTool(name)) {
+            const planItems = extractCodexPlanItems(input);
+            if (planItems) {
+              const itemId = makeId("todo", callId);
+              const stack = pendingTools.get(callId) ?? [];
+              stack.push({ position: items.length, name, input, kind: "todo" });
+              pendingTools.set(callId, stack);
+              emit({ type: "todo", id: itemId, items: planItems });
+              break;
+            }
+          }
           const itemId = makeId("tool", callId);
           const { detail } = mapCodexToolDetail(name, input);
           const stack = pendingTools.get(callId) ?? [];
@@ -161,6 +181,32 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           const stack = callId ? pendingTools.get(callId) : undefined;
           const call = stack?.pop();
           if (stack && !stack.length && callId) pendingTools.delete(callId);
+          if (call?.kind === "todo") {
+            const mapped = mapCodexToolDetail(call.name, call.input, payload.output);
+            const outputFailed = mapped.failed || payload.is_error === true || payload.status === "failed";
+            if (outputFailed) {
+              const prevItem = items[call.position];
+              const prevTimestamp = prevItem ? timestamps[prevItem.id] : undefined;
+              if (prevItem) delete timestamps[prevItem.id];
+              const errorId = makeId("tool-result", callId);
+              const errorText =
+                mapped.errorText ??
+                (typeof payload.output === "string" ? bounded(payload.output) : undefined) ??
+                "Tool failed.";
+              items[call.position] = {
+                type: "tool_call",
+                id: errorId,
+                callId: errorId,
+                name: bounded(call.name, 256) ?? "tool",
+                detail: mapped.detail,
+                status: "failed",
+                error: errorText,
+              };
+              const effectiveTs = timestamp ?? prevTimestamp;
+              if (effectiveTs) timestamps[errorId] = effectiveTs;
+            }
+            break;
+          }
           const name = call?.name ?? "tool";
           const itemId = call ? items[call.position]!.id : makeId("tool-result", callId);
           const mapped = mapCodexToolDetail(name, call?.input, payload.output);
@@ -260,6 +306,13 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           if (!text) break;
           if (hasNearbyResponse(responseReasoningByTurn, turnIdx, text)) break;
           emit({ type: "reasoning", id: makeId("reasoning-event"), text });
+          break;
+        }
+        case "plan_update": {
+          const planItems = extractCodexPlanItems(payload);
+          if (!planItems) break;
+          if (hasNearbyResponse(responsePlanByTurn, turnIdx, codexPlanSignature(planItems))) break;
+          emit({ type: "todo", id: makeId("todo-event"), items: planItems });
           break;
         }
         case "turn_aborted": {
