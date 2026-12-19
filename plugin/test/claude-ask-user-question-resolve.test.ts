@@ -605,4 +605,217 @@ describe("Claude AskUserQuestion single-choice answering & safety invariants (PR
       warnSpy.mockRestore();
     }
   });
+
+  it("shows a repeated identical local question when a new unanswered toolUseId appears while blocked, and keeps hiding on same/unreadable/remote", async () => {
+    const singleScreen = readClaudeFixture("question-single-select");
+    const toolResultFor = (id: string, parentUuid: string) =>
+      JSON.stringify({
+        type: "user",
+        uuid: `u-res-${id}`,
+        parentUuid,
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] },
+      });
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({ id: "toolu_ask_1" }))], async ({ cwd, host, file }) => {
+      const rig = makeRig({ screen: () => singleScreen, status: () => "blocked", cwd, host });
+
+      const snap1 = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const card1 = snap1 !== "unsupported" ? snap1.pending[0]! : null;
+      expect(card1?.kind === "question" && card1.capabilities?.answerable).toBe(true);
+      expect(card1?.kind === "question" && card1.questions[0]!.id).toBe("toolu_ask_1");
+
+      const res1 = await rig.support.resolveApproval!(
+        rig.target, card1!.id, { type: "answer", answers: [{ id: "toolu_ask_1", selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx(),
+      );
+      expect(res1.type).toBe("resolved");
+      expect(rig.sentWrites.map((w) => w.keys)).toEqual([["enter"]]);
+
+      // 1. Same toolUseId still in transcript -> keep hiding, 0 extra keys.
+      const sameIdSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(sameIdSnap !== "unsupported" && sameIdSnap.pending).toEqual([]);
+
+      // 2. Transcript unavailable -> keep hiding, 0 extra keys.
+      await fsp.rm(file, { force: true });
+      clearClaudeQuestionTranscriptCache();
+      const unavailSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(unavailSnap !== "unsupported" && unavailSnap.pending).toEqual([]);
+
+      // 3. Transcript has no unanswered question (`none`) -> keep hiding.
+      await fsp.writeFile(file, `${[JSON.stringify(makeTranscriptEntry({ id: "toolu_ask_1" })), toolResultFor("toolu_ask_1", "u-toolu_ask_1")].join("\n")}\n`);
+      clearClaudeQuestionTranscriptCache();
+      const noneSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(noneSnap !== "unsupported" && noneSnap.pending).toEqual([]);
+
+      // 4. Transcript is `ambiguous` (two unanswered entries) -> keep hiding.
+      await fsp.writeFile(
+        file,
+        `${[
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_ask_1" })),
+          toolResultFor("toolu_ask_1", "u-toolu_ask_1"),
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_ask_2", parentUuid: "u-res-toolu_ask_1" })),
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_ask_3", parentUuid: "u-toolu_ask_2" })),
+        ].join("\n")}\n`,
+      );
+      clearClaudeQuestionTranscriptCache();
+      const ambigSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(ambigSnap !== "unsupported" && ambigSnap.pending).toEqual([]);
+
+      // 5. New unanswered toolUseId (`toolu_ask_2`) with identical content while still `blocked` -> MUST surface new card, 0 auto-sent keys.
+      await fsp.writeFile(
+        file,
+        `${[
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_ask_1" })),
+          toolResultFor("toolu_ask_1", "u-toolu_ask_1"),
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_ask_2", parentUuid: "u-res-toolu_ask_1" })),
+        ].join("\n")}\n`,
+      );
+      clearClaudeQuestionTranscriptCache();
+      const repeatSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(repeatSnap !== "unsupported" && repeatSnap.pending).toHaveLength(1);
+      const card2 = repeatSnap !== "unsupported" ? repeatSnap.pending[0]! : null;
+      expect(card2?.id).not.toBe(card1!.id);
+      expect(card2?.kind === "question" && card2.capabilities?.answerable).toBe(true);
+      expect(card2?.kind === "question" && card2.questions[0]!.id).toBe("toolu_ask_2");
+      expect(rig.sentWrites).toHaveLength(1); // Never auto-resends keys!
+
+      // Answering card2 resolves cleanly and suppresses `toolu_ask_2` until a newer toolUseId or non-blocked status.
+      const res2 = await rig.support.resolveApproval!(
+        rig.target, card2!.id, { type: "answer", answers: [{ id: "toolu_ask_2", selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx(),
+      );
+      expect(res2.type).toBe("resolved");
+      expect(rig.sentWrites.map((w) => w.keys)).toEqual([["enter"], ["enter"]]);
+      const sameId2Snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(sameId2Snap !== "unsupported" && sameId2Snap.pending).toEqual([]);
+    });
+
+    // Remote pane (no toolUseId): unchanged suppression while blocked; resurfaces only after status leaves blocked.
+    let remoteStatus: "blocked" | "working" = "blocked";
+    const remoteRig = makeRig({ screen: () => singleScreen, status: () => remoteStatus, terminalId: "hc:box/t1" });
+    const rSnap1 = await remoteRig.support.snapshotApprovals!(remoteRig.target, null, remoteRig.signal, remoteRig.ctx());
+    const rCard1 = rSnap1 !== "unsupported" ? rSnap1.pending[0]! : null;
+    expect(rCard1?.kind === "question" && rCard1.capabilities?.answerable).toBe(true);
+    expect(
+      (await remoteRig.support.resolveApproval!(
+        remoteRig.target, rCard1!.id, { type: "answer", answers: [{ id: "q1", selectedOptions: ["SQLite"] }] }, remoteRig.signal, remoteRig.ctx(),
+      )).type,
+    ).toBe("resolved");
+    const rStillHidden = await remoteRig.support.snapshotApprovals!(remoteRig.target, null, remoteRig.signal, remoteRig.ctx());
+    expect(rStillHidden !== "unsupported" && rStillHidden.pending).toEqual([]);
+    remoteStatus = "working";
+    await remoteRig.support.snapshotApprovals!(remoteRig.target, null, remoteRig.signal, remoteRig.ctx());
+    remoteStatus = "blocked";
+    const rAfterReset = await remoteRig.support.snapshotApprovals!(remoteRig.target, null, remoteRig.signal, remoteRig.ctx());
+    expect(rAfterReset !== "unsupported" && rAfterReset.pending).toHaveLength(1);
+    expect(remoteRig.readInstanceCalls).toEqual([]);
+  });
+
+  it("preserves an answerable card on transient transcript unavailable read when screen is unchanged, but degrades on genuine transcript/screen changes", async () => {
+    const singleScreen = readClaudeFixture("question-single-select");
+    const otherCursorScreen = readClaudeFixture("question-other-cursor");
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({ id: "toolu_a6" }))], async ({ cwd, host, file }) => {
+      let screen = singleScreen;
+      const rig = makeRig({ screen: () => screen, status: () => "blocked", cwd, host });
+
+      const openFreshCard = async () => {
+        screen = singleScreen;
+        await fsp.writeFile(file, `${JSON.stringify(makeTranscriptEntry({ id: "toolu_a6" }))}\n`);
+        clearClaudeQuestionTranscriptCache();
+        const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+        const card = snap !== "unsupported" ? snap.pending[0]! : null;
+        expect(card?.kind === "question" && card.capabilities?.answerable).toBe(true);
+        return card!;
+      };
+
+      // 1. Transient `unavailable` with identical screen -> preserves the exact same answerable card!
+      const card1 = await openFreshCard();
+      await fsp.rm(file, { force: true });
+      clearClaudeQuestionTranscriptCache();
+      const unavailSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(unavailSnap !== "unsupported" && unavailSnap.pending).toHaveLength(1);
+      const preserved = unavailSnap !== "unsupported" ? unavailSnap.pending[0]! : null;
+      expect(preserved?.id).toBe(card1.id);
+      expect(preserved?.kind === "question" && preserved.capabilities?.answerable).toBe(true);
+      expect(preserved?.supersedes).toBeUndefined();
+
+      // Pre-submission live transcript re-verification still refuses with 0 keys while unavailable, and succeeds once readable again.
+      const refused = await rig.support.resolveApproval!(
+        rig.target, card1.id, { type: "answer", answers: [{ id: "toolu_a6", selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx(),
+      );
+      expect(refused).toMatchObject({ type: "rejected", code: "unavailable" });
+      expect(rig.sentWrites).toEqual([]);
+
+      // 2. Genuine `none` (answered in terminal) -> MUST NOT preserve answerable card.
+      await fsp.writeFile(
+        file,
+        `${[
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_a6" })),
+          JSON.stringify({ type: "user", uuid: "u-res", parentUuid: "u-toolu_a6", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_a6", content: "ok" }] } }),
+        ].join("\n")}\n`,
+      );
+      clearClaudeQuestionTranscriptCache();
+      const noneSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const noneCard = noneSnap !== "unsupported" ? noneSnap.pending[0]! : null;
+      expect(noneCard?.id).not.toBe(card1.id);
+      expect(noneCard?.kind === "question" && noneCard.capabilities?.answerable).toBe(false);
+
+      // 3. Genuine `ambiguous` -> MUST NOT preserve answerable card.
+      const card2 = await openFreshCard();
+      await fsp.writeFile(
+        file,
+        `${[
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_a6" })),
+          JSON.stringify(makeTranscriptEntry({ id: "toolu_a6_dup", parentUuid: "u-toolu_a6" })),
+        ].join("\n")}\n`,
+      );
+      clearClaudeQuestionTranscriptCache();
+      const ambigSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const ambigCard = ambigSnap !== "unsupported" ? ambigSnap.pending[0]! : null;
+      expect(ambigCard?.id).not.toBe(card2.id);
+      expect(ambigCard?.kind === "question" && ambigCard.capabilities?.answerable).toBe(false);
+
+      // 4. Successful read whose content mismatches screen -> MUST NOT preserve answerable card.
+      const card3 = await openFreshCard();
+      await fsp.writeFile(file, `${JSON.stringify(makeTranscriptEntry({ id: "toolu_a6", question: "Completely different question?" }))}\n`);
+      clearClaudeQuestionTranscriptCache();
+      const mismatchSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const mismatchCard = mismatchSnap !== "unsupported" ? mismatchSnap.pending[0]! : null;
+      expect(mismatchCard?.id).not.toBe(card3.id);
+      expect(mismatchCard?.kind === "question" && mismatchCard.capabilities?.answerable).toBe(false);
+
+      // 5. Screen became truncated while transcript is `unavailable` -> MUST NOT preserve answerable card.
+      const card4 = await openFreshCard();
+      screen = singleScreen.replace("  ↑/↓ to navigate", "    ↓ 2 more\n  ↑/↓ to navigate");
+      await fsp.rm(file, { force: true });
+      clearClaudeQuestionTranscriptCache();
+      const truncSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const truncCard = truncSnap !== "unsupported" ? truncSnap.pending[0]! : null;
+      expect(truncCard?.id).not.toBe(card4.id);
+      expect(truncCard?.kind === "question" && truncCard.capabilities?.answerable).toBe(false);
+
+      // 6. Screen cursor moved onto synthetic option (navigable -> false) while transcript is `unavailable` -> MUST NOT preserve answerable card.
+      const card5 = await openFreshCard();
+      screen = otherCursorScreen;
+      await fsp.rm(file, { force: true });
+      clearClaudeQuestionTranscriptCache();
+      const synthSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const synthCard = synthSnap !== "unsupported" ? synthSnap.pending[0]! : null;
+      expect(synthCard?.id).not.toBe(card5.id);
+      expect(synthCard?.kind === "question" && synthCard.capabilities?.answerable).toBe(false);
+
+      // 7. After transient unavailable recovers, answering the preserved card still works end-to-end.
+      const card6 = await openFreshCard();
+      await fsp.rm(file, { force: true });
+      clearClaudeQuestionTranscriptCache();
+      const transientSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(transientSnap !== "unsupported" && transientSnap.pending[0]?.id).toBe(card6.id);
+      await fsp.writeFile(file, `${JSON.stringify(makeTranscriptEntry({ id: "toolu_a6" }))}\n`);
+      clearClaudeQuestionTranscriptCache();
+      const okRes = await rig.support.resolveApproval!(
+        rig.target, card6.id, { type: "answer", answers: [{ id: "toolu_a6", selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx(),
+      );
+      expect(okRes.type).toBe("resolved");
+      expect(rig.sentWrites.map((w) => w.keys)).toEqual([["enter"]]);
+    });
+  });
 });

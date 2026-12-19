@@ -21,7 +21,20 @@ import {
   type ClaudeQuestionResolveConfig,
   type SessionQuestionState,
 } from "./ask-user-question-resolve.js";
-import { matchScreenWithTranscriptQuestion, readPendingClaudeTranscriptQuestion } from "./ask-user-question-transcript.js";
+import {
+  matchScreenWithTranscriptQuestion,
+  readPendingClaudeTranscriptQuestion,
+  type TranscriptAskReadResult,
+} from "./ask-user-question-transcript.js";
+
+interface TrackedSessionQuestionState extends SessionQuestionState {
+  lastResolvedToolUseId: string | null;
+}
+
+function clearResolvedSuppression(state: TrackedSessionQuestionState): void {
+  state.lastResolvedKey = null;
+  state.lastResolvedToolUseId = null;
+}
 
 const MAX_TRACKED_SESSIONS = 64;
 const QUESTION_OVERVIEW_SUMMARY = "Question awaiting answer";
@@ -73,9 +86,9 @@ export function createClaudeTuiDecisionSupport(
     readProcessInstanceId: options.readProcessInstanceId,
     navSettleDelaysMs: options.navSettleDelaysMs,
   };
-  const sessions = new Map<string, SessionQuestionState>();
+  const sessions = new Map<string, TrackedSessionQuestionState>();
 
-  const stateFor = (target: ConfigTarget, ctx: ApprovalContext): SessionQuestionState => {
+  const stateFor = (target: ConfigTarget, ctx: ApprovalContext): TrackedSessionQuestionState => {
     const key = `${ctx.pane.terminalId}\0${target.instanceId}`;
     let state = sessions.get(key);
     if (!state) {
@@ -83,7 +96,16 @@ export function createClaudeTuiDecisionSupport(
         const oldest = sessions.keys().next().value;
         if (oldest !== undefined) sessions.delete(oldest);
       }
-      state = { nextId: 0, seq: 0, active: null, lastResolvedKey: null, hadApprovalActive: false, approvalCursor: null, outcomes: [] };
+      state = {
+        nextId: 0,
+        seq: 0,
+        active: null,
+        lastResolvedKey: null,
+        lastResolvedToolUseId: null,
+        hadApprovalActive: false,
+        approvalCursor: null,
+        outcomes: [],
+      };
       sessions.set(key, state);
     }
     return state;
@@ -96,7 +118,7 @@ export function createClaudeTuiDecisionSupport(
       const paneId = ctx.pane.paneId();
 
       if (ctx.status !== "blocked") {
-        state.lastResolvedKey = null;
+        clearResolvedSuppression(state);
       }
 
       if (ctx.status === "blocked" && paneId) {
@@ -108,11 +130,21 @@ export function createClaudeTuiDecisionSupport(
         }
         const parsed = screen !== null ? parseClaudeQuestionDialog(screen) : null;
         if (parsed) {
+          const isRemote = remoteHostOf(paneId) !== null;
+          let prefetchedTx: TranscriptAskReadResult | null = null;
           if (state.lastResolvedKey !== null && parsed.key === state.lastResolvedKey) {
-            const { outcomes, lost } = outcomesAfter(state, cursor);
-            return { pending: [], outcomes, cursor: state.seq, lost };
+            let isNewLocalQuestion = false;
+            if (!isRemote && state.lastResolvedToolUseId !== null) {
+              prefetchedTx = await readPendingClaudeTranscriptQuestion({ paneId, ref: target.ref, cwd: ctx.cwd, host: ctx.host, signal });
+              isNewLocalQuestion =
+                prefetchedTx.status === "found" && prefetchedTx.pending.toolUseId !== state.lastResolvedToolUseId;
+            }
+            if (!isNewLocalQuestion) {
+              const { outcomes, lost } = outcomesAfter(state, cursor);
+              return { pending: [], outcomes, cursor: state.seq, lost };
+            }
           }
-          state.lastResolvedKey = null;
+          clearResolvedSuppression(state);
 
           let approvalLost = false;
           if (state.hadApprovalActive && approvalSupport.snapshotApprovals) {
@@ -126,7 +158,6 @@ export function createClaudeTuiDecisionSupport(
           }
 
           const visibleReal = parsed.options.filter((opt) => !opt.synthetic && !isSyntheticQuestionOptionLabel(opt.label));
-          const isRemote = remoteHostOf(paneId) !== null;
           let item: PendingQuestionItem = {
             id: "q1",
             question: parsed.question,
@@ -140,7 +171,22 @@ export function createClaudeTuiDecisionSupport(
 
           if (!parsed.multiQuestion && !parsed.multiSelect && !parsed.isSubmitTab) {
             if (!isRemote) {
-              const tx = await readPendingClaudeTranscriptQuestion({ paneId, ref: target.ref, cwd: ctx.cwd, host: ctx.host, signal });
+              const tx =
+                prefetchedTx ??
+                (await readPendingClaudeTranscriptQuestion({ paneId, ref: target.ref, cwd: ctx.cwd, host: ctx.host, signal }));
+              if (
+                tx.status === "unavailable" &&
+                state.active !== null &&
+                state.active.answerable &&
+                state.active.key === parsed.key &&
+                state.active.optionsKey === parsed.optionsKey &&
+                state.active.truncated === parsed.truncated &&
+                parsed.navigable
+              ) {
+                // A failed read is `unknown`: preserve the active answerable card when the visible screen is unchanged.
+                const { outcomes, lost } = outcomesAfter(state, cursor);
+                return { pending: [state.active.card], outcomes, cursor: state.seq, lost: lost || approvalLost };
+              }
               if (tx.status === "found") {
                 const matched = matchScreenWithTranscriptQuestion(parsed, tx.pending);
                 if (matched.matched) {
@@ -243,7 +289,7 @@ export function createClaudeTuiDecisionSupport(
             const { outcomes, lost } = outcomesAfter(state, cursor);
             return { pending: [], outcomes, cursor: state.seq, lost };
           }
-          state.lastResolvedKey = null;
+          clearResolvedSuppression(state);
         }
       }
 
@@ -262,7 +308,14 @@ export function createClaudeTuiDecisionSupport(
         if (!ctx?.pane) {
           return { type: "rejected", code: "unavailable", message: "Terminal observation is unavailable." };
         }
-        return resolveClaudeQuestion(resolveConfig, stateFor(target, ctx), target, id, decision, ctx, signal);
+        const state = stateFor(target, ctx);
+        const activeKey = state.active?.id === id ? state.active.key : null;
+        const activeToolUseId = state.active?.id === id ? state.active.transcriptToolUseId : null;
+        const result = await resolveClaudeQuestion(resolveConfig, state, target, id, decision, ctx, signal);
+        if (result.type === "resolved" && activeKey !== null && state.lastResolvedKey === activeKey) {
+          state.lastResolvedToolUseId = activeToolUseId;
+        }
+        return result;
       }
       return approvalSupport.resolveApproval!(target, id, decision, signal, ctx);
     },
