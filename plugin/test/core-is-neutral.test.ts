@@ -29,6 +29,7 @@ const HARNESS_CORE_FILES = [
   "tui-approval-hook.ts",
   "tui-approval-nav.ts",
   "tui-approval-resolve.ts",
+  "tui-menu-nav.ts",
 ] as const;
 
 const config: ProviderSessionConfig = {

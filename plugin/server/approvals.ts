@@ -279,7 +279,7 @@ export class ApprovalController {
   }
   private isSuperseded(id: string): boolean {
     for (const card of this.cards.values()) {
-      if (card.native.kind === "tool" && card.native.supersedes === id) return true;
+      if (card.native.supersedes === id) return true;
     }
     return false;
   }

@@ -50,6 +50,11 @@ export interface ParsedClaudeQuestionDialog {
 const norm = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
 const hashFields = (payload: unknown): string => createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
 
+/** True when `label` is a synthetic free-text/chat row (`Type something else`, `Other`, `Chat about this`, etc.). */
+export function isSyntheticQuestionOptionLabel(label: string): boolean {
+  return SYNTHETIC_OPTION_RE.test(label.replace(/\s+/g, " ").trim());
+}
+
 function hasLiveComposerBelow(lines: readonly string[], startIdx: number): boolean {
   let rules = 0;
   let sawPrompt = false;
@@ -175,7 +180,21 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   const highlightedOpt = cursorCount === 1 && !cursorOnSubmitRow ? options.find((o) => o.highlighted) ?? null : null;
   const ambiguousCursor = cursorCount > 1;
   const cursorOnSynthetic = Boolean(highlightedOpt?.synthetic || cursorOnSubmitRow);
-  const navigable = options.every((o, idx) => o.index === idx + 1) && cursorCount === 1 && !ambiguousCursor && !truncated && !multiQuestion && !multiSelect && !isSubmitTab && !cursorOnSynthetic && options.filter((o) => !o.synthetic).length >= 2;
+  const realOptions = options.filter((o) => !o.synthetic);
+  const realContiguousPrefix = realOptions.every((o, idx) => o.index === idx + 1);
+  const uniqueRealLabels = new Set(realOptions.map((o) => norm(o.label))).size === realOptions.length;
+  const navigable =
+    options.every((o, idx) => o.index === idx + 1) &&
+    realContiguousPrefix &&
+    uniqueRealLabels &&
+    cursorCount === 1 &&
+    !ambiguousCursor &&
+    !truncated &&
+    !multiQuestion &&
+    !multiSelect &&
+    !isSubmitTab &&
+    !cursorOnSynthetic &&
+    realOptions.length >= 2;
   const optionsKey = hashFields(options.map((o) => [o.index, norm(o.label), o.synthetic, o.checked !== undefined]));
   const key = hashFields(["ask-user-question", norm(header), norm(question), multiQuestion, multiSelect, isSubmitTab, optionsKey]);
 

@@ -1,0 +1,577 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { ApprovalController } from "../server/approvals.js";
+import { summarizePendingDecision } from "../server/approvals-summary.js";
+import { parseClaudeQuestionDialog } from "../server/harness/claude/ask-user-question-parse.js";
+import { createClaudeTuiDecisionSupport } from "../server/harness/claude/ask-user-question-support.js";
+import { clearClaudeQuestionTranscriptCache } from "../server/harness/claude/ask-user-question-transcript.js";
+import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
+import type { ApprovalContext, ConfigTarget } from "../server/harness/types.js";
+import { mockBackendRequest } from "./fake-backend.js";
+import { loadRecordedTuiSequence } from "./support/tui-replay.js";
+
+const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
+const readClaudeFixture = (name: string): string => fs.readFileSync(path.join(FIXTURES_DIR, "claude", `${name}.screen.txt`), "utf8");
+
+function makeTranscriptEntry(opts: {
+  id?: string;
+  parentUuid?: string | null;
+  question?: string;
+  header?: string;
+  options?: Array<{ label: string; description?: string }>;
+  multiSelect?: boolean;
+}) {
+  return {
+    type: "assistant",
+    uuid: `u-${opts.id ?? "ask-1"}`,
+    parentUuid: opts.parentUuid ?? null,
+    message: {
+      role: "assistant",
+      stop_reason: "tool_use",
+      content: [
+        {
+          type: "tool_use",
+          id: opts.id ?? "toolu_ask_1",
+          name: "AskUserQuestion",
+          input: {
+            questions: [
+              {
+                question: opts.question ?? "Which database should we use for local storage?",
+                header: opts.header ?? "Database",
+                options: opts.options ?? [
+                  { label: "SQLite", description: "Lightweight embedded database stored in a single file" },
+                  { label: "PostgreSQL", description: "Full-featured relational database server" },
+                  { label: "DuckDB", description: "In-process analytical SQL database" },
+                ],
+                multiSelect: opts.multiSelect ?? false,
+              },
+            ],
+          },
+        },
+      ],
+    },
+  };
+}
+
+async function withLocalTranscript(lines: string[], fn: (env: { cwd: string; host: { home: string; env: Record<string, string> }; file: string }) => Promise<void>) {
+  clearClaudeQuestionTranscriptCache();
+  const tmp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "pmx-qres-")));
+  try {
+    const cwd = path.join(tmp, "repo");
+    const claudeDir = path.join(tmp, ".claude");
+    const projDir = path.join(claudeDir, "projects", encodeClaudeCwd(cwd));
+    await fsp.mkdir(projDir, { recursive: true });
+    const file = path.join(projDir, "sess-12345.jsonl");
+    await fsp.writeFile(file, `${lines.join("\n")}\n`);
+    await fn({ cwd, host: { home: tmp, env: { CLAUDE_CONFIG_DIR: claudeDir } }, file });
+  } finally {
+    clearClaudeQuestionTranscriptCache();
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
+interface MockRigOptions {
+  screen: () => string;
+  status?: () => "blocked" | "idle" | "working";
+  pid?: () => number;
+  instanceId?: () => string;
+  terminalId?: string;
+  cwd?: string;
+  host?: { home: string; env: Record<string, string | undefined> };
+  onReadScreen?: () => string;
+  onGuardedSend?: (keys: readonly string[], params: Record<string, unknown>) => unknown;
+}
+
+function makeRig(opts: MockRigOptions) {
+  const sentWrites: Array<{ keys: readonly string[]; params: Record<string, unknown> }> = [];
+  const readInstanceCalls: number[] = [];
+  const terminalId = opts.terminalId ?? "tmux:%1";
+  const ac = new AbortController();
+  const status = () => (opts.status ? opts.status() : "blocked");
+  const pid = () => (opts.pid ? opts.pid() : 4242);
+  const readProcessInstanceId = async (p: number) => {
+    readInstanceCalls.push(p);
+    return opts.instanceId ? opts.instanceId() : `${p}@1`;
+  };
+  const support = createClaudeTuiDecisionSupport({
+    sleep: async () => {},
+    navSettleDelaysMs: [1, 1],
+    readProcessInstanceId,
+  });
+  const request = mockBackendRequest(async (method, rawParams) => {
+    const params = (rawParams ?? {}) as Record<string, unknown>;
+    if (method === "pane.read") {
+      const text = opts.onReadScreen ? opts.onReadScreen() : opts.screen();
+      return { type: "pane_read", read: { pane_id: terminalId, text } };
+    }
+    if (method === "agent.get") {
+      return {
+        agent: {
+          terminal_id: terminalId, name: "claude", agent: "claude", title: "Claude",
+          terminal_title: null, terminal_title_stripped: null, display_agent: "claude",
+          agent_status: status(), screen_detection_skipped: false, state_labels: {}, tokens: {},
+          agent_session: { source: "tmux:claude", agent: "claude", kind: "id", value: "sess-12345" },
+          workspace_id: "w1", tab_id: "t1", pane_id: terminalId, focused: true, launch_pending: false,
+          interactive_ready: true, state_change_seq: 1, completion_seq: 0, cwd: opts.cwd ?? "/work",
+          foreground_cwd: opts.cwd ?? "/work", revision: 1,
+        },
+      };
+    }
+    if (method === "pane.process_info") {
+      const livePid = pid();
+      return {
+        type: "pane_process_info",
+        process_info: {
+          pane_id: terminalId, foreground_process_group_id: livePid, tty: "/dev/pts/1",
+          foreground_processes: [{ pid: livePid, name: "claude" }],
+        },
+      };
+    }
+    if (method === "pane.process_identity") {
+      return {
+        type: "pane_process_identity",
+        supported: true,
+        remote: true,
+        host: "box",
+        pid: pid(),
+        instanceId: opts.instanceId ? opts.instanceId() : `remote:box:${pid()}@1`,
+        tty: null,
+      };
+    }
+    if (method === "pane.guarded_send_keys") {
+      const keys = params.keys as string[];
+      sentWrites.push({ keys, params });
+      if (opts.onGuardedSend) return opts.onGuardedSend(keys, params);
+      return { type: "ok", mode: "best-effort" };
+    }
+    return {};
+  });
+  const isRemote = terminalId.startsWith("hc:box/");
+  const target: ConfigTarget = {
+    pid: 4242,
+    ref: { kind: "id", value: "sess-12345" },
+    instanceId: isRemote ? "remote:box:4242@1" : "4242@1",
+  };
+  const ctx = (): ApprovalContext => ({
+    pane: { terminalId, paneId: () => terminalId, request, signal: ac.signal },
+    status: status(),
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts.host ? { host: opts.host } : {}),
+    readProcessInstanceId,
+    capabilities: {
+      terminalAttach: true, ansiScreenRead: false, guardedWrite: "best-effort", closePane: true,
+      processIdentity: { local: true, remote: isRemote },
+    },
+  });
+  return { support, target, ctx, signal: ac.signal, sentWrites, readInstanceCalls, request, readProcessInstanceId };
+}
+
+describe("Claude AskUserQuestion single-choice answering & safety invariants (PR 2)", () => {
+  it("answers option 2 via single-step guarded Down + verify + Enter (never digit/combined keys) and suppresses ghost re-emission", async () => {
+    const seq = loadRecordedTuiSequence("claude", "question-single-nav-answer");
+    let frameIdx = 0;
+    const status: "blocked" | "idle" | "working" = "blocked";
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({}))], async ({ cwd, host }) => {
+      const rig = makeRig({
+        screen: () => seq.steps[frameIdx]!.screen,
+        status: () => status,
+        cwd,
+        host,
+        onGuardedSend: (keys) => {
+          if (keys.length === 1 && keys[0] === "down") frameIdx = 1; // cursor moves to 2. PostgreSQL
+          return { type: "ok", mode: "best-effort" };
+        },
+      });
+
+      const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
+      const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(pending?.kind).toBe("question");
+      if (pending?.kind === "question") {
+        expect(pending.capabilities).toEqual({
+          answerable: true, allowOther: false, allowEmpty: false, dismissLabel: null, dismissBehavior: "none",
+        });
+        expect(pending.questions[0]!.options.map((o) => o.label)).toEqual(["SQLite", "PostgreSQL", "DuckDB"]);
+
+        const res = await rig.support.resolveApproval!(
+          rig.target, pending.id, { type: "answer", answers: [{ id: pending.questions[0]!.id, selectedOptions: ["PostgreSQL"] }] }, rig.signal, rig.ctx(),
+        );
+        expect(res.type).toBe("resolved");
+        if (res.type === "resolved") {
+          expect(res.outcome).toMatchObject({ kind: "question", outcome: "answered", source: "paseo", transport: "screen" });
+          expect(res.outcome.answer).toBeUndefined(); // Privacy: no option label stored on DecisionRecord.
+        }
+        // Single-step arrow then separate Enter — NEVER digit shortcut or combined keys!
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["down"], ["enter"]]);
+        for (const w of rig.sentWrites) {
+          expect(w.params.screen_hash_mode).toBe("approval_dialog");
+          expect(w.params.expected_pid).toBe(4242);
+        }
+
+        // Anti-ghost: same screen still visible while blocked must NOT re-emit a ghost card.
+        const ghostSnap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+        expect(ghostSnap !== "unsupported" && ghostSnap.pending).toEqual([]);
+
+        // Dialog closes while status is still settling from blocked -> must NOT emit a blind approval card.
+        frameIdx = 4; // idle screen after Enter
+        for (let i = 0; i < 4; i++) {
+          const settling = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+          expect(settling !== "unsupported" && settling.pending).toEqual([]);
+        }
+
+        // Real tool approval arriving immediately after question DOES surface cleanly.
+        const bashApproval = readClaudeFixture("approval-bash");
+        const rigApproval = makeRig({ screen: () => bashApproval, status: () => "blocked", cwd, host });
+        const realApproval = await rigApproval.support.snapshotApprovals!(rigApproval.target, null, rigApproval.signal, rigApproval.ctx());
+        expect(realApproval !== "unsupported" && realApproval.pending[0]?.kind).toBe("tool");
+      }
+    });
+  });
+
+  it("answers wrapped option labels using full untruncated transcript binding and handles remote panes without local process lookup", async () => {
+    const wrappedScreen = readClaudeFixture("question-wrapped");
+    const fullOpt1 = "Expand-and-contract dual-write rollout across two coordinated releases with automated row-level backfill verification and checksum validation";
+    const fullOpt2 = "Shadow table rebuild with online trigger replication and atomic metadata rename during low traffic";
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({
+      id: "toolu_wrap_1",
+      header: "Migration",
+      question: "Which schema migration strategy should we apply across the primary database and read replicas while keeping zero-downtime backwards compatibility with running workers?",
+      options: [{ label: fullOpt1, description: "Add nullable columns" }, { label: fullOpt2, description: "Create destination table" }],
+    }))], async ({ cwd, host }) => {
+      const rig = makeRig({ screen: () => wrappedScreen, cwd, host });
+      const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(card?.kind === "question" && card.capabilities?.answerable).toBe(true);
+      if (card?.kind === "question") {
+        // Cursor is already on option 1 -> sends only ["enter"] (0 arrow keys).
+        const res = await rig.support.resolveApproval!(
+          rig.target, card.id, { type: "answer", answers: [{ id: card.questions[0]!.id, selectedOptions: [fullOpt1] }] }, rig.signal, rig.ctx(),
+        );
+        expect(res.type).toBe("resolved");
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["enter"]]);
+      }
+    });
+
+    // Remote pane: skips local transcript read and NEVER invokes local processInstanceId.
+    const singleScreen = readClaudeFixture("question-single-select");
+    const remoteRig = makeRig({ screen: () => singleScreen, terminalId: "hc:box/t1" });
+    const remoteSnap = await remoteRig.support.snapshotApprovals!(remoteRig.target, null, remoteRig.signal, remoteRig.ctx());
+    const remoteCard = remoteSnap !== "unsupported" ? remoteSnap.pending[0]! : null;
+    expect(remoteCard?.kind === "question" && remoteCard.capabilities?.answerable).toBe(true);
+    if (remoteCard?.kind === "question") {
+      const res = await remoteRig.support.resolveApproval!(
+        remoteRig.target, remoteCard.id, { type: "answer", answers: [{ id: remoteCard.questions[0]!.id, selectedOptions: ["SQLite"] }] }, remoteRig.signal, remoteRig.ctx(),
+      );
+      expect(res.type).toBe("resolved");
+      expect(remoteRig.readInstanceCalls).toEqual([]);
+      expect(remoteRig.sentWrites.map((w) => w.keys)).toEqual([["enter"]]);
+    }
+  });
+
+  it("fails closed (answerable: false, 0 keys) for multi-question, multi-select, overflow, cursor-on-synthetic, 0/>1/mismatched transcript, duplicate or truncated labels", async () => {
+    const singleScreen = readClaudeFixture("question-single-select");
+
+    // 1. Multi-question, multi-select, overflow, cursor-on-synthetic -> read-only even with transcript present.
+    for (const fixture of ["question-multi-question", "question-multi-select", "question-overflow", "question-other-cursor"]) {
+      const rig = makeRig({ screen: () => readClaudeFixture(fixture) });
+      const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(card?.kind === "question" && card.capabilities?.answerable, fixture).toBe(false);
+      const res = await rig.support.resolveApproval!(
+        rig.target, card!.id, { type: "answer", answers: [{ id: "q1", selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx(),
+      );
+      expect(res.type).toBe("rejected");
+      expect(rig.sentWrites).toEqual([]);
+    }
+
+    // 2. Local pane with 0 unanswered, >1 unanswered (ambiguous), or mismatched transcript -> answerable: false.
+    await withLocalTranscript([], async ({ cwd, host }) => {
+      const rig = makeRig({ screen: () => singleScreen, cwd, host });
+      const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(card?.kind === "question" && card.capabilities?.answerable).toBe(false);
+    });
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({ id: "t1" })), JSON.stringify(makeTranscriptEntry({ id: "t2", parentUuid: "u-t1" }))], async ({ cwd, host }) => {
+      const rig = makeRig({ screen: () => singleScreen, cwd, host });
+      const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(card?.kind === "question" && card.capabilities?.answerable).toBe(false);
+    });
+
+    // 3. Duplicate normalized labels or truncated option label or synthetic before real -> navigable: false / answerable: false.
+    const dupScreen = singleScreen.replace("PostgreSQL", "sqlite");
+    expect(parseClaudeQuestionDialog(dupScreen)?.navigable).toBe(false);
+
+    const syntheticMiddleScreen = singleScreen.replace("2. PostgreSQL", "2. Other");
+    expect(parseClaudeQuestionDialog(syntheticMiddleScreen)?.navigable).toBe(false);
+
+    const truncatedOptScreen = singleScreen.replace("PostgreSQL", "PostgreSQL...");
+    const remoteTruncRig = makeRig({ screen: () => truncatedOptScreen, terminalId: "hc:box/t2" });
+    const truncSnap = await remoteTruncRig.support.snapshotApprovals!(remoteTruncRig.target, null, remoteTruncRig.signal, remoteTruncRig.ctx());
+    const truncCard = truncSnap !== "unsupported" ? truncSnap.pending[0]! : null;
+    expect(truncCard?.kind === "question" && truncCard.capabilities?.answerable).toBe(false);
+  });
+
+  it("refuses with ZERO keys on every pre-write validation failure (missing/multi/synthetic/unknown option, non-blocked, PID/instance mismatch, screen/transcript drift)", async () => {
+    const seq = loadRecordedTuiSequence("claude", "question-single-nav-answer");
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({}))], async ({ cwd, host, file }) => {
+      let screen = seq.steps[0]!.screen;
+      let status: "blocked" | "idle" = "blocked";
+      let livePid = 4242;
+      let liveInstance = "4242@1";
+      const rig = makeRig({ screen: () => screen, status: () => status, pid: () => livePid, instanceId: () => liveInstance, cwd, host });
+
+      const openCard = async () => {
+        screen = seq.steps[0]!.screen;
+        status = "blocked";
+        livePid = 4242;
+        liveInstance = "4242@1";
+        await fsp.writeFile(file, `${JSON.stringify(makeTranscriptEntry({}))}\n`);
+        clearClaudeQuestionTranscriptCache();
+        const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+        return (snap !== "unsupported" ? snap.pending[0]! : null)!;
+      };
+
+      // Invalid/synthetic/missing/multiple/custom answers -> 0 keys, NEVER falls back to option 1.
+      const card1 = await openCard();
+      const qid = card1.kind === "question" ? card1.questions[0]!.id : "";
+      for (const badDecision of [
+        { type: "deny" as const },
+        { type: "chat" as const },
+        { type: "answer" as const, answers: [] },
+        { type: "answer" as const, answers: [{ id: "wrong-id", selectedOptions: ["SQLite"] }] },
+        { type: "answer" as const, answers: [{ id: qid, selectedOptions: [] }] },
+        { type: "answer" as const, answers: [{ id: qid, selectedOptions: ["SQLite", "PostgreSQL"] }] },
+        { type: "answer" as const, answers: [{ id: qid, selectedOptions: ["SQLite"], customInput: "custom" }] },
+        { type: "answer" as const, answers: [{ id: qid, selectedOptions: ["NonExistent"] }] },
+        { type: "answer" as const, answers: [{ id: qid, selectedOptions: ["Type something else"] }] },
+        { type: "answer" as const, answers: [{ id: qid, selectedOptions: ["Other"] }] },
+        { type: "answer" as const, answers: [{ id: qid, selectedOptions: ["Chat about this"] }] },
+      ]) {
+        const res = await rig.support.resolveApproval!(rig.target, card1.id, badDecision, rig.signal, rig.ctx());
+        expect(res.type).toBe("rejected");
+        expect(rig.sentWrites).toEqual([]);
+      }
+
+      // Live status left blocked -> already_resolved, 0 keys.
+      const card2 = await openCard();
+      status = "idle";
+      expect(await rig.support.resolveApproval!(rig.target, card2.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "already_resolved" });
+      expect(rig.sentWrites).toEqual([]);
+
+      // Live PID changed -> identity_mismatch, 0 keys.
+      const card3 = await openCard();
+      livePid = 9999;
+      expect(await rig.support.resolveApproval!(rig.target, card3.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "identity_mismatch" });
+      expect(rig.sentWrites).toEqual([]);
+
+      // Live processInstanceId changed (PID reused) -> identity_mismatch, 0 keys.
+      const card4 = await openCard();
+      liveInstance = "4242@9999";
+      expect(await rig.support.resolveApproval!(rig.target, card4.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "identity_mismatch" });
+      expect(rig.sentWrites).toEqual([]);
+
+      // Screen changed to cursor on synthetic before write -> unsafe_selection, 0 keys.
+      const card5 = await openCard();
+      screen = readClaudeFixture("question-other-cursor");
+      expect(await rig.support.resolveApproval!(rig.target, card5.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(rig.sentWrites).toEqual([]);
+
+      // Screen became truncated before write (same key + options, overflow marker appeared) -> truncated_dialog, 0 keys.
+      const card6 = await openCard();
+      screen = seq.steps[0]!.screen.replace("  ↑/↓ to navigate", "    ↓ 2 more\n  ↑/↓ to navigate");
+      expect(await rig.support.resolveApproval!(rig.target, card6.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "truncated_dialog" });
+      expect(rig.sentWrites).toEqual([]);
+
+      // Transcript already answered in terminal before screen redrew -> already_resolved, 0 keys.
+      const card7 = await openCard();
+      await fsp.writeFile(file, [
+        JSON.stringify(makeTranscriptEntry({})),
+        JSON.stringify({ type: "user", uuid: "u-res", parentUuid: "u-ask-1", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_ask_1", content: "ok" }] } }),
+      ].join("\n") + "\n");
+      clearClaudeQuestionTranscriptCache();
+      expect(await rig.support.resolveApproval!(rig.target, card7.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "already_resolved" });
+      expect(rig.sentWrites).toEqual([]);
+    });
+  });
+
+  it("latches uncertain with ZERO further keys and NO retry on any failure after the first arrow key", async () => {
+    const seq = loadRecordedTuiSequence("claude", "question-single-nav-answer");
+
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({}))], async ({ cwd, host }) => {
+      // Scenario A: cursor moves to wrong option (jumps to 3 instead of 2) after Down -> uncertain, 0 further keys.
+      {
+        let screen = seq.steps[0]!.screen;
+        const rig = makeRig({
+          screen: () => screen,
+          cwd,
+          host,
+          onGuardedSend: (keys) => {
+            if (keys[0] === "down") screen = loadRecordedTuiSequence("claude", "question-single-other-esc").steps[2]!.screen; // jumped to option 3!
+            return { type: "ok", mode: "best-effort" };
+          },
+        });
+        const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+        const card = (snap !== "unsupported" ? snap.pending[0]! : null)!;
+        const res = await rig.support.resolveApproval!(rig.target, card.id, { type: "answer", answers: [{ id: "toolu_ask_1", selectedOptions: ["PostgreSQL"] }] }, rig.signal, rig.ctx());
+        expect(res.type).toBe("uncertain");
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["down"]]); // ZERO Enter, ZERO retry!
+      }
+
+      // Scenario B: readScreen throws after first arrow key -> uncertain, 0 further keys.
+      {
+        let reads = 0;
+        const rig = makeRig({
+          screen: () => seq.steps[0]!.screen,
+          cwd,
+          host,
+          onReadScreen: () => {
+            reads++;
+            if (reads >= 3) throw new Error("pane read timeout");
+            return seq.steps[0]!.screen;
+          },
+        });
+        const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+        const card = (snap !== "unsupported" ? snap.pending[0]! : null)!;
+        const res = await rig.support.resolveApproval!(rig.target, card.id, { type: "answer", answers: [{ id: "toolu_ask_1", selectedOptions: ["PostgreSQL"] }] }, rig.signal, rig.ctx());
+        expect(res.type).toBe("uncertain");
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["down"]]);
+      }
+
+      // Scenario C: Enter write rejected by guarded_send_keys (screen_changed) after arrow -> uncertain (NEVER rejected!), 0 further keys.
+      {
+        let screen = seq.steps[0]!.screen;
+        const rig = makeRig({
+          screen: () => screen,
+          cwd,
+          host,
+          onGuardedSend: (keys) => {
+            if (keys[0] === "down") { screen = seq.steps[1]!.screen; return { type: "ok", mode: "best-effort" }; }
+            return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "changed" };
+          },
+        });
+        const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+        const card = (snap !== "unsupported" ? snap.pending[0]! : null)!;
+        const res = await rig.support.resolveApproval!(rig.target, card.id, { type: "answer", answers: [{ id: "toolu_ask_1", selectedOptions: ["PostgreSQL"] }] }, rig.signal, rig.ctx());
+        expect(res.type).toBe("uncertain");
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["down"], ["enter"]]);
+      }
+
+      // Scenario D: PID changes after Down before Enter -> uncertain, 0 further keys (Enter NEVER sent!).
+      {
+        let screen = seq.steps[0]!.screen;
+        let livePid = 4242;
+        const rig = makeRig({
+          screen: () => screen,
+          pid: () => livePid,
+          cwd,
+          host,
+          onGuardedSend: (keys) => {
+            if (keys[0] === "down") { screen = seq.steps[1]!.screen; livePid = 7777; }
+            return { type: "ok", mode: "best-effort" };
+          },
+        });
+        const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+        const card = (snap !== "unsupported" ? snap.pending[0]! : null)!;
+        const res = await rig.support.resolveApproval!(rig.target, card.id, { type: "answer", answers: [{ id: "toolu_ask_1", selectedOptions: ["PostgreSQL"] }] }, rig.signal, rig.ctx());
+        expect(res.type).toBe("uncertain");
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["down"]]);
+      }
+    });
+  });
+
+  it("isolates canary question/header/option text from error messages, logs, overview, and DecisionRowData across full ApprovalController flow", async () => {
+    const canaryQ = "CANARY_SECRET_QUESTION_999?";
+    const canaryHeader = "CANARY_HDR_888";
+    const canaryOpt1 = "CANARY_ALPHA_111";
+    const canaryOpt2 = "CANARY_BETA_222";
+    const screen1 = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      `  Ask · ${canaryHeader}`,
+      "",
+      `  ${canaryQ}`,
+      `  ❯ 1. ${canaryOpt1}`,
+      "       First choice",
+      `    2. ${canaryOpt2}`,
+      "       Second choice",
+      "    3. Type something else",
+      "",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n");
+    const screen2 = screen1.replace(`  ❯ 1. ${canaryOpt1}`, `    1. ${canaryOpt1}`).replace(`    2. ${canaryOpt2}`, `  ❯ 2. ${canaryOpt2}`);
+
+    const capturedLogs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...a) => { capturedLogs.push(a.join(" ")); });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation((...a) => { capturedLogs.push(a.join(" ")); });
+    try {
+      await withLocalTranscript([JSON.stringify(makeTranscriptEntry({
+        id: "toolu_canary", header: canaryHeader, question: canaryQ,
+        options: [{ label: canaryOpt1, description: "First choice" }, { label: canaryOpt2, description: "Second choice" }],
+      }))], async ({ cwd, host }) => {
+        let curScreen = screen1;
+        const rig = makeRig({
+          screen: () => curScreen,
+          cwd,
+          host,
+          onGuardedSend: (keys) => {
+            if (keys[0] === "down") curScreen = screen2;
+            return { type: "ok", mode: "best-effort" };
+          },
+        });
+        const events: ProviderEvent[] = [];
+        const ac = new AbortController();
+        const binding = {
+          harness: "claude", terminalId: "tmux:%1", cwd,
+          occupant: { pid: 4242, instanceId: "4242@1" },
+          sessionRef: { kind: "id" as const, value: "sess-12345" },
+          decisions: [] as Array<{ id: string; data: unknown }>,
+        };
+        const session = {
+          sessionId: "paseo-sess-canary", signal: ac.signal, lazySessionRef: false,
+          adapter: { id: "claude", label: "Claude Code", ...rig.support },
+          state: { binding, status: "blocked", connected: true, outcome: "active" },
+          observation: { terminalId: "tmux:%1", paneId: () => "tmux:%1", request: rig.request, signal: ac.signal },
+          deps: {
+            host, readProcessInstanceId: rig.readProcessInstanceId,
+            capabilities: () => ({ terminalAttach: true, ansiScreenRead: false, guardedWrite: "best-effort" as const, closePane: true, processIdentity: { local: true, remote: false } }),
+            approvalSleep: async () => {},
+          },
+          emit: (ev: ProviderEvent) => { events.push(ev); },
+          persist: () => {}, generation: 1, current: () => true, isAborted: false, live: { reconcile: async () => {} },
+        };
+        const controller = new ApprovalController(session as never);
+        await controller.initialPoll();
+        const pending = controller.currentPendingDecision()!;
+        expect(pending.kind).toBe("question");
+        expect(JSON.stringify(summarizePendingDecision(pending))).not.toContain("CANARY_");
+
+        // Invalid click (wrong key) error notice MUST NOT echo canary header!
+        await controller.respond(pending.id, { behavior: "allow", updatedInput: { answers: { WRONG: canaryOpt1 } } });
+        const notices = events.filter((e) => e.type === "session.notice");
+        expect(JSON.stringify(notices)).not.toContain("CANARY_");
+
+        // Valid answer option 2 -> succeeds, navigates Down + Enter, persists redacted DecisionRowData!
+        await controller.respond(pending.id, { behavior: "allow", updatedInput: { answers: { [canaryHeader]: canaryOpt2 } } });
+        expect(rig.sentWrites.map((w) => w.keys)).toEqual([["down"], ["enter"]]);
+        expect(binding.decisions).toHaveLength(1);
+        expect(binding.decisions[0]!.data).toMatchObject({ kind: "question", outcome: "answered", source: "paseo", transport: "screen", title: "Question" });
+        expect(JSON.stringify(binding.decisions)).not.toContain("CANARY_");
+        expect(JSON.stringify(events.filter((e) => e.type === "timeline.item"))).not.toContain("CANARY_");
+        expect(capturedLogs.join("\n")).not.toContain("CANARY_");
+        controller.close();
+      });
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+});

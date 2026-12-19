@@ -75,27 +75,29 @@ export function parseQuestionPermissionDecision(
   if (response.behavior !== "allow") return { invalid: "Unsupported permission response behavior." };
   if (native.questions.length === 0) return { invalid: "This question card has no questions." };
   if (!isPlainObject(response.updatedInput?.answers)) return { invalid: "Missing or invalid question answers payload." };
+  const redact = native.redactDecisionRow === true;
   const given = response.updatedInput.answers;
   const headerSet = new Set(headers);
   for (const key of Object.keys(given)) {
-    if (!headerSet.has(key)) return { invalid: `Unexpected answer key "${key}".` };
+    if (!headerSet.has(key)) return { invalid: redact ? "Unexpected answer key." : `Unexpected answer key "${key}".` };
   }
   const answers: QuestionAnswer[] = [];
   for (let i = 0; i < native.questions.length; i++) {
     const item = native.questions[i]!;
     const header = headers[i] ?? "Question";
+    const refLabel = redact ? `#${i + 1}` : `"${header}"`;
     const allowEmpty = caps.allowEmpty ?? item.multi;
     if (!Object.hasOwn(given, header) || given[header] === undefined) {
-      if (!allowEmpty) return { invalid: `No answer was given for "${header}".` };
+      if (!allowEmpty) return { invalid: `No answer was given for ${refLabel}.` };
       answers.push({ id: item.id, selectedOptions: [] });
       continue;
     }
     const value = given[header];
-    if (typeof value !== "string") return { invalid: `Invalid answer value for "${header}".` };
+    if (typeof value !== "string") return { invalid: `Invalid answer value for ${refLabel}.` };
     const parsed = parseAnswerFn(value, item.options.map((o) => o.label), item.multi);
     if (parsed.custom && !caps.allowOther) return { invalid: "Custom free-text answers are not supported for this question card." };
-    if (!allowEmpty && !parsed.selected.length && !parsed.custom) return { invalid: `No answer was given for "${header}".` };
-    if (!item.multi && !parsed.custom && parsed.selected.length > 1) return { invalid: `Only one option may be selected for "${header}".` };
+    if (!allowEmpty && !parsed.selected.length && !parsed.custom) return { invalid: `No answer was given for ${refLabel}.` };
+    if (!item.multi && !parsed.custom && parsed.selected.length > 1) return { invalid: `Only one option may be selected for ${refLabel}.` };
     answers.push({ id: item.id, selectedOptions: parsed.selected, ...(parsed.custom ? { customInput: parsed.custom } : {}) });
   }
   return { type: "answer", answers };
