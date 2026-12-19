@@ -12,6 +12,8 @@ import {
 } from "./transcript.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
+type TodoItem = Extract<ProviderTimelineItem, { type: "todo" }>;
+type TodoEntry = TodoItem["items"][number];
 type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
 
 const TEXT_LIMIT = 32_768;
@@ -19,6 +21,77 @@ const OUTPUT_LIMIT = 8_192;
 const ERROR_LIMIT = 2_000;
 const PATH_LIMIT = 2_048;
 const TOOL_SUMMARY_LIMIT = 160;
+const TODO_TEXT_LIMIT = 512;
+const AGY_TODO_TOOL_NAME = "update_steps";
+
+function parseAgyTodoSteps(rawSteps: unknown): TodoEntry[] | null {
+  let rawList: readonly unknown[];
+  if (Array.isArray(rawSteps)) {
+    rawList = rawSteps;
+  } else if (typeof rawSteps === "string") {
+    const trimmed = rawSteps.trim();
+    if (!trimmed) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed)) return null;
+    rawList = parsed;
+  } else {
+    return null;
+  }
+
+  const items: TodoEntry[] = [];
+  for (let index = 0; index < rawList.length; index++) {
+    const step = asRecord(rawList[index]);
+    if (!step) continue;
+    const rawTitle = asNonEmptyString(step.title)?.replace(/\s+/g, " ").trim();
+    if (!rawTitle) continue;
+
+    const rawStatus = typeof step.status === "string" ? step.status.trim().toLowerCase() : "";
+    let status: "pending" | "in_progress" | "completed";
+    let completed: boolean;
+    let suffix = "";
+    switch (rawStatus) {
+      case "done":
+      case "completed":
+        status = "completed";
+        completed = true;
+        break;
+      case "in_progress":
+        status = "in_progress";
+        completed = false;
+        break;
+      case "skipped":
+        status = "completed";
+        completed = true;
+        suffix = /\(skipped\)$/i.test(rawTitle) ? "" : " (skipped)";
+        break;
+      case "failed":
+        status = "pending";
+        completed = false;
+        suffix = /\(failed\)$/i.test(rawTitle) ? "" : " (failed)";
+        break;
+      default:
+        status = "pending";
+        completed = false;
+        break;
+    }
+
+    const maxTitleLen = TODO_TEXT_LIMIT - suffix.length;
+    const title = rawTitle.length > maxTitleLen ? `${rawTitle.slice(0, maxTitleLen - 1)}…` : rawTitle;
+    items.push({
+      id: String(index),
+      text: `${title}${suffix}`,
+      status,
+      completed,
+    });
+  }
+
+  return items.length > 0 ? items : null;
+}
 
 function mapAgyToolMetadata(call: AgyToolCall): Record<string, string> | undefined {
   if (call.name !== "run_command") return undefined;
@@ -168,18 +241,27 @@ export function cleanAgyUserContent(content: string): string {
   return content.replace(STRIPPED_USER_ENVELOPE, "").trim();
 }
 
-interface PendingAgyTool {
+interface PendingAgyToolCall {
+  kind: "tool";
   position: number;
   itemId: string;
   call: AgyToolCall;
 }
+
+interface PendingAgyTodoCall {
+  kind: "todo";
+  itemId: string;
+  call: AgyToolCall;
+}
+
+type PendingAgyTool = PendingAgyToolCall | PendingAgyTodoCall;
 
 export interface AgyTimelineState {
   readonly namespace: string;
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
   readonly pendingQueue: PendingAgyToolQueue<PendingAgyTool>;
-  readonly backgroundTasks: Map<string, PendingAgyTool>;
+  readonly backgroundTasks: Map<string, PendingAgyToolCall>;
   readonly stepOccurrences: Map<number, number>;
 }
 
@@ -189,7 +271,7 @@ export function createAgyTimelineState(namespace: string): AgyTimelineState {
     items: [],
     timestamps: {},
     pendingQueue: new PendingAgyToolQueue<PendingAgyTool>(),
-    backgroundTasks: new Map<string, PendingAgyTool>(),
+    backgroundTasks: new Map<string, PendingAgyToolCall>(),
     stepOccurrences: new Map(),
   };
 }
@@ -278,6 +360,16 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         const plannerFailed = !plannerCanceled && (entry.status === "ERROR" || Boolean(entry.error));
         const plannerErrorText = plannerFailed ? (bounded(entry.error, ERROR_LIMIT) ?? "Tool failed.") : null;
         entry.toolCalls.forEach((call, idx) => {
+          if (call.name === AGY_TODO_TOOL_NAME) {
+            if (plannerCanceled || plannerFailed) return;
+            const itemId = id("todo", idx);
+            pendingQueue.push({ kind: "todo", itemId, call }, call.id);
+            const todoItems = parseAgyTodoSteps(call.args.steps);
+            if (todoItems) {
+              emit({ type: "todo", id: itemId, items: todoItems });
+            }
+            return;
+          }
           const itemId = id("tool", idx);
           const position = items.length;
           const metadata = mapAgyToolMetadata(call);
@@ -294,7 +386,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
           } else if (plannerFailed) {
             emit({ ...base, status: "failed", error: plannerErrorText });
           } else {
-            pendingQueue.push({ position, itemId, call }, call.id);
+            pendingQueue.push({ kind: "tool", position, itemId, call }, call.id);
             emit({ ...base, status: "running", error: null });
           }
         });
@@ -312,6 +404,21 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         const errorText = isFailed ? (bounded(entry.error ?? entry.content, ERROR_LIMIT) ?? "Tool failed.") : null;
 
         if (pending) {
+          if (pending.kind === "todo") {
+            if (isFailed) {
+              const itemId = id("tool-result");
+              emit({
+                type: "tool_call",
+                id: itemId,
+                callId: itemId,
+                name: bounded(pending.call.name, 256) ?? AGY_TODO_TOOL_NAME,
+                detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content),
+                status: "failed",
+                error: errorText,
+              });
+            }
+            break;
+          }
           const metadata = mapAgyToolMetadata(pending.call);
           const base = {
             type: "tool_call" as const,
@@ -354,7 +461,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
           emit(item);
           if (isRunning) {
             const taskId = extractBackgroundTaskId(entry.content);
-            if (taskId) backgroundTasks.set(taskId, { position, itemId, call: { name: "tool", args: {} } });
+            if (taskId) backgroundTasks.set(taskId, { kind: "tool", position, itemId, call: { name: "tool", args: {} } });
           }
         }
         break;
