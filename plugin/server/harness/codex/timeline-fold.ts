@@ -1,6 +1,7 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
+import { codexPlanSignature, extractCodexPlanItems, isCodexUpdatePlanTool } from "./plan.js";
 import { genericInput, mapCodexToolDetail, parseJsonObject } from "./tool-detail.js";
 import { bounded, extractCodexErrorMessage, nonEmptyString, record } from "./values.js";
 
@@ -22,7 +23,7 @@ export interface MappedCodexTimeline {
   hasPendingToolCalls: boolean;
 }
 
-type EmittedMirrorKind = "user" | "assistant" | "reasoning";
+type EmittedMirrorKind = "user" | "assistant" | "reasoning" | "plan";
 
 interface EmittedMirrorEvent {
   slot: number;
@@ -35,6 +36,7 @@ export interface PendingCodexToolCall {
   position: number;
   name: string;
   input: unknown;
+  kind?: "todo";
 }
 
 /**
@@ -68,6 +70,7 @@ export interface CodexTimelineState {
   responseUserByTurn: Map<number, Set<string>>;
   responseAssistantByTurn: Map<number, Set<string>>;
   responseReasoningByTurn: Map<number, Set<string>>;
+  responsePlanByTurn: Map<number, Set<string>>;
   emittedMirrorsByTurn: Map<number, EmittedMirrorEvent[]>;
   emittedTurnErrors: Set<string>;
 }
@@ -83,6 +86,7 @@ export function createCodexTimelineState(namespace: string): CodexTimelineState 
     responseUserByTurn: new Map(),
     responseAssistantByTurn: new Map(),
     responseReasoningByTurn: new Map(),
+    responsePlanByTurn: new Map(),
     emittedMirrorsByTurn: new Map(),
     emittedTurnErrors: new Set(),
   };
@@ -154,6 +158,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
         state.responseUserByTurn.delete(expiredTurn);
         state.responseAssistantByTurn.delete(expiredTurn);
         state.responseReasoningByTurn.delete(expiredTurn);
+        state.responsePlanByTurn.delete(expiredTurn);
         state.emittedMirrorsByTurn.delete(expiredTurn);
       }
     }
@@ -212,6 +217,20 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           const callId = nonEmptyString(payload.call_id) ?? nonEmptyString(payload.id);
           if (!name || !callId) break;
           const input = parseJsonObject(payload.arguments);
+          if (isCodexUpdatePlanTool(name)) {
+            const planItems = extractCodexPlanItems(input);
+            if (planItems) {
+              const sig = codexPlanSignature(planItems);
+              addSeen(state.responsePlanByTurn, turnIdx, sig);
+              suppressMirrors("plan", turnIdx, sig);
+              const itemId = makeId("todo", callId);
+              const stack = pendingTools.get(callId) ?? [];
+              stack.push({ position: items.length, name, input, kind: "todo" });
+              pendingTools.set(callId, stack);
+              emit({ type: "todo", id: itemId, items: planItems });
+              break;
+            }
+          }
           const itemId = makeId("tool", callId);
           const { detail } = mapCodexToolDetail(name, input);
           const stack = pendingTools.get(callId) ?? [];
@@ -255,6 +274,32 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           const stack = callId ? pendingTools.get(callId) : undefined;
           const call = stack?.pop();
           if (stack && !stack.length && callId) pendingTools.delete(callId);
+          if (call?.kind === "todo") {
+            const mapped = mapCodexToolDetail(call.name, call.input, payload.output);
+            const outputFailed = mapped.failed || payload.is_error === true || payload.status === "failed";
+            if (outputFailed) {
+              const prevItem = items[call.position];
+              const prevTimestamp = prevItem ? timestamps[prevItem.id] : undefined;
+              if (prevItem) delete timestamps[prevItem.id];
+              const errorId = makeId("tool-result", callId);
+              const errorText =
+                mapped.errorText ??
+                (typeof payload.output === "string" ? bounded(payload.output) : undefined) ??
+                "Tool failed.";
+              items[call.position] = {
+                type: "tool_call",
+                id: errorId,
+                callId: errorId,
+                name: bounded(call.name, 256) ?? "tool",
+                detail: mapped.detail,
+                status: "failed",
+                error: errorText,
+              };
+              const effectiveTs = timestamp ?? prevTimestamp;
+              if (effectiveTs) timestamps[errorId] = effectiveTs;
+            }
+            break;
+          }
           const name = call?.name ?? "tool";
           const itemId = call ? items[call.position]!.id : makeId("tool-result", callId);
           const mapped = mapCodexToolDetail(name, call?.input, payload.output);
@@ -359,6 +404,16 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           const id = makeId("reasoning-event");
           const slot = emit({ type: "reasoning", id, text });
           recordEmittedMirror("reasoning", turnIdx, slot, id, text);
+          break;
+        }
+        case "plan_update": {
+          const planItems = extractCodexPlanItems(payload);
+          if (!planItems) break;
+          const sig = codexPlanSignature(planItems);
+          if (hasNearbyResponse(state.responsePlanByTurn, turnIdx, sig)) break;
+          const id = makeId("todo-event");
+          const slot = emit({ type: "todo", id, items: planItems });
+          recordEmittedMirror("plan", turnIdx, slot, id, sig);
           break;
         }
         case "turn_aborted": {
