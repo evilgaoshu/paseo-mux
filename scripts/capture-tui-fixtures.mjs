@@ -1599,6 +1599,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
          * @param {{
          *   rows?: number;
          *   waitPattern?: RegExp;
+         *   extraEnv?: Record<string, string>;
          *   afterOpen?: (ctx: InteractContext) => Promise<string | null>;
          * }} [cfg]
          * @returns {ScenarioSpec}
@@ -1619,6 +1620,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             ANTHROPIC_API_KEY: placeholderAnthropicKey,
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
             DISABLE_AUTOUPDATER: "1",
+            ...(cfg.extraEnv ?? {}),
           }),
           setup: async ({ cwd, configDir }) => {
             await fsp.writeFile(
@@ -1788,6 +1790,69 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
                 return waitFor(/❯\s*4\.\s*Type something else/, 10_000);
               },
             },
+          ),
+          claudeQuestionScenario(
+            "question-other-cursor-nano",
+            "Single-question single-select AskUserQuestion with EDITOR=nano and cursor moved onto `Type something else` (`enter to submit · ctrl+g to edit in nano`; loopback fake API, zero tokens)",
+            singleSelectQuestionInput,
+            {
+              extraEnv: { EDITOR: "nano" },
+              waitPattern: /Which database should we use for local storage\?/,
+              afterOpen: async ({ sendKeys, sleep, waitFor }) => {
+                await sendKeys(["Down"]);
+                await sleep(200);
+                await sendKeys(["Down"]);
+                await sleep(200);
+                await sendKeys(["Down"]);
+                return waitFor(/❯\s*4\.\s*Type something else/, 10_000);
+              },
+            },
+          ),
+          claudeQuestionScenario(
+            "question-other-cursor-vscode",
+            "Single-question single-select AskUserQuestion with EDITOR='code --wait' and cursor moved onto `Type something else` (`enter to submit · ctrl+g to edit in VS Code`; loopback fake API, zero tokens)",
+            singleSelectQuestionInput,
+            {
+              extraEnv: { EDITOR: "code --wait" },
+              waitPattern: /Which database should we use for local storage\?/,
+              afterOpen: async ({ sendKeys, sleep, waitFor }) => {
+                await sendKeys(["Down"]);
+                await sleep(200);
+                await sendKeys(["Down"]);
+                await sleep(200);
+                await sendKeys(["Down"]);
+                return waitFor(/❯\s*4\.\s*Type something else/, 10_000);
+              },
+            },
+          ),
+          claudeQuestionScenario(
+            "question-wrapped-cjk",
+            "Single-question single-select AskUserQuestion with wrapped long Chinese question (>60 CJK chars) and wrapped long Chinese option labels (loopback fake API, zero tokens)",
+            {
+              questions: [
+                {
+                  question:
+                    "我们应该在主数据库和所有只读副本之间采用哪种模式迁移策略，以在保持正在运行的工作进程向后兼容的同时实现零停机发布并保证全量数据一致性？",
+                  header: "迁移策略",
+                  options: [
+                    {
+                      label:
+                        "采用双写扩展与收缩分阶段滚动发布方案并在两次协同发布窗口之间持续执行自动化行级历史数据回填校验与全量摘要校验和验证机制",
+                      description:
+                        "先添加可空列并分批回填历史数据，再部署双读消费者，确认零错误后再清理旧列。",
+                    },
+                    {
+                      label:
+                        "通过在线触发器增量同步构建独立影子目标表并在业务低峰期执行原子元数据重命名切换同时保留快速回滚通道与实时延迟监控告警",
+                      description:
+                        "创建全新目标表并通过触发器镜像写入，增量复制历史行后在极短锁窗口内交换表名。",
+                    },
+                  ],
+                  multiSelect: false,
+                },
+              ],
+            },
+            { waitPattern: /采用双写扩展与收缩分阶段滚动发布方案/ },
           ),
         );
       }
@@ -3650,7 +3715,15 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
     const localEnv = { ...process.env };
     // Never leak the host agent's own session/config wiring (e.g. when capturing from inside Claude Code or Codex).
     for (const key of Object.keys(localEnv)) {
-      if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete localEnv[key];
+      if (
+        /^(?:CLAUDE|CODEX_)/.test(key) ||
+        key === "TMUX" ||
+        key === "TMUX_PANE" ||
+        key === "EDITOR" ||
+        key === "VISUAL"
+      ) {
+        delete localEnv[key];
+      }
     }
     Object.assign(localEnv, {
       TMUX_TMPDIR: tmuxTmpDir,
@@ -3883,7 +3956,15 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
     /** @type {NodeJS.ProcessEnv} */
     const localEnv = { ...process.env };
     for (const key of Object.keys(localEnv)) {
-      if (/^(?:CLAUDE|CODEX_)/.test(key) || key === "TMUX" || key === "TMUX_PANE") delete localEnv[key];
+      if (
+        /^(?:CLAUDE|CODEX_)/.test(key) ||
+        key === "TMUX" ||
+        key === "TMUX_PANE" ||
+        key === "EDITOR" ||
+        key === "VISUAL"
+      ) {
+        delete localEnv[key];
+      }
     }
     Object.assign(localEnv, {
       TMUX_TMPDIR: tmuxTmpDir,

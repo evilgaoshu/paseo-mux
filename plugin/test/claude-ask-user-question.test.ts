@@ -173,6 +173,70 @@ describe("Claude AskUserQuestion screen parser (real captured fixtures)", () => 
     expect(other).toMatchObject({ highlightedIndex: 4, cursorOnSynthetic: true, navigable: false });
   });
 
+  it("detects AskUserQuestion with non-Vim EDITORs (real nano & VS Code fixtures) without panel or approval misclassification (A3)", async () => {
+    for (const scenario of ["question-other-cursor-nano", "question-other-cursor-vscode"] as const) {
+      const screen = readClaudeFixture(scenario);
+      const parsed = parseClaudeQuestionDialog(screen);
+      expect(parsed, scenario).not.toBeNull();
+      expect(parsed, scenario).toMatchObject({
+        header: "Database",
+        question: "Which database should we use for local storage?",
+        highlightedIndex: 4,
+        cursorOnSynthetic: true,
+        navigable: false,
+      });
+      // (1) Detected as AskUserQuestion
+      expect(hasClaudeQuestionDialogOnScreen(screen), `${scenario} question`).toBe(true);
+      // (2) NOT detected as a closable panel (Close panel would send Esc and cancel the turn)
+      expect(hasClaudePanelMarker(screen), `${scenario} panel`).toBe(false);
+      // (3) Does NOT produce a tool-approval card
+      const support = createClaudeTuiDecisionSupport({});
+      const { ctx, target, signal } = makeSupportContext({ screen: () => screen });
+      const snap = await support.snapshotApprovals!(target, null, signal, ctx());
+      expect(snap !== "unsupported" && snap.pending, `${scenario} pending`).toHaveLength(1);
+      const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(pending?.kind, `${scenario} kind`).toBe("question");
+      if (pending?.kind === "question") {
+        expect(pending.toolName, `${scenario} toolName`).toBe("AskUserQuestion");
+      }
+    }
+
+    // Also accept multi-word editor names when user already typed custom text on the free-text row,
+    // while keeping non-question panels/approvals and malformed empty editor names rejected.
+    const typedSublime = readClaudeFixture("question-other-cursor-vscode")
+      .replace("❯ 4. Type something else", "❯ 4. Custom free-text draft")
+      .replace("ctrl+g to edit in VS Code", "ctrl+g to edit in Sublime Text");
+    expect(parseClaudeQuestionDialog(typedSublime)).toMatchObject({
+      highlightedIndex: 4,
+      cursorOnSynthetic: true,
+      navigable: false,
+    });
+    expect(hasClaudePanelMarker(typedSublime)).toBe(false);
+
+    const emptyEditor = readClaudeFixture("question-other-cursor-nano").replace("edit in nano", "edit in   ");
+    expect(parseClaudeQuestionDialog(emptyEditor)).toBeNull();
+
+    const fakePanelWithEditorHint = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Export conversation",
+      "  ❯ 1. Copy to clipboard",
+      "    2. Save to file",
+      "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel",
+    ].join("\n");
+    expect(parseClaudeQuestionDialog(fakePanelWithEditorHint)).toBeNull();
+    expect(hasClaudePanelMarker(fakePanelWithEditorHint)).toBe(true);
+
+    const fakeApprovalWithEditorHint = [
+      "  Bash command",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Ask · Fake",
+      "  ❯ 1. Yes",
+      "    2. No",
+      "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in nano · esc to cancel",
+    ].join("\n");
+    expect(parseClaudeQuestionDialog(fakeApprovalWithEditorHint)).toBeNull();
+  });
+
   it("keeps key and optionsKey invariant across cursor moves in all 4 real interactive sequences and returns null after Enter/Esc", () => {
     const navAnswer = loadRecordedTuiSequence("claude", "question-single-nav-answer");
     const openNav = navAnswer.steps.slice(0, 4).map((s) => parseClaudeQuestionDialog(s.screen));
@@ -499,6 +563,180 @@ describe("Claude AskUserQuestion transcript extraction & matching", () => {
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("matches real wrapped Chinese question & options against transcript without altering displayed text, handles Japanese & spaceless English wraps, and rejects whitespace-colliding options (A4)", async () => {
+    const cjkQuestion =
+      "我们应该在主数据库和所有只读副本之间采用哪种模式迁移策略，以在保持正在运行的工作进程向后兼容的同时实现零停机发布并保证全量数据一致性？";
+    const cjkOpt1 =
+      "采用双写扩展与收缩分阶段滚动发布方案并在两次协同发布窗口之间持续执行自动化行级历史数据回填校验与全量摘要校验和验证机制";
+    const cjkOpt1Desc = "先添加可空列并分批回填历史数据，再部署双读消费者，确认零错误后再清理旧列。";
+    const cjkOpt2 =
+      "通过在线触发器增量同步构建独立影子目标表并在业务低峰期执行原子元数据重命名切换同时保留快速回滚通道与实时延迟监控告警";
+    const cjkOpt2Desc = "创建全新目标表并通过触发器镜像写入，增量复制历史行后在极短锁窗口内交换表名。";
+
+    const cjkScreen = readClaudeFixture("question-wrapped-cjk");
+    const cjkParsed = parseClaudeQuestionDialog(cjkScreen)!;
+    expect(cjkParsed).not.toBeNull();
+    expect(cjkParsed).toMatchObject({ header: "迁移策略", truncated: false, navigable: true });
+    // Confirm the real capture actually wrapped mid-word (inserting a space when joining lines).
+    expect(cjkParsed.question).toContain(" ");
+    expect(cjkParsed.options[0]!.continuationLines.length).toBeGreaterThanOrEqual(2);
+    expect(cjkParsed.options[1]!.continuationLines.length).toBeGreaterThanOrEqual(2);
+
+    const cjkPending = {
+      toolUseId: "toolu_cjk_1",
+      questions: [
+        {
+          question: cjkQuestion,
+          header: "迁移策略",
+          options: [
+            { label: cjkOpt1, description: cjkOpt1Desc },
+            { label: cjkOpt2, description: cjkOpt2Desc },
+          ],
+          multiSelect: false,
+        },
+      ],
+    };
+    const cjkMatch = matchScreenWithTranscriptQuestion(cjkParsed, cjkPending);
+    expect(cjkMatch.matched).toBe(true);
+    if (cjkMatch.matched) {
+      // Displayed transcript text MUST remain unaltered.
+      expect(cjkMatch.question.question).toBe(cjkQuestion);
+      expect(cjkMatch.question.options[0]!.label).toBe(cjkOpt1);
+      expect(cjkMatch.question.options[1]!.label).toBe(cjkOpt2);
+    }
+
+    // End-to-end snapshotApprovals with local transcript JSONL binds the transcript item cleanly.
+    clearClaudeQuestionTranscriptCache();
+    const tmp = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "pmx-qtx-cjk-")));
+    try {
+      const cwd = path.join(tmp, "repo");
+      const claudeDir = path.join(tmp, ".claude");
+      const projDir = path.join(claudeDir, "projects", encodeClaudeCwd(cwd));
+      await fsp.mkdir(projDir, { recursive: true });
+      const toolUseEntry = {
+        type: "assistant",
+        uuid: "u-cjk-1",
+        parentUuid: null,
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [{ type: "tool_use", id: "toolu_cjk_1", name: "AskUserQuestion", input: { questions: cjkPending.questions } }],
+        },
+      };
+      await fsp.writeFile(path.join(projDir, "sess-12345.jsonl"), `${JSON.stringify(toolUseEntry)}\n`);
+      const support = createClaudeTuiDecisionSupport({});
+      const { ctx, target, signal } = makeSupportContext({
+        screen: () => cjkScreen,
+        cwd,
+        host: { home: tmp, env: { CLAUDE_CONFIG_DIR: claudeDir } },
+      });
+      const snap = await support.snapshotApprovals!(target, null, signal, ctx());
+      expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(card?.kind).toBe("question");
+      if (card?.kind === "question") {
+        expect(card.questions[0]!.id).toBe("toolu_cjk_1");
+        expect(card.questions[0]!.question).toBe(cjkQuestion);
+        expect(card.questions[0]!.options.map((o) => o.label)).toEqual([cjkOpt1, cjkOpt2]);
+      }
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+
+    // Wrapped Japanese question & wrapped Japanese option labels.
+    const jpQuestion =
+      "プライマリデータベースと読み取りレプリカ間でゼロダウンタイム後方互換性を維持しながらどのスキーマ移行戦略を適用すべきですか？";
+    const jpOpt1 = "段階的な二重書き込み展開とバックフィル検証チェックサム確認を二回のリリースに分けて実行する戦略";
+    const jpOpt2 = "低トラフィック時間帯にシャドウテーブルを再構築してアトミックにメタデータを切り替える戦略";
+    const jpScreen = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Ask · 移行戦略",
+      "",
+      "  │ プライマリデータベースと読み取りレプリカ間でゼロダウンタイム後方互換性を維持しながらどのスキーマ",
+      "  │ 移行戦略を適用すべきですか？",
+      "  ❯ 1. 段階的な二重書き込み展開とバックフィル検証チェックサム確認を二回の",
+      "       リリースに分けて実行する戦略",
+      "       まずNULL許容列を追加して履歴データを段階的に補完します。",
+      "    2. 低トラフィック時間帯にシャドウテーブルを再構築してアトミックにメタ",
+      "       データを切り替える戦略",
+      "       新しいテーブルを作成してトリガーで差分を同期します。",
+      "    3. Type something else",
+      "",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n");
+    const jpMatch = matchScreenWithTranscriptQuestion(parseClaudeQuestionDialog(jpScreen)!, {
+      toolUseId: "toolu_jp_1",
+      questions: [{ question: jpQuestion, header: "移行戦略", options: [{ label: jpOpt1 }, { label: jpOpt2 }], multiSelect: false }],
+    });
+    expect(jpMatch.matched).toBe(true);
+    if (jpMatch.matched) expect(jpMatch.question.options.map((o) => o.label)).toEqual([jpOpt1, jpOpt2]);
+
+    // Wrapped long spaceless English identifier/URL in question & option.
+    const longTokenQ = "Which endpoint should handle supercalifragilisticexpialidocious_distributed_schema_migration_coordinator_v2_endpoint?";
+    const longTokenOpt1 = "https://migration.example.test/api/v2/zero_downtime_dual_write_expand_contract_rollout_pipeline_endpoint";
+    const longTokenOpt2 = "https://migration.example.test/api/v2/online_shadow_table_atomic_metadata_swap_pipeline_endpoint";
+    const longEnScreen = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Ask · Endpoint",
+      "",
+      "  │ Which endpoint should handle supercalifragilisticexpialidocious_distributed_schema_migra",
+      "  │ tion_coordinator_v2_endpoint?",
+      "  ❯ 1. https://migration.example.test/api/v2/zero_downtime_dual_write_expand_contract_ro",
+      "       llout_pipeline_endpoint",
+      "    2. https://migration.example.test/api/v2/online_shadow_table_atomic_metadata_swap_",
+      "       pipeline_endpoint",
+      "    3. Type something else",
+      "",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n");
+    const longEnMatch = matchScreenWithTranscriptQuestion(parseClaudeQuestionDialog(longEnScreen)!, {
+      toolUseId: "toolu_long_en_1",
+      questions: [{ question: longTokenQ, header: "Endpoint", options: [{ label: longTokenOpt1 }, { label: longTokenOpt2 }], multiSelect: false }],
+    });
+    expect(longEnMatch.matched).toBe(true);
+    if (longEnMatch.matched) {
+      expect(longEnMatch.question.question).toBe(longTokenQ);
+      expect(longEnMatch.question.options[0]!.label).toBe(longTokenOpt1);
+    }
+
+    // CRITICAL edge case: distinct options that collide once whitespace is stripped MUST be treated as duplicates (read-only).
+    const collideScreen = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Ask · Choice",
+      "",
+      "  Pick one option?",
+      "  ❯ 1. foo bar",
+      "    2. foobar",
+      "    3. Type something else",
+      "",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n");
+    expect(
+      matchScreenWithTranscriptQuestion(parseClaudeQuestionDialog(collideScreen)!, {
+        toolUseId: "toolu_collide_en",
+        questions: [{ question: "Pick one option?", header: "Choice", options: [{ label: "foo bar" }, { label: "foobar" }], multiSelect: false }],
+      }),
+    ).toEqual({ matched: false, reason: "duplicate_option_labels" });
+
+    const collideCjkScreen = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Ask · 选择",
+      "",
+      "  请选择？",
+      "  ❯ 1. 数据 库",
+      "    2. 数据库",
+      "    3. Type something else",
+      "",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n");
+    expect(
+      matchScreenWithTranscriptQuestion(parseClaudeQuestionDialog(collideCjkScreen)!, {
+        toolUseId: "toolu_collide_cjk",
+        questions: [{ question: "请选择？", header: "选择", options: [{ label: "数据 库" }, { label: "数据库" }], multiSelect: false }],
+      }),
+    ).toEqual({ matched: false, reason: "duplicate_option_labels" });
   });
 });
 

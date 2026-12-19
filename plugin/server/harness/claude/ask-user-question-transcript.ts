@@ -9,7 +9,8 @@ import { claudeSessionRoots, resolveClaudeSessionFile } from "./paths.js";
 import { parseClaudeTranscript, record, string } from "./transcript.js";
 
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
-const norm = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
+/** Strip all whitespace for comparison only so mid-word CJK/long-token wraps match without altering displayed text. */
+const norm = (value: string): string => value.replace(/\s+/g, "").toLowerCase();
 
 export interface TranscriptAskOption { readonly label: string; readonly description?: string; }
 export interface TranscriptAskQuestion { readonly question: string; readonly header?: string; readonly options: readonly TranscriptAskOption[]; readonly multiSelect: boolean; }

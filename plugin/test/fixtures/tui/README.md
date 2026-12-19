@@ -20,6 +20,8 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `claude` | `2.1.345 (Claude Code)` | `question-multi-question` | `blocked` | Multi-question `AskUserQuestion` (`Ask  Database   Testing   Submit`, `←/→ to switch`) | Same |
 | `claude` | `2.1.345 (Claude Code)` | `question-multi-select` | `blocked` | Multi-select `AskUserQuestion` (`[ ]` checkboxes, `Submit`, `space to toggle`) | Same |
 | `claude` | `2.1.345 (Claude Code)` | `question-other-cursor` | `blocked` | `AskUserQuestion` cursor on `❯ 4. Type something else` (`enter to submit · ctrl+g to edit in Vim`) | Same |
+| `claude` | `2.1.352` | `question-other-cursor-{nano,vscode}` | `blocked` | `AskUserQuestion` `EDITOR=nano`/`code --wait` (`edit in nano`/`VS Code`) | Same |
+| `claude` | `2.1.352` | `question-wrapped-cjk` | `blocked` | `AskUserQuestion` wrapped CJK question & options | Same |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
 | `pi` | `1.8.0` | `trust-prompt` | `blocked` | Workspace trust (`→ Trust`, `Trust parent folder`, `Trust (this session only)`, `Do not trust`, …) | Isolated `--agent-dir` + `.pi/settings.json` |
