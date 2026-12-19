@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import { access, constants, realpath as defaultRealpath, stat } from "node:fs/promises";
 import { isAbsolute, normalize, sep } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { supportsApprovals } from "./approvals.js";
 import { sleep as defaultSleep } from "./backend/async.js";
@@ -39,17 +38,19 @@ import { BackendError } from "./backend/types.js";
 
 export { stripSessionArgsFromArgv };
 import { sameRef, sessionRefOf } from "./binding.js";
-import type { HarnessAdapter, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
+import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
 import {
-  filterCompanionSyncChanges,
+  canStage1TuiSlashConfigure,
+  normalizeResetInputs,
   planInPaneResetConfig,
   syncCompanionOnFreshBind,
   type ResetOrigin,
 } from "./reset-config.js";
+import { syncAfterStage1Reset } from "./reset-post-configure.js";
 
 export type { ResetOrigin };
 
@@ -76,6 +77,16 @@ export interface ResetInPaneDeps {
   nativeDefaultSelectable?: boolean;
   /** Optional catalog models used to normalize legacy/suffixed origin or config model IDs before planning. */
   catalogModels?: readonly HarnessModel[] | null;
+  /** Optional daemon host paths/env forwarded to local adapter helpers during post-reset sync. */
+  host?: HarnessHostContext;
+  /** Tests: override settle delay between pasting text and verifying screen before Enter. */
+  promptSettleMs?: number;
+  /** Tests: override timeout when waiting for a post-reset TUI slash configure command to confirm. */
+  configureTimeoutMs?: number;
+  /** Tests: override poll cadence when waiting for post-reset screen settle or configure confirmation. */
+  configurePollMs?: number;
+  /** Tests: override settle window waiting for the post-`/new` footer to finish rendering (default 2500ms). */
+  postResetSettleMs?: number;
 }
 
 const START_TIMEOUT_MS = 30_000;
@@ -110,46 +121,6 @@ function isNotFound(error: unknown): boolean {
 
 function isIdleShell(proc: PaneProcessInfo): boolean {
   return isPlainShellForeground(proc);
-}
-
-function normalizeResetInputs(
-  adapter: HarnessAdapter,
-  config: ProviderSessionConfig,
-  origin: ResetOrigin,
-  catalogModels?: readonly HarnessModel[] | null,
-): { config: ProviderSessionConfig; origin: ResetOrigin } {
-  if (typeof adapter.normalizeModelConfig !== "function") {
-    return { config, origin };
-  }
-  const normalizedOrigin = adapter.normalizeModelConfig(
-    { model: origin.model, thinkingOption: origin.thinkingOption },
-    catalogModels,
-  );
-  const nextOrigin: ResetOrigin = {
-    terminalId: origin.terminalId,
-    ...(origin.paneId ? { paneId: origin.paneId } : {}),
-    ...(normalizedOrigin.model ? { model: normalizedOrigin.model } : {}),
-    ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
-    ...(origin.mode ? { mode: origin.mode } : {}),
-  };
-  const rawConfigModel = typeof config.model === "string" ? config.model.trim() : "";
-  const isNativeDefault = rawConfigModel === NATIVE_DEFAULT_MODEL;
-  const normalizedConfig = adapter.normalizeModelConfig(
-    { model: isNativeDefault ? undefined : config.model, thinkingOption: config.thinkingOption },
-    catalogModels,
-  );
-  const nextConfig: ProviderSessionConfig = {
-    ...config,
-    ...(isNativeDefault
-      ? { model: NATIVE_DEFAULT_MODEL }
-      : normalizedConfig.model !== undefined
-        ? { model: normalizedConfig.model }
-        : {}),
-    ...(normalizedConfig.thinkingOption !== undefined
-      ? { thinkingOption: normalizedConfig.thinkingOption }
-      : {}),
-  };
-  return { config: nextConfig, origin: nextOrigin };
 }
 
 /**
@@ -396,7 +367,15 @@ export async function resetAgentInPane(
         if (signal.aborted) throw abortedError();
         const name = agentName ?? makeName();
         if (!agentName) await call("agent.rename", { target: target.paneId, name }).catch(() => undefined);
-        return { ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef };
+        return {
+          ...target,
+          agentName: name,
+          createdWorkspace: false,
+          cwd,
+          sessionRef: oldRef,
+          ...(origin.freshResolvedConfig ? { resolvedConfig: origin.freshResolvedConfig } : {}),
+          ...(origin.freshConfigureAttempted ? { configureAttempted: true } : {}),
+        };
       }
 
       // Pre-reset terminal draft/mode/dialog guard: never clobber or SIGTERM over an unsent terminal draft.
@@ -454,6 +433,18 @@ export async function resetAgentInPane(
           })
           .catch(() => null);
         canApplyConfigInProcess = mode === "companion" || mode === true;
+      }
+      if (
+        !canApplyConfigInProcess &&
+        canStage1TuiSlashConfigure({
+          plan: resetConfigPlan,
+          caps: configCaps,
+          paneCaps: deps.capabilities?.(target.paneId),
+          catalogModels: deps.catalogModels,
+          requestedThinking: effectiveConfig.thinkingOption,
+        })
+      ) {
+        canApplyConfigInProcess = true;
       }
 
       let stage1Wrote = false;
@@ -520,14 +511,28 @@ export async function resetAgentInPane(
                 .catch(() => null);
               if (!inspected || inspected.pid !== pid) continue;
 
-              // Best-effort live model/thinking sync on a companion-configurable adapter: in-process `/new` can revert
-              // a runtime-switched model/thinking level to CLI defaults, so sync even when `unchanged` is true.
-              const postResetSyncChanges = filterCompanionSyncChanges(resetConfigPlan.syncChanges, configCaps);
-              if (postResetSyncChanges && !inspected.instanceId.startsWith("backend:") && typeof adapter.configure === "function") {
-                await adapter
-                  .configure({ pid, ref: newRef, instanceId: inspected.instanceId }, postResetSyncChanges, signal)
-                  .catch(() => undefined);
-              }
+              const postSync = await syncAfterStage1Reset({
+                adapter,
+                caps: configCaps,
+                plan: resetConfigPlan,
+                kind,
+                pid,
+                initialInstanceId: initialInstanceResult.ok ? initialInstanceResult.id : null,
+                ref: newRef,
+                inspectedInstanceId: inspected.instanceId,
+                paneId: updated.pane_id,
+                terminalId: updated.terminal_id,
+                cwd,
+                ...(updatedPaneCaps ? { paneCaps: updatedPaneCaps } : {}),
+                deps,
+                listTargetedAgents,
+                foreground,
+                readProcessInstanceId: readInstanceId,
+                now,
+                sleep,
+                signal,
+              });
+              if (signal.aborted) throw abortedError();
 
               let finalName = updated.name ?? agentName;
               if (!finalName) {
@@ -543,6 +548,8 @@ export async function resetAgentInPane(
                 createdWorkspace: false,
                 cwd,
                 sessionRef: newRef,
+                ...(postSync.resolvedConfig ? { resolvedConfig: postSync.resolvedConfig } : {}),
+                ...(postSync.configureAttempted ? { configureAttempted: true } : {}),
               };
             }
           }

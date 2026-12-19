@@ -13,7 +13,7 @@ import type { SessionDeps } from "./session-types.js";
 import type { OpenSessions } from "./bound-sessions.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
-import { takePreReset, type PreResetStore } from "./origin-pre-reset.js";
+import { takePreResetOutcome, type PreResetStore } from "./origin-pre-reset.js";
 import type { PaseoSessionApi } from "./host.js";
 import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -153,7 +153,10 @@ export function createConsumedOriginTracker(): ConsumedOriginTracker {
 
 export function buildResetInPane(
   adapter: HarnessAdapter,
-  deps: Pick<SessionDeps, "request" | "capabilities">,
+  deps: Pick<
+    SessionDeps,
+    "request" | "capabilities" | "host" | "promptSettleMs" | "configureTimeoutMs" | "configurePollMs" | "now"
+  >,
   hooks: { launch?: SessionDeps["launch"]; resetInPane?: ResetInPaneFn },
   options?: { getNativeDefaultSelectable?: () => boolean; modelCache?: ModelCache },
 ): ResetInPaneFn | null {
@@ -165,6 +168,11 @@ export function buildResetInPane(
             {
               request: deps.request,
               ...(deps.capabilities ? { capabilities: deps.capabilities } : {}),
+              ...(deps.host ? { host: deps.host } : {}),
+              ...(deps.promptSettleMs !== undefined ? { promptSettleMs: deps.promptSettleMs } : {}),
+              ...(deps.configureTimeoutMs !== undefined ? { configureTimeoutMs: deps.configureTimeoutMs } : {}),
+              ...(deps.configurePollMs !== undefined ? { configurePollMs: deps.configurePollMs } : {}),
+              ...(deps.now ? { now: deps.now } : {}),
               ...(options?.getNativeDefaultSelectable
                 ? { nativeDefaultSelectable: options.getNativeDefaultSelectable() }
                 : {}),
@@ -365,10 +373,17 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
           requestedNativeDefaultModel && config.model === undefined
             ? { ...config, model: NATIVE_DEFAULT_MODEL }
             : config;
-        const freshSessionRef = await takePreReset(preResets, eligibleOrigin.agentId, signal);
+        const preReset = await takePreResetOutcome(preResets, eligibleOrigin.agentId, signal);
         const reused = await resetInPane(
           resetConfig,
-          freshSessionRef ? { ...eligibleOrigin, freshSessionRef } : eligibleOrigin,
+          preReset
+            ? {
+                ...eligibleOrigin,
+                freshSessionRef: preReset.ref,
+                ...(preReset.resolvedConfig ? { freshResolvedConfig: preReset.resolvedConfig } : {}),
+                ...(preReset.configureAttempted ? { freshConfigureAttempted: true } : {}),
+              }
+            : eligibleOrigin,
           signal,
         );
         if (reused) {
@@ -385,7 +400,16 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
             nativeDefaultSelectable: nativeDefaultSelectable ?? true,
             catalogModels: modelCache?.models ?? null,
           });
-          if (seed) {
+          if (reused.resolvedConfig) {
+            session.config.seedResetConfig(
+              {
+                model: reused.resolvedConfig.model ?? null,
+                thinkingOption: reused.resolvedConfig.thinkingOption ?? null,
+                ...(seed?.mode ? { mode: seed.mode } : {}),
+              },
+              { authoritative: true },
+            );
+          } else if (seed) {
             session.config.seedResetConfig(seed);
           }
           return reused;

@@ -12,14 +12,18 @@ import { resolveCodexSessionFile } from "./paths.js";
 const SAFE_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
 const MAX_ROLLOUT_TAIL_BYTES = 2 * 1024 * 1024;
 const CODEX_EFFORTS_RE = "(none|minimal|low|medium|high|xhigh|max|ultra)";
+const CODEX_FOOTER_EFFORTS_RE = "(none|minimal|low|medium|high|xhigh|max|ultra|default)";
 const CODEX_MODEL_CHANGED_SESSION_RE = new RegExp(
   `^\\s*•\\s+Model changed to\\s+(\\S+?)(?:\\s+${CODEX_EFFORTS_RE})?\\s+for this session only\\s*$`,
   "i",
 );
 const CODEX_INLINE_ERROR_RE =
-  /^\s*■\s+(Model\s+'[^']+'\s+is unavailable[^\n]*|Unexpected argument\s+'[^']+'[^\n]*|Reasoning level\s+'[^']+'\s+is unavailable[^\n]*)$/i;
+  /^\s*(?:■\s+(Model\s+'[^']+'\s+is unavailable[^\n]*|Unexpected argument\s+'[^']+'[^\n]*|Reasoning level\s+'[^']+'\s+is unavailable[^\n]*)|•\s+(Model selection is disabled[^\n]*))$/i;
 const CODEX_ULTRA_FOOTER_RE = /^\s*U\s+L\s+T\s+R\s+A\s*$/;
-const CODEX_STATUS_FOOTER_RE = new RegExp(`^\\s*(.+?)\\s+${CODEX_EFFORTS_RE}\\s*·\\s*\\S`, "i");
+const CODEX_STATUS_FOOTER_RE = new RegExp(
+  `^\\s*(.+?)\\s+${CODEX_FOOTER_EFFORTS_RE}(?:\\s+(?:fast|standard|flex))?\\s*·\\s*\\S`,
+  "i",
+);
 const CODEX_COMPOSER_PROMPT_RE = /^\s*[›»]/;
 
 interface CodexConfigureBaseline {
@@ -143,12 +147,13 @@ function collectCodexInlineErrors(screenText: string): string[] {
   const errors: string[] = [];
   for (const line of stripAnsi(screenText).split(/\r?\n/)) {
     const m = CODEX_INLINE_ERROR_RE.exec(line);
-    if (m?.[1]) errors.push(m[1].trim());
+    const detail = m?.[1] ?? m?.[2];
+    if (detail) errors.push(detail.trim());
   }
   return errors;
 }
 
-/** Pure read-only parser for Codex's idle footer (`<Display Name> <effort> · <cwd>`); returns `null` on `U L T R A` or unknown screens. */
+/** Pure read-only parser for Codex's idle footer (`<Display Name> <effort|default> [speed] · <cwd>`); returns `null` on `U L T R A` or unknown screens. */
 export function parseCodexScreenConfig(
   screenText: string,
   models?: readonly HarnessModel[] | null,
@@ -162,7 +167,19 @@ export function parseCodexScreenConfig(
     const candidate = match[1]!.trim().toLowerCase();
     const matched = models.filter((m) => m.id.toLowerCase() === candidate || m.label.toLowerCase() === candidate);
     if (matched.length !== 1) return null;
-    return { model: matched[0]!.id, thinkingLevel: normalizeEffort(match[2]) };
+    const rawEffort = match[2]!.trim().toLowerCase();
+    if (rawEffort === "default") {
+      const model = matched[0]!;
+      const defaultEffort = model.defaultThinkingLevel
+        ? normalizeEffort(model.defaultThinkingLevel)
+        : model.thinkingLevels.length === 0
+          ? null
+          : undefined;
+      return defaultEffort !== undefined
+        ? { model: model.id, thinkingLevel: defaultEffort }
+        : { model: model.id };
+    }
+    return { model: matched[0]!.id, thinkingLevel: normalizeEffort(rawEffort) };
   }
   return null;
 }

@@ -508,7 +508,7 @@ describe("Codex runtime model switching", () => {
     ]);
     expect(timeoutRig.writes).toHaveLength(2); // 1 paste + 1 enter, zero retries / zero Esc
 
-    // 2. Inline CLI error fast-fails as uncertain with zero extra keys
+    // 2. Inline CLI error fast-fails as uncertain with zero extra keys (both ■ unavailable and • startup-disabled)
     let errRig!: Awaited<ReturnType<typeof createCodexRig>>;
     errRig = await createCodexRig({
       onGuardedKeys: () => {
@@ -526,6 +526,24 @@ describe("Codex runtime model switching", () => {
       { type: "request.failed", error: { code: "uncertain", message: expect.stringContaining("unavailable") } },
     ]);
     expect(errRig.writes).toHaveLength(2);
+
+    let startupErrRig!: Awaited<ReturnType<typeof createCodexRig>>;
+    startupErrRig = await createCodexRig({
+      onGuardedKeys: () => {
+        startupErrRig.setScreen(
+          codexIdleScreen({
+            historyLines: ["• Model selection is disabled until startup completes."],
+            ansi: false,
+          }),
+        );
+        return { type: "ok", mode: "best-effort" };
+      },
+    });
+    await startupErrRig.session.configure("u-startup-disabled", { model: "gpt-6-luna" });
+    expect(startupErrRig.answers("u-startup-disabled")).toMatchObject([
+      { type: "request.failed", error: { code: "uncertain", message: expect.stringContaining("disabled until startup") } },
+    ]);
+    expect(startupErrRig.writes).toHaveLength(2);
 
     // 3. Unexpected panel opened post-write -> uncertain + sets terminalOverlay = "open", zero extra keys
     let panelRig!: Awaited<ReturnType<typeof createCodexRig>>;
@@ -680,10 +698,22 @@ describe("Codex runtime model switching", () => {
     await extRig.session.live.reconcile();
     expect(extRig.configs().at(-1)).toMatchObject({ model: "gpt-6-sol", thinkingOption: "xhigh" });
 
-    // 3. parseCodexScreenConfig handles normal footer, returns null on ULTRA / panel / unknown
+    // 3. parseCodexScreenConfig handles normal footer, default effort, optional speed tier (fast), and returns null on ULTRA / panel / unknown
     expect(parseCodexScreenConfig(codexIdleScreen({ footer: "GPT-6-Luna medium · /work" }), CODEX_MODELS)).toEqual({
       model: "gpt-6-luna",
       thinkingLevel: "medium",
+    });
+    expect(parseCodexScreenConfig(codexIdleScreen({ footer: "GPT-6-Luna default · /work" }), CODEX_MODELS)).toEqual({
+      model: "gpt-6-luna",
+      thinkingLevel: "medium",
+    });
+    expect(parseCodexScreenConfig(codexIdleScreen({ footer: "GPT-6-Sol low fast · /work" }), CODEX_MODELS)).toEqual({
+      model: "gpt-6-sol",
+      thinkingLevel: "low",
+    });
+    expect(parseCodexScreenConfig(codexIdleScreen({ footer: "GPT-6-Sol default fast · /work" }), CODEX_MODELS)).toEqual({
+      model: "gpt-6-sol",
+      thinkingLevel: "high",
     });
     expect(parseCodexScreenConfig("» Ask Codex to do anything\n\n                    U L T R A", CODEX_MODELS)).toBeNull();
     expect(parseCodexScreenConfig("unknown footer without model", CODEX_MODELS)).toBeNull();

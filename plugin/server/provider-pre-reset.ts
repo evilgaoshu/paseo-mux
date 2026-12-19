@@ -1,4 +1,3 @@
-import type { AgentSessionRef } from "./backend/protocol.js";
 import { sameRef } from "./binding.js";
 import type { PinnedSessionDeps, ProviderOpenContext, SessionOpenInput } from "./provider-open.js";
 import {
@@ -7,7 +6,13 @@ import {
   resolveNativeDefaultSelectable,
   type ParsedOrigin,
 } from "./provider-origin.js";
-import { archivedRecently, liveSessionRef, PRE_RESET_TIMEOUT_MS, waitForFreshRef } from "./origin-pre-reset.js";
+import {
+  archivedRecently,
+  liveSessionRef,
+  PRE_RESET_TIMEOUT_MS,
+  waitForFreshRef,
+  type PreResetOutcome,
+} from "./origin-pre-reset.js";
 
 const NOT_ARCHIVED = Symbol("not-archived");
 
@@ -27,11 +32,14 @@ export function startOriginPreReset(
   const getPaseo = ctx.hooks.getPaseo;
   if (!store || !getPaseo || !ctx.adapter.launch || ctx.isClosed() || hasWorkspaceOption) return;
   if (ctx.consumedOrigins.has(origin.agentId) || store.has(origin.agentId)) return;
-  let settle!: (ref: AgentSessionRef | null) => void;
-  const result = new Promise<AgentSessionRef | null>((resolve) => {
+  let settle!: (outcome: PreResetOutcome | null) => void;
+  const outcomePromise = new Promise<PreResetOutcome | null>((resolve) => {
     settle = resolve;
   });
-  const entry = { result };
+  const entry = {
+    result: outcomePromise.then((outcome) => outcome?.ref ?? null),
+    outcome: outcomePromise,
+  };
   if (!store.start(origin.agentId, entry)) return;
   void runPreReset(ctx, input, origin, getPaseo).then(
     (outcome) => {
@@ -48,7 +56,7 @@ async function runPreReset(
   input: SessionOpenInput,
   origin: ParsedOrigin,
   getPaseo: NonNullable<ProviderOpenContext["hooks"]["getPaseo"]>,
-): Promise<AgentSessionRef | null | typeof NOT_ARCHIVED> {
+): Promise<PreResetOutcome | null | typeof NOT_ARCHIVED> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PRE_RESET_TIMEOUT_MS);
   const signal = controller.signal;
@@ -87,8 +95,16 @@ async function runPreReset(
     const previous = await liveSessionRef(deps.listAgents, eligible, signal);
     const launched = await resetInPane(input.config, eligible, signal);
     if (!launched) return null;
-    if (launched.sessionRef && !sameRef(launched.sessionRef, previous)) return launched.sessionRef;
-    return await waitForFreshRef(deps.listAgents, launched, previous, signal);
+    const freshRef =
+      launched.sessionRef && !sameRef(launched.sessionRef, previous)
+        ? launched.sessionRef
+        : await waitForFreshRef(deps.listAgents, launched, previous, signal);
+    if (!freshRef) return null;
+    return {
+      ref: freshRef,
+      ...(launched.resolvedConfig ? { resolvedConfig: launched.resolvedConfig } : {}),
+      ...(launched.configureAttempted ? { configureAttempted: true } : {}),
+    };
   } catch {
     return null;
   } finally {

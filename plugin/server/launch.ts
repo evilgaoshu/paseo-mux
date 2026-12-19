@@ -49,6 +49,12 @@ export interface LaunchDeps {
   defaultLaunchBackend?: LaunchBackend;
 }
 
+/** Authoritative model/thinking observed or confirmed after an in-place reset (`null` = unknown/cleared; never seed stale request). */
+export interface ResetResolvedConfig {
+  readonly model?: string | null;
+  readonly thinkingOption?: string | null;
+}
+
 /** Everything known about a launched agent; enough to persist a Binding. */
 export interface LaunchResult {
   agentName: string;
@@ -61,6 +67,10 @@ export interface LaunchResult {
   cwd: string;
   /** Native session ref as reported by the backend; typically reported before ready (R27). */
   sessionRef: AgentSessionRef | null;
+  /** Authoritative post-reset model/thinking observed or confirmed in the pane (overrides optimistic origin seed). */
+  resolvedConfig?: ResetResolvedConfig;
+  /** True when a post-reset TUI slash configure was already attempted for this fresh session (prevents resending on reuse). */
+  configureAttempted?: boolean;
 }
 
 /**
