@@ -14,6 +14,7 @@ import { createMuxProvider } from "../server/provider.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { capabilitiesFor } from "../server/session-types.js";
 import { SubsessionRegistry } from "../server/subsession-registry.js";
+import { DEFAULT_MAX_SUBAGENT_BYTES, DEFAULT_MAX_SUBAGENT_ITEMS, selectBoundedChildRows } from "../server/subsessions.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, makeFakeAdapter } from "./fake-harness.js";
 
@@ -666,11 +667,11 @@ describe("subsession core contract, routing, isolation & caps", () => {
     }
   });
 
-  it("enforces subagent count cap, per-child item/byte caps with notices, and dead-parent replay cancellation", async () => {
+  it("enforces subagent count cap (most recent), per-child item/byte caps with middle notice, and dead-parent replay cancellation", async () => {
     const spawns: ParentSubagentSpawn[] = [1, 2, 3].map((i) => ({
       toolCallId: `tu-${i}`,
       timelineItemId: `p:t:${i}`,
-      parentOutcome: i === 1 ? "completed" : null,
+      parentOutcome: i === 3 ? "completed" : null,
     }));
     const parentSnapshot = makeSnapshot({
       items: spawns.map((s) => ({
@@ -687,9 +688,15 @@ describe("subsession core contract, routing, isolation & caps", () => {
       subagentSpawns: spawns,
     });
     const bigChild = makeSnapshot({
-      items: [1, 2, 3, 4, 5].map((n) => ({ id: `c1:${n}`, type: "assistant_message" as const, text: `msg ${n}` })),
-      chainIds: ["c1:1", "c1:2", "c1:3", "c1:4", "c1:5"],
-      chainHead: "c1:5",
+      items: [
+        { id: "c3:1", type: "user_message" as const, text: "task instruction" },
+        { id: "c3:2", type: "assistant_message" as const, text: "step 2" },
+        { id: "c3:3", type: "assistant_message" as const, text: "step 3" },
+        { id: "c3:4", type: "assistant_message" as const, text: "step 4" },
+        { id: "c3:5", type: "assistant_message" as const, text: "final conclusion" },
+      ],
+      chainIds: ["c3:1", "c3:2", "c3:3", "c3:4", "c3:5"],
+      chainHead: "c3:5",
       lastTurnEnd: "completed",
     });
     const runningChild = makeSnapshot({
@@ -716,7 +723,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
       ]),
     });
 
-    // Dead parent (listAgents returns []) -> opens readonly; child 1 completes, child 2 settles as canceled (NOT completed!), child 3 omitted by cap.
+    // Dead parent (listAgents returns []) -> opens readonly; child 1 omitted (earliest), child 2 cancels (NOT completed!), child 3 completes with head + middle notice + tail.
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession("dead-capped", bindingOf(makeAgent(), adapter), {
       adapter,
@@ -732,23 +739,29 @@ describe("subsession core contract, routing, isolation & caps", () => {
       expect(session.state.outcome).toBe("readonly");
 
       const openedChildren = events.filter((e) => e.type === "session.opened" && e.sessionId !== "dead-capped");
-      expect(openedChildren.map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["tu-1", "tu-2"]);
+      expect(openedChildren.map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["tu-2", "tu-3"]);
 
-      // Cap notice emitted on parent.
+      // Cap notice emitted on parent describes keeping most recent sub-agents.
       expect(events).toContainEqual(
         expect.objectContaining({
           type: "session.notice",
           sessionId: "dead-capped",
-          notice: expect.objectContaining({ id: "subagent-count-capped" }),
+          notice: expect.objectContaining({
+            id: "subagent-count-capped",
+            description: expect.stringMatching(/most recent 2 sub-agents.*earlier sub-agents are omitted/i),
+          }),
         }),
       );
 
-      // Child 1 truncated at 2 items + truncation notification + completed turn + closed.
-      const c1Items = events.filter((e) => e.type === "timeline.item" && e.sessionId === "tu-1");
-      expect(c1Items).toHaveLength(3);
-      expect(c1Items[2]?.type === "timeline.item" && c1Items[2].item.id).toBe("tu-1:truncated");
-      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-1", state: "completed" }));
-      expect(events).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-1" }));
+      // Child 3 keeps task instruction (c3:1), omission notice at index 1, and final conclusion (c3:5) at index 2.
+      const c3Items = events.filter((e) => e.type === "timeline.item" && e.sessionId === "tu-3");
+      expect(c3Items.map((e) => (e.type === "timeline.item" ? e.item.id : ""))).toEqual([
+        "c3:1",
+        "tu-3:truncated",
+        "c3:5",
+      ]);
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-3", state: "completed" }));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-3" }));
 
       // Child 2 (no terminal evidence on dead parent) settles as canceled, NEVER completed.
       expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-2", state: "canceled" }));
@@ -756,6 +769,280 @@ describe("subsession core contract, routing, isolation & caps", () => {
       expect(events).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-2" }));
     } finally {
       session.close();
+    }
+  });
+
+  it("keeps task prompt + most recent items + full final conclusion with middle omission notice and handles oversized items", () => {
+    // 1. 260-step subagent ending with a 5000-char conclusion (review repro) under default 200-item / 2 MiB budget.
+    const conclusion = `FINAL CONCLUSION: ${"x".repeat(4982)}`;
+    expect(conclusion.length).toBe(5000);
+    const rows260 = [
+      { item: { id: "step:0", type: "user_message" as const, text: "Investigate all modules and write a full report." }, timestamp: "2026-12-19T10:00:00.000Z" },
+      ...Array.from({ length: 258 }, (_, i) => ({
+        item: { id: `step:${i + 1}`, type: "assistant_message" as const, text: `Intermediate step ${i + 1}` },
+        timestamp: "2026-12-19T10:01:00.000Z",
+      })),
+      { item: { id: "step:259", type: "assistant_message" as const, text: conclusion }, timestamp: "2026-12-19T10:02:00.000Z" },
+    ];
+    const bounded260 = selectBoundedChildRows(rows260, "sub-260", DEFAULT_MAX_SUBAGENT_ITEMS, DEFAULT_MAX_SUBAGENT_BYTES);
+    // 1 head + 1 middle omission notice + 199 most recent items = 201 rows.
+    expect(bounded260).toHaveLength(DEFAULT_MAX_SUBAGENT_ITEMS + 1);
+    expect(bounded260[0]?.item.id).toBe("step:0");
+    expect(bounded260[1]?.item).toMatchObject({
+      type: "notification",
+      id: "sub-260:truncated",
+      level: "info",
+    });
+    expect(bounded260[1]?.item.type === "notification" ? bounded260[1].item.message : "").toMatch(/Omitted 60 earlier entries/i);
+    expect(bounded260[2]?.item.id).toBe("step:61");
+    expect(bounded260.at(-1)?.item).toEqual({ id: "step:259", type: "assistant_message", text: conclusion });
+
+    // 2. maxItems = 1 preserves the final conclusion with leading omission notice.
+    const maxOne = selectBoundedChildRows(rows260.slice(0, 5), "sub-one", 1, DEFAULT_MAX_SUBAGENT_BYTES);
+    expect(maxOne.map((r) => r.item.id)).toEqual(["sub-one:truncated", "step:4"]);
+
+    // 3. maxItems = 2 preserves head + middle notice + final conclusion.
+    const maxTwo = selectBoundedChildRows(rows260.slice(0, 5), "sub-two", 2, DEFAULT_MAX_SUBAGENT_BYTES);
+    expect(maxTwo.map((r) => r.item.id)).toEqual(["step:0", "sub-two:truncated", "step:4"]);
+
+    // 4. Huge task prompt capped to <= 25% of maxBytes so final conclusion gets >= 75% verbatim while middle overflows.
+    const maxBytes = 2048;
+    const hugeHead = [
+      { item: { id: "h:0", type: "user_message" as const, text: "P".repeat(3000) } },
+      { item: { id: "h:1", type: "assistant_message" as const, text: "M".repeat(900) } },
+      { item: { id: "h:2", type: "assistant_message" as const, text: `CONCLUSION:${"Z".repeat(900)}` } },
+    ];
+    const boundedHead = selectBoundedChildRows(hugeHead, "sub-head", 200, maxBytes);
+    expect(boundedHead.map((r) => r.item.id)).toEqual(["h:0", "sub-head:truncated", "h:2"]);
+    expect(boundedHead[0]?.item.type === "user_message" ? boundedHead[0].item.text : "").toContain("… [truncated]");
+    expect(Buffer.byteLength(JSON.stringify(boundedHead[0]!.item), "utf8")).toBeLessThanOrEqual(Math.floor(maxBytes / 4));
+    expect(boundedHead[2]?.item).toEqual(hugeHead[2]!.item);
+    const contentBytes =
+      Buffer.byteLength(JSON.stringify(boundedHead[0]!.item), "utf8") +
+      Buffer.byteLength(JSON.stringify(boundedHead[2]!.item), "utf8");
+    expect(contentBytes).toBeLessThanOrEqual(maxBytes);
+
+    // 5. Single oversized text item (with emoji surrogate pairs) truncates UTF-8-safely and never yields empty timeline.
+    const singleOversizedText = [{ item: { id: "big:txt", type: "assistant_message" as const, text: "🚀".repeat(500) } }];
+    const boundedSingleText = selectBoundedChildRows(singleOversizedText, "sub-big-txt", 200, 512);
+    expect(boundedSingleText).toHaveLength(2);
+    expect(boundedSingleText[0]?.item.id).toBe("sub-big-txt:truncated");
+    const lastTextItem = boundedSingleText[1]!.item;
+    expect(lastTextItem.type).toBe("assistant_message");
+    if (lastTextItem.type === "assistant_message") {
+      expect(lastTextItem.text).toContain("… [truncated]");
+      // Verify no broken surrogate half (UTF-8 round-trip preserves string identically).
+      expect(Buffer.from(lastTextItem.text, "utf8").toString("utf8")).toBe(lastTextItem.text);
+      expect(Buffer.byteLength(JSON.stringify(lastTextItem), "utf8")).toBeLessThanOrEqual(512);
+    }
+
+    // 6. Single oversized tool_call item condenses into an info notification within budget.
+    const singleOversizedTool = [
+      {
+        item: {
+          id: "big:tool",
+          type: "tool_call" as const,
+          callId: "c-big",
+          name: "Bash",
+          detail: { type: "shell" as const, command: "cat huge", output: "O".repeat(4000) },
+          status: "completed" as const,
+          error: null,
+        },
+      },
+    ];
+    const boundedSingleTool = selectBoundedChildRows(singleOversizedTool, "sub-big-tool", 200, 512);
+    expect(boundedSingleTool).toHaveLength(2);
+    expect(boundedSingleTool[1]?.item).toMatchObject({ type: "notification", id: "big:tool:oversized", level: "info" });
+    expect(Buffer.byteLength(JSON.stringify(boundedSingleTool[1]!.item), "utf8")).toBeLessThanOrEqual(512);
+  });
+
+  it("retains the most recent 32 subagents in chronological parent-before-child order and keeps deterministic IDs on reopen", async () => {
+    const totalSpawns = 35;
+    const spawns: ParentSubagentSpawn[] = Array.from({ length: totalSpawns }, (_, i) => ({
+      toolCallId: `tu-${String(i + 1).padStart(2, "0")}`,
+      timelineItemId: `p:t:${i + 1}`,
+      parentOutcome: "completed" as const,
+    }));
+    const parentSnapshot = makeSnapshot({
+      items: spawns.map((s) => ({
+        id: s.timelineItemId,
+        type: "tool_call" as const,
+        callId: s.toolCallId,
+        name: "Agent",
+        detail: { type: "sub_agent" as const, log: "" },
+        status: "completed" as const,
+        error: null,
+      })),
+      chainIds: spawns.map((s) => s.timelineItemId),
+      chainHead: spawns.at(-1)!.timelineItemId,
+      subagentSpawns: spawns,
+    });
+    const openedPaths: string[] = [];
+    const childSnap = makeSnapshot({
+      items: [{ id: "c:1", type: "assistant_message", text: "done" }],
+      chainIds: ["c:1"],
+      chainHead: "c:1",
+      lastTurnEnd: "completed",
+    });
+    const base = makeFakeAdapter();
+    const adapter = {
+      ...base,
+      openTranscript: () => makeMemoryReader(parentSnapshot),
+      subagents: {
+        supportsNesting: false,
+        discover: async () =>
+          spawns.map((s) => ({
+            canonicalId: s.toolCallId,
+            parentCanonicalId: null,
+            toolCallId: s.toolCallId,
+            parentTimelineItemId: s.timelineItemId,
+            locator: { path: `memory://${s.toolCallId}`, nativeSessionKey: s.toolCallId },
+          })),
+        openSubagentTranscript: (locator: TranscriptLocator) => {
+          openedPaths.push(locator.path);
+          return makeMemoryReader(childSnap);
+        },
+        childTurnState: () => "completed" as const,
+      },
+    };
+
+    const backend = makeMockBackendClient([makeAgent()]);
+    const provider = createMuxProvider(adapter, async () => "/tmp/fake.sock", { createClient: async () => backend.client });
+    const conn = await provider.connect({ versions: [1], capabilities: [...capabilitiesFor(adapter)] });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((ev) => events.push(ev));
+    try {
+      const binding = bindingOf(makeAgent(), adapter);
+      await conn.send({
+        type: "session.open",
+        requestId: "cap35-1",
+        sessionId: "main-cap35",
+        config: sessionConfig,
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await new Promise((r) => setTimeout(r, 60));
+
+      const expectedIds = spawns.slice(3).map((s) => s.toolCallId);
+      const firstOpened = events
+        .filter((e): e is Extract<ProviderEvent, { type: "session.opened" }> => e.type === "session.opened" && e.sessionId !== "main-cap35")
+        .map((e) => e.sessionId);
+      expect(firstOpened).toEqual(expectedIds);
+      // Earliest 3 omitted subagent transcripts were never opened/read.
+      expect(openedPaths).not.toContain("memory://tu-01");
+      expect(openedPaths).not.toContain("memory://tu-02");
+      expect(openedPaths).not.toContain("memory://tu-03");
+
+      // Reopen produces the exact same deterministic IDs in the exact same chronological order.
+      await conn.send({ type: "session.close", requestId: "cap35-close", sessionId: "main-cap35" });
+      await new Promise((r) => setTimeout(r, 20));
+      events.length = 0;
+
+      await conn.send({
+        type: "session.open",
+        requestId: "cap35-2",
+        sessionId: "main-cap35",
+        config: sessionConfig,
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      const secondOpened = events
+        .filter((e): e is Extract<ProviderEvent, { type: "session.opened" }> => e.type === "session.opened" && e.sessionId !== "main-cap35")
+        .map((e) => e.sessionId);
+      expect(secondOpened).toEqual(expectedIds);
+    } finally {
+      await conn.close();
+    }
+
+    // Nested cap check: parent-before-child ordering preserved while selecting newest subtrees.
+    const nestRoot = makeSnapshot({
+      items: ["n:1", "n:2", "n:3"].map((id, i) => ({
+        id,
+        type: "tool_call" as const,
+        callId: `tu-n${i + 1}`,
+        name: "Agent",
+        detail: { type: "sub_agent" as const, log: "" },
+        status: "completed" as const,
+        error: null,
+      })),
+      chainIds: ["n:1", "n:2", "n:3"],
+      chainHead: "n:3",
+      subagentSpawns: [1, 2, 3].map((i) => ({
+        toolCallId: `tu-n${i}`,
+        timelineItemId: `n:${i}`,
+        parentOutcome: "completed" as const,
+      })),
+    });
+    const n2Snap = makeSnapshot({
+      items: ["n2:a", "n2:b"].map((id, i) => ({
+        id,
+        type: "tool_call" as const,
+        callId: `tu-n2-${i + 1}`,
+        name: "Agent",
+        detail: { type: "sub_agent" as const, log: "" },
+        status: "completed" as const,
+        error: null,
+      })),
+      chainIds: ["n2:a", "n2:b"],
+      chainHead: "n2:b",
+      lastTurnEnd: "completed",
+      subagentSpawns: [
+        { toolCallId: "tu-n2-1", timelineItemId: "n2:a", parentOutcome: "completed" },
+        { toolCallId: "tu-n2-2", timelineItemId: "n2:b", parentOutcome: "completed" },
+      ],
+    });
+    const nestAdapter = buildFakeSubagentAdapter({
+      parentSnapshot: nestRoot,
+      supportsNesting: true,
+      discover: async (ctx) => {
+        if (ctx.parentCanonicalId === null) {
+          return [1, 2, 3].map((i) => ({
+            canonicalId: `tu-n${i}`,
+            parentCanonicalId: null,
+            toolCallId: `tu-n${i}`,
+            parentTimelineItemId: `n:${i}`,
+            locator: { path: `memory://n-${i}`, nativeSessionKey: `n-${i}` },
+            childAgentId: `a-n${i}`,
+          }));
+        }
+        if (ctx.parentCanonicalId === "tu-n2") {
+          return [
+            { canonicalId: "tu-n2-1", parentCanonicalId: "tu-n2", toolCallId: "tu-n2-1", parentTimelineItemId: "n2:a", locator: { path: "memory://n-2-1", nativeSessionKey: "n-2-1" } },
+            { canonicalId: "tu-n2-2", parentCanonicalId: "tu-n2", toolCallId: "tu-n2-2", parentTimelineItemId: "n2:b", locator: { path: "memory://n-2-2", nativeSessionKey: "n-2-2" } },
+          ];
+        }
+        return [];
+      },
+      childSnapshots: new Map([
+        ["memory://n-1", childSnap],
+        ["memory://n-2", n2Snap],
+        ["memory://n-3", childSnap],
+        ["memory://n-2-1", childSnap],
+        ["memory://n-2-2", childSnap],
+      ]),
+    });
+    const nestEvents: ProviderEvent[] = [];
+    const nestSession = new MuxHarnessSession("nest-cap", bindingOf(makeAgent(), nestAdapter), {
+      adapter: nestAdapter,
+      subsessionMaxCount: 3,
+      listAgents: async () => [makeAgent()],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => nestEvents.push(ev),
+    });
+    try {
+      await nestSession.open(sessionConfig, "replay");
+      const openedIds = nestEvents
+        .filter((e): e is Extract<ProviderEvent, { type: "session.opened" }> => e.type === "session.opened" && e.sessionId !== "nest-cap")
+        .map((e) => e.sessionId);
+      // Keeps newest subtrees (tu-n3, tu-n2 + its newest child tu-n2-2), emitted parent-before-child & chronologically!
+      expect(openedIds).toEqual(["tu-n2", "tu-n2-2", "tu-n3"]);
+    } finally {
+      nestSession.close();
     }
   });
 
@@ -852,6 +1139,284 @@ describe("subsession core contract, routing, isolation & caps", () => {
           e.type === "timeline.item" && e.sessionId === "tu-d1" && e.item.id === "d1:t1",
       );
       expect(d1ToolItem?.item.type === "tool_call" && d1ToolItem.item.detail.type === "sub_agent" ? d1ToolItem.item.detail.childSessionId : null).toBe("tu-d2");
+    } finally {
+      session.close();
+    }
+  });
+
+  it("cancels unsettled running subsessions before session.closed in both close orders without duplicating settled turns (P2-1)", async () => {
+    const parentSnapshot = makeSnapshot({
+      items: [
+        { id: "p:run", type: "tool_call", callId: "tu-running", name: "Agent", detail: { type: "sub_agent", log: "" }, status: "running", error: null },
+        { id: "p:done", type: "tool_call", callId: "tu-done", name: "Agent", detail: { type: "sub_agent", log: "ok" }, status: "completed", error: null },
+      ],
+      chainIds: ["p:run", "p:done"],
+      chainHead: "p:done",
+      subagentSpawns: [
+        { toolCallId: "tu-running", timelineItemId: "p:run", parentOutcome: null },
+        { toolCallId: "tu-done", timelineItemId: "p:done", parentOutcome: "completed" },
+      ],
+    });
+    const runningSnap = makeSnapshot({
+      items: [{ id: "r:1", type: "user_message", text: "still running" }],
+      chainIds: ["r:1"],
+      chainHead: "r:1",
+      turnState: "working",
+    });
+    const doneSnap = makeSnapshot({
+      items: [{ id: "d:1", type: "assistant_message", text: "already finished" }],
+      chainIds: ["d:1"],
+      chainHead: "d:1",
+      lastTurnEnd: "completed",
+    });
+    const adapter = buildFakeSubagentAdapter({
+      parentSnapshot,
+      discover: async () => [
+        { canonicalId: "tu-running", parentCanonicalId: null, toolCallId: "tu-running", parentTimelineItemId: "p:run", locator: { path: "memory://run", nativeSessionKey: "run" } },
+        { canonicalId: "tu-done", parentCanonicalId: null, toolCallId: "tu-done", parentTimelineItemId: "p:done", locator: { path: "memory://done", nativeSessionKey: "done" } },
+      ],
+      childSnapshots: new Map([
+        ["memory://run", runningSnap],
+        ["memory://done", doneSnap],
+      ]),
+    });
+
+    // Order A: Child closed BEFORE parent (Paseo's clearBinding() close order via provider session.close on child).
+    const backendA = makeMockBackendClient([makeAgent()]);
+    const providerA = createMuxProvider(adapter, async () => "/tmp/fake-a.sock", { createClient: async () => backendA.client });
+    const connA = await providerA.connect({ versions: [1], capabilities: [...capabilitiesFor(adapter)] });
+    const eventsA: ProviderEvent[] = [];
+    connA.onEvent((ev) => eventsA.push(ev));
+    try {
+      const binding = bindingOf(makeAgent(), adapter);
+      await connA.send({
+        type: "session.open",
+        requestId: "open-a",
+        sessionId: "main-a",
+        config: sessionConfig,
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      eventsA.length = 0;
+
+      // Close running child first, then already-settled child, then parent.
+      await connA.send({ type: "session.close", requestId: "close-run", sessionId: "tu-running" });
+      await connA.send({ type: "session.close", requestId: "close-done", sessionId: "tu-done" });
+      await connA.send({ type: "session.close", requestId: "close-main", sessionId: "main-a" });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const cancelIdx = eventsA.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
+      const closedIdx = eventsA.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
+      expect(cancelIdx).toBeGreaterThan(-1);
+      expect(closedIdx).toBeGreaterThan(cancelIdx);
+      expect(eventsA.some((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "completed")).toBe(false);
+
+      // Already-settled child emits session.closed with NO duplicate session.turn.
+      expect(eventsA.filter((e) => e.type === "session.turn" && e.sessionId === "tu-done")).toEqual([]);
+      expect(eventsA).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-done" }));
+      for (const ev of eventsA) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      await connA.close();
+    }
+
+    // Order B1: Parent closed BEFORE child via provider session.close on parent.
+    const backendB = makeMockBackendClient([makeAgent()]);
+    const providerB = createMuxProvider(adapter, async () => "/tmp/fake-b.sock", { createClient: async () => backendB.client });
+    const connB = await providerB.connect({ versions: [1], capabilities: [...capabilitiesFor(adapter)] });
+    const eventsB: ProviderEvent[] = [];
+    connB.onEvent((ev) => eventsB.push(ev));
+    try {
+      const binding = bindingOf(makeAgent(), adapter);
+      await connB.send({
+        type: "session.open",
+        requestId: "open-b",
+        sessionId: "main-b",
+        config: sessionConfig,
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      eventsB.length = 0;
+
+      await connB.send({ type: "session.close", requestId: "close-parent-first", sessionId: "main-b" });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const cancelIdx = eventsB.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
+      const childClosedIdx = eventsB.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
+      const parentClosedIdx = eventsB.findIndex((e) => e.type === "session.closed" && e.sessionId === "main-b");
+      expect(cancelIdx).toBeGreaterThan(-1);
+      expect(childClosedIdx).toBeGreaterThan(cancelIdx);
+      expect(parentClosedIdx).toBeGreaterThan(childClosedIdx);
+      expect(eventsB.filter((e) => e.type === "session.turn" && e.sessionId === "tu-done")).toEqual([]);
+      expect(eventsB).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-done" }));
+      for (const ev of eventsB) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      await connB.close();
+    }
+
+    // Order B2: Direct MuxHarnessSession.close() genuinely delivers child cancel + closed via deps.emit before aborting!
+    const directEvents: ProviderEvent[] = [];
+    const directAgent = makeAgent();
+    const directSession = new MuxHarnessSession("direct-close", bindingOf(directAgent, adapter), {
+      adapter,
+      listAgents: async () => [directAgent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => directEvents.push(ev),
+    });
+    await directSession.open(sessionConfig, "replay");
+    directEvents.length = 0;
+    directSession.close();
+    expect(directSession.isAborted).toBe(true);
+    const directCancelIdx = directEvents.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
+    const directClosedIdx = directEvents.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
+    expect(directCancelIdx).toBeGreaterThan(-1);
+    expect(directClosedIdx).toBeGreaterThan(directCancelIdx);
+    expect(directEvents.filter((e) => e.type === "session.turn" && e.sessionId === "tu-done")).toEqual([]);
+    expect(directEvents).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-done" }));
+    for (const ev of directEvents) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+  });
+
+  it("settles running subsessions once parent transcript records explicit terminal outcomes without false or duplicate turns (P2-2)", async () => {
+    const makeParentSnap = (
+      outcomes: Record<"tu-comp" | "tu-fail" | "tu-canc" | "tu-still", "completed" | "failed" | "canceled" | null>,
+      extraItemId?: string,
+    ): TranscriptSnapshot => {
+      const spawns: ParentSubagentSpawn[] = (["tu-comp", "tu-fail", "tu-canc", "tu-still"] as const).map((id) => ({
+        toolCallId: id,
+        timelineItemId: `p:${id}`,
+        parentOutcome: outcomes[id],
+      }));
+      const items = [
+        ...spawns.map((s) => ({
+          id: s.timelineItemId,
+          type: "tool_call" as const,
+          callId: s.toolCallId,
+          name: "Agent",
+          detail: { type: "sub_agent" as const, log: "" },
+          status: (s.parentOutcome ?? "running") as "running" | "completed" | "failed" | "canceled",
+          error: null,
+        })),
+        ...(extraItemId ? [{ id: extraItemId, type: "assistant_message" as const, text: `update ${extraItemId}` }] : []),
+      ];
+      return makeSnapshot({
+        items,
+        chainIds: items.map((i) => i.id),
+        chainHead: items.at(-1)!.id,
+        subagentSpawns: spawns,
+      });
+    };
+
+    let currentParent: TranscriptSnapshot | Error = makeParentSnap({
+      "tu-comp": null,
+      "tu-fail": null,
+      "tu-canc": null,
+      "tu-still": null,
+    });
+    const runningChildSnap = makeSnapshot({
+      items: [{ id: "c:u1", type: "user_message", text: "working..." }],
+      chainIds: ["c:u1"],
+      chainHead: "c:u1",
+      turnState: "working",
+    });
+    const base = makeFakeAdapter();
+    const adapter = {
+      ...base,
+      openTranscript: (): TranscriptReader => ({
+        async snapshot() {
+          if (currentParent instanceof Error) throw currentParent;
+          return currentParent;
+        },
+        subscribe: () => () => {},
+        close() {},
+      }),
+      subagents: {
+        supportsNesting: false,
+        discover: async () =>
+          (["tu-comp", "tu-fail", "tu-canc", "tu-still"] as const).map((id) => ({
+            canonicalId: id,
+            parentCanonicalId: null,
+            toolCallId: id,
+            parentTimelineItemId: `p:${id}`,
+            locator: { path: `memory://${id}`, nativeSessionKey: id },
+          })),
+        openSubagentTranscript: () => makeMemoryReader(runningChildSnap),
+        childTurnState: ({ parentSpawn }: { parentSpawn?: ParentSubagentSpawn }) => parentSpawn?.parentOutcome ?? ("running" as const),
+      },
+    };
+
+    const events: ProviderEvent[] = [];
+    const agent = makeAgent();
+    const session = new MuxHarnessSession("p22-parent", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open(sessionConfig, "replay");
+      // All 4 opened in running state (`started`).
+      for (const id of ["tu-comp", "tu-fail", "tu-canc", "tu-still"]) {
+        expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: id, state: "started" }));
+      }
+      events.length = 0;
+
+      // 1. Parent update still has parentOutcome === null for all -> ZERO terminal turns emitted.
+      currentParent = makeParentSnap({ "tu-comp": null, "tu-fail": null, "tu-canc": null, "tu-still": null }, "p:tick-1");
+      await session.live.reconcile();
+      expect(events.filter((e) => e.type === "session.turn" && e.sessionId !== "p22-parent")).toEqual([]);
+
+      // 2. Transient parent transcript read failure -> ZERO terminal turns emitted (unknown != finished).
+      currentParent = new Error("ENOENT transient");
+      await session.live.reconcile();
+      expect(events.filter((e) => e.type === "session.turn" && e.sessionId !== "p22-parent")).toEqual([]);
+
+      // 3. Explicit parent outcomes arrive for 3 children while tu-still stays null.
+      currentParent = makeParentSnap(
+        { "tu-comp": "completed", "tu-fail": "failed", "tu-canc": "canceled", "tu-still": null },
+        "p:tick-2",
+      );
+      await session.live.reconcile();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const childTurns = events.filter(
+        (e): e is Extract<ProviderEvent, { type: "session.turn" }> => e.type === "session.turn" && e.sessionId !== "p22-parent",
+      );
+      expect(childTurns.map((e) => [e.sessionId, e.state])).toEqual([
+        ["tu-comp", "completed"],
+        ["tu-fail", "failed"],
+        ["tu-canc", "canceled"],
+      ]);
+      expect(childTurns.some((e) => e.sessionId === "tu-still")).toBe(false);
+
+      // 4. Subsequent parent snapshot must NOT emit duplicate terminal turns for already-settled children.
+      events.length = 0;
+      currentParent = makeParentSnap(
+        { "tu-comp": "completed", "tu-fail": "failed", "tu-canc": "canceled", "tu-still": null },
+        "p:tick-3",
+      );
+      await session.live.reconcile();
+      expect(events.filter((e) => e.type === "session.turn" && e.sessionId !== "p22-parent")).toEqual([]);
+
+      // 5. Closing chat cancels ONLY tu-still; settled children emit session.closed with NO duplicate turn.
+      session.close();
+      const closeChildTurns = events.filter(
+        (e): e is Extract<ProviderEvent, { type: "session.turn" }> => e.type === "session.turn" && e.sessionId !== "p22-parent",
+      );
+      expect(closeChildTurns.map((e) => [e.sessionId, e.state])).toEqual([["tu-still", "canceled"]]);
+      for (const id of ["tu-comp", "tu-fail", "tu-canc", "tu-still"]) {
+        expect(events).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: id }));
+      }
+      for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
     } finally {
       session.close();
     }

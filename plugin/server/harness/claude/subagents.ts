@@ -139,7 +139,11 @@ export function createClaudeSubagentSupport(
         matched.set(spawn.toolCallId, {
           canonicalId: spawn.toolCallId, parentCanonicalId: ctx.parentCanonicalId, toolCallId: spawn.toolCallId,
           parentTimelineItemId: spawn.timelineItemId,
-          locator: { path: confinedJsonl, nativeSessionKey: `${ctx.parentLocator.nativeSessionKey}:sub:${agentId}` },
+          locator: {
+            path: confinedJsonl,
+            nativeSessionKey: `${ctx.parentLocator.nativeSessionKey}:sub:${agentId}`,
+            ...(pathCtx ? { pathContext: pathCtx } : {}),
+          } as TranscriptLocator,
           title: spawn.title ?? bounded(meta?.agentType, 256), description: spawn.description ?? bounded(meta?.description, 2048),
           cwd: ctx.cwd,
           cancelledWithParentTurn: meta?.requestShape === "background" ? false : meta?.requestShape === "foreground" ? true : spawn.cancelledWithParentTurn,
@@ -154,13 +158,23 @@ export function createClaudeSubagentSupport(
       if (parentSpawn?.parentOutcome === "failed" || parentSpawn?.parentOutcome === "canceled") return parentSpawn.parentOutcome;
       if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
       if (childSnapshot.lastTurnEnd === "error") return "failed";
+      const hasPendingGrandchild = Boolean(childSnapshot.subagentSpawns?.some((s) => s.parentOutcome === null));
+      const lastItem = childSnapshot.items.at(-1);
+      // A subagent that finishes via `SubagentHandback` (tool_use + tool_result with no trailing `end_turn` line)
+      // leaves `turnState === "working"` with its final `assistant_message` at the tail. Honor explicit completion
+      // evidence (`parentOutcome` or `meta.finished`) while still treating resumed/in-progress turns (trailing user
+      // prompt or tool call) as `"running"`.
+      const completedViaHandback =
+        lastItem?.type === "assistant_message" &&
+        !hasPendingGrandchild &&
+        (discovered.statusHint === "completed" || parentSpawn?.parentOutcome === "completed");
+      if (completedViaHandback) return "completed";
       if (childSnapshot.turnState === "working") return "running";
       if (parentSpawn?.parentOutcome === "completed") return "completed";
-      const hasPendingGrandchild = Boolean(childSnapshot.subagentSpawns?.some((s) => s.parentOutcome === null));
       if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed" && !hasPendingGrandchild) {
         return "completed";
       }
-      if (discovered.statusHint === "completed" && !hasPendingGrandchild && childSnapshot.items.at(-1)?.type !== "user_message") {
+      if (discovered.statusHint === "completed" && !hasPendingGrandchild && lastItem?.type !== "user_message") {
         return "completed";
       }
       return "running";

@@ -15,6 +15,15 @@
       "metaFile": "claude/trust-prompt.meta.json",
       "expectedStatus": "blocked",
       "expectedDialog": true,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "trust-prompt-v2.1.332",
+      "screenFile": "claude/trust-prompt-v2.1.332.screen.txt",
+      "metaFile": "claude/trust-prompt-v2.1.332.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
       "cliVersion": "2.1.332 (Claude Code)"
     },
     {
@@ -1068,14 +1077,14 @@
       "scenario": "trust-prompt-allow",
       "metaFile": "claude/trust-prompt-allow.meta.json",
       "stepCount": 3,
-      "cliVersion": "2.1.332 (Claude Code)"
+      "cliVersion": "2.1.353 (Claude Code)"
     },
     {
       "agent": "claude",
       "scenario": "trust-prompt-deny",
       "metaFile": "claude/trust-prompt-deny.meta.json",
       "stepCount": 2,
-      "cliVersion": "2.1.332 (Claude Code)"
+      "cliVersion": "2.1.353 (Claude Code)"
     },
     {
       "agent": "codex",
@@ -1184,7 +1193,7 @@
     }
   ],
   "cliVersions": {
-    "claude": "2.1.352 (Claude Code)",
+    "claude": "2.1.353 (Claude Code)",
     "codex": "codex-cli 0.178.0",
     "agy": "1.6.0",
     "pi": "1.10.0"

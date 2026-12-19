@@ -215,6 +215,8 @@ export interface TranscriptSnapshot {
   turnState: "idle" | "working" | "unknown";
   lastTurnEnd?: NativeTurnEnd;
   lastTurnEndId?: string;
+  /** Native entry id of the latest non-user turn trigger (e.g. background task wakeup) in the active branch. */
+  lastSystemTurnStartId?: string;
   /** P3.5: last user-selected model (`provider/id`) from the active chain; undefined when the chain records none. */
   model?: string;
   /** P3.5: last recorded thinking level (`null` = off/cleared); undefined when the chain records none (use the live config). */
@@ -695,7 +697,7 @@ export interface HarnessAdapter {
   foldTranscriptLines?: TranscriptLineFolder;
   /** Optional custom transcript summarizer for overview facts (bypasses `TranscriptSummaryCache` when provided). */
   summarizeTranscript?(ref: AgentSessionRef, ctx: HarnessHostContext & { cwd: string; deadlineMs: number; signal?: AbortSignal }): Promise<TranscriptRead | null>;
-  resolveTranscript(ref: AgentSessionRef | null, ctx: { cwd: string; pane?: PaneObservation }): Promise<TranscriptLocator | null>;
+  resolveTranscript(ref: AgentSessionRef | null, ctx: { cwd: string; pane?: PaneObservation; remote?: boolean }): Promise<TranscriptLocator | null>;
   nativeSessionKey(ref: AgentSessionRef): string;
   openTranscript(locator: TranscriptLocator): TranscriptReader;
   /** Process-local input endpoint; identity survives pane moves, not process replacement. */

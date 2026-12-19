@@ -1,3 +1,4 @@
+import { remoteHostOf } from "../shared/remote.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import { InputValidationFreezeError, type SubscriptionEventEnvelope } from "./backend/types.js";
 import { recordSubmittedMessage } from "./binding.js";
@@ -329,6 +330,7 @@ export async function attachDeferredTranscriptReader(
       locator = await session.adapter.resolveTranscript(state.binding.sessionRef, {
         cwd: state.binding.cwd,
         pane: session.observation,
+        remote: remoteHostOf(state.paneId) !== null || remoteHostOf(state.binding.terminalId) !== null,
       });
     } catch (err) {
       if (!session.isAborted) {
@@ -365,7 +367,10 @@ export async function attachDeferredTranscriptReader(
   if (!session.lazySessionRef || !state.binding.sessionRef) return null;
   let locator;
   try {
-    locator = await session.adapter.resolveTranscript(state.binding.sessionRef, { cwd: state.binding.cwd });
+    locator = await session.adapter.resolveTranscript(state.binding.sessionRef, {
+      cwd: state.binding.cwd,
+      remote: (state.paneId !== null && remoteHostOf(state.paneId) !== null) || remoteHostOf(state.binding.terminalId) !== null,
+    });
   } catch (err) {
     if (!session.isAborted) {
       const backendErrorCode = extractErrorCode(err);

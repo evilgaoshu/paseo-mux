@@ -342,7 +342,13 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
         ].join("\n")}\n`,
       );
       await writeFile(join(env.subagentsDir, "agent-ac2.meta.json"), j({ toolUseId: "tu-c2", finished: true }));
-      await writeFile(join(env.subagentsDir, "agent-ac2.jsonl"), `${j({ type: "user", uuid: "c2-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "capped" } })}\n`);
+      await writeFile(
+        join(env.subagentsDir, "agent-ac2.jsonl"),
+        `${[
+          j({ type: "user", uuid: "c2-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "recent task" } }),
+          j({ type: "assistant", uuid: "c2-a1", parentUuid: "c2-u1", isSidechain: true, message: { id: "c2m1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "recent final conclusion" }] } }),
+        ].join("\n")}\n`,
+      );
       await remote.pushParentUpdate();
       await new Promise((r) => setTimeout(r, 80));
       expect(remote.events.filter((e) => e.type === "session.opened" && e.sessionId !== "claude-live")).toEqual([]);
@@ -350,7 +356,7 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
       remote.session.close();
     }
 
-    // 2. Local live caps: maxCount=1 omits tu-c2 with notice; maxItems=1 truncates tu-c1 with notice.
+    // 2. Local live caps: maxCount=1 keeps MOST RECENT (tu-c2) & omits earlier (tu-c1) with notice; maxItems=1 keeps final conclusion of tu-c2 with notice.
     const local = await openLiveClaudeSession({
       sessionId: sid,
       cwd: env.cwd,
@@ -359,9 +365,20 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
       subsessionMaxItems: 1,
     });
     try {
-      expect(local.events.filter((e) => e.type === "session.opened" && e.sessionId !== "claude-live").map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["tu-c1"]);
-      expect(local.events).toContainEqual(expect.objectContaining({ type: "session.notice", notice: expect.objectContaining({ id: "subagent-count-capped" }) }));
-      expect(local.events.some((e) => e.type === "timeline.item" && e.sessionId === "tu-c1" && e.item.id === "tu-c1:truncated")).toBe(true);
+      expect(local.events.filter((e) => e.type === "session.opened" && e.sessionId !== "claude-live").map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["tu-c2"]);
+      expect(local.events).toContainEqual(
+        expect.objectContaining({
+          type: "session.notice",
+          notice: expect.objectContaining({
+            id: "subagent-count-capped",
+            description: expect.stringMatching(/most recent 1 sub-agents.*earlier sub-agents are omitted/i),
+          }),
+        }),
+      );
+      const c2Items = local.events.filter((e) => e.type === "timeline.item" && e.sessionId === "tu-c2");
+      expect(c2Items.map((e) => (e.type === "timeline.item" ? e.item.type : ""))).toEqual(["notification", "assistant_message"]);
+      expect(c2Items[0]?.type === "timeline.item" ? c2Items[0].item.id : "").toBe("tu-c2:truncated");
+      expect(c2Items[1]?.type === "timeline.item" && c2Items[1].item.type === "assistant_message" ? c2Items[1].item.text : "").toBe("recent final conclusion");
     } finally {
       local.session.close();
     }
@@ -517,5 +534,167 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
     } finally {
       session.close();
     }
+  });
+
+  it("streams SubagentHandback full reply to completed without trailing end_turn, bounds live initial/oversized timelines, and cancels live running children on close (both orders)", async () => {
+    // 1. Live SubagentHandback completion without trailing end_turn + live bounded initial timeline (head + middle notice + tail).
+    const sid = "sess-live-handback-p12";
+    const env = await makeTempClaudeEnv(sid);
+    await writeFile(
+      env.sessionPath,
+      `${j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Delegate handback" } })}\n`,
+    );
+
+    const { session, events, pushParentUpdate } = await openLiveClaudeSession({
+      sessionId: sid,
+      cwd: env.cwd,
+      configDir: env.configDir,
+      subsessionMaxItems: 2,
+      subsessionMaxBytes: 16_384,
+    });
+
+    try {
+      const fullReport = `FULL HANDBACK CONCLUSION:\n${"R".repeat(5200)}`;
+      await appendFile(
+        env.sessionPath,
+        `${[
+          j({
+            type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+            message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-hb", name: "Agent", input: { subagent_type: "Explore", description: "Handback worker" } }] },
+          }),
+          j({
+            type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false,
+            toolUseResult: { isAsync: true, status: "async_launched", agentId: "ahb1" },
+            message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-hb", content: "Async launched" }] },
+          }),
+        ].join("\n")}\n`,
+      );
+      await pushParentUpdate();
+
+      // Create subagent with 4 items ending in SubagentHandback (tool_use + tool_result, NO trailing end_turn assistant line!).
+      await mkdir(env.subagentsDir, { recursive: true });
+      await writeFile(
+        join(env.subagentsDir, "agent-ahb1.meta.json"),
+        j({ agentType: "Explore", description: "Handback worker", toolUseId: "tu-hb", spawnDepth: 1, requestShape: "background", finished: true }),
+      );
+      await writeFile(
+        join(env.subagentsDir, "agent-ahb1.jsonl"),
+        `${[
+          j({ type: "user", uuid: "hb-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "Do full audit" } }),
+          j({ type: "assistant", uuid: "hb-a1", parentUuid: "hb-u1", isSidechain: true, message: { id: "hbm1", role: "assistant", stop_reason: "tool_use", content: [{ type: "text", text: "middle 1" }] } }),
+          j({ type: "assistant", uuid: "hb-a2", parentUuid: "hb-a1", isSidechain: true, message: { id: "hbm2", role: "assistant", stop_reason: "tool_use", content: [{ type: "text", text: "middle 2" }] } }),
+          j({ type: "assistant", uuid: "hb-a3", parentUuid: "hb-a2", isSidechain: true, message: { id: "hbm3", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "hb-call-1", name: "SubagentHandback", input: { message: fullReport } }] } }),
+          j({ type: "user", uuid: "hb-r3", parentUuid: "hb-a3", isSidechain: true, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "hb-call-1", content: "Your report is noted. It goes out unless you are told that it was not sent." }] } }),
+        ].join("\n")}\n`,
+      );
+      await appendFile(
+        env.sessionPath,
+        `${j({ type: "user", uuid: "tn1", parentUuid: "r1", isSidechain: false, origin: { kind: "task-notification" }, turnOrigin: "task_notification", message: { role: "user", content: "<task-notification><task-id>ahb1</task-id><tool-use-id>tu-hb</tool-use-id><status>completed</status></task-notification>" } })}\n`,
+      );
+      await pushParentUpdate();
+
+      // Must settle as "completed" (NOT stuck in "running" despite no trailing end_turn!), keeping head + middle notice + full 5200+ char handback conclusion.
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "tu-hb" && e.state === "completed"));
+      const hbItems = events
+        .filter((e): e is Extract<ProviderEvent, { type: "timeline.item" }> => e.type === "timeline.item" && e.sessionId === "tu-hb")
+        .map((e) => e.item);
+      expect(hbItems.map((i) => i.type)).toEqual(["user_message", "notification", "assistant_message"]);
+      expect(hbItems[0]?.type === "user_message" ? hbItems[0].text : "").toBe("Do full audit");
+      expect(hbItems[1]?.id).toBe("tu-hb:truncated");
+      expect(hbItems[2]?.type === "assistant_message" ? hbItems[2].text : "").toBe(fullReport);
+      expect(hbItems.some((i) => i.type === "tool_call")).toBe(false);
+    } finally {
+      session.close();
+    }
+
+    // 2. P2-1 in LiveSubsessionRunner: BOTH close orders (child-first via provider session.close AND parent-first via session.close()).
+    const sidClose = "sess-live-close-orders";
+    const envClose = await makeTempClaudeEnv(sidClose);
+    await mkdir(envClose.subagentsDir, { recursive: true });
+    await writeFile(
+      envClose.sessionPath,
+      `${[
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Run two" } }),
+        j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-live-run", name: "Agent", input: { description: "Still running" } }] } }),
+        j({ type: "assistant", uuid: "a2", parentUuid: "a1", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-live-done", name: "Agent", input: { description: "Already done" } }] } }),
+      ].join("\n")}\n`,
+    );
+    await writeFile(join(envClose.subagentsDir, "agent-alrun.meta.json"), j({ toolUseId: "tu-live-run", requestShape: "background" }));
+    await writeFile(join(envClose.subagentsDir, "agent-alrun.jsonl"), `${j({ type: "user", uuid: "lr-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "working" } })}\n`);
+    await writeFile(join(envClose.subagentsDir, "agent-aldone.meta.json"), j({ toolUseId: "tu-live-done", requestShape: "background", finished: true }));
+    await writeFile(
+      join(envClose.subagentsDir, "agent-aldone.jsonl"),
+      `${[
+        j({ type: "user", uuid: "ld-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "quick" } }),
+        j({ type: "assistant", uuid: "ld-a1", parentUuid: "ld-u1", isSidechain: true, message: { id: "ldm1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } }),
+      ].join("\n")}\n`,
+    );
+
+    // Order A: Child closed before parent via provider session.close (handleExternalClose).
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = envClose.configDir;
+    const agent = makeClaudeAgent(sidClose, envClose.cwd);
+    const client: PaneBackendClient = {
+      ping: async () => ({ type: "pong", version: "0.1.0", protocol: 1 }),
+      integrationList: async () => ({ type: "integration_list", integrations: [] }),
+      request: mockBackendRequest(async (method) => {
+        if (method === "agent.list") return { type: "agents", agents: [agent] };
+        if (method === "pane.list") return { type: "panes", panes: [] };
+        if (method === "pane.process_info") {
+          return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: process.pid, tty: "/dev/pts/1", foreground_processes: [{ pid: process.pid, name: "claude", argv: ["claude"] }] } };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      dispose: () => {},
+    };
+    const provider = createMuxProvider(claudeAdapter, async () => "/tmp/live-close-a.sock", { createClient: async () => client });
+    const conn = await provider.connect({ versions: [1], capabilities: [...capabilitiesFor(claudeAdapter)] });
+    const evA: ProviderEvent[] = [];
+    conn.onEvent((e) => evA.push(e));
+    try {
+      const binding = bindingOf(agent, claudeAdapter);
+      await conn.send({
+        type: "session.open",
+        requestId: "open-ca",
+        sessionId: "main-ca",
+        config: makeConfig(envClose.cwd),
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await waitFor(() => evA.some((e) => e.type === "session.ready" && e.sessionId === "main-ca"));
+      evA.length = 0;
+
+      await conn.send({ type: "session.close", requestId: "close-r", sessionId: "tu-live-run" });
+      await conn.send({ type: "session.close", requestId: "close-d", sessionId: "tu-live-done" });
+      await waitFor(() => evA.some((e) => e.type === "request.completed" && e.requestId === "close-d"));
+
+      const cancelIdx = evA.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-live-run" && e.state === "canceled");
+      const closedIdx = evA.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-live-run");
+      expect(cancelIdx).toBeGreaterThan(-1);
+      expect(closedIdx).toBeGreaterThan(cancelIdx);
+      expect(evA.filter((e) => e.type === "session.turn" && e.sessionId === "tu-live-done")).toEqual([]);
+      expect(evA).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-live-done" }));
+    } finally {
+      await conn.close();
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    }
+
+    // Order B: Parent closed before child via MuxHarnessSession.close() -> LiveSubsessionRunner.close().
+    const { session: sessB, events: evB } = await openLiveClaudeSession({
+      sessionId: sidClose,
+      cwd: envClose.cwd,
+      configDir: envClose.configDir,
+    });
+    evB.length = 0;
+    sessB.close();
+    const cancelIdxB = evB.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-live-run" && e.state === "canceled");
+    const closedIdxB = evB.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-live-run");
+    expect(cancelIdxB).toBeGreaterThan(-1);
+    expect(closedIdxB).toBeGreaterThan(cancelIdxB);
+    expect(evB.filter((e) => e.type === "session.turn" && e.sessionId === "tu-live-done")).toEqual([]);
+    expect(evB).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-live-done" }));
+    for (const ev of evB) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
   });
 });

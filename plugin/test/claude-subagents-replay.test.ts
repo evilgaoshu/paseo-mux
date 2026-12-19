@@ -446,24 +446,39 @@ describe("Claude sub-agent historical replay", () => {
     expect(disc2).toEqual([]);
   });
 
-  it("never leaks sidechain, queue-operation, or task-notification entries into parent turn state or user bubbles", () => {
-    const snap = parseClaudeSnapshot(
+  it("never leaks sidechain or queue-operation into parent turn state, and transitions to working (without user bubble) on <task-notification>", () => {
+    const baseLines = [
+      j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Start" } }),
+      j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "text", text: "Started" }], stop_reason: "end_turn" } }),
+      j({ type: "assistant", uuid: "side1", parentUuid: "a1", isSidechain: true, message: { id: "ms1", role: "assistant", model: "evil-sidechain-model", content: [{ type: "text", text: "sidechain leak" }], stop_reason: "tool_use" } }),
+      j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a1", pendingBackgroundAgentCount: 2 }),
+      j({ type: "queue-operation", operation: "enqueue", content: "<task-notification><status>completed</status></task-notification>" }),
+      j({ type: "queue-operation", operation: "dequeue" }),
+    ];
+
+    // queue-operation and sidechain alone MUST stay idle with completed turn end.
+    const beforeNotif = parseClaudeSnapshot(baseLines, "claude:pollute");
+    expect(beforeNotif.turnState).toBe("idle");
+    expect(beforeNotif.lastTurnEnd).toBe("completed");
+    expect(beforeNotif.lastSystemTurnStartId).toBeUndefined();
+    expect(beforeNotif.model).toBe("claude-sonnet-4-5");
+    expect(beforeNotif.items.filter((i) => i.type === "user_message").map((i) => i.text)).toEqual(["Start"]);
+    expect(beforeNotif.items.some((i) => i.type === "assistant_message" && i.text.includes("sidechain leak"))).toBe(false);
+
+    // Once the user <task-notification> entry lands, no user_message bubble is emitted,
+    // but parent turnState transitions to working and clears lastTurnEnd.
+    const afterNotif = parseClaudeSnapshot(
       [
-        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Start" } }),
-        j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "text", text: "Started" }], stop_reason: "end_turn" } }),
-        j({ type: "assistant", uuid: "side1", parentUuid: "a1", isSidechain: true, message: { id: "ms1", role: "assistant", model: "evil-sidechain-model", content: [{ type: "text", text: "sidechain leak" }], stop_reason: "tool_use" } }),
-        j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a1", pendingBackgroundAgentCount: 2 }),
-        j({ type: "queue-operation", operation: "enqueue", content: "<task-notification><status>completed</status></task-notification>" }),
-        j({ type: "queue-operation", operation: "dequeue" }),
+        ...baseLines,
         j({ type: "user", uuid: "tn1", parentUuid: "td1", isSidechain: false, origin: { kind: "task-notification" }, turnOrigin: "task_notification", promptSource: "system", message: { role: "user", content: "<task-notification><task-id>a1</task-id><tool-use-id>tu1</tool-use-id><status>completed</status></task-notification>" } }),
       ],
       "claude:pollute",
     );
-    expect(snap.turnState).toBe("idle");
-    expect(snap.lastTurnEnd).toBe("completed");
-    expect(snap.model).toBe("claude-sonnet-4-5");
-    expect(snap.items.filter((i) => i.type === "user_message").map((i) => i.text)).toEqual(["Start"]);
-    expect(snap.items.some((i) => i.type === "assistant_message" && i.text.includes("sidechain leak"))).toBe(false);
+    expect(afterNotif.turnState).toBe("working");
+    expect(afterNotif.lastTurnEnd).toBeUndefined();
+    expect(afterNotif.lastTurnEndId).toBeUndefined();
+    expect(afterNotif.lastSystemTurnStartId).toBe("tn1");
+    expect(afterNotif.items.filter((i) => i.type === "user_message").map((i) => i.text)).toEqual(["Start"]);
   });
 
   it("ignores human prompts quoting <task-notification> and parses multiple blocks in one task-notification", () => {
@@ -523,5 +538,271 @@ describe("Claude sub-agent historical replay", () => {
     expect(byId.get("tu-m1")?.parentOutcome).toBe("completed");
     expect(byId.get("tu-m2")?.parentOutcome).toBe("failed");
     expect(snap.items.some((i) => i.type === "user_message" && i.text.includes("Please explain"))).toBe(true);
+  });
+
+  it("renders ExitPlanMode (inline and confined planFilePath fallback) inside a subagent transcript and cancels both ExitPlanMode and subagent spawns on interrupt", async () => {
+    const sid = "sess-subagent-plan-1";
+    const env = await makeTempClaudeEnv(sid);
+    const plansDir = join(env.configDir, "plans");
+    await mkdir(plansDir, { recursive: true });
+    const fallbackPlanFile = join(plansDir, "sub-plan.md");
+    await writeFile(fallbackPlanFile, "# Subagent Fallback Plan\n\n- Verify merge\n", "utf8");
+
+    await writeFile(
+      env.sessionPath,
+      `${[
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Plan inside subagent" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+          message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "toolu-plan-sub", name: "Agent", input: { subagent_type: "Plan", description: "Draft plan" } }], stop_reason: "tool_use" },
+        }),
+        j({
+          type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false,
+          toolUseResult: { status: "completed", agentId: "aplan1" },
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-plan-sub", content: "Plan finished" }] },
+        }),
+        j({
+          type: "assistant", uuid: "a2", parentUuid: "r1", isSidechain: false,
+          message: { id: "m2", role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" },
+        }),
+        j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a2" }),
+      ].join("\n")}\n`,
+    );
+
+    await writeFile(
+      join(env.subagentsDir, "agent-aplan1.meta.json"),
+      j({ agentType: "Plan", description: "Draft plan", toolUseId: "toolu-plan-sub", spawnDepth: 1, finished: true }),
+    );
+    await writeFile(
+      join(env.subagentsDir, "agent-aplan1.jsonl"),
+      `${[
+        j({ type: "user", uuid: "sp-u1", parentUuid: null, isSidechain: true, sessionId: sid, agentId: "aplan1", message: { role: "user", content: "Draft a plan" } }),
+        j({
+          type: "assistant", uuid: "sp-a1", parentUuid: "sp-u1", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: {
+            id: "spm1", role: "assistant", stop_reason: "tool_use",
+            content: [{ type: "tool_use", id: "tu-sub-plan-inline", name: "ExitPlanMode", input: { plan: "# Subagent Inline Plan\n\n1. Step one" } }],
+          },
+        }),
+        j({
+          type: "user", uuid: "sp-r1", parentUuid: "sp-a1", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-sub-plan-inline", content: "Approved" }] },
+        }),
+        j({
+          type: "assistant", uuid: "sp-a2", parentUuid: "sp-r1", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: {
+            id: "spm2", role: "assistant", stop_reason: "tool_use",
+            content: [{ type: "tool_use", id: "tu-sub-plan-file", name: "ExitPlanMode", input: { planFilePath: fallbackPlanFile } }],
+          },
+        }),
+        j({
+          type: "user", uuid: "sp-r2", parentUuid: "sp-a2", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-sub-plan-file", is_error: true, content: "Rejected" }] },
+        }),
+        j({
+          type: "assistant", uuid: "sp-a3", parentUuid: "sp-r2", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: { id: "spm3", role: "assistant", content: [{ type: "text", text: "Subagent finished." }], stop_reason: "end_turn" },
+        }),
+      ].join("\n")}\n`,
+    );
+
+    const { session, events } = await openClaudeReplaySession({ sessionId: sid, cwd: env.cwd, configDir: env.configDir, alive: true });
+    try {
+      const childPlanItems = events.flatMap((e) =>
+        e.type === "timeline.item" && e.sessionId === "toolu-plan-sub" && e.item.type === "tool_call" && e.item.detail.type === "plan"
+          ? [e.item]
+          : [],
+      );
+      expect(childPlanItems).toEqual([
+        {
+          type: "tool_call",
+          id: `claude:${sid}:sub:aplan1:["sp-a1","tool",0]`,
+          callId: "tu-sub-plan-inline",
+          name: "plan",
+          detail: { type: "plan", text: "# Subagent Inline Plan\n\n1. Step one" },
+          metadata: { approved: true },
+          status: "completed",
+          error: null,
+        },
+        {
+          type: "tool_call",
+          id: `claude:${sid}:sub:aplan1:["sp-a2","tool",0]`,
+          callId: "tu-sub-plan-file",
+          name: "plan",
+          detail: { type: "plan", text: "# Subagent Fallback Plan\n\n- Verify merge" },
+          metadata: { approved: false },
+          status: "completed",
+          error: null,
+        },
+      ]);
+      for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      session.close();
+    }
+
+    // Interrupt in a turn with BOTH pending ExitPlanMode and pending foreground Agent spawn cancels both.
+    const interruptedSnap = parseClaudeSnapshot(
+      [
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Plan and delegate" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+          message: {
+            id: "m1", role: "assistant", stop_reason: "tool_use",
+            content: [
+              { type: "tool_use", id: "tu-int-plan", name: "ExitPlanMode", input: { plan: "# Interrupted Plan" } },
+              { type: "tool_use", id: "tu-int-sub", name: "Agent", input: { subagent_type: "Explore", description: "Interrupted child" } },
+            ],
+          },
+        }),
+        j({
+          type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false, rowSource: "harness",
+          message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+        }),
+      ],
+      "claude:int-both",
+    );
+    const planItem = interruptedSnap.items.find((i) => i.type === "tool_call" && i.callId === "tu-int-plan");
+    const subItem = interruptedSnap.items.find((i) => i.type === "tool_call" && i.callId === "tu-int-sub");
+    expect(planItem).toMatchObject({ name: "plan", status: "canceled", detail: { type: "plan", text: "# Interrupted Plan" } });
+    expect(subItem).toMatchObject({ name: "Agent", status: "canceled" });
+    expect(interruptedSnap.subagentSpawns).toEqual([
+      expect.objectContaining({ toolCallId: "tu-int-sub", parentOutcome: "canceled" }),
+    ]);
+  });
+
+  it("renders full SubagentHandback report as assistant_message only in subagent transcripts and fails closed on errors, interrupts, malformed input, and main-thread calls", async () => {
+    const sid = "sess-handback-1";
+    const env = await makeTempClaudeEnv(sid);
+    const fullReport = `# Detailed Analysis\n\n${"Finding paragraph with exact verification details. ".repeat(110)}END_MARKER_5500`;
+    expect(fullReport.length).toBeGreaterThan(5000);
+
+    await writeFile(
+      env.sessionPath,
+      `${[
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Analyze repo" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+          message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "toolu-hb", name: "Agent", input: { subagent_type: "Explore", description: "Full report" } }], stop_reason: "tool_use" },
+        }),
+        j({
+          type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false,
+          toolUseResult: { status: "completed", agentId: "ahb1" },
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-hb", content: fullReport }] },
+        }),
+        j({
+          type: "assistant", uuid: "a2", parentUuid: "r1", isSidechain: false,
+          message: { id: "m2", role: "assistant", content: [{ type: "text", text: "Summary done." }], stop_reason: "end_turn" },
+        }),
+        j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a2" }),
+      ].join("\n")}\n`,
+    );
+
+    await writeFile(
+      join(env.subagentsDir, "agent-ahb1.meta.json"),
+      j({ agentType: "Explore", description: "Full report", toolUseId: "toolu-hb", spawnDepth: 1, finished: true }),
+    );
+    await writeFile(
+      join(env.subagentsDir, "agent-ahb1.jsonl"),
+      `${[
+        j({ type: "user", uuid: "hb-u1", parentUuid: null, isSidechain: true, sessionId: sid, agentId: "ahb1", timestamp: "2026-12-19T10:00:01.000Z", message: { role: "user", content: "Analyze" } }),
+        j({
+          type: "assistant", uuid: "hb-a1", parentUuid: "hb-u1", isSidechain: true, sessionId: sid, agentId: "ahb1", timestamp: "2026-12-19T10:00:02.000Z",
+          message: { id: "hbm1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-hb-ok", name: "SubagentHandback", input: { message: fullReport } }] },
+        }),
+        j({
+          type: "user", uuid: "hb-r1", parentUuid: "hb-a1", isSidechain: true, sessionId: sid, agentId: "ahb1", timestamp: "2026-12-19T10:00:02.100Z",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-hb-ok", content: "Your report is noted. It goes out unless you are told that it was not sent." }] },
+        }),
+        // Refused duplicate SubagentHandback (is_error: true) -> failed tool_call, NO assistant_message.
+        j({
+          type: "assistant", uuid: "hb-a2", parentUuid: "hb-r1", isSidechain: true, sessionId: sid, agentId: "ahb1", timestamp: "2026-12-19T10:00:03.000Z",
+          message: { id: "hbm2", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-hb-dup", name: "SubagentHandback", input: { message: "Duplicate should never appear as assistant message" } }] },
+        }),
+        j({
+          type: "user", uuid: "hb-r2", parentUuid: "hb-a2", isSidechain: true, sessionId: sid, agentId: "ahb1", timestamp: "2026-12-19T10:00:03.100Z",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-hb-dup", is_error: true, content: "Not sent: this script has already reported." }] },
+        }),
+        // Malformed empty message -> normal tool_call fallback.
+        j({
+          type: "assistant", uuid: "hb-a3", parentUuid: "hb-r2", isSidechain: true, sessionId: sid, agentId: "ahb1",
+          message: { id: "hbm3", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-hb-empty", name: "SubagentHandback", input: { message: "   " } }] },
+        }),
+        j({
+          type: "user", uuid: "hb-r3", parentUuid: "hb-a3", isSidechain: true, sessionId: sid, agentId: "ahb1",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-hb-empty", content: "Ignored" }] },
+        }),
+      ].join("\n")}\n`,
+    );
+
+    const { session, events } = await openClaudeReplaySession({ sessionId: sid, cwd: env.cwd, configDir: env.configDir, alive: true });
+    try {
+      const childItems = events.flatMap((e) => (e.type === "timeline.item" && e.sessionId === "toolu-hb" ? [e.item] : []));
+      const childAssistants = childItems.filter((i): i is Extract<typeof i, { type: "assistant_message" }> => i.type === "assistant_message");
+      expect(childAssistants).toEqual([
+        { type: "assistant_message", id: `claude:${sid}:sub:ahb1:["hb-a1","assistant",0]`, text: fullReport },
+      ]);
+      // No tool_call for the successful handback; failed tool_call for the refused duplicate; normal tool_call for blank message.
+      const childToolCalls = childItems.filter((i): i is Extract<typeof i, { type: "tool_call" }> => i.type === "tool_call");
+      expect(childToolCalls.map((t) => [t.callId, t.status, t.error])).toEqual([
+        ["tu-hb-dup", "failed", "Not sent: this script has already reported."],
+        ["tu-hb-empty", "completed", null],
+      ]);
+      for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      session.close();
+    }
+
+    // Pending SubagentHandback (before tool_result) emits nothing yet; turn interrupt drops it with NO assistant_message.
+    const pendingLines = [
+      j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "Work" } }),
+      j({
+        type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: true,
+        message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-hb-pend", name: "SubagentHandback", input: { message: "Not confirmed yet" } }] },
+      }),
+    ];
+    const pendingSnap = parseClaudeSnapshot(pendingLines, "claude:hb-pend", undefined, { includeSidechain: true });
+    expect(pendingSnap.items.some((i) => i.type === "assistant_message")).toBe(false);
+    expect(pendingSnap.items.some((i) => i.type === "tool_call")).toBe(false);
+
+    const interruptedBeforeResult = parseClaudeSnapshot(
+      [
+        ...pendingLines,
+        j({ type: "user", uuid: "r1", parentUuid: "a1", isSidechain: true, rowSource: "harness", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }),
+      ],
+      "claude:hb-int",
+      undefined,
+      { includeSidechain: true },
+    );
+    expect(interruptedBeforeResult.items.some((i) => i.type === "assistant_message")).toBe(false);
+
+    const interruptedToolResult = parseClaudeSnapshot(
+      [
+        ...pendingLines,
+        j({ type: "user", uuid: "r1", parentUuid: "a1", isSidechain: true, toolUseResult: { interrupted: true }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-hb-pend", is_error: true, content: "interrupted" }] } }),
+      ],
+      "claude:hb-int-res",
+      undefined,
+      { includeSidechain: true },
+    );
+    expect(interruptedToolResult.items.some((i) => i.type === "assistant_message")).toBe(false);
+    expect(interruptedToolResult.items.find((i) => i.type === "tool_call")).toMatchObject({ callId: "tu-hb-pend", status: "canceled", error: null });
+
+    // Main-thread transcript MUST NEVER convert SubagentHandback to assistant_message.
+    const mainThreadSnap = parseClaudeSnapshot(
+      [
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Main" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+          message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-hb-main", name: "SubagentHandback", input: { message: "Main thread tool call" } }] },
+        }),
+        j({
+          type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false,
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-hb-main", content: "OK" }] },
+        }),
+      ],
+      "claude:hb-main",
+    );
+    expect(mainThreadSnap.items.some((i) => i.type === "assistant_message")).toBe(false);
+    expect(mainThreadSnap.items.find((i) => i.type === "tool_call")).toMatchObject({ callId: "tu-hb-main", name: "SubagentHandback", status: "completed" });
   });
 });

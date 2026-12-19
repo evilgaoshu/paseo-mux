@@ -44,13 +44,12 @@ import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
 import {
-  canStage1TuiSlashConfigure,
   normalizeResetInputs,
   planInPaneResetConfig,
   syncCompanionOnFreshBind,
   type ResetOrigin,
 } from "./reset-config.js";
-import { syncAfterStage1Reset } from "./reset-post-configure.js";
+import { resolveStage1TuiSlashConfigure, syncAfterStage1Reset } from "./reset-post-configure.js";
 
 export type { ResetOrigin };
 
@@ -159,12 +158,12 @@ export async function resetAgentInPane(
   } catch (error) {
     throw new LaunchError(describe(error), "start_rejected");
   }
-  const planOptions =
-    deps.nativeDefaultSelectable !== undefined
-      ? { nativeDefaultSelectable: deps.nativeDefaultSelectable }
-      : undefined;
-
   const kind = launch.kind;
+  const planOptions = {
+    ...(deps.nativeDefaultSelectable !== undefined ? { nativeDefaultSelectable: deps.nativeDefaultSelectable } : {}),
+    ...(deps.catalogModels ? { catalogModels: deps.catalogModels } : {}),
+    agentKind: kind,
+  };
   const now = deps.now ?? Date.now;
   const sleepFn = deps.sleep ?? defaultSleep;
   const kill = deps.signal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
@@ -434,17 +433,18 @@ export async function resetAgentInPane(
           .catch(() => null);
         canApplyConfigInProcess = mode === "companion" || mode === true;
       }
-      if (
-        !canApplyConfigInProcess &&
-        canStage1TuiSlashConfigure({
-          plan: resetConfigPlan,
-          caps: configCaps,
-          paneCaps: deps.capabilities?.(target.paneId),
-          catalogModels: deps.catalogModels,
-          requestedThinking: effectiveConfig.thinkingOption,
-        })
-      ) {
-        canApplyConfigInProcess = true;
+      let stage1CatalogModels = deps.catalogModels;
+      if (resetCmd && oldRef !== null && !hasArgvPinnedSession && !canApplyConfigInProcess && configCaps.transport === "tui-slash") {
+        const stage1Tui = await resolveStage1TuiSlashConfigure({
+          adapter, plan: resetConfigPlan, caps: configCaps, paneCaps: deps.capabilities?.(target.paneId),
+          catalogModels: deps.catalogModels, requestedThinking: effectiveConfig.thinkingOption,
+          cwd, ...(deps.host ? { host: deps.host } : {}), signal,
+        });
+        if (signal.aborted) throw abortedError();
+        if (stage1Tui.allowed) {
+          canApplyConfigInProcess = true;
+          stage1CatalogModels = stage1Tui.catalogModels;
+        }
       }
 
       let stage1Wrote = false;
@@ -524,7 +524,7 @@ export async function resetAgentInPane(
                 terminalId: updated.terminal_id,
                 cwd,
                 ...(updatedPaneCaps ? { paneCaps: updatedPaneCaps } : {}),
-                deps,
+                deps: stage1CatalogModels !== deps.catalogModels ? { ...deps, catalogModels: stage1CatalogModels } : deps,
                 listTargetedAgents,
                 foreground,
                 readProcessInstanceId: readInstanceId,

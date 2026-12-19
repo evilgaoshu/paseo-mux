@@ -59,6 +59,7 @@ export async function discoverSessions(
       try {
         const locator = await adapter.resolveTranscript(binding.sessionRef, {
           cwd: binding.cwd,
+          remote: remoteHostOf(binding.terminalId) !== null,
           ...(paneScope && options.observe ? { pane: options.observe(agent, paneScope.signal) } : {}),
         });
         signal?.throwIfAborted();

@@ -2,6 +2,7 @@ import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { DiscoveredSubagent, ParentSubagentSpawn, SubagentTerminalStatus } from "./harness/subagent-types.js";
 import type { TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
+import { fitRowToBudget, selectBoundedChildRowsWithStats, serializedItemBytes } from "./subsessions-bounds.js";
 import { diffTimeline, emptyTimelineState, seedTimeline, type TimelineState } from "./timeline.js";
 
 export const DEFAULT_MAX_SUBAGENTS = 32;
@@ -151,8 +152,9 @@ export class LiveSubsessionRunner {
 
   /** Handle an accepted parent snapshot update (0 overhead when no spawns and no active subsessions). */
   onParentSnapshot(locator: TranscriptLocator | null, snapshot: TranscriptSnapshot): void {
-    if (this.closingOrFrozen || !locator || !this.host.isLocalEligible()) return;
-    this.parentLocator = locator;
+    if (this.closingOrFrozen || !this.host.isLocalEligible()) return;
+    if (locator) this.parentLocator = locator;
+    if (!this.parentLocator) return;
     this.parentSnapshot = snapshot;
     const spawns = snapshot.subagentSpawns;
     if (!spawns?.length && this.byId.size === 0) {
@@ -193,6 +195,14 @@ export class LiveSubsessionRunner {
     const child = this.byId.get(sessionId);
     if (!child) return false;
     const wasClosed = child.closed;
+    if (!child.closed && !child.settled) {
+      this.host.emitTerminalTurn(
+        child.sessionId,
+        `${child.sessionId}:turn:${child.turnNumber}`,
+        "canceled",
+        "Chat closed while sub-agent was still running.",
+      );
+    }
     child.closed = true;
     child.settled = true;
     this.detachReader(child);
@@ -245,7 +255,7 @@ export class LiveSubsessionRunner {
     const remaining = [...this.byId.values()];
     this.byId.clear();
     this.byCanonical.clear();
-    this.teardownChildren(remaining, undefined);
+    this.teardownChildren(remaining, "Chat closed while sub-agent was still running.");
   }
 
   private hasUnsettled(): boolean {
@@ -550,7 +560,10 @@ export class LiveSubsessionRunner {
         this.detachReader(node);
         this.syncWatcher();
       }
-      if (cancelIfUnsettled && !node.settled) {
+      const parentOutcome = this.parentSpawnFor(node)?.parentOutcome;
+      if (parentOutcome && !node.settled) {
+        this.settleChild(node, parentOutcome);
+      } else if (cancelIfUnsettled && !node.settled) {
         this.settleChild(node, "canceled", "Parent turn was stopped.");
       }
       return;
@@ -611,9 +624,17 @@ export class LiveSubsessionRunner {
       });
       return;
     }
+    const maxItems = Math.max(1, this.session.deps.subsessionMaxItems ?? DEFAULT_MAX_SUBAGENT_ITEMS);
+    const maxBytes = Math.max(256, this.session.deps.subsessionMaxBytes ?? DEFAULT_MAX_SUBAGENT_BYTES);
     const seeded = seedTimeline(annotateSubagentToolItems(node.snapshot, node.childLinks));
     node.timeline = seeded.state;
-    this.emitRowsBounded(node, seeded.rows);
+    const bounded = selectBoundedChildRowsWithStats(seeded.rows, node.sessionId, maxItems, maxBytes);
+    node.emittedItems = bounded.contentItems;
+    node.emittedBytes = bounded.contentBytes;
+    node.truncated = bounded.truncated;
+    for (const row of bounded.rows) {
+      this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
+    }
   }
 
   private emitDiffedChildItems(node: LiveSubsession, snap: TranscriptSnapshot): void {
@@ -635,13 +656,27 @@ export class LiveSubsessionRunner {
     const maxBytes = Math.max(256, this.session.deps.subsessionMaxBytes ?? DEFAULT_MAX_SUBAGENT_BYTES);
     for (const row of rows) {
       if (node.truncated) break;
-      const size = Buffer.byteLength(JSON.stringify(row.item), "utf8");
+      const size = serializedItemBytes(row.item);
       if (node.emittedItems >= maxItems || node.emittedBytes + size > maxBytes) {
+        if (node.emittedItems < maxItems && node.emittedBytes + size > maxBytes) {
+          const remaining = maxBytes - node.emittedBytes;
+          if (remaining >= 256 || node.emittedItems === 0) {
+            const fitted = fitRowToBudget(row, Math.max(128, remaining), `${node.sessionId}:oversized:live`);
+            node.emittedItems++;
+            node.emittedBytes += fitted.bytes;
+            this.session.emit({
+              type: "timeline.item",
+              sessionId: node.sessionId,
+              item: fitted.row.item,
+              timestamp: fitted.row.timestamp,
+            });
+          }
+        }
         node.truncated = true;
         const reason = node.emittedItems >= maxItems ? `capped at ${maxItems} items` : "size limit reached";
         this.session.emit({
           type: "timeline.item", sessionId: node.sessionId,
-          item: { type: "notification", id: `${node.sessionId}:truncated`, level: "info", message: `Sub-agent timeline ${reason}; later entries are omitted.` },
+          item: { type: "notification", id: `${node.sessionId}:truncated`, level: "info", message: `Sub-agent timeline ${reason}; further live entries are omitted until reopen.` },
         });
         break;
       }

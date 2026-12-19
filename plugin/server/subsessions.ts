@@ -2,7 +2,7 @@ import { remoteHostOf } from "../shared/remote.js";
 import type { DiscoveredSubagent, SubagentTerminalStatus, SubagentTurnState } from "./harness/subagent-types.js";
 import type { TranscriptLocator, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
-import { seedTimeline, type TimelineState } from "./timeline.js";
+import { selectBoundedChildRows, selectBoundedChildRowsWithStats } from "./subsessions-bounds.js";
 import {
   annotateSubagentToolItems,
   DEFAULT_MAX_SUBAGENT_BYTES,
@@ -12,6 +12,7 @@ import {
   MAX_SUBAGENT_DEPTH,
   unreadableChildMessage,
 } from "./subsessions-live.js";
+import { seedTimeline, type TimelineState } from "./timeline.js";
 
 export {
   annotateSubagentToolItems,
@@ -19,6 +20,7 @@ export {
   DEFAULT_MAX_SUBAGENT_ITEMS,
   DEFAULT_MAX_SUBAGENTS,
   MAX_SUBAGENT_DEPTH,
+  selectBoundedChildRows,
   unreadableChildMessage,
 };
 
@@ -95,32 +97,38 @@ export class SubsessionManager {
     const { cwd } = this.session.state.binding;
     const host = this.session.deps.host;
     const nodes: PreparedSubsession[] = [];
+    const allocatedIds: string[] = [];
     const visited = new Set<string>([parentLocator.nativeSessionKey]);
+    let totalSelected = 0;
     let capped = false;
 
     const visit = async (
       locator: TranscriptLocator, snapshot: TranscriptSnapshot, parentCanonicalId: string | null,
       parentAgentId: string | null, parentSessionId: string, depth: number,
       parentLinksOut: Map<string, string>, parentNode: PreparedSubsession | null,
-    ): Promise<void> => {
-      if (this.closed || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return;
+    ): Promise<PreparedSubsession[]> => {
+      if (this.closed || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return [];
       const discovered = await support.discover({
         parentLocator: locator, parentSnapshot: snapshot, parentCanonicalId, parentAgentId, cwd, host, signal: this.session.signal,
       }).catch(() => [] as readonly DiscoveredSubagent[]);
-      if (this.closed || this.session.isAborted) return;
+      if (this.closed || this.session.isAborted) return [];
 
       const spawnByToolId = new Map(snapshot.subagentSpawns.map((s) => [s.toolCallId, s]));
-      for (const child of discovered) {
-        if (this.closed || this.session.isAborted) return;
+      const subtreesNewestFirst: PreparedSubsession[][] = [];
+      for (let i = discovered.length - 1; i >= 0; i--) {
+        const child = discovered[i]!;
+        if (this.closed || this.session.isAborted) return [];
         if (visited.has(child.canonicalId)) continue;
-        if (nodes.length >= maxSubagents) { capped = true; break; }
+        if (totalSelected >= maxSubagents) { capped = true; break; }
         visited.add(child.canonicalId);
+        totalSelected++;
         const sessionId = this.allocateId(child.canonicalId);
+        allocatedIds.push(sessionId);
         let childSnapshot: TranscriptSnapshot | null = null;
         let readFailed = false;
         const reader = support.openSubagentTranscript(child.locator);
         try { childSnapshot = await reader.snapshot(this.session.signal); } catch { readFailed = true; } finally { reader.close(); }
-        if (this.closed || this.session.isAborted) { this.session.deps.subsessionRegistry?.release(sessionId); return; }
+        if (this.closed || this.session.isAborted) return [];
 
         const parentSpawn = spawnByToolId.get(child.toolCallId);
         const turnState = childSnapshot ? support.childTurnState({ discovered: child, childSnapshot, parentSpawn }) : null;
@@ -129,18 +137,26 @@ export class SubsessionManager {
           cancelledWithParentTurn: child.cancelledWithParentTurn ?? parentSpawn?.cancelledWithParentTurn ?? false,
           hasDiscoveredChildren: false, childIdsByToolItemId: new Map(),
         };
-        nodes.push(node);
         if (parentNode) parentNode.hasDiscoveredChildren = true;
         if (child.parentTimelineItemId) parentLinksOut.set(child.parentTimelineItemId, sessionId);
+        let descendants: PreparedSubsession[] = [];
         if (support.supportsNesting && childSnapshot && !childSnapshot.unreadable && childSnapshot.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
-          await visit(child.locator, childSnapshot, child.canonicalId, child.childAgentId ?? null, sessionId, depth + 1, node.childIdsByToolItemId, node);
+          descendants = await visit(child.locator, childSnapshot, child.canonicalId, child.childAgentId ?? null, sessionId, depth + 1, node.childIdsByToolItemId, node);
         }
+        if (this.closed || this.session.isAborted) return [];
+        subtreesNewestFirst.push([node, ...descendants]);
       }
+      // Emit retained subtrees in chronological order while preserving parent-before-child inside each subtree.
+      const ordered: PreparedSubsession[] = [];
+      for (let i = subtreesNewestFirst.length - 1; i >= 0; i--) {
+        ordered.push(...subtreesNewestFirst[i]!);
+      }
+      return ordered;
     };
 
-    await visit(parentLocator, parentSnapshot, null, null, this.session.sessionId, 1, this.rootLinks, null);
+    nodes.push(...(await visit(parentLocator, parentSnapshot, null, null, this.session.sessionId, 1, this.rootLinks, null)));
     if (this.closed || this.session.isAborted) {
-      for (const node of nodes) this.session.deps.subsessionRegistry?.release(node.sessionId);
+      for (const id of allocatedIds) this.session.deps.subsessionRegistry?.release(id);
       this.rootLinks.clear();
       return this.rootLinks;
     }
@@ -232,7 +248,7 @@ export class SubsessionManager {
     this.session.emit({
       type: "session.notice", sessionId: this.session.sessionId,
       notice: { id: "subagent-count-capped", severity: "info", title: "Sub-agent limit reached",
-        description: `Showing the first ${maxSubagents} sub-agents for this conversation; additional sub-agents are omitted.` },
+        description: `Showing the most recent ${maxSubagents} sub-agents for this conversation; earlier sub-agents are omitted.` },
     });
   }
 
@@ -247,24 +263,17 @@ export class SubsessionManager {
       return { timeline: new Map(), count: 0, bytes: 0, truncated: false, unreadableNotified: true };
     }
     const seeded = seedTimeline(annotateSubagentToolItems(node.snapshot, node.childIdsByToolItemId));
-    let count = 0;
-    let bytes = 0;
-    let truncated = false;
-    for (const row of seeded.rows) {
-      const size = Buffer.byteLength(JSON.stringify(row.item), "utf8");
-      if (count >= maxItems || bytes + size > maxBytes) { truncated = true; break; }
-      count++;
-      bytes += size;
+    const bounded = selectBoundedChildRowsWithStats(seeded.rows, node.sessionId, maxItems, maxBytes);
+    for (const row of bounded.rows) {
       this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
     }
-    if (truncated) {
-      const reason = count >= maxItems ? `capped at ${maxItems} items` : "size limit reached";
-      this.session.emit({
-        type: "timeline.item", sessionId: node.sessionId,
-        item: { type: "notification", id: `${node.sessionId}:truncated`, level: "info", message: `Sub-agent timeline ${reason}; later entries are omitted.` },
-      });
-    }
-    return { timeline: seeded.state, count, bytes, truncated, unreadableNotified: false };
+    return {
+      timeline: seeded.state,
+      count: bounded.contentItems,
+      bytes: bounded.contentBytes,
+      truncated: bounded.truncated,
+      unreadableNotified: false,
+    };
   }
 
   private emitTerminalTurn(sessionId: string, turnId: string, state: SubagentTerminalStatus, message?: string): void {

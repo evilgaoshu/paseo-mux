@@ -1,6 +1,13 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { ParentSubagentSpawn, SubagentTerminalStatus } from "../subagent-types.js";
 import {
+  buildClaudePlanToolItem,
+  extractClaudePlanFilePath,
+  extractClaudePlanText,
+  isClaudeExitPlanModeTool,
+  type UnresolvedClaudePlanFile,
+} from "./plan-tools.js";
+import {
   applyTaskCreate,
   applyTaskUpdate,
   classifyTodoTool,
@@ -19,6 +26,7 @@ import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
   extractUserPromptText,
+  isClaudeTaskNotificationEntry,
   isRejectedOrInterruptedToolResult,
 } from "./transcript-entry.js";
 
@@ -92,17 +100,40 @@ function apiErrorMessage(entry: ClaudeEntry): string | undefined {
 
 export type PendingClaudeTool =
   | { kind: "tool_call"; position: number; name: string; input: unknown }
+  | {
+      kind: "exit_plan_mode";
+      position: number;
+      itemId: string;
+      name: string;
+      input: unknown;
+      planText?: string;
+      planFilePath?: string;
+    }
   | { kind: "todo_write"; position: number; itemId: string; name: string; input: unknown }
   | { kind: "task_create"; name: string; input: unknown; parsed: ParsedTaskCreate }
   | { kind: "task_update"; name: string; input: unknown; parsed: ParsedTaskUpdate }
-  | { kind: "task_list"; name: string; input: unknown };
+  | { kind: "task_list"; name: string; input: unknown }
+  | {
+      kind: "subagent_handback";
+      itemId: string;
+      name: string;
+      input: unknown;
+      message: string;
+      timestamp?: string;
+    };
 
 export interface ClaudeTimelineState {
   readonly namespace: string;
+  readonly isSubagent: boolean;
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
   /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
   uncutUserText?: Record<string, string>;
+  /**
+   * `ExitPlanMode` calls that carried no inline `input.plan` / `toolUseResult.plan` but named a
+   * session-owned `planFilePath`, eligible for strictly confined local fallback reading.
+   */
+  unresolvedPlanFiles?: Map<string, UnresolvedClaudePlanFile>;
   pending: Map<string, PendingClaudeTool>;
   subagentSpawns: Map<string, MutableSubagentSpawn>;
   tasks: ClaudeTaskTracker;
@@ -110,9 +141,13 @@ export interface ClaudeTimelineState {
   lastEntryWasRejectedToolResult: boolean;
 }
 
-export function createClaudeTimelineState(namespace: string): ClaudeTimelineState {
+export function createClaudeTimelineState(
+  namespace: string,
+  options?: { isSubagent?: boolean },
+): ClaudeTimelineState {
   return {
     namespace,
+    isSubagent: options?.isSubagent === true,
     items: [],
     timestamps: {},
     pending: new Map(),
@@ -185,6 +220,9 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         emitUser(id("queued-user"), messageId, text);
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
+      } else if (isClaudeTaskNotificationEntry(entry)) {
+        state.turnActive = true;
+        state.lastEntryWasRejectedToolResult = false;
       }
       continue;
     }
@@ -211,8 +249,40 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           const call = toolUseId ? pending.get(toolUseId) : undefined;
           if (toolUseId && call) pending.delete(toolUseId);
 
-          if (call && call.kind !== "tool_call") {
-            const isInterrupted = toolUseResult?.interrupted === true;
+          if (call && call.kind === "exit_plan_mode") {
+            const isInterrupted =
+              toolUseResult?.interrupted === true || entry.raw.toolCallEnded === "stopped_during_run";
+            const planText = call.planText ?? extractClaudePlanText(call.input, blockToolUseResult);
+            const callId = toolUseId ?? call.itemId;
+            const resolvedStatus = isInterrupted ? "canceled" : "completed";
+            const approved = isInterrupted ? undefined : part.is_error !== true;
+            if (planText !== undefined) {
+              state.unresolvedPlanFiles?.delete(call.itemId);
+              items[call.position] = buildClaudePlanToolItem({
+                id: call.itemId,
+                callId,
+                text: planText,
+                status: resolvedStatus,
+                ...(approved !== undefined ? { approved } : {}),
+              });
+              return;
+            }
+            const planFilePath = call.planFilePath ?? extractClaudePlanFilePath(call.input, blockToolUseResult);
+            if (planFilePath !== undefined) {
+              (state.unresolvedPlanFiles ??= new Map()).set(call.itemId, {
+                position: call.position,
+                itemId: call.itemId,
+                callId,
+                planFilePath,
+                status: resolvedStatus,
+                ...(approved !== undefined ? { approved } : {}),
+              });
+            }
+          }
+
+          if (call && call.kind !== "tool_call" && call.kind !== "exit_plan_mode") {
+            const isInterrupted =
+              toolUseResult?.interrupted === true || entry.raw.toolCallEnded === "stopped_during_run";
             const isError = !isInterrupted && part.is_error === true;
             if (isInterrupted || isError) {
               const itemId = id("tool-result", index);
@@ -245,6 +315,10 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
               if (applyTaskUpdate(state.tasks, call.parsed, blockToolUseResult)) {
                 emit({ type: "todo", id: id("todo", index), items: serializeTrackedTasks(state.tasks) });
               }
+            } else if (call.kind === "subagent_handback") {
+              const ts = call.timestamp ?? entry.timestamp;
+              if (ts) timestamps[call.itemId] = ts;
+              items.push({ type: "assistant_message", id: call.itemId, text: call.message });
             }
             return;
           }
@@ -312,14 +386,21 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         // Mark any still-running tool calls from the interrupted turn as canceled, and do not
         // emit the synthetic interrupt marker as a user prompt row.
         for (const [toolId, call] of pending.entries()) {
-          if (call.kind !== "tool_call") continue;
+          if (call.kind !== "tool_call" && call.kind !== "exit_plan_mode") continue;
           const existing = items[call.position];
           if (existing && existing.type === "tool_call" && existing.status === "running") {
             items[call.position] = { ...existing, status: "canceled", error: null };
           }
-          const spawn = state.subagentSpawns.get(toolId);
-          if (spawn && spawn.parentOutcome === null && spawn.cancelledWithParentTurn) {
-            spawn.parentOutcome = "canceled";
+          if (call.kind === "exit_plan_mode") {
+            const unresolved = state.unresolvedPlanFiles?.get(call.itemId);
+            if (unresolved && unresolved.status === "running") {
+              state.unresolvedPlanFiles!.set(call.itemId, { ...unresolved, status: "canceled", approved: undefined });
+            }
+          } else {
+            const spawn = state.subagentSpawns.get(toolId);
+            if (spawn && spawn.parentOutcome === null && spawn.cancelledWithParentTurn) {
+              spawn.parentOutcome = "canceled";
+            }
           }
         }
         pending.clear();
@@ -336,6 +417,9 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       const text = extractUserPromptText(entry);
       if (text) {
         emitUser(id("user"), entry.id, text);
+        state.turnActive = true;
+        state.lastEntryWasRejectedToolResult = false;
+      } else if (!sawToolResult && isClaudeTaskNotificationEntry(entry)) {
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
       }
@@ -381,6 +465,61 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
             }
           } else if (todoKind === "task_list") {
             pending.set(part.id, { kind: "task_list", name: part.name, input: part.input });
+            return;
+          }
+
+          const isSubagentEntry = state.isSubagent || entry.raw.isSidechain === true;
+          if (isSubagentEntry && part.name === "SubagentHandback") {
+            const handbackMessage = string(record(part.input)?.message);
+            if (handbackMessage && handbackMessage.trim().length > 0) {
+              pending.set(part.id, {
+                kind: "subagent_handback",
+                itemId: id("assistant", index),
+                name: part.name,
+                input: part.input,
+                message: handbackMessage,
+                timestamp: entry.timestamp,
+              });
+              return;
+            }
+          }
+
+          if (isClaudeExitPlanModeTool(part.name)) {
+            const itemId = id("tool", index);
+            const planText = extractClaudePlanText(part.input);
+            const planFilePath = planText === undefined ? extractClaudePlanFilePath(part.input) : undefined;
+            const position = items.length;
+            pending.set(part.id, {
+              kind: "exit_plan_mode",
+              position,
+              itemId,
+              name: part.name,
+              input: part.input,
+              ...(planText !== undefined ? { planText } : {}),
+              ...(planFilePath !== undefined ? { planFilePath } : {}),
+            });
+            if (planText !== undefined) {
+              emit(buildClaudePlanToolItem({ id: itemId, callId: part.id, text: planText, status: "running" }));
+              return;
+            }
+            if (planFilePath !== undefined) {
+              (state.unresolvedPlanFiles ??= new Map()).set(itemId, {
+                position,
+                itemId,
+                callId: part.id,
+                planFilePath,
+                status: "running",
+              });
+            }
+            emit({
+              type: "tool_call",
+              id: itemId,
+              callId: part.id,
+              name: bounded(part.name, 256)!,
+              detail: extractToolDetail(part.name, part.input),
+              status: "running",
+              error: null,
+            });
             return;
           }
 
@@ -435,8 +574,12 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
  * - Pairs `tool_use` and `tool_result` blocks in place by `tool_use_id`.
  * - Handles Claude 2.1.x multi-line assistant messages (one JSONL line per content block).
  */
-export function mapClaudeBranchToProviderItems(branch: readonly ClaudeEntry[], namespace: string) {
-  const state = createClaudeTimelineState(namespace);
+export function mapClaudeBranchToProviderItems(
+  branch: readonly ClaudeEntry[],
+  namespace: string,
+  options?: { isSubagent?: boolean },
+) {
+  const state = createClaudeTimelineState(namespace, options);
   foldClaudeTimeline(state, branch);
   return {
     items: state.items,

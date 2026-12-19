@@ -808,12 +808,17 @@ export class LiveSession {
     const correlatedEarlierIds = state.uncorrelatedPrompts.length > 0 || state.pendingSteers.length > 0
       ? this.correlateQueuedPrompts(snapshot)
       : null;
+    const newSystemTurnStart =
+      Boolean(snapshot.lastSystemTurnStartId) &&
+      (previous !== null
+        ? snapshot.lastSystemTurnStartId !== previous.lastSystemTurnStartId
+        : snapshot.turnState === "working");
     if (state.pending) {
       this.reconcilePending(snapshot, previous);
     } else if (
       !this.statusEvidence &&
       !state.tracker.activeTurn &&
-      newUsers.some((item) => !correlatedEarlierIds?.has(item.id))
+      (newUsers.some((item) => !correlatedEarlierIds?.has(item.id)) || newSystemTurnStart)
     ) {
       state.turnBaselineEndId = previous?.lastTurnEndId ?? null;
       state.tracker.observeStatus("working");
