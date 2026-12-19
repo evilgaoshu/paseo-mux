@@ -6,7 +6,7 @@
   "description": "Interactive workspace trust Deny sequence: initial (No, exit highlighted) -> Esc (exits untrusted folder)",
   "captureMode": "safe",
   "isolatedConfig": true,
-  "cliVersion": "2.1.332 (Claude Code)",
+  "cliVersion": "2.1.353 (Claude Code)",
   "tmuxVersion": "tmux 3.8a",
   "geometry": {
     "cols": 120,
@@ -20,12 +20,12 @@
     "claude",
     "--bare"
   ],
-  "capturedAt": "2026-12-11T15:02:39.066Z",
+  "capturedAt": "2026-12-19T11:35:00.053Z",
   "platform": "darwin",
   "redactions": [
     "temp_cwd"
   ],
-  "sequenceSha256": "f506eb5e576668135677eb645d90d0b3a40a45831a012e5362d980e955c4a9c0",
+  "sequenceSha256": "46a4bee95dd137ab10efab57833624d245fa9542181fbbf6062747d2779cc32e",
   "steps": [
     {
       "index": 0,
@@ -33,7 +33,7 @@
       "keys": null,
       "tmuxKeys": null,
       "screenFile": "claude/trust-prompt-deny.00-initial.screen.txt",
-      "screenSha256": "5e8b708f82f1178380c018cb8ca50640d590adc27042d8acef75996e4aa8bb08",
+      "screenSha256": "4df37ca4ebc60bdfa3dbe3fc1f048b7f2fdbfe46a7e31f008dc50f0df7707556",
       "expectedStatus": "blocked",
       "expectedDialog": true,
       "paneDead": false,
@@ -51,7 +51,7 @@
         "Escape"
       ],
       "screenFile": "claude/trust-prompt-deny.01-after-esc.screen.txt",
-      "screenSha256": "7804bdd86317248b2c7a514c2ab187ef19b1faab1e911faeb7377f5ff4a6ddc9",
+      "screenSha256": "fab553828ca9193f2a8125c238e99d2e7983caefb1603d6e1b5c972a1ead2d30",
       "expectedStatus": "blocked",
       "expectedDialog": true,
       "paneDead": true,

@@ -7,8 +7,8 @@
   "expectedDialog": true,
   "captureMode": "safe",
   "isolatedConfig": true,
-  "cliVersion": "2.1.332 (Claude Code)",
-  "tmuxVersion": "tmux 3.8",
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
   "geometry": {
     "cols": 120,
     "rows": 40
@@ -21,11 +21,11 @@
     "claude",
     "--bare"
   ],
-  "capturedAt": "2026-12-09T01:40:31.101Z",
+  "capturedAt": "2026-12-19T11:34:52.293Z",
   "platform": "darwin",
   "paneDead": false,
   "redactions": [
     "temp_cwd"
   ],
-  "screenSha256": "5e8b708f82f1178380c018cb8ca50640d590adc27042d8acef75996e4aa8bb08"
+  "screenSha256": "4df37ca4ebc60bdfa3dbe3fc1f048b7f2fdbfe46a7e31f008dc50f0df7707556"
 }

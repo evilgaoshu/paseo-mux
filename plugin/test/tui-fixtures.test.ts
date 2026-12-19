@@ -17,6 +17,7 @@ import {
   stripAnsiEscapes,
   trimCapturedScreen,
 } from "../../scripts/capture-tui-fixtures.mjs";
+import { buildPermissionRequest } from "../server/approvals-cards.js";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import { stripAnsi } from "../server/backend/shell-quote.js";
@@ -378,14 +379,21 @@ describe("real captured TUI screen fixtures", () => {
     }
   });
 
-  it("parses real Claude Code 2.1.332 trust-prompt (unnumbered, default cursor on No, exit) and confirms via verified Down then Enter", async () => {
+  it("parses real Claude Code 2.1.353 trust-prompt (unnumbered, default cursor on No, exit) and confirms via verified Down then Enter", async () => {
     const fixture = items.find((item) => item.meta.agent === "claude" && item.meta.scenario === "trust-prompt");
     expect(fixture).toBeDefined();
+    expect(classifyTmuxScreenStatus("claude", fixture!.screen)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
     const parsed = parseDialog(fixture!.screen, "Claude Code", "claude");
-    expect(parsed.title).toBe("Claude Code: Is this a project you created or one you trust?");
+    expect(parsed.title).toBe("Claude Code: Trust this folder?");
     expect(parsed.detail).toEqual({ type: "plain_text", label: "Workspace trust", text: "/tmp/pmx-workspace" });
-    expect(parsed.preview).not.toContain("Enter to confirm");
-    expect(parsed.key).toContain("is this a project you created or one you trust?");
+    expect(parsed.preview).not.toMatch(/enter to confirm/i);
+    expect(parsed.key).toContain("trust this folder?");
+    expect(parsed.truncated).toBe(false);
+    expect(parsed.optionsNavigable).toBe(true);
+    expect(computeAllowScope(parsed)).toBe("trust");
     expect(parsed.highlighted).toBe("No, exit");
     expect(parsed.options).toEqual([
       { index: 1, scope: "deny", label: "No, exit", keySequence: ["enter"], highlighted: true, readOnly: false },
@@ -410,6 +418,19 @@ describe("real captured TUI screen fixtures", () => {
     const snap = await moved.support.snapshotApprovals!(moved.target, null, moved.signal, moved.ctx);
     expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
     const pending = snap !== "unsupported" ? snap.pending[0]! : null;
+    expect(pending?.kind).toBe("tool");
+    if (pending?.kind === "tool") {
+      // "Files here can run code without asking" in the dialog body must NOT trigger modeChange or card truncation,
+      // and actions must stay strictly [Trust folder, Deny].
+      const card = buildPermissionRequest(pending, { canAttachTerminal: true });
+      expect(card.request.actions?.map((a) => ({ id: a.id, label: a.label, behavior: a.behavior }))).toEqual([
+        { id: "allow", label: "Trust folder", behavior: "allow" },
+        { id: "deny", label: "Deny", behavior: "deny" },
+      ]);
+      expect(card.actionMap.size).toBe(0);
+      expect(card.request.description).not.toContain("Preview truncated");
+      expect((card.request.description ?? "").length).toBeLessThanOrEqual(2048);
+    }
     expect(await moved.support.resolveApproval!(moved.target, pending!.id, { type: "allow" }, moved.signal, moved.ctx)).toMatchObject({
       type: "resolved",
       outcome: { outcome: "approved", optionLabel: "Yes, I trust this folder", optionScope: "persistent" },
@@ -425,6 +446,35 @@ describe("real captured TUI screen fixtures", () => {
       type: "uncertain",
     });
     expect(stuck.sentKeys).toEqual([["down"]]);
+  });
+
+  it("preserves backward compatibility with real Claude Code 2.1.332 legacy trust-prompt fixture", () => {
+    const legacy = items.find((item) => item.meta.agent === "claude" && item.meta.scenario === "trust-prompt-v2.1.332");
+    expect(legacy).toBeDefined();
+    expect(classifyTmuxScreenStatus("claude", legacy!.screen)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
+    const parsed = parseDialog(legacy!.screen, "Claude Code", "claude");
+    expect(parsed.title).toBe("Claude Code: Is this a project you created or one you trust?");
+    expect(parsed.detail).toEqual({ type: "plain_text", label: "Workspace trust", text: "/tmp/pmx-workspace" });
+    expect(parsed.preview).not.toMatch(/enter to confirm/i);
+    expect(parsed.key).toContain("is this a project you created or one you trust?");
+    expect(parsed.truncated).toBe(false);
+    expect(computeAllowScope(parsed)).toBe("trust");
+    expect(parsed.highlighted).toBe("No, exit");
+    expect(parsed.options).toEqual([
+      { index: 1, scope: "deny", label: "No, exit", keySequence: ["enter"], highlighted: true, readOnly: false },
+      {
+        index: 2,
+        scope: "persistent",
+        workspaceTrust: true,
+        label: "Yes, I trust this folder",
+        keySequence: ["down", "enter"],
+        highlighted: false,
+        readOnly: false,
+      },
+    ]);
   });
 
   it("parses real Codex 0.174.0 trust-prompt (Trust and continue / Back to Agent Command Center)", async () => {
