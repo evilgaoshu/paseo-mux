@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { ModelCache, supportsConfigure } from "../server/config.js";
+import { ModelCache, supportsConfigure, supportsConfigureModel, supportsConfigureThinking } from "../server/config.js";
 import { launchAgent, LaunchError } from "../server/launch.js";
 import { createMuxProvider } from "../server/provider.js";
 import { capabilitiesFor } from "../server/session-types.js";
@@ -171,12 +171,20 @@ describe("permission mode catalogs", () => {
   });
 
   it("advertises session.configure on permission-mode adapters so Paseo surfaces the friendly refusal instead of a raw capability error", () => {
-    for (const adapter of [claudeAdapter, codexAdapter, agyAdapter]) {
+    for (const adapter of [claudeAdapter, agyAdapter]) {
       expect(capabilitiesFor(adapter), adapter.id).toContain("session.configure");
       expect(supportsConfigure(adapter), adapter.id).toBe(false);
+      expect(supportsConfigureModel(adapter), adapter.id).toBe(false);
+      expect(supportsConfigureThinking(adapter), adapter.id).toBe(false);
     }
+    expect(capabilitiesFor(codexAdapter)).toContain("session.configure");
+    expect(supportsConfigure(codexAdapter)).toBe(true);
+    expect(supportsConfigureModel(codexAdapter)).toBe(true);
+    expect(supportsConfigureThinking(codexAdapter)).toBe(false);
     expect(capabilitiesFor(piAdapter)).toContain("session.configure");
     expect(supportsConfigure(piAdapter)).toBe(true);
+    expect(supportsConfigureModel(piAdapter)).toBe(true);
+    expect(supportsConfigureThinking(piAdapter)).toBe(true);
     expect(capabilitiesFor(genericAdapter)).not.toContain("session.configure");
     expect(supportsConfigure(genericAdapter)).toBe(false);
   });

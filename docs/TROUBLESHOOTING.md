@@ -73,6 +73,17 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 Mux never sends terminal keystrokes to toggle a running agent's permission mode. For Claude Code, Codex, and Antigravity, choose the permission mode when starting a new chat from Paseo; to change the permission mode of an already-running session, switch it directly in the terminal or start a new chat with the desired mode.
 
+## Changing the model or thinking level is refused or uncertain
+
+| Message | Cause and fix |
+|---|---|
+| The model or thinking level of a running terminal session can only be changed in the terminal | Claude Code, Antigravity (`agy`), and Generic do not support live model or thinking changes from Paseo (changing them there stays in the terminal so global CLI config files are not mutated). |
+| The thinking level of a running terminal session can only be changed in the terminal / The thinking level of a running terminal session can only be changed in the terminal; nothing was changed | Local Codex supports live model switching from Paseo, not live thinking-level switching (only local Pi with its input companion supports both). Mixed model + thinking requests on Codex are refused atomically with nothing sent; change reasoning effort directly in the terminal. |
+| Runtime model switching is only supported for local terminal panes | Live model switching is disabled on remote panes. Switch the model in the remote terminal or from that host's own Paseo. |
+| Choose a specific model to switch to; resetting to the default model can only be done in the terminal | Pick a concrete model from the current catalog when switching a running Codex session. |
+| Timed out waiting for \<Agent\> to confirm the model switch. | The switch command was already submitted, so Mux never resends it or presses extra keys (`uncertain`). Check the terminal. |
+| \<Agent\> opened a panel or dialog in the terminal while switching models. | A panel or dialog opened after submitting the switch command (`uncertain`); Mux sends no extra keys. Click **Close panel** or check the terminal. |
+
 ## A mid-turn message appears before the rest of the current turn
 
 > Tip: Set Paseo Settings → Send behavior to Queue (or press Cmd/Ctrl+Enter) to queue messages in Paseo instead.

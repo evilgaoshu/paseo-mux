@@ -14,6 +14,7 @@ import { confirmCodexNewConversation } from "./reset-picker.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
 import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
+import { createCodexConfigureSupport } from "./configure.js";
 import { hasCodexPanelMarker } from "./panel-markers.js";
 import {
   codexSessionRoots,
@@ -125,6 +126,13 @@ type CodexAdapter = HarnessAdapter & {
   ): Promise<CodexTranscriptLocator | null>;
 };
 
+const codexPromptSupport = createTuiPromptSupport({
+  harness: "codex",
+  label: "Codex",
+  nativeKind: "codex",
+  detectPanelMarker: hasCodexPanelMarker,
+});
+
 export const codexAdapter: CodexAdapter = {
   id: "codex",
   label: "Codex",
@@ -166,12 +174,8 @@ export const codexAdapter: CodexAdapter = {
   resolveTranscript: (ref, ctx) => resolveCodexTranscript(ref, ctx),
   openTranscript: (locator: CodexTranscriptLocator) => openCodexTranscript(locator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  ...createTuiPromptSupport({
-    harness: "codex",
-    label: "Codex",
-    nativeKind: "codex",
-    detectPanelMarker: hasCodexPanelMarker,
-  }),
+  ...codexPromptSupport,
+  ...createCodexConfigureSupport(codexPromptSupport.submitPrompt),
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,

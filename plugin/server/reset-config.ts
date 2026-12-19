@@ -3,7 +3,8 @@ import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { BackendCapabilities } from "./backend/pane-backend.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
 import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
-import type { HarnessAdapter } from "./harness/types.js";
+import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
+import type { ResetResolvedConfig } from "./launch.js";
 
 export interface ResetOrigin {
   readonly terminalId: string;
@@ -19,6 +20,54 @@ export interface ResetOrigin {
    * and the requested config needs no restart, the reset binds it instead of clearing the pane a second time.
    */
   readonly freshSessionRef?: { readonly kind: string; readonly value: string };
+  /** Authoritative post-reset model/thinking observed or confirmed when eager pre-reset created `freshSessionRef`. */
+  readonly freshResolvedConfig?: ResetResolvedConfig;
+  /** True when eager pre-reset already attempted a post-reset TUI slash configure on `freshSessionRef`. */
+  readonly freshConfigureAttempted?: boolean;
+}
+
+/** Normalize incoming reset config and origin through `adapter.normalizeModelConfig` when supported. */
+export function normalizeResetInputs(
+  adapter: HarnessAdapter,
+  config: ProviderSessionConfig,
+  origin: ResetOrigin,
+  catalogModels?: readonly HarnessModel[] | null,
+): { config: ProviderSessionConfig; origin: ResetOrigin } {
+  if (typeof adapter.normalizeModelConfig !== "function") {
+    return { config, origin };
+  }
+  const normalizedOrigin = adapter.normalizeModelConfig(
+    { model: origin.model, thinkingOption: origin.thinkingOption },
+    catalogModels,
+  );
+  const nextOrigin: ResetOrigin = {
+    terminalId: origin.terminalId,
+    ...(origin.paneId ? { paneId: origin.paneId } : {}),
+    ...(normalizedOrigin.model ? { model: normalizedOrigin.model } : {}),
+    ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
+    ...(origin.mode ? { mode: origin.mode } : {}),
+    ...(origin.freshSessionRef ? { freshSessionRef: origin.freshSessionRef } : {}),
+    ...(origin.freshResolvedConfig ? { freshResolvedConfig: origin.freshResolvedConfig } : {}),
+    ...(origin.freshConfigureAttempted ? { freshConfigureAttempted: origin.freshConfigureAttempted } : {}),
+  };
+  const rawConfigModel = typeof config.model === "string" ? config.model.trim() : "";
+  const isNativeDefault = rawConfigModel === NATIVE_DEFAULT_MODEL;
+  const normalizedConfig = adapter.normalizeModelConfig(
+    { model: isNativeDefault ? undefined : config.model, thinkingOption: config.thinkingOption },
+    catalogModels,
+  );
+  const nextConfig: ProviderSessionConfig = {
+    ...config,
+    ...(isNativeDefault
+      ? { model: NATIVE_DEFAULT_MODEL }
+      : normalizedConfig.model !== undefined
+        ? { model: normalizedConfig.model }
+        : {}),
+    ...(normalizedConfig.thinkingOption !== undefined
+      ? { thinkingOption: normalizedConfig.thinkingOption }
+      : {}),
+  };
+  return { config: nextConfig, origin: nextOrigin };
 }
 
 export function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
@@ -170,11 +219,13 @@ function planFields(
 
 export interface InPaneResetConfigPlan {
   readonly unchanged: boolean;
+  /** Per-field unchanged flags so Stage 1 callers can tell whether only model vs thinking/mode changed. */
+  readonly fieldUnchanged: { readonly model: boolean; readonly thinking: boolean; readonly mode: boolean };
   readonly canUseLiveConfigure: boolean;
   readonly configureChanges: { model?: string; thinkingLevel?: string } | null;
   /**
-   * Full desired `{ model?, thinkingLevel? }` selection to restore on a companion-configurable adapter after
-   * an in-process reset (preserving `origin` when the replacement config omits a field or carries a non-selectable
+   * Full desired `{ model?, thinkingLevel? }` selection to restore after an in-process reset
+   * (preserving `origin` when the replacement config omits a field or carries a non-selectable
    * `native-default` placeholder; never includes `native-default`).
    */
   readonly syncChanges: { model?: string; thinkingLevel?: string } | null;
@@ -224,6 +275,7 @@ export function planInPaneResetConfig(
       : null;
   return {
     unchanged: model.unchanged && thinking.unchanged && mode.unchanged,
+    fieldUnchanged: { model: model.unchanged, thinking: thinking.unchanged, mode: mode.unchanged },
     // A live `configure` cannot select "the CLI default" or change permission mode; either needs a restart.
     canUseLiveConfigure: !(requestedModel === NATIVE_DEFAULT_MODEL && !model.unchanged) && mode.unchanged,
     configureChanges,
@@ -231,6 +283,37 @@ export function planInPaneResetConfig(
     stage2Config: requestedModel === NATIVE_DEFAULT_MODEL ? { ...config, model: undefined } : config,
     clearArgv: { model: model.clear, thinking: thinking.clear, mode: mode.clear },
   };
+}
+
+/**
+ * True when a changed draft config (`!plan.unchanged`) can stay in Stage 1 on a `tui-slash` adapter
+ * instead of restarting the process. Requires guarded writes, a concrete non-`native-default` model
+ * in the current catalog (when known), unchanged permission mode, and no non-default thinking request
+ * that a model-only slash command cannot satisfy.
+ */
+export function canStage1TuiSlashConfigure(params: {
+  plan: InPaneResetConfigPlan;
+  caps: ResolvedConfigureCapabilities;
+  paneCaps?: BackendCapabilities;
+  catalogModels?: readonly HarnessModel[] | null;
+  requestedThinking?: string;
+}): boolean {
+  const { plan, caps, paneCaps, catalogModels } = params;
+  if (caps.transport !== "tui-slash" || !caps.model || !plan.canUseLiveConfigure) return false;
+  if (!paneCaps || paneCaps.guardedWrite === "none") return false;
+  const targetModel = plan.syncChanges?.model;
+  if (!targetModel || targetModel === NATIVE_DEFAULT_MODEL) return false;
+  const catalogEntry = catalogModels?.length
+    ? catalogModels.find((candidate) => candidate.id === targetModel)
+    : undefined;
+  if (catalogModels?.length && !catalogEntry) return false;
+  const requestedThinking = trimmedString(params.requestedThinking).toLowerCase();
+  if (!caps.thinking && plan.fieldUnchanged.model && !plan.fieldUnchanged.thinking) return false;
+  if (!caps.thinking && requestedThinking) {
+    const defaultThinking = catalogEntry?.defaultThinkingLevel?.trim().toLowerCase();
+    if (!defaultThinking || defaultThinking !== requestedThinking) return false;
+  }
+  return true;
 }
 
 /** Narrow `changes` to fields supported by a `companion` configure transport (never emits unsupported fields). */

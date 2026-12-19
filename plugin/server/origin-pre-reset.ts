@@ -1,6 +1,7 @@
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { PaseoSessionApi } from "./host.js";
+import type { ResetResolvedConfig } from "./launch.js";
 
 /**
  * Eager `/clear` / `/new`: Paseo archives the chat and opens a client-only draft that carries `muxOrigin`; the plugin
@@ -24,9 +25,17 @@ const FRESH_REF_WAIT_MS = 10_000;
 /** Upper bound for the whole background reset (Stage 2 restarts wait up to 30 s for the agent to start). */
 export const PRE_RESET_TIMEOUT_MS = 45_000;
 
+export interface PreResetOutcome {
+  readonly ref: AgentSessionRef;
+  readonly resolvedConfig?: ResetResolvedConfig;
+  readonly configureAttempted?: boolean;
+}
+
 export interface PreReset {
   /** The session the eager reset left in the pane; `null` when nothing was reset or it is unknown. Never rejects. */
   readonly result: Promise<AgentSessionRef | null>;
+  /** Optional extended outcome carrying authoritative post-reset config and configure-attempt state. */
+  readonly outcome?: Promise<PreResetOutcome | null>;
 }
 
 export interface PreResetStore {
@@ -143,6 +152,24 @@ export async function waitForFreshRef(
   }
 }
 
+function awaitWithAbort<T>(promise: Promise<T | null>, signal: AbortSignal): Promise<T | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(signal.aborted ? null : value);
+      },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(null);
+      },
+    );
+  });
+}
+
 /**
  * First message of the replacement chat: wait for the eager reset of `agentId` (if any) and return the fresh session
  * it left in the pane. `null` when there was none, it failed, or the message was cancelled meanwhile.
@@ -154,18 +181,23 @@ export async function takePreReset(
 ): Promise<AgentSessionRef | null> {
   const entry = store?.take(agentId);
   if (!entry || signal.aborted) return null;
-  return new Promise((resolve) => {
-    const onAbort = () => resolve(null);
-    signal.addEventListener("abort", onAbort, { once: true });
-    entry.result.then(
-      (ref) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(signal.aborted ? null : ref);
-      },
-      () => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(null);
-      },
-    );
-  });
+  return awaitWithAbort(entry.result, signal);
+}
+
+/**
+ * First message of the replacement chat: wait for the eager reset of `agentId` and return both the fresh session ref
+ * and any authoritative post-reset config / configure-attempt state recorded by the eager reset.
+ */
+export async function takePreResetOutcome(
+  store: PreResetStore | undefined,
+  agentId: string,
+  signal: AbortSignal,
+): Promise<PreResetOutcome | null> {
+  const entry = store?.take(agentId);
+  if (!entry || signal.aborted) return null;
+  if (entry.outcome) {
+    return awaitWithAbort(entry.outcome, signal);
+  }
+  const ref = await awaitWithAbort(entry.result, signal);
+  return ref ? { ref } : null;
 }

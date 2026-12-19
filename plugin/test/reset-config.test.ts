@@ -7,6 +7,7 @@ import { codexLaunchArgs } from "../server/harness/codex/models.js";
 import { piLaunchArgs } from "../server/harness/pi/models.js";
 import {
   argvAlreadyHasFlags,
+  canStage1TuiSlashConfigure,
   filterCompanionSyncChanges,
   planInPaneResetConfig,
   sameStringArray,
@@ -603,5 +604,69 @@ describe("planInPaneResetConfig", () => {
         { model: true, thinking: true, transport: "companion" },
       ),
     ).toEqual({ thinkingLevel: "medium" });
+  });
+
+  it("canStage1TuiSlashConfigure allows guarded model-only draft changes and requires Stage 2 for non-default thinking, mode, native-default, or unguarded panes", () => {
+    const caps = { model: true, thinking: false, transport: "tui-slash" as const };
+    const guardedPane = { closePane: true, processIdentity: { local: true, remote: false }, guardedWrite: "best-effort" as const, terminalAttach: true, ansiScreenRead: true };
+    const unguardedPane = { ...guardedPane, guardedWrite: "none" as const };
+    const catalogModels = [
+      { id: "gpt-5.6-luna", label: "GPT-5.6-Luna", thinkingLevels: ["low", "medium", "high"], defaultThinkingLevel: "low" },
+      { id: "gpt-6-luna", label: "GPT-6-Luna", thinkingLevels: ["low", "medium", "high"], defaultThinkingLevel: "medium" },
+    ];
+    const origin = { terminalId: "tmux:%1", model: "gpt-5.6-luna", thinkingOption: "low" };
+
+    // Model-only change with omitted thinking or matching default thinking -> allowed in Stage 1.
+    const modelOnly = planInPaneResetConfig(codexLaunchArgs, { ...BASE_CONFIG, model: "gpt-6-luna" }, origin, ["codex"]);
+    expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: guardedPane, catalogModels })).toBe(true);
+    expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: guardedPane, catalogModels, requestedThinking: "medium" })).toBe(true);
+
+    // Non-default thinking request -> Stage 2 restart so `-c model_reasoning_effort=high` applies.
+    const withHighThinking = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: "gpt-6-luna", thinkingOption: "high" },
+      origin,
+      ["codex"],
+    );
+    expect(
+      canStage1TuiSlashConfigure({ plan: withHighThinking, caps, paneCaps: guardedPane, catalogModels, requestedThinking: "high" }),
+    ).toBe(false);
+
+    // Same-model thinking-only change (even when target equals defaultThinkingLevel) -> Stage 2 restart so effort actually changes.
+    const sameModelThinkingOnly = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: "gpt-6-luna", thinkingOption: "medium" },
+      { terminalId: "tmux:%1", model: "gpt-6-luna", thinkingOption: "high" },
+      ["codex", "--model", "gpt-6-luna", "-c", "model_reasoning_effort=high"],
+    );
+    expect(
+      canStage1TuiSlashConfigure({
+        plan: sameModelThinkingOnly,
+        caps,
+        paneCaps: guardedPane,
+        catalogModels,
+        requestedThinking: "medium",
+      }),
+    ).toBe(false);
+
+    // Unguarded backend, unknown model, mode change, or selectable native-default -> refused (Stage 2).
+    expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: unguardedPane, catalogModels })).toBe(false);
+    const unknownModel = planInPaneResetConfig(codexLaunchArgs, { ...BASE_CONFIG, model: "unknown-model" }, origin, ["codex"]);
+    expect(canStage1TuiSlashConfigure({ plan: unknownModel, caps, paneCaps: guardedPane, catalogModels })).toBe(false);
+    const modeChanged = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: "gpt-6-luna", mode: "read-only" },
+      { ...origin, mode: "full-access" },
+      ["codex"],
+    );
+    expect(canStage1TuiSlashConfigure({ plan: modeChanged, caps, paneCaps: guardedPane, catalogModels })).toBe(false);
+    const toDefault = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL },
+      origin,
+      ["codex"],
+      { nativeDefaultSelectable: true },
+    );
+    expect(canStage1TuiSlashConfigure({ plan: toDefault, caps, paneCaps: guardedPane, catalogModels })).toBe(false);
   });
 });

@@ -249,6 +249,7 @@ export class ConfigController {
   private initialThinkingOption: string | undefined;
   private initialMode: string | undefined;
   private resetSeed: { model?: string; thinkingOption?: string; mode?: string } | null = null;
+  private resetSeedAuthoritative = false;
   private publishedModel: string | undefined;
   private publishedThinkingOption: string | undefined;
   private publishedMode: string | undefined;
@@ -303,12 +304,17 @@ export class ConfigController {
     return fallback;
   }
 
-  /** Seed inherited model/thinking/mode from an in-place reset so Turn 0 publishes them before transcript evidence arrives. */
-  seedResetConfig(seed: { model?: string | null; thinkingOption?: string | null; mode?: string | null }): void {
+  /** Seed inherited (or authoritative post-reset) model/thinking/mode so Turn 0 publishes them before transcript evidence arrives. */
+  seedResetConfig(
+    seed: { model?: string | null; thinkingOption?: string | null; mode?: string | null },
+    options?: { authoritative?: boolean },
+  ): void {
     const normalized = this.normalizeSelection(seed);
     const mode = this.normalizeMode(seed.mode);
+    const authoritative = options?.authoritative === true;
+    this.resetSeedAuthoritative = authoritative;
     this.resetSeed =
-      normalized.model || normalized.thinkingOption || mode
+      authoritative || normalized.model || normalized.thinkingOption || mode
         ? { ...normalized, ...(mode ? { mode } : {}) }
         : null;
   }
@@ -319,8 +325,13 @@ export class ConfigController {
     options?: { seedMode?: boolean },
   ): void {
     const normalized = this.normalizeSelection(config);
-    this.initialModel = normalized.model ?? this.resetSeed?.model;
-    this.initialThinkingOption = normalized.thinkingOption ?? this.resetSeed?.thinkingOption;
+    if (this.resetSeedAuthoritative) {
+      this.initialModel = this.resetSeed?.model;
+      this.initialThinkingOption = this.resetSeed?.thinkingOption;
+    } else {
+      this.initialModel = normalized.model ?? this.resetSeed?.model;
+      this.initialThinkingOption = normalized.thinkingOption ?? this.resetSeed?.thinkingOption;
+    }
     this.initialMode =
       options?.seedMode === false
         ? undefined
@@ -495,6 +506,7 @@ export class ConfigController {
 
   private adopt(config: HarnessConfig): void {
     this.resetSeed = null;
+    this.resetSeedAuthoritative = false;
     if (config.models.length > 0) this.config = config;
     const snapshot = this.session.state.snapshot;
     const mode = this.resolveSnapshotMode(snapshot, this.selection?.mode ?? this.initialMode ?? null);
@@ -532,6 +544,7 @@ export class ConfigController {
       if (snapshot?.mode === null) this.initialMode = undefined;
       if (snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
         this.resetSeed = null;
+        this.resetSeedAuthoritative = false;
         const normalized = this.normalizeSelection({ model: snapshot.model, thinkingOption: snapshot.thinkingLevel });
         const rawLevel = normalized.thinkingOption === "off" ? null : (normalized.thinkingOption ?? null);
         const resolvedLevel = this.isNonReasoningCatalogModel(normalized.model) ? null : rawLevel;
@@ -551,7 +564,9 @@ export class ConfigController {
     }
     if (this.session.state.outcome === "active" && this.resetSeed) {
       const seed = this.resetSeed;
+      const authoritative = this.resetSeedAuthoritative;
       this.resetSeed = null;
+      this.resetSeedAuthoritative = false;
       const snapshot = this.session.state.snapshot;
       const normalized = this.normalizeSelection(seed);
       const rawLevel = normalized.thinkingOption === "off" ? null : (normalized.thinkingOption ?? null);
@@ -565,7 +580,9 @@ export class ConfigController {
         selection.model,
         state.thinkingOption === "off" ? null : (state.thinkingOption ?? null),
       );
-      if (state.model || state.thinkingOption || state.mode) return this.publish(false, mergedPatch);
+      if (authoritative || state.model || state.thinkingOption || state.mode) {
+        return this.publish(authoritative, mergedPatch, authoritative ? { authoritative: true } : undefined);
+      }
     }
     return false;
   }
@@ -607,6 +624,7 @@ export class ConfigController {
       ? current.thinkingLevel
       : normalized.thinkingOption === "off" || observed.thinkingLevel === null ? null : (normalized.thinkingOption ?? null);
     this.resetSeed = null;
+    this.resetSeedAuthoritative = false;
     this.selection = {
       model: normalized.model,
       thinkingLevel: this.isNonReasoningCatalogModel(normalized.model) ? null : nextThinking,
@@ -672,6 +690,7 @@ export class ConfigController {
       return;
     }
     this.resetSeed = null;
+    this.resetSeedAuthoritative = false;
     this.selection = next;
     this.cache.observeRuntime(next.model, next.thinkingLevel);
     this.publish();
