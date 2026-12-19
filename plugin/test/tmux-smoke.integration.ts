@@ -454,7 +454,7 @@ describe("TmuxClient real tmux integration smoke", () => {
     });
     const claudeReplay = await launchTmuxReplayPane(claudeClient, claudeScript, {
       workDir,
-      readyNeedle: "Is this a project you created or one you trust?",
+      readyNeedle: "Trust this folder?",
       label: "replay-claude",
     });
     try {
@@ -475,7 +475,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const pending = snap1.pending[0]!;
       expect(pending.kind).toBe("tool");
       if (pending.kind === "tool") {
-        expect(pending.title).toBe("Claude Code: Is this a project you created or one you trust?");
+        expect(pending.title).toBe("Claude Code: Trust this folder?");
       }
 
       // Allow must send Down, wait through the 150ms PTY redraw to verify "Yes, I trust this folder", then send Enter.
@@ -496,9 +496,9 @@ describe("TmuxClient real tmux integration smoke", () => {
       expect(midRedraw !== "unsupported" && midRedraw.pending).toEqual([]);
 
       // Wait for the real tmux PTY to finish rendering the recorded post-trust idle frame.
-      const idleScreen = await waitForOutput(claudeReplay.readVisible, "Claude Code v2.1.332");
+      const idleScreen = await waitForOutput(claudeReplay.readVisible, "Claude Code v");
       expect(idleScreen).toContain("manual mode on");
-      expect(idleScreen).not.toContain("Is this a project you created or one you trust?");
+      expect(idleScreen).not.toMatch(/Is this a project you created or one you trust\?|Trust this folder\?/i);
 
       const keyEvents = (await claudeReplay.readKeyLog()).filter((e) => e.type === "key").map((e) => e.key);
       expect(keyEvents).toEqual(["down", "enter"]);

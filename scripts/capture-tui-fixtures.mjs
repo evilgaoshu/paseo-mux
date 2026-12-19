@@ -2785,7 +2785,7 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         },
         initialExpectedStatus: /** @type {const} */ ("blocked"),
         initialExpectedDialog: true,
-        initialWaitFor: /Is this a project you created or one you trust\?/i,
+        initialWaitFor: /Is this a project you created or one you trust\?|Trust this folder\?/i,
         actions,
         expectedReplay,
       });
@@ -2808,7 +2808,7 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
               keys: ["enter"],
               expectedStatus: "idle",
               expectedDialog: false,
-              waitNotMatch: /Is this a project you created or one you trust\?/i,
+              waitNotMatch: /Is this a project you created or one you trust\?|Trust this folder\?/i,
               waitFor: /^❯/m,
               settleMs: 1200,
             },
