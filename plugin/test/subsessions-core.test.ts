@@ -621,8 +621,48 @@ describe("subsession core contract, routing, isolation & caps", () => {
         (e) => e.type === "session.turn" && e.sessionId === "tu-bad" && e.state === "completed",
       );
       expect(childCompleted).toBeUndefined();
+
+      // Post-open parent snapshot update must retain admitted `childSessionId` on the parent `sub_agent` card.
+      const nextSnap = makeSnapshot({
+        ...parentSnapshot,
+        items: [...parentSnapshot.items, { id: "p:a2", type: "assistant_message", text: "more output" }],
+        chainIds: [...parentSnapshot.chainIds, "p:a2"],
+        chainHead: "p:a2",
+      });
+      const transformed = localSession.transformSnapshot(nextSnap);
+      const retainedTool = transformed.items.find((i) => i.id === "p:t1");
+      expect(retainedTool?.type === "tool_call" && retainedTool.detail.type === "sub_agent" ? retainedTool.detail.childSessionId : null).toBe("tu-bad");
+
+      // Later freeze on active parent with unreadable/unsettled child MUST emit `canceled` BEFORE `session.closed`.
+      localSession.freeze("Agent exited", "The agent stopped.");
+      const cancelIdx = localEvents.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-bad" && e.state === "canceled");
+      const closedIdx = localEvents.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-bad");
+      expect(cancelIdx).toBeGreaterThan(-1);
+      expect(closedIdx).toBeGreaterThan(cancelIdx);
+      expect(localEvents.some((e) => e.type === "session.turn" && e.sessionId === "tu-bad" && e.state === "completed")).toBe(false);
     } finally {
       localSession.close();
+    }
+
+    // 3. Host without negotiated "session.subsession" capability MUST NOT discover or open subsessions.
+    const unnegotiatedEvents: ProviderEvent[] = [];
+    const unnegotiatedSession = new MuxHarnessSession("no-sub-cap", bindingOf(localAgent, adapter), {
+      adapter,
+      negotiatedCapabilities: ["prompt.message", "timeline.plugin"],
+      listAgents: async () => [localAgent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => unnegotiatedEvents.push(ev),
+    });
+    try {
+      await unnegotiatedSession.open(sessionConfig, "replay");
+      expect(discoverCalls).toBe(1);
+      expect(unnegotiatedEvents.filter((e) => e.type === "session.opened").map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["no-sub-cap"]);
+    } finally {
+      unnegotiatedSession.close();
     }
   });
 

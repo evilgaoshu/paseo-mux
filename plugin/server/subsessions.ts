@@ -25,7 +25,7 @@ interface PreparedSubsession {
 interface ActiveSubsession {
   readonly sessionId: string;
   turnNumber: number;
-  running: boolean;
+  settled: boolean;
   closed: boolean;
 }
 
@@ -55,15 +55,19 @@ function unreadableChildMessage(snapshot: TranscriptSnapshot | null, readFailed:
 /** Read-only sub-agent subsession replay and teardown; isolated from parent turn, config, usage, and freeze state. */
 export class SubsessionManager {
   private prepared: { nodes: PreparedSubsession[]; capped: boolean; maxSubagents: number } | null = null;
+  private readonly rootLinks = new Map<string, string>();
   private readonly active = new Map<string, ActiveSubsession>();
   private capNoticeEmitted = false;
   private closed = false;
 
   constructor(private readonly session: MuxHarnessSession) {}
   get hasPreparedReplay(): boolean { return this.prepared !== null; }
+  get rootChildLinks(): ReadonlyMap<string, string> { return this.rootLinks; }
 
   private isLocalEligible(): boolean {
     if (this.closed || this.session.isAborted || !this.session.adapter.subagents) return false;
+    const activeCaps = this.session.deps.negotiatedCapabilities ?? this.session.capabilities;
+    if (!activeCaps.includes("session.subsession")) return false;
     const { binding, paneId } = this.session.state;
     return remoteHostOf(binding.terminalId) === null && (paneId === null || remoteHostOf(paneId) === null);
   }
@@ -77,19 +81,18 @@ export class SubsessionManager {
       if (!child) return false;
       const wasClosed = child.closed;
       child.closed = true;
-      child.running = false;
+      child.settled = true;
       this.active.delete(id);
       return wasClosed;
     }, this.session.deps.isMainSession);
     return id;
   }
 
-  /** Discover and snapshot confined, evidence-linked sub-agents during open (0 FS calls when none or remote). */
+  /** Discover and snapshot confined, evidence-linked sub-agents during open (0 FS calls when none, unnegotiated, or remote). */
   async prepareReplay(parentLocator: TranscriptLocator, parentSnapshot: TranscriptSnapshot): Promise<ReadonlyMap<string, string>> {
-    this.clearPrepared();
+    this.discardPrepared();
     const support = this.session.adapter.subagents;
-    const rootLinks = new Map<string, string>();
-    if (!support || !this.isLocalEligible() || !parentSnapshot.subagentSpawns?.length) return rootLinks;
+    if (!support || !this.isLocalEligible() || !parentSnapshot.subagentSpawns?.length) return this.rootLinks;
 
     const maxSubagents = Math.max(1, this.session.deps.subsessionMaxCount ?? DEFAULT_MAX_SUBAGENTS);
     const { cwd } = this.session.state.binding;
@@ -136,9 +139,14 @@ export class SubsessionManager {
       }
     };
 
-    await visit(parentLocator, parentSnapshot, null, null, this.session.sessionId, 1, rootLinks, null);
+    await visit(parentLocator, parentSnapshot, null, null, this.session.sessionId, 1, this.rootLinks, null);
+    if (this.closed || this.session.isAborted) {
+      for (const node of nodes) this.session.deps.subsessionRegistry?.release(node.sessionId);
+      this.rootLinks.clear();
+      return this.rootLinks;
+    }
     if (nodes.length > 0 || capped) this.prepared = { nodes, capped, maxSubagents };
-    return rootLinks;
+    return this.rootLinks;
   }
 
   /**
@@ -174,13 +182,14 @@ export class SubsessionManager {
       this.emitBoundedChildTimeline(node, maxItems, maxBytes);
 
       const turnId = `${node.sessionId}:turn:1`;
-      let running = false;
+      let settled = false;
       if (node.turnState === "completed" || node.turnState === "failed" || node.turnState === "canceled") {
+        settled = true;
         this.emitTerminalTurn(node.sessionId, turnId, node.turnState);
       } else if (node.turnState === "running" && parentAlive) {
-        running = true;
         this.session.emit({ type: "session.turn", sessionId: node.sessionId, turnId, state: "started" });
       } else if (!parentAlive) {
+        settled = true;
         this.emitTerminalTurn(node.sessionId, turnId, "canceled",
           node.turnState === "running" ? "Parent agent is no longer running." : "Sub-agent transcript could not be read and parent agent is no longer running.");
       }
@@ -190,7 +199,7 @@ export class SubsessionManager {
         this.session.emit({ type: "session.closed", sessionId: node.sessionId });
         this.session.deps.subsessionRegistry?.release(node.sessionId);
       } else {
-        this.active.set(node.sessionId, { sessionId: node.sessionId, turnNumber: 1, running, closed: false });
+        this.active.set(node.sessionId, { sessionId: node.sessionId, turnNumber: 1, settled, closed: false });
       }
     }
 
@@ -217,7 +226,7 @@ export class SubsessionManager {
     let bytes = 0;
     let truncated = false;
     for (const row of seeded.rows) {
-      const size = JSON.stringify(row.item).length;
+      const size = Buffer.byteLength(JSON.stringify(row.item), "utf8");
       if (count >= maxItems || bytes + size > maxBytes) { truncated = true; break; }
       count++;
       bytes += size;
@@ -240,11 +249,11 @@ export class SubsessionManager {
   private teardownActive(cancelMessage?: string): void {
     for (const child of this.active.values()) {
       if (child.closed) continue;
-      if (cancelMessage && child.running) {
+      if (cancelMessage && !child.settled) {
         this.emitTerminalTurn(child.sessionId, `${child.sessionId}:turn:${child.turnNumber}`, "canceled", cancelMessage);
+        child.settled = true;
       }
       child.closed = true;
-      child.running = false;
       this.session.emit({ type: "session.closed", sessionId: child.sessionId });
       this.session.deps.subsessionRegistry?.release(child.sessionId);
     }
@@ -252,12 +261,15 @@ export class SubsessionManager {
   }
 
   onParentFreeze(message = "Parent session became read-only."): void { this.teardownActive(message); }
-  onParentRebind(): void { this.clearPrepared(); this.teardownActive("Parent session switched to a new conversation."); this.capNoticeEmitted = false; }
-  close(): void { if (this.closed) return; this.clearPrepared(); this.teardownActive(); this.closed = true; }
+  onParentRebind(): void { this.discardPrepared(); this.teardownActive("Parent session switched to a new conversation."); this.capNoticeEmitted = false; }
+  close(): void { if (this.closed) return; this.discardPrepared(); this.teardownActive(); this.closed = true; }
 
-  private clearPrepared(): void {
-    if (!this.prepared) return;
-    for (const node of this.prepared.nodes) this.session.deps.subsessionRegistry?.release(node.sessionId);
-    this.prepared = null;
+  /** Release any prepared (not yet emitted) subsession registrations and root links. */
+  discardPrepared(): void {
+    if (this.prepared) {
+      for (const node of this.prepared.nodes) this.session.deps.subsessionRegistry?.release(node.sessionId);
+      this.prepared = null;
+    }
+    this.rootLinks.clear();
   }
 }

@@ -25,6 +25,7 @@ import {
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 
 const CLAUDE_SUBAGENT_TOOLS = new Set(["Agent", "Task"]);
+const TASK_NOTIF_BLOCK_RE = /<task-notification>([\s\S]*?)<\/task-notification>/g;
 const TASK_NOTIF_TOOL_ID_RE = /<tool-use-id>\s*([^\s<]+)\s*<\/tool-use-id>/;
 const TASK_NOTIF_TASK_ID_RE = /<task-id>\s*([^\s<]+)\s*<\/task-id>/;
 const TASK_NOTIF_STATUS_RE = /<status>\s*([^\s<]+)\s*<\/status>/i;
@@ -49,16 +50,20 @@ function mapTaskNotificationStatus(raw: string | undefined): SubagentTerminalSta
 
 function applyTaskNotificationText(spawns: Map<string, MutableSubagentSpawn>, text: string | undefined): void {
   if (!text?.includes("<task-notification>")) return;
-  const status = mapTaskNotificationStatus(TASK_NOTIF_STATUS_RE.exec(text)?.[1]);
-  if (!status) return;
-  const toolUseId = TASK_NOTIF_TOOL_ID_RE.exec(text)?.[1]?.trim();
-  const taskId = TASK_NOTIF_TASK_ID_RE.exec(text)?.[1]?.trim();
-  const target =
-    (toolUseId ? spawns.get(toolUseId) : undefined) ??
-    (!toolUseId && taskId ? [...spawns.values()].find((s) => s.linkedChildId === taskId) : undefined);
-  if (!target) return;
-  target.parentOutcome = status;
-  if (taskId && !target.linkedChildId) target.linkedChildId = taskId;
+  for (const match of text.matchAll(TASK_NOTIF_BLOCK_RE)) {
+    const block = match[1];
+    if (!block) continue;
+    const status = mapTaskNotificationStatus(TASK_NOTIF_STATUS_RE.exec(block)?.[1]);
+    if (!status) continue;
+    const toolUseId = TASK_NOTIF_TOOL_ID_RE.exec(block)?.[1]?.trim();
+    const taskId = TASK_NOTIF_TASK_ID_RE.exec(block)?.[1]?.trim();
+    const target =
+      (toolUseId ? spawns.get(toolUseId) : undefined) ??
+      (!toolUseId && taskId ? [...spawns.values()].find((s) => s.linkedChildId === taskId) : undefined);
+    if (!target) continue;
+    target.parentOutcome = status;
+    if (taskId && !target.linkedChildId) target.linkedChildId = taskId;
+  }
 }
 
 export function serializeSubagentSpawns(spawns: ReadonlyMap<string, MutableSubagentSpawn>): ParentSubagentSpawn[] | undefined {
@@ -289,8 +294,12 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         });
       }
 
+      const originKind = string(record(entry.raw.origin)?.kind);
+      const turnOrigin = string(entry.raw.turnOrigin);
+      const isExplicitTaskNotif = originKind === "task-notification" || turnOrigin === "task_notification";
+      const isExplicitHuman = originKind === "human" || turnOrigin === "human";
       const rawNotifText = contentText(content, 16_384);
-      if (rawNotifText?.includes("<task-notification>")) {
+      if (rawNotifText && (isExplicitTaskNotif || (!isExplicitHuman && rawNotifText.trimStart().startsWith("<task-notification>")))) {
         applyTaskNotificationText(state.subagentSpawns, rawNotifText);
       }
 

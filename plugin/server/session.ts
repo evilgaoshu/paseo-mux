@@ -145,11 +145,14 @@ export class MuxHarnessSession {
   get isAborted(): boolean { return this.signal.aborted; }
   get capabilities(): readonly string[] { return capabilitiesFor(this.adapter); }
   get compactTimeline(): boolean { return this.deps.compactTimeline !== false; }
-  /** Apply Mode A timeline compaction when enabled and `timeline.plugin` is negotiated/supported. */
+  /** Apply Mode A timeline compaction (when enabled/negotiated) and retain admitted `childSessionId` links. */
   transformSnapshot(snapshot: TranscriptSnapshot): TranscriptSnapshot {
     const activeCapabilities = this.deps.negotiatedCapabilities ?? this.capabilities;
-    if (!this.compactTimeline || !activeCapabilities.includes("timeline.plugin")) return snapshot;
-    return compactTimelineSnapshot(snapshot, { cwd: this.state.binding.cwd || undefined });
+    const compacted =
+      this.compactTimeline && activeCapabilities.includes("timeline.plugin")
+        ? compactTimelineSnapshot(snapshot, { cwd: this.state.binding.cwd || undefined })
+        : snapshot;
+    return annotateSubagentToolItems(compacted, this.subsessions.rootChildLinks);
   }
   current(generation: number): boolean { return !this.isAborted && this.state.generation === generation; }
   emit(event: ProviderEvent): void {
@@ -395,13 +398,15 @@ export class MuxHarnessSession {
         this.state.binding.importTitled = true;
         this.state.binding.importTitle = { id: titleRow.item.id, text: titleRow.item.text };
       }
-      const childLinks =
-        history === "replay" || history === "replay-live"
-          ? await this.subsessions.prepareReplay(locator, snapshot)
-          : new Map<string, string>();
-      if (!this.current(generation)) { this.deferred = null; return; }
-      const displaySnapshot = annotateSubagentToolItems(this.transformSnapshot(snapshot), childLinks);
-      const seeded = seedTimeline(displaySnapshot, this.state.binding.submittedMessages);
+      if (history === "replay" || history === "replay-live") {
+        await this.subsessions.prepareReplay(locator, snapshot);
+      }
+      if (!this.current(generation)) {
+        this.subsessions.discardPrepared();
+        this.deferred = null;
+        return;
+      }
+      const seeded = seedTimeline(this.transformSnapshot(snapshot), this.state.binding.submittedMessages);
       this.state.timeline = seeded.state;
       emitOpened();
       if (titleRow) this.emit(titleRow);
@@ -619,7 +624,6 @@ export class MuxHarnessSession {
     this.state.pending = null;
     this.state.uncorrelatedPrompts = [];
     this.clearPendingSteers();
-    this.subsessions.onParentRebind();
     this.state.tracker.close();
     const reader = this.state.reader;
     this.state.reader = null;
