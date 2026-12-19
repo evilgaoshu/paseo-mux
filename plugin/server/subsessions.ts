@@ -242,6 +242,14 @@ export class SubsessionManager {
       const child = this.active.get(id);
       if (!child) return false;
       const wasClosed = child.closed;
+      if (!child.closed && !child.settled) {
+        this.emitTerminalTurn(
+          child.sessionId,
+          `${child.sessionId}:turn:${child.turnNumber}`,
+          "canceled",
+          "Chat closed while sub-agent was still running.",
+        );
+      }
       child.closed = true;
       child.settled = true;
       this.active.delete(id);
@@ -424,7 +432,12 @@ export class SubsessionManager {
 
   onParentFreeze(message = "Parent session became read-only."): void { this.teardownActive(message); }
   onParentRebind(): void { this.discardPrepared(); this.teardownActive("Parent session switched to a new conversation."); this.capNoticeEmitted = false; }
-  close(): void { if (this.closed) return; this.discardPrepared(); this.teardownActive(); this.closed = true; }
+  close(): void {
+    if (this.closed) return;
+    this.discardPrepared();
+    this.teardownActive("Chat closed while sub-agent was still running.");
+    this.closed = true;
+  }
 
   /** Release any prepared (not yet emitted) subsession registrations and root links. */
   discardPrepared(): void {

@@ -1143,4 +1143,141 @@ describe("subsession core contract, routing, isolation & caps", () => {
       session.close();
     }
   });
+
+  it("cancels unsettled running subsessions before session.closed in both close orders without duplicating settled turns (P2-1)", async () => {
+    const parentSnapshot = makeSnapshot({
+      items: [
+        { id: "p:run", type: "tool_call", callId: "tu-running", name: "Agent", detail: { type: "sub_agent", log: "" }, status: "running", error: null },
+        { id: "p:done", type: "tool_call", callId: "tu-done", name: "Agent", detail: { type: "sub_agent", log: "ok" }, status: "completed", error: null },
+      ],
+      chainIds: ["p:run", "p:done"],
+      chainHead: "p:done",
+      subagentSpawns: [
+        { toolCallId: "tu-running", timelineItemId: "p:run", parentOutcome: null },
+        { toolCallId: "tu-done", timelineItemId: "p:done", parentOutcome: "completed" },
+      ],
+    });
+    const runningSnap = makeSnapshot({
+      items: [{ id: "r:1", type: "user_message", text: "still running" }],
+      chainIds: ["r:1"],
+      chainHead: "r:1",
+      turnState: "working",
+    });
+    const doneSnap = makeSnapshot({
+      items: [{ id: "d:1", type: "assistant_message", text: "already finished" }],
+      chainIds: ["d:1"],
+      chainHead: "d:1",
+      lastTurnEnd: "completed",
+    });
+    const adapter = buildFakeSubagentAdapter({
+      parentSnapshot,
+      discover: async () => [
+        { canonicalId: "tu-running", parentCanonicalId: null, toolCallId: "tu-running", parentTimelineItemId: "p:run", locator: { path: "memory://run", nativeSessionKey: "run" } },
+        { canonicalId: "tu-done", parentCanonicalId: null, toolCallId: "tu-done", parentTimelineItemId: "p:done", locator: { path: "memory://done", nativeSessionKey: "done" } },
+      ],
+      childSnapshots: new Map([
+        ["memory://run", runningSnap],
+        ["memory://done", doneSnap],
+      ]),
+    });
+
+    // Order A: Child closed BEFORE parent (Paseo's clearBinding() close order via provider session.close on child).
+    const backendA = makeMockBackendClient([makeAgent()]);
+    const providerA = createMuxProvider(adapter, async () => "/tmp/fake-a.sock", { createClient: async () => backendA.client });
+    const connA = await providerA.connect({ versions: [1], capabilities: [...capabilitiesFor(adapter)] });
+    const eventsA: ProviderEvent[] = [];
+    connA.onEvent((ev) => eventsA.push(ev));
+    try {
+      const binding = bindingOf(makeAgent(), adapter);
+      await connA.send({
+        type: "session.open",
+        requestId: "open-a",
+        sessionId: "main-a",
+        config: sessionConfig,
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      eventsA.length = 0;
+
+      // Close running child first, then already-settled child, then parent.
+      await connA.send({ type: "session.close", requestId: "close-run", sessionId: "tu-running" });
+      await connA.send({ type: "session.close", requestId: "close-done", sessionId: "tu-done" });
+      await connA.send({ type: "session.close", requestId: "close-main", sessionId: "main-a" });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const cancelIdx = eventsA.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
+      const closedIdx = eventsA.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
+      expect(cancelIdx).toBeGreaterThan(-1);
+      expect(closedIdx).toBeGreaterThan(cancelIdx);
+      expect(eventsA.some((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "completed")).toBe(false);
+
+      // Already-settled child emits session.closed with NO duplicate session.turn.
+      expect(eventsA.filter((e) => e.type === "session.turn" && e.sessionId === "tu-done")).toEqual([]);
+      expect(eventsA).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-done" }));
+      for (const ev of eventsA) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      await connA.close();
+    }
+
+    // Order B1: Parent closed BEFORE child via provider session.close on parent.
+    const backendB = makeMockBackendClient([makeAgent()]);
+    const providerB = createMuxProvider(adapter, async () => "/tmp/fake-b.sock", { createClient: async () => backendB.client });
+    const connB = await providerB.connect({ versions: [1], capabilities: [...capabilitiesFor(adapter)] });
+    const eventsB: ProviderEvent[] = [];
+    connB.onEvent((ev) => eventsB.push(ev));
+    try {
+      const binding = bindingOf(makeAgent(), adapter);
+      await connB.send({
+        type: "session.open",
+        requestId: "open-b",
+        sessionId: "main-b",
+        config: sessionConfig,
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      eventsB.length = 0;
+
+      await connB.send({ type: "session.close", requestId: "close-parent-first", sessionId: "main-b" });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const cancelIdx = eventsB.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
+      const childClosedIdx = eventsB.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
+      const parentClosedIdx = eventsB.findIndex((e) => e.type === "session.closed" && e.sessionId === "main-b");
+      expect(cancelIdx).toBeGreaterThan(-1);
+      expect(childClosedIdx).toBeGreaterThan(cancelIdx);
+      expect(parentClosedIdx).toBeGreaterThan(childClosedIdx);
+      expect(eventsB.filter((e) => e.type === "session.turn" && e.sessionId === "tu-done")).toEqual([]);
+      expect(eventsB).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-done" }));
+      for (const ev of eventsB) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      await connB.close();
+    }
+
+    // Order B2: Direct MuxHarnessSession.close() genuinely delivers child cancel + closed via deps.emit before aborting!
+    const directEvents: ProviderEvent[] = [];
+    const directAgent = makeAgent();
+    const directSession = new MuxHarnessSession("direct-close", bindingOf(directAgent, adapter), {
+      adapter,
+      listAgents: async () => [directAgent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => directEvents.push(ev),
+    });
+    await directSession.open(sessionConfig, "replay");
+    directEvents.length = 0;
+    directSession.close();
+    expect(directSession.isAborted).toBe(true);
+    const directCancelIdx = directEvents.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
+    const directClosedIdx = directEvents.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
+    expect(directCancelIdx).toBeGreaterThan(-1);
+    expect(directClosedIdx).toBeGreaterThan(directCancelIdx);
+    expect(directEvents.filter((e) => e.type === "session.turn" && e.sessionId === "tu-done")).toEqual([]);
+    expect(directEvents).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-done" }));
+    for (const ev of directEvents) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+  });
 });
