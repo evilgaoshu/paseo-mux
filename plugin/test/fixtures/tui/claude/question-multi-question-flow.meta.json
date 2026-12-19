@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "claude",
+  "scenario": "question-multi-question-flow",
+  "description": "Interactive multi-question AskUserQuestion tab & Submit review sequence: initial (Database tab) -> Enter (Testing tab, Database ✔) -> Enter (Submit review tab, ❯ 1. Submit answers) -> Esc (declined & idle; zero tokens via loopback fake API)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-19T07:16:17.606Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "07cfe33f0041c8b71eb7c1088e31ca56f7108c0c3af6c10ad42d990b4436ed05",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "claude/question-multi-question-flow.00-initial.screen.txt",
+      "screenSha256": "6ad74325e6af4c646b9192918c185526d85b200c22ccc241e0bfc38da9ff3f0d",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-enter-q1",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/question-multi-question-flow.01-after-enter-q1.screen.txt",
+      "screenSha256": "31c1b3f7b102349ad269f9b54d3f125c4a1c035ba30fa4133bcc1440630794e1",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-enter-q2",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/question-multi-question-flow.02-after-enter-q2.screen.txt",
+      "screenSha256": "581afcb21c1ecc20f495fce0cca9b8ee96e2e7f1a23a69dba725491e4e2833a4",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "claude/question-multi-question-flow.03-after-esc.screen.txt",
+      "screenSha256": "0073cf0703125c467d971f2dd3160978645fc6848b38c5100ffebf79d70c8a81",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

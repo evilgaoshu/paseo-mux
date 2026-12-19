@@ -313,6 +313,18 @@ export interface PendingApproval {
   waitMs?: number;
   createdAt: string;
 }
+export interface QuestionCardCapabilities {
+  /** Whether free-text "Other" input is supported for this question card. */
+  readonly allowOther?: boolean;
+  /** Whether empty selection is allowed (when omitted, defaults to per-question `item.multi`). */
+  readonly allowEmpty?: boolean;
+  /** Whether answers submitted from Paseo can be delivered (when `false`, card is read-only). */
+  readonly answerable?: boolean;
+  /** Label for the dismiss/chat-instead button, or `null` to omit dismiss. */
+  readonly dismissLabel?: string | null;
+  /** Action taken when `behavior: "deny"` arrives (`"chat"` legacy default, `"deny"`, or `"none"` to refuse). */
+  readonly dismissBehavior?: "chat" | "deny" | "none";
+}
 export interface PendingQuestionItem {
   id: string;
   question: string;
@@ -326,6 +338,16 @@ export interface PendingQuestion {
   kind: "question";
   toolName: string;
   questions: PendingQuestionItem[];
+  capabilities?: QuestionCardCapabilities;
+  transport?: ApprovalTransport;
+  description?: string;
+  truncated?: boolean;
+  truncationReason?: "screen_cutoff" | "card_truncated";
+  supersedes?: string;
+  /** Static overview summary (when set, overview never copies raw question/option text). */
+  overviewSummary?: string;
+  /** When true, persisted/timeline decision rows use a static title and omit question/option answers. */
+  redactDecisionRow?: boolean;
   createdAt: string;
 }
 export type PendingDecision = PendingApproval | PendingQuestion;
@@ -397,6 +419,8 @@ export interface HookApprovalRuntime {
 export interface ApprovalContext {
   pane: PaneObservation;
   status: AgentStatus;
+  /** Bound workspace working directory for local session transcript resolution, when known. */
+  cwd?: string;
   /** Optional daemon host paths/env for local auxiliary readers (defaults to process host when omitted). */
   host?: HarnessHostContext;
   /** Optional backend capabilities for the bound pane (used to gate remote process identity queries). */

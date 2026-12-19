@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "question-wrapped-cjk",
+  "description": "Single-question single-select AskUserQuestion with wrapped long Chinese question (>60 CJK chars) and wrapped long Chinese option labels (loopback fake API, zero tokens)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-19T09:02:19.268Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "2f54671a7079e3f5023773c7007b7249436a05023e3d4e0e043f98b2f059eb9d"
+}

@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.345
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /tmp/pmx-workspace
+
+
+❯ ask
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Database
+
+  Which database should we use for local storage?
+    1. SQLite
+       Lightweight embedded database stored in a single file
+    2. PostgreSQL
+       Full-featured relational database server
+  ❯ 3. DuckDB
+       In-process analytical SQL database
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

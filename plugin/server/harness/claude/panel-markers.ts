@@ -1,5 +1,6 @@
 import { createPanelMarkerDetector } from "../kit/panel-markers.js";
 import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
+import { hasClaudeQuestionDialogOnScreen } from "./ask-user-question-parse.js";
 
 /** Floating panel box top border with close button (`╭──────...──✕─╮`, e.g. `/diff`). */
 const CLAUDE_FLOATING_CLOSE_BOX_TOP_RE = /^\s*╭[─━═]{8,}✕[─━═]*╮\s*$/;
@@ -39,7 +40,7 @@ export const hasClaudePanelMarker: (screenText: string) => boolean = createPanel
   {
     excludeComposerInterior: true,
     allowFloatingBoxAboveComposer: true,
-    // Active approval / workspace-trust dialogs (including unclear anchors) must never be reported as closable panels (`Esc` would deny them).
-    excludeScreen: hasApprovalDialogOnScreen,
+    // Active approval, workspace-trust, and AskUserQuestion dialogs must never be reported as closable panels (`Esc` would deny/cancel them).
+    excludeScreen: (screen) => hasApprovalDialogOnScreen(screen) || hasClaudeQuestionDialogOnScreen(screen),
   },
 );
