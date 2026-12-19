@@ -27,7 +27,7 @@ describe("daemon e2e shards", () => {
     const matrix = ci.match(/e2e-daemon-shard:[\s\S]*?shard:\s*\[([^\]]+)\]/)?.[1];
     expect(matrix?.split(",").map((s) => s.trim().replace(/^"|"$/g, "")).sort()).toEqual(Object.keys(E2E_DAEMON_SHARDS).sort());
     expect(ci).toContain("name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (ubuntu-latest)\n");
-    expect(ci).toMatch(/needs: \[e2e-daemon-shard\]\s+if: \$\{\{ always\(\) \}\}/);
-    expect(ci).toMatch(/test "\$\{\{ needs\.e2e-daemon-shard\.result \}\}" = success/);
+    expect(ci).toMatch(/needs: \[changes, e2e-daemon-shard\]\s+if: \$\{\{ always\(\) \}\}/);
+    expect(ci).toMatch(/SHARDS: \$\{\{ needs\.e2e-daemon-shard\.result \}\}\n/);
   });
 });

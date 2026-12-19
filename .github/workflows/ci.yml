@@ -19,6 +19,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A pull request that changes only .md files skips the smoke and e2e jobs; lint, typecheck and unit tests always
+  # run (several unit tests check the docs). Pushes to main, manual runs and the release gate always run everything.
+  # If this job fails, docs_only is empty and everything runs. Do not replace it with `paths-ignore`: a required
+  # check whose workflow never starts stays pending and blocks the merge, while a job skipped by `if` counts as passed.
+  changes:
+    name: Detect docs-only changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The pull request merge commit and its parents; the script diffs it against the base branch parent.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: detect
+        run: node .github/scripts/docs-only.mjs >> "$GITHUB_OUTPUT"
+
   lint:
     name: Biome lint
     runs-on: ubuntu-latest
@@ -62,6 +81,8 @@ jobs:
 
   tmux-smoke:
     name: Real tmux smoke test (ubuntu-latest)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -81,6 +102,8 @@ jobs:
 
   herdr-core-smoke:
     name: Real herdr-core smoke test (ubuntu-latest)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -111,6 +134,8 @@ jobs:
 
   rex-smoke:
     name: Real Rex smoke test (ubuntu-latest)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -142,9 +167,11 @@ jobs:
       - run: npm run test:rex-smoke
 
   # The daemon e2e runs as parallel shards (plugin/vitest.e2e-daemon.config.ts). Branch protection requires the
-  # e2e-daemon check name, so that job only reports whether every shard passed.
+  # e2e-daemon check name, so that job only reports whether every shard passed (or was skipped for a docs-only PR).
   e2e-daemon-shard:
     name: Daemon e2e shard ${{ matrix.shard }} (ubuntu-latest)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -199,14 +226,24 @@ jobs:
     name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [e2e-daemon-shard]
+    needs: [changes, e2e-daemon-shard]
     if: ${{ always() }}
     steps:
       - name: Require every daemon e2e shard to pass
-        run: test "${{ needs.e2e-daemon-shard.result }}" = success
+        env:
+          SHARDS: ${{ needs.e2e-daemon-shard.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+        run: |
+          if [ "$DOCS_ONLY" = true ] && [ "$SHARDS" = skipped ]; then
+            echo "Docs-only pull request: daemon e2e skipped."
+            exit 0
+          fi
+          test "$SHARDS" = success
 
   e2e-frontend:
     name: Real Paseo frontend Playwright e2e (ubuntu-latest)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
