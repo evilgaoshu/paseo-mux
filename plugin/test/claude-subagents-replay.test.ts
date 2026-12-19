@@ -524,4 +524,134 @@ describe("Claude sub-agent historical replay", () => {
     expect(byId.get("tu-m2")?.parentOutcome).toBe("failed");
     expect(snap.items.some((i) => i.type === "user_message" && i.text.includes("Please explain"))).toBe(true);
   });
+
+  it("renders ExitPlanMode (inline and confined planFilePath fallback) inside a subagent transcript and cancels both ExitPlanMode and subagent spawns on interrupt", async () => {
+    const sid = "sess-subagent-plan-1";
+    const env = await makeTempClaudeEnv(sid);
+    const plansDir = join(env.configDir, "plans");
+    await mkdir(plansDir, { recursive: true });
+    const fallbackPlanFile = join(plansDir, "sub-plan.md");
+    await writeFile(fallbackPlanFile, "# Subagent Fallback Plan\n\n- Verify merge\n", "utf8");
+
+    await writeFile(
+      env.sessionPath,
+      `${[
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Plan inside subagent" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+          message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "toolu-plan-sub", name: "Agent", input: { subagent_type: "Plan", description: "Draft plan" } }], stop_reason: "tool_use" },
+        }),
+        j({
+          type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false,
+          toolUseResult: { status: "completed", agentId: "aplan1" },
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu-plan-sub", content: "Plan finished" }] },
+        }),
+        j({
+          type: "assistant", uuid: "a2", parentUuid: "r1", isSidechain: false,
+          message: { id: "m2", role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" },
+        }),
+        j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a2" }),
+      ].join("\n")}\n`,
+    );
+
+    await writeFile(
+      join(env.subagentsDir, "agent-aplan1.meta.json"),
+      j({ agentType: "Plan", description: "Draft plan", toolUseId: "toolu-plan-sub", spawnDepth: 1, finished: true }),
+    );
+    await writeFile(
+      join(env.subagentsDir, "agent-aplan1.jsonl"),
+      `${[
+        j({ type: "user", uuid: "sp-u1", parentUuid: null, isSidechain: true, sessionId: sid, agentId: "aplan1", message: { role: "user", content: "Draft a plan" } }),
+        j({
+          type: "assistant", uuid: "sp-a1", parentUuid: "sp-u1", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: {
+            id: "spm1", role: "assistant", stop_reason: "tool_use",
+            content: [{ type: "tool_use", id: "tu-sub-plan-inline", name: "ExitPlanMode", input: { plan: "# Subagent Inline Plan\n\n1. Step one" } }],
+          },
+        }),
+        j({
+          type: "user", uuid: "sp-r1", parentUuid: "sp-a1", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-sub-plan-inline", content: "Approved" }] },
+        }),
+        j({
+          type: "assistant", uuid: "sp-a2", parentUuid: "sp-r1", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: {
+            id: "spm2", role: "assistant", stop_reason: "tool_use",
+            content: [{ type: "tool_use", id: "tu-sub-plan-file", name: "ExitPlanMode", input: { planFilePath: fallbackPlanFile } }],
+          },
+        }),
+        j({
+          type: "user", uuid: "sp-r2", parentUuid: "sp-a2", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-sub-plan-file", is_error: true, content: "Rejected" }] },
+        }),
+        j({
+          type: "assistant", uuid: "sp-a3", parentUuid: "sp-r2", isSidechain: true, sessionId: sid, agentId: "aplan1",
+          message: { id: "spm3", role: "assistant", content: [{ type: "text", text: "Subagent finished." }], stop_reason: "end_turn" },
+        }),
+      ].join("\n")}\n`,
+    );
+
+    const { session, events } = await openClaudeReplaySession({ sessionId: sid, cwd: env.cwd, configDir: env.configDir, alive: true });
+    try {
+      const childPlanItems = events.flatMap((e) =>
+        e.type === "timeline.item" && e.sessionId === "toolu-plan-sub" && e.item.type === "tool_call" && e.item.detail.type === "plan"
+          ? [e.item]
+          : [],
+      );
+      expect(childPlanItems).toEqual([
+        {
+          type: "tool_call",
+          id: `claude:${sid}:sub:aplan1:["sp-a1","tool",0]`,
+          callId: "tu-sub-plan-inline",
+          name: "plan",
+          detail: { type: "plan", text: "# Subagent Inline Plan\n\n1. Step one" },
+          metadata: { approved: true },
+          status: "completed",
+          error: null,
+        },
+        {
+          type: "tool_call",
+          id: `claude:${sid}:sub:aplan1:["sp-a2","tool",0]`,
+          callId: "tu-sub-plan-file",
+          name: "plan",
+          detail: { type: "plan", text: "# Subagent Fallback Plan\n\n- Verify merge" },
+          metadata: { approved: false },
+          status: "completed",
+          error: null,
+        },
+      ]);
+      for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      session.close();
+    }
+
+    // Interrupt in a turn with BOTH pending ExitPlanMode and pending foreground Agent spawn cancels both.
+    const interruptedSnap = parseClaudeSnapshot(
+      [
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Plan and delegate" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+          message: {
+            id: "m1", role: "assistant", stop_reason: "tool_use",
+            content: [
+              { type: "tool_use", id: "tu-int-plan", name: "ExitPlanMode", input: { plan: "# Interrupted Plan" } },
+              { type: "tool_use", id: "tu-int-sub", name: "Agent", input: { subagent_type: "Explore", description: "Interrupted child" } },
+            ],
+          },
+        }),
+        j({
+          type: "user", uuid: "r1", parentUuid: "a1", isSidechain: false, rowSource: "harness",
+          message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+        }),
+      ],
+      "claude:int-both",
+    );
+    const planItem = interruptedSnap.items.find((i) => i.type === "tool_call" && i.callId === "tu-int-plan");
+    const subItem = interruptedSnap.items.find((i) => i.type === "tool_call" && i.callId === "tu-int-sub");
+    expect(planItem).toMatchObject({ name: "plan", status: "canceled", detail: { type: "plan", text: "# Interrupted Plan" } });
+    expect(subItem).toMatchObject({ name: "Agent", status: "canceled" });
+    expect(interruptedSnap.subagentSpawns).toEqual([
+      expect.objectContaining({ toolCallId: "tu-int-sub", parentOutcome: "canceled" }),
+    ]);
+  });
 });

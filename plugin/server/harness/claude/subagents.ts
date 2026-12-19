@@ -138,7 +138,11 @@ export function createClaudeSubagentSupport(
         matched.set(spawn.toolCallId, {
           canonicalId: spawn.toolCallId, parentCanonicalId: ctx.parentCanonicalId, toolCallId: spawn.toolCallId,
           parentTimelineItemId: spawn.timelineItemId,
-          locator: { path: confinedJsonl, nativeSessionKey: `${ctx.parentLocator.nativeSessionKey}:sub:${agentId}` },
+          locator: {
+            path: confinedJsonl,
+            nativeSessionKey: `${ctx.parentLocator.nativeSessionKey}:sub:${agentId}`,
+            ...(pathCtx ? { pathContext: pathCtx } : {}),
+          } as TranscriptLocator,
           title: spawn.title ?? bounded(meta?.agentType, 256), description: spawn.description ?? bounded(meta?.description, 2048),
           cwd: ctx.cwd,
           cancelledWithParentTurn: meta?.requestShape === "background" ? false : meta?.requestShape === "foreground" ? true : spawn.cancelledWithParentTurn,
