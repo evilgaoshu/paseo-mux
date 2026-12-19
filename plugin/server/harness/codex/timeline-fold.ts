@@ -2,7 +2,12 @@ import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
 import { codexPlanSignature, extractCodexPlanItems, isCodexUpdatePlanTool } from "./plan.js";
-import { genericInput, mapCodexToolDetail, parseJsonObject } from "./tool-detail.js";
+import {
+  applyCodexWebSearchCall,
+  mapCodexExtensionWebSearchItem,
+  mapCodexToolDetail,
+  parseJsonObject,
+} from "./tool-detail.js";
 import { bounded, extractCodexErrorMessage, nonEmptyString, record } from "./values.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
@@ -358,19 +363,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           break;
         }
         case "web_search_call": {
-          const callId = nonEmptyString(payload.id) ?? nonEmptyString(payload.call_id) ?? String(ordinal);
-          const itemId = makeId("web_search", callId);
-          const statusRaw = nonEmptyString(payload.status);
-          const status = statusRaw === "in_progress" ? "running" : statusRaw === "failed" ? "failed" : "completed";
-          const baseWeb = {
-            type: "tool_call" as const,
-            id: itemId,
-            callId: itemId,
-            name: "web_search",
-            detail: { type: "unknown" as const, input: genericInput(payload.action), output: null },
-          };
-          if (status === "failed") emit({ ...baseWeb, status: "failed", error: "Web search failed." });
-          else emit({ ...baseWeb, status, error: null });
+          applyCodexWebSearchCall({ payload, ordinal, makeId, items, pendingTools, emit });
           break;
         }
       }
@@ -441,6 +434,11 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           }
           cancelPendingCodexTools(items, pendingTools);
           state.emittedTurnErrors.clear();
+          break;
+        }
+        case "item_completed": {
+          const webItem = mapCodexExtensionWebSearchItem(payload, ordinal, makeId);
+          if (webItem) emit(webItem);
           break;
         }
       }

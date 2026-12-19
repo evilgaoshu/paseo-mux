@@ -1,10 +1,47 @@
-import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
-import { bounded, nonEmptyString, record } from "./values.js";
+import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { bounded, extractCodexErrorMessage, nonEmptyString, record } from "./values.js";
 
+type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
+
+const TEXT_LIMIT = 8192;
+const QUERY_LIMIT = 2048;
+const URL_LIMIT = 2048;
+const TITLE_LIMIT = 512;
+const MAX_WEB_RESULTS = 50;
+const HTTP_URL_RE = /^https?:\/\//i;
 
 function count(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function nonBlankBounded(value: unknown, limit: number): string | undefined {
+  if (typeof value !== "string" || value.trim().length === 0) return undefined;
+  return bounded(value, limit);
+}
+
+function nonBlankTrimmed(value: unknown, limit: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? bounded(trimmed, limit) : undefined;
+}
+
+function validHttpUrl(value: unknown, limit = URL_LIMIT): string | undefined {
+  const text = nonBlankTrimmed(value, limit);
+  return text && HTTP_URL_RE.test(text) ? text : undefined;
+}
+
+function firstNonBlankString(value: unknown, limit: number): string | undefined {
+  if (!Array.isArray(value)) return undefined;
+  for (const entry of value) {
+    const text = nonBlankBounded(entry, limit);
+    if (text !== undefined) return text;
+  }
+  return undefined;
+}
+
+function nonNegFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 export function genericInput(input: unknown): Json {
@@ -177,5 +214,272 @@ export function mapCodexToolDetail(name: string, input: unknown, rawOutput?: unk
     detail: { type: "unknown", input: genericInput(input), output: output ?? null },
     failed: parsedOutput.failed,
     errorText: parsedOutput.failed ? output ?? "Tool failed." : undefined,
+  };
+}
+
+function extractCodexWebResults(rawResults: unknown): {
+  webResults: Array<{ title: string; url: string }>;
+  fallbackContent?: string;
+} {
+  const webResults: Array<{ title: string; url: string }> = [];
+  const seenUrls = new Set<string>();
+  const textParts: string[] = [];
+
+  if (!Array.isArray(rawResults)) return { webResults };
+
+  for (const entry of rawResults) {
+    if (typeof entry === "string") {
+      if (textParts.length < MAX_WEB_RESULTS) {
+        const trimmed = entry.trim();
+        if (trimmed.length > 0) textParts.push(trimmed);
+      }
+      continue;
+    }
+    const obj = record(entry);
+    if (!obj) continue;
+    const url = validHttpUrl(obj.url, URL_LIMIT);
+    if (url) {
+      if (webResults.length < MAX_WEB_RESULTS && !seenUrls.has(url)) {
+        seenUrls.add(url);
+        const title = nonBlankBounded(obj.title, TITLE_LIMIT) ?? url;
+        webResults.push({ title, url });
+      }
+      continue;
+    }
+    if (textParts.length < MAX_WEB_RESULTS) {
+      const title = nonBlankBounded(obj.title, TITLE_LIMIT);
+      const snippet = nonBlankBounded(obj.snippet ?? obj.text ?? obj.content, TEXT_LIMIT);
+      if (title && snippet) textParts.push(`${title} — ${snippet}`);
+      else if (title ?? snippet) textParts.push((title ?? snippet)!);
+    }
+  }
+
+  return {
+    webResults,
+    ...(textParts.length > 0 ? { fallbackContent: bounded(textParts.join("\n"), TEXT_LIMIT) } : {}),
+  };
+}
+
+function extractCodexFetchResult(rawResults: unknown): string | undefined {
+  if (!Array.isArray(rawResults)) return undefined;
+  const parts: string[] = [];
+  for (const entry of rawResults) {
+    if (parts.length >= MAX_WEB_RESULTS) break;
+    if (typeof entry === "string") {
+      const trimmed = entry.trim();
+      if (trimmed.length > 0) parts.push(trimmed);
+      continue;
+    }
+    const obj = record(entry);
+    if (!obj) continue;
+    const title = nonBlankBounded(obj.title, TITLE_LIMIT);
+    const snippet = nonBlankBounded(obj.snippet ?? obj.text ?? obj.content, TEXT_LIMIT);
+    if (title && snippet) parts.push(`${title}\n${snippet}`);
+    else if (title ?? snippet) parts.push((title ?? snippet)!);
+  }
+  return parts.length > 0 ? bounded(parts.join("\n\n"), TEXT_LIMIT) : undefined;
+}
+
+export interface CodexWebSearchDetailInput {
+  action: unknown;
+  fallbackQuery?: unknown;
+  results?: unknown;
+  durationMs?: number;
+  rawInput?: unknown;
+  failed?: boolean;
+}
+
+export function mapCodexWebSearchDetail(options: CodexWebSearchDetailInput): ProviderToolCallDetail {
+  const action = record(options.action);
+  const actionType = nonEmptyString(action?.type);
+  const durationMs = !options.failed ? nonNegFinite(options.durationMs) : undefined;
+  const unknownFallback = (): ProviderToolCallDetail => ({
+    type: "unknown",
+    input: genericInput(options.rawInput ?? options.action),
+    output: null,
+  });
+
+  if (actionType === "open_page" || actionType === "openPage") {
+    const url = nonBlankTrimmed(action?.url, URL_LIMIT);
+    if (!url) return unknownFallback();
+    if (options.failed) return { type: "fetch", url };
+    const result = extractCodexFetchResult(options.results);
+    return {
+      type: "fetch",
+      url,
+      ...(result !== undefined ? { result } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
+
+  if (actionType === "find_in_page" || actionType === "findInPage") {
+    const query = nonBlankBounded(action?.pattern, QUERY_LIMIT) ?? nonBlankBounded(action?.query, QUERY_LIMIT);
+    if (!query) return unknownFallback();
+    const pageUrl = validHttpUrl(action?.url, URL_LIMIT);
+    const annotations = pageUrl ? [pageUrl] : undefined;
+    if (options.failed) {
+      return {
+        type: "search",
+        query,
+        toolName: "web_search",
+        ...(annotations ? { annotations } : {}),
+      };
+    }
+    const { webResults, fallbackContent } = extractCodexWebResults(options.results);
+    return {
+      type: "search",
+      query,
+      toolName: "web_search",
+      ...(annotations ? { annotations } : {}),
+      ...(webResults.length > 0 ? { webResults } : fallbackContent !== undefined ? { content: fallbackContent } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
+
+  if (actionType === "search" || actionType === undefined) {
+    const query =
+      nonBlankBounded(action?.query, QUERY_LIMIT) ??
+      firstNonBlankString(action?.queries, QUERY_LIMIT) ??
+      nonBlankBounded(options.fallbackQuery, QUERY_LIMIT);
+    if (!query) return unknownFallback();
+    if (options.failed) {
+      return { type: "search", query, toolName: "web_search" };
+    }
+    const { webResults, fallbackContent } = extractCodexWebResults(options.results);
+    return {
+      type: "search",
+      query,
+      toolName: "web_search",
+      ...(webResults.length > 0 ? { webResults } : fallbackContent !== undefined ? { content: fallbackContent } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
+
+  return unknownFallback();
+}
+
+export function applyCodexWebSearchCall(params: {
+  payload: Record<string, unknown>;
+  ordinal: number;
+  makeId: (kind: string, suffix?: string | number) => string;
+  items: (ProviderTimelineItem | null)[];
+  pendingTools: Map<string, Array<{ position: number; name: string; input: unknown }>>;
+  emit: (item: ProviderTimelineItem) => unknown;
+}): void {
+  const { payload, ordinal, makeId, items, pendingTools, emit } = params;
+  const explicitCallId = nonEmptyString(payload.id) ?? nonEmptyString(payload.call_id);
+  const callId = explicitCallId ?? String(ordinal);
+  const pendingKey = explicitCallId ? `web_search:${explicitCallId}` : `web_search:ordinal:${ordinal}`;
+  const statusRaw = nonEmptyString(payload.status);
+  const status =
+    statusRaw === "in_progress" || statusRaw === "searching"
+      ? "running"
+      : statusRaw === "failed"
+        ? "failed"
+        : "completed";
+
+  const stack = explicitCallId ? pendingTools.get(pendingKey) : undefined;
+  const existingCall = status === "running" ? stack?.at(-1) : stack?.pop();
+  if (status !== "running" && stack && !stack.length) pendingTools.delete(pendingKey);
+
+  const effectiveAction = record(payload.action) !== undefined ? payload.action : existingCall?.input;
+  const existingItem = existingCall ? items[existingCall.position] : undefined;
+  const resolvedId = existingItem ? existingItem.id : makeId("web_search", callId);
+  const detail = mapCodexWebSearchDetail({
+    action: effectiveAction,
+    rawInput: effectiveAction ?? payload.action,
+    failed: status === "failed",
+  });
+
+  const row: ToolItem =
+    status === "failed"
+      ? {
+          type: "tool_call",
+          id: resolvedId,
+          callId: resolvedId,
+          name: "web_search",
+          detail,
+          status: "failed",
+          error: extractCodexErrorMessage(payload.error) ?? "Web search failed.",
+        }
+      : {
+          type: "tool_call",
+          id: resolvedId,
+          callId: resolvedId,
+          name: "web_search",
+          detail,
+          status,
+          error: null,
+        };
+
+  if (existingCall) {
+    if (status === "running") existingCall.input = effectiveAction;
+    items[existingCall.position] = row;
+  } else {
+    const position = items.length;
+    emit(row);
+    if (status === "running") {
+      const pendingStack = pendingTools.get(pendingKey) ?? [];
+      pendingStack.push({ position, name: "web_search", input: effectiveAction });
+      pendingTools.set(pendingKey, pendingStack);
+    }
+  }
+}
+
+export function mapCodexExtensionWebSearchItem(
+  payload: Record<string, unknown>,
+  ordinal: number,
+  makeId: (kind: string, suffix?: string | number) => string,
+): ToolItem | null {
+  const item = record(payload.item);
+  if (item?.type !== "Extension" || item.kind !== "web.search") return null;
+
+  const callId = nonEmptyString(item.id) ?? String(ordinal);
+  const itemId = makeId("web_search", callId);
+  const statusRaw = nonEmptyString(item.status) ?? nonEmptyString(payload.status);
+  const errorMsg = extractCodexErrorMessage(item.error) ?? extractCodexErrorMessage(payload.error);
+  const failed = statusRaw === "failed" || errorMsg !== undefined;
+
+  const startedAt =
+    typeof payload.started_at_ms === "number" && Number.isFinite(payload.started_at_ms)
+      ? payload.started_at_ms
+      : undefined;
+  const completedAt =
+    typeof payload.completed_at_ms === "number" && Number.isFinite(payload.completed_at_ms)
+      ? payload.completed_at_ms
+      : undefined;
+  const durationMs =
+    startedAt !== undefined && completedAt !== undefined && completedAt >= startedAt
+      ? completedAt - startedAt
+      : undefined;
+
+  const detail = mapCodexWebSearchDetail({
+    action: item.action,
+    fallbackQuery: item.query,
+    results: item.results,
+    durationMs,
+    rawInput: item.action ?? item,
+    failed,
+  });
+
+  if (failed) {
+    return {
+      type: "tool_call",
+      id: itemId,
+      callId: itemId,
+      name: "web_search",
+      detail,
+      status: "failed",
+      error: errorMsg ?? "Web search failed.",
+    };
+  }
+  return {
+    type: "tool_call",
+    id: itemId,
+    callId: itemId,
+    name: "web_search",
+    detail,
+    status: "completed",
+    error: null,
   };
 }

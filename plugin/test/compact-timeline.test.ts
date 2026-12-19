@@ -23,6 +23,8 @@ import type { PaneBackendClient } from "../server/backend/composite.js";
 import { bindingOf, persistenceOf } from "../server/binding.js";
 import { parseAgyEntries } from "../server/harness/agy/transcript.js";
 import { mapAgyEntriesToProviderItems } from "../server/harness/agy/to-provider-items.js";
+import { mapPiBranchToProviderItems } from "../server/harness/pi/to-provider-items.js";
+import { activePiBranch, parsePiTranscript } from "../server/harness/pi/transcript.js";
 import type { HarnessAdapter, TranscriptSnapshot } from "../server/harness/types.js";
 import { createMuxProvider } from "../server/provider.js";
 import { MuxHarnessSession } from "../server/session.js";
@@ -1036,5 +1038,232 @@ describe("MuxHarnessSession and provider compact timeline gating", () => {
       { id: "e1", type: "tool_call" },
       { id: "s1:mux-activity", type: "plugin" },
     ]);
+  });
+
+  it("folds agy/Pi search and fetch tool calls cleanly in compact-on mode and preserves raw details in compact-off mode", async () => {
+    // 1. Real agy search_web + Pi grep/find mapped items fold cleanly into search steps.
+    const agyEntries = parseAgyEntries([
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-19T07:09:32Z",
+        tool_calls: [{ name: "search_web", args: { query: "RFC 2606", domain: "ietf.org" } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-19T07:09:35Z",
+        content: [
+          "Created At: 2026-12-19T15:09:32+08:00",
+          "Completed At: 2026-12-19T15:09:35+08:00",
+          'The search for "RFC 2606" returned the following summary:',
+          "Reserved example domains.",
+          "",
+          "Sources:",
+          "[1] [ietf.org](https://ietf.org/rfc/rfc2606.txt)",
+        ].join("\n"),
+      }),
+    ]);
+    const agyMapped = mapAgyEntriesToProviderItems(agyEntries, "agy:compact");
+
+    const piTranscript = parsePiTranscript([
+      JSON.stringify({ type: "session", version: 3, id: "pi-c", timestamp: "2026-12-19T07:09:30.000Z", cwd: "/work/repo" }),
+      JSON.stringify({
+        type: "message",
+        id: "a1",
+        parentId: null,
+        timestamp: "2026-12-19T07:09:36.000Z",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "p-grep", name: "grep", arguments: { pattern: "needle" } },
+            { type: "toolCall", id: "p-find", name: "find", arguments: { pattern: "*.ts" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r1",
+        parentId: "a1",
+        timestamp: "2026-12-19T07:09:37.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "p-grep",
+          toolName: "grep",
+          content: [{ type: "text", text: "src/a.ts:1: needle" }],
+          isError: false,
+          durationMs: 25,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r2",
+        parentId: "r1",
+        timestamp: "2026-12-19T07:09:38.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "p-find",
+          toolName: "find",
+          content: [{ type: "text", text: "/work/repo/src/a.ts\n/work/repo/src/b.ts" }],
+          isError: false,
+          durationMs: 12,
+        },
+      }),
+    ])!;
+    const piMapped = mapPiBranchToProviderItems(activePiBranch(piTranscript.entries)!, "pi:compact");
+
+    const searchAndFetchItems: ProviderTimelineItem[] = [
+      ...agyMapped.items,
+      ...piMapped.items,
+      // webResults-only search (no content) + numMatches/numFiles subtitle formatting
+      {
+        type: "tool_call",
+        id: "s-web-only",
+        callId: "s-web-only",
+        name: "web_search",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "search",
+          toolName: "web_search",
+          query: "paseo docs",
+          webResults: [{ title: "Paseo", url: "https://paseo.example/docs" }],
+          numMatches: 1,
+          numFiles: 1,
+        },
+      },
+      // fetch with prompt + result
+      {
+        type: "tool_call",
+        id: "f-prompt",
+        callId: "f-prompt",
+        name: "WebFetch",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "fetch",
+          url: "https://example.com",
+          prompt: "Summarize page",
+          result: "Example Domain summary.",
+          code: 200,
+          codeText: "OK",
+        },
+      },
+      // fetch with code + codeText (no prompt)
+      {
+        type: "tool_call",
+        id: "f-code-text",
+        callId: "f-code-text",
+        name: "WebFetch",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "fetch",
+          url: "https://example.com/ok",
+          code: 200,
+          codeText: "OK",
+          result: "Body text",
+        },
+      },
+      // fetch with code only
+      {
+        type: "tool_call",
+        id: "f-code-only",
+        callId: "f-code-only",
+        name: "WebFetch",
+        status: "failed",
+        error: "Not Found",
+        detail: {
+          type: "fetch",
+          url: "https://example.com/missing",
+          code: 404,
+        },
+      },
+    ];
+
+    const rawSnap = makeSnapshot(searchAndFetchItems, {
+      ...agyMapped.timestamps,
+      ...piMapped.timestamps,
+    });
+    const compacted = compactTimelineSnapshot(rawSnap, { cwd: "/work/repo" });
+    expect(compacted.items).toHaveLength(1);
+    const group = compacted.items[0];
+    if (group.type !== "plugin") throw new Error("expected plugin");
+    const parsed = ActivityGroupDataSchema.parse(group.data);
+
+    expect(parsed.counts).toEqual({
+      thinking: 0,
+      command: 0,
+      read: 0,
+      search: 4,
+      fetch: 3,
+      tool: 0,
+      failed: 1,
+    });
+    expect(parsed.status).toBe("failed");
+    expect(summarizeActivityGroup(parsed)).toMatchObject({
+      primary: "4 searches, 3 fetches · 4s",
+      failedText: "1 failed",
+    });
+
+    expect(parsed.steps[0]).toMatchObject({
+      kind: "search",
+      label: "RFC 2606",
+      detail: "Reserved example domains.",
+    });
+    expect(parsed.steps[1]).toMatchObject({
+      kind: "search",
+      label: "needle",
+      detail: "src/a.ts:1: needle",
+    });
+    expect(parsed.steps[2]).toMatchObject({
+      kind: "search",
+      label: "*.ts",
+      detail: "src/a.ts\nsrc/b.ts",
+    });
+    expect(parsed.steps[3]).toMatchObject({
+      kind: "search",
+      label: "paseo docs",
+      subtitle: "1 match · 1 file",
+      detail: "Paseo (https://paseo.example/docs)",
+    });
+    expect(parsed.steps[4]).toMatchObject({
+      kind: "fetch",
+      label: "https://example.com",
+      subtitle: "Summarize page",
+      detail: "Example Domain summary.",
+    });
+    expect(parsed.steps[5]).toMatchObject({
+      kind: "fetch",
+      label: "https://example.com/ok",
+      subtitle: "200 OK",
+      detail: "Body text",
+    });
+    expect(parsed.steps[6]).toMatchObject({
+      kind: "fetch",
+      status: "failed",
+      label: "https://example.com/missing",
+      subtitle: "404",
+      error: "Not Found",
+    });
+
+    // 2. Compact-off mode via MuxHarnessSession preserves raw search & fetch detail cards untouched.
+    const rig = makeLiveRig({
+      negotiatedCapabilities: capabilitiesFor(makeFakeAdapter()),
+      compactTimeline: false,
+    });
+    const rawWithUser: ProviderTimelineItem[] = [
+      { type: "user_message", id: "u-raw", text: "Search and fetch" },
+      ...searchAndFetchItems,
+    ];
+    rig.setSnapshot(makeSnapshot(rawWithUser, rawSnap.timestamps));
+    await rig.session.open(sessionConfig, "replay");
+    const rawTimeline = rig.events
+      .filter((e): e is Extract<ProviderEvent, { type: "timeline.item" }> => e.type === "timeline.item")
+      .map((e) => e.item);
+    expect(rawTimeline).toEqual(rawWithUser);
   });
 });

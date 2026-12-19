@@ -22,7 +22,14 @@ const ERROR_LIMIT = 2_000;
 const PATH_LIMIT = 2_048;
 const TOOL_SUMMARY_LIMIT = 160;
 const TODO_TEXT_LIMIT = 512;
+const MAX_SEARCH_WEB_RESULTS = 50;
+const WEB_RESULT_TITLE_LIMIT = 512;
 const AGY_TODO_TOOL_NAME = "update_steps";
+
+const AGY_SEARCH_ISO_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
+const AGY_SEARCH_SUMMARY_HEADER_RE = /^The search for .+ returned the following summary:\s*$/;
+const AGY_SEARCH_SOURCE_LINE_RE = /^\[\d+\]\s+\[([^\]]*)\]\((\S+)\)\s*$/;
+const AGY_SEARCH_NOTE_FOOTER_RE = /^Note:\s+Source URLs\b/i;
 
 function parseAgyTodoSteps(rawSteps: unknown): TodoEntry[] | null {
   let rawList: readonly unknown[];
@@ -104,6 +111,104 @@ function bounded(value: unknown, limit = OUTPUT_LIMIT): string | undefined {
   return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
 
+function boundedTrimmed(value: unknown, limit = OUTPUT_LIMIT): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > limit ? `${trimmed.slice(0, limit - 1)}…` : trimmed;
+}
+
+function parseAgyWebSearchOutput(output: string): {
+  content?: string;
+  webResults?: Array<{ title: string; url: string }>;
+  durationMs?: number;
+} {
+  const lines = output.split(/\r?\n/);
+  let start = 0;
+
+  let createdMs: number | undefined;
+  let completedMs: number | undefined;
+
+  if (start < lines.length && lines[start]!.startsWith("Created At:")) {
+    const raw = lines[start]!.slice("Created At:".length).trim();
+    if (AGY_SEARCH_ISO_RE.test(raw)) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) createdMs = parsed;
+    }
+    start++;
+  }
+  if (start < lines.length && lines[start]!.startsWith("Completed At:")) {
+    const raw = lines[start]!.slice("Completed At:".length).trim();
+    if (AGY_SEARCH_ISO_RE.test(raw)) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) completedMs = parsed;
+    }
+    start++;
+  }
+  if (start < lines.length && AGY_SEARCH_SUMMARY_HEADER_RE.test(lines[start]!)) {
+    start++;
+  }
+
+  let durationMs: number | undefined;
+  if (createdMs !== undefined && completedMs !== undefined && completedMs >= createdMs) {
+    const delta = Math.round(completedMs - createdMs);
+    if (Number.isFinite(delta) && delta >= 0) durationMs = delta;
+  }
+
+  let end = lines.length;
+  while (end > start && lines[end - 1]!.trim().length === 0) end--;
+
+  let noteEnd = end;
+  if (noteEnd > start && AGY_SEARCH_NOTE_FOOTER_RE.test(lines[noteEnd - 1]!.trim())) {
+    noteEnd--;
+    while (noteEnd > start && lines[noteEnd - 1]!.trim().length === 0) noteEnd--;
+  }
+
+  let sourcesIdx = -1;
+  for (let i = noteEnd - 1; i >= start; i--) {
+    if (lines[i]!.trim() === "Sources:") {
+      sourcesIdx = i;
+      break;
+    }
+  }
+
+  let webResults: Array<{ title: string; url: string }> | undefined;
+  if (sourcesIdx !== -1) {
+    const candidateLines = lines
+      .slice(sourcesIdx + 1, noteEnd)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (candidateLines.length > 0 && candidateLines.every((line) => AGY_SEARCH_SOURCE_LINE_RE.test(line))) {
+      end = sourcesIdx;
+      const seenUrls = new Set<string>();
+      const parsedResults: Array<{ title: string; url: string }> = [];
+      for (const line of candidateLines) {
+        if (parsedResults.length >= MAX_SEARCH_WEB_RESULTS) break;
+        const match = AGY_SEARCH_SOURCE_LINE_RE.exec(line);
+        if (!match) continue;
+        const rawTitle = match[1]!.trim();
+        const rawUrl = match[2]!.trim();
+        if (!/^https?:\/\//i.test(rawUrl)) continue;
+        const url = bounded(rawUrl, PATH_LIMIT);
+        if (!url || seenUrls.has(url)) continue;
+        seenUrls.add(url);
+        const title = bounded(rawTitle || url, WEB_RESULT_TITLE_LIMIT) ?? url;
+        parsedResults.push({ title, url });
+      }
+      if (parsedResults.length > 0) webResults = parsedResults;
+    }
+  }
+
+  const body = lines.slice(start, end).join("\n").trim();
+  const content = body.length > 0 ? bounded(body, OUTPUT_LIMIT) : undefined;
+
+  return {
+    ...(content !== undefined ? { content } : {}),
+    ...(webResults !== undefined ? { webResults } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
+}
+
 function genericInput(args: Record<string, unknown>): Json {
   const preview: Record<string, Json> = Object.create(null);
   let inspected = 0;
@@ -142,10 +247,27 @@ export function mapAgyToolDetail(
   name: string,
   args: Record<string, unknown>,
   output?: string,
+  status?: ToolItem["status"],
 ): ProviderToolCallDetail {
   const boundedOutput = bounded(output, OUTPUT_LIMIT);
 
   switch (name) {
+    case "search_web": {
+      const query = boundedTrimmed(args.query, OUTPUT_LIMIT);
+      if (query === undefined) break;
+      const domain = boundedTrimmed(args.domain, PATH_LIMIT);
+      const annotations = domain ? [domain] : undefined;
+      const shouldParseOutput =
+        output !== undefined && (status === undefined || status === "completed");
+      const parsed = shouldParseOutput ? parseAgyWebSearchOutput(output) : {};
+      return {
+        type: "search",
+        toolName: "web_search",
+        query,
+        ...(annotations ? { annotations } : {}),
+        ...parsed,
+      };
+    }
     case "run_command": {
       const command = bounded(args.CommandLine, OUTPUT_LIMIT);
       if (command !== undefined) {
@@ -289,7 +411,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         id: tracked.itemId,
         callId: tracked.itemId,
         name: bounded(tracked.call.name, 256) ?? "tool",
-        detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output),
+        detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output, entry.outcome),
         ...(metadata ? { metadata } : {}),
       };
       const updated: ToolItem =
@@ -373,12 +495,13 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
           const itemId = id("tool", idx);
           const position = items.length;
           const metadata = mapAgyToolMetadata(call);
+          const status: ToolItem["status"] = plannerCanceled ? "canceled" : plannerFailed ? "failed" : "running";
           const base = {
             type: "tool_call" as const,
             id: itemId,
             callId: itemId,
             name: bounded(call.name, 256) ?? "tool",
-            detail: mapAgyToolDetail(call.name, call.args),
+            detail: mapAgyToolDetail(call.name, call.args, undefined, status),
             ...(metadata ? { metadata } : {}),
           };
           if (plannerCanceled) {
@@ -412,7 +535,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
                 id: itemId,
                 callId: itemId,
                 name: bounded(pending.call.name, 256) ?? AGY_TODO_TOOL_NAME,
-                detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content),
+                detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content, "failed"),
                 status: "failed",
                 error: errorText,
               });
@@ -420,12 +543,19 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
             break;
           }
           const metadata = mapAgyToolMetadata(pending.call);
+          const status: ToolItem["status"] = isCanceled
+            ? "canceled"
+            : isFailed
+              ? "failed"
+              : isRunning
+                ? "running"
+                : "completed";
           const base = {
             type: "tool_call" as const,
             id: pending.itemId,
             callId: pending.itemId,
             name: bounded(pending.call.name, 256) ?? "tool",
-            detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content),
+            detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content, status),
             ...(metadata ? { metadata } : {}),
           };
           const updated: ToolItem = isCanceled

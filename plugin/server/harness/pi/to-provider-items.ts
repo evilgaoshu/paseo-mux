@@ -4,9 +4,54 @@ import { count, record, string, type PiEntry } from "./transcript.js";
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
 
+const PATH_LIMIT = 2048;
+const MAX_SEARCH_FILE_PATHS = 200;
+const PI_FIND_NOTICE_RE = /\r?\n\r?\n\[[^\r\n]+\]\s*$/;
+
 function bounded(value: unknown, limit = 8192): string | undefined {
   const text = string(value);
   return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function boundedTrimmed(value: unknown, limit = 8192): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > limit ? `${trimmed.slice(0, limit - 1)}…` : trimmed;
+}
+
+function nonNegativeFinite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function rawContentText(content: unknown): string | undefined {
+  if (typeof content === "string") return content || undefined;
+  if (!Array.isArray(content)) return undefined;
+  let text = "";
+  for (const block of content) {
+    const value = record(block);
+    if (value?.type !== "text" || typeof value.text !== "string" || !value.text) continue;
+    if (text) text += "\n";
+    text += value.text;
+  }
+  return text || undefined;
+}
+
+function parsePiFindFilePaths(content: unknown, truncated: boolean): string[] | undefined {
+  const raw = rawContentText(content);
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === "No files found matching pattern") return [];
+  const body = truncated ? raw.replace(PI_FIND_NOTICE_RE, "") : raw;
+  const paths: string[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    const item = boundedTrimmed(line, PATH_LIMIT);
+    if (!item) continue;
+    paths.push(item);
+    if (paths.length >= MAX_SEARCH_FILE_PATHS) break;
+  }
+  return paths;
 }
 
 function contentText(content: unknown, limit = 8192): string | undefined {
@@ -39,9 +84,13 @@ function genericInput(input: unknown): Json {
   return preview;
 }
 
+function isLimitReached(value: unknown): boolean {
+  return (typeof value === "number" && Number.isFinite(value) && value > 0) || value === true;
+}
+
 function toolDetail(name: string, input: unknown, result?: Record<string, unknown>): ProviderToolCallDetail {
   const args = record(input);
-  const path = bounded(args?.path, 2048);
+  const path = bounded(args?.path, PATH_LIMIT);
   const output = contentText(result?.content);
   const details = record(result?.details);
   switch (name) {
@@ -62,6 +111,61 @@ function toolDetail(name: string, input: unknown, result?: Record<string, unknow
     case "write":
       if (path) return { type: "write", filePath: path, content: bounded(args?.content) };
       break;
+    case "grep": {
+      const query = boundedTrimmed(args?.pattern);
+      if (query === undefined) break;
+      if (!result) return { type: "search", toolName: "grep", query, mode: "content" };
+      const durationMs = nonNegativeFinite(result.durationMs);
+      if (result.isError === true) {
+        return {
+          type: "search",
+          toolName: "grep",
+          query,
+          mode: "content",
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        };
+      }
+      const truncated =
+        isLimitReached(details?.matchLimitReached) ||
+        record(details?.truncation)?.truncated === true ||
+        details?.linesTruncated === true;
+      const content = output?.trim() ? output : undefined;
+      return {
+        type: "search",
+        toolName: "grep",
+        query,
+        mode: "content",
+        ...(content !== undefined ? { content } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      };
+    }
+    case "find": {
+      const query = boundedTrimmed(args?.pattern);
+      if (query === undefined) break;
+      if (!result) return { type: "search", toolName: "glob", query };
+      const durationMs = nonNegativeFinite(result.durationMs);
+      if (result.isError === true) {
+        return {
+          type: "search",
+          toolName: "glob",
+          query,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        };
+      }
+      const truncated =
+        isLimitReached(details?.resultLimitReached) ||
+        record(details?.truncation)?.truncated === true;
+      const filePaths = parsePiFindFilePaths(result.content, truncated);
+      return {
+        type: "search",
+        toolName: "glob",
+        query,
+        ...(filePaths !== undefined ? { filePaths } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      };
+    }
   }
   return { type: "unknown", input: genericInput(input), output: output ?? null };
 }

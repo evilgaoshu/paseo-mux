@@ -184,8 +184,10 @@ describe("codex transcript parsing", () => {
     });
     expect(webCall).toMatchObject({
       type: "tool_call",
+      id: 'codex:sess-1:[15,"web_search","ws-1"]',
       name: "web_search",
       status: "completed",
+      detail: { type: "search", query: "codex rollout", toolName: "web_search" },
     });
     expect(assistant).toMatchObject({ type: "assistant_message", text: "Fixed the bug." });
   });
