@@ -16,7 +16,7 @@ import { matchScreenWithTranscriptQuestion, readPendingClaudeTranscriptQuestion 
 
 const MAX_RETAINED_OUTCOMES = 32;
 const approvalsLog = createLogger("approvals");
-const norm = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
+const norm = (value: string): string => value.replace(/\s+/g, "").toLowerCase();
 
 export interface BoundClaudeQuestionOption { readonly index: number; readonly fullLabel: string; readonly screenLabel: string; }
 export interface ActiveClaudeQuestion {

@@ -45,7 +45,7 @@ const ANSWERABLE_QUESTION_CAPABILITIES = {
   answerable: true, allowOther: false, allowEmpty: false, dismissLabel: null, dismissBehavior: "none",
 } as const;
 
-const norm = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
+const norm = (value: string): string => value.replace(/\s+/g, "").toLowerCase();
 
 function buildQuestionDescription(parsed: ParsedClaudeQuestionDialog, canAttachTerminal: boolean): string {
   const hint = canAttachTerminal ? " (use Terminal from the chat input)" : "";

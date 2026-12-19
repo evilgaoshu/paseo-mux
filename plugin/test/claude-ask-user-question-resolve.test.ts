@@ -8,6 +8,7 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { ApprovalController } from "../server/approvals.js";
 import { summarizePendingDecision } from "../server/approvals-summary.js";
 import { parseClaudeQuestionDialog } from "../server/harness/claude/ask-user-question-parse.js";
+import { resolveClaudeQuestion, type SessionQuestionState } from "../server/harness/claude/ask-user-question-resolve.js";
 import { createClaudeTuiDecisionSupport } from "../server/harness/claude/ask-user-question-support.js";
 import { clearClaudeQuestionTranscriptCache } from "../server/harness/claude/ask-user-question-transcript.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
@@ -817,5 +818,170 @@ describe("Claude AskUserQuestion single-choice answering & safety invariants (PR
       expect(okRes.type).toBe("resolved");
       expect(rig.sentWrites.map((w) => w.keys)).toEqual([["enter"]]);
     });
+  });
+
+  it("matches and selects wrapped CJK, Japanese, and spaceless-English options end-to-end in resolveClaudeQuestion (A4 parity)", async () => {
+    const cases = [
+      {
+        name: "wrapped Chinese",
+        header: "数据库",
+        question: "请选择本地存储使用的数据库方案",
+        opt1Line1: "使用轻量嵌入式单文件存储",
+        opt1Line2: "并且默认启用WAL日志模式",
+        opt2Line1: "使用持久化本地数据库方案",
+        opt2Line2: "并自动开启定期快照备份",
+      },
+      {
+        name: "wrapped Japanese",
+        header: "データベース",
+        question: "ローカル保存に使うデータベースを選んでください",
+        opt1Line1: "単一ファイル型の軽量データベースを",
+        opt1Line2: "そのままローカル環境に配置する",
+        opt2Line1: "ローカルストレージ用の",
+        opt2Line2: "組み込みデータベースを使う",
+      },
+      {
+        name: "wrapped spaceless English",
+        header: "Strategy",
+        question: "Choose a migration strategy",
+        opt1Line1: "shadowtablerebuildwithonline",
+        opt1Line2: "triggerreplicationandrename",
+        opt2Line1: "expandandcontractdualwrite",
+        opt2Line2: "migrationwithchecksumverify",
+      },
+    ];
+
+    for (const c of cases) {
+      const fullOpt1 = `${c.opt1Line1}${c.opt1Line2}`;
+      const fullOpt2 = `${c.opt2Line1}${c.opt2Line2}`;
+      const makeScreen = (cursor: 1 | 2) =>
+        [
+          "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+          `  Ask · ${c.header}`,
+          "",
+          `  ${c.question}`,
+          `  ${cursor === 1 ? "❯" : " "} 1. ${c.opt1Line1}`,
+          `       ${c.opt1Line2}`,
+          `  ${cursor === 2 ? "❯" : " "} 2. ${c.opt2Line1}`,
+          `       ${c.opt2Line2}`,
+          "    3. Type something else",
+          "",
+          "  ↑/↓ to navigate · enter to select · esc to cancel",
+        ].join("\n");
+
+      let curScreen = makeScreen(1);
+      const parsed = parseClaudeQuestionDialog(curScreen)!;
+      expect(parsed, c.name).not.toBeNull();
+      const rig = makeRig({
+        screen: () => curScreen,
+        terminalId: "hc:box/t-cjk",
+        onGuardedSend: (keys) => {
+          if (keys.length === 1 && keys[0] === "down") curScreen = makeScreen(2);
+          return { type: "ok", mode: "best-effort" };
+        },
+      });
+      const state: SessionQuestionState = {
+        nextId: 1,
+        seq: 0,
+        lastResolvedKey: null,
+        hadApprovalActive: false,
+        approvalCursor: null,
+        outcomes: [],
+        active: {
+          id: "tui-question:1:wrapcjk",
+          key: parsed.key,
+          optionsKey: parsed.optionsKey,
+          questionId: "toolu_wrap_cjk",
+          truncated: false,
+          answerable: true,
+          transcriptToolUseId: null,
+          boundOptions: [
+            { index: 1, fullLabel: fullOpt1, screenLabel: c.opt1Line1 },
+            { index: 2, fullLabel: fullOpt2, screenLabel: c.opt2Line1 },
+          ],
+          card: {
+            id: "tui-question:1:wrapcjk",
+            kind: "question",
+            toolName: "AskUserQuestion",
+            questions: [{ id: "toolu_wrap_cjk", question: c.question, header: c.header, options: [{ label: fullOpt1 }, { label: fullOpt2 }], multi: false }],
+            capabilities: { answerable: true, allowOther: false, allowEmpty: false, dismissLabel: null, dismissBehavior: "none" },
+            transport: "screen",
+            overviewSummary: "Question awaiting answer",
+            redactDecisionRow: true,
+            createdAt: new Date().toISOString(),
+          },
+        },
+      };
+
+      const res = await resolveClaudeQuestion(
+        { sleep: async () => {}, readProcessInstanceId: rig.readProcessInstanceId, navSettleDelaysMs: [1, 1] },
+        state,
+        rig.target,
+        "tui-question:1:wrapcjk",
+        { type: "answer", answers: [{ id: "toolu_wrap_cjk", selectedOptions: [fullOpt2] }] },
+        rig.ctx(),
+        rig.signal,
+      );
+      expect(res.type, c.name).toBe("resolved");
+      expect(rig.sentWrites.map((w) => w.keys), c.name).toEqual([["down"], ["enter"]]);
+    }
+  });
+
+  it("degrades whitespace-colliding options to read-only on both local and remote panes without altering displayed labels (A4 parity)", async () => {
+    const collidingPairs: Array<{ header: string; question: string; a: string; b: string }> = [
+      { header: "Storage", question: "Pick a storage option", a: "foo bar", b: "foobar" },
+      { header: "数据库", question: "请选择数据库选项", a: "数据 库", b: "数据库" },
+    ];
+
+    for (const pair of collidingPairs) {
+      const screen = [
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        `  Ask · ${pair.header}`,
+        "",
+        `  ${pair.question}`,
+        `  ❯ 1. ${pair.a}`,
+        `    2. ${pair.b}`,
+        "    3. Type something else",
+        "",
+        "  ↑/↓ to navigate · enter to select · esc to cancel",
+      ].join("\n");
+
+      // Remote pane: must degrade to read-only and preserve verbatim option labels.
+      const remoteRig = makeRig({ screen: () => screen, terminalId: "hc:box/t-dup" });
+      const rSnap = await remoteRig.support.snapshotApprovals!(remoteRig.target, null, remoteRig.signal, remoteRig.ctx());
+      const rCard = rSnap !== "unsupported" ? rSnap.pending[0]! : null;
+      expect(rCard?.kind).toBe("question");
+      if (rCard?.kind === "question") {
+        expect(rCard.capabilities?.answerable).toBe(false);
+        expect(rCard.questions[0]!.options.map((o) => o.label)).toEqual([pair.a, pair.b]);
+        const rRes = await remoteRig.support.resolveApproval!(
+          remoteRig.target, rCard.id, { type: "answer", answers: [{ id: rCard.questions[0]!.id, selectedOptions: [pair.a] }] }, remoteRig.signal, remoteRig.ctx(),
+        );
+        expect(rRes.type).toBe("rejected");
+        expect(remoteRig.sentWrites).toEqual([]);
+      }
+
+      // Local pane: must also degrade to read-only and preserve verbatim option labels.
+      await withLocalTranscript([JSON.stringify(makeTranscriptEntry({
+        id: "toolu_dup_ws",
+        header: pair.header,
+        question: pair.question,
+        options: [{ label: pair.a }, { label: pair.b }],
+      }))], async ({ cwd, host }) => {
+        const localRig = makeRig({ screen: () => screen, cwd, host });
+        const lSnap = await localRig.support.snapshotApprovals!(localRig.target, null, localRig.signal, localRig.ctx());
+        const lCard = lSnap !== "unsupported" ? lSnap.pending[0]! : null;
+        expect(lCard?.kind).toBe("question");
+        if (lCard?.kind === "question") {
+          expect(lCard.capabilities?.answerable).toBe(false);
+          expect(lCard.questions[0]!.options.map((o) => o.label)).toEqual([pair.a, pair.b]);
+          const lRes = await localRig.support.resolveApproval!(
+            localRig.target, lCard.id, { type: "answer", answers: [{ id: lCard.questions[0]!.id, selectedOptions: [pair.a] }] }, localRig.signal, localRig.ctx(),
+          );
+          expect(lRes.type).toBe("rejected");
+          expect(localRig.sentWrites).toEqual([]);
+        }
+      });
+    }
   });
 });
