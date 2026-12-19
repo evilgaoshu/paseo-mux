@@ -1,5 +1,9 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import type { BackendCapabilities } from "./backend/pane-backend.js";
+import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
+import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
+import type { HarnessAdapter } from "./harness/types.js";
 
 export interface ResetOrigin {
   readonly terminalId: string;
@@ -168,6 +172,12 @@ export interface InPaneResetConfigPlan {
   readonly unchanged: boolean;
   readonly canUseLiveConfigure: boolean;
   readonly configureChanges: { model?: string; thinkingLevel?: string } | null;
+  /**
+   * Full desired `{ model?, thinkingLevel? }` selection to restore on a companion-configurable adapter after
+   * an in-process reset (preserving `origin` when the replacement config omits a field or carries a non-selectable
+   * `native-default` placeholder; never includes `native-default`).
+   */
+  readonly syncChanges: { model?: string; thinkingLevel?: string } | null;
   readonly stage2Config: ProviderSessionConfig;
   /**
    * Launch-flag kinds a Stage 2 restart must drop from the reused argv (passed to `stripSessionArgsFromArgv`,
@@ -198,12 +208,83 @@ export function planInPaneResetConfig(
           ...(configureThinking !== undefined ? { thinkingLevel: configureThinking } : {}),
         }
       : null;
+  const rawOriginModel = trimmedString(origin.model);
+  const originModel = rawOriginModel && rawOriginModel !== NATIVE_DEFAULT_MODEL ? rawOriginModel : undefined;
+  const originThinking = trimmedString(origin.thinkingOption) || undefined;
+  const keepingOriginModel =
+    !requestedModel || (requestedModel === NATIVE_DEFAULT_MODEL && options?.nativeDefaultSelectable === false);
+  const syncModel = configureModel ?? (keepingOriginModel ? originModel : undefined);
+  const syncThinking = configureThinking ?? (model.unchanged ? originThinking : undefined);
+  const syncChanges =
+    syncModel !== undefined || syncThinking !== undefined
+      ? {
+          ...(syncModel !== undefined ? { model: syncModel } : {}),
+          ...(syncThinking !== undefined ? { thinkingLevel: syncThinking } : {}),
+        }
+      : null;
   return {
     unchanged: model.unchanged && thinking.unchanged && mode.unchanged,
     // A live `configure` cannot select "the CLI default" or change permission mode; either needs a restart.
     canUseLiveConfigure: !(requestedModel === NATIVE_DEFAULT_MODEL && !model.unchanged) && mode.unchanged,
     configureChanges,
+    syncChanges,
     stage2Config: requestedModel === NATIVE_DEFAULT_MODEL ? { ...config, model: undefined } : config,
     clearArgv: { model: model.clear, thinking: thinking.clear, mode: mode.clear },
   };
+}
+
+/** Narrow `changes` to fields supported by a `companion` configure transport (never emits unsupported fields). */
+export function filterCompanionSyncChanges(
+  changes: { model?: string; thinkingLevel?: string } | null,
+  caps: ResolvedConfigureCapabilities,
+): { model?: string; thinkingLevel?: string } | null {
+  if (!changes || caps.transport !== "companion") return null;
+  const model = caps.model && changes.model && changes.model !== NATIVE_DEFAULT_MODEL ? changes.model : undefined;
+  const thinkingLevel = caps.thinking && changes.thinkingLevel ? changes.thinkingLevel : undefined;
+  if (model === undefined && thinkingLevel === undefined) return null;
+  return {
+    ...(model !== undefined ? { model } : {}),
+    ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+  };
+}
+
+/**
+ * Best-effort companion config sync when directly binding a `freshSessionRef` left by an eager `/clear`.
+ * If the background pre-reset skipped or failed live configure (or the companion reports a drifted
+ * model/thinking level), re-apply the desired selection over the companion socket without writing to
+ * the terminal. No-op for non-companion adapters or degraded `backend:` instances.
+ */
+export async function syncCompanionOnFreshBind(params: {
+  adapter: HarnessAdapter;
+  caps: ResolvedConfigureCapabilities;
+  changes: { model?: string; thinkingLevel?: string } | null;
+  pid: number;
+  ref: AgentSessionRef;
+  pane: { paneId: string; terminalId: string; process: PaneProcessInfo };
+  paneCaps?: BackendCapabilities;
+  signal: AbortSignal;
+}): Promise<void> {
+  const { adapter, caps, pid, ref, pane, paneCaps, signal } = params;
+  const syncChanges = filterCompanionSyncChanges(params.changes, caps);
+  if (!syncChanges || typeof adapter.configure !== "function") return;
+  const inspected = await adapter
+    .inspectInput({ pid, ref, pane, ...(paneCaps ? { capabilities: paneCaps } : {}) }, signal)
+    .catch(() => null);
+  if (signal.aborted || !inspected || inspected.pid !== pid || inspected.instanceId.startsWith("backend:")) {
+    return;
+  }
+  const target = { pid, ref, instanceId: inspected.instanceId };
+  let toApply: { model?: string; thinkingLevel?: string } = syncChanges;
+  if (typeof adapter.readConfig === "function") {
+    const live = await adapter.readConfig(target, signal).catch(() => null);
+    if (signal.aborted) return;
+    if (live) {
+      const needModel = syncChanges.model !== undefined && live.model !== syncChanges.model;
+      const needThinking = syncChanges.thinkingLevel !== undefined && live.thinkingLevel !== syncChanges.thinkingLevel;
+      if (!needModel && !needThinking) return;
+      // When switching model, include desired thinkingLevel too in case switching models resets/clamps it.
+      toApply = needModel ? syncChanges : { thinkingLevel: syncChanges.thinkingLevel! };
+    }
+  }
+  await adapter.configure(target, toApply, signal).catch(() => undefined);
 }

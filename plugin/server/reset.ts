@@ -44,7 +44,12 @@ import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
-import { planInPaneResetConfig, type ResetOrigin } from "./reset-config.js";
+import {
+  filterCompanionSyncChanges,
+  planInPaneResetConfig,
+  syncCompanionOnFreshBind,
+  type ResetOrigin,
+} from "./reset-config.js";
 
 export type { ResetOrigin };
 
@@ -372,9 +377,23 @@ export async function resetAgentInPane(
       leaderArgv = leader?.argv;
 
       const resetConfigPlan = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
-      // An eager `/clear` already started this conversation: bind it as is, writing nothing to the terminal.
+      const configCaps = configureCapabilitiesOf(adapter);
+      // An eager `/clear` already started this conversation: bind it as is, writing nothing to the terminal
+      // (only re-syncing over the local companion socket if a companion-configurable adapter drifted).
       const fresh = origin.freshSessionRef;
       if (fresh && oldRef && sameRef(oldRef, fresh) && resetConfigPlan.unchanged) {
+        const freshPaneCaps = deps.capabilities?.(target.paneId);
+        await syncCompanionOnFreshBind({
+          adapter,
+          caps: configCaps,
+          changes: resetConfigPlan.syncChanges,
+          pid,
+          ref: oldRef,
+          pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
+          ...(freshPaneCaps ? { paneCaps: freshPaneCaps } : {}),
+          signal,
+        });
+        if (signal.aborted) throw abortedError();
         const name = agentName ?? makeName();
         if (!agentName) await call("agent.rename", { target: target.paneId, name }).catch(() => undefined);
         return { ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef };
@@ -415,7 +434,6 @@ export async function resetAgentInPane(
       // Stage 1: Try in-process native reset (`/clear` or `/new`) when `oldRef` is known and not pinned by CLI argv.
       const resetCmd = adapter.inProcessResetCommand;
       const hasArgvPinnedSession = extractSessionRefFromArgv(kind, leaderArgv) !== null;
-      const configCaps = configureCapabilitiesOf(adapter);
       const canLiveCompanionConfigure =
         configCaps.transport === "companion" &&
         (!resetConfigPlan.configureChanges?.model || configCaps.model) &&
@@ -502,15 +520,12 @@ export async function resetAgentInPane(
                 .catch(() => null);
               if (!inspected || inspected.pid !== pid) continue;
 
-              // Best-effort live model/thinking sync when the draft specified a selection on a companion-configurable adapter.
-              if (
-                canLiveCompanionConfigure &&
-                !resetConfigPlan.unchanged &&
-                !inspected.instanceId.startsWith("backend:") &&
-                resetConfigPlan.configureChanges
-              ) {
+              // Best-effort live model/thinking sync on a companion-configurable adapter: in-process `/new` can revert
+              // a runtime-switched model/thinking level to CLI defaults, so sync even when `unchanged` is true.
+              const postResetSyncChanges = filterCompanionSyncChanges(resetConfigPlan.syncChanges, configCaps);
+              if (postResetSyncChanges && !inspected.instanceId.startsWith("backend:") && typeof adapter.configure === "function") {
                 await adapter
-                  .configure!({ pid, ref: newRef, instanceId: inspected.instanceId }, resetConfigPlan.configureChanges, signal)
+                  .configure({ pid, ref: newRef, instanceId: inspected.instanceId }, postResetSyncChanges, signal)
                   .catch(() => undefined);
               }
 

@@ -7,6 +7,7 @@ import { codexLaunchArgs } from "../server/harness/codex/models.js";
 import { piLaunchArgs } from "../server/harness/pi/models.js";
 import {
   argvAlreadyHasFlags,
+  filterCompanionSyncChanges,
   planInPaneResetConfig,
   sameStringArray,
 } from "../server/reset-config.js";
@@ -525,5 +526,82 @@ describe("planInPaneResetConfig", () => {
         mode: true,
       }),
     ).toEqual(["--sandbox"]);
+  });
+
+  it("computes syncChanges preserving origin when config keeps it, never leaks native-default, and filters by companion capabilities", () => {
+    const origin = { terminalId: "hc:p1", model: "anthropic/claude-fable-5", thinkingOption: "high" };
+
+    // Matching origin + config -> keeps both in syncChanges.
+    expect(
+      planInPaneResetConfig(
+        piLaunchArgs,
+        { ...BASE_CONFIG, model: "anthropic/claude-fable-5", thinkingOption: "high" },
+        origin,
+        ["pi"],
+      ).syncChanges,
+    ).toEqual({ model: "anthropic/claude-fable-5", thinkingLevel: "high" });
+
+    // Omitted draft config or carried-over non-selectable native-default -> preserves origin in syncChanges.
+    expect(planInPaneResetConfig(piLaunchArgs, BASE_CONFIG, origin, ["pi"]).syncChanges).toEqual({
+      model: "anthropic/claude-fable-5",
+      thinkingLevel: "high",
+    });
+    expect(
+      planInPaneResetConfig(
+        piLaunchArgs,
+        { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL },
+        origin,
+        ["pi"],
+        { nativeDefaultSelectable: false },
+      ).syncChanges,
+    ).toEqual({ model: "anthropic/claude-fable-5", thinkingLevel: "high" });
+    expect(
+      planInPaneResetConfig(
+        piLaunchArgs,
+        { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "xhigh" },
+        origin,
+        ["pi"],
+        { nativeDefaultSelectable: false },
+      ).syncChanges,
+    ).toEqual({ model: "anthropic/claude-fable-5", thinkingLevel: "xhigh" });
+
+    // Explicit switch to selectable native-default never puts native-default or origin.model into syncChanges.
+    expect(
+      planInPaneResetConfig(
+        piLaunchArgs,
+        { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL },
+        origin,
+        ["pi"],
+        { nativeDefaultSelectable: true },
+      ).syncChanges,
+    ).toBeNull();
+
+    // Switching to a different model without thinkingOption does not force origin.thinkingOption onto the new model.
+    expect(
+      planInPaneResetConfig(
+        piLaunchArgs,
+        { ...BASE_CONFIG, model: "openai/gpt-5.4" },
+        origin,
+        ["pi"],
+      ).syncChanges,
+    ).toEqual({ model: "openai/gpt-5.4" });
+
+    // filterCompanionSyncChanges gates on transport === "companion" and per-field caps, and drops native-default.
+    const full = { model: "anthropic/claude-fable-5", thinkingLevel: "high" };
+    expect(filterCompanionSyncChanges(full, { model: true, thinking: true, transport: "companion" })).toEqual(full);
+    expect(filterCompanionSyncChanges(full, { model: true, thinking: false, transport: "companion" })).toEqual({
+      model: "anthropic/claude-fable-5",
+    });
+    expect(filterCompanionSyncChanges(full, { model: false, thinking: true, transport: "companion" })).toEqual({
+      thinkingLevel: "high",
+    });
+    expect(filterCompanionSyncChanges(full, { model: true, thinking: false, transport: "tui-slash" })).toBeNull();
+    expect(filterCompanionSyncChanges(full, { model: false, thinking: false, transport: null })).toBeNull();
+    expect(
+      filterCompanionSyncChanges(
+        { model: NATIVE_DEFAULT_MODEL, thinkingLevel: "medium" },
+        { model: true, thinking: true, transport: "companion" },
+      ),
+    ).toEqual({ thinkingLevel: "medium" });
   });
 });
