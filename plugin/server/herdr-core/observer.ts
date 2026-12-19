@@ -766,7 +766,9 @@ export class HerdrCoreObserver {
       const rule = !classified
         ? "no_agent"
         : nextStatus !== classified.status
-          ? "hook_first"
+          ? nextStatus === "blocked" && nextTerm.reported !== true
+            ? "screen_blocked"
+            : "hook_first"
           : classified.rule;
       statusLog.debug(
         "hc_status_classified",

@@ -7,6 +7,7 @@ import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
 import { agyCatalogCacheKey, agyLaunchArgs, normalizeAgyModelConfig, readAgyCatalog } from "./models.js";
+import { AGY_PERMISSION_MODES } from "./modes.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { classifyAgySlashInput, listAgyCommands } from "./commands.js";
@@ -193,6 +194,7 @@ export const agyAdapter: AgyAdapter = {
     kind: "agy",
     args: agyLaunchArgs,
   },
+  permissionModes: AGY_PERMISSION_MODES,
   catalogRefresh: "on_demand",
   normalizeModelConfig: normalizeAgyModelConfig,
   readCatalog: (ctx) => readAgyCatalog({ host: ctx?.host, signal: ctx?.signal }),

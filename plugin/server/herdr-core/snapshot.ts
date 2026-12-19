@@ -9,7 +9,8 @@ import {
   resolveHookFirstStatusWithOutcome,
   type HookEventDirListing,
 } from "../backend/hook-status.js";
-import { rollupStatus } from "../backend/shell-quote.js";
+import { detectScreenBlockedPrompt, isScreenBlockedCandidateKind } from "../backend/screen-blocked.js";
+import { rollupStatus, stripAnsi } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
@@ -58,6 +59,8 @@ import type { HerdrCoreRpc } from "./rpc.js";
 
 /** Bounded concurrency when mapping terminals during a full snapshot (matches `tmux/snapshot.ts`). */
 const SNAPSHOT_TERMINAL_CONCURRENCY = 8;
+/** Bounded timeout for checking unreported local panes (`!term.reported && status === "unknown"`) for startup blocking dialogs. */
+const UNREPORTED_SCREEN_PROBE_TIMEOUT_MS = 1_500;
 const log = createLogger("backend");
 
 /** Snapshot/spaces caching, terminal mapping and process identity of `HerdrCoreClient`. */
@@ -511,6 +514,26 @@ export class HerdrCoreSnapshots {
     };
   }
 
+  /**
+   * Narrow screen fallback for local terminals where an agent is running before its first OSC 7501 status
+   * report (e.g. Claude Code's pre-boot Bypass Permissions confirmation dialog, where `reported: false`
+   * and `status: null`). Only ever promotes `"unknown"` → `"blocked"`; any read error fails closed (`false`).
+   */
+  private async probeUnreportedScreenBlocked(addr: string, agentKind: string): Promise<boolean> {
+    try {
+      const reply = (await this.rpc.rpcCall(
+        "terminal.read",
+        { terminal: addr, lines: 0 },
+        UNREPORTED_SCREEN_PROBE_TIMEOUT_MS,
+      )) as { text?: string } | null;
+      const rawText = typeof reply?.text === "string" ? reply.text : "";
+      if (!rawText) return false;
+      return detectScreenBlockedPrompt(agentKind, stripAnsi(rawText)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   async mapTerminal(
     term: HcTerminal,
     hookDirListing?: HookEventDirListing,
@@ -525,10 +548,23 @@ export class HerdrCoreSnapshots {
     const proc = buildProcessInfo(term, null);
     const probes = this.config.getProbes();
     const agentKind = detectHcAgentKind(term, proc, probes);
-    const fallbackStatus: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
+    const isRemote = isRemoteHcAddress(term.address);
+    let fallbackStatus: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
+    if (
+      agentKind !== null &&
+      fallbackStatus === "unknown" &&
+      term.reported !== true &&
+      term.state !== "finished" &&
+      !isRemote &&
+      !proc.foreground_unknown &&
+      isScreenBlockedCandidateKind(agentKind)
+    ) {
+      if (await this.probeUnreportedScreenBlocked(term.address, agentKind)) {
+        fallbackStatus = "blocked";
+      }
+    }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
-    const isRemote = isRemoteHcAddress(term.address);
     const agentSession = agentKind
       ? await resolveHcSessionRef(
           {
