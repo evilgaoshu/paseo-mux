@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { remoteHostOf } from "../shared/remote.js";
 import type { NativeFork, TranscriptLocator } from "./harness/types.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -49,7 +50,10 @@ export class ForkWatcher {
     try {
       const { binding } = session.state;
       if (!this.locator) {
-        this.locator = await session.adapter.resolveTranscript(binding.sessionRef, { cwd: binding.cwd });
+        this.locator = await session.adapter.resolveTranscript(binding.sessionRef, {
+          cwd: binding.cwd,
+          remote: (session.state.paneId !== null && remoteHostOf(session.state.paneId) !== null) || remoteHostOf(binding.terminalId) !== null,
+        });
         if (!usable()) return;
       }
       if (!this.locator) return;

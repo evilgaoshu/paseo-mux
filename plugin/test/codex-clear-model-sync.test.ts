@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,7 @@ import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
-import type { HarnessConfig, HarnessModel } from "../server/harness/types.js";
+import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../server/harness/types.js";
 import { resetAgentInPane } from "../server/reset.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { createSocketProvider } from "./support/socket-backend.js";
@@ -134,6 +134,9 @@ function createCodexResetRig(options: {
     guardedReply?: { type: "ok"; mode: "best-effort" } | { type: "rejected"; mode: "best-effort"; code: "screen_changed" | "process_changed" | "unavailable"; message: string };
     nextScreen?: string;
   };
+  catalogModels?: readonly HarnessModel[] | null;
+  readCatalog?: typeof codexAdapter.readCatalog;
+  host?: HarnessHostContext;
   argv?: string[];
   mutateAfterNewBeforeModel?: (controls: { setPid: (next: number) => void; setInstanceSuffix: (next: string) => void; setScreen: (next: string) => void }) => void;
 } = {}) {
@@ -310,6 +313,7 @@ function createCodexResetRig(options: {
 
   const adapter = {
     ...codexAdapter,
+    ...(options.readCatalog !== undefined ? { readCatalog: options.readCatalog } : {}),
     inspectInput: async ({ pid: targetPid }: { pid: number }) => ({ pid: targetPid, instanceId: `${targetPid}@${instanceSuffix}` }),
   };
 
@@ -322,7 +326,8 @@ function createCodexResetRig(options: {
       {
         request,
         capabilities: () => caps,
-        catalogModels: CODEX_MODELS,
+        ...("catalogModels" in options ? { catalogModels: options.catalogModels } : { catalogModels: CODEX_MODELS }),
+        ...(options.host ? { host: options.host } : {}),
         ...(extra?.nativeDefaultSelectable !== undefined
           ? { nativeDefaultSelectable: extra.nativeDefaultSelectable }
           : {}),
@@ -813,5 +818,185 @@ describe("Codex post-/new guarded model sync (B2)", () => {
       expectedModel: undefined,
       expectedThinking: undefined,
     });
+  });
+
+  it("restarts Codex with --model (never sending /new) when catalog is missing/unreadable and draft changed model, while keeping unchanged /clear in Stage 1", async () => {
+    // 1. Missing/unreadable catalog (`catalogModels: null`, `readCatalog` returns null) + model changed -> Stage 2 restart, zero `/new`.
+    const emptyCodexHome = await makeTempDir();
+    const missingChangedRig = createCodexResetRig({
+      backend: "tmux",
+      catalogModels: null,
+      host: { home: emptyCodexHome, env: { CODEX_HOME: emptyCodexHome } },
+      initialFooter: "GPT-6.3-Astra medium · /repo",
+    });
+    const restartRes = await missingChangedRig.run(
+      { ...BASE_CONFIG, model: "gpt-6-astra" },
+      { terminalId: missingChangedRig.paneId, paneId: missingChangedRig.paneId, model: "gpt-6.3-astra", thinkingOption: "medium" },
+    );
+    expect(missingChangedRig.sentTexts).toEqual([]);
+    expect(missingChangedRig.signals).toEqual([4200]);
+    expect(missingChangedRig.starts).toEqual([
+      expect.objectContaining({
+        kind: "codex",
+        args: ["--no-daemon", "--model", "gpt-6-astra"],
+      }),
+    ]);
+    expect(restartRes?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
+    expect(restartRes?.resolvedConfig).toBeUndefined();
+
+    // 1b. Corrupt `models_cache.json` on disk + cold cache + model changed -> Stage 2 restart, zero `/new`.
+    const corruptCodexHome = await makeTempDir();
+    await writeFile(join(corruptCodexHome, "models_cache.json"), "{not-valid-json", "utf8");
+    const corruptChangedRig = createCodexResetRig({
+      backend: "tmux",
+      catalogModels: null,
+      host: { home: corruptCodexHome, env: { CODEX_HOME: corruptCodexHome } },
+      initialFooter: "GPT-6.3-Astra medium · /repo",
+    });
+    const corruptRestartRes = await corruptChangedRig.run(
+      { ...BASE_CONFIG, model: "gpt-6-astra" },
+      { terminalId: corruptChangedRig.paneId, paneId: corruptChangedRig.paneId, model: "gpt-6.3-astra", thinkingOption: "medium" },
+    );
+    expect(corruptChangedRig.sentTexts).toEqual([]);
+    expect(corruptChangedRig.signals).toEqual([4200]);
+    expect(corruptChangedRig.starts).toEqual([
+      expect.objectContaining({
+        kind: "codex",
+        args: ["--no-daemon", "--model", "gpt-6-astra"],
+      }),
+    ]);
+    expect(corruptRestartRes?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
+    expect(corruptRestartRes?.resolvedConfig).toBeUndefined();
+
+    // 2. Same when eager pre-reset already left `freshSessionRef` and user then changed model before sending.
+    const freshChangedRig = createCodexResetRig({
+      backend: "tmux",
+      catalogModels: [],
+      readCatalog: async () => null,
+      initialFooter: "GPT-6.3-Astra medium · /repo",
+    });
+    const freshRestartRes = await freshChangedRig.run(
+      { ...BASE_CONFIG, model: "gpt-6-astra" },
+      {
+        terminalId: freshChangedRig.paneId,
+        paneId: freshChangedRig.paneId,
+        model: "gpt-6.3-astra",
+        freshSessionRef: { kind: "id", value: "codex-old-1" },
+      },
+    );
+    expect(freshChangedRig.sentTexts).toEqual([]);
+    expect(freshChangedRig.signals).toEqual([4200]);
+    expect(freshChangedRig.starts).toEqual([
+      expect.objectContaining({
+        kind: "codex",
+        args: ["--no-daemon", "--model", "gpt-6-astra"],
+      }),
+    ]);
+    expect(freshRestartRes?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
+
+    // 3. Partial catalog (e.g. `config.toml` only, missing target model) + cold cache -> Stage 2 restart, zero `/new`.
+    const partialCatalogRig = createCodexResetRig({
+      backend: "tmux",
+      catalogModels: null,
+      readCatalog: async () => ({ model: "gpt-6.3-astra", thinkingLevel: "medium", models: [CODEX_MODELS[0]!] }),
+    });
+    const partialRes = await partialCatalogRig.run(
+      { ...BASE_CONFIG, model: "gpt-6-astra" },
+      { terminalId: partialCatalogRig.paneId, paneId: partialCatalogRig.paneId, model: "gpt-6.3-astra" },
+    );
+    expect(partialCatalogRig.sentTexts).toEqual([]);
+    expect(partialCatalogRig.signals).toEqual([4200]);
+    expect(partialCatalogRig.starts).toEqual([
+      expect.objectContaining({
+        kind: "codex",
+        args: ["--no-daemon", "--model", "gpt-6-astra"],
+      }),
+    ]);
+    expect(partialRes?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
+
+    // 4. Missing catalog + model UNCHANGED (plain `/clear`) -> stays Stage 1 (`/new`), zero SIGTERM/restart.
+    const unchangedRig = createCodexResetRig({
+      backend: "tmux",
+      catalogModels: null,
+      host: { home: emptyCodexHome, env: { CODEX_HOME: emptyCodexHome } },
+      initialFooter: "GPT-6.3-Astra medium · /repo",
+    });
+    const unchangedRes = await unchangedRig.run(
+      { ...BASE_CONFIG, model: "gpt-6.3-astra", thinkingOption: "medium" },
+      { terminalId: unchangedRig.paneId, paneId: unchangedRig.paneId, model: "gpt-6.3-astra", thinkingOption: "medium" },
+    );
+    expect(unchangedRig.signals).toEqual([]);
+    expect(unchangedRig.starts).toEqual([]);
+    expect(unchangedRig.sentTexts).toEqual(["/new"]);
+    expect(unchangedRes?.sessionRef).toEqual({ kind: "id", value: "codex-new-2" });
+    expect(unchangedRes?.resolvedConfig).toBeUndefined();
+
+    // 5. Cold cache (`catalogModels: null`) where `readCatalog` succeeds with target model -> pre-reads once, stays Stage 1 (`/new` + `/model`), zero SIGTERM.
+    let readCatalogCalls = 0;
+    const coldReadableRig = createCodexResetRig({
+      backend: "tmux",
+      catalogModels: null,
+      readCatalog: async () => {
+        readCatalogCalls += 1;
+        return CODEX_CATALOG;
+      },
+      initialFooter: "GPT-6.3-Astra medium · /repo",
+      postNewScreens: [codexScreen({ footer: "GPT-6.3-Astra medium · /repo", ansi: true })],
+    });
+    const coldReadableRes = await coldReadableRig.run(
+      { ...BASE_CONFIG, model: "gpt-6-astra" },
+      { terminalId: coldReadableRig.paneId, paneId: coldReadableRig.paneId, model: "gpt-6.3-astra", thinkingOption: "medium" },
+    );
+    expect(readCatalogCalls).toBe(1);
+    expect(coldReadableRig.signals).toEqual([]);
+    expect(coldReadableRig.starts).toEqual([]);
+    expect(coldReadableRig.sentTexts).toEqual(["/new", "/model gpt-6-astra"]);
+    expect(coldReadableRes).toMatchObject({
+      sessionRef: { kind: "id", value: "codex-new-2" },
+      configureAttempted: true,
+      resolvedConfig: { model: "gpt-6-astra", thinkingOption: "low" },
+    });
+
+    // 6. `readCatalog` throwing/rejecting fails closed to Stage 2 restart with zero `/new`.
+    const throwingCatalogRig = createCodexResetRig({
+      backend: "tmux",
+      catalogModels: null,
+      readCatalog: async () => {
+        throw new Error("EACCES reading models_cache.json");
+      },
+    });
+    const throwingRes = await throwingCatalogRig.run(
+      { ...BASE_CONFIG, model: "gpt-6-astra" },
+      { terminalId: throwingCatalogRig.paneId, paneId: throwingCatalogRig.paneId, model: "gpt-6.3-astra" },
+    );
+    expect(throwingCatalogRig.sentTexts).toEqual([]);
+    expect(throwingCatalogRig.signals).toEqual([4200]);
+    expect(throwingCatalogRig.starts).toEqual([
+      expect.objectContaining({
+        kind: "codex",
+        args: ["--no-daemon", "--model", "gpt-6-astra"],
+      }),
+    ]);
+    expect(throwingRes?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
+
+    // 7. Argv-pinned Codex (`codex resume <id>`) already requires Stage 2 -> skips `readCatalog` pre-read completely.
+    let pinnedReadCatalogCalls = 0;
+    const pinnedRig = createCodexResetRig({
+      backend: "tmux",
+      argv: ["codex", "--no-daemon", "resume", "codex-old-1"],
+      catalogModels: null,
+      readCatalog: async () => {
+        pinnedReadCatalogCalls += 1;
+        return CODEX_CATALOG;
+      },
+    });
+    const pinnedRes = await pinnedRig.run(
+      { ...BASE_CONFIG, model: "gpt-6-astra" },
+      { terminalId: pinnedRig.paneId, paneId: pinnedRig.paneId, model: "gpt-6.3-astra" },
+    );
+    expect(pinnedReadCatalogCalls).toBe(0);
+    expect(pinnedRig.sentTexts).toEqual([]);
+    expect(pinnedRig.signals).toEqual([4200]);
+    expect(pinnedRes?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
   });
 });

@@ -440,7 +440,7 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
           "Claude past trust prompt into idle input-ready state (<= 5s)",
           async () => {
             const screen = await captureTmuxPane(terminalId);
-            if (/Is this a project you created or one you trust\?/i.test(screen)) return undefined;
+            if (/Is this a project you created or one you trust\?|Trust this folder\?/i.test(screen)) return undefined;
             if (!/^❯/m.test(screen)) return undefined;
             const ov = await call(muxOverviewRpc, {});
             const live = ov.workspaces
@@ -455,7 +455,7 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
         const elapsedMs = Date.now() - allowStartedAt;
         expect(elapsedMs).toBeLessThanOrEqual(5_000);
         expect(settledScreen).toMatch(/^❯/m);
-        expect(settledScreen).not.toContain("Is this a project you created or one you trust?");
+        expect(settledScreen).not.toMatch(/Is this a project you created or one you trust\?|Trust this folder\?/i);
 
         // Confirm zero duplicate permission cards re-emitted after resolution.
         const afterAgent = await client.fetchAgent(agentId);

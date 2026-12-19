@@ -903,7 +903,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         `${profile.name} approval card rendered in chat`,
         async () => {
           const text = await readPageText(page);
-          const hasPrompt = text.includes("Yes, I trust this folder") || text.includes("Quick safety check");
+          const hasPrompt = text.includes("Yes, I trust this folder") || text.includes("Quick safety check") || text.includes("Trust this folder?");
           const hasPreface = text.includes("This choice is saved for this folder and is not a one-time approval.");
           const hasChannel = text.includes("Via screen · sends a guarded terminal keystroke.");
           return hasPrompt && hasPreface && hasChannel ? true : undefined;
@@ -1625,7 +1625,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         "Desktop approval card visible",
         async () => {
           const text = await readPageText(desktopPage);
-          return text.includes("Yes, I trust this folder") || text.includes("Quick safety check") ? true : undefined;
+          return text.includes("Yes, I trust this folder") || text.includes("Quick safety check") || text.includes("Trust this folder?") ? true : undefined;
         },
         20_000,
       );
@@ -1639,7 +1639,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         "Mobile approval card visible",
         async () => {
           const text = await readPageText(mobilePage);
-          return text.includes("Yes, I trust this folder") || text.includes("Quick safety check") ? true : undefined;
+          return text.includes("Yes, I trust this folder") || text.includes("Quick safety check") || text.includes("Trust this folder?") ? true : undefined;
         },
         20_000,
       );
@@ -1653,7 +1653,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         "tmux approval pane to advance to post-Enter idle screen",
         async () => {
           const { stdout } = await tmux(["capture-pane", "-p", "-t", approvalPaneId.slice("tmux:".length)]);
-          return !stdout.includes("Quick safety check") && stdout.includes("? for shortcuts") ? stdout : undefined;
+          return !/Trust this folder\?|Quick safety check/i.test(stdout) && stdout.includes("? for shortcuts") ? stdout : undefined;
         },
         20_000,
       );

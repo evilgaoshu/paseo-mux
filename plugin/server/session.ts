@@ -379,8 +379,9 @@ export class MuxHarnessSession {
       this.syncAgentMetadata();
     };
     // A pane-bound session that failed validation (frozen or transiently disconnected) has no validated pane to read yet.
+    const remote = (this.state.paneId !== null && remoteHostOf(this.state.paneId) !== null) || remoteHostOf(this.state.binding.terminalId) !== null;
     const locator = paneBound && !openValidation.validated ? null
-      : await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, ...(paneBound ? { pane: this.observation } : {}) });
+      : await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, remote, ...(paneBound ? { pane: this.observation } : {}) });
     if (!this.current(generation)) { this.deferred = null; return; }
     const persistedTitleRow = history === "replay" && this.state.binding.importTitle
       ? this.persistedImportTitleRow(this.state.binding.importTitle)
@@ -730,7 +731,10 @@ export class MuxHarnessSession {
     this.persist();
     this.syncAgentMetadata();
     if (newRef === null) return;
-    const locator = await this.adapter.resolveTranscript(newRef, { cwd: this.state.binding.cwd }).catch(() => null);
+    const locator = await this.adapter.resolveTranscript(newRef, {
+      cwd: this.state.binding.cwd,
+      remote: (this.state.paneId !== null && remoteHostOf(this.state.paneId) !== null) || remoteHostOf(this.state.binding.terminalId) !== null,
+    }).catch(() => null);
     if (!locator || !this.current(generation) || this.state.outcome !== "active") return;
     if (!sameRef(this.state.binding.sessionRef, newRef)) return;
     const reader = this.adapter.openTranscript(locator);

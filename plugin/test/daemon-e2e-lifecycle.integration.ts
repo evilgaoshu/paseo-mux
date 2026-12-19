@@ -352,6 +352,8 @@ interface BackendDriver {
   stopBackend?(ctx: SandboxContext): Promise<void>;
   launchFakeClaudeInPane(ctx: SandboxContext, terminalId: string): Promise<void>;
   countBackendPanes(ctx: SandboxContext): Promise<number>;
+  /** Throws unless a bare `claude` typed into a new pane runs the sandbox fake (never a real host CLI). */
+  assertNewPanesResolveFakeClaude?(ctx: SandboxContext): Promise<void>;
 }
 
 interface SandboxContext {
@@ -1173,8 +1175,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       ).rejects.toThrow();
       expect(await driver.countBackendPanes(ctx)).toBe(panesBefore);
 
-      // Rex is feature-frozen and macOS Rex blocks reset PATH via `/usr/bin/login`; verify real launch argv on tmux & herdr-core.
-      if (driver.backend === "rex") return;
+      await driver.assertNewPanesResolveFakeClaude?.(ctx);
 
       if (driver.backend === "tmux") {
         // Use a non-login `/bin/sh` with `binDir` first on PATH so macOS `/etc/profile` (`path_helper`)
@@ -1346,12 +1347,23 @@ registerBackendLifecycleSuite({
     if (probe.status === 0 || !`${probe.stderr}`.includes(sandboxSocket)) {
       throw new Error(`rex does not resolve to the sandbox socket ${sandboxSocket}: ${probe.stdout}${probe.stderr}`);
     }
-    // The server's env (PATH with the fake `claude`, FAKE_CLAUDE_*, HOME) is what every block shell inherits.
+    // Every block shell inherits the server's env (FAKE_CLAUDE_*, HOME, PATH), so `+ New` finds the fake `claude` there
+    // while `binDir` stays off the daemon's own PATH. On macOS `/usr/bin/login` resets HOME and `path_helper` reorders
+    // PATH, so the rc file named by `ZDOTDIR` (zsh) or `ENV` (sh) puts `binDir` first again after the host profiles ran.
+    const rcDir = join(ctx.root, "h");
+    const rcLine = `export PATH=${JSON.stringify(ctx.binDir)}:"$PATH"\n`;
+    for (const rc of [".zshrc", ".shrc"]) await writeFile(join(rcDir, rc), rcLine, "utf8");
+    const serverEnv: NodeJS.ProcessEnv = {
+      ...ctx.env,
+      PATH: `${ctx.binDir}${delimiter}${ctx.env.PATH ?? ""}`,
+      ZDOTDIR: rcDir,
+      ENV: join(rcDir, ".shrc"),
+    };
     const out = openSync(join(ctx.root, "rex-server.out"), "a");
     const server = spawn(
       REX_BIN,
       ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
-      { env: ctx.env, cwd: ctx.workDir, stdio: ["ignore", out, out] },
+      { env: serverEnv, cwd: ctx.workDir, stdio: ["ignore", out, out] },
     );
     closeSync(out);
     if (server.pid) ctx.trackedRexPids.add(server.pid);
@@ -1393,5 +1405,25 @@ registerBackendLifecycleSuite({
   },
   async countBackendPanes(ctx) {
     return (await listRexBlocks(ctx)).length;
+  },
+  async assertNewPanesResolveFakeClaude(ctx) {
+    const { stdout } = await ctx.rex(["new", "--cwd", ctx.workDir, "--json"]);
+    const sessionId = (JSON.parse(stdout) as { session_id?: string }).session_id;
+    if (!sessionId) throw new Error(`rex new --json returned no session_id: ${stdout}`);
+    try {
+      const block = await waitFor("Rex probe block", async () => (await listRexBlocks(ctx)).find((b) => b.sessionId === sessionId));
+      const target = ["-s", block.sessionId, "-b", block.blockId];
+      const outFile = join(ctx.root, "claude-path");
+      const probe = `{ command -v claude; echo done; } > ${JSON.stringify(outFile)}`;
+      await ctx.rex(["send", ...target, probe]);
+      await ctx.rex(["send-key", ...target, "enter"]);
+      const resolved = await waitFor("claude path in a new Rex block", async () => {
+        const lines = (await readFile(outFile, "utf8")).split("\n");
+        return lines.includes("done") ? lines[0] : undefined;
+      });
+      expect(resolved, "a new Rex block must run the sandbox fake claude, not a host CLI").toBe(join(ctx.binDir, "claude"));
+    } finally {
+      await ctx.rex(["kill", sessionId]);
+    }
   },
 });

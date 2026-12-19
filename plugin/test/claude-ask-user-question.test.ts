@@ -372,6 +372,17 @@ describe("Strict mutual exclusion (approvals vs AskUserQuestion vs panels)", () 
     ].join("\n");
     expect(parseClaudeQuestionDialog(withApprovalHeader)).toBeNull();
 
+    const withNewTrustDialogCopy = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Ask · Workspace",
+      "  Trust this folder?",
+      "  ❯ 1. No, exit",
+      "    2. Yes, I trust this folder",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n");
+    expect(parseClaudeQuestionDialog(withNewTrustDialogCopy)).toBeNull();
+    expect(parseClaudeQuestionDialog(readClaudeFixture("trust-prompt"))).toBeNull();
+
     const staleAboveComposer = [
       readClaudeFixture("question-single-select"),
       "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",

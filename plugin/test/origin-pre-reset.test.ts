@@ -4,8 +4,9 @@ import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { OpenSessions } from "../server/bound-sessions.js";
 import { createPreResetStore, PRE_RESET_ARCHIVE_WINDOW_MS, takePreReset } from "../server/origin-pre-reset.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
-import { resetAgentInPane } from "../server/reset.js";
+import { resetAgentInPane, type ResetOrigin } from "../server/reset.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
@@ -24,11 +25,15 @@ const ORIGIN = { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-1" };
 
 type Archive = { kind: "at"; at: () => string | null } | { kind: "throws" } | { kind: "none" };
 
-async function setupRig(archive: Archive, options: { reportRef?: boolean } = {}) {
+async function setupRig(
+  archive: Archive,
+  options: { reportRef?: boolean; onReset?: () => Promise<void> } = {},
+) {
   const transcript = new FakeTranscript();
   const adapter = makeFakeAdapter(transcript, { launch: { kind: "fake", args: () => [] } });
   let activeSessionId = "sess-old";
   const resets: ProviderSessionConfig[] = [];
+  const resetOrigins: ResetOrigin[] = [];
   const reuses: string[] = [];
   const launches: ProviderSessionConfig[] = [];
   let refreshes = 0;
@@ -88,6 +93,8 @@ async function setupRig(archive: Archive, options: { reportRef?: boolean } = {})
       if (origin.freshSessionRef?.value === current) reuses.push(current);
       else {
         resets.push(cfg);
+        resetOrigins.push(origin);
+        if (options.onReset) await options.onReset();
         activeSessionId = `sess-new-${resets.length}`;
       }
       return {
@@ -116,24 +123,36 @@ async function setupRig(archive: Archive, options: { reportRef?: boolean } = {})
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(event));
 
-  const probe = async (config: Partial<ProviderSessionConfig> = {}) => {
+  let probeSeq = 0;
+  const probe = async (config: Partial<ProviderSessionConfig> = {}, originOverride: Record<string, unknown> = {}) => {
+    const reqId = `draft-probe-${++probeSeq}`;
     await connection.send({
       type: "session.open",
-      requestId: "draft-probe",
-      sessionId: "probe-1",
-      config: { ...BASE_CONFIG, ...config, env: {}, providerOptions: { [MUX_ORIGIN_OPTION]: ORIGIN } },
+      requestId: reqId,
+      sessionId: `probe-${probeSeq}`,
+      config: {
+        ...BASE_CONFIG,
+        ...config,
+        env: {},
+        providerOptions: { [MUX_ORIGIN_OPTION]: { ...ORIGIN, ...originOverride } },
+      },
       history: "skip",
     });
     await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "draft-probe")).toBe(true),
+      expect(events.some((e) => e.type === "session.ready" && e.requestId === reqId)).toBe(true),
     );
   };
-  const send = async (config: Partial<ProviderSessionConfig> = {}) => {
+  const send = async (config: Partial<ProviderSessionConfig> = {}, originOverride: Record<string, unknown> = {}) => {
     await connection.send({
       type: "session.open",
       requestId: "open-2",
       sessionId: "s2",
-      config: { ...BASE_CONFIG, ...config, env: { PASEO_AGENT_ID: "paseo-2" }, providerOptions: { [MUX_ORIGIN_OPTION]: ORIGIN } },
+      config: {
+        ...BASE_CONFIG,
+        ...config,
+        env: { PASEO_AGENT_ID: "paseo-2" },
+        providerOptions: { [MUX_ORIGIN_OPTION]: { ...ORIGIN, ...originOverride } },
+      },
       history: "skip",
     });
     await vi.waitFor(() =>
@@ -143,6 +162,7 @@ async function setupRig(archive: Archive, options: { reportRef?: boolean } = {})
   return {
     events,
     resets,
+    resetOrigins,
     reuses,
     launches,
     probe,
@@ -230,6 +250,68 @@ describe("eager /clear: the draft probe resets the origin pane without waiting f
     await rig.send();
     expect(rig.reuses).toEqual([]);
     expect(rig.resets).toHaveLength(2);
+  });
+
+  it("uses the latest hydrated draft probe payload when a newer probe arrives before archive confirmation (#476)", async () => {
+    let archivedAt: string | null = null;
+    const rig = await setupRig({ kind: "at", at: () => archivedAt });
+    // Early pre-/clear or unhydrated probe reserves the slot while archive is still pending.
+    await rig.probe({ model: NATIVE_DEFAULT_MODEL }, { model: "claude-sonnet-4-5" });
+    await vi.waitFor(() => expect(rig.refreshes()).toBeGreaterThan(0));
+    expect(rig.resets).toEqual([]);
+
+    // Hydrated /clear draft probe arrives before `archivedRecently` sees the archive.
+    await rig.probe(
+      { model: "claude-sonnet-4-5", thinkingOption: "high", mode: "default" },
+      { model: "claude-sonnet-4-5", mode: "default" },
+    );
+    archivedAt = recently();
+
+    await vi.waitFor(() => expect(rig.resets).toHaveLength(1));
+    expect(rig.resets[0]).toMatchObject({
+      model: "claude-sonnet-4-5",
+      thinkingOption: "high",
+      mode: "default",
+    });
+    expect(rig.resetOrigins[0]).toMatchObject({ model: "claude-sonnet-4-5", mode: "default" });
+
+    await rig.send(
+      { model: "claude-sonnet-4-5", thinkingOption: "high", mode: "default" },
+      { model: "claude-sonnet-4-5", mode: "default" },
+    );
+    expect(rig.resets).toHaveLength(1);
+    expect(rig.reuses).toEqual(["/sessions/sess-new-1.jsonl"]);
+  });
+
+  it("does not mutate an in-flight eager pre-reset when a late probe arrives after archive confirmation (#476)", async () => {
+    let releaseReset!: () => void;
+    const resetStarted = new Promise<void>((resolve) => {
+      releaseReset = resolve;
+    });
+    let resumeReset!: () => void;
+    const resetGate = new Promise<void>((resolve) => {
+      resumeReset = resolve;
+    });
+    const rig = await setupRig(
+      { kind: "at", at: recently },
+      {
+        onReset: async () => {
+          releaseReset();
+          await resetGate;
+        },
+      },
+    );
+    await rig.probe({ model: "claude-sonnet-4-5", thinkingOption: "high" }, { model: "claude-sonnet-4-5" });
+    await resetStarted;
+
+    // A late probe arriving while reset is already in flight must not mutate it or spawn a second reset.
+    await rig.probe({ model: "opus", thinkingOption: "low" }, { model: "claude-sonnet-4-5" });
+    resumeReset();
+
+    await rig.send({ model: "claude-sonnet-4-5", thinkingOption: "high" }, { model: "claude-sonnet-4-5" });
+    expect(rig.resets).toHaveLength(1);
+    expect(rig.resets[0]).toMatchObject({ model: "claude-sonnet-4-5", thinkingOption: "high" });
+    expect(rig.reuses).toEqual(["/sessions/sess-new-1.jsonl"]);
   });
 });
 
@@ -481,5 +563,163 @@ describe("resetAgentInPane with freshSessionRef", () => {
       origin: { terminalId: "hc:p1", paneId: "hc:p1" },
     });
     expect(nativeDefault.configured).toEqual([]);
+  });
+
+  it("keeps Stage 1 /clear in-place and binds freshSessionRef without second reset when Paseo auto-populates catalog default thinking (#476)", async () => {
+    const claudeCatalog = [
+      { id: "claude-sonnet-4-5", label: "claude-sonnet-4-5", thinkingLevels: ["low", "medium", "high"], defaultThinkingLevel: "high" },
+    ];
+    const { deps, adapter, prompts, signals } = rig({
+      sessionId: "claude-old-1111",
+      argv: ["node", "/bin/claude"],
+    });
+    const depsWithCatalog = { ...deps, catalogModels: claudeCatalog, nativeDefaultSelectable: false };
+    const origin = { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-sonnet-4-5", mode: "default" };
+    const paseo022Config: ProviderSessionConfig = {
+      ...config,
+      model: "claude-sonnet-4-5",
+      thinkingOption: "high",
+      mode: "default",
+    };
+
+    // 1. Eager pre-reset stays Stage 1 (`/clear`, zero SIGTERM) instead of restarting.
+    const eager = await resetAgentInPane(depsWithCatalog, adapter, paseo022Config, origin, new AbortController().signal);
+    expect(prompts).toEqual([{ target: "hc:t1", text: "/clear", expected_pid: 200 }]);
+    expect(signals).toEqual([]);
+    expect(eager?.sessionRef).toEqual({ kind: "id", value: "claude-new-3333" });
+
+    // 2. First message binds `freshSessionRef` with zero extra writes and zero restarts.
+    const bound = await resetAgentInPane(
+      depsWithCatalog,
+      adapter,
+      paseo022Config,
+      { ...origin, freshSessionRef: eager!.sessionRef! },
+      new AbortController().signal,
+    );
+    expect(prompts).toHaveLength(1);
+    expect(signals).toEqual([]);
+    expect(bound?.sessionRef).toEqual({ kind: "id", value: "claude-new-3333" });
+
+    // 3. Explicit non-default thinking (`low`) still triggers Stage 2 restart (reaches writability guard).
+    await expect(
+      resetAgentInPane(
+        depsWithCatalog,
+        adapter,
+        { ...paseo022Config, thinkingOption: "low" },
+        { ...origin, freshSessionRef: eager!.sessionRef! },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/not writable before restart/);
+  });
+
+  it("binds Stage 2 freshSessionRef without second restart when eager restart left bare argv and 1st message carries catalog default thinking (#476)", async () => {
+    const claudeCatalog = [
+      { id: "claude-sonnet-4-5", label: "claude-sonnet-4-5", thinkingLevels: ["low", "medium", "high"], defaultThinkingLevel: "high" },
+    ];
+    // Simulate a pane right after Stage 2 eager restart stripped `--resume` (bare `claude`, no `--effort` flag).
+    const { deps, adapter, prompts, signals } = rig({
+      sessionId: fresh.value,
+      argv: ["node", "/bin/claude"],
+    });
+    const result = await resetAgentInPane(
+      { ...deps, catalogModels: claudeCatalog, nativeDefaultSelectable: false },
+      adapter,
+      { ...config, model: "claude-sonnet-4-5", thinkingOption: "high", mode: "default" },
+      { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-sonnet-4-5", mode: "default", freshSessionRef: fresh },
+      new AbortController().signal,
+    );
+    expect(prompts).toEqual([]);
+    expect(signals).toEqual([]);
+    expect(result?.sessionRef).toEqual(fresh);
+  });
+
+  it("keeps Codex sibling Stage 1 /new in-place and binds freshSessionRef on tmux when catalog default thinking is auto-populated (#476)", async () => {
+    const codexCatalog = [
+      { id: "gpt-5.4-codex", label: "gpt-5.4-codex", thinkingLevels: ["low", "medium", "high"], defaultThinkingLevel: "medium" },
+    ];
+    const prompts: Array<Record<string, unknown>> = [];
+    const signals: number[] = [];
+    let sessionId = "codex-old-1111";
+    let clock = 0;
+    const agent = () => ({
+      terminal_id: "tmux:%1",
+      name: "paseo-codex",
+      agent: "codex",
+      agent_status: "idle",
+      agent_session: { source: "tmux:codex-pid", agent: "codex", kind: "id", value: sessionId },
+      workspace_id: "tmux:ws:$0",
+      tab_id: "tmux:tab:@0",
+      pane_id: "tmux:%1",
+      focused: true,
+      interactive_ready: true,
+      cwd: "/repo",
+      revision: 1,
+    });
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") {
+        return {
+          type: "pane_list",
+          panes: [{ pane_id: "tmux:%1", terminal_id: "tmux:%1", workspace_id: "tmux:ws:$0", tab_id: "tmux:tab:@0", focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }],
+        };
+      }
+      if (method === "agent.list") return { type: "agent_list", agents: [agent()] };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: { pane_id: "tmux:%1", shell_pid: 100, foreground_process_group_id: 220, foreground_processes: [{ pid: 220, name: "codex", argv0: "codex", argv: ["codex"] }] },
+        };
+      }
+      if (method === "pane.process_identity") {
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 220, instanceId: "220@start", tty: "/dev/ttys002" };
+      }
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: "› \n  gpt-5.4-codex medium · 100% left\n" } };
+      if (method === "agent.prompt") {
+        prompts.push(params ?? {});
+        if (params?.text === "/new") sessionId = "codex-new-2222";
+        return { type: "agent_prompted", agent: agent() };
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const adapter = {
+      ...codexAdapter,
+      checkResetInput: async () => null,
+      submitPrompt: async (_target: unknown, text: string) => {
+        prompts.push({ text });
+        if (text === "/new") sessionId = "codex-new-2222";
+        return { type: "accepted" as const };
+      },
+      confirmInProcessReset: undefined,
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }),
+    };
+    const deps = {
+      request,
+      now: () => clock,
+      sleep: async (ms: number) => {
+        clock += ms;
+      },
+      signal: (pid: number) => signals.push(pid),
+      checkDirectory: async () => {},
+      readProcessInstanceId: async (pid: number) => `${pid}@start`,
+      catalogModels: codexCatalog,
+      nativeDefaultSelectable: false,
+    };
+    const codexOrigin = { terminalId: "tmux:%1", paneId: "tmux:%1", model: "gpt-5.4-codex" };
+    const codexConfig: ProviderSessionConfig = { ...config, model: "gpt-5.4-codex", thinkingOption: "medium" };
+
+    const eager = await resetAgentInPane(deps, adapter, codexConfig, codexOrigin, new AbortController().signal);
+    expect(prompts).toEqual([{ text: "/new" }]);
+    expect(signals).toEqual([]);
+    expect(eager?.sessionRef).toEqual({ kind: "id", value: "codex-new-2222" });
+
+    const bound = await resetAgentInPane(
+      deps,
+      adapter,
+      codexConfig,
+      { ...codexOrigin, freshSessionRef: eager!.sessionRef! },
+      new AbortController().signal,
+    );
+    expect(prompts).toHaveLength(1);
+    expect(signals).toEqual([]);
+    expect(bound?.sessionRef).toEqual({ kind: "id", value: "codex-new-2222" });
   });
 });

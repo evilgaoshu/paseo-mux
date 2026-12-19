@@ -21,7 +21,11 @@ import type {
   PromptDeliveryContext,
 } from "./harness/types.js";
 import type { ResetResolvedConfig } from "./launch.js";
-import { filterCompanionSyncChanges, type InPaneResetConfigPlan } from "./reset-config.js";
+import {
+  canStage1TuiSlashConfigure,
+  filterCompanionSyncChanges,
+  type InPaneResetConfigPlan,
+} from "./reset-config.js";
 
 const DEFAULT_POST_RESET_SETTLE_MS = 2_500;
 const DEFAULT_POLL_MS = 150;
@@ -73,6 +77,45 @@ export interface Stage1PostResetSyncDeps {
   readonly configureTimeoutMs?: number;
   readonly configurePollMs?: number;
   readonly postResetSettleMs?: number;
+}
+
+/**
+ * Decide BEFORE writing Stage 1 `/new` whether a changed draft config can be satisfied by a
+ * post-`/new` TUI slash command. When `catalogModels` is missing/empty, performs at most one
+ * bounded local catalog read (skipping `"on_demand"` adapters and failing closed when unreadable
+ * or missing the target model) so Stage 1 can reuse the resolved catalog without a second read.
+ */
+export async function resolveStage1TuiSlashConfigure(params: {
+  adapter: HarnessAdapter;
+  plan: InPaneResetConfigPlan;
+  caps: ResolvedConfigureCapabilities;
+  paneCaps?: BackendCapabilities;
+  catalogModels?: readonly HarnessModel[] | null;
+  requestedThinking?: string;
+  cwd: string;
+  host?: HarnessHostContext;
+  signal: AbortSignal;
+}): Promise<{ allowed: boolean; catalogModels?: readonly HarnessModel[] | null }> {
+  const { adapter, plan, caps, paneCaps, requestedThinking, cwd, host, signal } = params;
+  if (caps.transport !== "tui-slash" || !caps.model || !plan.canUseLiveConfigure) return { allowed: false };
+  if (!paneCaps || paneCaps.guardedWrite === "none") return { allowed: false };
+  const targetModel = plan.syncChanges?.model;
+  if (!targetModel || targetModel === NATIVE_DEFAULT_MODEL) return { allowed: false };
+  if (!caps.thinking && plan.fieldUnchanged.model && !plan.fieldUnchanged.thinking) return { allowed: false };
+
+  let models = params.catalogModels;
+  if (!models?.length) {
+    models = await resolveCatalogModels(adapter, models, cwd, host, signal);
+    if (signal.aborted) return { allowed: false };
+  }
+  const allowed = canStage1TuiSlashConfigure({
+    plan,
+    caps,
+    paneCaps,
+    catalogModels: models,
+    ...(requestedThinking !== undefined ? { requestedThinking } : {}),
+  });
+  return { allowed, catalogModels: models };
 }
 
 /** Dispatch post-`/new` config sync after Stage 1 confirms a fresh session ref (companion or guarded TUI slash). */
@@ -165,7 +208,9 @@ async function resolveCatalogModels(
   let timer: NodeJS.Timeout | undefined;
   try {
     const catalog = await Promise.race([
-      adapter.readCatalog({ cwd, ...(host ? { host } : {}), signal: ac.signal }),
+      Promise.resolve()
+        .then(() => adapter.readCatalog!({ cwd, ...(host ? { host } : {}), signal: ac.signal }))
+        .catch(() => null),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => {
           ac.abort();
