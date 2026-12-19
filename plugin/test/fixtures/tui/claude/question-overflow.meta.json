@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "question-overflow",
+  "description": "Single-question single-select AskUserQuestion overflowing a 120x14 pane with scroll indicator (↓) and `+2 more options` (loopback fake API, zero tokens)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.345 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 14
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-19T07:15:25.805Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "2923492e53da1cad1f797fdde99fad5cbddfe8c437fae37e30babeab401c0a86"
+}

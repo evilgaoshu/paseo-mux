@@ -1,5 +1,6 @@
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { openPiTranscript } from "../server/harness/pi/transcript-reader.js";
@@ -295,6 +296,553 @@ describe("Pi transcript reader", () => {
       expect(request).toHaveBeenCalledTimes(1);
     } finally {
       reader.close();
+    }
+  });
+
+  it("maps built-in grep and find tool calls across running, success, no-matches, truncated, failed, missing-args, oversized, and incremental parity", async () => {
+    const header = JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "pi-search-sess",
+      timestamp: "2026-12-19T07:06:37.000Z",
+      cwd: "/repo",
+    });
+    const user = JSON.stringify({
+      type: "message",
+      id: "u1",
+      parentId: null,
+      timestamp: "2026-12-19T07:06:37.100Z",
+      message: { role: "user", content: [{ type: "text", text: "Search repo" }] },
+    });
+    const assistantCalls = JSON.stringify({
+      type: "message",
+      id: "a1",
+      parentId: "u1",
+      timestamp: "2026-12-19T07:06:38.000Z",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [
+          { type: "toolCall", id: "c-grep-ok", name: "grep", arguments: { pattern: "alpha_needle_123", context: 1 } },
+          { type: "toolCall", id: "c-grep-limit", name: "grep", arguments: { pattern: "alpha_needle_123", limit: 1 } },
+          { type: "toolCall", id: "c-grep-trunc", name: "grep", arguments: { pattern: "wide" } },
+          { type: "toolCall", id: "c-grep-lines", name: "grep", arguments: { pattern: "longline" } },
+          { type: "toolCall", id: "c-grep-none", name: "grep", arguments: { pattern: "does_not_exist_999" } },
+          { type: "toolCall", id: "c-grep-err", name: "grep", arguments: { pattern: "[unclosed" } },
+          { type: "toolCall", id: "c-grep-blank", name: "grep", arguments: { pattern: "   " } },
+          { type: "toolCall", id: "c-find-ok", name: "find", arguments: { pattern: "*.ts" } },
+          { type: "toolCall", id: "c-find-limit", name: "find", arguments: { pattern: "*.ts", limit: 1 } },
+          { type: "toolCall", id: "c-find-trunc", name: "find", arguments: { pattern: "*" } },
+          { type: "toolCall", id: "c-find-none", name: "find", arguments: { pattern: "*.rs" } },
+          { type: "toolCall", id: "c-find-err", name: "find", arguments: { pattern: "*.ts", path: "missing_dir" } },
+          { type: "toolCall", id: "c-find-missing", name: "find", arguments: {} },
+          { type: "toolCall", id: "c-find-huge", name: "find", arguments: { pattern: "Q".repeat(9_000) } },
+          { type: "toolCall", id: "c-grep-huge", name: "grep", arguments: { pattern: "huge" } },
+        ],
+      },
+    });
+
+    const resultLines = [
+      JSON.stringify({
+        type: "message",
+        id: "r1",
+        parentId: "a1",
+        timestamp: "2026-12-19T07:06:39.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-ok",
+          toolName: "grep",
+          content: [{ type: "text", text: "src/beta.ts-1- const x = 1;\nsrc/beta.ts:2: // alpha_needle_123" }],
+          isError: false,
+          durationMs: 463,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r2",
+        parentId: "r1",
+        timestamp: "2026-12-19T07:06:39.100Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-limit",
+          toolName: "grep",
+          content: [{ type: "text", text: "src/beta.ts:2: // alpha_needle_123\n\n[1 matches limit reached.]" }],
+          details: { matchLimitReached: 1 },
+          isError: false,
+          durationMs: 0,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r3",
+        parentId: "r2",
+        timestamp: "2026-12-19T07:06:39.200Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-trunc",
+          toolName: "grep",
+          content: [{ type: "text", text: "a.ts:1: hit" }],
+          details: { truncation: { truncated: true } },
+          isError: false,
+          durationMs: -5,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r4",
+        parentId: "r3",
+        timestamp: "2026-12-19T07:06:39.300Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-lines",
+          toolName: "grep",
+          content: [{ type: "text", text: "a.ts:1: truncated..." }],
+          details: { linesTruncated: true },
+          isError: false,
+          durationMs: "bad",
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r5",
+        parentId: "r4",
+        timestamp: "2026-12-19T07:06:39.400Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-none",
+          toolName: "grep",
+          content: [{ type: "text", text: "No matches found" }],
+          isError: false,
+          durationMs: 461,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r6",
+        parentId: "r5",
+        timestamp: "2026-12-19T07:06:39.500Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-err",
+          toolName: "grep",
+          content: [{ type: "text", text: "rg: regex parse error" }],
+          details: {},
+          isError: true,
+          durationMs: 457,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r7",
+        parentId: "r6",
+        timestamp: "2026-12-19T07:06:39.600Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-blank",
+          toolName: "grep",
+          content: [{ type: "text", text: "ignored" }],
+          isError: false,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r8",
+        parentId: "r7",
+        timestamp: "2026-12-19T07:06:39.700Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-find-ok",
+          toolName: "find",
+          content: [{ type: "text", text: "src/alpha.ts\nsrc/beta.ts" }],
+          isError: false,
+          durationMs: 62,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r9",
+        parentId: "r8",
+        timestamp: "2026-12-19T07:06:39.800Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-find-limit",
+          toolName: "find",
+          content: [{ type: "text", text: "src/alpha.ts\n\n[1 results limit reached. Use limit=2 for more, or refine pattern]" }],
+          details: { resultLimitReached: 1 },
+          isError: false,
+          durationMs: 62,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r10",
+        parentId: "r9",
+        timestamp: "2026-12-19T07:06:39.850Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-find-trunc",
+          toolName: "find",
+          content: [{ type: "text", text: "a.ts\nb.ts\n\n[50KB limit reached]" }],
+          details: { truncation: { truncated: true } },
+          isError: false,
+          durationMs: 70,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r11",
+        parentId: "r10",
+        timestamp: "2026-12-19T07:06:39.900Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-find-none",
+          toolName: "find",
+          content: [{ type: "text", text: "No files found matching pattern" }],
+          isError: false,
+          durationMs: 63,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r12",
+        parentId: "r11",
+        timestamp: "2026-12-19T07:06:39.950Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-find-err",
+          toolName: "find",
+          content: [{ type: "text", text: "[fd error]: Search path 'missing_dir' is not a directory." }],
+          details: {},
+          isError: true,
+          durationMs: 58,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r13",
+        parentId: "r12",
+        timestamp: "2026-12-19T07:06:40.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-find-missing",
+          toolName: "find",
+          content: [{ type: "text", text: "src/a.ts" }],
+          isError: false,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r14",
+        parentId: "r13",
+        timestamp: "2026-12-19T07:06:40.050Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-find-huge",
+          toolName: "find",
+          content: [{ type: "text", text: Array.from({ length: 250 }, (_, i) => `dir-${i}/${"x".repeat(2_200)}.ts`).join("\n") }],
+          isError: false,
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r15",
+        parentId: "r14",
+        timestamp: "2026-12-19T07:06:40.100Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "c-grep-huge",
+          toolName: "grep",
+          content: [{ type: "text", text: "M".repeat(9_500) }],
+          isError: false,
+        },
+      }),
+    ];
+
+    // 1. Running state (before toolResult entries arrive)
+    const dir = await sandbox();
+    const path = join(dir, "search.jsonl");
+    await writeFile(path, `${header}\n${user}\n${assistantCalls}\n`);
+    const reader = openPiTranscript({ path, nativeSessionKey: "search-sess" });
+    try {
+      const runningSnap = await reader.snapshot();
+      for (const item of runningSnap.items) {
+        expect(() => ProviderEventSchema.parse({ type: "timeline.item", sessionId: "test-session", item })).not.toThrow();
+      }
+      const runningTools = runningSnap.items.filter((i) => i.type === "tool_call");
+      expect(runningTools).toHaveLength(15);
+      expect(runningTools[0]).toEqual({
+        type: "tool_call",
+        id: 'pi:search-sess:["a1","tool",0]',
+        callId: 'pi:search-sess:["a1","tool",0]',
+        name: "grep",
+        status: "running",
+        error: null,
+        detail: { type: "search", toolName: "grep", query: "alpha_needle_123", mode: "content" },
+      });
+      expect(runningTools[6]).toMatchObject({ status: "running", detail: { type: "unknown" } });
+      expect(runningTools[7]).toEqual({
+        type: "tool_call",
+        id: 'pi:search-sess:["a1","tool",7]',
+        callId: 'pi:search-sess:["a1","tool",7]',
+        name: "find",
+        status: "running",
+        error: null,
+        detail: { type: "search", toolName: "glob", query: "*.ts" },
+      });
+      expect(runningTools[12]).toMatchObject({ status: "running", detail: { type: "unknown" } });
+
+      // 2. Append results incrementally in two chunks, verifying parity with full parse at the end.
+      await appendFile(path, `${resultLines.slice(0, 7).join("\n")}\n`);
+      const midSnap = await reader.snapshot();
+      expect(midSnap.extendsPrevious(runningSnap)).toBe(true);
+
+      await appendFile(path, `${resultLines.slice(7).join("\n")}\n`);
+      const incFinal = await reader.snapshot();
+      expect(incFinal.extendsPrevious(midSnap)).toBe(true);
+      for (const item of incFinal.items) {
+        expect(() => ProviderEventSchema.parse({ type: "timeline.item", sessionId: "test-session", item })).not.toThrow();
+      }
+
+      // Full from-scratch parse must be deeply identical to incremental fold.
+      const fullTranscript = parsePiTranscript([header, user, assistantCalls, ...resultLines])!;
+      const fullBranch = activePiBranch(fullTranscript.entries)!;
+      const fullMapped = mapPiBranchToProviderItems(fullBranch, "pi:search-sess");
+      expect(incFinal.items).toEqual(fullMapped.items);
+      expect(incFinal.timestamps).toEqual(fullMapped.timestamps);
+
+      const tools = incFinal.items.filter((i) => i.type === "tool_call");
+      // Item IDs unchanged from running -> completed.
+      expect(tools.map((t) => t.id)).toEqual(runningTools.map((t) => t.id));
+
+      // grep ok: content + durationMs, no fabricated numMatches/numFiles, no truncated.
+      expect(tools[0]).toEqual({
+        type: "tool_call",
+        id: runningTools[0]!.id,
+        callId: runningTools[0]!.callId,
+        name: "grep",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "search",
+          toolName: "grep",
+          query: "alpha_needle_123",
+          mode: "content",
+          content: "src/beta.ts-1- const x = 1;\nsrc/beta.ts:2: // alpha_needle_123",
+          durationMs: 463,
+        },
+      });
+      // grep matchLimitReached -> truncated: true, durationMs: 0 preserved.
+      expect(tools[1]!.detail).toEqual({
+        type: "search",
+        toolName: "grep",
+        query: "alpha_needle_123",
+        mode: "content",
+        content: "src/beta.ts:2: // alpha_needle_123\n\n[1 matches limit reached.]",
+        durationMs: 0,
+        truncated: true,
+      });
+      // grep truncation.truncated === true (negative durationMs omitted).
+      expect(tools[2]!.detail).toEqual({
+        type: "search",
+        toolName: "grep",
+        query: "wide",
+        mode: "content",
+        content: "a.ts:1: hit",
+        truncated: true,
+      });
+      // grep linesTruncated === true (non-number durationMs omitted).
+      expect(tools[3]!.detail).toEqual({
+        type: "search",
+        toolName: "grep",
+        query: "longline",
+        mode: "content",
+        content: "a.ts:1: truncated...",
+        truncated: true,
+      });
+      // grep no matches: content kept, numMatches/numFiles omitted.
+      expect(tools[4]!.detail).toEqual({
+        type: "search",
+        toolName: "grep",
+        query: "does_not_exist_999",
+        mode: "content",
+        content: "No matches found",
+        durationMs: 461,
+      });
+      // grep failed: error on item, NO content on detail!
+      expect(tools[5]).toEqual({
+        type: "tool_call",
+        id: runningTools[5]!.id,
+        callId: runningTools[5]!.callId,
+        name: "grep",
+        status: "failed",
+        error: "rg: regex parse error",
+        detail: {
+          type: "search",
+          toolName: "grep",
+          query: "[unclosed",
+          mode: "content",
+          durationMs: 457,
+        },
+      });
+      // grep blank pattern -> unknown.
+      expect(tools[6]!.detail.type).toBe("unknown");
+
+      // find ok: filePaths, content unset, numFiles omitted, durationMs preserved.
+      expect(tools[7]).toEqual({
+        type: "tool_call",
+        id: runningTools[7]!.id,
+        callId: runningTools[7]!.callId,
+        name: "find",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "search",
+          toolName: "glob",
+          query: "*.ts",
+          filePaths: ["src/alpha.ts", "src/beta.ts"],
+          durationMs: 62,
+        },
+      });
+      // find resultLimitReached -> truncated: true + notice stripped.
+      expect(tools[8]!.detail).toEqual({
+        type: "search",
+        toolName: "glob",
+        query: "*.ts",
+        filePaths: ["src/alpha.ts"],
+        durationMs: 62,
+        truncated: true,
+      });
+      // find truncation.truncated === true -> truncated: true + notice stripped.
+      expect(tools[9]!.detail).toEqual({
+        type: "search",
+        toolName: "glob",
+        query: "*",
+        filePaths: ["a.ts", "b.ts"],
+        durationMs: 70,
+        truncated: true,
+      });
+      // find no matches -> filePaths: [], numFiles omitted.
+      expect(tools[10]!.detail).toEqual({
+        type: "search",
+        toolName: "glob",
+        query: "*.rs",
+        filePaths: [],
+        durationMs: 63,
+      });
+      // find failed -> error on item, NO filePaths on detail!
+      expect(tools[11]).toEqual({
+        type: "tool_call",
+        id: runningTools[11]!.id,
+        callId: runningTools[11]!.callId,
+        name: "find",
+        status: "failed",
+        error: "[fd error]: Search path 'missing_dir' is not a directory.",
+        detail: {
+          type: "search",
+          toolName: "glob",
+          query: "*.ts",
+          durationMs: 58,
+        },
+      });
+      // find missing pattern -> unknown.
+      expect(tools[12]!.detail.type).toBe("unknown");
+
+      // find oversized: query <= 8192, filePaths <= 200, per-path <= 2048, numFiles omitted, truncated omitted.
+      const hugeFind = tools[13]!.detail;
+      expect(hugeFind.type).toBe("search");
+      if (hugeFind.type !== "search") throw new Error("expected search");
+      expect(hugeFind.query.length).toBe(8_192);
+      expect(hugeFind.filePaths).toHaveLength(200);
+      expect(hugeFind.filePaths![0]!.length).toBe(2_048);
+      expect(hugeFind.numFiles).toBeUndefined();
+      expect(hugeFind.truncated).toBeUndefined();
+
+      // grep oversized: content <= 8192.
+      const hugeGrep = tools[14]!.detail;
+      expect(hugeGrep.type).toBe("search");
+      if (hugeGrep.type !== "search") throw new Error("expected search");
+      expect(hugeGrep.content!.length).toBe(8_192);
+    } finally {
+      reader.close();
+    }
+  });
+
+  it("does not mark Pi grep/find as truncated when matchLimitReached/resultLimitReached is 0 or empty string", () => {
+    const header = JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "limit-zero-sess",
+      timestamp: "2026-12-19T07:10:00.000Z",
+      cwd: "/repo",
+    });
+    const lines = [
+      header,
+      JSON.stringify({
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: "2026-12-19T07:10:00.100Z",
+        message: { role: "user", content: [{ type: "text", text: "Search" }] },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "a1",
+        parentId: "u1",
+        timestamp: "2026-12-19T07:10:01.000Z",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "toolCall", id: "g-zero", name: "grep", arguments: { pattern: "foo" } },
+            { type: "toolCall", id: "g-empty", name: "grep", arguments: { pattern: "bar" } },
+            { type: "toolCall", id: "f-zero", name: "find", arguments: { pattern: "*.ts" } },
+            { type: "toolCall", id: "f-empty", name: "find", arguments: { pattern: "*.md" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r1",
+        parentId: "a1",
+        timestamp: "2026-12-19T07:10:02.000Z",
+        message: { role: "toolResult", toolCallId: "g-zero", toolName: "grep", content: [{ type: "text", text: "a.ts:1: foo" }], details: { matchLimitReached: 0 }, isError: false },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r2",
+        parentId: "r1",
+        timestamp: "2026-12-19T07:10:02.100Z",
+        message: { role: "toolResult", toolCallId: "g-empty", toolName: "grep", content: [{ type: "text", text: "b.ts:1: bar" }], details: { matchLimitReached: "" }, isError: false },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r3",
+        parentId: "r2",
+        timestamp: "2026-12-19T07:10:02.200Z",
+        message: { role: "toolResult", toolCallId: "f-zero", toolName: "find", content: [{ type: "text", text: "src/a.ts" }], details: { resultLimitReached: 0 }, isError: false },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "r4",
+        parentId: "r3",
+        timestamp: "2026-12-19T07:10:02.300Z",
+        message: { role: "toolResult", toolCallId: "f-empty", toolName: "find", content: [{ type: "text", text: "README.md" }], details: { resultLimitReached: "" }, isError: false },
+      }),
+    ];
+
+    const parsed = parsePiTranscript(lines)!;
+    const branch = activePiBranch(parsed.entries)!;
+    const { items } = mapPiBranchToProviderItems(branch, "pi:limit-zero");
+    for (const item of items) {
+      expect(() => ProviderEventSchema.parse({ type: "timeline.item", sessionId: "test-session", item })).not.toThrow();
+    }
+    const tools = items.filter((i) => i.type === "tool_call");
+    expect(tools).toHaveLength(4);
+    for (const tool of tools) {
+      expect(tool.detail.type).toBe("search");
+      if (tool.detail.type === "search") {
+        expect(tool.detail.truncated).toBeUndefined();
+      }
     }
   });
 });

@@ -21,7 +21,6 @@ import type {
   DecisionRowData,
 } from "../shared/decision.js";
 import {
-  EMPTY_APPROVAL_ACTION_MAP,
   MAX_APPROVAL_DESCRIPTION_CHARS,
   PERSISTENT_OPTION_WARNING,
   SESSION_OPTION_NOTE,
@@ -29,6 +28,11 @@ import {
   collectActionableNonOnceOptions,
   type ApprovalActionPlan,
 } from "./approvals-actions.js";
+import {
+  buildQuestionDecisionRowContent,
+  buildQuestionPermissionRequest,
+  parseQuestionPermissionDecision,
+} from "./approvals-questions.js";
 
 const MAX_DESCRIPTION_CHARS = MAX_APPROVAL_DESCRIPTION_CHARS;
 /** Per-option label cap in the card's option list; the full dialog (with the command) is in the preview above it. */
@@ -398,17 +402,7 @@ export function buildPermissionRequest(
     return { request, headers: [], actionMap };
   }
   const headers = uniqueHeaders(entry.questions);
-  const request: ProviderPermissionRequest = {
-    id: entry.id, name: entry.toolName, kind: "question",
-    title: entry.questions[0]?.question ?? "Question",
-    input: { questions: entry.questions.map((item, index) => ({
-      question: item.question, header: headers[index],
-      options: item.options.map((option) => ({ label: option.label, ...(option.description ? { description: option.description } : {}) })),
-      multiSelect: item.multi, allowOther: true, allowEmpty: item.multi, dismissLabel: "Chat instead",
-    })) },
-    metadata: { mux: { kind: "question", questionIds: entry.questions.map((item) => item.id), headers } },
-  };
-  return { request, headers, actionMap: EMPTY_APPROVAL_ACTION_MAP };
+  return buildQuestionPermissionRequest(entry, headers, options);
 }
 
 export function buildDecisionRow(
@@ -427,20 +421,16 @@ export function buildDecisionRow(
   } = {},
 ): DecisionRowData {
   const native = card.native;
-  const answers = extra.answer && native.kind === "question"
-    ? extra.answer.flatMap((answer) => {
-      const index = native.questions.findIndex((item) => item.id === answer.id);
-      if (index < 0) return [];
-      return [{ header: card.headers[index], selected: [...answer.selectedOptions], ...(answer.customInput ? { custom: answer.customInput } : {}) }];
-    })
-    : undefined;
+  const questionContent = native.kind === "question"
+    ? buildQuestionDecisionRowContent(native, card.headers, card.request.title, extra.answer)
+    : null;
   const optionLabel = extra.optionLabel?.trim();
-  const transport = extra.transport ?? (native.kind === "tool" ? native.transport : undefined);
+  const transport = extra.transport ?? native.transport;
   return {
     kind: native.kind, outcome, source,
-    title: card.request.title ?? native.toolName,
+    title: questionContent ? questionContent.title : (card.request.title ?? native.toolName),
     agentLabel,
-    ...(answers?.length ? { answers } : {}),
+    ...(questionContent?.answers?.length ? { answers: questionContent.answers } : {}),
     ...(optionLabel ? { optionLabel } : {}),
     ...(extra.optionScope !== undefined ? { optionScope: extra.optionScope } : {}),
     ...(transport !== undefined ? { transport } : {}),
@@ -500,21 +490,5 @@ export function parsePermissionDecision(card: DecisionCardView, response: Provid
     }
     return { type: "allow", actionId: selectedActionId, option: boundOption };
   }
-  if (response.behavior === "deny") return { type: "chat" };
-  const raw = response.updatedInput?.answers;
-  const given = isPlainObject(raw) ? raw : {};
-  const answers: QuestionAnswer[] = [];
-  for (let i = 0; i < native.questions.length; i++) {
-    const item = native.questions[i];
-    const value = given[card.headers[i]];
-    if (typeof value !== "string") {
-      if (!item.multi) return { invalid: `No answer was given for "${card.headers[i]}".` };
-      answers.push({ id: item.id, selectedOptions: [] });
-      continue;
-    }
-    const parsed = parseAnswer(value, item.options.map((option) => option.label), item.multi);
-    if (!item.multi && !parsed.selected.length && !parsed.custom) return { invalid: `No answer was given for "${card.headers[i]}".` };
-    answers.push({ id: item.id, selectedOptions: parsed.selected, ...(parsed.custom ? { customInput: parsed.custom } : {}) });
-  }
-  return { type: "answer", answers };
+  return parseQuestionPermissionDecision(native, card.headers, response, parseAnswer);
 }

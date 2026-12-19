@@ -10,7 +10,7 @@ import type { MuxHarnessSession } from "../../session.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
 import { parseDialog, type ParsedDialog } from "../tui-approval-dialog.js";
 import { readVisibleScreen } from "../tui-approval-resolve.js";
-import { createTuiApprovalSupport } from "../tui-approvals.js";
+import { createClaudeTuiDecisionSupport } from "./ask-user-question-support.js";
 import type {
   ApprovalContext,
   ApprovalSnapshot,
@@ -130,9 +130,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
   const readProcStartTimeMs = deps.readProcessStartTimeMs ?? ((pid: number) => readLocalProcessStartTimeMs(pid));
   const tuiSupport =
     deps.tuiSupport ??
-    createTuiApprovalSupport({
-      label: "Claude Code",
-      harness: "claude",
+    createClaudeTuiDecisionSupport({
       hookDetailSource: claudeHookApprovalDetailSource,
       sleep,
       ...(deps.navSettleDelaysMs ? { navSettleDelaysMs: deps.navSettleDelaysMs } : {}),

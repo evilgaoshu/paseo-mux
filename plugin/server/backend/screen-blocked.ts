@@ -1,5 +1,8 @@
+import { HORIZONTAL_RULE_RE } from "./approval-anchor.js";
+
 const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
+const TALL_MENU_NAV_FOOTER_RE = /↑\/↓\s+to\s+navigate\b.*\besc\s+to\s+cancel\b/i;
 const BYPASS_CONFIRM_HEADER_RE = /\brunning in bypass permissions mode\b/i;
 const BYPASS_CONFIRM_OPTION_OR_FOOTER_RE = /\b(?:no,\s*exit|yes,\s*i accept|enter to confirm)\b/i;
 
@@ -92,6 +95,21 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
 
   if (looksLikeSelectionMenu(bottom12Lines)) {
     return "selection_menu";
+  }
+
+  // Tall numbered menus (e.g. multi-line option descriptions) can push `❯ 1.` above `bottom12Lines`,
+  // which would otherwise fall through to `esc to cancel` (`working`). Restrict to lines below the
+  // last horizontal rule when one is present so scrollback above a slash panel never false-positives.
+  if (TALL_MENU_NAV_FOOTER_RE.test(bottom2)) {
+    const viewportLines = bottomNonEmptyLines(plainScreen, 36);
+    let lastRuleIdx = -1;
+    for (let i = viewportLines.length - 1; i >= 0; i--) {
+      if (HORIZONTAL_RULE_RE.test(viewportLines[i]!)) { lastRuleIdx = i; break; }
+    }
+    const menuLines = lastRuleIdx >= 0 ? viewportLines.slice(lastRuleIdx + 1) : viewportLines;
+    if (looksLikeSelectionMenu(menuLines)) {
+      return "selection_menu";
+    }
   }
 
   return null;
