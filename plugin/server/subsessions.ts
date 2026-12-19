@@ -3,12 +3,174 @@ import { remoteHostOf } from "../shared/remote.js";
 import type { DiscoveredSubagent, SubagentTerminalStatus, SubagentTurnState } from "./harness/subagent-types.js";
 import type { TranscriptLocator, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
-import { seedTimeline } from "./timeline.js";
+import { seedTimeline, type TimelineRow } from "./timeline.js";
 
 export const DEFAULT_MAX_SUBAGENTS = 32;
 export const DEFAULT_MAX_SUBAGENT_ITEMS = 200;
 export const DEFAULT_MAX_SUBAGENT_BYTES = 2 * 1024 * 1024;
 export const MAX_SUBAGENT_DEPTH = 8;
+
+const TRUNCATED_TEXT_SUFFIX = "… [truncated]";
+
+function serializedItemBytes(item: ProviderTimelineItem): number {
+  return Buffer.byteLength(JSON.stringify(item), "utf8");
+}
+
+function safePrefixEnd(text: string, end: number): number {
+  if (end <= 0 || end >= text.length) return Math.max(0, Math.min(end, text.length));
+  const code = text.charCodeAt(end - 1);
+  return code >= 0xd800 && code <= 0xdbff ? end - 1 : end;
+}
+
+/** Fit one timeline row within `budgetBytes` (UTF-8-safe text truncation, or condensed info notice for non-text/tiny budgets). */
+function fitRowToBudget(
+  row: TimelineRow,
+  budgetBytes: number,
+  fallbackNoticeId: string,
+): { row: TimelineRow; bytes: number; truncated: boolean } {
+  const initialBytes = serializedItemBytes(row.item);
+  if (initialBytes <= budgetBytes) return { row, bytes: initialBytes, truncated: false };
+
+  if (
+    row.item.type === "assistant_message" ||
+    row.item.type === "user_message" ||
+    row.item.type === "reasoning"
+  ) {
+    const fullText = row.item.text;
+    for (const suffix of [TRUNCATED_TEXT_SUFFIX, "…"]) {
+      const minCandidate = { ...row.item, text: suffix };
+      if (serializedItemBytes(minCandidate) > budgetBytes) continue;
+      let lo = 0;
+      let hi = fullText.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        const end = safePrefixEnd(fullText, mid);
+        const candidate = { ...row.item, text: `${fullText.slice(0, end)}${suffix}` };
+        if (serializedItemBytes(candidate) <= budgetBytes) lo = mid;
+        else hi = mid - 1;
+      }
+      const finalEnd = safePrefixEnd(fullText, lo);
+      const fittedItem = { ...row.item, text: `${fullText.slice(0, finalEnd)}${suffix}` };
+      return {
+        row: { item: fittedItem, timestamp: row.timestamp },
+        bytes: serializedItemBytes(fittedItem),
+        truncated: true,
+      };
+    }
+  }
+
+  const sizeKiB = Math.max(1, Math.round(initialBytes / 1024));
+  const label = row.item.type === "tool_call" ? `tool call (${row.item.name.slice(0, 64)})` : "timeline entry";
+  const detailed: ProviderTimelineItem = {
+    type: "notification",
+    id: `${row.item.id}:oversized`,
+    level: "info",
+    message: `Oversized ${label} (${sizeKiB} KiB) omitted to stay within size limit.`,
+  };
+  const detailedBytes = serializedItemBytes(detailed);
+  if (detailedBytes <= budgetBytes) {
+    return { row: { item: detailed, timestamp: row.timestamp }, bytes: detailedBytes, truncated: true };
+  }
+  const compact: ProviderTimelineItem = {
+    type: "notification",
+    id: fallbackNoticeId,
+    level: "info",
+    message: "Oversized entry omitted (size limit).",
+  };
+  return { row: { item: compact, timestamp: row.timestamp }, bytes: serializedItemBytes(compact), truncated: true };
+}
+
+/**
+ * Bound a child timeline to `maxItems` and `maxBytes` while preserving the initial task instruction,
+ * the most recent items, and ALWAYS the final conclusion, inserting any omission notice at the exact omission site.
+ */
+export function selectBoundedChildRows(
+  rows: readonly TimelineRow[],
+  sessionId: string,
+  maxItems: number,
+  maxBytes: number,
+): TimelineRow[] {
+  const total = rows.length;
+  if (total === 0) return [];
+  const sizes = rows.map((row) => serializedItemBytes(row.item));
+  let totalBytes = 0;
+  for (const s of sizes) totalBytes += s;
+  if (total <= maxItems && totalBytes <= maxBytes) return [...rows];
+
+  if (total === 1 || maxItems === 1) {
+    const fittedLast = fitRowToBudget(rows[total - 1]!, maxBytes, `${sessionId}:oversized:last`);
+    const omitted = total - 1;
+    const reason = omitted > 0 && maxItems === 1 ? "capped at 1 item" : "size limit reached";
+    const message =
+      omitted > 0
+        ? `Omitted ${omitted} earlier ${omitted === 1 ? "entry" : "entries"} (${reason}); showing the most recent entry.`
+        : `Sub-agent timeline ${reason}; entry was truncated to fit.`;
+    return [
+      { item: { type: "notification", id: `${sessionId}:truncated`, level: "info", message } },
+      fittedLast.row,
+    ];
+  }
+
+  // Keep the initial task instruction when budget allows leaving >= 75% of maxBytes for the recent tail & conclusion.
+  let headRow: TimelineRow | null = null;
+  let usedBytes = 0;
+  const lastSize = sizes[total - 1]!;
+  const headSize = sizes[0]!;
+  if (headSize + lastSize <= maxBytes) {
+    headRow = rows[0]!;
+    usedBytes = headSize;
+  } else {
+    const headBudget = Math.floor(maxBytes / 4);
+    if (maxBytes >= 512 && headBudget >= 128) {
+      const fittedHead = fitRowToBudget(rows[0]!, headBudget, `${sessionId}:oversized:head`);
+      if (fittedHead.bytes <= headBudget) {
+        headRow = fittedHead.row;
+        usedBytes = fittedHead.bytes;
+      }
+    }
+  }
+
+  const tailStartMin = headRow ? 1 : 0;
+  const tailMaxItems = Math.max(1, maxItems - (headRow ? 1 : 0));
+  const tailReversed: TimelineRow[] = [];
+  let anyRowCondensed = headRow !== null && headRow !== rows[0];
+
+  // Always preserve the final conclusion (fitting into remaining bytes if alone it exceeds the budget).
+  const remainingForLast = Math.max(128, maxBytes - usedBytes);
+  const fittedLast = fitRowToBudget(rows[total - 1]!, remainingForLast, `${sessionId}:oversized:last`);
+  if (fittedLast.truncated) anyRowCondensed = true;
+  tailReversed.push(fittedLast.row);
+  usedBytes += fittedLast.bytes;
+
+  for (let i = total - 2; i >= tailStartMin && tailReversed.length < tailMaxItems; i--) {
+    const size = sizes[i]!;
+    if (usedBytes + size > maxBytes) break;
+    tailReversed.push(rows[i]!);
+    usedBytes += size;
+  }
+
+  const tail = tailReversed.reverse();
+  const keptCount = (headRow ? 1 : 0) + tail.length;
+  const omittedCount = total - keptCount;
+  const hitItemCap = omittedCount > 0 && keptCount >= maxItems;
+  const reason = hitItemCap ? `capped at ${maxItems} items` : "size limit reached";
+
+  let noticeMessage: string;
+  if (omittedCount > 0) {
+    const scope = headRow
+      ? `showing the initial prompt and most recent ${tail.length} ${tail.length === 1 ? "entry" : "entries"}`
+      : `showing the most recent ${tail.length} ${tail.length === 1 ? "entry" : "entries"}`;
+    noticeMessage = `Omitted ${omittedCount} earlier ${omittedCount === 1 ? "entry" : "entries"} (${reason}); ${scope}.`;
+  } else {
+    noticeMessage = `Sub-agent timeline ${reason}; oversized content was truncated to fit.`;
+  }
+
+  const noticeRow: TimelineRow = {
+    item: { type: "notification", id: `${sessionId}:truncated`, level: "info", message: noticeMessage },
+  };
+  if (omittedCount === 0 && !anyRowCondensed) return headRow ? [headRow, ...tail] : tail;
+  return headRow ? [headRow, noticeRow, ...tail] : [noticeRow, ...tail];
+}
 
 interface PreparedSubsession {
   readonly sessionId: string;
@@ -98,50 +260,64 @@ export class SubsessionManager {
     const { cwd } = this.session.state.binding;
     const host = this.session.deps.host;
     const nodes: PreparedSubsession[] = [];
+    const allocatedIds: string[] = [];
     const visited = new Set<string>([parentLocator.nativeSessionKey]);
+    let totalSelected = 0;
     let capped = false;
 
     const visit = async (
       locator: TranscriptLocator, snapshot: TranscriptSnapshot, parentCanonicalId: string | null,
       parentAgentId: string | null, parentSessionId: string, depth: number,
       parentLinksOut: Map<string, string>, parentNode: PreparedSubsession | null,
-    ): Promise<void> => {
-      if (this.closed || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return;
+    ): Promise<PreparedSubsession[]> => {
+      if (this.closed || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return [];
       const discovered = await support.discover({
         parentLocator: locator, parentSnapshot: snapshot, parentCanonicalId, parentAgentId, cwd, host, signal: this.session.signal,
       }).catch(() => [] as readonly DiscoveredSubagent[]);
-      if (this.closed || this.session.isAborted) return;
+      if (this.closed || this.session.isAborted) return [];
 
       const spawnByToolId = new Map(snapshot.subagentSpawns.map((s) => [s.toolCallId, s]));
-      for (const child of discovered) {
-        if (this.closed || this.session.isAborted) return;
+      const subtreesNewestFirst: PreparedSubsession[][] = [];
+      for (let i = discovered.length - 1; i >= 0; i--) {
+        const child = discovered[i]!;
+        if (this.closed || this.session.isAborted) return [];
         if (visited.has(child.canonicalId)) continue;
-        if (nodes.length >= maxSubagents) { capped = true; break; }
+        if (totalSelected >= maxSubagents) { capped = true; break; }
         visited.add(child.canonicalId);
+        totalSelected++;
         const sessionId = this.allocateId(child.canonicalId);
+        allocatedIds.push(sessionId);
         let childSnapshot: TranscriptSnapshot | null = null;
         let readFailed = false;
         const reader = support.openSubagentTranscript(child.locator);
         try { childSnapshot = await reader.snapshot(this.session.signal); } catch { readFailed = true; } finally { reader.close(); }
-        if (this.closed || this.session.isAborted) { this.session.deps.subsessionRegistry?.release(sessionId); return; }
+        if (this.closed || this.session.isAborted) return [];
 
         const turnState = childSnapshot ? support.childTurnState({ discovered: child, childSnapshot, parentSpawn: spawnByToolId.get(child.toolCallId) }) : null;
         const node: PreparedSubsession = {
           sessionId, parentSessionId, discovered: child, depth, snapshot: childSnapshot, readFailed, turnState,
           hasDiscoveredChildren: false, childIdsByToolItemId: new Map(),
         };
-        nodes.push(node);
         if (parentNode) parentNode.hasDiscoveredChildren = true;
         if (child.parentTimelineItemId) parentLinksOut.set(child.parentTimelineItemId, sessionId);
+        let descendants: PreparedSubsession[] = [];
         if (support.supportsNesting && childSnapshot && !childSnapshot.unreadable && childSnapshot.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
-          await visit(child.locator, childSnapshot, child.canonicalId, child.childAgentId ?? null, sessionId, depth + 1, node.childIdsByToolItemId, node);
+          descendants = await visit(child.locator, childSnapshot, child.canonicalId, child.childAgentId ?? null, sessionId, depth + 1, node.childIdsByToolItemId, node);
         }
+        if (this.closed || this.session.isAborted) return [];
+        subtreesNewestFirst.push([node, ...descendants]);
       }
+      // Emit retained subtrees in chronological order while preserving parent-before-child inside each subtree.
+      const ordered: PreparedSubsession[] = [];
+      for (let i = subtreesNewestFirst.length - 1; i >= 0; i--) {
+        ordered.push(...subtreesNewestFirst[i]!);
+      }
+      return ordered;
     };
 
-    await visit(parentLocator, parentSnapshot, null, null, this.session.sessionId, 1, this.rootLinks, null);
+    nodes.push(...(await visit(parentLocator, parentSnapshot, null, null, this.session.sessionId, 1, this.rootLinks, null)));
     if (this.closed || this.session.isAborted) {
-      for (const node of nodes) this.session.deps.subsessionRegistry?.release(node.sessionId);
+      for (const id of allocatedIds) this.session.deps.subsessionRegistry?.release(id);
       this.rootLinks.clear();
       return this.rootLinks;
     }
@@ -208,7 +384,7 @@ export class SubsessionManager {
       this.session.emit({
         type: "session.notice", sessionId: this.session.sessionId,
         notice: { id: "subagent-count-capped", severity: "info", title: "Sub-agent limit reached",
-          description: `Showing the first ${batch.maxSubagents} sub-agents for this conversation; additional sub-agents are omitted.` },
+          description: `Showing the most recent ${batch.maxSubagents} sub-agents for this conversation; earlier sub-agents are omitted.` },
       });
     }
   }
@@ -222,22 +398,8 @@ export class SubsessionManager {
       return;
     }
     const seeded = seedTimeline(annotateSubagentToolItems(node.snapshot, node.childIdsByToolItemId));
-    let count = 0;
-    let bytes = 0;
-    let truncated = false;
-    for (const row of seeded.rows) {
-      const size = Buffer.byteLength(JSON.stringify(row.item), "utf8");
-      if (count >= maxItems || bytes + size > maxBytes) { truncated = true; break; }
-      count++;
-      bytes += size;
+    for (const row of selectBoundedChildRows(seeded.rows, node.sessionId, maxItems, maxBytes)) {
       this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
-    }
-    if (truncated) {
-      const reason = count >= maxItems ? `capped at ${maxItems} items` : "size limit reached";
-      this.session.emit({
-        type: "timeline.item", sessionId: node.sessionId,
-        item: { type: "notification", id: `${node.sessionId}:truncated`, level: "info", message: `Sub-agent timeline ${reason}; later entries are omitted.` },
-      });
     }
   }
 
