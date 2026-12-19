@@ -522,6 +522,10 @@ export interface PromptDeliveryContext {
   expectedAttachmentPaths?: readonly string[];
   /** Tests: override settle delay between pasting prompt text and verifying the terminal screen before Enter. */
   promptSettleMs?: number;
+  /** Whether submitting Enter should mark a prompt turn submitted on the backend (default `true`; `false` for non-turn local commands). */
+  markPromptSubmitted?: boolean;
+  /** When `true`, refuse with zero bytes written unless the input box is recognised and guarded split-verify runs. */
+  requireRecognisedInputBox?: boolean;
   /** Backend capabilities for the target pane (`PaneBackendClient.capabilities`). Absent on minimal test harnesses. */
   capabilities?: (paneId?: string) => BackendCapabilities;
   signal: AbortSignal;

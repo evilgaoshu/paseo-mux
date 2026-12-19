@@ -47,7 +47,7 @@
 ### 2. 主流 CLI Agent 全覆盖
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / 其他`**
 
-为 Claude Code、Codex、Antigravity 与 Pi 提供原生适配器，支持完整 JSONL 时间线、工具调用、代码 diff、上下文/配额遥测、标注授权范围的终端审批卡与 Pi 实时模型/思考控制；同时通过 **Generic (Mux · Experimental)** 发现其他白名单 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）。
+为 Claude Code、Codex、Antigravity 与 Pi 提供原生适配器，支持完整 JSONL 时间线、工具调用、代码 diff、上下文/配额遥测、标注授权范围的终端审批卡、Codex 本地会话级实时切换模型以及 Pi 实时模型/思考控制；同时通过 **Generic (Mux · Experimental)** 发现其他白名单 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）。
 
 </td>
 <td width="33%" valign="top">
@@ -97,7 +97,7 @@
 
 | 场景 | 在 Paseo 中可直接完成的操作 |
 |---|---|
-| **完整 Agent Chat** | 一键附着到正在运行的终端 Agent 并载入历史对话，或通过 **+ New** 启动新会话。支持读取原生时间线与工具调用、发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、标注授权范围的终端审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、上下文/配额遥测，以及 Pi 模型与思考级别实时切换。 |
+| **完整 Agent Chat** | 一键附着到正在运行的终端 Agent 并载入历史对话，或通过 **+ New** 启动新会话。支持读取原生时间线与工具调用、发送文本/图片/文件、运行中 **Steer** 干预、**Stop**（`Esc` 或 Pi Companion 中止）、标注授权范围的终端审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、上下文/配额遥测、本地 Codex 实时切换模型，以及 Pi 模型与思考级别实时切换。 |
 | **实时 Terminal** | 随时点击行尾或输入框旁的 **Terminal** 切回 Agent 所在的 `tmux` / `herdr-core` 真实终端，或在 **Terminals** 标签下直接打开普通 Shell、编辑器和构建面板。关闭 Paseo 终端标签只会断开 attach 客户端，后台面板与 Agent 继续运行；Mux 绝不会向普通 Shell 注入按键。 |
 | **多主机与多后端聚合** | 同屏汇总 `herdr-core`、`Rex`（**Experimental**）、`tmux` 面板，支持按 **Project**（桌面端默认，本机与已匹配主机优先）、**Status**（移动端/紧凑视图默认）、**Host**、**Agent**、**Backend** 或 **Activity** 分组与排序；顶部单行按 **Status**（`Needs you`、`Finished`、`Working`、`Idle`、`Terminals`）快速筛选，并可通过 **Filter** 弹窗按 **Host**（`local` 与远程 `herdr-core` / `Rex` 主机，支持跨主机附着 Chat）及 **Backend** 精细过滤。 |
 | **桌面与手机状态同步** | 卡在确认弹窗的 Agent 会在顶部 **Needs you** 横幅高亮提示，并在侧边栏与工作区行显示状态角标及可选原生通知；你在后台未查看时完成的回复会打上绿色 **Finished** 未读圆点，由 Daemon 持久化并在桌面端与手机端实时同步。 |
@@ -109,7 +109,7 @@
 | Provider | 时间线来源 | Chat 输入与停止 | 附加能力 |
 |---|---|---|---|
 | **Claude Code (Mux)** | 本地 JSONL 会话记录 | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止（同步 Hook 审批等待期间改为 Hook 中断） | 上下文与配额遥测、`/` 命令、标注授权范围的审批卡片（`Allow once` / `Trust folder` / `Deny`），`>= 2.1.332` 安装可选 Hook 后支持同步 Hook 审批 |
-| **Codex (Mux)** | 本地 rollout JSONL | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 上下文与配额遥测、`/` 命令、标注授权范围的审批卡片（`Allow once` / `Trust folder` / `Deny`） |
+| **Codex (Mux)** | 本地 rollout JSONL | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 本地会话级实时切换模型、上下文与配额遥测、`/` 命令、标注授权范围的审批卡片（`Allow once` / `Trust folder` / `Deny`） |
 | **Antigravity (Mux)** | 本地 `agy` 会话记录 | 通过面板输入文本、图片、文件及运行中 Steer；`Esc` 停止 | 手动刷新配额、`/` 命令、标注授权范围的审批卡片（`Allow once` / `Trust folder` / `Deny`） |
 | **Pi (Mux)** | Pi 会话文件 | Pi Input Companion UDS（或后端回退 + `Esc` 停止） | 安装 Companion 后支持实时模型/思考深度控制与原生中止 |
 | **Generic (Mux · Experimental)** | 终端可见屏幕采样 | 面板输入；`Esc` 停止 | 仅附着发现白名单通用 CLI（`omp`、`opencode`、`gemini`、`aider`） |
@@ -137,7 +137,7 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 | **对话时间线** | 由 Agent API 流式输出 | 读取 Agent 自身本地会话记录，包含工具调用 |
 | **输入与停止** | 通过 Agent API | 经安全校验投递至面板；Stop 发送 `Esc`（Pi 安装 Companion 后经其收发与中止） |
 | **权限审批** | Paseo 内置权限提示 | 将终端原生确认弹窗转为标注授权范围的卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`） |
-| **模型 / 模式 / 思考** | 在 Paseo Profile 中配置 | 在终端内设置（Pi 支持在 Paseo 内实时调整模型与思考级别） |
+| **模型 / 模式 / 思考** | 在 Paseo Profile 中配置 | 在终端内设置（本地 Codex 支持在 Paseo 内实时切换模型；Pi 安装 Companion 后支持实时调整模型与思考级别） |
 | **全局总览** | Paseo Workspaces | **Mux** 总览页：跨后端、跨主机聚合全部面板，含分组排序、状态筛选、搜索与快捷键 |
 
 </details>
@@ -164,7 +164,7 @@ Paseo 本身可以作为子进程托管运行 Claude Code、Codex、Antigravity�
 | **`Rex`**（**Experimental**） | 仅支持 Chat，Paseo 内不提供 **Terminal** / **Open in terminal** 附着；仅连接模式（绝不自动启动）。虽通过 ANSI 颜色拦截残留草稿并在回车前校验粘贴文本的屏幕哈希，但发送过程中在终端打字仍可能交错。 | Rex 块由 GUI 托管，不提供交互式 CLI attach 命令；Mux 始终使用 `--autostart=false` 探测且无法在发送期间锁定并发键盘输入。 | 直接操作终端请使用 Rex 应用，并确保 Rex 服务已运行。见[缺少 Terminal / Open in terminal](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing)与[无法连接终端后端](docs/TROUBLESHOOTING.md#no-terminal-backend-is-reachable)。 |
 | **`tmux`** | 未安装可选会话 Hook 时，同目录多 Agent 只能按进程与目录匹配；未加 `--no-daemon` 的守护模式 Codex 在 `tmux` 中无法上报会话 ID。 | 缺少会话 Hook 时同目录多实例存在歧义；`tmux` 不会设置 `OSC7577_TOKEN` 或捕获守护模式 Codex 的 OSC 7577 序列。 | 可在 **Mux → Hooks** 或 **Settings → Plugins → Mux → Session hooks**（**Install hooks**）安装以启用精确绑定；通过 **+ New** 或 `codex --no-daemon` 启动 Codex。见[会话 Hook 缺失或过期](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated)与[Codex 回复未显示](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)。 |
 | **`Claude Code`** | 载入历史记录需先识别会话（未装 Hook 时同目录多 Agent 可能有歧义）；模型、模式与思考级别需在终端内设置。 | Mux 读取本地 JSONL 记录而不接管其 TUI 选项控制；同目录多个实例共享同一工作目录。 | 可通过 **Mux → Hooks** 或 **Settings → Plugins → Mux → Session hooks**（**Install hooks**）安装可选会话 Hook，解决同目录多 Agent 绑定并注册按版本门控的 Claude Code 生命周期 Hook。在 Claude Code `>= 2.1.332` 上，安装 Hook 后同步 `PermissionRequest` 审批（`Bash`、`Edit`、`Write`、`NotebookEdit`）**默认开启**，仅在有人正在查看绑定聊天时等待（子 Agent 上限 10 秒），可在 **Settings → Plugins → Mux → Approvals → Hook approval wait (seconds)** 调整或设为 `0` 关闭；实验性的 **Hook-first status detection (Experimental)**（`preferHookStatus`，默认关闭）位于 **Settings → Plugins → Mux → Experimental**。在终端或用 `/` 命令切换模型/模式。见[可选会话 Hook](docs/USAGE.md#session-hooks-optional)。 |
-| **`Codex`** | 部分外部启动的会话在识别到会话 ID 前缺少历史记录且隐藏回复（典型场景：在 `tmux` 或 `Rex` 中未加 `--no-daemon` 的守护模式、带 `--yolo` / `-a never` 等跳过审批标志，或远程 `herdr-core`）。模型与模式需在终端内设置。 | 开启 `daemon_auto_start` 后，共享后台守护进程持有 rollout JSONL 与文件锁而非前台 TUI 进程；Mux 绝不按目录或时间戳猜测会话文件。 | 通过 **+ New** 启动（自动附带 `--no-daemon`）、手动使用 `codex --no-daemon` / `codex resume <id>`，或在本地 `herdr-core` 中运行标准 `codex`。见[Codex 回复未显示](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)。 |
+| **`Codex`** | 部分外部启动的会话在识别到会话 ID 前缺少历史记录且隐藏回复（典型场景：在 `tmux` 或 `Rex` 中未加 `--no-daemon` 的守护模式、带 `--yolo` / `-a never` 等跳过审批标志，或远程 `herdr-core`）。思考强度与权限模式需在终端内设置（本地面板空闲时支持在 Paseo 内会话级实时切换模型，不修改 `config.toml`）。 | 开启 `daemon_auto_start` 后，共享后台守护进程持有 rollout JSONL 与文件锁而非前台 TUI 进程；Mux 绝不按目录或时间戳猜测会话文件。 | 通过 **+ New** 启动（自动附带 `--no-daemon`）、手动使用 `codex --no-daemon` / `codex resume <id>`，或在本地 `herdr-core` 中运行标准 `codex`。见[Codex 回复未显示](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat)。 |
 | **`Antigravity (agy)`** | 不会在后台自动轮询配额；模型与模式需在终端内设置；可选会话 Hook 需要 `agy >= 1.5.22`。 | `paseo-mux` 自身不发起后台厂商 API 请求（仅在用户显式触发时调用 CLI 刷新 `agy` 配额），且更旧版本的 `agy` 在安装 Hook 后可能冻结子 Agent。 | 通过 `/refresh-quota`、命令中心或 `Mod+Shift+U` 手动刷新配额；在 `agy >= 1.5.22` 上安装可选 Hook（`~/.gemini/config/hooks.json` 使用平铺 `SessionStart`/`PreInvocation` 处理器数组及快速退出预过滤）。见[Providers](docs/USAGE.md#providers)、[可选会话 Hook](docs/USAGE.md#session-hooks-optional)与[快捷键](docs/USAGE.md#keyboard-shortcuts)。 |
 | **`Pi`** | 未安装可选 Pi Input Companion（或远程面板）时，Pi 运行在降级后端回退模式：不自动发现会话文件（除非带 `--session` 或安装了会话 Hook），仅提供尽力而为的可见屏幕草稿检测与 `Esc` 停止，且无精确草稿/弹窗防护、原生中止或实时模型/思考控制。审批弹窗保留在终端内处理。 | 自动会话发现、精确草稿/弹窗守卫、原生中止与实时模型/思考切换依赖本地 Pi Companion Unix Socket，插件绝不会静默安装。 | 在 **Mux** 中点击 **Install companion**（或在 **Settings → Plugins → Mux → Pi input companion** 中点击 **Install**），随后在 Pi 内执行 `/reload` 或重启。见[Agent 只读或降级](docs/TROUBLESHOOTING.md#agent-is-read-only)与[Pi Input Companion](docs/TROUBLESHOOTING.md#pi-input-companion)。 |
 | **`Generic (Mux · Experimental)`** | 仅做可见屏幕采样（无原生时间线与历史记录）；仅附着发现白名单 CLI（`omp`、`opencode`、`gemini`、`aider`）；不支持 `+ New` 启动、重启、图片/文件、运行中 Steer 或审批卡片。 | 通用 CLI 无专用日志解析器与 TUI 协议适配器，Mux 仅在打开时及每回合结束时至多采样一次屏幕。 | 需要持续输出、审批或交互控制时请打开该面板的 **Terminal**。见[Generic (Experimental) 屏幕采样](docs/USAGE.md#generic-experimental-screen-samples)。 |

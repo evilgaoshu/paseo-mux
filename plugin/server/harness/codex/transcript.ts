@@ -237,7 +237,10 @@ function readModelAndEffort(records: readonly JsonlRecord[]): {
       const collabSettings = record(collab?.settings);
       const cm = cleanModel(collab?.model) ?? cleanModel(collabSettings?.model);
       if (!m && cm) model = cm;
-      const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
+      const effort =
+        nonEmptyString(payload.effort) ??
+        nonEmptyString(payload.reasoning_effort) ??
+        nonEmptyString(collabSettings?.reasoning_effort);
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
       const observedMode = resolveCodexPermissionFromRecord(payload);
       if (observedMode !== undefined) mode = observedMode;
@@ -246,7 +249,7 @@ function readModelAndEffort(records: readonly JsonlRecord[]): {
       if (!settings) continue;
       const m = cleanModel(settings.model);
       if (m) model = m;
-      const effort = nonEmptyString(settings.reasoning_effort);
+      const effort = nonEmptyString(settings.reasoning_effort) ?? nonEmptyString(settings.effort);
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
       const observedMode = resolveCodexPermissionFromRecord(settings);
       if (observedMode !== undefined) mode = observedMode;
@@ -475,7 +478,10 @@ export function foldCodexIncrementalState(
         const collabSettings = record(collab?.settings);
         const cm = cleanModel(collab?.model) ?? cleanModel(collabSettings?.model);
         if (!m && cm) state.model = cm;
-        const effort = nonEmptyString(payload.reasoning_effort) ?? nonEmptyString(collabSettings?.reasoning_effort);
+        const effort =
+          nonEmptyString(payload.effort) ??
+          nonEmptyString(payload.reasoning_effort) ??
+          nonEmptyString(collabSettings?.reasoning_effort);
         if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
         const observedMode = resolveCodexPermissionFromRecord(payload);
         if (observedMode !== undefined) state.mode = observedMode;
@@ -484,7 +490,7 @@ export function foldCodexIncrementalState(
         if (settings) {
           const m = cleanModel(settings.model);
           if (m) state.model = m;
-          const effort = nonEmptyString(settings.reasoning_effort);
+          const effort = nonEmptyString(settings.reasoning_effort) ?? nonEmptyString(settings.effort);
           if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
           const observedMode = resolveCodexPermissionFromRecord(settings);
           if (observedMode !== undefined) state.mode = observedMode;

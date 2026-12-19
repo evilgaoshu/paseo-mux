@@ -481,10 +481,14 @@ export function createTuiPromptSupport(
           };
         }
         const preParseOptions =
-          caps?.ansiScreenRead === false && slashInput ? { allowUnstyledSingleLineDraft: true } : undefined;
+          (caps?.ansiScreenRead === false || ctx.requireRecognisedInputBox === true) && slashInput
+            ? { allowUnstyledSingleLineDraft: true }
+            : undefined;
         const preParsed: ParsedInputBox =
           preScreen !== null ? parseInputBox(options.harness, preScreen, preParseOptions) : { kind: "unknown" };
-        if (caps?.requireRecognisedInputBox === true && preParsed.kind === "unknown" && !preParsed.boxRecognised) {
+        const requireRecognisedBox =
+          caps?.requireRecognisedInputBox === true || ctx.requireRecognisedInputBox === true;
+        if (requireRecognisedBox && preParsed.kind === "unknown" && !preParsed.boxRecognised) {
           log.warn("pre_send_guard_rejected", {
             paneId: target.paneId,
             adapter: options.harness,
@@ -540,6 +544,13 @@ export function createTuiPromptSupport(
         shouldRunSplitVerify =
           usesSplitVerify &&
           (preParsed.kind === "empty" || (preParsed.kind === "unknown" && preParsed.boxRecognised === true));
+        if (ctx.requireRecognisedInputBox === true && !shouldRunSplitVerify) {
+          return {
+            type: "rejected",
+            message: UNRECOGNISED_SCREEN_MESSAGE,
+            reason: "terminal_screen_unrecognised",
+          };
+        }
       }
 
       // (c) Pre-write occupant check on ANSI split-verify backends (both split path and `agent.prompt` fallback
@@ -671,7 +682,7 @@ export function createTuiPromptSupport(
               expected_screen_hash: expectedScreenHash,
               ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
               screen: { source: "visible", strip_ansi: true },
-              mark_prompt_submitted: true,
+              ...(ctx.markPromptSubmitted !== false ? { mark_prompt_submitted: true } : {}),
             },
             { signal: ctx.signal },
           );

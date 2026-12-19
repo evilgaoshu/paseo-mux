@@ -47,8 +47,9 @@ const CLAUDE_EXPLICIT_FOOTER_RE =
 const CLAUDE_STATUS_BAR_RE =
   /^(?:\S.*(?:·|\b\d+%|\$\d+\.\d+).*|(?:~\/|\/(?:Users|home|var|tmp|opt|etc)\/)\S*(?:\s+\([^)]+\))?(?:\s+.*)?)$/i;
 
-const CODEX_PROMPT_LINE_RE = /^\s*([›!])(.*)$/;
-const CODEX_UNBORDERED_PROMPT_RE = /^(?:\s*(›)|\s?(!))(.*)$/;
+const CODEX_PROMPT_LINE_RE = /^\s*([›»!])(.*)$/;
+const CODEX_UNBORDERED_PROMPT_RE = /^(?:\s*([›»])|\s?(!))(.*)$/;
+const isCodexPromptGlyph = (glyph: string): boolean => glyph === "›" || glyph === "»";
 const CODEX_PLACEHOLDER_RE =
   /^(?:improve documentation in @filename|explain this codebase|find and fix a bug in @filename|write tests for @filename|summarize recent commits|ask codex to do anything|implement \{feature\})\.?$/i;
 const CODEX_BASH_PLACEHOLDER_RE = /^run a local shell command\.?$/i;
@@ -77,12 +78,13 @@ function isCodexPlaceholderWithOptionalBraille(
   return subsequentLines.every((line) => stripBraille(line).trim() === "");
 }
 const CODEX_EXPLICIT_FOOTER_RE =
-  /^(?:(?!\s*[›!]).)*(?:\?\s*for\s+shortcuts\b|\b\d+%\s*(?:context\s+)?left\b|\btab\s+to\s+queue\b|\bctrl\+[a-z]\b|\benter\s+to\s+steer\b|\brun\s+a\s+local\s+shell\s+command\b|\b(?:workspace-write|danger-full-access|full\s+access|read-only|on-request|auto-edit)\b|\bcontext\s+left\b|\btokens\s+used\b)/i;
+  /^(?:(?!\s*[›»!]).)*(?:\?\s*for\s+shortcuts\b|\b\d+%\s*(?:context\s+)?left\b|\btab\s+to\s+queue\b|\bctrl\+[a-z]\b|\benter\s+to\s+steer\b|\brun\s+a\s+local\s+shell\s+command\b|\b(?:workspace-write|danger-full-access|full\s+access|read-only|on-request|auto-edit)\b|\bcontext\s+left\b|\btokens\s+used\b)/i;
 /**
  * Codex status line that replaces the shortcuts hint once text is typed or shell mode is on (real Codex 0.172:
- * `⚠ 2 warnings · f2 to view`, `Shell mode · ⚠ 2 warnings · f2 to view`). Anchored to the whole line.
+ * `⚠ 2 warnings · f2 to view`, `Shell mode · ⚠ 2 warnings · f2 to view`), or centered `U L T R A` at ultra effort.
  */
 const CODEX_STATUS_LINE_RE = /^\s*(?=\S)(?:shell\s+mode\s*(?:·\s*)?)?(?:⚠\s*\d+\s+warnings?\s*·\s*f\d+\s+to\s+view)?\s*$/i;
+const CODEX_ULTRA_FOOTER_RE = /^\s*U\s+L\s+T\s+R\s+A\s*$/;
 const CODEX_MODEL_FOOTER_RE =
   /^\s*(?:gpt-[a-z0-9._-]+|o[134](?:-[a-z0-9._-]+)?|codex(?:-[a-z0-9._-]+)?)(?:\s*·|\s+\S|\s*$)/i;
 
@@ -144,7 +146,8 @@ function parseClaudeInputBox(screen: NormalizedScreen, options: ParseInputBoxOpt
 }
 
 const CODEX_FOOTER_MATCHER: FooterMatcher = {
-  isExplicitFooter: (line) => CODEX_EXPLICIT_FOOTER_RE.test(line.trim()) || CODEX_STATUS_LINE_RE.test(line),
+  isExplicitFooter: (line) =>
+    CODEX_EXPLICIT_FOOTER_RE.test(line.trim()) || CODEX_STATUS_LINE_RE.test(line) || CODEX_ULTRA_FOOTER_RE.test(line),
   isStatusBar: (line) => !CODEX_PROMPT_LINE_RE.test(line) && CODEX_MODEL_FOOTER_RE.test(line.trim()),
 };
 
@@ -197,7 +200,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
       const candidate = lines[scan]!;
       const trimmed = candidate.trim();
       if (trimmed === "" || isCodexFooterLine(trimmed)) break;
-      if (candidate.trimStart().startsWith("›")) {
+      if (isCodexPromptGlyph(candidate.trimStart()[0] ?? "")) {
         promptIdx = scan;
         break;
       }
@@ -206,8 +209,8 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   }
 
   // When a completion popup below the composer draws its own `›` cursor on a highlighted row,
-  // walk upward across contiguous candidate rows to find the true composer `›` line above it.
-  if (lines[promptIdx]!.trimStart().startsWith("›")) {
+  // walk upward across contiguous candidate rows to find the true composer `›`/`»` line above it.
+  if (isCodexPromptGlyph(lines[promptIdx]!.trimStart()[0] ?? "")) {
     let scan = promptIdx - 1;
     let sawNonPrompt = false;
     while (scan >= tailStart && promptIdx - scan <= 12) {
@@ -255,7 +258,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   const firstLineIsDimPlaceholder =
     hasAnsiSgr && rawFirstText.length > 0 && firstNonDim.length === 0 && (firstAnsi?.hadDimChars ?? false);
   const firstLineMatchesStaticPlaceholder =
-    !hasAnsiSgr && glyph === "›" && CODEX_PLACEHOLDER_RE.test(stripBraille(rawFirstText).trim());
+    !hasAnsiSgr && isCodexPromptGlyph(glyph) && CODEX_PLACEHOLDER_RE.test(stripBraille(rawFirstText).trim());
   const firstTextForScan = firstLineIsDimPlaceholder || firstLineMatchesStaticPlaceholder ? "" : firstNonDim;
 
   const afterLines = lines.slice(promptIdx + 1);
@@ -299,10 +302,10 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   }
 
   const composerMiddleLines = middleLines.slice(0, completionStartIdx).map((l) => stripLineCursors(l));
-  const firstLineIsExactStaticPlaceholder = !hasAnsiSgr && glyph === "›" && CODEX_PLACEHOLDER_RE.test(rawFirstText);
+  const firstLineIsExactStaticPlaceholder = !hasAnsiSgr && isCodexPromptGlyph(glyph) && CODEX_PLACEHOLDER_RE.test(rawFirstText);
   const firstLineIsBrailleStaticPlaceholder =
     !hasAnsiSgr &&
-    glyph === "›" &&
+    isCodexPromptGlyph(glyph) &&
     !firstLineIsExactStaticPlaceholder &&
     isCodexPlaceholderWithOptionalBraille(rawFirstText, composerMiddleLines);
   const firstLineIsStaticPlaceholder = firstLineIsExactStaticPlaceholder || firstLineIsBrailleStaticPlaceholder;
@@ -404,7 +407,7 @@ function parseCodexInputBox(screen: NormalizedScreen, options: ParseInputBoxOpti
 
     const isStaticBraillePlaceholder =
       !screen.hasAnsiSgr &&
-      prompt.glyph === "›" &&
+      isCodexPromptGlyph(prompt.glyph) &&
       isCodexPlaceholderWithOptionalBraille(prompt.firstLineText, prompt.subsequentLines);
     const classified = isStaticBraillePlaceholder
       ? ({ kind: "empty" } as const)

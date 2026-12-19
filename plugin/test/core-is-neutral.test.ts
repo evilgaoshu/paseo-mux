@@ -24,6 +24,7 @@ const HARNESS_CORE_FILES = [
   "resolve.ts",
   "jsonl-tail.ts",
   "process-identity.ts",
+  "tui-configure.ts",
   "tui-approvals.ts",
   "tui-approval-detail.ts",
   "tui-approval-dialog.ts",
