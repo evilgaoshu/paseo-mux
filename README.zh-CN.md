@@ -116,7 +116,7 @@
 
 **支持的后端：** `herdr-core`（基于 Unix Socket 的 JSON-RPC 2.0，支持本地与远程主机，Chat + 实时 Terminal） · **[Rex](https://superlogical.ai/rex)**（**Experimental** —— 仅连接模式 CLI（轮询），仅限本地，Chat） · **tmux**（CLI + 共享 `/proc` 扫描 + 可选精确绑定 Hook，Chat + 实时 Terminal）。
 
-> **Experimental**（**Rex** 与 **Generic**）表示功能可用且尽力支持，但已功能冻结（仅修复安全问题），覆盖面和稳定性低于 `tmux` / `herdr-core` 与 Claude Code / Codex / Antigravity（`agy`） / Pi，接口或行为可能变化。详见[已知限制](#已知限制)。
+> **Experimental**（**Rex** 与 **Generic**）表示功能可用，但覆盖面和稳定性低于 `tmux` / `herdr-core` 与 Claude Code / Codex / Antigravity（`agy`） / Pi，接口或行为可能变化。**Rex** 是受支持的后端，覆盖核心场景（Agent 发现与状态、Chat、发送消息、审批与 Stop、`+ New` 与关闭、断线恢复），这些场景中的 bug 会修复。**Generic** 仅尽力支持，且已功能冻结（仅修复安全问题）。详见[已知限制](#已知限制)。
 
 ---
 

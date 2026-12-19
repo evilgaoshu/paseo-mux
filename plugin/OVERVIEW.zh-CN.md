@@ -2,7 +2,7 @@
 
 在桌面端或手机端使用 Paseo，与运行在 `herdr-core`、**Rex (Experimental)** 和 `tmux` 面板中的 Claude Code、Codex、Antigravity（`agy`）、Pi 以及部分其他 CLI Agent 进行对话。每个 Agent 都会继续在各自的终端面板中运行，同时 Paseo 为你提供附着式对话，并在支持终端附着的后端上提供连接到同一进程的实时终端标签页。
 
-**Rex (Experimental)** 和 **Generic (Mux · Experimental)** 功能可用，但已功能冻结（仅修复安全问题），覆盖面和稳定性低于 `herdr-core`、`tmux`、Claude Code、Codex、Antigravity 和 Pi。
+**Rex (Experimental)** 和 **Generic (Mux · Experimental)** 功能可用，但覆盖面和稳定性低于 `herdr-core`、`tmux`、Claude Code、Codex、Antigravity 和 Pi。Rex 是受支持的后端，覆盖核心场景（Agent 发现与状态、Chat、发送消息、审批与 Stop、**+ New** 与关闭、断线恢复）；Generic 已功能冻结（仅修复安全问题）。
 
 ## 工作原理
 

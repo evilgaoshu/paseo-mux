@@ -116,7 +116,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 
 **Supported Backends:** `herdr-core` (JSON-RPC 2.0 Unix socket, local & remote hosts, Chat + Live Terminal) · **[Rex](https://superlogical.ai/rex)** (**Experimental** — connect-only CLI, polled, local only, Chat) · **tmux** (CLI + shared `/proc` scan + optional exact-binding hooks, Chat + Live Terminal).
 
-> **Experimental** (**Rex** and **Generic**) means functional and best-effort, but feature-frozen (security fixes only) with narrower coverage and lower stability than `tmux` / `herdr-core` and Claude Code / Codex / Antigravity (`agy`) / Pi, and interfaces or behavior may change. See [Known limitations](#known-limitations) for details.
+> **Experimental** (**Rex** and **Generic**) means functional, but with narrower coverage and lower stability than `tmux` / `herdr-core` and Claude Code / Codex / Antigravity (`agy`) / Pi, and interfaces or behavior may change. **Rex** is a supported backend for the core scenarios (agent discovery and status, chat, sending messages, approvals and Stop, `+ New` and close, reconnect), and bugs in them get fixed. **Generic** is best-effort and feature-frozen (security fixes only). See [Known limitations](#known-limitations) for details.
 
 ---
 
