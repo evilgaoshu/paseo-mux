@@ -1,4 +1,6 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import type { ParentSubagentSpawn, SubagentTerminalStatus } from "../subagent-types.js";
+import { sanitizeAgySessionId } from "./paths.js";
 import {
   asCount,
   asNonEmptyString,
@@ -329,6 +331,16 @@ export function mapAgyToolDetail(
       }
       break;
     }
+    case "invoke_subagent": {
+      const subAgentType = boundedTrimmed(args.TypeName ?? args.typeName ?? args.Role ?? args.role, 256);
+      const description = boundedTrimmed(args.Role ?? args.role ?? args.Prompt ?? args.prompt, 2048);
+      return {
+        type: "sub_agent",
+        ...(subAgentType ? { subAgentType } : {}),
+        ...(description ? { description } : {}),
+        log: boundedOutput ?? "",
+      };
+    }
   }
 
   return {
@@ -341,6 +353,107 @@ export function mapAgyToolDetail(
 const USER_REQUEST_TAG = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/g;
 const STRIPPED_USER_ENVELOPE = /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/g;
 const BACKGROUND_TASK_ID_RE = /^Tool is running as a background task with task id:\s*(\S+)/m;
+const CREATED_SUBAGENT_MARKER = "Created the following subagent:";
+
+export interface AgyParentSubagentSpawn extends ParentSubagentSpawn {
+  readonly genericStepIndex: number;
+}
+
+interface MutableAgySubagentSpawn {
+  readonly toolCallId: string;
+  readonly timelineItemId: string;
+  readonly linkedChildId: string;
+  readonly genericStepIndex: number;
+  readonly title?: string;
+  readonly description?: string;
+  parentOutcome: SubagentTerminalStatus | null;
+}
+
+/** Extract sanitized `conversationId` from an `invoke_subagent` `GENERIC` result (never trusts `logAbsoluteUri`). */
+export function parseCreatedAgySubagentId(content: string | undefined): string | null {
+  if (!content) return null;
+  const idx = content.indexOf(CREATED_SUBAGENT_MARKER);
+  if (idx === -1) return null;
+  const start = content.indexOf("{", idx + CREATED_SUBAGENT_MARKER.length);
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+  for (let i = start; i < content.length; i++) {
+    const ch = content[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) { end = i; break; }
+    }
+  }
+  if (end === -1) return null;
+  try {
+    const parsed = asRecord(JSON.parse(content.slice(start, end + 1)));
+    const rawId = asNonEmptyString(parsed?.conversationId ?? parsed?.conversation_id);
+    return rawId ? sanitizeAgySessionId(rawId) : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyManageSubagentsResult(
+  spawns: Map<string, MutableAgySubagentSpawn>,
+  args: Record<string, unknown>,
+): void {
+  const rawAction = asNonEmptyString(args.Action ?? args.action)?.trim().toLowerCase();
+  if (rawAction === "kill_all") {
+    for (const spawn of spawns.values()) {
+      if (spawn.parentOutcome === null) spawn.parentOutcome = "canceled";
+    }
+    return;
+  }
+  if (rawAction === "kill") {
+    const ids: string[] = [];
+    for (const key of ["ConversationId", "conversationId", "SubagentId", "subagentId", "TargetId", "targetId", "Id", "id"]) {
+      const val = asNonEmptyString(args[key]);
+      if (val) ids.push(val.trim());
+    }
+    for (const key of ["ConversationIds", "conversationIds", "SubagentIds", "subagentIds", "Ids", "ids"]) {
+      const arr = args[key];
+      if (Array.isArray(arr)) {
+        for (const el of arr) {
+          const val = asNonEmptyString(el);
+          if (val) ids.push(val.trim());
+        }
+      }
+    }
+    for (const id of ids) {
+      const hit = spawns.get(id);
+      if (hit) hit.parentOutcome = "canceled";
+    }
+  }
+}
+
+export function serializeAgySubagentSpawns(
+  spawns: ReadonlyMap<string, MutableAgySubagentSpawn>,
+): AgyParentSubagentSpawn[] | undefined {
+  if (spawns.size === 0) return undefined;
+  return [...spawns.values()].map((s) => ({
+    toolCallId: s.toolCallId,
+    timelineItemId: s.timelineItemId,
+    linkedChildId: s.linkedChildId,
+    genericStepIndex: s.genericStepIndex,
+    ...(s.title ? { title: s.title } : {}),
+    ...(s.description ? { description: s.description } : {}),
+    // Empirically verified: Escape in agy interrupts the parent WITHOUT stopping running sub-agents.
+    cancelledWithParentTurn: false,
+    parentOutcome: s.parentOutcome,
+  }));
+}
 
 function extractBackgroundTaskId(content: string | undefined): string | undefined {
   if (!content) return undefined;
@@ -384,6 +497,7 @@ export interface AgyTimelineState {
   timestamps: Record<string, string>;
   readonly pendingQueue: PendingAgyToolQueue<PendingAgyTool>;
   readonly backgroundTasks: Map<string, PendingAgyToolCall>;
+  readonly subagentSpawns: Map<string, MutableAgySubagentSpawn>;
   readonly stepOccurrences: Map<number, number>;
 }
 
@@ -394,6 +508,7 @@ export function createAgyTimelineState(namespace: string): AgyTimelineState {
     timestamps: {},
     pendingQueue: new PendingAgyToolQueue<PendingAgyTool>(),
     backgroundTasks: new Map<string, PendingAgyToolCall>(),
+    subagentSpawns: new Map(),
     stepOccurrences: new Map(),
   };
 }
@@ -569,6 +684,25 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
           if (isRunning) {
             const taskId = extractBackgroundTaskId(entry.content);
             if (taskId) backgroundTasks.set(taskId, pending);
+          } else if (!isFailed && !isCanceled) {
+            if (pending.call.name === "invoke_subagent") {
+              const childId = parseCreatedAgySubagentId(entry.content);
+              if (childId && !state.subagentSpawns.has(childId)) {
+                const title = boundedTrimmed(pending.call.args.TypeName ?? pending.call.args.typeName ?? pending.call.args.Role ?? pending.call.args.role, 256);
+                const description = boundedTrimmed(pending.call.args.Role ?? pending.call.args.role ?? pending.call.args.Prompt ?? pending.call.args.prompt, 2048);
+                state.subagentSpawns.set(childId, {
+                  toolCallId: pending.itemId,
+                  timelineItemId: pending.itemId,
+                  linkedChildId: childId,
+                  genericStepIndex: entry.stepIndex,
+                  ...(title ? { title } : {}),
+                  ...(description ? { description } : {}),
+                  parentOutcome: null,
+                });
+              }
+            } else if (pending.call.name === "manage_subagents") {
+              applyManageSubagentsResult(state.subagentSpawns, pending.call.args);
+            }
           }
         } else {
           // Orphan GENERIC result (e.g. truncated head): preserve defensively without crashing.

@@ -162,7 +162,7 @@ export class LiveSubsessionRunner {
 
     let hasUnlinked = false;
     for (const s of spawns ?? []) {
-      const existing = this.byCanonical.get(s.toolCallId);
+      const existing = this.findBySpawn(s);
       if (!existing) {
         hasUnlinked = true;
         continue;
@@ -177,6 +177,7 @@ export class LiveSubsessionRunner {
 
     this.syncWatcher();
     if (hasUnlinked || this.hasUnsettled()) this.scheduleDiscover();
+    if (this.byId.size > 0) this.checkSettledForResume();
   }
 
   /** Parent turn was canceled (Stop): cancel ONLY children with `cancelledWithParentTurn === true`. */
@@ -253,11 +254,15 @@ export class LiveSubsessionRunner {
     return false;
   }
 
+  private findBySpawn(spawn: ParentSubagentSpawn): LiveSubsession | undefined {
+    return this.byCanonical.get(spawn.toolCallId) ?? (spawn.linkedChildId ? this.byCanonical.get(spawn.linkedChildId) : undefined);
+  }
+
   private hasUnlinkedSpawns(): boolean {
     const spawns = this.parentSnapshot?.subagentSpawns;
-    if (spawns?.some((s) => !this.byCanonical.has(s.toolCallId))) return true;
+    if (spawns?.some((s) => !this.findBySpawn(s))) return true;
     for (const c of this.byId.values()) {
-      if (!c.closed && c.canParentNested && c.snapshot?.subagentSpawns?.some((s) => !this.byCanonical.has(s.toolCallId))) return true;
+      if (!c.closed && c.canParentNested && c.snapshot?.subagentSpawns?.some((s) => !this.findBySpawn(s))) return true;
     }
     return false;
   }
