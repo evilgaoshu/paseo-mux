@@ -336,7 +336,7 @@ export function planInPaneResetConfig(
 /**
  * True when a changed draft config (`!plan.unchanged`) can stay in Stage 1 on a `tui-slash` adapter
  * instead of restarting the process. Requires guarded writes, a concrete non-`native-default` model
- * in the current catalog (when known), unchanged permission mode, and no non-default thinking request
+ * verified in the current catalog, unchanged permission mode, and no non-default thinking request
  * that a model-only slash command cannot satisfy.
  */
 export function canStage1TuiSlashConfigure(params: {
@@ -351,14 +351,13 @@ export function canStage1TuiSlashConfigure(params: {
   if (!paneCaps || paneCaps.guardedWrite === "none") return false;
   const targetModel = plan.syncChanges?.model;
   if (!targetModel || targetModel === NATIVE_DEFAULT_MODEL) return false;
-  const catalogEntry = catalogModels?.length
-    ? catalogModels.find((candidate) => candidate.id === targetModel)
-    : undefined;
-  if (catalogModels?.length && !catalogEntry) return false;
+  if (!catalogModels?.length) return false;
+  const catalogEntry = catalogModels.find((candidate) => candidate.id === targetModel);
+  if (!catalogEntry) return false;
   const requestedThinking = trimmedString(params.requestedThinking).toLowerCase();
   if (!caps.thinking && plan.fieldUnchanged.model && !plan.fieldUnchanged.thinking) return false;
   if (!caps.thinking && requestedThinking) {
-    const defaultThinking = catalogEntry?.defaultThinkingLevel?.trim().toLowerCase();
+    const defaultThinking = catalogEntry.defaultThinkingLevel?.trim().toLowerCase();
     if (!defaultThinking || defaultThinking !== requestedThinking) return false;
   }
   return true;

@@ -649,6 +649,11 @@ describe("planInPaneResetConfig", () => {
       }),
     ).toBe(false);
 
+    // Missing/empty catalog -> refused (Stage 2 restart) because post-/new `/model` requires a verified catalog entry.
+    expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: guardedPane, catalogModels: undefined })).toBe(false);
+    expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: guardedPane, catalogModels: null })).toBe(false);
+    expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: guardedPane, catalogModels: [] })).toBe(false);
+
     // Unguarded backend, unknown model, mode change, or selectable native-default -> refused (Stage 2).
     expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: unguardedPane, catalogModels })).toBe(false);
     const unknownModel = planInPaneResetConfig(codexLaunchArgs, { ...BASE_CONFIG, model: "unknown-model" }, origin, ["codex"]);
