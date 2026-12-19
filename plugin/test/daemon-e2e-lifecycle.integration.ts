@@ -65,7 +65,7 @@ const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
     {
       id: "intentional_runtime_permission_mode_refusal",
       pattern:
-        /session: set_agent_mode_request error.*(?:Provider does not support session\.configure|The permission mode of a running terminal session can only be changed in the terminal)/,
+        /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
       reason:
         "Test 7b intentionally calls setAgentMode on a running mux-claude session to verify runtime mode-change refusal.",
     },
@@ -1225,9 +1225,10 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
           return extractAgentModeId(snap) === "plan" ? true : undefined;
         });
 
-        // Runtime mode change from Paseo MUST be refused (zero side effects) and keep live mode untouched.
+        // Runtime mode change from Paseo MUST be refused with the friendly message (never the raw capability error)
+        // and keep live mode untouched with zero side effects.
         await expect(ctx.client.setAgentMode(launched.id, "auto")).rejects.toThrow(
-          /(?:Provider does not support session\.configure|The permission mode of a running terminal session can only be changed in the terminal)/,
+          /The permission mode of a running terminal session can only be changed in the terminal/,
         );
         const snapAfterRefusal = await ctx.client.fetchAgent(launched.id);
         expect(extractAgentModeId(snapAfterRefusal)).toBe("plan");

@@ -70,7 +70,7 @@ const FRONTEND_DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
     {
       id: "intentional_runtime_permission_mode_refusal_ui",
       pattern:
-        /session: set_agent_mode_request error.*(?:Provider does not support session\.configure|The permission mode of a running terminal session can only be changed in the terminal)/,
+        /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
       reason:
         "Intentional UI test exercises runtime permission mode change refusal on a running mux-claude session.",
     },
@@ -1851,8 +1851,9 @@ esac
       async () => {
         const text = await readPageText(desktopPage);
         const hasRefusal =
-          /Provider does not support session\.configure|only be changed in the terminal|not support/i.test(text);
+          text.includes("The permission mode of a running terminal session can only be changed in the terminal");
         if (!hasRefusal) return undefined;
+        expect(text).not.toContain("Provider does not support session.configure");
         // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
         const currentLabel = (await modeControl.innerText()).trim();
         return /Accept file edits/i.test(currentLabel) ? true : undefined;

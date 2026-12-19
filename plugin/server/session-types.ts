@@ -197,13 +197,20 @@ export interface SessionState {
 
 const CAPABILITIES = ["prompt.message", "prompt.image", "request.cancel", "session.can_stop_runtime", "session.list", "session.metrics", "session.persistence", "timeline.plugin"] as const;
 
-/** Capabilities a session of this adapter supports; provider-level negotiation uses the same list. */
+/**
+ * Capabilities a session of this adapter supports; provider-level negotiation uses the same list.
+ *
+ * Adapters that expose `permissionModes` also advertise `session.configure` even when
+ * `supportsConfigure(adapter)` is false so Paseo dispatches runtime mode/model/thinking changes to
+ * `ConfigController.configure()`, which refuses them with actionable user-facing guidance instead
+ * of Paseo rejecting upfront with the raw protocol error `Provider does not support session.configure`.
+ */
 export function capabilitiesFor(adapter: HarnessAdapter): readonly string[] {
   return [
     ...CAPABILITIES,
     ...(adapter.supportsSteer ? ["prompt.steer"] : []),
     ...(typeof adapter.listCommands === "function" ? ["prompt.command"] : []),
-    ...(supportsConfigure(adapter) ? ["session.configure"] : []),
+    ...(supportsConfigure(adapter) || Boolean(adapter.permissionModes) ? ["session.configure"] : []),
     ...(supportsApprovals(adapter) ? ["permission"] : []),
   ];
 }
