@@ -4,8 +4,8 @@ import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnaps
 import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
-import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { createClaudeTuiDecisionSupport } from "./ask-user-question-support.js";
 import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
 import { createClaudeHookApprovalRuntime } from "./hook-approval-decision.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
@@ -382,9 +382,7 @@ export const claudeAdapter: ClaudeAdapter = {
     read: readClaudeQuotaCache,
   },
   readQuota: ({ host }) => readClaudeQuotaCache(host),
-  ...createTuiApprovalSupport({
-    label: "Claude Code",
-    harness: "claude",
+  ...createClaudeTuiDecisionSupport({
     hookDetailSource: claudeHookApprovalDetailSource,
     // Cards bind session/persistent actions 1:1 (`approvals-actions.ts`), so explicit targets may use them.
     allowNonOnceOptionTargets: true,

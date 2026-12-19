@@ -1,0 +1,177 @@
+import { createHash } from "node:crypto";
+import { HORIZONTAL_RULE_RE, KNOWN_DIALOG_HEADER_RE, SCROLL_OVERFLOW_INDICATOR_RE } from "../../backend/approval-anchor.js";
+import { isTerminalOnlyConfirmScreen } from "../../backend/screen-blocked.js";
+import { stripAnsi } from "../../backend/shell-quote.js";
+
+const SINGLE_QUESTION_HEADER_RE = /^\s*Ask\s+·\s+(\S.*)$/;
+const MULTI_QUESTION_HEADER_RE = /^\s*Ask\s{2,}(.+?)\s{2,}Submit\s*$/;
+const QUESTION_FOOTER_RE =
+  /^\s*↑\/↓\s+to\s+navigate\s*·\s*(?:←\/→\s+to\s+switch\s*·\s*)?(?:enter\s+to\s+select|space\s+to\s+toggle|enter\s+to\s+submit(?:\s*·\s*ctrl\+g\s+to\s+edit\s+in\s+Vim)?)\s*·\s*esc\s+to\s+cancel\s*$/i;
+const NUMBERED_OPTION_RE = /^\s*(?:([❯↑↓])\s*)?(\d+)\.\s+(.*)$/;
+const CHECKBOX_PREFIX_RE = /^\[([ ✔xX])\]\s+(.*)$/;
+const SUBMIT_ROW_RE = /^\s*(?:(❯)\s*)?Submit\s*$/;
+const MORE_OPTIONS_RE = /^\s*\+\d+\s+more\s+options?\s*$/i;
+const SYNTHETIC_OPTION_RE = /^(?:type something else|type something\.?|other|chat about this)$/i;
+const APPROVAL_AMEND_RE = /\btab\s+to\s+amend\b/i;
+const TRUST_DIALOG_RE = /(?:is this a project you created or one you trust\?|do you trust the files in this folder\?)/i;
+const COMPOSER_PROMPT_RE = /^\s*❯(?:\s|$)/;
+const VIM_EDIT_FOOTER_RE = /\bctrl\+g\s+to\s+edit\s+in\s+vim\b/i;
+const SWITCH_TABS_FOOTER_RE = /←\/→\s+to\s+switch/i;
+const MULTI_SELECT_FOOTER_RE = /\bspace\s+to\s+toggle\b/i;
+
+export interface ParsedClaudeQuestionOption {
+  readonly index: number;
+  readonly label: string;
+  readonly continuationLines: readonly string[];
+  readonly highlighted: boolean;
+  readonly checked?: boolean;
+  readonly synthetic: boolean;
+}
+
+export interface ParsedClaudeQuestionDialog {
+  readonly header: string;
+  readonly question: string;
+  readonly options: readonly ParsedClaudeQuestionOption[];
+  readonly multiQuestion: boolean;
+  readonly multiSelect: boolean;
+  readonly isSubmitTab: boolean;
+  readonly highlightedIndex: number | null;
+  readonly ambiguousCursor: boolean;
+  readonly cursorOnSynthetic: boolean;
+  readonly truncated: boolean;
+  readonly truncationReason?: "screen_cutoff";
+  readonly navigable: boolean;
+  readonly key: string;
+  readonly optionsKey: string;
+}
+
+const norm = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
+const hashFields = (payload: unknown): string => createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
+
+function hasLiveComposerBelow(lines: readonly string[], startIdx: number): boolean {
+  let rules = 0;
+  let sawPrompt = false;
+  for (let i = startIdx; i < lines.length; i++) {
+    if (HORIZONTAL_RULE_RE.test(lines[i]!)) { if (++rules >= 2 && sawPrompt) return true; }
+    else if (rules === 1 && COMPOSER_PROMPT_RE.test(lines[i]!)) sawPrompt = true;
+  }
+  return false;
+}
+
+/** Parse a visible Claude Code `AskUserQuestion` dialog from plain (or ANSI) terminal text. */
+export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuestionDialog | null {
+  const plain = stripAnsi(screenText).replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+  if (isTerminalOnlyConfirmScreen(plain)) return null;
+  const lines = plain.split("\n").map((line) => line.trimEnd());
+
+  let footerIdx = -1;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
+    if (QUESTION_FOOTER_RE.test(lines[i]!)) { footerIdx = i; break; }
+  }
+
+  let headerIdx = -1;
+  let ruleIdx = -1;
+  let header = "";
+  let multiQuestion = false;
+  let topCutOff = false;
+
+  for (let i = footerIdx >= 0 ? footerIdx - 1 : lines.length - 1; i >= 1; i--) {
+    const single = SINGLE_QUESTION_HEADER_RE.exec(lines[i]!);
+    const multi = single ? null : MULTI_QUESTION_HEADER_RE.exec(lines[i]!);
+    if (!single && !multi) continue;
+    let foundRule = -1;
+    for (let j = i - 1; j >= Math.max(0, i - 2); j--) {
+      if (HORIZONTAL_RULE_RE.test(lines[j]!)) { foundRule = j; break; }
+      if (lines[j]!.trim().length > 0) break;
+    }
+    if (foundRule < 0) continue;
+    headerIdx = i; ruleIdx = foundRule; multiQuestion = multi !== null;
+    header = (single ? single[1] : multi![1])!.trim();
+    break;
+  }
+
+  if (headerIdx < 0) {
+    if (footerIdx < 0 || !lines.slice(Math.max(0, footerIdx - 3), footerIdx).some((l) => SCROLL_OVERFLOW_INDICATOR_RE.test(l))) return null;
+    topCutOff = true; header = "Question"; multiQuestion = SWITCH_TABS_FOOTER_RE.test(lines[footerIdx]!);
+  }
+
+  const bodyStart = headerIdx >= 0 ? headerIdx + 1 : 0;
+  const bodyEnd = footerIdx >= 0 ? footerIdx : lines.length;
+  if (headerIdx >= 0 && hasLiveComposerBelow(lines, bodyStart)) return null;
+
+  if (ruleIdx >= 0) {
+    for (let i = ruleIdx - 1; i >= Math.max(0, ruleIdx - 2); i--) {
+      const above = lines[i]!.trim();
+      if (!above) continue;
+      if (KNOWN_DIALOG_HEADER_RE.test(above)) return null;
+      break;
+    }
+  }
+  const regionText = lines.slice(bodyStart).join("\n");
+  if (APPROVAL_AMEND_RE.test(regionText) || TRUST_DIALOG_RE.test(regionText)) return null;
+
+  const footerLine = footerIdx >= 0 ? lines[footerIdx]! : "";
+  if (SWITCH_TABS_FOOTER_RE.test(footerLine)) multiQuestion = true;
+  let multiSelect = MULTI_SELECT_FOOTER_RE.test(footerLine);
+  const vimEditActive = VIM_EDIT_FOOTER_RE.test(footerLine);
+
+  const questionLines: string[] = [];
+  const options: Array<{ index: number; label: string; continuationLines: string[]; highlighted: boolean; checked?: boolean; synthetic: boolean }> = [];
+  let truncated = topCutOff;
+  let cursorCount = 0;
+  let cursorOnSubmitRow = false;
+
+  for (let i = bodyStart; i < bodyEnd; i++) {
+    const raw = lines[i]!;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (MORE_OPTIONS_RE.test(raw) || SCROLL_OVERFLOW_INDICATOR_RE.test(raw)) { truncated = true; continue; }
+    if (SUBMIT_ROW_RE.test(raw)) {
+      multiSelect = true;
+      if (/^\s*❯/.test(raw)) { cursorCount++; cursorOnSubmitRow = true; }
+      continue;
+    }
+    const optMatch = NUMBERED_OPTION_RE.exec(raw);
+    if (optMatch) {
+      const marker = optMatch[1];
+      const index = Number.parseInt(optMatch[2]!, 10);
+      let label = optMatch[3]!.trim();
+      let checked: boolean | undefined;
+      if (marker === "↑" || marker === "↓") truncated = true;
+      const highlighted = marker === "❯";
+      if (highlighted) cursorCount++;
+      const cbMatch = CHECKBOX_PREFIX_RE.exec(label);
+      if (cbMatch) { multiSelect = true; checked = cbMatch[1] !== " "; label = cbMatch[2]!.trim(); }
+      const synthetic = SYNTHETIC_OPTION_RE.test(label) || (highlighted && vimEditActive);
+      options.push({ index, label, continuationLines: [], highlighted, ...(checked !== undefined ? { checked } : {}), synthetic });
+      continue;
+    }
+    if (options.length === 0) {
+      const stripped = trimmed.replace(/^│\s?/, "").trim();
+      if (stripped) questionLines.push(stripped);
+    } else if (/^\s{4,}\S/.test(raw)) options[options.length - 1]!.continuationLines.push(trimmed);
+  }
+
+  if (options.length === 0) return null;
+  if (topCutOff && !options.some((opt) => opt.synthetic) && !questionLines.length) return null;
+
+  const isSubmitTab = multiQuestion && options.some((o) => /^submit answers$/i.test(o.label)) && options.some((o) => /^cancel$/i.test(o.label));
+  const question = questionLines.join(" ").trim() || (isSubmitTab ? "Submit answers" : header);
+  const highlightedOpt = cursorCount === 1 && !cursorOnSubmitRow ? options.find((o) => o.highlighted) ?? null : null;
+  const ambiguousCursor = cursorCount > 1;
+  const cursorOnSynthetic = Boolean(highlightedOpt?.synthetic || cursorOnSubmitRow);
+  const navigable = options.every((o, idx) => o.index === idx + 1) && cursorCount === 1 && !ambiguousCursor && !truncated && !multiQuestion && !multiSelect && !isSubmitTab && !cursorOnSynthetic && options.filter((o) => !o.synthetic).length >= 2;
+  const optionsKey = hashFields(options.map((o) => [o.index, norm(o.label), o.synthetic, o.checked !== undefined]));
+  const key = hashFields(["ask-user-question", norm(header), norm(question), multiQuestion, multiSelect, isSubmitTab, optionsKey]);
+
+  return {
+    header, question, options, multiQuestion, multiSelect, isSubmitTab,
+    highlightedIndex: highlightedOpt?.index ?? null, ambiguousCursor, cursorOnSynthetic,
+    truncated, ...(truncated ? { truncationReason: "screen_cutoff" as const } : {}), navigable, key, optionsKey,
+  };
+}
+
+/** True when `screenText` displays a live Claude Code `AskUserQuestion` dialog. */
+export function hasClaudeQuestionDialogOnScreen(screenText: string): boolean {
+  return parseClaudeQuestionDialog(screenText) !== null;
+}

@@ -17,6 +17,10 @@ export function summarizePendingDecision(decision: PendingDecision): OverviewPen
   if (!observedAt) return null;
 
   if (decision.kind === "question") {
+    if (decision.overviewSummary !== undefined) {
+      const staticSummary = cleanSummaryText(decision.overviewSummary, OVERVIEW_SUMMARY_MAX_CHARS);
+      return staticSummary ? { kind: "question", summary: staticSummary, observedAt } : null;
+    }
     const first = decision.questions[0];
     const summary =
       firstMeaningfulLine(first?.question) ??

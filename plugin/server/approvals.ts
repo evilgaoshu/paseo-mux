@@ -23,6 +23,7 @@ import {
   effectiveApprovalAllowScope,
   parsePermissionDecision,
 } from "./approvals-cards.js";
+import { readOnlyQuestionNotice } from "./approvals-questions.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
 
@@ -136,6 +137,7 @@ export class ApprovalController {
     return {
       pane: this.session.observation,
       status: this.session.state.status,
+      ...(this.session.state.binding.cwd ? { cwd: this.session.state.binding.cwd } : {}),
       ...(this.session.deps.host ? { host: this.session.deps.host } : {}),
       ...(capabilities ? { capabilities } : {}),
       ...(this.session.deps.readProcessInstanceId ? { readProcessInstanceId: this.session.deps.readProcessInstanceId } : {}),
@@ -361,7 +363,7 @@ export class ApprovalController {
     const pendingIds = new Set(pending.map((entry) => entry.id));
     const supersededIds = new Set<string>();
     for (const entry of pending) {
-      if (entry.kind === "tool" && entry.supersedes) supersededIds.add(entry.supersedes);
+      if (entry.supersedes) supersededIds.add(entry.supersedes);
     }
     for (const entry of pending) {
       const card = this.cards.get(entry.id);
@@ -688,6 +690,20 @@ export class ApprovalController {
         : `This prompt cannot be allowed from Paseo. Answer in the terminal${attachHint} or tap Deny.`;
       this.reemit(card);
       this.notice("approval-not-sent", "warning", "Your decision was not sent", description);
+      return;
+    }
+    if (card.native.kind === "question" && card.native.capabilities?.answerable === false) {
+      const channel = card.native.transport ?? "screen";
+      approvalsLog.warn("decision_refused", {
+        paneId: this.session.observation.paneId() ?? this.session.state.binding.terminalId,
+        adapter: this.adapter.id,
+        channel,
+        requestId: permissionId,
+        action: response.behavior,
+        code: "question_read_only",
+      });
+      this.reemit(card);
+      this.notice("approval-not-sent", "warning", "Answer in the terminal", readOnlyQuestionNotice(this.canAttachTerminal()));
       return;
     }
     const decision = parsePermissionDecision(card, response);
