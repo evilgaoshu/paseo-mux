@@ -1,4 +1,4 @@
-import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import {
   applyTaskCreate,
   applyTaskUpdate,
@@ -13,7 +13,8 @@ import {
   type ParsedTaskCreate,
   type ParsedTaskUpdate,
 } from "./todo-tools.js";
-import { count, record, string, type ClaudeEntry, type Row } from "./transcript.js";
+import { bounded, contentText, extractToolDetail } from "./tool-detail.js";
+import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
   extractUserPromptText,
@@ -21,139 +22,6 @@ import {
 } from "./transcript-entry.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
-type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
-
-function bounded(value: unknown, limit = 8192): string | undefined {
-  const text = string(value);
-  return text && text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
-}
-
-function contentText(content: unknown, limit = 8192): string | undefined {
-  if (!Array.isArray(content)) return bounded(content, limit);
-  let text = "";
-  for (const block of content) {
-    const value = record(block);
-    if (value?.type !== "text" || typeof value.text !== "string" || !value.text) continue;
-    if (text) text += "\n";
-    text += bounded(value.text, Math.max(1, limit - text.length));
-    if (text.length >= limit) break;
-  }
-  return bounded(text, limit) || undefined;
-}
-
-function genericInput(input: unknown): Json {
-  const args = record(input);
-  if (!args || args.type === "image") return null;
-  const preview: Record<string, Json> = Object.create(null);
-  let inspected = 0;
-  for (const key in args) {
-    if (++inspected > 16) break;
-    if (/signature|deferred|base64|image|data|attachment|opaque/i.test(key)) continue;
-    const value = args[key];
-    if (typeof value === "string") preview[key.slice(0, 80)] = bounded(value, 256) ?? "";
-    if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
-      preview[key.slice(0, 80)] = value;
-    }
-  }
-  return preview;
-}
-
-function bashOutput(toolUseResult: Row | undefined, fallbackOutput: string | undefined): string | undefined {
-  const stdout = bounded(toolUseResult?.stdout);
-  const stderr = bounded(toolUseResult?.stderr);
-  if (stdout && stderr) return bounded(`${stdout}\n${stderr}`);
-  return stdout ?? stderr ?? fallbackOutput;
-}
-
-function extractToolDetail(
-  name: string,
-  input: unknown,
-  resultBlock?: Row,
-  toolUseResult?: Row,
-): ProviderToolCallDetail {
-  const args = record(input);
-  const fallbackOutput = resultBlock ? contentText(resultBlock.content) : undefined;
-  const fileInfo = record(toolUseResult?.file);
-
-  switch (name) {
-    case "Bash": {
-      const command = bounded(args?.command);
-      if (command !== undefined) {
-        const exitCode = typeof toolUseResult?.exitCode === "number" && Number.isSafeInteger(toolUseResult.exitCode)
-          ? toolUseResult.exitCode
-          : undefined;
-        return {
-          type: "shell",
-          command,
-          ...(bounded(args?.cwd, 2048) ? { cwd: bounded(args?.cwd, 2048) } : {}),
-          ...(bashOutput(toolUseResult, fallbackOutput) !== undefined
-            ? { output: bashOutput(toolUseResult, fallbackOutput) }
-            : {}),
-          ...(exitCode !== undefined ? { exitCode } : {}),
-        };
-      }
-      break;
-    }
-    case "Read": {
-      const filePath = bounded(args?.file_path ?? fileInfo?.filePath ?? toolUseResult?.filePath, 2048);
-      if (filePath) {
-        const readContent = bounded(fileInfo?.content) ?? fallbackOutput;
-        return {
-          type: "read",
-          filePath,
-          ...(readContent !== undefined ? { content: readContent } : {}),
-          ...(count(args?.offset) !== undefined ? { offset: count(args?.offset) } : {}),
-          ...(count(args?.limit) !== undefined ? { limit: count(args?.limit) } : {}),
-        };
-      }
-      break;
-    }
-    case "Edit": {
-      const filePath = bounded(args?.file_path ?? toolUseResult?.filePath, 2048);
-      if (filePath) {
-        const oldString = bounded(args?.old_string ?? toolUseResult?.oldString);
-        const newString = bounded(args?.new_string ?? toolUseResult?.newString);
-        return {
-          type: "edit",
-          filePath,
-          ...(oldString !== undefined ? { oldString } : {}),
-          ...(newString !== undefined ? { newString } : {}),
-        };
-      }
-      break;
-    }
-    case "MultiEdit": {
-      const filePath = bounded(args?.file_path ?? toolUseResult?.filePath, 2048);
-      if (filePath) {
-        const edits = Array.isArray(args?.edits) ? args.edits : [];
-        const single = edits.length === 1 ? record(edits[0]) : undefined;
-        const oldString = bounded(single?.old_string ?? toolUseResult?.oldString);
-        const newString = bounded(single?.new_string ?? toolUseResult?.newString);
-        return {
-          type: "edit",
-          filePath,
-          ...(oldString !== undefined ? { oldString } : {}),
-          ...(newString !== undefined ? { newString } : {}),
-        };
-      }
-      break;
-    }
-    case "Write": {
-      const filePath = bounded(args?.file_path ?? toolUseResult?.filePath, 2048);
-      if (filePath) {
-        const content = bounded(args?.content ?? toolUseResult?.content);
-        return {
-          type: "write",
-          filePath,
-          ...(content !== undefined ? { content } : {}),
-        };
-      }
-      break;
-    }
-  }
-
-  return { type: "unknown", input: genericInput(input), output: fallbackOutput ?? null };
-}
 
 function apiErrorMessage(entry: ClaudeEntry): string | undefined {
   const errObj = record(entry.raw.error);
@@ -287,7 +155,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
             const isError = !isInterrupted && part.is_error === true;
             if (isInterrupted || isError) {
               const itemId = id("tool-result", index);
-              const detail = extractToolDetail(call.name, call.input, part, toolUseResult);
+              const detail = extractToolDetail(call.name, call.input, part, blockToolUseResult, { interrupted: isInterrupted });
               const base = {
                 type: "tool_call" as const,
                 id: itemId,
@@ -323,7 +191,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           const name = call?.name ?? "tool";
           const itemId = call ? items[call.position]!.id : id("tool-result", index);
           const callId = toolUseId ?? itemId;
-          const detail = extractToolDetail(name, call?.input, part, toolUseResult);
+          const isInterrupted = toolUseResult?.interrupted === true;
+          const detail = extractToolDetail(name, call?.input, part, blockToolUseResult, { interrupted: isInterrupted });
           const base = {
             type: "tool_call" as const,
             id: itemId,
@@ -332,7 +201,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
             detail,
           };
           let item: ToolItem;
-          if (toolUseResult?.interrupted === true) {
+          if (isInterrupted) {
             item = { ...base, status: "canceled", error: null };
           } else if (part.is_error === true) {
             item = { ...base, status: "failed", error: contentText(part.content, 2000) ?? "Tool failed." };
