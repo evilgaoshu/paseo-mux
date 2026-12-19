@@ -318,6 +318,25 @@ describe("Claude AskUserQuestion single-choice answering & safety invariants (PR
     const truncSnap = await remoteTruncRig.support.snapshotApprovals!(remoteTruncRig.target, null, remoteTruncRig.signal, remoteTruncRig.ctx());
     const truncCard = truncSnap !== "unsupported" ? truncSnap.pending[0]! : null;
     expect(truncCard?.kind === "question" && truncCard.capabilities?.answerable).toBe(false);
+
+    // 4. Synthetic option with collapsed internal spaces ("Type  something else") must be classified consistently without throwing.
+    const spacedSyntheticScreen = singleScreen.replace("Type something else", "Type  something else");
+    const parsedSpaced = parseClaudeQuestionDialog(spacedSyntheticScreen);
+    expect(parsedSpaced?.options[3]?.synthetic).toBe(true);
+    await withLocalTranscript([JSON.stringify(makeTranscriptEntry({
+      options: [
+        { label: "SQLite", description: "Lightweight embedded database stored in a single file" },
+        { label: "PostgreSQL", description: "Full-featured relational database server" },
+        { label: "DuckDB", description: "In-process analytical SQL database" },
+        { label: "Type  something else", description: "Synthetic" },
+      ],
+    }))], async ({ cwd, host }) => {
+      const rig = makeRig({ screen: () => spacedSyntheticScreen, cwd, host });
+      const snap = await rig.support.snapshotApprovals!(rig.target, null, rig.signal, rig.ctx());
+      expect(snap !== "unsupported" && snap.pending).toHaveLength(1);
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      expect(card?.kind === "question" && card.capabilities?.answerable).toBe(false);
+    });
   });
 
   it("refuses with ZERO keys on every pre-write validation failure (missing/multi/synthetic/unknown option, non-blocked, PID/instance mismatch, screen/transcript drift)", async () => {
@@ -401,6 +420,18 @@ describe("Claude AskUserQuestion single-choice answering & safety invariants (PR
       clearClaudeQuestionTranscriptCache();
       expect(await rig.support.resolveApproval!(rig.target, card7.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "already_resolved" });
       expect(rig.sentWrites).toEqual([]);
+
+      // Transient transcript read failure (`unavailable`) -> code "unavailable", 0 keys, and MUST NOT clear the active card ("a failed read is unknown").
+      const card8 = await openCard();
+      await fsp.rm(file, { force: true });
+      clearClaudeQuestionTranscriptCache();
+      expect(await rig.support.resolveApproval!(rig.target, card8.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "rejected", code: "unavailable" });
+      expect(rig.sentWrites).toEqual([]);
+      // Once the transcript file is readable again, the SAME card8 is still active and resolves cleanly!
+      await fsp.writeFile(file, `${JSON.stringify(makeTranscriptEntry({}))}\n`);
+      clearClaudeQuestionTranscriptCache();
+      expect(await rig.support.resolveApproval!(rig.target, card8.id, { type: "answer", answers: [{ id: qid, selectedOptions: ["SQLite"] }] }, rig.signal, rig.ctx())).toMatchObject({ type: "resolved" });
+      expect(rig.sentWrites.map((w) => w.keys)).toEqual([["enter"]]);
     });
   });
 

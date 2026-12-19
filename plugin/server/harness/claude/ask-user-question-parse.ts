@@ -162,7 +162,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
       if (highlighted) cursorCount++;
       const cbMatch = CHECKBOX_PREFIX_RE.exec(label);
       if (cbMatch) { multiSelect = true; checked = cbMatch[1] !== " "; label = cbMatch[2]!.trim(); }
-      const synthetic = SYNTHETIC_OPTION_RE.test(label) || (highlighted && vimEditActive);
+      const synthetic = isSyntheticQuestionOptionLabel(label) || (highlighted && vimEditActive);
       options.push({ index, label, continuationLines: [], highlighted, ...(checked !== undefined ? { checked } : {}), synthetic });
       continue;
     }

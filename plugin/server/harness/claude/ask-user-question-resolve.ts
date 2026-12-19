@@ -183,6 +183,9 @@ export async function resolveClaudeQuestion(
       clearIfActive();
       return reject("already_resolved", "This question was already answered or cancelled in the terminal.", { reason: "transcript_resolved" });
     }
+    if (tx.status === "unavailable") {
+      return reject("unavailable", "Could not verify the session transcript before answering; answer in the terminal.", { reason: "transcript_unavailable" });
+    }
     if (tx.status !== "found" || tx.pending.toolUseId !== active.transcriptToolUseId || !matchScreenWithTranscriptQuestion(live!, tx.pending).matched) {
       clearIfActive();
       return reject("dialog_changed", "The session transcript no longer matches the terminal question; answer in the terminal.", { reason: tx.status === "found" ? "transcript_mismatch" : `transcript_${tx.status}` });

@@ -151,11 +151,14 @@ export function createClaudeTuiDecisionSupport(
                     options: matched.question.options.map((o) => ({ label: o.label, ...(o.description ? { description: o.description } : {}) })),
                     multi: false,
                   };
-                  const candidateBound = matched.question.options.map((o, i) => ({
-                    index: visibleReal[i]!.index,
-                    fullLabel: o.label,
-                    screenLabel: visibleReal[i]!.label,
-                  }));
+                  const candidateBound =
+                    visibleReal.length === matched.question.options.length
+                      ? matched.question.options.map((o, i) => ({
+                          index: visibleReal[i]!.index,
+                          fullLabel: o.label,
+                          screenLabel: visibleReal[i]!.label,
+                        }))
+                      : [];
                   const allClean =
                     parsed.navigable &&
                     !parsed.truncated &&
