@@ -12,6 +12,7 @@ export const E2E_DAEMON_SHARDS = {
     "test/daemon-e2e-lifecycle.integration.ts",
     "test/daemon-e2e-rex.integration.ts",
     "test/daemon-e2e-herdr-core.integration.ts",
+    "test/daemon-e2e-subagents.integration.ts",
   ],
 } as const satisfies Record<string, readonly string[]>;
 

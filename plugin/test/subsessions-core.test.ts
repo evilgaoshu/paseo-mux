@@ -1345,7 +1345,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
             locator: { path: `memory://${id}`, nativeSessionKey: id },
           })),
         openSubagentTranscript: () => makeMemoryReader(runningChildSnap),
-        childTurnState: () => "running" as const,
+        childTurnState: ({ parentSpawn }: { parentSpawn?: ParentSubagentSpawn }) => parentSpawn?.parentOutcome ?? ("running" as const),
       },
     };
 
@@ -1386,6 +1386,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
         "p:tick-2",
       );
       await session.live.reconcile();
+      await new Promise((r) => setTimeout(r, 25));
 
       const childTurns = events.filter(
         (e): e is Extract<ProviderEvent, { type: "session.turn" }> => e.type === "session.turn" && e.sessionId !== "p22-parent",
