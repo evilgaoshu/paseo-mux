@@ -1,8 +1,9 @@
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
-import { confinedRegularSessionPath } from "../../activity.js";
-import type { DiscoveredSubagent, SubagentDiscoveryContext, SubagentSupport, SubagentTurnState } from "../subagent-types.js";
+import { confinedRegularSessionPath, lexicallyInside } from "../../activity.js";
+import { StatWatch, watchDirectoryChanges } from "../../stat-watch.js";
+import type { DiscoveredSubagent, SubagentDiscoveryContext, SubagentSupport, SubagentTurnState, SubagentWatchContext } from "../subagent-types.js";
 import type { HarnessHostContext, TranscriptLocator, TranscriptReader } from "../types.js";
 import { claudeSessionRoots } from "./paths.js";
 import { bounded } from "./tool-detail.js";
@@ -150,9 +151,11 @@ export function createClaudeSubagentSupport(
 
     childTurnState({ discovered, childSnapshot, parentSpawn }): SubagentTurnState {
       if (childSnapshot.unreadable) return null;
-      if (parentSpawn?.parentOutcome) return parentSpawn.parentOutcome;
+      if (parentSpawn?.parentOutcome === "failed" || parentSpawn?.parentOutcome === "canceled") return parentSpawn.parentOutcome;
       if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
       if (childSnapshot.lastTurnEnd === "error") return "failed";
+      if (childSnapshot.turnState === "working") return "running";
+      if (parentSpawn?.parentOutcome === "completed") return "completed";
       const hasPendingGrandchild = Boolean(childSnapshot.subagentSpawns?.some((s) => s.parentOutcome === null));
       if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed" && !hasPendingGrandchild) {
         return "completed";
@@ -161,6 +164,83 @@ export function createClaudeSubagentSupport(
         return "completed";
       }
       return "running";
+    },
+
+    watchForNewSubagents(ctx: SubagentWatchContext): (() => void) | null {
+      const pathCtx = ctx.host ?? (ctx.parentLocator as { pathContext?: HarnessHostContext }).pathContext;
+      const roots = claudeSessionRoots(pathCtx);
+      const allRoots = [...new Set([...roots, ...roots.flatMap((r) => { try { return [realpathSync(r)]; } catch { return []; } })])];
+      const normalParent = lexicallyInside(ctx.parentLocator.path, allRoots);
+      if (!normalParent) return null;
+      const subagentsDir = join(normalParent.slice(0, -".jsonl".length), "subagents");
+
+      let stopped = false;
+      let watchedRealDir: string | null = null;
+      let dirWatchStop: (() => void) | null = null;
+      let lastKey: string | null = null;
+      let sawMissing = false;
+
+      const detachDirWatch = () => {
+        dirWatchStop?.();
+        dirWatchStop = null;
+        watchedRealDir = null;
+      };
+
+      const syncDirWatch = async (): Promise<{ changed: boolean; missing: boolean }> => {
+        if (stopped) return { changed: false, missing: true };
+        const realDir = await resolveConfinedSubagentsDir(ctx.parentLocator.path, false, pathCtx);
+        if (stopped) return { changed: false, missing: true };
+        if (!realDir) {
+          detachDirWatch();
+          const changed = lastKey !== null;
+          lastKey = null;
+          sawMissing = true;
+          return { changed, missing: true };
+        }
+        if (watchedRealDir !== realDir || !dirWatchStop) {
+          detachDirWatch();
+          watchedRealDir = realDir;
+          dirWatchStop = watchDirectoryChanges(realDir, () => {
+            if (!stopped) ctx.onChange();
+          });
+        }
+        const st = await lstat(realDir).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+          detachDirWatch();
+          sawMissing = true;
+          return { changed: false, missing: true };
+        }
+        const key = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.nlink}`;
+        const becameAvailable = sawMissing;
+        sawMissing = false;
+        const changed = becameAvailable || (lastKey !== null && lastKey !== key);
+        lastKey = key;
+        return { changed, missing: false };
+      };
+
+      const statWatch = new StatWatch({
+        path: subagentsDir,
+        fastMs: 2000,
+        idleMs: 10_000,
+        notify: () => {
+          if (stopped) return;
+          void syncDirWatch();
+          ctx.onChange();
+        },
+        poll: async () => {
+          const res = await syncDirWatch();
+          if (res.changed && !stopped) ctx.onChange();
+          return res;
+        },
+      });
+      statWatch.start();
+      void syncDirWatch();
+
+      return () => {
+        stopped = true;
+        statWatch.stop();
+        detachDirWatch();
+      };
     },
   };
 }

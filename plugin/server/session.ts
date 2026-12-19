@@ -4,7 +4,7 @@ import type { HarnessAdapter, PaneObservation, QuotaSnapshot, TranscriptSnapshot
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { chatTitle, terminalTitleOf } from "../shared/labels.js";
 import { capSubmittedMessages, MAX_SUBMITTED_MESSAGES, persistenceOf, sameRef, type Binding } from "./binding.js";
-import { emptyTimelineState, seedTimeline, type TimelineRow } from "./timeline.js";
+import { diffTimeline, emptyTimelineState, seedTimeline, type TimelineEntry, type TimelineRow } from "./timeline.js";
 import { compactTimelineSnapshot } from "./compact-timeline.js";
 import { TurnTracker, type TurnEffect } from "./turns.js";
 import { PromptController } from "./prompt.js";
@@ -104,7 +104,7 @@ export class MuxHarnessSession {
     });
     const lazyNoRef = deps.adapter.binding === "native-ref" && deps.adapter.sessionRefTiming === "lazy" && binding.sessionRef === null;
     this.state = {
-      binding, paneId: null, process: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
+      binding, paneId: null, process: null, locator: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
       pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
       discoveredCommands: [], terminalOverlay: "closed",
@@ -167,10 +167,26 @@ export class MuxHarnessSession {
       this.deps.emit(event);
     }
   }
-  /** Called after every accepted transcript snapshot: terminal-made model/thinking/usage changes surface here. */
+  /** Called after every accepted transcript snapshot: terminal-made model/thinking/usage and live sub-agent changes surface here. */
   onSnapshot(previous: TranscriptSnapshot | null, snapshot: TranscriptSnapshot): void {
     this.config.onSnapshot(previous, snapshot);
     this.publishSnapshotTelemetry(snapshot);
+    this.subsessions.onParentSnapshot(this.state.locator, snapshot);
+  }
+
+  /** Re-diff the current parent snapshot so newly linked live `childSessionId` values upsert parent `sub_agent` cards. */
+  refreshParentSubagentItems(): void {
+    const snap = this.state.snapshot;
+    if (!snap || this.isAborted || this.state.outcome !== "active") return;
+    const updated: Array<{ id: string; entry: TimelineEntry }> = [];
+    const rows = diffTimeline(this.transformSnapshot(snap), this.state.timeline, this.state.binding.submittedMessages, {
+      excludeId: snap.screen?.itemId,
+      onEntry: (id, entry) => { updated.push({ id, entry }); },
+    });
+    for (const row of rows) {
+      this.emit({ type: "timeline.item", sessionId: this.sessionId, item: row.item, timestamp: row.timestamp });
+    }
+    for (const { id, entry } of updated) this.state.timeline.set(id, entry);
   }
 
   /** Re-read passive quota (or apply a freshly fetched snapshot or concise error) and push updated `session.metrics` immediately. */
@@ -386,6 +402,7 @@ export class MuxHarnessSession {
       ? this.persistedImportTitleRow(this.state.binding.importTitle)
       : null;
     if (locator) {
+      this.state.locator = locator;
       this.state.reader = this.adapter.openTranscript(locator);
       const snapshot = await this.state.reader.snapshot(this.signal);
       if (!this.current(generation)) { this.deferred = null; return; }
@@ -691,6 +708,7 @@ export class MuxHarnessSession {
     this.live.stop();
     this.state.reader?.close();
     this.state.reader = null;
+    this.state.locator = null;
     this.subsessions.onParentFreeze(description);
     this.approvals.withdrawAll(title);
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
@@ -706,6 +724,7 @@ export class MuxHarnessSession {
     const generation = this.state.generation;
     const prevReader = this.state.reader;
     this.state.reader = null;
+    this.state.locator = null;
     prevReader?.close();
     this.live.onReaderReplaced();
     if (newInstanceId && this.state.binding.occupant) {
@@ -734,6 +753,7 @@ export class MuxHarnessSession {
     if (!locator || !this.current(generation) || this.state.outcome !== "active") return;
     if (!sameRef(this.state.binding.sessionRef, newRef)) return;
     const reader = this.adapter.openTranscript(locator);
+    this.state.locator = locator;
     this.state.reader = reader;
     this.live.onReaderReplaced();
     const snap = await reader.snapshot(this.signal).catch(() => null);

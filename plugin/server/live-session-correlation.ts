@@ -358,6 +358,7 @@ export async function attachDeferredTranscriptReader(
       return null;
     }
     const reader = session.adapter.openTranscript(locator);
+    state.locator = locator;
     state.reader = reader;
     return { reader, needsInitialScreen: !state.snapshot };
   }
@@ -385,6 +386,7 @@ export async function attachDeferredTranscriptReader(
   }
   if (!locator || !session.current(generation) || state.reader || state.outcome !== "active") return null;
   const reader = session.adapter.openTranscript(locator);
+  state.locator = locator;
   state.reader = reader;
   return { reader, needsInitialScreen: false };
 }

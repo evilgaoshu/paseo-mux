@@ -1,0 +1,435 @@
+import { appendFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { afterEach, describe, expect, it } from "vitest";
+import type { PaneBackendClient } from "../server/backend/composite.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
+import { bindingOf } from "../server/binding.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
+import { createMuxProvider } from "../server/provider.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { capabilitiesFor } from "../server/session-types.js";
+import { mockBackendRequest } from "./fake-backend.js";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function j(obj: Record<string, unknown>): string {
+  return JSON.stringify(obj);
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000, stepMs = 25): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  if (!predicate()) throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+async function makeTempClaudeEnv(sessionId: string, cwd = "/work/live-repo") {
+  const root = await mkdtemp(join(tmpdir(), "pmx-claude-live-"));
+  tempDirs.push(root);
+  const configDir = join(root, "claude-config");
+  const projectDir = join(configDir, "projects", encodeClaudeCwd(cwd));
+  const sessionPath = join(projectDir, `${sessionId}.jsonl`);
+  const sessionDir = join(projectDir, sessionId);
+  const subagentsDir = join(sessionDir, "subagents");
+  await mkdir(projectDir, { recursive: true });
+  return { root, configDir, projectDir, sessionPath, sessionDir, subagentsDir, cwd };
+}
+
+function makeClaudeAgent(sessionId: string, cwd: string, overrides: Partial<AgentInfo> = {}): AgentInfo {
+  return {
+    terminal_id: "tmux:%1",
+    name: "claude",
+    agent: "claude",
+    title: "Claude",
+    terminal_title: null,
+    terminal_title_stripped: null,
+    display_agent: "claude",
+    agent_status: "idle",
+    screen_detection_skipped: false,
+    state_labels: {},
+    tokens: {},
+    agent_session: { source: "tmux:claude", agent: "claude", kind: "id", value: sessionId },
+    workspace_id: "w1",
+    tab_id: "t1",
+    pane_id: "tmux:%1",
+    focused: true,
+    launch_pending: false,
+    interactive_ready: true,
+    state_change_seq: 1,
+    completion_seq: 1,
+    cwd,
+    foreground_cwd: cwd,
+    revision: 1,
+    ...overrides,
+  };
+}
+
+function makeConfig(cwd: string): ProviderSessionConfig {
+  return { cwd, env: {}, mcpServers: {}, settings: {}, persist: true };
+}
+
+async function openLiveClaudeSession(params: {
+  sessionId: string;
+  cwd: string;
+  configDir: string;
+  agentOverrides?: Partial<AgentInfo>;
+  subsessionMaxCount?: number;
+  subsessionMaxItems?: number;
+  subsessionMaxBytes?: number;
+}) {
+  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = params.configDir;
+  const agent = makeClaudeAgent(params.sessionId, params.cwd, params.agentOverrides);
+  const events: ProviderEvent[] = [];
+  const session = new MuxHarnessSession("claude-live", bindingOf(agent, claudeAdapter), {
+    adapter: claudeAdapter,
+    host: { home: params.configDir, env: { CLAUDE_CONFIG_DIR: params.configDir } },
+    subsessionMaxCount: params.subsessionMaxCount,
+    subsessionMaxItems: params.subsessionMaxItems,
+    subsessionMaxBytes: params.subsessionMaxBytes,
+    listAgents: async () => [agent],
+    request: mockBackendRequest(async () => ({
+      type: "pane_process_info",
+      process_info: {
+        pane_id: agent.pane_id,
+        foreground_process_group_id: process.pid,
+        tty: "/dev/pts/1",
+        foreground_processes: [{ pid: process.pid, name: "claude", argv: ["claude"] }],
+      },
+    })),
+    readProcessInstanceId: async () => `pid:${process.pid}:1000`,
+    subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    emit: (ev) => events.push(ev),
+  });
+  try {
+    await session.open(makeConfig(params.cwd), "replay");
+  } finally {
+    if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+  }
+  const pushParentUpdate = async () => {
+    if (!session.state.reader) return;
+    const snap = await session.state.reader.snapshot();
+    const prev = session.state.snapshot;
+    session.state.snapshot = snap;
+    session.refreshParentSubagentItems();
+    session.onSnapshot(prev, snap);
+  };
+  return { session, events, pushParentUpdate };
+}
+
+describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () => {
+  it("streams live parallel & nested depth-2 sub-agents, upserts parent childSessionId, handles late/corrupt meta & half-line JSON, and supports multi-turn resume", async () => {
+    const sid = "sess-live-parallel";
+    const env = await makeTempClaudeEnv(sid);
+    await writeFile(
+      env.sessionPath,
+      `${j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Run parallel and nested" } })}\n`,
+    );
+
+    const { session, events, pushParentUpdate } = await openLiveClaudeSession({
+      sessionId: sid,
+      cwd: env.cwd,
+      configDir: env.configDir,
+    });
+
+    try {
+      // Zero sub-agents initially.
+      expect(events.filter((e) => e.type === "session.opened" && e.sessionId !== "claude-live")).toEqual([]);
+
+      // 1. Parent appends two parallel Agent tool_use calls BEFORE subagents/ dir exists.
+      await appendFile(
+        env.sessionPath,
+        `${[
+          j({
+            type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false,
+            message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-p1", name: "Agent", input: { subagent_type: "Explore", description: "Worker 1" } }] },
+          }),
+          j({
+            type: "assistant", uuid: "a2", parentUuid: "a1", isSidechain: false,
+            message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-p2", name: "Agent", input: { subagent_type: "general-purpose", description: "Worker 2" } }] },
+          }),
+        ].join("\n")}\n`,
+      );
+      await pushParentUpdate();
+
+      // 2. Dynamically create subagents/ dir. Write corrupt meta for p1 first (must NOT link!), valid meta + partial half-line JSON for p2.
+      await mkdir(env.subagentsDir, { recursive: true });
+      await writeFile(join(env.subagentsDir, "agent-ap1.meta.json"), "{corrupt");
+      await writeFile(
+        join(env.subagentsDir, "agent-ap1.jsonl"),
+        `${j({ type: "user", uuid: "p1-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "task 1" } })}\n`,
+      );
+      await writeFile(
+        join(env.subagentsDir, "agent-ap2.meta.json"),
+        j({ agentType: "general-purpose", description: "Worker 2", toolUseId: "tu-p2", spawnDepth: 1, requestShape: "background" }),
+      );
+      await writeFile(
+        join(env.subagentsDir, "agent-ap2.jsonl"),
+        `${j({ type: "user", uuid: "p2-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "task 2" } })}\n{"type":"assistant","uuid":"p2-a1","parentUuid":"p2-u1","isSidechain":true`,
+      );
+
+      // Worker 2 opens live; Worker 1 stays unlinked while meta is corrupt.
+      await waitFor(() => events.some((e) => e.type === "session.opened" && e.sessionId === "tu-p2"));
+      expect(events.some((e) => e.type === "session.opened" && e.sessionId === "tu-p1")).toBe(false);
+      // Parent's sub_agent card for tu-p2 was upserted live with childSessionId!
+      const p2Upsert = events.find(
+        (e) =>
+          e.type === "timeline.item" &&
+          e.sessionId === "claude-live" &&
+          e.item.type === "tool_call" &&
+          e.item.callId === "tu-p2" &&
+          e.item.detail.type === "sub_agent" &&
+          e.item.detail.childSessionId === "tu-p2",
+      );
+      expect(p2Upsert).toBeDefined();
+
+      // 3. Atomically replace Worker 1's corrupt meta with valid meta -> watcher discovers & opens Worker 1!
+      const tmpMeta = join(env.subagentsDir, "agent-ap1.meta.json.tmp.abc");
+      await writeFile(tmpMeta, j({ agentType: "Explore", description: "Worker 1", toolUseId: "tu-p1", spawnDepth: 1, requestShape: "background" }));
+      await rename(tmpMeta, join(env.subagentsDir, "agent-ap1.meta.json"));
+
+      await waitFor(() => events.some((e) => e.type === "session.opened" && e.sessionId === "tu-p1"));
+
+      // 4. Finish half-line JSON on Worker 2 (spawning nested depth-2 child!) and complete Worker 1.
+      await appendFile(
+        join(env.subagentsDir, "agent-ap2.jsonl"),
+        `,"message":{"id":"p2m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu-d2","name":"Agent","input":{"subagent_type":"Explore","description":"Nested Worker"}}]}}\n`,
+      );
+      await writeFile(
+        join(env.subagentsDir, "agent-ad2.meta.json"),
+        j({ agentType: "Explore", description: "Nested Worker", toolUseId: "tu-d2", parentAgentId: "ap2", spawnDepth: 2, finished: true }),
+      );
+      await writeFile(
+        join(env.subagentsDir, "agent-ad2.jsonl"),
+        `${[
+          j({ type: "user", uuid: "d2-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "nested go" } }),
+          j({ type: "assistant", uuid: "d2-a1", parentUuid: "d2-u1", isSidechain: true, message: { id: "d2m1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "nested result" }] } }),
+        ].join("\n")}\n`,
+      );
+
+      // Depth-2 opens under tu-p2 and completes; depth-1's tool_call gets upserted with childSessionId: "tu-d2".
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "tu-d2" && e.state === "completed"));
+      const d2Open = events.find((e): e is Extract<ProviderEvent, { type: "session.opened" }> => e.type === "session.opened" && e.sessionId === "tu-d2");
+      expect(d2Open?.parentSessionId).toBe("tu-p2");
+      expect(events.some((e) => e.type === "timeline.item" && e.sessionId === "tu-p2" && e.item.type === "tool_call" && e.item.detail.type === "sub_agent" && e.item.detail.childSessionId === "tu-d2")).toBe(true);
+
+      // 5. Complete Worker 1 turn 1.
+      await appendFile(
+        join(env.subagentsDir, "agent-ap1.jsonl"),
+        `${j({ type: "assistant", uuid: "p1-a1", parentUuid: "p1-u1", isSidechain: true, message: { id: "p1m1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "turn 1 answer" }] } })}\n`,
+      );
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "tu-p1" && e.turnId === "tu-p1:turn:1" && e.state === "completed"));
+
+      // 6. Multi-turn resume (SendMessage) wakes settled Worker 1 for turn 2!
+      await appendFile(
+        join(env.subagentsDir, "agent-ap1.jsonl"),
+        `${[
+          j({ type: "user", uuid: "p1-u2", parentUuid: "p1-a1", isSidechain: true, message: { role: "user", content: "follow-up question" } }),
+          j({ type: "assistant", uuid: "p1-a2", parentUuid: "p1-u2", isSidechain: true, message: { id: "p1m2", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "turn 2 answer" }] } }),
+        ].join("\n")}\n`,
+      );
+      // Touch meta to trigger dir watcher immediately.
+      await writeFile(
+        join(env.subagentsDir, "agent-ap1.meta.json"),
+        j({ agentType: "Explore", description: "Worker 1", toolUseId: "tu-p1", spawnDepth: 1, requestShape: "background", finished: true }),
+      );
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "tu-p1" && e.turnId === "tu-p1:turn:2" && e.state === "completed"));
+      expect(events.some((e) => e.type === "timeline.item" && e.sessionId === "tu-p1" && e.item.type === "assistant_message" && e.item.text === "turn 2 answer")).toBe(true);
+
+      for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      session.close();
+    }
+  });
+
+  it("cancels ONLY foreground children on parent Stop while background/async children stay running, and flushes finished children before canceling still-running ones on freeze", async () => {
+    const sid = "sess-live-stop-freeze";
+    const env = await makeTempClaudeEnv(sid);
+    await mkdir(env.subagentsDir, { recursive: true });
+    await writeFile(
+      env.sessionPath,
+      `${[
+        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Start fg, bg, and failing" } }),
+        j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-fg", name: "Agent", input: { description: "FG child" } }] } }),
+        j({ type: "assistant", uuid: "a2", parentUuid: "a1", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-bg", name: "Agent", input: { description: "BG child" } }] } }),
+        j({ type: "assistant", uuid: "a3", parentUuid: "a2", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-bg-still", name: "Agent", input: { description: "BG still running" } }] } }),
+        j({ type: "user", uuid: "r2", parentUuid: "a2", isSidechain: false, toolUseResult: { isAsync: true, status: "async_launched", agentId: "abg" }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-bg", content: "launched" }] } }),
+        j({ type: "user", uuid: "r3", parentUuid: "a3", isSidechain: false, toolUseResult: { isAsync: true, status: "async_launched", agentId: "abgstill" }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-bg-still", content: "launched" }] } }),
+      ].join("\n")}\n`,
+    );
+    await writeFile(join(env.subagentsDir, "agent-afg.meta.json"), j({ toolUseId: "tu-fg", requestShape: "foreground" }));
+    await writeFile(join(env.subagentsDir, "agent-afg.jsonl"), `${j({ type: "user", uuid: "fg-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "fg work" } })}\n`);
+    await writeFile(join(env.subagentsDir, "agent-abg.meta.json"), j({ toolUseId: "tu-bg", requestShape: "background" }));
+    await writeFile(join(env.subagentsDir, "agent-abg.jsonl"), `${j({ type: "user", uuid: "bg-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "bg work" } })}\n`);
+    await writeFile(join(env.subagentsDir, "agent-abgstill.meta.json"), j({ toolUseId: "tu-bg-still", requestShape: "background" }));
+    await writeFile(join(env.subagentsDir, "agent-abgstill.jsonl"), `${j({ type: "user", uuid: "bgs-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "bg slow" } })}\n`);
+
+    const { session, events } = await openLiveClaudeSession({ sessionId: sid, cwd: env.cwd, configDir: env.configDir });
+    try {
+      // All 3 started running.
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-fg", state: "started" }));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-bg", state: "started" }));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-bg-still", state: "started" }));
+
+      // 1. Parent Stop (`canceled`): FG child cancels, BG children MUST stay running!
+      session.subsessions.onParentTurnCanceled();
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "tu-fg" && e.state === "canceled"));
+      expect(events.some((e) => e.type === "session.turn" && e.sessionId === "tu-bg" && e.state === "canceled")).toBe(false);
+      expect(events.some((e) => e.type === "session.turn" && e.sessionId === "tu-bg-still" && e.state === "canceled")).toBe(false);
+
+      // 2. Right before parent process exits (`freeze`), tu-bg writes its final completion line, while tu-bg-still is still unfinished.
+      await appendFile(
+        join(env.subagentsDir, "agent-abg.jsonl"),
+        `${j({ type: "assistant", uuid: "bg-a1", parentUuid: "bg-u1", isSidechain: true, message: { id: "bgm1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "finished just before exit" }] } })}\n`,
+      );
+      session.freeze("Agent exited", "Parent Claude process exited.");
+
+      // Final flush emits true `completed` for tu-bg, `canceled` (NEVER completed!) for tu-bg-still, and `session.closed` for all!
+      await waitFor(() => events.some((e) => e.type === "session.closed" && e.sessionId === "tu-bg-still"));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-bg", state: "completed" }));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "tu-bg-still", state: "canceled" }));
+      expect(events.some((e) => e.type === "session.turn" && e.sessionId === "tu-bg-still" && e.state === "completed")).toBe(false);
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-bg" }));
+    } finally {
+      session.close();
+    }
+  });
+
+  it("enforces live caps, remote pane no-op, zero-write routing on live subsessions, and reopen dedup", async () => {
+    const sid = "sess-live-caps";
+    const env = await makeTempClaudeEnv(sid);
+    await mkdir(env.subagentsDir, { recursive: true });
+    await writeFile(
+      env.sessionPath,
+      `${j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Caps" } })}\n`,
+    );
+
+    // 1. Remote pane stays a strict no-op even on live parent updates.
+    const remote = await openLiveClaudeSession({
+      sessionId: sid,
+      cwd: env.cwd,
+      configDir: env.configDir,
+      agentOverrides: { terminal_id: "hc:remote-host/t1", pane_id: "hc:remote-host/p1" },
+    });
+    try {
+      await appendFile(
+        env.sessionPath,
+        `${[
+          j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-c1", name: "Agent", input: { description: "C1" } }] } }),
+          j({ type: "assistant", uuid: "a2", parentUuid: "a1", isSidechain: false, message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-c2", name: "Agent", input: { description: "C2" } }] } }),
+        ].join("\n")}\n`,
+      );
+      await writeFile(join(env.subagentsDir, "agent-ac1.meta.json"), j({ toolUseId: "tu-c1" }));
+      await writeFile(
+        join(env.subagentsDir, "agent-ac1.jsonl"),
+        `${[
+          j({ type: "user", uuid: "c1-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "one" } }),
+          j({ type: "assistant", uuid: "c1-a1", parentUuid: "c1-u1", isSidechain: true, message: { id: "c1m1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "two" }] } }),
+        ].join("\n")}\n`,
+      );
+      await writeFile(join(env.subagentsDir, "agent-ac2.meta.json"), j({ toolUseId: "tu-c2", finished: true }));
+      await writeFile(join(env.subagentsDir, "agent-ac2.jsonl"), `${j({ type: "user", uuid: "c2-u1", parentUuid: null, isSidechain: true, message: { role: "user", content: "capped" } })}\n`);
+      await remote.pushParentUpdate();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(remote.events.filter((e) => e.type === "session.opened" && e.sessionId !== "claude-live")).toEqual([]);
+    } finally {
+      remote.session.close();
+    }
+
+    // 2. Local live caps: maxCount=1 omits tu-c2 with notice; maxItems=1 truncates tu-c1 with notice.
+    const local = await openLiveClaudeSession({
+      sessionId: sid,
+      cwd: env.cwd,
+      configDir: env.configDir,
+      subsessionMaxCount: 1,
+      subsessionMaxItems: 1,
+    });
+    try {
+      expect(local.events.filter((e) => e.type === "session.opened" && e.sessionId !== "claude-live").map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["tu-c1"]);
+      expect(local.events).toContainEqual(expect.objectContaining({ type: "session.notice", notice: expect.objectContaining({ id: "subagent-count-capped" }) }));
+      expect(local.events.some((e) => e.type === "timeline.item" && e.sessionId === "tu-c1" && e.item.id === "tu-c1:truncated")).toBe(true);
+    } finally {
+      local.session.close();
+    }
+
+    // 3. Live provider routing writes ZERO bytes on a live-discovered subsession, and reopen preserves deterministic ID.
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = env.configDir;
+    const requests: Array<{ method: string }> = [];
+    const agent = makeClaudeAgent(sid, env.cwd);
+    const client: PaneBackendClient = {
+      ping: async () => ({ type: "pong", version: "0.1.0", protocol: 1 }),
+      integrationList: async () => ({ type: "integration_list", integrations: [] }),
+      request: mockBackendRequest(async (method) => {
+        requests.push({ method });
+        if (method === "agent.list") return { type: "agents", agents: [agent] };
+        if (method === "pane.list") return { type: "panes", panes: [] };
+        if (method === "pane.process_info") {
+          return { type: "pane_process_info", process_info: { pane_id: agent.pane_id, foreground_process_group_id: process.pid, tty: "/dev/pts/1", foreground_processes: [{ pid: process.pid, name: "claude", argv: ["claude"] }] } };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      dispose: () => {},
+    };
+    const provider = createMuxProvider(claudeAdapter, async () => "/tmp/live-sub.sock", { createClient: async () => client });
+    const conn = await provider.connect({ versions: [1], capabilities: [...capabilitiesFor(claudeAdapter)] });
+    const evs: ProviderEvent[] = [];
+    conn.onEvent((e) => evs.push(e));
+    try {
+      const binding = bindingOf(agent, claudeAdapter);
+      await conn.send({
+        type: "session.open",
+        requestId: "open-live-1",
+        sessionId: "main-live",
+        config: makeConfig(env.cwd),
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await waitFor(() => evs.some((e) => e.type === "session.opened" && e.sessionId === "tu-c1"));
+      requests.length = 0;
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "tu-c1",
+        prompt: { clientMessageId: "live-cm-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "nope" }] } },
+      });
+      await conn.send({ type: "session.interrupt", requestId: "live-int-1", sessionId: "tu-c1" });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(requests.filter((r) => ["pane.send_text", "pane.send_keys", "pane.guarded_send_keys", "pane.interrupt", "agent.prompt", "agent.start"].includes(r.method))).toEqual([]);
+      expect(evs).toContainEqual(expect.objectContaining({ type: "session.prompt_result", sessionId: "tu-c1", clientMessageId: "live-cm-1" }));
+      expect(evs).toContainEqual(expect.objectContaining({ type: "request.failed", requestId: "live-int-1" }));
+
+      // Close & reopen main session: same deterministic IDs, no duplicates.
+      await conn.send({ type: "session.close", requestId: "close-main-1", sessionId: "main-live" });
+      await new Promise((r) => setTimeout(r, 20));
+      evs.length = 0;
+      await conn.send({
+        type: "session.open",
+        requestId: "open-live-2",
+        sessionId: "main-live",
+        config: makeConfig(env.cwd),
+        persistence: { version: 1, data: binding as unknown as Record<string, never> },
+        history: "replay",
+      });
+      await waitFor(() => evs.some((e) => e.type === "session.ready" && e.sessionId === "main-live"));
+      const reopenedIds = evs.filter((e) => e.type === "session.opened" && e.sessionId !== "main-live").map((e) => (e.type === "session.opened" ? e.sessionId : ""));
+      expect(reopenedIds).toEqual(["tu-c1", "tu-c2"]);
+    } finally {
+      await conn.close();
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    }
+  });
+});
