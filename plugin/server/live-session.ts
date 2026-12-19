@@ -481,7 +481,7 @@ export class LiveSession {
     const next = this.serialize(async () => {
       this.queuedReconcile = null;
       const session = this.session;
-      if (session.isAborted || session.state.outcome !== "active" || session.state.switchingSession) return;
+      if (session.isAborted || session.state.outcome !== "active" || session.state.switchingSession || session.state.configuring) return;
       const generation = session.state.generation;
       const wasConnected = session.state.connected;
       try {
@@ -547,6 +547,8 @@ export class LiveSession {
         else this.checkEarlyAbort(generation);
         this.updateUnknownNotice(this.evaluateVerdict(agent.agent_status));
         if (!overlayChecked && !skipOverlay) await reconcileTerminalOverlay(session, agent, generation);
+        if (!session.current(generation) || state.outcome !== "active") return;
+        await session.config.refreshScreenConfigIfIdle(agent, generation);
         if (!session.current(generation) || state.outcome !== "active") return;
         await session.completeInitialValidation(generation);
       } catch (error) {

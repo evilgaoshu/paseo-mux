@@ -11,6 +11,7 @@ import {
   InputValidationFreezeError,
   type ConfigTarget,
   type ConfigureResult,
+  type ConfigureTarget,
   type HarnessConfig,
   type InputMode,
   type InputTarget,
@@ -834,10 +835,13 @@ export function readPiPaneConfig(
 }
 
 export async function configurePiPane(
-  { pid, ref, instanceId }: ConfigTarget,
+  { pid, ref, instanceId }: ConfigureTarget,
   changes: { model?: string; thinkingLevel?: string },
   signal?: AbortSignal,
 ): Promise<ConfigureResult> {
+  if (!ref) {
+    return { type: "rejected", code: "disconnected", message: "The native process identity could not be validated" };
+  }
   if (isBackendInstance(instanceId)) {
     const installed = await piCompanionInstallStatus().then((status) => status.state === "current", () => false);
     return {

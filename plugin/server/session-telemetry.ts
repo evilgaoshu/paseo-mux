@@ -90,10 +90,17 @@ export class SessionTelemetry {
     }
     if (session.deps.negotiatedCapabilities?.includes("session.metrics")) {
       const baseMetrics: ProviderMetric[] = [];
-      if (snapshot?.model) baseMetrics.push({ label: "Model", value: shortModelName(snapshot.model) });
-      if (snapshot?.thinkingLevel !== undefined) {
-        baseMetrics.push({ label: "Thinking", value: snapshot.thinkingLevel === null ? "off" : snapshot.thinkingLevel });
-      }
+      const published = session.config.publishedConfig();
+      const displayModel = published.authoritative ? published.model : (published.model ?? snapshot?.model);
+      const displayThinking = published.authoritative
+        ? published.thinkingOption
+        : published.thinkingOption !== undefined
+          ? published.thinkingOption
+          : snapshot?.thinkingLevel !== undefined
+            ? (snapshot.thinkingLevel === null ? "off" : snapshot.thinkingLevel)
+            : undefined;
+      if (displayModel) baseMetrics.push({ label: "Model", value: shortModelName(displayModel) });
+      if (displayThinking !== undefined) baseMetrics.push({ label: "Thinking", value: displayThinking });
       if (usage.contextWindowUsedTokens !== undefined) {
         if (usage.contextWindowMaxTokens !== undefined && usage.contextWindowMaxTokens > 0) {
           const pct = Math.min(100, Math.round((usage.contextWindowUsedTokens / usage.contextWindowMaxTokens) * 100));

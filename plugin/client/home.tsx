@@ -93,6 +93,7 @@ export interface MuxBindingMeta {
   readonly paneId: string | null;
   readonly workspaceId: string | null;
   readonly canConfigureModel: boolean | null;
+  readonly canConfigureThinking: boolean | null;
   readonly terminalOverlay: TerminalOverlayStateWire | null;
 }
 
@@ -159,6 +160,7 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     paneId?: unknown;
     workspaceId?: unknown;
     canConfigureModel?: unknown;
+    canConfigureThinking?: unknown;
     terminalOverlay?: unknown;
   };
   const parsedBackend = backendKindSchema.safeParse(record.backend);
@@ -170,6 +172,7 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     paneId: typeof record.paneId === "string" && record.paneId.trim() ? record.paneId.trim() : null,
     workspaceId: typeof record.workspaceId === "string" && record.workspaceId.trim() ? record.workspaceId.trim() : null,
     canConfigureModel: typeof record.canConfigureModel === "boolean" ? record.canConfigureModel : null,
+    canConfigureThinking: typeof record.canConfigureThinking === "boolean" ? record.canConfigureThinking : null,
     terminalOverlay: parsedOverlay.success ? parsedOverlay.data : null,
   };
 }
@@ -223,6 +226,7 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     (a.muxMeta?.paneId ?? null) === (b.muxMeta?.paneId ?? null) &&
     (a.muxMeta?.workspaceId ?? null) === (b.muxMeta?.workspaceId ?? null) &&
     (a.muxMeta?.canConfigureModel ?? null) === (b.muxMeta?.canConfigureModel ?? null) &&
+    (a.muxMeta?.canConfigureThinking ?? null) === (b.muxMeta?.canConfigureThinking ?? null) &&
     (a.muxMeta?.terminalOverlay ?? null) === (b.muxMeta?.terminalOverlay ?? null)
   );
 }

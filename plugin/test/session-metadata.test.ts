@@ -6,7 +6,7 @@ import { createMuxProvider } from "../server/provider.js";
 import { bindingOf, persistenceOf, type Binding } from "../server/binding.js";
 import type { AgentInfo, PaneProcessIdentityResult } from "../server/backend/protocol.js";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
-import { supportsConfigure } from "../server/config.js";
+import { supportsConfigure, supportsConfigureModel, supportsConfigureThinking, supportsLiveReadConfig } from "../server/config.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -298,6 +298,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           outcome: "active",
           sessionRef: { kind: "id", value: "fake-session-1" },
           canConfigureModel: false,
+          canConfigureThinking: false,
           terminalOverlay: "closed",
         },
       },
@@ -331,6 +332,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           outcome: "readonly",
           sessionRef: { kind: "id", value: "fake-session-1" },
           canConfigureModel: false,
+          canConfigureThinking: false,
           terminalOverlay: "closed",
         },
       },
@@ -356,6 +358,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
           outcome: "readonly",
           sessionRef: { kind: "id", value: "fake-session-1" },
           canConfigureModel: false,
+          canConfigureThinking: false,
           terminalOverlay: "closed",
         },
       },
@@ -612,6 +615,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
             outcome: "active",
             sessionRef: { kind: "id", value: "fake-session-1" },
             canConfigureModel: false,
+            canConfigureThinking: false,
             terminalOverlay: "closed",
           },
         },
@@ -635,8 +639,11 @@ describe("MuxHarnessSession metadata mirroring", () => {
   });
 
   it("mirrors canConfigureModel=true only for active non-degraded local configuring sessions, and false for degraded, remote, frozen, and non-configuring adapters", async () => {
-    // Sibling adapter capability audit: only Pi implements readConfig + configure.
+    // Sibling adapter capability audit: only Pi currently implements live readConfig + configure.
     expect(supportsConfigure(piAdapter)).toBe(true);
+    expect(supportsConfigureModel(piAdapter)).toBe(true);
+    expect(supportsConfigureThinking(piAdapter)).toBe(true);
+    expect(supportsLiveReadConfig(piAdapter)).toBe(true);
     expect(supportsConfigure(claudeAdapter)).toBe(false);
     expect(supportsConfigure(codexAdapter)).toBe(false);
     expect(supportsConfigure(agyAdapter)).toBe(false);

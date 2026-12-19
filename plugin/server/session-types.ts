@@ -15,7 +15,7 @@ import type { Binding } from "./binding.js";
 import type { TimelineState } from "./timeline.js";
 import type { TurnTracker } from "./turns.js";
 import type { LaunchResult } from "./launch.js";
-import { supportsConfigure, type ModelCache } from "./config.js";
+import { configureCapabilitiesOf, supportsConfigure, type ModelCache } from "./config.js";
 import { supportsApprovals } from "./approvals.js";
 import type { PaseoSessionApi } from "./host.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
@@ -103,6 +103,10 @@ export interface SessionDeps {
   softSlashWorkingConfirmMs?: number;
   /** Tests: override timeout when waiting for a session-switching slash command to confirm ref change (default 2500ms). */
   sessionSwitchTimeoutMs?: number;
+  /** Tests: override timeout when waiting for a TUI slash configure command to confirm (default 3000ms). */
+  configureTimeoutMs?: number;
+  /** Tests: override poll cadence when waiting for a TUI slash configure command to confirm (default 120ms). */
+  configurePollMs?: number;
   /** Tests: override live local process identity reader (default `processInstanceId`). */
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
 }
@@ -192,6 +196,8 @@ export interface SessionState {
   terminalOverlay: TerminalOverlayState;
   /** True while an in-place session-switch slash command is polling for a new session ref (defers reconcile). */
   switchingSession?: boolean;
+  /** True while a TUI slash runtime configure command is executing and polling for confirmation (defers reconcile). */
+  configuring?: boolean;
   tracker: TurnTracker;
 }
 
@@ -233,7 +239,7 @@ export function buildMuxAgentMetadata(
   binding: Pick<Binding, "harness" | "terminalId" | "sessionRef">,
   pane: Pick<AgentInfo, "pane_id" | "workspace_id"> | null,
   outcome: MuxAgentMetadata["outcome"],
-  options?: { canConfigureModel?: boolean; terminalOverlay?: TerminalOverlayState },
+  options?: { canConfigureModel?: boolean; canConfigureThinking?: boolean; terminalOverlay?: TerminalOverlayState },
 ): MuxAgentMetadata | null {
   const backend = backendOfTerminalId(binding.terminalId);
   if (!backend) return null;
@@ -247,6 +253,9 @@ export function buildMuxAgentMetadata(
     outcome,
     sessionRef: binding.sessionRef ? { kind: binding.sessionRef.kind, value: binding.sessionRef.value } : null,
     ...(typeof options?.canConfigureModel === "boolean" ? { canConfigureModel: options.canConfigureModel } : {}),
+    ...(typeof options?.canConfigureThinking === "boolean"
+      ? { canConfigureThinking: options.canConfigureThinking }
+      : {}),
     ...(options?.terminalOverlay !== undefined ? { terminalOverlay: options.terminalOverlay } : {}),
   };
 }
@@ -295,28 +304,48 @@ export function originOptionValue(params: {
   };
 }
 
-/**
- * True only when this validated session can live-switch model/thinking from Paseo:
- * active session, adapter implements `configure` + `readConfig`, local pane, and non-degraded control channel.
- */
-export function canConfigureModel(params: {
+interface CanConfigureParams {
   binding: Pick<Binding, "terminalId" | "occupant">;
   paneId: string | null;
   outcome: SessionState["outcome"];
   adapter: HarnessAdapter;
   degraded: boolean;
-}): boolean {
+  capabilities?: BackendCapabilities;
+}
+
+function canConfigureField(params: CanConfigureParams, field: "model" | "thinking"): boolean {
   const { binding, outcome } = params;
   const occupant = binding.occupant;
+  const caps = configureCapabilitiesOf(params.adapter);
+  const supported = field === "model" ? caps.model : caps.thinking;
+  const transportOk =
+    caps.transport !== "tui-slash" || Boolean(params.capabilities && params.capabilities.guardedWrite !== "none");
   return (
     outcome === "active" &&
-    supportsConfigure(params.adapter) &&
+    supported &&
+    transportOk &&
     Boolean(occupant) &&
     !params.degraded &&
     !occupant!.instanceId.startsWith("backend:") &&
     remoteHostOf(binding.terminalId) === null &&
     (!params.paneId || remoteHostOf(params.paneId) === null)
   );
+}
+
+/**
+ * True only when this validated session can live-switch model from Paseo:
+ * active session, adapter supports live model configure, local pane, non-degraded control channel, and guarded writes for TUI slash.
+ */
+export function canConfigureModel(params: CanConfigureParams): boolean {
+  return canConfigureField(params, "model");
+}
+
+/**
+ * True only when this validated session can live-switch thinking/effort level from Paseo:
+ * active session, adapter supports live thinking configure, local pane, and non-degraded control channel.
+ */
+export function canConfigureThinking(params: CanConfigureParams): boolean {
+  return canConfigureField(params, "thinking");
 }
 
 export function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }

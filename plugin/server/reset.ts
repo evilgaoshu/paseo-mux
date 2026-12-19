@@ -43,7 +43,7 @@ import type { HarnessAdapter, HarnessModel, PromptDeliveryContext } from "./harn
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import { verifySurvivingParentShell } from "./signal-guard.js";
-import { supportsConfigure } from "./config.js";
+import { configureCapabilitiesOf } from "./config.js";
 import { planInPaneResetConfig, type ResetOrigin } from "./reset-config.js";
 
 export type { ResetOrigin };
@@ -415,11 +415,16 @@ export async function resetAgentInPane(
       // Stage 1: Try in-process native reset (`/clear` or `/new`) when `oldRef` is known and not pinned by CLI argv.
       const resetCmd = adapter.inProcessResetCommand;
       const hasArgvPinnedSession = extractSessionRefFromArgv(kind, leaderArgv) !== null;
+      const configCaps = configureCapabilitiesOf(adapter);
+      const canLiveCompanionConfigure =
+        configCaps.transport === "companion" &&
+        (!resetConfigPlan.configureChanges?.model || configCaps.model) &&
+        (!resetConfigPlan.configureChanges?.thinkingLevel || configCaps.thinking);
       let canApplyConfigInProcess = resetConfigPlan.unchanged;
       if (
         !canApplyConfigInProcess &&
         resetConfigPlan.canUseLiveConfigure &&
-        supportsConfigure(adapter) &&
+        canLiveCompanionConfigure &&
         typeof adapter.inputReachable === "function"
       ) {
         const paneCaps = deps.capabilities?.(target.paneId);
@@ -497,8 +502,13 @@ export async function resetAgentInPane(
                 .catch(() => null);
               if (!inspected || inspected.pid !== pid) continue;
 
-              // Best-effort live model/thinking sync when the draft specified a selection on a configurable adapter.
-              if (supportsConfigure(adapter) && !inspected.instanceId.startsWith("backend:") && resetConfigPlan.configureChanges) {
+              // Best-effort live model/thinking sync when the draft specified a selection on a companion-configurable adapter.
+              if (
+                canLiveCompanionConfigure &&
+                !resetConfigPlan.unchanged &&
+                !inspected.instanceId.startsWith("backend:") &&
+                resetConfigPlan.configureChanges
+              ) {
                 await adapter
                   .configure!({ pid, ref: newRef, instanceId: inspected.instanceId }, resetConfigPlan.configureChanges, signal)
                   .catch(() => undefined);
