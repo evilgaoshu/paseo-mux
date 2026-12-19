@@ -62,6 +62,11 @@ export function claudeProjectsDir(ctx: ClaudePathContext = {}): string {
   return join(claudeConfigDir(ctx), "projects");
 }
 
+/** Root directory holding Claude Code plan markdown files (`<configDir>/plans`). */
+export function claudePlansDir(ctx: ClaudePathContext = {}): string {
+  return join(claudeConfigDir(ctx), "plans");
+}
+
 /**
  * Directories under which Claude Code JSONL transcripts may reside.
  * Includes both the configured `CLAUDE_CONFIG_DIR` (when set) and the default `~/.claude/projects`

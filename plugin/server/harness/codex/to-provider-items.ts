@@ -1,7 +1,14 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
-import { codexPlanSignature, extractCodexPlanItems, isCodexUpdatePlanTool } from "./plan.js";
+import {
+  buildCodexPlanToolItem,
+  codexPlanSignature,
+  extractCodexCompletedPlanItem,
+  extractCodexPlanItems,
+  extractCodexProposedPlanFromText,
+  isCodexUpdatePlanTool,
+} from "./plan.js";
 import {
   cancelPendingCodexTools,
   turnBoundary,
@@ -29,6 +36,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
   const responseAssistantByTurn = new Map<number, Set<string>>();
   const responseReasoningByTurn = new Map<number, Set<string>>();
   const responsePlanByTurn = new Map<number, Set<string>>();
+  const responseProposedPlanByTurn = new Map<number, Set<string>>();
   const addSeen = (map: Map<number, Set<string>>, turn: number, text: string) => {
     let set = map.get(turn);
     if (!set) {
@@ -50,8 +58,19 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
         const text = extractCodexUserMessageText(payload.content);
         if (text) addSeen(responseUserByTurn, scanTurn, text);
       } else if (payload.role === "assistant") {
-        const text = extractMessageText(payload.content);
-        if (text) addSeen(responseAssistantByTurn, scanTurn, text);
+        const rawText = extractMessageText(payload.content, Number.MAX_SAFE_INTEGER);
+        if (rawText) {
+          const boundedRaw = bounded(rawText, 32_768);
+          if (boundedRaw) addSeen(responseAssistantByTurn, scanTurn, boundedRaw);
+          const proposed = extractCodexProposedPlanFromText(rawText);
+          if (proposed) {
+            addSeen(responseProposedPlanByTurn, scanTurn, proposed.planText);
+            if (proposed.proseText) {
+              const boundedProse = bounded(proposed.proseText, 32_768);
+              if (boundedProse) addSeen(responseAssistantByTurn, scanTurn, boundedProse);
+            }
+          }
+        }
       }
     } else if (payload.type === "reasoning") {
       const text = extractReasoningText(payload);
@@ -71,6 +90,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
   const timestamps: Record<string, string> = {};
   const pendingTools = new Map<string, PendingCodexToolCall[]>();
   const emittedTurnErrors = new Set<string>();
+  const emittedEventProposedPlans = new Set<string>();
 
   const hasNearbyResponse = (map: Map<number, Set<string>>, turn: number, text: string): boolean => {
     const trimmed = text.trim();
@@ -86,6 +106,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
     if (turnBoundary(rec)) {
       turnIdx++;
       emittedTurnErrors.clear();
+      emittedEventProposedPlans.clear();
     }
     const entry = rec.value;
     const timestamp = nonEmptyString(entry.timestamp);
@@ -116,9 +137,19 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
             const id = makeId("user", nativeId);
             emit({ type: "user_message", id, messageId: nativeId ?? id, text });
           } else if (payload.role === "assistant") {
-            const text = extractMessageText(payload.content);
-            if (!text) break;
-            emit({ type: "assistant_message", id: makeId("assistant", nativeId), text });
+            const rawText = extractMessageText(payload.content, Number.MAX_SAFE_INTEGER);
+            if (!rawText) break;
+            const proposed = extractCodexProposedPlanFromText(rawText);
+            if (proposed) {
+              if (proposed.proseText) {
+                const prose = bounded(proposed.proseText, 32_768);
+                if (prose) emit({ type: "assistant_message", id: makeId("assistant", nativeId), text: prose });
+              }
+              emit(buildCodexPlanToolItem(makeId("plan", nativeId), proposed.planText));
+            } else {
+              const text = bounded(rawText, 32_768);
+              if (text) emit({ type: "assistant_message", id: makeId("assistant", nativeId), text });
+            }
           }
           break;
         }
@@ -288,9 +319,25 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           break;
         }
         case "agent_message": {
-          const text = bounded(payload.message ?? payload.text, 32_768);
+          const rawText = nonEmptyString(payload.message) ?? nonEmptyString(payload.text);
+          if (!rawText) break;
+          const text = bounded(rawText, 32_768);
           if (!text) break;
           if (hasNearbyResponse(responseAssistantByTurn, turnIdx, text)) break;
+          const proposed = extractCodexProposedPlanFromText(rawText);
+          if (proposed) {
+            if (proposed.proseText) {
+              const prose = bounded(proposed.proseText, 32_768);
+              if (prose && !hasNearbyResponse(responseAssistantByTurn, turnIdx, prose)) {
+                emit({ type: "assistant_message", id: makeId("assistant-event"), text: prose });
+              }
+            }
+            if (!responseProposedPlanByTurn.get(turnIdx)?.has(proposed.planText) && !emittedEventProposedPlans.has(proposed.planText)) {
+              emittedEventProposedPlans.add(proposed.planText);
+              emit(buildCodexPlanToolItem(makeId("plan-event"), proposed.planText));
+            }
+            break;
+          }
           emit({ type: "assistant_message", id: makeId("assistant-event"), text });
           break;
         }
@@ -336,6 +383,17 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           break;
         }
         case "item_completed": {
+          const completedPlan = extractCodexCompletedPlanItem(payload);
+          if (completedPlan) {
+            if (
+              !responseProposedPlanByTurn.get(turnIdx)?.has(completedPlan.text) &&
+              !emittedEventProposedPlans.has(completedPlan.text)
+            ) {
+              emittedEventProposedPlans.add(completedPlan.text);
+              emit(buildCodexPlanToolItem(makeId("plan-event", completedPlan.itemId), completedPlan.text));
+            }
+            break;
+          }
           const webItem = mapCodexExtensionWebSearchItem(payload, ordinal, makeId);
           if (webItem) emit(webItem);
           break;
