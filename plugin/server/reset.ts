@@ -159,12 +159,12 @@ export async function resetAgentInPane(
   } catch (error) {
     throw new LaunchError(describe(error), "start_rejected");
   }
-  const planOptions =
-    deps.nativeDefaultSelectable !== undefined
-      ? { nativeDefaultSelectable: deps.nativeDefaultSelectable }
-      : undefined;
-
   const kind = launch.kind;
+  const planOptions = {
+    ...(deps.nativeDefaultSelectable !== undefined ? { nativeDefaultSelectable: deps.nativeDefaultSelectable } : {}),
+    ...(deps.catalogModels ? { catalogModels: deps.catalogModels } : {}),
+    agentKind: kind,
+  };
   const now = deps.now ?? Date.now;
   const sleepFn = deps.sleep ?? defaultSleep;
   const kill = deps.signal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));

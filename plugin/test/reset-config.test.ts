@@ -669,4 +669,147 @@ describe("planInPaneResetConfig", () => {
     );
     expect(canStage1TuiSlashConfigure({ plan: toDefault, caps, paneCaps: guardedPane, catalogModels })).toBe(false);
   });
+
+  it("treats auto-populated catalog default thinking as unchanged only when origin lacks thinking and leaderArgv has no thinking flag (#476)", () => {
+    const cases = [
+      {
+        label: "claude",
+        agentKind: "claude",
+        launchArgs: claudeLaunchArgs,
+        model: "claude-sonnet-4-5",
+        defaultThinking: "high",
+        nonDefaultThinking: "low",
+        bareArgv: ["node", "/bin/claude"],
+        pinnedArgv: ["claude", "--effort", "low"],
+      },
+      {
+        label: "codex",
+        agentKind: "codex",
+        launchArgs: codexLaunchArgs,
+        model: "gpt-5.4-codex",
+        defaultThinking: "medium",
+        nonDefaultThinking: "high",
+        bareArgv: ["codex"],
+        pinnedArgv: ["codex", "--config", "model_reasoning_effort=low"],
+      },
+      {
+        label: "pi",
+        agentKind: "pi",
+        launchArgs: piLaunchArgs,
+        model: "anthropic/claude-sonnet-4-5",
+        defaultThinking: "high",
+        nonDefaultThinking: "low",
+        bareArgv: ["pi"],
+        pinnedArgv: ["pi", "--thinking", "low"],
+      },
+      {
+        label: "agy",
+        agentKind: "agy",
+        launchArgs: agyLaunchArgs,
+        model: "gemini-pro",
+        defaultThinking: "high",
+        nonDefaultThinking: "low",
+        bareArgv: ["agy"],
+        pinnedArgv: ["agy", "--effort", "low"],
+      },
+    ] as const;
+
+    for (const c of cases) {
+      const catalogModels = [
+        {
+          id: c.model,
+          label: c.model,
+          thinkingLevels: ["low", "medium", "high"],
+          defaultThinkingLevel: c.defaultThinking,
+        },
+      ];
+      const origin = { terminalId: "tmux:%1", model: c.model };
+      const planOpts = { catalogModels, agentKind: c.agentKind, nativeDefaultSelectable: false };
+
+      // Auto-populated catalog default thinking (case-insensitive) on a bare argv with no origin thinking -> unchanged.
+      const unchangedPlan = planInPaneResetConfig(
+        c.launchArgs,
+        { ...BASE_CONFIG, model: c.model, thinkingOption: c.defaultThinking.toUpperCase() },
+        origin,
+        c.bareArgv,
+        planOpts,
+      );
+      expect(unchangedPlan.unchanged, `${c.label}: catalog default unchanged`).toBe(true);
+      expect(unchangedPlan.fieldUnchanged, `${c.label}: fieldUnchanged`).toEqual({
+        model: true,
+        thinking: true,
+        mode: true,
+      });
+      // Companion sync (Pi) still receives the requested thinking level.
+      expect(unchangedPlan.syncChanges?.thinkingLevel, `${c.label}: syncChanges`).toBe(c.defaultThinking.toUpperCase());
+
+      // Explicit non-default thinking in draft -> changed (still restarts).
+      const nonDefaultPlan = planInPaneResetConfig(
+        c.launchArgs,
+        { ...BASE_CONFIG, model: c.model, thinkingOption: c.nonDefaultThinking },
+        origin,
+        c.bareArgv,
+        planOpts,
+      );
+      expect(nonDefaultPlan.unchanged, `${c.label}: non-default thinking restarts`).toBe(false);
+      expect(nonDefaultPlan.fieldUnchanged.thinking, `${c.label}: non-default thinking field`).toBe(false);
+
+      // Running process started with an explicit thinking flag -> changed (still restarts).
+      const pinnedArgvPlan = planInPaneResetConfig(
+        c.launchArgs,
+        { ...BASE_CONFIG, model: c.model, thinkingOption: c.defaultThinking },
+        origin,
+        c.pinnedArgv,
+        planOpts,
+      );
+      expect(pinnedArgvPlan.unchanged, `${c.label}: explicit argv thinking flag restarts`).toBe(false);
+
+      // Unknown/missing leaderArgv -> fails closed (changed).
+      for (const unknownArgv of [undefined, null, [] as string[]]) {
+        const unknownPlan = planInPaneResetConfig(
+          c.launchArgs,
+          { ...BASE_CONFIG, model: c.model, thinkingOption: c.defaultThinking },
+          origin,
+          unknownArgv,
+          planOpts,
+        );
+        expect(unknownPlan.unchanged, `${c.label}: unknown argv ${JSON.stringify(unknownArgv)} fails closed`).toBe(false);
+      }
+
+      // Origin already had an explicit different thinkingOption -> changed even when requesting catalog default.
+      const explicitOriginPlan = planInPaneResetConfig(
+        c.launchArgs,
+        { ...BASE_CONFIG, model: c.model, thinkingOption: c.defaultThinking },
+        { ...origin, thinkingOption: c.nonDefaultThinking },
+        c.bareArgv,
+        planOpts,
+      );
+      expect(explicitOriginPlan.unchanged, `${c.label}: explicit origin thinking differs`).toBe(false);
+
+      // Model changed -> unchanged stays false.
+      const modelChangedPlan = planInPaneResetConfig(
+        c.launchArgs,
+        { ...BASE_CONFIG, model: "other-model", thinkingOption: c.defaultThinking },
+        origin,
+        c.bareArgv,
+        planOpts,
+      );
+      expect(modelChangedPlan.unchanged, `${c.label}: model changed`).toBe(false);
+      expect(modelChangedPlan.fieldUnchanged.model, `${c.label}: model field changed`).toBe(false);
+    }
+
+    // Carried-over non-selectable `native-default` resolves effective model from origin.model.
+    const claudeCatalog = [
+      { id: "claude-sonnet-4-5", label: "claude-sonnet-4-5", thinkingLevels: ["low", "high"], defaultThinkingLevel: "high" },
+    ];
+    expect(
+      planInPaneResetConfig(
+        claudeLaunchArgs,
+        { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "high" },
+        { terminalId: "tmux:%1", model: "claude-sonnet-4-5" },
+        ["claude"],
+        { catalogModels: claudeCatalog, agentKind: "claude", nativeDefaultSelectable: false },
+      ).unchanged,
+    ).toBe(true);
+  });
 });
