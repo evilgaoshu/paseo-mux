@@ -186,6 +186,7 @@ interface PreparedSubsession {
 
 interface ActiveSubsession {
   readonly sessionId: string;
+  readonly toolCallId: string;
   turnNumber: number;
   settled: boolean;
   closed: boolean;
@@ -383,7 +384,13 @@ export class SubsessionManager {
         this.session.emit({ type: "session.closed", sessionId: node.sessionId });
         this.session.deps.subsessionRegistry?.release(node.sessionId);
       } else {
-        this.active.set(node.sessionId, { sessionId: node.sessionId, turnNumber: 1, settled, closed: false });
+        this.active.set(node.sessionId, {
+          sessionId: node.sessionId,
+          toolCallId: node.discovered.toolCallId,
+          turnNumber: 1,
+          settled,
+          closed: false,
+        });
       }
     }
 
@@ -428,6 +435,24 @@ export class SubsessionManager {
       this.session.deps.subsessionRegistry?.release(child.sessionId);
     }
     this.active.clear();
+  }
+
+  /** Settle unsettled active subsessions once the parent transcript records an explicit terminal outcome. */
+  onParentSnapshot(snapshot: TranscriptSnapshot): void {
+    if (this.closed || this.session.isAborted || this.session.state.outcome !== "active") return;
+    if (this.active.size === 0 || snapshot.unreadable || !snapshot.subagentSpawns?.length) return;
+    const outcomeByToolCallId = new Map<string, SubagentTerminalStatus>();
+    for (const spawn of snapshot.subagentSpawns) {
+      if (spawn.parentOutcome !== null) outcomeByToolCallId.set(spawn.toolCallId, spawn.parentOutcome);
+    }
+    if (outcomeByToolCallId.size === 0) return;
+    for (const child of this.active.values()) {
+      if (child.closed || child.settled) continue;
+      const outcome = outcomeByToolCallId.get(child.toolCallId);
+      if (!outcome) continue;
+      child.settled = true;
+      this.emitTerminalTurn(child.sessionId, `${child.sessionId}:turn:${child.turnNumber}`, outcome);
+    }
   }
 
   onParentFreeze(message = "Parent session became read-only."): void { this.teardownActive(message); }

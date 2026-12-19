@@ -167,10 +167,11 @@ export class MuxHarnessSession {
       this.deps.emit(event);
     }
   }
-  /** Called after every accepted transcript snapshot: terminal-made model/thinking/usage changes surface here. */
+  /** Called after every accepted transcript snapshot: terminal-made model/thinking/usage and sub-agent outcomes surface here. */
   onSnapshot(previous: TranscriptSnapshot | null, snapshot: TranscriptSnapshot): void {
     this.config.onSnapshot(previous, snapshot);
     this.publishSnapshotTelemetry(snapshot);
+    this.subsessions.onParentSnapshot(snapshot);
   }
 
   /** Re-read passive quota (or apply a freshly fetched snapshot or concise error) and push updated `session.metrics` immediately. */

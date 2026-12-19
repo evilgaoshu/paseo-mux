@@ -1280,4 +1280,144 @@ describe("subsession core contract, routing, isolation & caps", () => {
     expect(directEvents).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: "tu-done" }));
     for (const ev of directEvents) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
   });
+
+  it("settles running subsessions once parent transcript records explicit terminal outcomes without false or duplicate turns (P2-2)", async () => {
+    const makeParentSnap = (
+      outcomes: Record<"tu-comp" | "tu-fail" | "tu-canc" | "tu-still", "completed" | "failed" | "canceled" | null>,
+      extraItemId?: string,
+    ): TranscriptSnapshot => {
+      const spawns: ParentSubagentSpawn[] = (["tu-comp", "tu-fail", "tu-canc", "tu-still"] as const).map((id) => ({
+        toolCallId: id,
+        timelineItemId: `p:${id}`,
+        parentOutcome: outcomes[id],
+      }));
+      const items = [
+        ...spawns.map((s) => ({
+          id: s.timelineItemId,
+          type: "tool_call" as const,
+          callId: s.toolCallId,
+          name: "Agent",
+          detail: { type: "sub_agent" as const, log: "" },
+          status: (s.parentOutcome ?? "running") as "running" | "completed" | "failed" | "canceled",
+          error: null,
+        })),
+        ...(extraItemId ? [{ id: extraItemId, type: "assistant_message" as const, text: `update ${extraItemId}` }] : []),
+      ];
+      return makeSnapshot({
+        items,
+        chainIds: items.map((i) => i.id),
+        chainHead: items.at(-1)!.id,
+        subagentSpawns: spawns,
+      });
+    };
+
+    let currentParent: TranscriptSnapshot | Error = makeParentSnap({
+      "tu-comp": null,
+      "tu-fail": null,
+      "tu-canc": null,
+      "tu-still": null,
+    });
+    const runningChildSnap = makeSnapshot({
+      items: [{ id: "c:u1", type: "user_message", text: "working..." }],
+      chainIds: ["c:u1"],
+      chainHead: "c:u1",
+      turnState: "working",
+    });
+    const base = makeFakeAdapter();
+    const adapter = {
+      ...base,
+      openTranscript: (): TranscriptReader => ({
+        async snapshot() {
+          if (currentParent instanceof Error) throw currentParent;
+          return currentParent;
+        },
+        subscribe: () => () => {},
+        close() {},
+      }),
+      subagents: {
+        supportsNesting: false,
+        discover: async () =>
+          (["tu-comp", "tu-fail", "tu-canc", "tu-still"] as const).map((id) => ({
+            canonicalId: id,
+            parentCanonicalId: null,
+            toolCallId: id,
+            parentTimelineItemId: `p:${id}`,
+            locator: { path: `memory://${id}`, nativeSessionKey: id },
+          })),
+        openSubagentTranscript: () => makeMemoryReader(runningChildSnap),
+        childTurnState: () => "running" as const,
+      },
+    };
+
+    const events: ProviderEvent[] = [];
+    const agent = makeAgent();
+    const session = new MuxHarnessSession("p22-parent", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open(sessionConfig, "replay");
+      // All 4 opened in running state (`started`).
+      for (const id of ["tu-comp", "tu-fail", "tu-canc", "tu-still"]) {
+        expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: id, state: "started" }));
+      }
+      events.length = 0;
+
+      // 1. Parent update still has parentOutcome === null for all -> ZERO terminal turns emitted.
+      currentParent = makeParentSnap({ "tu-comp": null, "tu-fail": null, "tu-canc": null, "tu-still": null }, "p:tick-1");
+      await session.live.reconcile();
+      expect(events.filter((e) => e.type === "session.turn" && e.sessionId !== "p22-parent")).toEqual([]);
+
+      // 2. Transient parent transcript read failure -> ZERO terminal turns emitted (unknown != finished).
+      currentParent = new Error("ENOENT transient");
+      await session.live.reconcile();
+      expect(events.filter((e) => e.type === "session.turn" && e.sessionId !== "p22-parent")).toEqual([]);
+
+      // 3. Explicit parent outcomes arrive for 3 children while tu-still stays null.
+      currentParent = makeParentSnap(
+        { "tu-comp": "completed", "tu-fail": "failed", "tu-canc": "canceled", "tu-still": null },
+        "p:tick-2",
+      );
+      await session.live.reconcile();
+
+      const childTurns = events.filter(
+        (e): e is Extract<ProviderEvent, { type: "session.turn" }> => e.type === "session.turn" && e.sessionId !== "p22-parent",
+      );
+      expect(childTurns.map((e) => [e.sessionId, e.state])).toEqual([
+        ["tu-comp", "completed"],
+        ["tu-fail", "failed"],
+        ["tu-canc", "canceled"],
+      ]);
+      expect(childTurns.some((e) => e.sessionId === "tu-still")).toBe(false);
+
+      // 4. Subsequent parent snapshot must NOT emit duplicate terminal turns for already-settled children.
+      events.length = 0;
+      currentParent = makeParentSnap(
+        { "tu-comp": "completed", "tu-fail": "failed", "tu-canc": "canceled", "tu-still": null },
+        "p:tick-3",
+      );
+      await session.live.reconcile();
+      expect(events.filter((e) => e.type === "session.turn" && e.sessionId !== "p22-parent")).toEqual([]);
+
+      // 5. Closing chat cancels ONLY tu-still; settled children emit session.closed with NO duplicate turn.
+      session.close();
+      const closeChildTurns = events.filter(
+        (e): e is Extract<ProviderEvent, { type: "session.turn" }> => e.type === "session.turn" && e.sessionId !== "p22-parent",
+      );
+      expect(closeChildTurns.map((e) => [e.sessionId, e.state])).toEqual([["tu-still", "canceled"]]);
+      for (const id of ["tu-comp", "tu-fail", "tu-canc", "tu-still"]) {
+        expect(events).toContainEqual(expect.objectContaining({ type: "session.closed", sessionId: id }));
+      }
+      for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      session.close();
+    }
+  });
 });
