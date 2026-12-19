@@ -1,5 +1,6 @@
 import { record, string, type ClaudeEntry, type Row } from "./transcript.js";
 
+const TASK_NOTIFICATION_PREFIX_RE = /^<task-notification(?:\s*\/?>|\s)/;
 const SYNTHETIC_USER_PREFIX_RE =
   /^<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name|bash-input|bash-stdout|bash-stderr|task-notification)(?:\s*\/?>|\s)/;
 
@@ -156,6 +157,39 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
     if (!joined && hasImage) return "[Image attached]";
   }
   return undefined;
+}
+
+export function isClaudeTaskNotificationEntry(entry: ClaudeEntry): boolean {
+  if (entry.type === "attachment") {
+    const attachment = record(entry.raw.attachment);
+    return (
+      attachment?.type === "queued_command" &&
+      typeof attachment.prompt === "string" &&
+      TASK_NOTIFICATION_PREFIX_RE.test(attachment.prompt.trimStart())
+    );
+  }
+  if (entry.type !== "user") return false;
+  if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return false;
+  const originKind = string(record(entry.raw.origin)?.kind);
+  const turnOrigin = string(entry.raw.turnOrigin);
+  if (originKind === "human" || turnOrigin === "human") return false;
+  if (originKind === "task-notification" || turnOrigin === "task_notification") return true;
+  const content = record(entry.raw.message)?.content;
+  if (typeof content === "string") {
+    return TASK_NOTIFICATION_PREFIX_RE.test(content.trimStart());
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      const part = record(block);
+      if (part?.type === "text" && typeof part.text === "string" && part.text) {
+        parts.push(part.text);
+      }
+    }
+    const joined = parts.join("\n").trimStart();
+    return joined.length > 0 && TASK_NOTIFICATION_PREFIX_RE.test(joined);
+  }
+  return false;
 }
 
 export function hasToolResultBlocks(entry: ClaudeEntry): boolean {

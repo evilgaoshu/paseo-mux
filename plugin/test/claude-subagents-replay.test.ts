@@ -446,24 +446,39 @@ describe("Claude sub-agent historical replay", () => {
     expect(disc2).toEqual([]);
   });
 
-  it("never leaks sidechain, queue-operation, or task-notification entries into parent turn state or user bubbles", () => {
-    const snap = parseClaudeSnapshot(
+  it("never leaks sidechain or queue-operation into parent turn state, and transitions to working (without user bubble) on <task-notification>", () => {
+    const baseLines = [
+      j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Start" } }),
+      j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "text", text: "Started" }], stop_reason: "end_turn" } }),
+      j({ type: "assistant", uuid: "side1", parentUuid: "a1", isSidechain: true, message: { id: "ms1", role: "assistant", model: "evil-sidechain-model", content: [{ type: "text", text: "sidechain leak" }], stop_reason: "tool_use" } }),
+      j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a1", pendingBackgroundAgentCount: 2 }),
+      j({ type: "queue-operation", operation: "enqueue", content: "<task-notification><status>completed</status></task-notification>" }),
+      j({ type: "queue-operation", operation: "dequeue" }),
+    ];
+
+    // queue-operation and sidechain alone MUST stay idle with completed turn end.
+    const beforeNotif = parseClaudeSnapshot(baseLines, "claude:pollute");
+    expect(beforeNotif.turnState).toBe("idle");
+    expect(beforeNotif.lastTurnEnd).toBe("completed");
+    expect(beforeNotif.lastSystemTurnStartId).toBeUndefined();
+    expect(beforeNotif.model).toBe("claude-sonnet-4-5");
+    expect(beforeNotif.items.filter((i) => i.type === "user_message").map((i) => i.text)).toEqual(["Start"]);
+    expect(beforeNotif.items.some((i) => i.type === "assistant_message" && i.text.includes("sidechain leak"))).toBe(false);
+
+    // Once the user <task-notification> entry lands, no user_message bubble is emitted,
+    // but parent turnState transitions to working and clears lastTurnEnd.
+    const afterNotif = parseClaudeSnapshot(
       [
-        j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Start" } }),
-        j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "text", text: "Started" }], stop_reason: "end_turn" } }),
-        j({ type: "assistant", uuid: "side1", parentUuid: "a1", isSidechain: true, message: { id: "ms1", role: "assistant", model: "evil-sidechain-model", content: [{ type: "text", text: "sidechain leak" }], stop_reason: "tool_use" } }),
-        j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a1", pendingBackgroundAgentCount: 2 }),
-        j({ type: "queue-operation", operation: "enqueue", content: "<task-notification><status>completed</status></task-notification>" }),
-        j({ type: "queue-operation", operation: "dequeue" }),
+        ...baseLines,
         j({ type: "user", uuid: "tn1", parentUuid: "td1", isSidechain: false, origin: { kind: "task-notification" }, turnOrigin: "task_notification", promptSource: "system", message: { role: "user", content: "<task-notification><task-id>a1</task-id><tool-use-id>tu1</tool-use-id><status>completed</status></task-notification>" } }),
       ],
       "claude:pollute",
     );
-    expect(snap.turnState).toBe("idle");
-    expect(snap.lastTurnEnd).toBe("completed");
-    expect(snap.model).toBe("claude-sonnet-4-5");
-    expect(snap.items.filter((i) => i.type === "user_message").map((i) => i.text)).toEqual(["Start"]);
-    expect(snap.items.some((i) => i.type === "assistant_message" && i.text.includes("sidechain leak"))).toBe(false);
+    expect(afterNotif.turnState).toBe("working");
+    expect(afterNotif.lastTurnEnd).toBeUndefined();
+    expect(afterNotif.lastTurnEndId).toBeUndefined();
+    expect(afterNotif.lastSystemTurnStartId).toBe("tn1");
+    expect(afterNotif.items.filter((i) => i.type === "user_message").map((i) => i.text)).toEqual(["Start"]);
   });
 
   it("ignores human prompts quoting <task-notification> and parses multiple blocks in one task-notification", () => {
