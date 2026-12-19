@@ -2,7 +2,7 @@
 
 Use Paseo on desktop or phone to chat with Claude Code, Codex, Antigravity (`agy`), Pi, and selected other CLI agents running in `herdr-core`, **Rex (Experimental)**, and `tmux` panes. Each agent keeps running in its own terminal pane while Paseo gives you an attached chat and, on backends that support attach, a live terminal tab connected to the same process.
 
-**Rex (Experimental)** and **Generic (Mux · Experimental)** are functional and usable, but feature-frozen (security fixes only), with narrower coverage and lower stability than `herdr-core`, `tmux`, Claude Code, Codex, Antigravity, and Pi.
+**Rex (Experimental)** and **Generic (Mux · Experimental)** are functional and usable, with narrower coverage and lower stability than `herdr-core`, `tmux`, Claude Code, Codex, Antigravity, and Pi. Rex is a supported backend for the core scenarios (agent discovery and status, chat, sending messages, approvals and Stop, **+ New** and close, reconnect); Generic is feature-frozen (security fixes only).
 
 ## How it works
 

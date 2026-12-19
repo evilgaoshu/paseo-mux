@@ -16,7 +16,7 @@ Each chat belongs to one Mux provider. The provider is picked by the agent the b
 
 Every agent keeps running in its herdr-core, Rex (Experimental) or tmux pane. Paseo and the terminal talk to the same process, so you can switch between them at any time.
 
-> **Experimental backends & adapters:** **Rex** and **Generic** are marked **Experimental** and are feature-frozen (best-effort support; security fixes only) — both are functional and usable, but have narrower coverage and lower stability than `tmux` / `herdr-core` and Claude Code / Codex / Antigravity / Pi, and their interfaces may change.
+> **Experimental backends & adapters:** **Rex** and **Generic** are marked **Experimental** — both are functional and usable, but have narrower coverage and lower stability than `tmux` / `herdr-core` and Claude Code / Codex / Antigravity / Pi, and their interfaces may change. **Rex** is a supported backend for the core scenarios (agent discovery and status, chat, sending messages, approvals and Stop, `+ New` and close, reconnect), and bugs in them get fixed. **Generic** is best-effort and feature-frozen (security fixes only).
 
 ## The Mux screen
 
