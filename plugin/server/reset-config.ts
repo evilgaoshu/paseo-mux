@@ -2,6 +2,7 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { BackendCapabilities } from "./backend/pane-backend.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
+import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
 import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
 import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
 import type { ResetResolvedConfig } from "./launch.js";
@@ -179,6 +180,42 @@ export interface ResetConfigPlanOptions {
    * is treated as a carried-over placeholder rather than an explicit reset to CLI default.
    */
   readonly nativeDefaultSelectable?: boolean;
+  /**
+   * Optional catalog models so an auto-populated catalog default thinking option (e.g. Paseo 0.22+
+   * resolving `defaultThinkingOptionId` for the carried-over model) is not mistaken for a user-initiated
+   * thinking change when the origin session reported no explicit thinking level and `leaderArgv` has none.
+   *
+   * Trade-off: Paseo's `session.open` config does not distinguish an auto-populated catalog default from a
+   * manual click of that same default value. If a pane's local environment overrode the CLI's default
+   * thinking away from the daemon's catalog default without passing a CLI flag, selecting that catalog
+   * default explicitly will stay in-place; any non-default choice, explicit `origin.thinkingOption`, or
+   * explicit thinking flag in `leaderArgv` still triggers a restart.
+   */
+  readonly catalogModels?: readonly HarnessModel[] | null;
+  /** Launch agent kind (from `adapter.launch.kind`), used with `stripSessionArgsFromArgv` to inspect `leaderArgv`. */
+  readonly agentKind?: string;
+}
+
+function matchesCatalogDefaultThinking(
+  catalogModels: readonly HarnessModel[] | null | undefined,
+  effectiveModel: string,
+  requestedThinking: string,
+): boolean {
+  if (!catalogModels?.length || !effectiveModel || !requestedThinking) return false;
+  const entry = catalogModels.find((candidate) => candidate.id === effectiveModel);
+  const defaultThinking = entry?.defaultThinkingLevel?.trim().toLowerCase();
+  return Boolean(defaultThinking && defaultThinking === requestedThinking.toLowerCase());
+}
+
+function leaderArgvHasExplicitThinkingFlag(
+  agentKind: string | undefined,
+  leaderArgv: readonly string[] | null | undefined,
+): boolean {
+  // Fail closed when argv or agent kind is unavailable: unknown argv never proves no thinking flag was set.
+  if (!agentKind || !leaderArgv || leaderArgv.length === 0) return true;
+  const preserved = stripSessionArgsFromArgv(agentKind, leaderArgv, [], {});
+  const withoutThinking = stripSessionArgsFromArgv(agentKind, leaderArgv, [], { thinking: true });
+  return !sameStringArray(preserved, withoutThinking);
 }
 
 function planFields(
@@ -202,12 +239,23 @@ function planFields(
         : launchArgsFn({ ...config, model: value, thinkingOption: undefined, mode: undefined }),
     leaderArgv,
   );
-  const thinking = planField(
-    trimmedString(config.thinkingOption),
-    trimmedString(origin.thinkingOption),
+  const rawRequestedThinking = trimmedString(config.thinkingOption);
+  const rawOriginThinking = trimmedString(origin.thinkingOption);
+  let thinking = planField(
+    rawRequestedThinking,
+    rawOriginThinking,
     (value) => launchArgsFn({ ...config, model: undefined, thinkingOption: value, mode: undefined }),
     leaderArgv,
   );
+  if (!thinking.unchanged && !rawOriginThinking && model.unchanged && rawRequestedThinking) {
+    const effectiveModel = requestedModel || trimmedString(origin.model);
+    if (
+      matchesCatalogDefaultThinking(options?.catalogModels, effectiveModel, rawRequestedThinking) &&
+      !leaderArgvHasExplicitThinkingFlag(options?.agentKind, leaderArgv)
+    ) {
+      thinking = { unchanged: true, clear: false };
+    }
+  }
   const mode = planField(
     trimmedString(config.mode),
     trimmedString(origin.mode),

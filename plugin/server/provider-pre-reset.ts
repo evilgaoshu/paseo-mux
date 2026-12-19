@@ -12,9 +12,34 @@ import {
   PRE_RESET_TIMEOUT_MS,
   waitForFreshRef,
   type PreResetOutcome,
+  type PreResetStore,
 } from "./origin-pre-reset.js";
 
 const NOT_ARCHIVED = Symbol("not-archived");
+
+interface PendingPreResetInput {
+  input: SessionOpenInput;
+  origin: ParsedOrigin;
+}
+
+/**
+ * Latest draft probe payload for pre-resets still waiting on `archivedRecently` (before reset starts).
+ * A pre-`/clear` controls probe or early unhydrated draft probe can reserve `store` before `/clear`
+ * archives the origin chat; updating `latest` lets the confirmed reset use the hydrated draft config/origin.
+ *
+ * Residual window: once `archivedRecently` confirms the archive, `pending` is removed and frozen so a
+ * late probe arriving while reset is already in flight cannot mutate it or start a second reset.
+ */
+const pendingInputsByStore = new WeakMap<PreResetStore, Map<string, PendingPreResetInput>>();
+
+function pendingInputsFor(store: PreResetStore): Map<string, PendingPreResetInput> {
+  let map = pendingInputsByStore.get(store);
+  if (!map) {
+    map = new Map();
+    pendingInputsByStore.set(store, map);
+  }
+  return map;
+}
 
 /**
  * Start the eager `/clear` reset for a draft probe that carries `muxOrigin` (see `origin-pre-reset.ts`). Runs in the
@@ -31,7 +56,16 @@ export function startOriginPreReset(
   const store = ctx.preResets;
   const getPaseo = ctx.hooks.getPaseo;
   if (!store || !getPaseo || !ctx.adapter.launch || ctx.isClosed() || hasWorkspaceOption) return;
-  if (ctx.consumedOrigins.has(origin.agentId) || store.has(origin.agentId)) return;
+  if (ctx.consumedOrigins.has(origin.agentId)) return;
+  const pendingMap = pendingInputsFor(store);
+  if (store.has(origin.agentId)) {
+    const pending = pendingMap.get(origin.agentId);
+    if (pending) {
+      pending.input = input;
+      pending.origin = origin;
+    }
+    return;
+  }
   let settle!: (outcome: PreResetOutcome | null) => void;
   const outcomePromise = new Promise<PreResetOutcome | null>((resolve) => {
     settle = resolve;
@@ -41,20 +75,26 @@ export function startOriginPreReset(
     outcome: outcomePromise,
   };
   if (!store.start(origin.agentId, entry)) return;
-  void runPreReset(ctx, input, origin, getPaseo).then(
+  const pending: PendingPreResetInput = { input, origin };
+  pendingMap.set(origin.agentId, pending);
+  void runPreReset(ctx, pending, pendingMap, getPaseo).then(
     (outcome) => {
+      if (pendingMap.get(origin.agentId) === pending) pendingMap.delete(origin.agentId);
       // No recent archive yet (a probe before `/clear`, or a restored draft): let a later probe try again.
       if (outcome === NOT_ARCHIVED) store.release(origin.agentId, entry);
       settle(outcome === NOT_ARCHIVED ? null : outcome);
     },
-    () => settle(null),
+    () => {
+      if (pendingMap.get(origin.agentId) === pending) pendingMap.delete(origin.agentId);
+      settle(null);
+    },
   );
 }
 
 async function runPreReset(
   ctx: ProviderOpenContext,
-  input: SessionOpenInput,
-  origin: ParsedOrigin,
+  pending: PendingPreResetInput,
+  pendingMap: Map<string, PendingPreResetInput>,
   getPaseo: NonNullable<ProviderOpenContext["hooks"]["getPaseo"]>,
 ): Promise<PreResetOutcome | null | typeof NOT_ARCHIVED> {
   const controller = new AbortController();
@@ -62,7 +102,10 @@ async function runPreReset(
   const signal = controller.signal;
   let deps: PinnedSessionDeps | undefined;
   try {
-    if (!(await archivedRecently(getPaseo(), origin.agentId, signal))) return NOT_ARCHIVED;
+    if (!(await archivedRecently(getPaseo(), pending.origin.agentId, signal))) return NOT_ARCHIVED;
+    // Freeze the latest hydrated probe payload once archive is confirmed and before any reset work begins.
+    if (pendingMap.get(pending.origin.agentId) === pending) pendingMap.delete(pending.origin.agentId);
+    const { input, origin } = pending;
     if (ctx.isClosed() || signal.aborted) return null;
     deps = await ctx.sessionDeps();
     let nativeDefaultSelectable = true;
