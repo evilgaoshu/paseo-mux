@@ -18,6 +18,8 @@ const COMPOSER_PROMPT_RE = /^\s*❯(?:\s|$)/;
 const VIM_EDIT_FOOTER_RE = /\bctrl\+g\s+to\s+edit\s+in\s+vim\b/i;
 const SWITCH_TABS_FOOTER_RE = /←\/→\s+to\s+switch/i;
 const MULTI_SELECT_FOOTER_RE = /\bspace\s+to\s+toggle\b/i;
+const UPWARD_SCROLL_RE = /[↑▲]|\babove\b/i;
+const ESC_OR_AMEND_RE = /\b(?:esc\s+to\s+cancel|tab\s+to\s+amend)\b/i;
 
 export interface ParsedClaudeQuestionOption {
   readonly index: number;
@@ -63,40 +65,53 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   const plain = stripAnsi(screenText).replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
   if (isTerminalOnlyConfirmScreen(plain)) return null;
   const lines = plain.split("\n").map((line) => line.trimEnd());
+  while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
+  if (lines.length === 0) return null;
 
   let footerIdx = -1;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
     if (QUESTION_FOOTER_RE.test(lines[i]!)) { footerIdx = i; break; }
   }
+  if (footerIdx < 0) return null;
+  for (let i = footerIdx + 1; i < lines.length; i++) {
+    const trailing = lines[i]!;
+    if (HORIZONTAL_RULE_RE.test(trailing) || NUMBERED_OPTION_RE.test(trailing) || ESC_OR_AMEND_RE.test(trailing)) return null;
+  }
+
+  let ruleIdx = -1;
+  for (let i = footerIdx - 1; i >= 0; i--) {
+    if (HORIZONTAL_RULE_RE.test(lines[i]!)) { ruleIdx = i; break; }
+  }
 
   let headerIdx = -1;
-  let ruleIdx = -1;
   let header = "";
   let multiQuestion = false;
   let topCutOff = false;
 
-  for (let i = footerIdx >= 0 ? footerIdx - 1 : lines.length - 1; i >= 1; i--) {
-    const single = SINGLE_QUESTION_HEADER_RE.exec(lines[i]!);
-    const multi = single ? null : MULTI_QUESTION_HEADER_RE.exec(lines[i]!);
-    if (!single && !multi) continue;
-    let foundRule = -1;
-    for (let j = i - 1; j >= Math.max(0, i - 2); j--) {
-      if (HORIZONTAL_RULE_RE.test(lines[j]!)) { foundRule = j; break; }
-      if (lines[j]!.trim().length > 0) break;
+  if (ruleIdx >= 0) {
+    for (let i = ruleIdx + 1; i < Math.min(footerIdx, ruleIdx + 3); i++) {
+      const candidate = lines[i]!;
+      if (candidate.trim().length === 0) continue;
+      const single = SINGLE_QUESTION_HEADER_RE.exec(candidate);
+      const multi = single ? null : MULTI_QUESTION_HEADER_RE.exec(candidate);
+      if (!single && !multi) return null;
+      headerIdx = i;
+      multiQuestion = multi !== null;
+      header = (single ? single[1] : multi![1])!.trim();
+      break;
     }
-    if (foundRule < 0) continue;
-    headerIdx = i; ruleIdx = foundRule; multiQuestion = multi !== null;
-    header = (single ? single[1] : multi![1])!.trim();
-    break;
-  }
-
-  if (headerIdx < 0) {
-    if (footerIdx < 0 || !lines.slice(Math.max(0, footerIdx - 3), footerIdx).some((l) => SCROLL_OVERFLOW_INDICATOR_RE.test(l))) return null;
-    topCutOff = true; header = "Question"; multiQuestion = SWITCH_TABS_FOOTER_RE.test(lines[footerIdx]!);
+    if (headerIdx < 0) return null;
+  } else {
+    const preFooter = lines.slice(Math.max(0, footerIdx - 3), footerIdx);
+    const hasUpwardScrollOff = preFooter.some((l) => SCROLL_OVERFLOW_INDICATOR_RE.test(l) && UPWARD_SCROLL_RE.test(l));
+    if (!hasUpwardScrollOff) return null;
+    topCutOff = true;
+    header = "Question";
+    multiQuestion = SWITCH_TABS_FOOTER_RE.test(lines[footerIdx]!);
   }
 
   const bodyStart = headerIdx >= 0 ? headerIdx + 1 : 0;
-  const bodyEnd = footerIdx >= 0 ? footerIdx : lines.length;
+  const bodyEnd = footerIdx;
   if (headerIdx >= 0 && hasLiveComposerBelow(lines, bodyStart)) return null;
 
   if (ruleIdx >= 0) {

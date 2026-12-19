@@ -68,6 +68,10 @@ export function createClaudeTuiDecisionSupport(
 
       if (ctx.status === "blocked" && paneId) {
         const screen = await readVisibleScreen(ctx, paneId, signal).catch(() => null);
+        if (screen === null && state.active) {
+          // A failed read is `unknown`: preserve the active question card instead of clearing/falling through.
+          return { pending: [state.active.card], outcomes: [], cursor: state.approvalCursor ?? 0, lost: false };
+        }
         const parsed = screen !== null ? parseClaudeQuestionDialog(screen) : null;
         if (parsed) {
           let outcomes: DecisionRecord[] = [];

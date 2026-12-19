@@ -316,6 +316,32 @@ describe("Strict mutual exclusion (approvals vs AskUserQuestion vs panels)", () 
       "  ⏸ manual mode on · ? for shortcuts",
     ].join("\n");
     expect(parseClaudeQuestionDialog(staleAboveComposer)).toBeNull();
+
+    // Finding #1 & #2: Scrollback AskUserQuestion or `❯ 1. ...` above real `/export` panel MUST NOT match
+    // `parseClaudeQuestionDialog`, break `hasClaudePanelMarker`, or trigger `screen-blocked`.
+    const slashExport = readClaudeFixture("slash-export-5.0s");
+    const askAboveExport = `${readClaudeFixture("question-single-select")}\n${slashExport}`;
+    expect(parseClaudeQuestionDialog(askAboveExport)).toBeNull();
+    expect(hasClaudePanelMarker(askAboveExport)).toBe(true);
+
+    const numberedPromptAboveExport = `❯ 1. First item\n  2. Second item\n${slashExport}`;
+    expect(detectTmuxScreenStatus("claude", stripAnsi(numberedPromptAboveExport))).not.toBe("blocked");
+
+    // Trailing blank lines in taller panes must not break footer anchoring; missing footer must reject.
+    expect(parseClaudeQuestionDialog(`${readClaudeFixture("question-single-select")}\n\n\n\n\n\n\n\n`)).not.toBeNull();
+    const withoutFooter = readClaudeFixture("question-single-select").replace(/↑\/↓ to navigate.*$/m, "");
+    expect(parseClaudeQuestionDialog(withoutFooter)).toBeNull();
+
+    // Visible top rule + downward `↓ 3 more` on a non-Ask dialog must never trigger `topCutOff`.
+    const nonAskWithRuleAndDown = [
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  Select model",
+      "  ❯ 1. Opus",
+      "    2. Sonnet",
+      "    ↓ 3 more",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n");
+    expect(parseClaudeQuestionDialog(nonAskWithRuleAndDown)).toBeNull();
   });
 });
 
@@ -389,6 +415,19 @@ describe("Claude AskUserQuestion transcript extraction & matching", () => {
       }),
     ].join("\n");
     expect(extractPendingAskUserQuestion(twoPendingJsonl)).toEqual({ status: "ambiguous" });
+
+    // Plain-string user message clears stale pending; malformed AskUserQuestion fails closed.
+    const plainStringUserJsonl = [
+      JSON.stringify(sampleToolUse),
+      JSON.stringify({ type: "user", uuid: "u-str-1", parentUuid: "u-ask-1", message: { role: "user", content: "next prompt" } }),
+    ].join("\n");
+    expect(extractPendingAskUserQuestion(plainStringUserJsonl)).toEqual({ status: "none" });
+
+    const malformedJsonl = JSON.stringify({
+      type: "assistant", uuid: "u-bad-1", parentUuid: null,
+      message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_bad", name: "AskUserQuestion", input: { questions: [] } }] },
+    });
+    expect(extractPendingAskUserQuestion(malformedJsonl)).toEqual({ status: "unavailable" });
   });
 
   it("matches wrapped option labels from question-wrapped fixture against transcript and skips remote panes", async () => {
@@ -416,6 +455,22 @@ describe("Claude AskUserQuestion transcript extraction & matching", () => {
       ],
     });
     expect(match.matched).toBe(true);
+
+    // Reject duplicate option labels, truncated screen, and header mismatch.
+    const singleParsed = parseClaudeQuestionDialog(readClaudeFixture("question-single-select"))!;
+    expect(matchScreenWithTranscriptQuestion(singleParsed, {
+      toolUseId: "toolu_dup",
+      questions: [{ question: singleParsed.question, header: "Database", options: [{ label: "SQLite" }, { label: "sqlite" }, { label: "DuckDB" }], multiSelect: false }],
+    })).toEqual({ matched: false, reason: "duplicate_option_labels" });
+    expect(matchScreenWithTranscriptQuestion(singleParsed, {
+      toolUseId: "toolu_hdr",
+      questions: [{ question: singleParsed.question, header: "WrongHeader", options: [{ label: "SQLite" }, { label: "PostgreSQL" }, { label: "DuckDB" }], multiSelect: false }],
+    })).toEqual({ matched: false, reason: "header_mismatch" });
+    const overflowParsed = parseClaudeQuestionDialog(readClaudeFixture("question-overflow"))!;
+    expect(matchScreenWithTranscriptQuestion(overflowParsed, {
+      toolUseId: "toolu_ovf",
+      questions: [{ question: overflowParsed.question, header: "Database", options: [{ label: "SQLite" }, { label: "PostgreSQL" }, { label: "DuckDB" }], multiSelect: false }],
+    })).toEqual({ matched: false, reason: "screen_truncated" });
 
     // Remote pane MUST fail closed with status "remote" without reading local disk.
     const remoteRes = await readPendingClaudeTranscriptQuestion({
@@ -475,6 +530,60 @@ describe("Question capabilities, read-only refusal, terminal dismissal, and priv
       type: "answer",
       answers: [{ id: "1", selectedOptions: ["A"] }],
     });
+
+    // Fail-closed payload validation: extra keys, wrong key under allowEmpty, non-string values, non-object answers, empty questions.
+    expect(parsePermissionDecision(card, { behavior: "allow", updatedInput: { answers: { Choice: "A", Extra: "x" } } })).toHaveProperty("invalid");
+    expect(parsePermissionDecision(card, { behavior: "allow", updatedInput: { answers: { Choice: 123 as unknown as string } } })).toHaveProperty("invalid");
+    expect(parsePermissionDecision(card, { behavior: "allow", updatedInput: { answers: ["A"] as unknown as Record<string, string> } })).toHaveProperty("invalid");
+    expect(parsePermissionDecision(card, { behavior: "other" as "allow", updatedInput: { answers: { Choice: "A" } } })).toHaveProperty("invalid");
+
+    const multiEmpty: PendingQuestion = {
+      ...legacy, id: "q-multi",
+      questions: [{ id: "1", question: "Pick", header: "Choice", options: [{ label: "A" }, { label: "B" }], multi: true }],
+      capabilities: { allowOther: false, allowEmpty: true, answerable: true, dismissLabel: null, dismissBehavior: "none" },
+    };
+    const builtMulti = buildPermissionRequest(multiEmpty, { canAttachTerminal: true });
+    const multiCard = { native: multiEmpty, request: builtMulti.request, headers: builtMulti.headers };
+    expect(parsePermissionDecision(multiCard, { behavior: "allow", updatedInput: { answers: { WrongHeader: "A" } } })).toHaveProperty("invalid");
+    expect(parsePermissionDecision(multiCard, { behavior: "allow", updatedInput: { answers: { Choice: null as unknown as string } } })).toHaveProperty("invalid");
+    expect(parsePermissionDecision(multiCard, { behavior: "allow", updatedInput: { answers: {} } })).toEqual({
+      type: "answer",
+      answers: [{ id: "1", selectedOptions: [] }],
+    });
+
+    const noQs: PendingQuestion = { ...strictSingle, id: "q-empty", questions: [] };
+    const builtNoQs = buildPermissionRequest(noQs, { canAttachTerminal: true });
+    expect(parsePermissionDecision({ native: noQs, request: builtNoQs.request, headers: builtNoQs.headers }, { behavior: "allow", updatedInput: { answers: {} } })).toHaveProperty("invalid");
+  });
+
+  it("preserves active question card on transient pane.read failure while blocked (never clears or emits blind approval)", async () => {
+    const support = createClaudeTuiDecisionSupport({});
+    let failRead = false;
+    const screen = readClaudeFixture("question-single-select");
+    const ac = new AbortController();
+    const request = mockBackendRequest(async (method) => {
+      if (method === "pane.read") {
+        if (failRead) throw new Error("transient read failure");
+        return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+      }
+      return {};
+    });
+    const ctx: ApprovalContext = {
+      pane: { terminalId: "tmux:%1", paneId: () => "tmux:%1", request, signal: ac.signal },
+      status: "blocked",
+      capabilities: { terminalAttach: true, ansiScreenRead: false, guardedWrite: "best-effort", closePane: true, processIdentity: { local: true, remote: false } },
+    };
+    const target: ConfigTarget = { pid: 4242, ref: { kind: "id", value: "sess-12345" }, instanceId: "4242@1" };
+    const first = await support.snapshotApprovals!(target, null, ac.signal, ctx);
+    expect(first !== "unsupported" && first.pending).toHaveLength(1);
+    const firstId = first !== "unsupported" ? first.pending[0]!.id : "";
+    expect(firstId).toMatch(/^tui-question:/);
+
+    failRead = true;
+    const duringFailure = await support.snapshotApprovals!(target, null, ac.signal, ctx);
+    expect(duringFailure !== "unsupported" && duringFailure.pending).toHaveLength(1);
+    expect(duringFailure !== "unsupported" ? duringFailure.pending[0]!.id : "").toBe(firstId);
+    expect(duringFailure !== "unsupported" ? duringFailure.pending[0]!.kind : "").toBe("question");
   });
 
   it("refuses clicks on PR 1 read-only Claude question cards with zero keys sent and withdraws cleanly on terminal answer", async () => {

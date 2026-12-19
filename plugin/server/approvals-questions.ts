@@ -72,18 +72,26 @@ export function parseQuestionPermissionDecision(
     if (caps.dismissBehavior === "deny") return { type: "deny" };
     return { invalid: "Dismissing this question from Paseo is not supported; answer in the terminal." };
   }
-  const given = isPlainObject(response.updatedInput?.answers) ? response.updatedInput.answers : {};
+  if (response.behavior !== "allow") return { invalid: "Unsupported permission response behavior." };
+  if (native.questions.length === 0) return { invalid: "This question card has no questions." };
+  if (!isPlainObject(response.updatedInput?.answers)) return { invalid: "Missing or invalid question answers payload." };
+  const given = response.updatedInput.answers;
+  const headerSet = new Set(headers);
+  for (const key of Object.keys(given)) {
+    if (!headerSet.has(key)) return { invalid: `Unexpected answer key "${key}".` };
+  }
   const answers: QuestionAnswer[] = [];
   for (let i = 0; i < native.questions.length; i++) {
     const item = native.questions[i]!;
     const header = headers[i] ?? "Question";
     const allowEmpty = caps.allowEmpty ?? item.multi;
-    const value = given[header];
-    if (typeof value !== "string") {
+    if (!Object.hasOwn(given, header) || given[header] === undefined) {
       if (!allowEmpty) return { invalid: `No answer was given for "${header}".` };
       answers.push({ id: item.id, selectedOptions: [] });
       continue;
     }
+    const value = given[header];
+    if (typeof value !== "string") return { invalid: `Invalid answer value for "${header}".` };
     const parsed = parseAnswerFn(value, item.options.map((o) => o.label), item.multi);
     if (parsed.custom && !caps.allowOther) return { invalid: "Custom free-text answers are not supported for this question card." };
     if (!allowEmpty && !parsed.selected.length && !parsed.custom) return { invalid: `No answer was given for "${header}".` };

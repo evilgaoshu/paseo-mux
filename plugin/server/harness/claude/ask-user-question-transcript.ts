@@ -9,7 +9,6 @@ import { claudeSessionRoots, resolveClaudeSessionFile } from "./paths.js";
 import { parseClaudeTranscript, record, string } from "./transcript.js";
 
 const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
-const INTERRUPTED_TOOL_USE_RE = /^\[Request interrupted by user for tool use\]$/;
 const norm = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
 
 export interface TranscriptAskOption { readonly label: string; readonly description?: string; }
@@ -48,9 +47,14 @@ function parseQuestionsInput(rawInput: unknown): TranscriptAskQuestion[] | null 
 /** Extract the unique unanswered `AskUserQuestion` tool call on the active transcript branch. */
 export function extractPendingAskUserQuestion(rawJsonl: string): TranscriptAskReadResult {
   const { branch } = parseClaudeTranscript(rawJsonl.split(/\r?\n/));
-  const pending = new Map<string, PendingTranscriptAskUserQuestion>();
+  const pending = new Map<string, PendingTranscriptAskUserQuestion | null>();
+  let malformedCounter = 0;
   for (const entry of branch) {
     const content = record(entry.raw.message)?.content;
+    if (entry.type === "user" && typeof content === "string") {
+      if (content.trim().length > 0) pending.clear();
+      continue;
+    }
     if (!Array.isArray(content)) continue;
     if (entry.type === "assistant") {
       for (const block of content) {
@@ -58,19 +62,20 @@ export function extractPendingAskUserQuestion(rawJsonl: string): TranscriptAskRe
         if (part?.type !== "tool_use" || part.name !== "AskUserQuestion") continue;
         const id = string(part.id)?.trim();
         const questions = parseQuestionsInput(part.input);
-        if (id && questions) pending.set(id, { toolUseId: id, questions });
+        pending.set(id || `__malformed_${++malformedCounter}`, id && questions ? { toolUseId: id, questions } : null);
       }
     } else if (entry.type === "user") {
       for (const block of content) {
         const part = record(block);
         if (part?.type === "tool_result") { const tid = string(part.tool_use_id)?.trim(); if (tid) pending.delete(tid); }
-        else if (part?.type === "text" && INTERRUPTED_TOOL_USE_RE.test(string(part.text)?.trim() ?? "")) pending.clear();
+        else if (part?.type === "text" && (string(part.text)?.trim().length ?? 0) > 0) pending.clear();
       }
     }
   }
   if (pending.size === 0) return { status: "none" };
   if (pending.size > 1) return { status: "ambiguous" };
-  return { status: "found", pending: pending.values().next().value! };
+  const only = pending.values().next().value;
+  return only ? { status: "found", pending: only } : { status: "unavailable" };
 }
 
 /** Local-only, root-confined, stat-cached reader for the unique unanswered `AskUserQuestion`. */
@@ -99,9 +104,13 @@ export function matchScreenWithTranscriptQuestion(
   pending: PendingTranscriptAskUserQuestion,
 ): { readonly matched: true; readonly question: TranscriptAskQuestion } | { readonly matched: false; readonly reason: string } {
   if (pending.questions.length !== 1) return { matched: false, reason: "multi_question_transcript" };
+  if (screen.truncated) return { matched: false, reason: "screen_truncated" };
   const q = pending.questions[0]!;
   if (q.multiSelect || screen.multiSelect || screen.multiQuestion || screen.isSubmitTab) return { matched: false, reason: "unsupported_shape" };
+  if (q.header && norm(screen.header) !== norm(q.header)) return { matched: false, reason: "header_mismatch" };
   if (norm(screen.question) !== norm(q.question)) return { matched: false, reason: "question_mismatch" };
+  const seenLabels = new Set(q.options.map((o) => norm(o.label)));
+  if (seenLabels.size !== q.options.length) return { matched: false, reason: "duplicate_option_labels" };
   const visibleReal = screen.options.filter((opt) => !opt.synthetic);
   if (visibleReal.length !== q.options.length) return { matched: false, reason: "option_count_mismatch" };
   for (let i = 0; i < q.options.length; i++) {
