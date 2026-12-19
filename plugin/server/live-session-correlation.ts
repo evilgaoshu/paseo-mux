@@ -416,7 +416,7 @@ export async function executeLiveResync(session: MuxHarnessSession, hooks: Resyn
   if (session.isAborted || state.outcome !== "active") {
     return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
   }
-  if (state.switchingSession) {
+  if (state.switchingSession || state.configuring) {
     return {
       status: "unknown",
       reason: "session_switching",
@@ -498,6 +498,10 @@ export async function executeLiveResync(session: MuxHarnessSession, hooks: Resyn
   hooks.restoreConnected(wasConnected);
   if (agent.agent_status === "idle" || agent.agent_status === "done") {
     await reconcileTerminalOverlay(session, agent, generation, { manualResync: true });
+    if (!session.current(generation) || state.outcome !== "active") {
+      return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
+    }
+    await session.config.refreshScreenConfigIfIdle(agent, generation, { force: true });
     if (!session.current(generation) || state.outcome !== "active") {
       return { status: "readonly", reason: "session_readonly", hasPendingApproval: false, activeTurn: null };
     }

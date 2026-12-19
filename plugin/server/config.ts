@@ -2,20 +2,45 @@ import type {
   ProviderCatalog, ProviderConfigChanges, ProviderConfigState, ProviderModel, ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import { InputValidationFreezeError } from "./backend/types.js";
-import type { ConfigTarget, HarnessAdapter, HarnessConfig, HarnessModel, PermissionModesSpec, TranscriptSnapshot } from "./harness/types.js";
+import type { AgentInfo } from "./backend/protocol.js";
+import type {
+  ConfigTarget,
+  ConfigureContext,
+  ConfigureTarget,
+  HarnessAdapter,
+  HarnessConfig,
+  HarnessModel,
+  PermissionModesSpec,
+  TranscriptSnapshot,
+} from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
-import { terminalOverlayBlockMessage } from "./slash-commands.js";
-import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import {
+  configureCapabilitiesOf,
+  isIdleAgentStatus,
+  readIdleScreenConfig,
+  supportsConfigure,
+  supportsConfigureModel,
+  supportsConfigureThinking,
+  supportsLiveReadConfig,
+  validateConfigureChanges,
+} from "./config-capabilities.js";
+import { applyTerminalOverlayFromRejection, terminalOverlayBlockMessage } from "./slash-commands.js";
+import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { remoteHostOf } from "../shared/remote.js";
 
-/** Session config (model and thinking selection) needs both halves of the adapter contract. */
-export function supportsConfigure(adapter: HarnessAdapter): boolean {
-  return typeof adapter.readConfig === "function" && typeof adapter.configure === "function";
-}
+export {
+  configureCapabilitiesOf,
+  supportsConfigure,
+  supportsConfigureModel,
+  supportsConfigureThinking,
+  supportsLiveReadConfig,
+};
 
 export const CATALOG_STALE_MS = 5 * 60 * 1000;
 const READ_TIMEOUT_MS = 8000;
 const REFRESH_TIMEOUT_MS = 4000;
+const SCREEN_CONFIG_REFRESH_MS = 10_000;
 
 export interface ModelCacheOptions {
   /** Whether the adapter can launch new panes; attach-only adapters use an attach-only fallback label. */
@@ -227,6 +252,8 @@ export class ConfigController {
   private publishedModel: string | undefined;
   private publishedThinkingOption: string | undefined;
   private publishedMode: string | undefined;
+  private publishedAuthoritative = false;
+  private lastScreenConfigAt = -Infinity;
   private readonly answers = new Map<PendingRequest, (message: string, code: string) => void>();
 
   constructor(private readonly session: MuxHarnessSession) {
@@ -312,6 +339,15 @@ export class ConfigController {
     };
   }
 
+  /** Last published Paseo-side model/thinking selection (used by telemetry so live switches surface immediately). */
+  publishedConfig(): { model?: string; thinkingOption?: string; authoritative: boolean } {
+    return {
+      ...(this.publishedModel !== undefined ? { model: this.publishedModel } : {}),
+      ...(this.publishedThinkingOption !== undefined ? { thinkingOption: this.publishedThinkingOption } : {}),
+      authoritative: this.publishedAuthoritative,
+    };
+  }
+
   private get adapter(): HarnessAdapter { return this.session.adapter; }
   private models(): readonly HarnessModel[] | null { return this.config?.models ?? this.cache.models; }
 
@@ -389,16 +425,27 @@ export class ConfigController {
     if (!this.selection) return false;
     const state = this.stateOf(this.selection, providerOptions);
     const key = JSON.stringify([state.model ?? null, state.thinkingOption ?? null, state.mode ?? null]);
-    if (!force && !providerOptions && key === this.emittedKey) return false;
+    if (!force && !providerOptions && key === this.emittedKey) {
+      if (options?.authoritative) {
+        this.publishedAuthoritative = true;
+        this.publishedModel = state.model;
+        this.publishedThinkingOption = state.thinkingOption;
+        if (state.model === undefined) this.initialModel = undefined;
+        if (state.thinkingOption === undefined) this.initialThinkingOption = undefined;
+      }
+      return false;
+    }
     this.emittedKey = key;
     this.publishedMode = state.mode;
     if (state.mode === undefined) this.initialMode = undefined;
     if (options?.authoritative) {
+      this.publishedAuthoritative = true;
       this.publishedModel = state.model;
       this.publishedThinkingOption = state.thinkingOption;
       if (state.model === undefined) this.initialModel = undefined;
       if (state.thinkingOption === undefined) this.initialThinkingOption = undefined;
     } else {
+      this.publishedAuthoritative = false;
       if (state.model !== undefined) this.publishedModel = state.model;
       if (state.thinkingOption !== undefined) {
         this.publishedThinkingOption = state.thinkingOption;
@@ -448,7 +495,7 @@ export class ConfigController {
 
   private adopt(config: HarnessConfig): void {
     this.resetSeed = null;
-    this.config = config;
+    if (config.models.length > 0) this.config = config;
     const snapshot = this.session.state.snapshot;
     const mode = this.resolveSnapshotMode(snapshot, this.selection?.mode ?? this.initialMode ?? null);
     if (snapshot?.mode === null) this.initialMode = undefined;
@@ -472,7 +519,7 @@ export class ConfigController {
       clearPatch || options?.providerOptions
         ? { ...clearPatch, ...options?.providerOptions }
         : undefined;
-    if (supportsConfigure(this.adapter) && !this.isBackendFallback()) {
+    if (supportsLiveReadConfig(this.adapter) && !this.isBackendFallback()) {
       const config = await this.read(READ_TIMEOUT_MS);
       if (config) {
         this.adopt(config);
@@ -525,14 +572,66 @@ export class ConfigController {
 
   /** Catalog refresh: updates the shared model list only, never this session's selection. */
   async refreshModels(signal?: AbortSignal): Promise<boolean> {
-    if (!supportsConfigure(this.adapter) || this.session.state.outcome !== "active" || !this.session.state.connected) return false;
+    if (!supportsLiveReadConfig(this.adapter) || this.session.state.outcome !== "active" || !this.session.state.connected) return false;
     return (await this.read(REFRESH_TIMEOUT_MS, signal)) !== null;
+  }
+
+  /** Lightweight 0-turn idle screen refresh via `adapter.parseScreenConfig` (never clobbers on unknown screens). */
+  async refreshScreenConfigIfIdle(agent: AgentInfo, generation: number, options?: { force?: boolean }): Promise<void> {
+    const { session } = this;
+    const { state } = session;
+    if (
+      typeof this.adapter.parseScreenConfig !== "function" || supportsLiveReadConfig(this.adapter) ||
+      state.outcome !== "active" || state.terminalOverlay !== "closed" || state.admitting || state.configuring ||
+      state.tracker.activeTurn !== null || !isIdleAgentStatus(agent.agent_status) ||
+      (state.snapshot?.chainIds.length ?? 0) > 0 || !state.paneId ||
+      (!options?.force && session.now() - this.lastScreenConfigAt < SCREEN_CONFIG_REFRESH_MS)
+    ) return;
+    this.lastScreenConfigAt = session.now();
+    await this.ensureCatalogLoaded();
+    if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring) return;
+    const observed = await readIdleScreenConfig({
+      adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal, models: this.models(),
+    });
+    if (
+      !observed?.model || !session.current(generation) || state.outcome !== "active" ||
+      state.admitting || state.configuring || state.tracker.activeTurn !== null
+    ) return;
+    const normalized = this.normalizeSelection({
+      model: observed.model,
+      ...(observed.thinkingLevel !== undefined ? { thinkingOption: observed.thinkingLevel } : {}),
+    });
+    if (!normalized.model) return;
+    const current = this.selection ?? { model: null, thinkingLevel: null, mode: this.initialMode ?? null };
+    const nextThinking = observed.thinkingLevel === undefined
+      ? current.thinkingLevel
+      : normalized.thinkingOption === "off" || observed.thinkingLevel === null ? null : (normalized.thinkingOption ?? null);
+    this.resetSeed = null;
+    this.selection = {
+      model: normalized.model,
+      thinkingLevel: this.isNonReasoningCatalogModel(normalized.model) ? null : nextThinking,
+      mode: current.mode,
+    };
+    this.cache.observeRuntime(this.selection.model, this.selection.thinkingLevel);
+    if (this.publish(false, undefined, { authoritative: true })) session.publishSnapshotTelemetry(state.snapshot);
+  }
+
+  private async ensureCatalogLoaded(): Promise<void> {
+    if (!this.cache.empty || typeof this.adapter.readCatalog !== "function" || this.session.isAborted) return;
+    try {
+      const catalog = await withTimeout(
+        (signal) => this.adapter.readCatalog!({ cwd: this.session.state.binding.cwd, host: this.session.deps.host, signal }),
+        this.session.signal,
+        REFRESH_TIMEOUT_MS,
+      );
+      if (catalog && !this.session.isAborted) this.cache.update(catalog);
+    } catch { /* best-effort catalog population */ }
   }
 
   /** Terminal-made changes arrive through the transcript; compare against the previous snapshot, then dedupe against what was emitted. */
   onSnapshot(previous: TranscriptSnapshot | null, snapshot: TranscriptSnapshot): void {
     const hasModels = Boolean(this.models());
-    const readOnlyAllowed = this.session.state.outcome === "active" && (!supportsConfigure(this.adapter) || this.isBackendFallback());
+    const readOnlyAllowed = this.session.state.outcome === "active" && (!supportsLiveReadConfig(this.adapter) || this.isBackendFallback());
     if (!hasModels && !readOnlyAllowed) return;
     const prevNorm = previous
       ? this.normalizeSelection({ model: previous.model, thinkingOption: previous.thinkingLevel })
@@ -595,43 +694,49 @@ export class ConfigController {
     };
     this.answers.set(request, fail);
     let reserved = false;
+    let configuring = false;
     try {
       if (session.isAborted) return fail("The conversation was closed", "closed");
-      if (
-        (changes.providerOptions && Object.hasOwn(changes.providerOptions, MUX_BACKEND_OPTION)) ||
-        (changes.settings && Object.hasOwn(changes.settings, MUX_BACKEND_OPTION))
-      ) {
-        return fail("The terminal backend cannot be changed after a session has opened", "unsupported");
-      }
-      if (changes.mode !== undefined) {
-        return fail("The permission mode of a running terminal session can only be changed in the terminal", "unsupported");
-      }
-      if (!supportsConfigure(this.adapter)) {
-        if (changes.model !== undefined || changes.thinkingOption !== undefined) {
-          return fail(
-            "The model or thinking level of a running terminal session can only be changed in the terminal",
-            "unsupported",
-          );
-        }
-        return fail("This setting cannot be changed on a running terminal session", "unsupported");
-      }
+      const caps = configureCapabilitiesOf(this.adapter);
+      const preCheck = validateConfigureChanges(changes, caps);
+      if (preCheck) return fail(preCheck.message, preCheck.code);
       if (state.outcome !== "active") return fail("This conversation is read-only; model and thinking level cannot be changed", "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
+      if (caps.transport === "tui-slash") {
+        if (
+          remoteHostOf(state.binding.terminalId) !== null ||
+          (state.paneId !== null && remoteHostOf(state.paneId) !== null)
+        ) {
+          return fail("Runtime model switching is only supported for local terminal panes", "unsupported");
+        }
+        const paneCaps = session.deps.capabilities?.(state.paneId ?? undefined);
+        if (!paneCaps || paneCaps.guardedWrite === "none") {
+          return fail("This terminal backend does not support guarded runtime model switching", "unsupported");
+        }
+      }
       const overlayMessage = terminalOverlayBlockMessage(state.terminalOverlay);
       if (overlayMessage) return fail(overlayMessage, "not_written");
       if (state.admitting || state.tracker.activeTurn || state.pending) return fail("The agent is working; change the model between turns", "busy");
-      if (
-        Object.keys(changes.settings ?? {}).length ||
-        Object.keys(changes.providerOptions ?? {}).length
-      ) {
-        return fail("Only the model and the thinking level can be changed", "unsupported");
-      }
       const model = changes.model ?? undefined;
       const thinkingLevel = changes.thinkingOption ?? undefined;
       // Same reservation as a prompt: nothing else may start while the change is applied.
       state.admitting = true;
       reserved = true;
       const generation = state.generation;
+      if (caps.transport === "tui-slash") {
+        state.configuring = true;
+        configuring = true;
+        await session.live.drain();
+        if (session.isAborted) return fail("The conversation was closed", "closed");
+        if (!session.current(generation) || state.outcome !== "active" || !state.connected) {
+          return fail("The conversation changed before the request; nothing was changed", state.outcome === "active" ? "disconnected" : "read_only");
+        }
+        const postDrainOverlay = terminalOverlayBlockMessage(state.terminalOverlay);
+        if (postDrainOverlay) return fail(postDrainOverlay, "not_written");
+        if (state.tracker.activeTurn || state.pending) {
+          return fail("The agent is working; change the model between turns", "busy");
+        }
+      }
       const agent = await session.validateAgent();
       if (session.isAborted) return fail("The conversation was closed", "closed");
       if (!session.current(generation) || !agent || !state.connected) {
@@ -641,6 +746,8 @@ export class ConfigController {
       if (!session.current(generation) || !state.connected) {
         return fail(session.isAborted ? "The conversation was closed" : "The conversation changed before the request; nothing was changed", session.isAborted ? "closed" : "disconnected");
       }
+      const postValidateOverlay = terminalOverlayBlockMessage(state.terminalOverlay);
+      if (postValidateOverlay) return fail(postValidateOverlay, "not_written");
       const verdict = evaluateBusyVerdict({
         trackerActive: Boolean(state.tracker.activeTurn),
         status: agent.agent_status,
@@ -650,27 +757,87 @@ export class ConfigController {
         transcriptReadFailed: session.live.transcriptReadFailed,
       });
       if (verdict.kind !== "idle") {
-        return fail("The agent is working or its turn state is unknown; change the model between turns", "busy");
+        return fail(
+          verdict.reason === "status_blocked"
+            ? "The agent is waiting for approval in the terminal; change the model between turns"
+            : "The agent is working or its turn state is unknown; change the model between turns",
+          "busy",
+        );
       }
-      const target = this.target();
-      if (!target) return fail("The native process identity could not be validated", "disconnected");
+      let target: ConfigureTarget | null;
+      let ctx: ConfigureContext | undefined;
+      if (caps.transport === "tui-slash") {
+        const occupant = state.binding.occupant;
+        const paneId = state.paneId;
+        if (!occupant || !paneId || remoteHostOf(state.binding.terminalId) !== null || remoteHostOf(paneId) !== null) {
+          return fail("The native process identity could not be validated", "disconnected");
+        }
+        const postPaneCaps = session.deps.capabilities?.(paneId);
+        if (!postPaneCaps || postPaneCaps.guardedWrite === "none") {
+          return fail("This terminal backend does not support guarded runtime model switching", "unsupported");
+        }
+        target = { pid: occupant.pid, ref: state.binding.sessionRef, instanceId: occupant.instanceId };
+        await this.ensureCatalogLoaded();
+        if (session.isAborted) return fail("The conversation was closed", "closed");
+        const catalogModelIds = this.cache.catalog().models.map((entry) => entry.id).filter((id) => id !== NATIVE_DEFAULT_MODEL);
+        ctx = {
+          paneId,
+          terminalId: state.binding.terminalId,
+          agentKind: agent.agent ?? null,
+          ...(state.process ? { pane: { paneId, terminalId: state.binding.terminalId, process: state.process } } : {}),
+          request: session.deps.request,
+          ...(session.deps.capabilities ? { capabilities: session.deps.capabilities } : {}),
+          models: this.models() ?? [],
+          catalogModelIds,
+          currentSelection: {
+            model: this.selection?.model ?? this.initialModel ?? null,
+            thinkingLevel: this.selection?.thinkingLevel ?? this.initialThinkingOption ?? null,
+          },
+          snapshot: state.snapshot,
+          readTranscript: async () => { await session.live.readTranscript(); return state.snapshot; },
+          ...(session.deps.host ? { host: session.deps.host } : {}),
+          cwd: state.binding.cwd,
+          ...(session.deps.promptSettleMs !== undefined ? { promptSettleMs: session.deps.promptSettleMs } : {}),
+          ...(session.deps.configureTimeoutMs !== undefined ? { configureTimeoutMs: session.deps.configureTimeoutMs } : {}),
+          ...(session.deps.configurePollMs !== undefined ? { configurePollMs: session.deps.configurePollMs } : {}),
+          now: () => session.now(),
+        };
+      } else {
+        target = this.target();
+        if (!target) return fail("The native process identity could not be validated", "disconnected");
+      }
       if (model === undefined && thinkingLevel === undefined) { complete(); return; }
-      const result = await this.adapter.configure!(target, {
-        ...(model !== undefined ? { model } : {}), ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
-      }, session.signal);
+      const preConfigureEmittedKey = this.emittedKey;
+      const result = await this.adapter.configure!(
+        target,
+        { ...(model !== undefined ? { model } : {}), ...(thinkingLevel !== undefined ? { thinkingLevel } : {}) },
+        session.signal,
+        ctx,
+      );
       if (session.isAborted) return fail("The conversation was closed", "closed");
       if (result.type === "configured") {
-        this.cache.update(result.config, { live: true });
+        if (result.config.models.length > 0) this.cache.update(result.config, { live: true });
         this.adopt(result.config);
-        this.publish(true, undefined, { authoritative: true });
+        this.publish(this.emittedKey === preConfigureEmittedKey, undefined, { authoritative: true });
         complete();
+        session.publishSnapshotTelemetry(state.snapshot);
       } else if (result.type === "rejected") {
+        if (result.overlayReason) applyTerminalOverlayFromRejection(session, { reason: result.overlayReason });
         fail(result.message, result.code);
       } else {
         // The change may have applied; settle the request first, then reconcile best-effort.
-        fail(`${result.message} The change may have been applied; check the agent.`, "uncertain");
-        const fresh = await this.read(READ_TIMEOUT_MS);
-        if (fresh) { this.adopt(fresh); this.publish(false, undefined, { authoritative: true }); }
+        const suffix =
+          caps.transport === "tui-slash"
+            ? "The change may have been applied; check the terminal."
+            : "The change may have been applied; check the agent.";
+        fail(`${result.message} ${suffix}`, "uncertain");
+        if (result.overlayReason) applyTerminalOverlayFromRejection(session, { reason: result.overlayReason });
+        if (supportsLiveReadConfig(this.adapter)) {
+          const fresh = await this.read(READ_TIMEOUT_MS);
+          if (fresh) { this.adopt(fresh); this.publish(false, undefined, { authoritative: true }); }
+        } else {
+          await session.live.readTranscript().catch(() => undefined);
+        }
       }
     } catch (error) {
       if (error instanceof InputValidationFreezeError && !session.isAborted && state.outcome === "active") {
@@ -681,6 +848,7 @@ export class ConfigController {
       fail(session.isAborted ? "The conversation was closed" : error instanceof Error ? error.message : String(error),
         session.isAborted ? "closed" : "failed");
     } finally {
+      if (configuring) state.configuring = false;
       if (reserved) state.admitting = false;
       this.answers.delete(request);
     }

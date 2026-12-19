@@ -28,6 +28,7 @@ describe("external plugin contracts", () => {
       "outcome",
       "sessionRef",
       "canConfigureModel",
+      "canConfigureThinking",
       "terminalOverlay",
     ]);
     expect(muxAgentMetadataSchema.shape.version.value).toBe(1);
@@ -35,6 +36,7 @@ describe("external plugin contracts", () => {
     expect(muxAgentMetadataSchema.shape.outcome.options).toEqual(["active", "readonly"]);
     expect(Object.keys(muxAgentMetadataSchema.shape.sessionRef.unwrap().shape)).toEqual(["kind", "value"]);
     expect(muxAgentMetadataSchema.shape.canConfigureModel.isOptional()).toBe(true);
+    expect(muxAgentMetadataSchema.shape.canConfigureThinking.isOptional()).toBe(true);
     expect(muxAgentMetadataSchema.shape.terminalOverlay.isOptional()).toBe(true);
     expect(muxAgentMetadataSchema.shape.terminalOverlay.unwrap().options).toEqual(["closed", "open", "unknown"]);
   });
@@ -119,6 +121,8 @@ describe("external plugin contracts", () => {
     expect(muxAgentMetadataSchema.safeParse({ ...base, sessionRef: "abc" }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureModel: "yes" }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureModel: null }).success).toBe(false);
+    expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureThinking: "yes" }).success).toBe(false);
+    expect(muxAgentMetadataSchema.safeParse({ ...base, canConfigureThinking: null }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, terminalOverlay: "maybe" }).success).toBe(false);
     expect(muxAgentMetadataSchema.safeParse({ ...base, terminalOverlay: null }).success).toBe(false);
     const { terminalId: _missing, ...withoutTerminalId } = base;

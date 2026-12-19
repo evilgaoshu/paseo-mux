@@ -253,10 +253,19 @@ export interface HarnessConfig {
   thinkingLevel: string | null;
   models: readonly HarnessModel[];
 }
-export type ConfigureResult =
-  | { type: "configured"; config: HarnessConfig }
-  | { type: "rejected"; code: string; message: string }
-  | { type: "uncertain"; message: string };
+export type {
+  ConfigureCapabilities,
+  ConfigureContext,
+  ConfigureResult,
+  ConfigureTarget,
+  ConfigureTransport,
+} from "./config-types.js";
+import type {
+  ConfigureCapabilities,
+  ConfigureContext,
+  ConfigureResult,
+  ConfigureTarget,
+} from "./config-types.js";
 export interface ConfigTarget { pid: number; ref: AgentSessionRef; instanceId: string; }
 
 export type ApprovalAllowScope = "once" | "trust" | "none";
@@ -745,10 +754,22 @@ export interface HarnessAdapter {
     target: { terminalId: string; paneId: string; pid: number; ref: AgentSessionRef | null },
     ctx: { request: BackendRequestFn; capabilities?: (paneId?: string) => BackendCapabilities; signal: AbortSignal },
   ): Promise<{ status: "reloaded" | "skipped" | "failed"; reason?: string }>;
+  /** Optional: per-field runtime configure capabilities (`model`, `thinking`, `transport`). */
+  readonly configureCapabilities?: ConfigureCapabilities;
   /** P3.5A: live model/thinking state and the install-wide model list. */
   readConfig?(target: ConfigTarget, signal?: AbortSignal): Promise<HarnessConfig>;
   /** P3.5A: change model and/or thinking level; only while idle; validates exactly, applies nothing on refusal. */
-  configure?(target: ConfigTarget, changes: { model?: string; thinkingLevel?: string }, signal?: AbortSignal): Promise<ConfigureResult>;
+  configure?(
+    target: ConfigureTarget,
+    changes: { model?: string; thinkingLevel?: string },
+    signal?: AbortSignal,
+    ctx?: ConfigureContext,
+  ): Promise<ConfigureResult>;
+  /** Optional: read-only parser extracting active model/effort from a visible idle screen (returns `null` when unknown). */
+  parseScreenConfig?(
+    screenText: string,
+    models?: readonly HarnessModel[] | null,
+  ): { model?: string; thinkingLevel?: string | null } | null;
   /** Optional: discover available models and defaults without requiring an already-open session. */
   readCatalog?(ctx?: { cwd?: string; host?: HarnessHostContext; signal?: AbortSignal }): Promise<HarnessConfig | null>;
   /** Optional: compute a cache key for Paseo's catalog cache; return `undefined` to disable cross-scope caching. */

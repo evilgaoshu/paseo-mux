@@ -20,6 +20,7 @@ import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 const HARNESS_CORE_FILES = [
   "types.ts",
+  "config-types.ts",
   "resolve.ts",
   "jsonl-tail.ts",
   "process-identity.ts",

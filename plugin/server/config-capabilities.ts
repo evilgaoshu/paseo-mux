@@ -1,0 +1,120 @@
+import type { ProviderConfigChanges } from "@getpaseo/plugin/server/provider";
+import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { PaneReadResultSchema, type AgentInfo } from "./backend/protocol.js";
+import type { BackendRequestFn } from "./backend/pane-backend.js";
+import type { ConfigureTransport, HarnessAdapter, HarnessModel } from "./harness/types.js";
+
+export interface ResolvedConfigureCapabilities {
+  readonly model: boolean;
+  readonly thinking: boolean;
+  readonly transport: ConfigureTransport | null;
+}
+
+export function supportsLiveReadConfig(adapter: HarnessAdapter): boolean {
+  return typeof adapter.readConfig === "function";
+}
+
+export function configureCapabilitiesOf(adapter: HarnessAdapter): ResolvedConfigureCapabilities {
+  if (typeof adapter.configure !== "function") return { model: false, thinking: false, transport: null };
+  const declared = adapter.configureCapabilities;
+  if (declared) {
+    const model = Boolean(declared.model);
+    const thinking = Boolean(declared.thinking);
+    if (!model && !thinking) return { model: false, thinking: false, transport: null };
+    return { model, thinking, transport: declared.transport ?? (supportsLiveReadConfig(adapter) ? "companion" : "tui-slash") };
+  }
+  return supportsLiveReadConfig(adapter)
+    ? { model: true, thinking: true, transport: "companion" }
+    : { model: false, thinking: false, transport: null };
+}
+
+export function supportsConfigureModel(adapter: HarnessAdapter): boolean { return configureCapabilitiesOf(adapter).model; }
+export function supportsConfigureThinking(adapter: HarnessAdapter): boolean { return configureCapabilitiesOf(adapter).thinking; }
+export function supportsConfigure(adapter: HarnessAdapter): boolean {
+  const caps = configureCapabilitiesOf(adapter);
+  return caps.model || caps.thinking;
+}
+
+/** Pure, atomic pre-I/O check of requested `session.configure` fields against `caps` (zero bytes written on refusal). */
+export function validateConfigureChanges(
+  changes: ProviderConfigChanges,
+  caps: ResolvedConfigureCapabilities,
+): { code: string; message: string } | null {
+  if (
+    (changes.providerOptions && Object.hasOwn(changes.providerOptions, MUX_BACKEND_OPTION)) ||
+    (changes.settings && Object.hasOwn(changes.settings, MUX_BACKEND_OPTION))
+  ) {
+    return { code: "unsupported", message: "The terminal backend cannot be changed after a session has opened" };
+  }
+  if (changes.mode !== undefined) {
+    return { code: "unsupported", message: "The permission mode of a running terminal session can only be changed in the terminal" };
+  }
+  const hasModel = changes.model !== undefined;
+  const hasThinking = changes.thinkingOption !== undefined;
+  const hasOther = Object.keys(changes.settings ?? {}).length > 0 || Object.keys(changes.providerOptions ?? {}).length > 0;
+  if (!caps.model && !caps.thinking) {
+    return {
+      code: "unsupported",
+      message: hasModel || hasThinking
+        ? "The model or thinking level of a running terminal session can only be changed in the terminal"
+        : "This setting cannot be changed on a running terminal session",
+    };
+  }
+  if (hasOther) {
+    return {
+      code: "unsupported",
+      message: caps.model && caps.thinking
+        ? "Only the model and the thinking level can be changed"
+        : caps.model
+          ? "Only the model can be changed on a running terminal session"
+          : "Only the thinking level can be changed on a running terminal session",
+    };
+  }
+  if (hasModel && !caps.model) {
+    return { code: "unsupported", message: "The model of a running terminal session can only be changed in the terminal" };
+  }
+  if (hasThinking && !caps.thinking) {
+    return {
+      code: "unsupported",
+      message: hasModel
+        ? "The thinking level of a running terminal session can only be changed in the terminal; nothing was changed"
+        : "The thinking level of a running terminal session can only be changed in the terminal",
+    };
+  }
+  if (
+    caps.transport === "tui-slash" &&
+    changes.model !== undefined &&
+    (changes.model === null || changes.model.trim() === "" || changes.model.trim() === NATIVE_DEFAULT_MODEL)
+  ) {
+    return {
+      code: "unsupported",
+      message: "Choose a specific model to switch to; resetting to the default model can only be done in the terminal",
+    };
+  }
+  return null;
+}
+
+/** Read visible idle pane screen and parse active model/effort via `adapter.parseScreenConfig`, returning `null` on unknown/error. */
+export async function readIdleScreenConfig(params: {
+  adapter: HarnessAdapter;
+  paneId: string;
+  request: BackendRequestFn;
+  signal: AbortSignal;
+  models: readonly HarnessModel[] | null;
+}): Promise<{ model?: string; thinkingLevel?: string | null } | null> {
+  const parse = params.adapter.parseScreenConfig;
+  if (typeof parse !== "function" || params.signal.aborted) return null;
+  try {
+    const readSignal = AbortSignal.any([params.signal, AbortSignal.timeout(1_000)]);
+    const raw = await params.request("pane.read", { pane_id: params.paneId, source: "visible", strip_ansi: true }, { signal: readSignal });
+    if (params.signal.aborted) return null;
+    const parsed = PaneReadResultSchema.safeParse(raw);
+    return parsed.success ? (parse.call(params.adapter, parsed.data.read.text, params.models) ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isIdleAgentStatus(status: AgentInfo["agent_status"]): boolean {
+  return status === "idle" || status === "done";
+}

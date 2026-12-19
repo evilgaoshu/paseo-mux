@@ -4,6 +4,9 @@ import { CLAUDE_PERMISSION_MODES } from "../server/harness/claude/modes.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { capabilitiesFor } from "../server/session-types.js";
 import { bindingOf } from "../server/binding.js";
+import { canConfigureModel, canConfigureThinking } from "../server/session-types.js";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
+import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -368,4 +371,161 @@ it("records read-only transcript model and thinking level into shared ModelCache
     description: "anthropic",
     thinkingOptions: [{ id: "high", label: "High" }],
   });
+});
+
+it("splits model/thinking capabilities, fails closed without capabilities, syncs authoritative state, and forces screen config on resync", async () => {
+  const agent = makeAgent();
+  const store = new FakeTranscript();
+  store.set([{ id: "u1", kind: "user", text: "hi" }, { id: "a1", kind: "assistant", text: "ok" }]);
+  const configureCalls: Array<{ model?: string; thinkingLevel?: string }> = [];
+  const screenReads: string[] = [];
+  let screenModel = "fake/reasoner";
+  let screenThinking = "medium";
+  let nowMs = 10_000;
+  let guardedCaps: BackendCapabilities | undefined;
+
+  const baseAdapter = makeFakeAdapter(store);
+  const splitAdapter = {
+    ...baseAdapter,
+    configureCapabilities: { model: true, thinking: false, transport: "tui-slash" as const },
+    configure: async (_target: unknown, changes: { model?: string; thinkingLevel?: string }) => {
+      configureCalls.push(changes);
+      // Simulate transcript snapshot emitting the new model mid-configure (deduping duplicate session.config).
+      store.model = changes.model ?? "fake/plain";
+      store.thinkingLevel = null;
+      store.append({ id: `meta-${configureCalls.length}`, kind: "assistant", text: "meta" });
+      return {
+        type: "configured" as const,
+        config: { model: changes.model ?? "fake/plain", thinkingLevel: null, models: [] },
+      };
+    },
+    parseScreenConfig: (text: string) => {
+      screenReads.push(text);
+      return { model: screenModel, thinkingLevel: screenThinking };
+    },
+  };
+
+  // Without capabilities, canConfigureModel fails closed (`false`) to match configure()!
+  expect(
+    canConfigureModel({
+      binding: { terminalId: "tmux:%1", occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1" } },
+      paneId: "tmux:%1",
+      outcome: "active",
+      adapter: splitAdapter,
+      degraded: false,
+    }),
+  ).toBe(false);
+  expect(
+    canConfigureThinking({
+      binding: { terminalId: "tmux:%1", occupant: { pid: 100, tty: "/dev/pts/1", instanceId: "100@1" } },
+      paneId: "tmux:%1",
+      outcome: "active",
+      adapter: splitAdapter,
+      degraded: false,
+      capabilities: {
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "best-effort",
+        terminalAttach: true,
+        ansiScreenRead: true,
+        nativeInterrupt: false,
+      },
+    }),
+  ).toBe(false);
+
+  const events: ProviderEvent[] = [];
+  const session = new MuxHarnessSession("split-cap", bindingOf(agent, splitAdapter), {
+    adapter: splitAdapter,
+    now: () => nowMs,
+    capabilities: () =>
+      guardedCaps ?? {
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        guardedWrite: "none",
+        terminalAttach: true,
+        ansiScreenRead: true,
+        nativeInterrupt: false,
+      },
+    listAgents: async () => [agent],
+    request: mockBackendRequest(async (method) => {
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: agent.pane_id,
+            foreground_process_group_id: 100,
+            tty: "/dev/pts/fake",
+            foreground_processes: [{ pid: 100, name: "fake" }],
+          },
+        };
+      }
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: agent.pane_id, text: "screen" } };
+      return { type: "ok" };
+    }),
+    subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    emit: (event) => events.push(ProviderEventSchema.parse(event)),
+  });
+  sessions.push(session);
+  await session.open(config, "skip");
+  await session.live.reconcile();
+
+  // Atomic pre-I/O refusals (thinking-only, mixed, null/default, guardedWrite: "none")
+  await session.configure("s-think", { thinkingOption: "high" });
+  await session.configure("s-mix", { model: "fake/plain", thinkingOption: "high" });
+  await session.configure("s-mode", { model: "fake/plain", mode: "plan" });
+  await session.configure("s-null", { model: null });
+  await session.configure("s-def", { model: NATIVE_DEFAULT_MODEL });
+  await session.configure("s-noguard", { model: "fake/plain" });
+  expect(answers(events, "s-think")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(answers(events, "s-mix")).toMatchObject([
+    { type: "request.failed", error: { code: "unsupported", message: expect.stringContaining("nothing was changed") } },
+  ]);
+  expect(answers(events, "s-mode")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(answers(events, "s-null")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(answers(events, "s-def")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(answers(events, "s-noguard")).toMatchObject([{ type: "request.failed", error: { code: "unsupported" } }]);
+  expect(configureCalls).toEqual([]);
+
+  // Enable guardedWrite and verify authoritative state synchronizes even when onSnapshot already emitted the same key.
+  guardedCaps = {
+    closePane: true,
+    processIdentity: { local: true, remote: false },
+    guardedWrite: "best-effort",
+    terminalAttach: true,
+    ansiScreenRead: true,
+    nativeInterrupt: false,
+  };
+  session.config.cache.update({
+    model: "fake/reasoner",
+    thinkingLevel: "medium",
+    models: [
+      { id: "fake/reasoner", label: "Reasoner", thinkingLevels: ["medium", "high"] },
+      { id: "fake/plain", label: "Plain", thinkingLevels: [] },
+    ],
+  });
+  splitAdapter.configure = async (_target, changes) => {
+    configureCalls.push(changes);
+    store.model = "fake/plain";
+    store.thinkingLevel = null;
+    store.append({ id: "u-sync", kind: "assistant", text: "synced" });
+    await session.live.readTranscript();
+    return { type: "configured", config: { model: "fake/plain", thinkingLevel: null, models: [] } };
+  };
+  const beforeCfgCount = configs(events).length;
+  await session.configure("s-ok", { model: "fake/plain" });
+  expect(answers(events, "s-ok")).toMatchObject([{ type: "request.completed" }]);
+  expect(configs(events)).toHaveLength(beforeCfgCount + 1);
+  expect(session.config.publishedConfig()).toEqual({ model: "fake/plain", authoritative: true });
+
+  // Manual resync() forces immediate 0-turn refreshScreenConfigIfIdle bypassing the 10s throttle.
+  session.state.snapshot = null;
+  session.state.reader = null;
+  await session.live.reconcile();
+  const readsAfterFirst = screenReads.length;
+  expect(readsAfterFirst).toBeGreaterThan(0);
+  screenModel = "fake/plain";
+  screenThinking = "off";
+  nowMs += 1_000; // within 10s throttle
+  await session.live.resync();
+  expect(screenReads.length).toBe(readsAfterFirst + 1);
 });

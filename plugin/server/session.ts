@@ -21,6 +21,7 @@ import {
   BIND_HISTORY_FALLBACK_MS,
   buildMuxAgentMetadata,
   canConfigureModel,
+  canConfigureThinking,
   capabilitiesFor,
   messageOf,
   originOptionValue,
@@ -734,14 +735,17 @@ export class MuxHarnessSession {
     // "active" means a validated pane; until one is committed only a freeze has anything to report. (A native-ref
     // session is armed at `session.opened` but validates after it.)
     if (this.state.outcome === "active" && !this.validator.committedAgent) return;
+    const configureParams = {
+      binding: this.state.binding,
+      paneId: this.state.paneId,
+      outcome: this.state.outcome,
+      adapter: this.adapter,
+      degraded: this.validator.isDegraded,
+      capabilities: this.deps.capabilities?.(this.state.paneId ?? undefined),
+    };
     const payload = buildMuxAgentMetadata(this.state.binding, this.validator.committedAgent, this.state.outcome, {
-      canConfigureModel: canConfigureModel({
-        binding: this.state.binding,
-        paneId: this.state.paneId,
-        outcome: this.state.outcome,
-        adapter: this.adapter,
-        degraded: this.validator.isDegraded,
-      }),
+      canConfigureModel: canConfigureModel(configureParams),
+      canConfigureThinking: canConfigureThinking(configureParams),
       terminalOverlay: this.state.outcome === "active" ? this.state.terminalOverlay : "closed",
     });
     if (payload) this.metadata.update(payload);
