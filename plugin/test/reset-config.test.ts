@@ -632,6 +632,23 @@ describe("planInPaneResetConfig", () => {
       canStage1TuiSlashConfigure({ plan: withHighThinking, caps, paneCaps: guardedPane, catalogModels, requestedThinking: "high" }),
     ).toBe(false);
 
+    // Same-model thinking-only change (even when target equals defaultThinkingLevel) -> Stage 2 restart so effort actually changes.
+    const sameModelThinkingOnly = planInPaneResetConfig(
+      codexLaunchArgs,
+      { ...BASE_CONFIG, model: "gpt-6-luna", thinkingOption: "medium" },
+      { terminalId: "tmux:%1", model: "gpt-6-luna", thinkingOption: "high" },
+      ["codex", "--model", "gpt-6-luna", "-c", "model_reasoning_effort=high"],
+    );
+    expect(
+      canStage1TuiSlashConfigure({
+        plan: sameModelThinkingOnly,
+        caps,
+        paneCaps: guardedPane,
+        catalogModels,
+        requestedThinking: "medium",
+      }),
+    ).toBe(false);
+
     // Unguarded backend, unknown model, mode change, or selectable native-default -> refused (Stage 2).
     expect(canStage1TuiSlashConfigure({ plan: modelOnly, caps, paneCaps: unguardedPane, catalogModels })).toBe(false);
     const unknownModel = planInPaneResetConfig(codexLaunchArgs, { ...BASE_CONFIG, model: "unknown-model" }, origin, ["codex"]);

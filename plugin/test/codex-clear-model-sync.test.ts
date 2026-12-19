@@ -484,6 +484,28 @@ describe("Codex post-/new guarded model sync (B2)", () => {
       }),
     ]);
     expect(stage2Res?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
+
+    // Same-model thinking-only change to that model's `defaultThinkingLevel` (`high` -> `medium` on `gpt-6.3-astra`)
+    // must ALSO route to Stage 2 restart (not Stage 1 `/new`, which would keep CLI `-c model_reasoning_effort=high`).
+    const sameModelThinkingRig = createCodexResetRig({
+      backend: "tmux",
+      argv: ["codex", "--no-daemon", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=high"],
+      initialFooter: "GPT-6.3-Astra high · /repo",
+      postNewScreens: [codexScreen({ footer: "GPT-6.3-Astra high · /repo", ansi: true })],
+    });
+    const sameModelStage2 = await sameModelThinkingRig.run(
+      { ...BASE_CONFIG, model: "gpt-6.3-astra", thinkingOption: "medium" },
+      { terminalId: sameModelThinkingRig.paneId, paneId: sameModelThinkingRig.paneId, model: "gpt-6.3-astra", thinkingOption: "high" },
+    );
+    expect(sameModelThinkingRig.sentTexts).toEqual([]);
+    expect(sameModelThinkingRig.signals).toEqual([4200]);
+    expect(sameModelThinkingRig.starts).toEqual([
+      expect.objectContaining({
+        kind: "codex",
+        args: ["--no-daemon", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=medium"],
+      }),
+    ]);
+    expect(sameModelStage2?.sessionRef).toEqual({ kind: "id", value: "codex-restarted-3" });
   });
 
   it("does not send /model on unchanged /clear when post-/new screen is U L T R A (actual model unknown, preserves ultra effort)", async () => {

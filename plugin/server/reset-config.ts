@@ -308,6 +308,7 @@ export function canStage1TuiSlashConfigure(params: {
     : undefined;
   if (catalogModels?.length && !catalogEntry) return false;
   const requestedThinking = trimmedString(params.requestedThinking).toLowerCase();
+  if (!caps.thinking && plan.fieldUnchanged.model && !plan.fieldUnchanged.thinking) return false;
   if (!caps.thinking && requestedThinking) {
     const defaultThinking = catalogEntry?.defaultThinkingLevel?.trim().toLowerCase();
     if (!defaultThinking || defaultThinking !== requestedThinking) return false;
