@@ -1,4 +1,18 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import {
+  applyTaskCreate,
+  applyTaskUpdate,
+  classifyTodoTool,
+  createClaudeTaskTracker,
+  extractCreatedTaskId,
+  parseTaskCreateInput,
+  parseTaskUpdateInput,
+  parseTodoWriteInput,
+  serializeTrackedTasks,
+  type ClaudeTaskTracker,
+  type ParsedTaskCreate,
+  type ParsedTaskUpdate,
+} from "./todo-tools.js";
 import { count, record, string, type ClaudeEntry, type Row } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
@@ -152,13 +166,21 @@ function apiErrorMessage(entry: ClaudeEntry): string | undefined {
   return msg?.trim() || undefined;
 }
 
+export type PendingClaudeTool =
+  | { kind: "tool_call"; position: number; name: string; input: unknown }
+  | { kind: "todo_write"; position: number; itemId: string; name: string; input: unknown }
+  | { kind: "task_create"; name: string; input: unknown; parsed: ParsedTaskCreate }
+  | { kind: "task_update"; name: string; input: unknown; parsed: ParsedTaskUpdate }
+  | { kind: "task_list"; name: string; input: unknown };
+
 export interface ClaudeTimelineState {
   readonly namespace: string;
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
   /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
   uncutUserText?: Record<string, string>;
-  pending: Map<string, { position: number; name: string; input: unknown }>;
+  pending: Map<string, PendingClaudeTool>;
+  tasks: ClaudeTaskTracker;
   turnActive: boolean;
   lastEntryWasRejectedToolResult: boolean;
 }
@@ -169,6 +191,7 @@ export function createClaudeTimelineState(namespace: string): ClaudeTimelineStat
     items: [],
     timestamps: {},
     pending: new Map(),
+    tasks: createClaudeTaskTracker(),
     turnActive: false,
     lastEntryWasRejectedToolResult: false,
   };
@@ -245,6 +268,12 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 
       // Process tool_result blocks first (even on meta/tool-result lines).
       if (Array.isArray(content)) {
+        let toolResultCount = 0;
+        for (const block of content) {
+          if (record(block)?.type === "tool_result") toolResultCount++;
+        }
+        const blockToolUseResult = toolResultCount === 1 ? toolUseResult : undefined;
+
         content.forEach((block, index) => {
           const part = record(block);
           if (part?.type !== "tool_result") return;
@@ -252,6 +281,44 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           const toolUseId = string(part.tool_use_id);
           const call = toolUseId ? pending.get(toolUseId) : undefined;
           if (toolUseId && call) pending.delete(toolUseId);
+
+          if (call && call.kind !== "tool_call") {
+            const isInterrupted = toolUseResult?.interrupted === true;
+            const isError = !isInterrupted && part.is_error === true;
+            if (isInterrupted || isError) {
+              const itemId = id("tool-result", index);
+              const detail = extractToolDetail(call.name, call.input, part, toolUseResult);
+              const base = {
+                type: "tool_call" as const,
+                id: itemId,
+                callId: toolUseId ?? itemId,
+                name: bounded(call.name, 256) ?? "tool",
+                detail,
+              };
+              const item: ToolItem = isInterrupted
+                ? { ...base, status: "canceled", error: null }
+                : { ...base, status: "failed", error: contentText(part.content, 2000) ?? "Tool failed." };
+              if (call.kind === "todo_write") {
+                items[call.position] = item;
+                delete timestamps[call.itemId];
+                if (entry.timestamp) timestamps[item.id] = entry.timestamp;
+              } else {
+                emit(item);
+              }
+              return;
+            }
+
+            if (call.kind === "task_create") {
+              const canonicalId = extractCreatedTaskId(contentText(part.content, 2048), blockToolUseResult);
+              applyTaskCreate(state.tasks, call.parsed, canonicalId, blockToolUseResult);
+              emit({ type: "todo", id: id("todo", index), items: serializeTrackedTasks(state.tasks) });
+            } else if (call.kind === "task_update") {
+              if (applyTaskUpdate(state.tasks, call.parsed, blockToolUseResult)) {
+                emit({ type: "todo", id: id("todo", index), items: serializeTrackedTasks(state.tasks) });
+              }
+            }
+            return;
+          }
 
           const name = call?.name ?? "tool";
           const itemId = call ? items[call.position]!.id : id("tool-result", index);
@@ -287,6 +354,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         // Mark any still-running tool calls from the interrupted turn as canceled, and do not
         // emit the synthetic interrupt marker as a user prompt row.
         for (const call of pending.values()) {
+          if (call.kind !== "tool_call") continue;
           const existing = items[call.position];
           if (existing && existing.type === "tool_call" && existing.status === "running") {
             items[call.position] = { ...existing, status: "canceled", error: null };
@@ -328,8 +396,34 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           return;
         }
         if (part.type === "tool_use" && typeof part.id === "string" && part.id && typeof part.name === "string" && part.name) {
+          const todoKind = classifyTodoTool(part.name);
+          if (todoKind === "todo_write") {
+            const parsed = parseTodoWriteInput(part.input);
+            if (parsed !== null) {
+              const itemId = id("todo", index);
+              pending.set(part.id, { kind: "todo_write", position: items.length, itemId, name: part.name, input: part.input });
+              emit({ type: "todo", id: itemId, items: parsed });
+              return;
+            }
+          } else if (todoKind === "task_create") {
+            const parsed = parseTaskCreateInput(part.input);
+            if (parsed !== null) {
+              pending.set(part.id, { kind: "task_create", name: part.name, input: part.input, parsed });
+              return;
+            }
+          } else if (todoKind === "task_update") {
+            const parsed = parseTaskUpdateInput(part.input);
+            if (parsed !== null) {
+              pending.set(part.id, { kind: "task_update", name: part.name, input: part.input, parsed });
+              return;
+            }
+          } else if (todoKind === "task_list") {
+            pending.set(part.id, { kind: "task_list", name: part.name, input: part.input });
+            return;
+          }
+
           const itemId = id("tool", index);
-          pending.set(part.id, { position: items.length, name: part.name, input: part.input });
+          pending.set(part.id, { kind: "tool_call", position: items.length, name: part.name, input: part.input });
           emit({
             type: "tool_call",
             id: itemId,
