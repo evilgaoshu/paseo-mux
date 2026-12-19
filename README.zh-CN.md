@@ -75,7 +75,7 @@
 
 ### 2. 完整 Agent Chat —— 原生时间线、工具调用与运行中 Steer
 
-点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开，提供原生对话历史与工具调用、可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测（各适配器边界见[已知限制](#已知限制)）。输入框旁还提供直达底层面板的 **Terminal** 胶囊，并在 Paseo 原生底部选择器中直接显示当前会话的模型、思考强度以及（Claude Code 与 Codex 的）权限模式。
+点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开，提供原生对话历史与工具调用、可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测（各适配器边界见[已知限制](#已知限制)）。输入框旁还提供直达底层面板的 **Terminal** 胶囊，并在 Paseo 原生底部选择器中直接显示当前会话的模型、思考强度以及（Claude Code、Codex 与 Antigravity 的）权限模式。
 
 ![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图，含工具调用、结构化回复及底部 Mux 胶囊](plugin/assets/showcase-desktop-chat.png)
 

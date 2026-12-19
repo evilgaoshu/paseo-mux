@@ -554,8 +554,8 @@ describe.skipIf(!runnable)("paseo daemon cold-start model & thinking catalog E2E
       "gemini-pro-orchestrator",
       "claude-opus-5-5",
     ]);
-    expect(entry.modes ?? []).toEqual([]);
-    expect(entry.defaultModeId ?? null).toBeNull();
+    expect(entry.modes?.map((m) => m.id)).toEqual(["plan", "accept-edits", "auto", "full-access"]);
+    expect(entry.defaultModeId).toBe("auto");
     expect(thinkingPairs(entry.models?.find((m) => m.id === "claude-opus-5-5"))).toEqual([
       { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },

@@ -240,6 +240,11 @@ export function stripSessionArgsFromArgv(
     cleanConfig.includes("--full-auto") ||
     cleanConfig.includes("--dangerously-bypass-approvals-and-sandbox") ||
     cleanConfig.includes("--yolo");
+  const overrideAgyMode =
+    clear.mode === true ||
+    cleanConfig.includes("--mode") ||
+    cleanConfig.some((arg) => arg.startsWith("--mode=")) ||
+    cleanConfig.includes("--dangerously-skip-permissions");
 
   const valueFlags = new Set<string>();
   const boolFlags = new Set<string>(["--continue"]);
@@ -297,6 +302,10 @@ export function stripSessionArgsFromArgv(
       boolFlags.add("-c");
       if (overrideModel) valueFlags.add("--model");
       if (overrideEffort) valueFlags.add("--effort");
+      if (overrideAgyMode) {
+        valueFlags.add("--mode");
+        boolFlags.add("--dangerously-skip-permissions");
+      }
       break;
     default:
       boolFlags.add("-c");

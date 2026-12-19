@@ -426,9 +426,26 @@ describe("planInPaneResetConfig", () => {
     );
     expect(claudeChanged.unchanged).toBe(false);
     expect(claudeChanged.canUseLiveConfigure).toBe(false);
+
+    const agySame = planInPaneResetConfig(
+      agyLaunchArgs,
+      { ...BASE_CONFIG, model: "gemini-4-neon", mode: "full-access" },
+      { terminalId: "hc:t1" },
+      ["agy", "--model", "gemini-4-neon", "--dangerously-skip-permissions"],
+    );
+    expect(agySame.unchanged).toBe(true);
+
+    const agyDowngrade = planInPaneResetConfig(
+      agyLaunchArgs,
+      { ...BASE_CONFIG, model: "gemini-4-neon", mode: "plan" },
+      { terminalId: "hc:t1", model: "gemini-4-neon", mode: "full-access" },
+      ["agy", "--model", "gemini-4-neon", "--dangerously-skip-permissions"],
+    );
+    expect(agyDowngrade.unchanged).toBe(false);
+    expect(agyDowngrade.canUseLiveConfigure).toBe(false);
   });
 
-  it("strips old Claude and Codex permission/bypass flags in stripSessionArgsFromArgv when mode is overridden, never leaking bypass", () => {
+  it("strips old Claude, Codex, and Antigravity permission/bypass flags in stripSessionArgsFromArgv when mode is overridden, never leaking bypass", () => {
     // Claude downgrade from bypass flags to default must strip all old bypass/permission-mode flags.
     expect(
       stripSessionArgsFromArgv(
@@ -484,6 +501,18 @@ describe("planInPaneResetConfig", () => {
       ),
     ).toEqual(["--no-daemon", "--approve-for-me"]);
 
+    // Antigravity downgrade from bypass/mode flags to plan or clear must strip all old mode/bypass flags.
+    expect(
+      stripSessionArgsFromArgv(
+        "agy",
+        ["agy", "--dangerously-skip-permissions", "--mode", "auto", "--mode=accept-edits", "--sandbox"],
+        ["--mode", "plan"],
+      ),
+    ).toEqual(["--sandbox", "--mode", "plan"]);
+    expect(
+      stripSessionArgsFromArgv("agy", ["agy", "--mode", "plan", "--sandbox"], ["--dangerously-skip-permissions"]),
+    ).toEqual(["--sandbox", "--dangerously-skip-permissions"]);
+
     // Explicit `clear: { mode: true }` drops mode flags even with empty configArgs.
     expect(
       stripSessionArgsFromArgv("claude", ["claude", "--dangerously-skip-permissions", "--verbose"], [], { mode: true }),
@@ -491,5 +520,10 @@ describe("planInPaneResetConfig", () => {
     expect(
       stripSessionArgsFromArgv("codex", ["codex", "--no-daemon", "--approve-for-me", "--yolo"], [], { mode: true }),
     ).toEqual(["--no-daemon"]);
+    expect(
+      stripSessionArgsFromArgv("agy", ["agy", "--dangerously-skip-permissions", "--mode", "plan", "--sandbox"], [], {
+        mode: true,
+      }),
+    ).toEqual(["--sandbox"]);
   });
 });

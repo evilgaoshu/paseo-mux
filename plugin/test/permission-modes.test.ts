@@ -4,6 +4,8 @@ import { ModelCache } from "../server/config.js";
 import { launchAgent, LaunchError } from "../server/launch.js";
 import { createMuxProvider } from "../server/provider.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { agyLaunchArgs } from "../server/harness/agy/models.js";
+import { AGY_PERMISSION_MODES, agyModeLaunchArgs } from "../server/harness/agy/modes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { claudeLaunchArgs } from "../server/harness/claude/models.js";
 import { CLAUDE_PERMISSION_MODES, claudeModeLaunchArgs } from "../server/harness/claude/modes.js";
@@ -114,8 +116,48 @@ describe("permission mode catalogs", () => {
     ]);
   });
 
-  it("leaves permissionModes unset on agy, pi, and generic so they expose empty modes", () => {
-    for (const adapter of [agyAdapter, piAdapter, genericAdapter]) {
+  it("exposes locked Antigravity permission mode IDs, metadata, and defaultMode", () => {
+    expect(agyAdapter.permissionModes).toBe(AGY_PERMISSION_MODES);
+    expect(AGY_PERMISSION_MODES.defaultMode).toBe("auto");
+    expect(AGY_PERMISSION_MODES.modes).toEqual([
+      {
+        id: "plan",
+        label: "Plan Mode",
+        description: "Research and plan with approval required before edits or commands.",
+        icon: "ShieldEllipsis",
+        colorTier: "planning",
+        permissionTier: "safe",
+      },
+      {
+        id: "accept-edits",
+        label: "Accept File Edits",
+        description: "Auto-approve file edits while still asking before commands.",
+        icon: "ShieldPlus",
+        colorTier: "moderate",
+        permissionTier: "moderate",
+      },
+      {
+        id: "auto",
+        label: "Auto mode",
+        description: "Auto-approve file edits and safe commands.",
+        icon: "ShieldAlert",
+        permissionTier: "dangerous",
+        isUnattended: false,
+      },
+      {
+        id: "full-access",
+        label: "Full Access",
+        description: "Auto-approve all tool permission requests without prompting (use with caution).",
+        icon: "ShieldOff",
+        colorTier: "dangerous",
+        permissionTier: "dangerous",
+        isUnattended: true,
+      },
+    ]);
+  });
+
+  it("leaves permissionModes unset on pi and generic so they expose empty modes", () => {
+    for (const adapter of [piAdapter, genericAdapter]) {
       expect(adapter.permissionModes, adapter.id).toBeUndefined();
       const cache = new ModelCache({
         canLaunch: Boolean(adapter.launch),
@@ -236,6 +278,41 @@ describe("permission mode launch argument mapping", () => {
     }
   });
 
+  it("maps every allowlisted Antigravity mode strictly and rejects unknown modes", () => {
+    expect(agyModeLaunchArgs(undefined)).toEqual([]);
+    expect(agyModeLaunchArgs("")).toEqual([]);
+    expect(agyModeLaunchArgs("   ")).toEqual([]);
+
+    const expected: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ["plan", ["--mode", "plan"]],
+      ["accept-edits", ["--mode", "accept-edits"]],
+      ["auto", ["--mode", "auto"]],
+      ["full-access", ["--dangerously-skip-permissions"]],
+    ];
+
+    for (const [mode, flags] of expected) {
+      expect(agyModeLaunchArgs(mode), mode).toEqual(flags);
+      expect(agyLaunchArgs({ model: NATIVE_DEFAULT_MODEL, mode }), mode).toEqual(flags);
+      expect(agyAdapter.launch!.args({ ...BASE_CONFIG, model: "gemini-4-neon", thinkingOption: "high", mode }), mode).toEqual([
+        "--model",
+        "gemini-4-neon",
+        "--effort",
+        "high",
+        ...flags,
+      ]);
+    }
+
+    for (const bad of ["bogus", "default", "acceptEdits", "bypassPermissions", "--mode", "toString", "constructor"]) {
+      expect(() => agyModeLaunchArgs(bad), bad).toThrow(/Unsupported Antigravity permission mode/);
+      expect(() => agyLaunchArgs({ model: "gemini-4-neon", mode: bad }), bad).toThrow(
+        /Unsupported Antigravity permission mode/,
+      );
+      expect(() => agyAdapter.launch!.args({ ...BASE_CONFIG, mode: bad }), bad).toThrow(
+        /Unsupported Antigravity permission mode/,
+      );
+    }
+  });
+
   it("rejects unknown config.mode in launchAgent before spawning any pane or making any backend call", async () => {
     const calls: string[] = [];
     const request = mockBackendRequest(async (method) => {
@@ -243,7 +320,7 @@ describe("permission mode launch argument mapping", () => {
       return {};
     });
 
-    for (const adapter of [claudeAdapter, codexAdapter]) {
+    for (const adapter of [claudeAdapter, codexAdapter, agyAdapter]) {
       await expect(
         launchAgent(
           { request, checkDirectory: async () => undefined },

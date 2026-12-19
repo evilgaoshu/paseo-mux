@@ -2436,4 +2436,120 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
       client.dispose();
     }
   });
+
+  it("classifies local unreported Claude bypassPermissions startup warning as blocked via screen fallback without affecting remote, reported, or non-blocked panes", async () => {
+    const bypassScreen = [
+      "WARNING: Claude Code running in Bypass Permissions mode",
+      "",
+      "In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.",
+      "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.",
+      "",
+      "❯ No, exit",
+      "  Yes, I accept",
+      "",
+      "enter to confirm · esc to cancel",
+    ].join("\n");
+
+    let screenMode: "bypass" | "loading" | "error" = "bypass";
+    const readAddrs: string[] = [];
+
+    fake
+      .on("terminal.get", (p) => {
+        if (p.terminal === "t23") {
+          return {
+            address: "t23",
+            pid: 500,
+            cwd: "/repo",
+            state: "live",
+            turn: 0,
+            reported: false,
+            title: "claude",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb1", "paseo.name": "paseo-1d2e92" },
+            status: null,
+            foreground: {
+              pid: 501,
+              name: "claude",
+              argv: ["claude", "--permission-mode", "bypassPermissions"],
+              cwd: "/repo",
+            },
+          };
+        }
+        if (p.terminal === "t24") {
+          return {
+            address: "t24",
+            pid: 600,
+            cwd: "/repo",
+            state: "live",
+            turn: 1,
+            reported: true,
+            title: "claude",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb2", "paseo.name": "paseo-reported" },
+            status: { app: "claude-code", state: "idle" },
+            foreground: { pid: 601, name: "claude", argv: ["claude"], cwd: "/repo" },
+          };
+        }
+        if (p.terminal === "homelab/t25") {
+          return {
+            address: "homelab/t25",
+            pid: 700,
+            cwd: "/srv/repo",
+            state: "live",
+            turn: 0,
+            reported: false,
+            title: "claude",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb3" },
+            status: null,
+            foreground: {
+              pid: 701,
+              name: "claude",
+              argv: ["claude", "--permission-mode", "bypassPermissions"],
+              cwd: "/srv/repo",
+            },
+          };
+        }
+        throw { kind: "not_found", message: "not found" };
+      })
+      .on("terminal.read", (p) => {
+        readAddrs.push(String(p.terminal));
+        if (screenMode === "error") throw { kind: "internal", message: "read failed" };
+        if (screenMode === "loading") return { text: "Starting Claude Code...", complete: true, how: "screen" };
+        return { text: `\u001b[31m${bypassScreen}\u001b[0m`, complete: true, how: "screen" };
+      });
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      home: tempDir,
+      env: {},
+      snapshotCacheTtlMs: 0,
+    });
+
+    try {
+      // 1. Local unreported Claude pane showing bypass startup warning -> blocked (so launchAgent succeeds instead of timing out).
+      const blocked = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t23" }));
+      expect(blocked.agent.agent).toBe("claude");
+      expect(blocked.agent.agent_status).toBe("blocked");
+      expect(blocked.agent.interactive_ready).toBe(false);
+      expect(blocked.agent.screen_detection_skipped).toBe(false);
+      expect(readAddrs).toEqual(["t23"]);
+
+      // 2. Non-blocked loading screen and terminal.read failure both stay fail-closed ("unknown").
+      screenMode = "loading";
+      const loading = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t23" }));
+      expect(loading.agent.agent_status).toBe("unknown");
+
+      screenMode = "error";
+      const failedRead = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t23" }));
+      expect(failedRead.agent.agent_status).toBe("unknown");
+
+      // 3. Reported OSC 7501 panes and remote panes NEVER issue terminal.read for status probing.
+      const readsBefore = readAddrs.length;
+      const reported = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t24" }));
+      expect(reported.agent.agent_status).toBe("idle");
+      const remote = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:homelab/t25" }));
+      expect(remote.agent.agent_status).toBe("unknown");
+      expect(readAddrs.length).toBe(readsBefore);
+    } finally {
+      client.dispose();
+    }
+  });
 });

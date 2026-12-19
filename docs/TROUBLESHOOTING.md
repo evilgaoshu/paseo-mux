@@ -71,7 +71,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 > The permission mode of a running terminal session can only be changed in the terminal
 
-Mux never sends terminal keystrokes to toggle a running agent's permission mode. For Claude Code and Codex, choose the permission mode when starting a new chat from Paseo; to change the permission mode of an already-running session, switch it directly in the terminal or start a new chat with the desired mode.
+Mux never sends terminal keystrokes to toggle a running agent's permission mode. For Claude Code, Codex, and Antigravity, choose the permission mode when starting a new chat from Paseo; to change the permission mode of an already-running session, switch it directly in the terminal or start a new chat with the desired mode.
 
 ## A mid-turn message appears before the rest of the current turn
 

@@ -204,6 +204,141 @@ describe("blocked startup launch + immediate TUI approval card", () => {
     }
   });
 
+  it("launchAgent succeeds on Claude bypassPermissions startup warning and session.open immediately emits a Deny-only terminal-guidance card", async () => {
+    const pid = process.pid;
+    const bypassScreen = [
+      "WARNING: Claude Code running in Bypass Permissions mode",
+      "",
+      "In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.",
+      "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.",
+      "",
+      "❯ No, exit",
+      "  Yes, I accept",
+      "",
+      "enter to confirm · esc to cancel",
+    ].join("\n");
+    let agentStatus: "blocked" | "idle" = "blocked";
+    const sentKeys: string[][] = [];
+
+    const liveAgent = () => ({
+      terminal_id: "hc:t23",
+      name: "paseo-1d2e92",
+      agent: "claude",
+      title: "Claude Code",
+      terminal_title: "claude",
+      terminal_title_stripped: "claude",
+      display_agent: "claude",
+      agent_status: agentStatus,
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      agent_session: null,
+      workspace_id: "hc:ws:repo",
+      tab_id: "hc:tab:repo:1",
+      pane_id: "hc:t23",
+      focused: true,
+      launch_pending: false,
+      interactive_ready: false,
+      state_change_seq: 0,
+      completion_seq: null,
+      cwd: "/repo",
+      foreground_cwd: "/repo",
+      revision: 1,
+    });
+
+    const request = mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "pane.list") return { type: "pane_list", panes: [] };
+      if (method === "workspace.create") {
+        return {
+          type: "workspace_created",
+          workspace: { workspace_id: "hc:ws:repo" },
+          tab: { tab_id: "hc:tab:repo:1" },
+          root_pane: {
+            pane_id: "hc:t23",
+            terminal_id: "hc:t23",
+            workspace_id: "hc:ws:repo",
+            tab_id: "hc:tab:repo:1",
+            cwd: "/repo",
+            foreground_cwd: "/repo",
+          },
+        };
+      }
+      if (method === "agent.start") return { type: "agent_started", agent: liveAgent() };
+      if (method === "agent.get") return { type: "agent_info", agent: liveAgent() };
+      if (method === "agent.list") return { type: "agent_list", agents: [liveAgent()] };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "hc:t23",
+            shell_pid: 100,
+            foreground_process_group_id: pid,
+            tty: "/dev/pts/23",
+            foreground_processes: [
+              { pid, ppid: 100, pgid: pid, name: "claude", argv: ["claude", "--permission-mode", "bypassPermissions"] },
+            ],
+          },
+        };
+      }
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "hc:t23", text: bypassScreen } };
+      }
+      if (method === "pane.guarded_send_keys") {
+        sentKeys.push([...((params?.keys as string[]) ?? [])]);
+        agentStatus = "idle";
+        return { type: "ok", mode: "best-effort" };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const launched = await launchAgent(
+      {
+        request,
+        checkDirectory: async () => undefined,
+        realpath: async (p) => p,
+        makeName: () => "paseo-1d2e92",
+        sleep: async () => undefined,
+      },
+      claudeAdapter,
+      { ...sessionConfig, mode: "bypassPermissions" },
+      new AbortController().signal,
+    );
+    expect(launched).toMatchObject({ agentName: "paseo-1d2e92", paneId: "hc:t23", sessionRef: null });
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("s-bypass-1", bindingOf(liveAgent(), claudeAdapter), {
+      adapter: claudeAdapter,
+      listAgents: async () => [liveAgent()],
+      request,
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open({ ...sessionConfig, mode: "bypassPermissions" }, "skip", "open-bypass-1");
+      expect(session.state.outcome).toBe("active");
+      const permEvent = events.find((e) => e.type === "session.permission");
+      expect(permEvent?.type).toBe("session.permission");
+      if (permEvent?.type === "session.permission") {
+        // Must surface immediately on open (no 3-poll blind-card gap) and stay Deny-only (confirm in terminal).
+        expect(permEvent.request.actions?.map((a) => a.id)).toEqual(["deny"]);
+        expect(permEvent.request.description).toContain("Answer this prompt in the terminal");
+        expect(permEvent.request.description).toContain("Bypass Permissions mode");
+
+        // Remote Allow is strictly refused with zero keys sent and leaves the card unresolved.
+        await session.approvals.respond(permEvent.request.id, { behavior: "allow" });
+        expect(sentKeys).toEqual([]);
+        expect(events.some((e) => e.type === "session.permission_resolved" && e.permissionId === permEvent.request.id)).toBe(false);
+
+        // Deny cleanly sends guarded Esc.
+        await session.approvals.respond(permEvent.request.id, { behavior: "deny" });
+        expect(sentKeys).toEqual([["esc"]]);
+      }
+    } finally {
+      session.close();
+    }
+  });
+
   it("mux.overview and mux.chat.reconnect keep a lazy-ref chat (persisted sessionRef: null) matched once the live terminal acquires agent_session with the same occupant PID", async () => {
     const binding = {
       harness: agyAdapter.id,

@@ -1,4 +1,5 @@
 import { sleep as defaultSleep } from "../backend/async.js";
+import { isTerminalOnlyConfirmScreen } from "../backend/screen-blocked.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { observability } from "../observability.js";
 import type { ApprovalHarnessId } from "./approval-options.js";
@@ -295,9 +296,13 @@ export function createTuiApprovalSupport(
         return snapshot();
       }
       if (dialog.key === null) {
-        state.unrecognizedPolls += 1;
-        if (state.unrecognizedPolls < UNRECOGNIZED_BLIND_CARD_POLLS) {
-          return { ...snapshot(), pending: [] };
+        if (isTerminalOnlyConfirmScreen(screenText)) {
+          state.unrecognizedPolls = UNRECOGNIZED_BLIND_CARD_POLLS;
+        } else {
+          state.unrecognizedPolls += 1;
+          if (state.unrecognizedPolls < UNRECOGNIZED_BLIND_CARD_POLLS) {
+            return { ...snapshot(), pending: [] };
+          }
         }
       } else {
         state.unrecognizedPolls = 0;

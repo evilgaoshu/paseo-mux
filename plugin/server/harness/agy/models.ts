@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
 import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../types.js";
+import { agyModeLaunchArgs } from "./modes.js";
 import { agyDataDir } from "./paths.js";
 import { buildAgyUsageEnv, resolveAgyBinary, type AgyExecFn } from "./quota.js";
 
@@ -111,7 +112,7 @@ export function isSafeAgyModelId(value: string): boolean {
 }
 
 /** Build `agy` launch CLI arguments from a Paseo session config. */
-export function agyLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption">): string[] {
+export function agyLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thinkingOption" | "mode">): string[] {
   const normalized = normalizeAgyModelConfig(config);
   const args: string[] = [];
   const model = normalized.model ?? "";
@@ -123,6 +124,7 @@ export function agyLaunchArgs(config: Pick<ProviderSessionConfig, "model" | "thi
   if (effort && AGY_LAUNCH_EFFORTS.has(effort)) {
     args.push("--effort", effort);
   }
+  args.push(...agyModeLaunchArgs(config.mode));
   return args;
 }
 
@@ -350,6 +352,6 @@ export async function agyCatalogCacheKey(options?: {
     fileStatKey(join(agyDataDir(options?.host), "settings.json")),
   ]);
   return createHash("sha256")
-    .update(JSON.stringify(["agy/1", resolvedBin, settingsStat]))
+    .update(JSON.stringify(["agy/2", resolvedBin, settingsStat]))
     .digest("hex");
 }

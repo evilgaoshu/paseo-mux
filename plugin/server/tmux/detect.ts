@@ -9,13 +9,14 @@ import {
   type HookStatusResolutionOutcome,
 } from "../backend/hook-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
+import { detectScreenBlockedPrompt, looksLikeSelectionMenu } from "../backend/screen-blocked.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
 
 const statusLog = createLogger("status");
 
-export { stripAnsi };
+export { looksLikeSelectionMenu, stripAnsi };
 
 export type TmuxDetectedAgentKind = string;
 
@@ -69,8 +70,6 @@ const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]\s+[^\s\u2800-\u28FF]/;
 const PI_BORDER_RULE_RE = /^[─━═]{8,}$|^[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}$/;
 const PI_BORDER_BRAILLE_SPINNER_RE =
   /^[─━═]{2,}\s+[\u2801-\u28FF](?:\s+[^\s\u2800-\u28FF].*?)?\s+[─━═]{3,}$|^[─━═]{1,3}[\u2801-\u28FF][─━═]{4,}$/;
-const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
-const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
 
 /**
  * Pi 1.10.0 embeds its working spinner into the editor's top horizontal border (`── ⠼ Working ────…`).
@@ -92,17 +91,6 @@ function hasPiWorkingBorder(lines: readonly string[]): boolean {
   return false;
 }
 
-/**
- * Wording-independent fallback: a selection cursor on one of at least two numbered options is an
- * interactive menu (approval, trust, model picker…). Typing a prompt into any of them is wrong, so an
- * agent whose dialog copy changed is still treated as blocked rather than idle.
- */
-export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean {
-  return (
-    bottomLines.some((line) => CURSOR_ON_NUMBERED_OPTION_RE.test(line)) &&
-    bottomLines.filter((line) => NUMBERED_OPTION_RE.test(line)).length >= 2
-  );
-}
 const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cancel|interrupt))/i;
 const CODEX_WORKING_RE = /^•\s+\S.*\besc to interrupt\)/i;
 const CLAUDE_SPINNER_RE = /^[·✢✳✶✻✽]\s+[A-Z][A-Za-z0-9\s-]{1,40}…(?:\s*\(|$)/;
@@ -165,59 +153,13 @@ export function classifyTmuxScreenStatus(
 ): TmuxStatusClassification {
   const clean = stripAnsi(screenText);
   const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
-  const bottom8 = bottomNonEmptyLines(clean, 8).join("\n").toLowerCase();
   const bottom20Lines = bottomNonEmptyLines(clean, 20);
   const bottom12Lines = bottom20Lines.slice(-12);
-  const bottom12 = bottom12Lines.join("\n").toLowerCase();
 
   // 1. Blocked (approval / permission / trust / question dialogs)
-  if (kind === "agy") {
-    if (
-      (bottom2.includes("navigate") && (bottom2.includes("tab amend") || bottom2.includes("esc skip"))) ||
-      (bottom8.includes("do you trust the contents of this project?") && bottom8.includes("enter confirm")) ||
-      bottom8.includes("requesting permission for:")
-    ) {
-      return { status: "blocked", rule: "blocked_prompt" };
-    }
-  } else if (kind === "claude") {
-    if (
-      bottom8.includes("do you want to proceed?") ||
-      bottom8.includes("do you want to allow") ||
-      bottom8.includes("do you trust the files in this folder?") ||
-      // The trust question sits above a wrapped explanation and the option list, so look further up than bottom8.
-      // Never match the bare "Enter to confirm · Esc to cancel" footer: Claude's own pickers share it.
-      bottom12.includes("is this a project you created or one you trust?") ||
-      bottom12.includes("warning: claude code running in bypass permissions mode") ||
-      (bottom8.includes("allow once") && bottom8.includes("allow always")) ||
-      (bottom8.includes("1. yes") && (bottom8.includes("2. yes") || bottom8.includes("2. no")) && bottom8.includes("esc to cancel"))
-    ) {
-      return { status: "blocked", rule: "blocked_prompt" };
-    }
-  } else if (kind === "codex") {
-    if (
-      bottom8.includes("would you like to run the following command?") ||
-      bottom8.includes("approve this command") ||
-      bottom8.includes("allow command") ||
-      (bottom8.includes("trust this folder?") && bottom2.includes("enter continue")) ||
-      (bottom8.includes("yes, proceed") && bottom8.includes("no, and tell codex")) ||
-      (bottom8.includes("press enter to confirm") && bottom8.includes("esc to cancel"))
-    ) {
-      return { status: "blocked", rule: "blocked_prompt" };
-    }
-  } else if (kind === "pi") {
-    if (
-      bottom8.includes("do you want to allow") ||
-      (bottom2.includes("[y/n]") && bottom8.includes("confirm")) ||
-      // Only the trust question itself: the "↑↓ navigate  enter select" footer is pi-tui's generic SelectList hint,
-      // also shown by /model, /resume, /settings and /tree.
-      bottom12.includes("trust project folder?")
-    ) {
-      return { status: "blocked", rule: "blocked_prompt" };
-    }
-  }
-
-  if (looksLikeSelectionMenu(bottom12Lines)) {
-    return { status: "blocked", rule: "selection_menu" };
+  const blockedRule = detectScreenBlockedPrompt(kind, clean);
+  if (blockedRule !== null) {
+    return { status: "blocked", rule: blockedRule };
   }
 
   // 2. Working (active spinner or cancel/interrupt footer)
