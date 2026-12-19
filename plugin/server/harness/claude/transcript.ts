@@ -256,14 +256,23 @@ function reconstructClaudeBranch(
   };
 }
 
+export interface ClaudeTranscriptParseOptions {
+  /** Include `isSidechain: true` entries (false for main sessions; true for sub-agent transcripts). */
+  readonly includeSidechain?: boolean;
+}
+
 /**
  * Parse raw Claude Code JSONL lines and reconstruct the active branch.
- * - Filters `isSidechain === true` and non-conversational noise entries.
+ * - Filters `isSidechain === true` (unless `options.includeSidechain` is true) and non-conversational noise entries.
  * - Reconstructs the active branch via `parentUuid` (and `logicalParentUuid` across compaction boundaries)
  *   whenever entries carry explicit tree links, pruning abandoned `/rewind` or forked branches.
  * - Falls back cleanly to linear order when entries omit `parentUuid`.
  */
-export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTranscript {
+export function parseClaudeTranscript(
+  lines: readonly string[],
+  options?: ClaudeTranscriptParseOptions,
+): ParsedClaudeTranscript {
+  const includeSidechain = options?.includeSidechain === true;
   const records = parseJsonlRecords(lines);
   let title: string | undefined;
   let fallbackModel: string | undefined;
@@ -275,7 +284,7 @@ export function parseClaudeTranscript(lines: readonly string[]): ParsedClaudeTra
   const byUuid = new Map<string, ClaudeEntry>();
 
   for (const { lineIndex, value } of records) {
-    if (value.isSidechain === true) continue;
+    if (!includeSidechain && value.isSidechain === true) continue;
     const type = string(value.type);
     if (!type) continue;
 
@@ -387,7 +396,9 @@ export function foldClaudeTranscriptLinesIncremental(
   state: ClaudeTranscriptState,
   newLines: readonly string[],
   startLineIndex: number,
+  options?: ClaudeTranscriptParseOptions,
 ): ClaudeFoldResult {
+  const includeSidechain = options?.includeSidechain === true;
   const records = parseJsonlRecords(newLines, startLineIndex);
   if (!records.length) return { kind: "noop" };
 
@@ -396,7 +407,7 @@ export function foldClaudeTranscriptLinesIncremental(
   const prevMode = state.mode;
 
   for (const { lineIndex, value } of records) {
-    if (value.isSidechain === true) continue;
+    if (!includeSidechain && value.isSidechain === true) continue;
     const type = string(value.type);
     if (!type) continue;
 

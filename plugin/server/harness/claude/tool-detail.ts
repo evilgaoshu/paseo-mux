@@ -454,6 +454,17 @@ export function extractToolDetail(
       if (detail) return detail;
       break;
     }
+    case "Agent":
+    case "Task": {
+      const subAgentType = nonBlankBounded(args?.subagent_type ?? args?.name, TITLE_LIMIT);
+      const description = nonBlankBounded(args?.description ?? args?.prompt, TEXT_LIMIT);
+      return {
+        type: "sub_agent",
+        ...(subAgentType ? { subAgentType } : {}),
+        ...(description ? { description } : {}),
+        log: fallbackOutput ?? "",
+      };
+    }
   }
 
   return { type: "unknown", input: genericInput(input), output: fallbackOutput ?? null };

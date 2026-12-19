@@ -9,6 +9,17 @@ import type {
 } from "../../shared/decision.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
+import type { ParentSubagentSpawn, SubagentSupport } from "./subagent-types.js";
+
+export type {
+  DiscoveredSubagent,
+  ParentSubagentSpawn,
+  SubagentDiscoveryContext,
+  SubagentSupport,
+  SubagentTerminalStatus,
+  SubagentTurnState,
+  SubagentWatchContext,
+} from "./subagent-types.js";
 
 export type {
   ApprovalOptionDescriptor,
@@ -204,6 +215,8 @@ export interface TranscriptSnapshot {
   turnState: "idle" | "working" | "unknown";
   lastTurnEnd?: NativeTurnEnd;
   lastTurnEndId?: string;
+  /** Native entry id of the latest non-user turn trigger (e.g. background task wakeup) in the active branch. */
+  lastSystemTurnStartId?: string;
   /** P3.5: last user-selected model (`provider/id`) from the active chain; undefined when the chain records none. */
   model?: string;
   /** P3.5: last recorded thinking level (`null` = off/cleared); undefined when the chain records none (use the live config). */
@@ -224,6 +237,8 @@ export interface TranscriptSnapshot {
    * Consumers must report this reason instead of reading the empty snapshot as a branched or busy conversation.
    */
   unreadable?: TranscriptUnreadableReason;
+  /** Sub-agent spawn invocations declared in the active branch, when supported by the adapter. */
+  readonly subagentSpawns?: readonly ParentSubagentSpawn[];
   extendsPrevious(previous: TranscriptSnapshot): boolean;
 }
 
@@ -866,5 +881,7 @@ export interface HarnessAdapter {
   cancelPendingHookApprovals?(terminalId: string, reason: string, action?: "cancelled" | "fallback"): void;
   /** Optional: create a per-runtime synchronous hook approval handler attached to the shared neutral broker. */
   createHookApprovalRuntime?(deps: HookApprovalRuntimeDeps): HookApprovalRuntime;
+  /** Optional: sub-agent timeline discovery and read-only subsession support (`session.subsession`). */
+  readonly subagents?: SubagentSupport;
 }
 

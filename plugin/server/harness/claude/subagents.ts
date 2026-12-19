@@ -1,0 +1,170 @@
+import { constants } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
+import { confinedRegularSessionPath } from "../../activity.js";
+import type { DiscoveredSubagent, SubagentDiscoveryContext, SubagentSupport, SubagentTurnState } from "../subagent-types.js";
+import type { HarnessHostContext, TranscriptLocator, TranscriptReader } from "../types.js";
+import { claudeSessionRoots } from "./paths.js";
+import { bounded } from "./tool-detail.js";
+import { record, string } from "./transcript.js";
+
+export const CLAUDE_SUBAGENT_JSONL_RE = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
+export const CLAUDE_SUBAGENT_META_RE = /^agent-([A-Za-z0-9_-]{1,128})\.meta\.json$/;
+export const MAX_CLAUDE_SUBAGENT_META_BYTES = 64 * 1024;
+export const MAX_CLAUDE_SUBAGENT_DIR_ENTRIES = 512;
+export const MAX_CLAUDE_SUBAGENT_FILE_BYTES = 32 * 1024 * 1024;
+const SAFE_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+interface ClaudeSubagentMeta {
+  readonly agentType?: string;
+  readonly description?: string;
+  readonly toolUseId?: string;
+  readonly parentAgentId?: string;
+  readonly requestShape?: string;
+  readonly finished?: boolean;
+}
+
+/** Resolve and confine `<sessionDir>/subagents` without following symlinks or escaping Claude's session roots. */
+async function resolveConfinedSubagentsDir(parentPath: string, nested: boolean, host?: HarnessHostContext): Promise<string | null> {
+  if (!parentPath.endsWith(".jsonl")) return null;
+  const roots = claudeSessionRoots(host);
+  const realRoots = (await Promise.all(roots.map((r) => realpath(r).catch(() => null)))).filter((r): r is string => r !== null);
+  if (realRoots.length === 0) return null;
+  const confinedParent = await confinedRegularSessionPath(parentPath, [...new Set([...roots, ...realRoots])]);
+  if (!confinedParent) return null;
+
+  let subagentsDir: string;
+  if (nested) {
+    subagentsDir = dirname(confinedParent);
+  } else {
+    const sessionDir = confinedParent.slice(0, -".jsonl".length);
+    const sessionStat = await lstat(sessionDir).catch(() => null);
+    if (!sessionStat || sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) return null;
+    subagentsDir = join(sessionDir, "subagents");
+  }
+  const dirStat = await lstat(subagentsDir).catch(() => null);
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+  const realDir = await realpath(subagentsDir).catch(() => null);
+  if (!realDir || !realRoots.some((r) => realDir.startsWith(r.endsWith(sep) ? r : r + sep))) return null;
+  if (!nested) {
+    const parentProj = await realpath(dirname(confinedParent)).catch(() => null);
+    if (!parentProj || !realDir.startsWith(parentProj.endsWith(sep) ? parentProj : parentProj + sep)) return null;
+  }
+  return realDir;
+}
+
+/** Read one `agent-<id>.meta.json` using `O_NOFOLLOW`, regular-file, inode, confinement, and 64 KiB cap checks. */
+async function readSafeClaudeMeta(metaPath: string, realDir: string, signal?: AbortSignal): Promise<ClaudeSubagentMeta | null> {
+  signal?.throwIfAborted();
+  const pre = await lstat(metaPath).catch(() => null);
+  if (!pre?.isFile() || pre.size > MAX_CLAUDE_SUBAGENT_META_BYTES) return null;
+  const handle = await open(metaPath, SAFE_OPEN_FLAGS).catch(() => null);
+  if (!handle) return null;
+  try {
+    signal?.throwIfAborted();
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_CLAUDE_SUBAGENT_META_BYTES || info.dev !== pre.dev || info.ino !== pre.ino) return null;
+    const real = await realpath(metaPath).catch(() => null);
+    if (!real?.startsWith(realDir.endsWith(sep) ? realDir : realDir + sep)) return null;
+    const buf = Buffer.alloc(info.size);
+    const { bytesRead } = await handle.read(buf, 0, info.size, 0);
+    const obj = record(JSON.parse(buf.subarray(0, bytesRead).toString("utf8")));
+    if (!obj) return null;
+    return {
+      agentType: string(obj.agentType)?.trim() || undefined,
+      description: string(obj.description)?.trim() || undefined,
+      toolUseId: string(obj.toolUseId)?.trim() || undefined,
+      parentAgentId: string(obj.parentAgentId)?.trim() || undefined,
+      requestShape: string(obj.requestShape)?.trim() || undefined,
+      finished: typeof obj.finished === "boolean" ? obj.finished : undefined,
+    };
+  } catch { return null; } finally { await handle.close().catch(() => undefined); }
+}
+
+export function createClaudeSubagentSupport(
+  openSubagentTranscript: (locator: TranscriptLocator, options?: { pollMs?: number }) => TranscriptReader,
+): SubagentSupport {
+  return {
+    supportsNesting: true,
+    openSubagentTranscript,
+
+    async discover(ctx: SubagentDiscoveryContext): Promise<readonly DiscoveredSubagent[]> {
+      ctx.signal?.throwIfAborted();
+      const spawns = ctx.parentSnapshot.subagentSpawns;
+      if (!spawns?.length) return [];
+      const nested = ctx.parentCanonicalId !== null;
+      const pathCtx = ctx.host ?? (ctx.parentLocator as { pathContext?: HarnessHostContext }).pathContext;
+      const realDir = await resolveConfinedSubagentsDir(ctx.parentLocator.path, nested, pathCtx);
+      if (!realDir) return [];
+      ctx.signal?.throwIfAborted();
+      const entries = await readdir(realDir, { withFileTypes: true }).catch(() => null);
+      if (!entries) return [];
+
+      const jsonlByAgent = new Map<string, string>();
+      const metaByAgent = new Map<string, string>();
+      for (let i = 0; i < entries.length && i < MAX_CLAUDE_SUBAGENT_DIR_ENTRIES; i++) {
+        const entry = entries[i]!;
+        if (entry.isSymbolicLink() || !entry.isFile()) continue;
+        const jMatch = CLAUDE_SUBAGENT_JSONL_RE.exec(entry.name);
+        if (jMatch?.[1]) { jsonlByAgent.set(jMatch[1], join(realDir, entry.name)); continue; }
+        const mMatch = CLAUDE_SUBAGENT_META_RE.exec(entry.name);
+        if (mMatch?.[1]) metaByAgent.set(mMatch[1], join(realDir, entry.name));
+      }
+      if (jsonlByAgent.size === 0) return [];
+
+      const spawnByToolId = new Map(spawns.map((s) => [s.toolCallId, s]));
+      const spawnByAgentId = new Map<string, (typeof spawns)[number]>();
+      for (const s of spawns) if (s.linkedChildId && !spawnByAgentId.has(s.linkedChildId)) spawnByAgentId.set(s.linkedChildId, s);
+
+      const matched = new Map<string, DiscoveredSubagent>();
+      for (const [agentId, rawJsonlPath] of jsonlByAgent) {
+        ctx.signal?.throwIfAborted();
+        if (nested && agentId === ctx.parentAgentId) continue;
+        const metaPath = metaByAgent.get(agentId);
+        const meta = metaPath ? await readSafeClaudeMeta(metaPath, realDir, ctx.signal) : null;
+        if (nested) {
+          if (meta?.parentAgentId !== undefined && meta.parentAgentId !== ctx.parentAgentId) continue;
+          if (!meta?.parentAgentId && !spawnByAgentId.has(agentId)) continue;
+        } else if (meta?.parentAgentId) continue;
+
+        const fromMeta = meta?.toolUseId ? spawnByToolId.get(meta.toolUseId) : undefined;
+        const fromResult = spawnByAgentId.get(agentId);
+        if (fromMeta && fromResult && fromMeta.toolCallId !== fromResult.toolCallId) continue;
+        const spawn = fromMeta ?? fromResult;
+        if (!spawn || matched.has(spawn.toolCallId)) continue;
+        const confinedJsonl = await confinedRegularSessionPath(rawJsonlPath, [realDir]);
+        if (!confinedJsonl) continue;
+
+        matched.set(spawn.toolCallId, {
+          canonicalId: spawn.toolCallId, parentCanonicalId: ctx.parentCanonicalId, toolCallId: spawn.toolCallId,
+          parentTimelineItemId: spawn.timelineItemId,
+          locator: {
+            path: confinedJsonl,
+            nativeSessionKey: `${ctx.parentLocator.nativeSessionKey}:sub:${agentId}`,
+            ...(pathCtx ? { pathContext: pathCtx } : {}),
+          } as TranscriptLocator,
+          title: spawn.title ?? bounded(meta?.agentType, 256), description: spawn.description ?? bounded(meta?.description, 2048),
+          cwd: ctx.cwd,
+          cancelledWithParentTurn: meta?.requestShape === "background" ? false : meta?.requestShape === "foreground" ? true : spawn.cancelledWithParentTurn,
+          statusHint: meta?.finished === true ? "completed" : null, childAgentId: agentId,
+        });
+      }
+      return spawns.flatMap((s) => { const hit = matched.get(s.toolCallId); return hit ? [hit] : []; });
+    },
+
+    childTurnState({ discovered, childSnapshot, parentSpawn }): SubagentTurnState {
+      if (childSnapshot.unreadable) return null;
+      if (parentSpawn?.parentOutcome) return parentSpawn.parentOutcome;
+      if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
+      if (childSnapshot.lastTurnEnd === "error") return "failed";
+      const hasPendingGrandchild = Boolean(childSnapshot.subagentSpawns?.some((s) => s.parentOutcome === null));
+      if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed" && !hasPendingGrandchild) {
+        return "completed";
+      }
+      if (discovered.statusHint === "completed" && !hasPendingGrandchild && childSnapshot.items.at(-1)?.type !== "user_message") {
+        return "completed";
+      }
+      return "running";
+    },
+  };
+}
