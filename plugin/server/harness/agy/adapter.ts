@@ -27,8 +27,14 @@ import {
   createAgyTimelineState,
   foldAgyTimeline,
   mapAgyEntriesToProviderItems,
+  serializeAgySubagentSpawns,
   type AgyTimelineState,
 } from "./to-provider-items.js";
+import {
+  createAgySubagentSupport,
+  MAX_AGY_SUBAGENT_FILE_BYTES,
+  type AgySubagentLocator,
+} from "./subagents.js";
 import {
   agyObservationFromState,
   createAgyObservationState,
@@ -37,6 +43,7 @@ import {
   parseAgyEntries,
   type AgyEntry,
   type AgyObservationState,
+  type AgyParseOptions,
 } from "./transcript.js";
 
 export interface AgyTranscriptLocator extends TranscriptLocator {
@@ -95,8 +102,9 @@ export function parseAgySnapshot(
   lines: readonly string[],
   namespace: string,
   updatedAt?: string,
+  options?: AgyParseOptions,
 ): ParsedJsonlSnapshot {
-  const entries = parseAgyEntries(lines);
+  const entries = parseAgyEntries(lines, 0, options);
   const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
   const observed = observeAgyEntries(entries);
   const chainIds: string[] = [];
@@ -116,7 +124,10 @@ export function parseAgySnapshot(
   };
 }
 
-export function createAgyIncrementalParser(namespace: string): IncrementalJsonlParser<AgyIncrementalState> {
+export function createAgyIncrementalParser(
+  namespace: string,
+  options?: AgyParseOptions,
+): IncrementalJsonlParser<AgyIncrementalState> {
   return {
     createState: () => ({
       timeline: createAgyTimelineState(namespace),
@@ -125,7 +136,7 @@ export function createAgyIncrementalParser(namespace: string): IncrementalJsonlP
       chainKeyOccurrences: new Map(),
     }),
     fold(state, newLines, startLineIndex) {
-      const entries = parseAgyEntries(newLines, startLineIndex);
+      const entries = parseAgyEntries(newLines, startLineIndex, options);
       if (!entries.length) return;
       foldAgyTimeline(state.timeline, entries);
       foldAgyObservation(state.observation, entries);
@@ -135,9 +146,11 @@ export function createAgyIncrementalParser(namespace: string): IncrementalJsonlP
     toSnapshot(state, { updatedAt }) {
       const observed = agyObservationFromState(state.observation);
       const chainIds = [...state.chainIds];
+      const subagentSpawns = serializeAgySubagentSpawns(state.timeline.subagentSpawns);
       return {
         items: [...state.timeline.items],
         timestamps: { ...state.timeline.timestamps },
+        ...(subagentSpawns ? { subagentSpawns } : {}),
         updatedAt,
         chainHead: chainIds.at(-1) ?? null,
         chainIds,
@@ -165,6 +178,23 @@ export function openAgyTranscript(
     resolvePath: (signal) => resolveAgyTranscriptPath(ref, host, { requireExists: true, signal }),
     pollMs: options.pollMs,
     incremental: createAgyIncrementalParser(namespace),
+  });
+}
+
+function openAgySubagentTranscript(
+  locator: TranscriptLocator,
+  options: { pollMs?: number } = {},
+): TranscriptReader {
+  const sub = locator as AgySubagentLocator;
+  const ancestorIds = sub.ancestorIds?.length ? new Set(sub.ancestorIds) : undefined;
+  return openJsonlTranscript({
+    path: locator.path,
+    pollMs: options.pollMs,
+    maxBytes: MAX_AGY_SUBAGENT_FILE_BYTES,
+    incremental: createAgyIncrementalParser(`agy:${locator.nativeSessionKey}`, {
+      isSubagent: true,
+      ...(ancestorIds ? { ancestorIds } : {}),
+    }),
   });
 }
 
@@ -267,4 +297,5 @@ export const agyAdapter: AgyAdapter = {
   ...createTuiApprovalSupport({ label: "Antigravity", harness: "agy", allowNonOnceOptionTargets: true }),
   isOccupant: isAgyProcess,
   blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",
+  subagents: createAgySubagentSupport(openAgySubagentTranscript),
 };

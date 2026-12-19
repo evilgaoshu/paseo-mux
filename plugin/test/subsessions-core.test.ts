@@ -143,8 +143,8 @@ function buildFakeSubagentAdapter(opts: {
 describe("subsession core contract, routing, isolation & caps", () => {
   it("advertises session.subsession ONLY for adapters declaring subagents", () => {
     expect(capabilitiesFor(claudeAdapter)).toContain("session.subsession");
+    expect(capabilitiesFor(agyAdapter)).toContain("session.subsession");
     expect(capabilitiesFor(codexAdapter)).not.toContain("session.subsession");
-    expect(capabilitiesFor(agyAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(piAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(genericAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(makeFakeAdapter())).not.toContain("session.subsession");
