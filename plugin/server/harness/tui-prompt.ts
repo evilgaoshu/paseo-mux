@@ -25,6 +25,12 @@ import type { HarnessAdapter, InputTarget, PromptDelivery, TerminalOverlayState 
 
 const log = createLogger("prompt");
 const DEFAULT_PROMPT_SETTLE_MS = 120;
+/**
+ * How long to keep trying Enter while something else on the screen repaints. Claude Code's startup logo animation lasts
+ * about a second.
+ */
+const ENTER_RETRY_WINDOW_MS = 2_000;
+const ENTER_RETRY_DELAY_MS = 100;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
 const UNRECOGNISED_SCREEN_MESSAGE = "A panel or dialog is open in the terminal; close it there, then send again.";
 
@@ -106,6 +112,7 @@ async function verifyOccupantBeforeWrite(
   options: Pick<TuiPromptOptions, "harness" | "label" | "nativeKind">,
   signal: AbortSignal,
   checkProcess: boolean,
+  refuseWorking = false,
 ): Promise<OccupantCheckFailure | null> {
   let rawAgent: unknown;
   try {
@@ -159,6 +166,15 @@ async function verifyOccupantBeforeWrite(
       reason: "agent_blocked",
     });
     return { code: "unavailable", message: `${options.label} is waiting for approval in the terminal` };
+  }
+  if (refuseWorking && agent.agent_status === "working") {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "agent_get",
+      reason: "agent_busy",
+    });
+    return { code: "unavailable", message: `${options.label} is already working` };
   }
   if (!checkProcess) return null;
 
@@ -247,8 +263,10 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     menu only when the uniquely highlighted row matches that exact command or its alias, refusing
  *     Enter on prefix autocomplete substitution) with no other completion menu and no bash/shell mode
  *     active, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste screen hash and
- *     foreground PID (marking the prompt submitted on `ok`). When box chrome is recognised on an
- *     unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
+ *     foreground PID (marking the prompt submitted on `ok`). If that is refused because the screen changed
+ *     (no key was written) and the agent is still waiting for input, the re-read, verification and guarded
+ *     Enter are repeated for up to `ENTER_RETRY_WINDOW_MS`; the text is never written again.
+ *     When box chrome is recognised on an unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
  *     and submitted while real drafts fail with `written_not_submitted`. Any post-paste, post-attachment
  *     fallback, or guarded-Enter refusal returns `written_not_submitted` without pressing Enter. Mid-turn
  *     `steer` (which runs while the screen is actively streaming) and prompts with an unrecognised box run
@@ -638,100 +656,116 @@ export function createTuiPromptSupport(
           };
         }
 
-        const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true, {
-          phase: "post_paste",
-          adapter: options.harness,
-        });
-        if (ctx.signal.aborted) {
-          return {
-            type: "written_not_submitted",
-            message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
-          };
-        }
-        if (postScreen === null) {
-          log.warn("post_paste_verify_failed", {
-            paneId: target.paneId,
+        const retryUntil = Date.now() + ENTER_RETRY_WINDOW_MS;
+        for (let attempt = 1; ; attempt++) {
+          const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true, {
+            phase: "post_paste",
             adapter: options.harness,
-            verifyReason: "unrecognised",
-            hasAttachments,
           });
-          return {
-            type: "written_not_submitted",
-            message: formatWrittenNotSubmitted("unrecognised", undefined, pastedSubject),
-          };
-        }
+          if (ctx.signal.aborted) {
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
+            };
+          }
+          if (postScreen === null) {
+            log.warn("post_paste_verify_failed", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              verifyReason: "unrecognised",
+              hasAttachments,
+            });
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unrecognised", undefined, pastedSubject),
+            };
+          }
 
-        const check = verifyPastedInput(options.harness, postScreen, text, {
-          allowLeadingAttachments: hasAttachments,
-          ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
-        });
-        if (!check.ok) {
-          log.warn("post_paste_verify_failed", {
-            paneId: target.paneId,
-            adapter: options.harness,
-            verifyReason: check.reason,
-            hasAttachments,
+          const check = verifyPastedInput(options.harness, postScreen, text, {
+            allowLeadingAttachments: hasAttachments,
+            ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
           });
-          return {
-            type: "written_not_submitted",
-            message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
-          };
-        }
+          if (!check.ok) {
+            log.warn("post_paste_verify_failed", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              verifyReason: check.reason,
+              hasAttachments,
+            });
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
+            };
+          }
 
-        const expectedScreenHash = hashGuardedScreen(postScreen);
-        try {
-          const rawWrite = await ctx.request(
-            "pane.guarded_send_keys",
-            {
-              pane_id: target.paneId,
-              keys: ["enter"],
-              expected_screen_hash: expectedScreenHash,
-              ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
-              screen: { source: "visible", strip_ansi: true },
-              ...(ctx.markPromptSubmitted !== false ? { mark_prompt_submitted: true } : {}),
-            },
-            { signal: ctx.signal },
-          );
-          const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
-          if (!parsedWrite.success) {
+          const expectedScreenHash = hashGuardedScreen(postScreen);
+          try {
+            const rawWrite = await ctx.request(
+              "pane.guarded_send_keys",
+              {
+                pane_id: target.paneId,
+                keys: ["enter"],
+                expected_screen_hash: expectedScreenHash,
+                ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
+                screen: { source: "visible", strip_ansi: true },
+                ...(ctx.markPromptSubmitted !== false ? { mark_prompt_submitted: true } : {}),
+              },
+              { signal: ctx.signal },
+            );
+            const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
+            if (!parsedWrite.success) {
+              log.warn("guarded_enter_failed", {
+                paneId: target.paneId,
+                adapter: options.harness,
+                reason: "schema_invalid",
+                hasAttachments,
+                outcome: "uncertain",
+              });
+              return {
+                type: "uncertain",
+                message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply`,
+              };
+            }
+            // Refused before Enter was written, and only because something on the screen changed: if the agent is still
+            // waiting for input, verify the input box again on a fresh screen. The text is never written a second time.
+            if (
+              parsedWrite.data.type === "rejected" &&
+              parsedWrite.data.code === "screen_changed" &&
+              Date.now() < retryUntil
+            ) {
+              await sleep(ENTER_RETRY_DELAY_MS, ctx.signal);
+              if (!(await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal, true, true))) continue;
+            }
+            if (parsedWrite.data.type === "rejected") {
+              log.warn("guarded_enter_rejected", {
+                paneId: target.paneId,
+                adapter: options.harness,
+                guardedCode: parsedWrite.data.code,
+                hasAttachments,
+                outcome: "written_not_submitted",
+              });
+              return {
+                type: "written_not_submitted",
+                message: formatWrittenNotSubmitted(parsedWrite.data.code, parsedWrite.data.message, pastedSubject),
+              };
+            }
+            if (attempt > 1) {
+              log.info("guarded_enter_retried", { paneId: target.paneId, adapter: options.harness, attempts: attempt });
+            }
+            return { type: "accepted" };
+          } catch (error) {
             log.warn("guarded_enter_failed", {
               paneId: target.paneId,
               adapter: options.harness,
-              reason: "schema_invalid",
+              backendErrorCode: extractErrorCode(error),
               hasAttachments,
               outcome: "uncertain",
             });
             return {
               type: "uncertain",
-              message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply`,
+              message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
             };
           }
-          if (parsedWrite.data.type === "rejected") {
-            log.warn("guarded_enter_rejected", {
-              paneId: target.paneId,
-              adapter: options.harness,
-              guardedCode: parsedWrite.data.code,
-              hasAttachments,
-              outcome: "written_not_submitted",
-            });
-            return {
-              type: "written_not_submitted",
-              message: formatWrittenNotSubmitted(parsedWrite.data.code, parsedWrite.data.message, pastedSubject),
-            };
-          }
-          return { type: "accepted" };
-        } catch (error) {
-          log.warn("guarded_enter_failed", {
-            paneId: target.paneId,
-            adapter: options.harness,
-            backendErrorCode: extractErrorCode(error),
-            hasAttachments,
-            outcome: "uncertain",
-          });
-          return {
-            type: "uncertain",
-            message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
-          };
         }
       }
 

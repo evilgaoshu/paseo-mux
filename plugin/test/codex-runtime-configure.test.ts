@@ -560,13 +560,17 @@ describe("Codex runtime model switching", () => {
     expect(panelRig.session.state.terminalOverlay).toBe("open");
     expect(panelRig.writes).toHaveLength(2);
 
-    // 4. guarded_send_keys rejected after paste (written_not_submitted) -> uncertain, never resends or sends Enter/Esc
+    // 4. guarded_send_keys rejected after paste (written_not_submitted) -> uncertain, never writes the command again or sends Esc
     const wnsRig = await createCodexRig({
       onGuardedKeys: () => ({ type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed before Enter" }),
     });
     await wnsRig.session.configure("u-wns", { model: "gpt-6-luna" });
     expect(wnsRig.answers("u-wns")).toMatchObject([{ type: "request.failed", error: { code: "uncertain" } }]);
-    expect(wnsRig.writes).toHaveLength(2);
+    // The command is written once; everything after it is a guarded Enter that the backend refused.
+    const [wnsText, ...wnsKeys] = wnsRig.writes;
+    expect(wnsText?.method).toBe("pane.send_text");
+    expect(wnsKeys.length).toBeGreaterThan(0);
+    expect(wnsKeys.every((w) => w.method === "pane.guarded_send_keys" && String(w.params.keys) === "enter")).toBe(true);
   });
 
   it("handles mid-write process replacement and rejects concurrent configure calls", async () => {

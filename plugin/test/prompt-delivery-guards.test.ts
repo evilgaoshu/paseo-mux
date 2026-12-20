@@ -1267,6 +1267,83 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     },
   );
 
+  describe("when something else on the screen repaints before Enter (Claude's startup logo animation)", () => {
+    /** Real screen hash check; the logo line changes on every read until `frames` reads have passed. */
+    async function submitDuringRepaint(opts: {
+      frames: number;
+      box?: (read: number) => string;
+      status?: () => string;
+    }): Promise<{ result: PromptDelivery; texts: number; enters: number; attempts: number }> {
+      let reads = 0;
+      let texts = 0;
+      let enters = 0;
+      let attempts = 0;
+      const screen = () => {
+        reads += 1;
+        if (texts === 0) return CLAUDE_EMPTY_SCREEN;
+        const box = opts.box?.(reads) ?? "❯ hello";
+        return claudeScreenWith(box).replace("Claude Code", `${"▐▛█".repeat(1 + Math.min(reads, opts.frames))} Claude Code`);
+      };
+      const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
+        signal: new AbortController().signal,
+        capabilities: tmuxCaps,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method, params) => {
+          const occupant = occupantReply(method);
+          if (method === "agent.get" && attempts > 0 && opts.status) {
+            const reply = structuredClone(occupant) as { agent: { agent_status: string } };
+            reply.agent.agent_status = opts.status();
+            return reply;
+          }
+          if (occupant !== undefined) return occupant;
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen() } };
+          if (method === "pane.send_text") {
+            texts += 1;
+            return { type: "ok" };
+          }
+          if (method === "pane.guarded_send_keys") {
+            attempts += 1;
+            if (hashGuardedScreen(screen()) !== (params as { expected_screen_hash: string }).expected_screen_hash) {
+              return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "changed" };
+            }
+            enters += 1;
+            return { type: "ok", mode: "best-effort" };
+          }
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      });
+      return { result, texts, enters, attempts };
+    }
+
+    it("verifies the input box again and presses Enter once, without writing the text again", async () => {
+      const { result, texts, enters, attempts } = await submitDuringRepaint({ frames: 6 });
+      expect(result).toEqual({ type: "accepted" });
+      expect(attempts).toBeGreaterThan(1);
+      expect({ texts, enters }).toEqual({ texts: 1, enters: 1 });
+    });
+
+    it("gives up without Enter when the screen never settles", async () => {
+      const { result, texts, enters } = await submitDuringRepaint({ frames: Number.POSITIVE_INFINITY });
+      expect(result.type).toBe("written_not_submitted");
+      expect({ texts, enters }).toEqual({ texts: 1, enters: 0 });
+    });
+
+    it("gives up without Enter when the input box no longer holds exactly the text", async () => {
+      const { result, enters, attempts } = await submitDuringRepaint({
+        frames: 4,
+        box: (read) => (read <= 3 ? "❯ hello" : "❯ hello and more"),
+      });
+      expect(result).toMatchObject({ type: "written_not_submitted", message: expect.stringContaining("did not match") });
+      expect({ enters, attempts }).toEqual({ enters: 0, attempts: 1 });
+    });
+
+    it.each(["working", "blocked"])("gives up without Enter when the agent has become %s", async (status) => {
+      const { result, enters, attempts } = await submitDuringRepaint({ frames: 4, status: () => status });
+      expect(result.type).toBe("written_not_submitted");
+      expect({ enters, attempts }).toEqual({ enters: 0, attempts: 1 });
+    });
+  });
+
   it("returns uncertain when pane.guarded_send_keys throws a transport error", async () => {
     let readCount = 0;
     const postScreen = claudeScreenWith("❯ hello");

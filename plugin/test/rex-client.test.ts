@@ -2796,7 +2796,8 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     let visibleScreen = emptyBox;
     let liveFgPid = 4100;
     let inputMode: unknown = { echo: false, canonical: false, signals: false };
-    let mutateAfterPaste = false;
+    let mutateAfterPaste: "once" | "always" | null = null;
+    let mutations = 0;
     const ops: string[] = [];
 
     const client = createRexClient({
@@ -2858,8 +2859,9 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
             const out = { stdout: JSON.stringify({ content: withScrollback, eof: true }), stderr: "" };
             if (mutateAfterPaste && visibleScreen.includes("❯ fix bug")) {
               // Simulate screen changing between post-paste read and guardedSendKeys re-read.
-              visibleScreen = `${visibleScreen}\n[unexpected popup]`;
-              mutateAfterPaste = false;
+              mutations += 1;
+              visibleScreen = `${visibleScreen.split("\n[repaint")[0]}\n[repaint ${mutations}]`;
+              if (mutateAfterPaste === "once") mutateAfterPaste = null;
             }
             return out;
           }
@@ -2931,13 +2933,21 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     expect(pidMismatch).toMatchObject({ type: "rejected" });
     expect(ops).toEqual([]);
 
-    // 3. Screen drifts after paste before guarded Enter -> `written_not_submitted`, Enter NOT sent.
+    // 3. Screen keeps changing after paste -> `written_not_submitted`, text sent once, Enter NOT sent.
     liveFgPid = 4100;
     visibleScreen = emptyBox;
-    mutateAfterPaste = true;
+    mutateAfterPaste = "always";
     const drifted = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
     expect(drifted).toMatchObject({ type: "written_not_submitted" });
     expect(ops).toEqual(["send:fix bug"]);
+
+    // 3b. Screen changes once while the input box keeps the text -> verified again, text sent once, one Enter.
+    ops.length = 0;
+    visibleScreen = emptyBox;
+    mutateAfterPaste = "once";
+    const repainted = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
+    expect(repainted).toEqual({ type: "accepted" });
+    expect(ops).toEqual(["send:fix bug", "key:enter"]);
 
     // 4. Password prompt (`echo: false, canonical: true`) -> refused cleanly (`rejected`), zero writes.
     ops.length = 0;
