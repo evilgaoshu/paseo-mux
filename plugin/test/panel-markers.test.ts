@@ -58,11 +58,16 @@ const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
     "slash-export-5.0s",
     "slash-fast-5.0s",
     "slash-keybindings-5.0s",
+    "slash-model",
+    "slash-model-narrow80",
     "slash-status-80x24",
   ]),
   codex: new Set([
     "slash-btw-1.5s",
     "slash-diff-1.5s",
+    "slash-model",
+    "slash-model-effort",
+    "slash-model-narrow80",
     "slash-new-1.5s",
     "slash-resume-80x24",
     "slash-status-1.5s",
@@ -188,7 +193,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 22 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 27 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -200,7 +205,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(22);
+    expect(checkedSlashPanels).toBe(27);
 
     for (const stepFile of CODEX_OPEN_PICKER_STEPS) {
       const screen = await readFixtureScreen(stepFile);
@@ -254,6 +259,8 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       "  ↑/↓ to navigate · enter to select · esc to go back",
       "  ↓ to navigate · ↑ to switch tabs · esc to go back",
       "  ↓ to navigate · ↑ to switch tabs · esc to clear",
+      "  Select model",
+      "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel",
       "  esc to cancel",
       "  Settings  Status   Config   Usage   Stats",
     ]);
@@ -327,9 +334,12 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     // 2. Codex: verbatim panel markers in transcript above bordered OR unbordered composer (including below a markdown rule).
     const codexQuoted = insertAboveFirstRule(codexIdle, [
       "Here are the Codex key hints:",
+      "  Select Model and Effort",
+      "  Select Reasoning Level for GPT-6.3-Astra",
       "  esc close",
       "  enter select · esc back",
       "  enter resume   esc exit   ⌃c exit   tab focus   ←/→ option",
+      "  enter default · s session · esc back",
       "  ←/→ tabs · ↑/↓/j/k select · esc close",
     ]);
     expect(codexAdapter.detectTerminalPanelMarker!(codexQuoted)).toBe(false);

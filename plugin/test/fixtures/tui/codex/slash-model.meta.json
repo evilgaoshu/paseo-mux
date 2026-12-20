@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-model",
+  "description": "Interactive /model selector panel (Select Model and Effort) at 120x40 (ANSI; isolated pre-trusted CODEX_HOME, placeholder API key, zero tokens, dismissed with Esc)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.179.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-20T12:34:45.366Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "f953d68917f1e5e7079bd8809f466ae636e8cbe46bdcd6338fb9e341c60b717e"
+}

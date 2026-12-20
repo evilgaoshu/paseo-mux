@@ -1125,10 +1125,55 @@
       "cliVersion": "2.1.352 (Claude Code)"
     },
     {
+      "agent": "claude",
+      "scenario": "slash-model",
+      "screenFile": "claude/slash-model.screen.txt",
+      "metaFile": "claude/slash-model.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-model-narrow80",
+      "screenFile": "claude/slash-model-narrow80.screen.txt",
+      "metaFile": "claude/slash-model-narrow80.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
       "agent": "codex",
       "scenario": "slash-resume-80x24",
       "screenFile": "codex/slash-resume-80x24.screen.txt",
       "metaFile": "codex/slash-resume-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-model",
+      "screenFile": "codex/slash-model.screen.txt",
+      "metaFile": "codex/slash-model.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-model-narrow80",
+      "screenFile": "codex/slash-model-narrow80.screen.txt",
+      "metaFile": "codex/slash-model-narrow80.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-model-effort",
+      "screenFile": "codex/slash-model-effort.screen.txt",
+      "metaFile": "codex/slash-model-effort.meta.json",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.179.0"
