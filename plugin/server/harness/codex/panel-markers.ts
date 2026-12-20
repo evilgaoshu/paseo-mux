@@ -9,12 +9,13 @@ const CODEX_ESC_CLOSE_FOOTER_RE = /(?:^|│|\s·)\s*esc\s+close(?:\s*·|\s*$)/i;
 const CODEX_MENTION_POPUP_HINT_RE = /\benter\/tab\s+insert\b/i;
 
 /**
- * Panel action + `· esc back|cancel|exit|close` footer (e.g. `/new` worktree picker, `/btw`, `/agents`,
- * `/usage`, `/experimental`, `/resume`, `/rename`, `/statusline`, `/title`, `/worktree`).
+ * Panel action + `· esc back|cancel|exit|close` (or multi-space separated `enter resume   esc exit ...`)
+ * footer (e.g. `/new` worktree picker, `/btw`, `/agents`, `/usage`, `/experimental`, `/resume`,
+ * `/rename`, `/statusline`, `/title`, `/worktree`).
  * Excludes approval (`Press enter to confirm or esc to cancel`) and trust prompt (`enter continue · esc back`).
  */
 const CODEX_PANEL_ACTION_ESC_FOOTER_RE =
-  /(?:^|│)\s*(?:enter\s+(?:select|open|retry|submit|resume|details)|space\s+toggle|\?\s*help)[^\n]*·\s*esc\s+(?:back|cancel|exit|close)(?:\s*·|\s*$)/i;
+  /(?:^|│)\s*(?:enter\s+(?:select|open|retry|submit|resume|details)|space\s+toggle|\?\s*help)[^\n]*(?:·\s*|\s{2,})esc\s+(?:back|cancel|exit|close)(?:\s*·|\s{2,}|\s*$)/i;
 
 /** Tabbed Session status panel footer (`←/→ tabs · ...`, e.g. `/status`). */
 const CODEX_TABBED_STATUS_FOOTER_RE = /^\s*←\/→\s+tabs\s*·/i;
