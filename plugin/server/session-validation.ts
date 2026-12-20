@@ -107,9 +107,12 @@ export class SessionValidator {
     const nativeRef = session.adapter.binding === "native-ref";
     const awaitingLazyRef = session.lazySessionRef && binding.sessionRef === null;
     const reportedRef = agent ? sessionRefOf(agent) : null;
-    if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef)))) {
+    const refDiffers = Boolean(agent) && nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef);
+    // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session.
+    const refUnknown = refDiffers && binding.sessionRef !== null && agent?.agent_session_unreadable === true;
+    if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (refDiffers && !refUnknown))) {
       if (stale()) return this.committed;
-      const changedSession = adapterAcceptsKind(session.adapter, agent.agent) && nativeRef && !sameRef(reportedRef, binding.sessionRef);
+      const changedSession = adapterAcceptsKind(session.adapter, agent.agent);
       session.freeze(
         changedSession ? "The native session changed" : "The bound agent was replaced",
         changedSession
@@ -260,6 +263,14 @@ export class SessionValidator {
         },
       );
       return null;
+    }
+    if (refUnknown) {
+      log.warn(
+        "session_ref_unreadable",
+        { paneId: agent.pane_id, terminalId: binding.terminalId, adapter: session.adapter.id },
+        { key: `session_ref_unreadable:${agent.pane_id}` },
+      );
+      throw new BackendError("unavailable", `Could not read which session ${session.adapter.label} is running`);
     }
     let effectiveRef = binding.sessionRef ?? (awaitingLazyRef ? reportedRef : null);
     if (awaitingLazyRef && effectiveRef === null && !isRemote && typeof session.adapter.readPidSessionRef === "function") {

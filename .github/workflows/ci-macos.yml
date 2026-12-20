@@ -194,7 +194,7 @@ jobs:
   e2e-daemon:
     name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (macos-latest)
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: plugin

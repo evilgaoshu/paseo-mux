@@ -1,7 +1,7 @@
 import { isAbsolute, normalize } from "node:path";
 import { createLogger } from "../log.js";
 import { observability, type SessionRefLayer } from "../observability.js";
-import { getDefaultAgentProbes, type AgentPidSessionContext, type AgentProbeTable } from "./agent-probes.js";
+import { getDefaultAgentProbes, SessionRefUnreadableError, type AgentPidSessionContext, type AgentProbeTable } from "./agent-probes.js";
 import { liveForegroundPids } from "./hook-store.js";
 import type { AgentSessionInfo, AgentSessionRef, PaneProcessInfo } from "./protocol.js";
 import { DISALLOWED_CONTROL_CHAR_RE } from "./shell-quote.js";
@@ -392,12 +392,14 @@ export function stripSessionArgsFromArgv(
  * - `cleared`: the current foreground job explicitly cleared its resume record (e.g. Codex `/new` emitting `argv=[]`),
  *   so launch-time `argv` is known to be stale and must be suppressed.
  * - `ambiguous`: multiple conflicting live records exist for the current job — refuse to guess and return `null`.
+ * - `unreadable`: the state exists but could not be read; like `absent`, but a missing or different ref proves nothing.
  * - `absent`: no live OSC 7577 state for this job yet (e.g. cold `codex resume <id>` before turn 1); fall back to `argv`.
  */
 export type LiveResumeOutcome =
   | { readonly kind: "ref"; readonly info: AgentSessionInfo }
   | { readonly kind: "cleared" }
   | { readonly kind: "ambiguous" }
+  | { readonly kind: "unreadable" }
   | { readonly kind: "absent" };
 
 export interface LayeredSessionRefOptions {
@@ -437,6 +439,8 @@ export interface LayeredSessionRefOptions {
   readFallback?: () => Promise<AgentSessionInfo | null>;
   /** When true, skip `readFallback` on remote panes (`!isLocal`). Default: `false`. */
   fallbackLocalOnly?: boolean;
+  /** Called when a layer could not be read before the result was found, so the result may be missing or outdated. */
+  onUnreadable?: () => void;
 }
 
 /**
@@ -471,6 +475,16 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
     return info;
   };
 
+  const readPidSource = async <T>(read: Promise<T | null>): Promise<T | null> => {
+    try {
+      return await read;
+    } catch (error) {
+      if (!(error instanceof SessionRefUnreadableError)) throw error;
+      opts.onUnreadable?.();
+      return null;
+    }
+  };
+
   const livePids =
     liveForegroundPids(opts.proc) ??
     (typeof opts.pid === "number" && Number.isSafeInteger(opts.pid) && opts.pid > 1 ? new Set([opts.pid]) : null);
@@ -494,7 +508,7 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
   // a live in-process ref discovered at Turn 0 (e.g. `path`) stays stable once OSC 7577 starts
   // reporting on Turn 1 (which may report `id`) and immediately reflects in-process `/new` switches.
   if (probes && targetPid !== null && probes.hasPidSessionRefReader?.(opts.agentKind) && probes.readPidSessionRef) {
-    const pidRef = await probes.readPidSessionRef(opts.agentKind, targetPid, opts.pidContext);
+    const pidRef = await readPidSource(probes.readPidSessionRef(opts.agentKind, targetPid, opts.pidContext));
     if (pidRef) {
       const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
       return recordHit("pidRef", {
@@ -510,6 +524,7 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
   if (opts.readLiveResume && (opts.isLocal || !opts.liveResumeLocalOnly)) {
     const liveResume = await opts.readLiveResume(livePids);
     if (liveResume.kind === "ref") return recordHit("liveResume", liveResume.info);
+    if (liveResume.kind === "unreadable") opts.onUnreadable?.();
     if (liveResume.kind === "ambiguous") {
       syncSessionRefLayerCacheWithObservability();
       observability.recordSessionRefMiss("osc_ambiguous");
@@ -559,7 +574,7 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
     !probes.hasPidSessionRefReader?.(opts.agentKind) &&
     probes.hasPidSessionReader(opts.agentKind)
   ) {
-    const pidSessionId = await probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext);
+    const pidSessionId = await readPidSource(probes.readPidSessionId(opts.agentKind, targetPid, opts.pidContext));
     if (pidSessionId) {
       const pidPrefix = opts.pidSourcePrefix ?? opts.argvSourcePrefix;
       return recordHit("pidId", {

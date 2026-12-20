@@ -33,6 +33,8 @@ export interface RexBlockInspectState {
   proc: PaneProcessInfo;
   agentKind: string | null;
   agentSession: AgentSessionInfo | null;
+  /** A source of `agentSession` could not be read. */
+  sessionUnreadable?: boolean;
   /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */
   stale?: boolean;
   /** Consecutive probe failures while preserving prior known block state. */

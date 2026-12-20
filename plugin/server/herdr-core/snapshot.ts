@@ -565,6 +565,7 @@ export class HerdrCoreSnapshots {
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
+    let sessionUnreadable = false;
     const agentSession = agentKind
       ? await resolveHcSessionRef(
           {
@@ -573,7 +574,7 @@ export class HerdrCoreSnapshots {
             foregroundPid: isRemote ? null : (term.foreground?.pid ?? null),
             foregroundArgv: term.foreground?.argv,
           },
-          this.config.sessionResolveOpts,
+          { ...this.config.sessionResolveOpts, onUnreadable: () => { sessionUnreadable = true; } },
         )
       : null;
 
@@ -725,6 +726,7 @@ export class HerdrCoreSnapshots {
           state_labels: {},
           tokens: {},
           agent_session: agentSession,
+          ...(sessionUnreadable ? { agent_session_unreadable: true } : {}),
           workspace_id: workspaceId,
           tab_id: tabId,
           pane_id: paneId,
