@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "input-after-slash-history-mention",
+  "description": "Real `@` file-mention popup (`+ src/app.ts`) open after `/model` history — must still be classified as `completion_menu` (issue #503 counterexample) (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "1 fake turn -> /model -> Enter -> send-keys -l 'look at @src'",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-20T12:27:22.025Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "b2b2b051cdb04ae7916c31f521c96873195e7c22fab421df7648e67b1cc035c9"
+}

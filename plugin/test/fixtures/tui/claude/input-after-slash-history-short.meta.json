@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "input-after-slash-history-short",
+  "description": "Short 120x12 pane with `/model` history (`❯ /model` + `⎿ Set model to …`) above the input border and attachment text in input box (issue #503) (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 12
+  },
+  "input": "120x12 pane -> /model -> Enter -> send-keys -l '[Attached file: <CWD>/qa-notes.txt]'",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-20T12:27:06.840Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "d6ba03338826eb49776ab718435b134255e4d74c4fa50c8848c8b8e8e7fd2c8f"
+}

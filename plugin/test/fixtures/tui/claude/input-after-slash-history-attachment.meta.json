@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "input-after-slash-history-attachment",
+  "description": "Image badge + attached file path in input box after viewport-filling turn and `/model` history (`❯ /model` + `⎿ Set model to …` above the input border; issue #503) (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "1 fake turn -> /model -> Enter -> paste PNG path + ' [Attached file: <CWD>/qa-notes.txt]'",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-20T12:26:55.221Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "a65a9923b76d15262119a309e2cf772820ca7f20a5b11aac7f06d6fb024b5fa1"
+}
