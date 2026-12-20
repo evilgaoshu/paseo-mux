@@ -27,6 +27,8 @@ const SAFE_OPEN_FLAGS =
 const UNSAFE_OPEN_CODES = new Set(["ELOOP", "EMLINK", "EISDIR", "ENXIO"]);
 const NEWLINE_BUF = Buffer.from([10]);
 const READ_CHUNK_BYTES = 64 * 1024;
+/** Bounded retries when a concurrent truncation causes EOF before the size observed at `fstat`. */
+const MAX_SHORT_READ_RETRIES = 2;
 
 export interface FileTailOptions {
   /** Fallback `lstat` poll while `fs.watch` cannot be relied on (default 2000ms); see {@link StatWatch}. */
@@ -405,6 +407,23 @@ export class FileTail {
   }
 
   private async refresh(consumer?: FileTailConsumer, signal?: AbortSignal): Promise<FileTailReadResult> {
+    for (let attempt = 0; ; attempt++) {
+      const outcome = await this.refreshOnce(consumer, signal);
+      if (outcome !== "short_read") return outcome;
+      if (attempt >= MAX_SHORT_READ_RETRIES) {
+        const error = Object.assign(new Error("Transcript file was truncated concurrently while reading"), {
+          code: "EAGAIN",
+        });
+        this.logReadError("read", error, signal);
+        throw error;
+      }
+    }
+  }
+
+  private async refreshOnce(
+    consumer?: FileTailConsumer,
+    signal?: AbortSignal,
+  ): Promise<FileTailReadResult | "short_read"> {
     signal?.throwIfAborted();
     if (this.closed) throw new Error("File tail is closed");
     const preStat = await lstat(this.path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
@@ -607,14 +626,29 @@ export class FileTail {
         reset = true;
       }
       if (!reset && this.header.length) {
-        signal?.throwIfAborted();
         const prefix = Buffer.alloc(this.header.length);
-        const { bytesRead } = await file.read(prefix, 0, prefix.length, 0).catch((error: unknown) => {
-          this.logReadError("read", error, signal);
-          throw error;
-        });
+        let prefixRead = 0;
+        while (prefixRead < prefix.length) {
+          signal?.throwIfAborted();
+          const { bytesRead } = await file
+            .read(prefix, prefixRead, prefix.length - prefixRead, prefixRead)
+            .catch((error: unknown) => {
+              this.logReadError("read", error, signal);
+              throw error;
+            });
+          if (!bytesRead) break;
+          prefixRead += bytesRead;
+        }
         signal?.throwIfAborted();
-        reset = bytesRead !== prefix.length || !prefix.equals(this.header);
+        if (prefixRead < prefix.length) {
+          // Concurrent truncation shrank the file below the size observed at `fstat`: retry cleanly instead of
+          // emitting a torn reset or empty snapshot.
+          this.cachedRacy = true;
+          this.observedStatKey = null;
+          this.cachedUnchanged = null;
+          return "short_read";
+        }
+        reset = !prefix.equals(this.header);
       }
       if (!reset && unchangedStat && this.cachedUnchanged) {
         if (this.closed) throw new Error("File tail is closed");
@@ -735,6 +769,16 @@ export class FileTail {
 
         signal?.throwIfAborted();
         if (this.closed) throw new Error("File tail is closed");
+        if (shortRead) {
+          if (dirty) {
+            this.invalidateState();
+          } else {
+            this.cachedRacy = true;
+            this.observedStatKey = null;
+            this.cachedUnchanged = null;
+          }
+          return "short_read";
+        }
         if (pendingReset) {
           this.resetCursor();
           this.exists = true;
@@ -755,31 +799,22 @@ export class FileTail {
         this.unusable = null;
         this.modifiedNs = fileStat.mtimeNs;
         this.changedNs = fileStat.ctimeNs;
-        if (shortRead) {
-          this.identity = "";
-          this.fileSize = this.offset;
-          this.cachedRacy = true;
-          this.observedStatKey = null;
-          this.hasMore = false;
-          this.cachedUnchanged = null;
-        } else {
-          this.fileSize = size;
-          this.cachedRacy = isRacy(mtimeMs);
-          this.observedStatKey = statKey;
-          this.hasMore = this.offset < size;
-          this.cachedUnchanged = this.hasMore
-            ? null
-            : {
-                exists: true,
-                updatedAt,
-                generation: this.generation,
-                lineCount: this.lineCount,
-                newLineCount: 0,
-                reset: false,
-                unchanged: true,
-                hasMore: false,
-              };
-        }
+        this.fileSize = size;
+        this.cachedRacy = isRacy(mtimeMs);
+        this.observedStatKey = statKey;
+        this.hasMore = this.offset < size;
+        this.cachedUnchanged = this.hasMore
+          ? null
+          : {
+              exists: true,
+              updatedAt,
+              generation: this.generation,
+              lineCount: this.lineCount,
+              newLineCount: 0,
+              reset: false,
+              unchanged: true,
+              hasMore: false,
+            };
         return {
           exists: true,
           updatedAt,
