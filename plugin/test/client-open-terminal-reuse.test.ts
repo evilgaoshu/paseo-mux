@@ -15,12 +15,28 @@ function fakePaseo() {
   return { paseo, create, list, terminals };
 }
 
-const target = { cwd: "/repo", attach: null, name: "tmux: claude", terminalId: "tmux:%1", workspaceId: "tmux:ws:$0" };
+const target = { cwd: "/repo", attach: null, name: "herdr-core: claude", terminalId: "hc:t1" };
+const tmuxTarget = { cwd: "/repo", attach: null, name: "tmux: claude", terminalId: "tmux:%1", workspaceId: "tmux:ws:$0" };
 
 describe("openMuxTerminal reuse (#505 item 5)", () => {
   beforeEach(() => resetOpenedTerminals());
 
-  it("pressing Terminal twice on one pane opens one Paseo terminal and returns the same id", async () => {
+  it("never reuses a tmux terminal: A, B, A on one session attaches (and selects pane A) again", async () => {
+    const { paseo, create } = fakePaseo();
+    const a1 = await openMuxTerminal(paseo, tmuxTarget);
+    await openMuxTerminal(paseo, { ...tmuxTarget, terminalId: "tmux:%2" });
+    const a2 = await openMuxTerminal(paseo, tmuxTarget);
+    // The session's current pane is shared by all its clients; A's first terminal now shows B.
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(a2.terminalId).not.toBe(a1.terminalId);
+    expect(create).toHaveBeenLastCalledWith({
+      name: "tmux: claude",
+      command: "tmux",
+      args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
+    });
+  });
+
+  it("pressing Terminal twice on one herdr-core pane opens one Paseo terminal and returns the same id", async () => {
     const { paseo, create } = fakePaseo();
     const first = await openMuxTerminal(paseo, target);
     const second = await openMuxTerminal(paseo, target);
@@ -32,7 +48,7 @@ describe("openMuxTerminal reuse (#505 item 5)", () => {
   it("keeps panes apart even when their tab names match, and re-attaches after the terminal is gone", async () => {
     const { paseo, create, terminals } = fakePaseo();
     const a = await openMuxTerminal(paseo, target);
-    const b = await openMuxTerminal(paseo, { ...target, terminalId: "tmux:%2" });
+    const b = await openMuxTerminal(paseo, { ...target, terminalId: "hc:t2" });
     expect(b.terminalId).not.toBe(a.terminalId);
     expect(create).toHaveBeenCalledTimes(2);
 
@@ -45,11 +61,11 @@ describe("openMuxTerminal reuse (#505 item 5)", () => {
   it("creates a fresh terminal when the pane's attach command changed or the listing fails", async () => {
     const { paseo, create, list } = fakePaseo();
     await openMuxTerminal(paseo, target);
-    await openMuxTerminal(paseo, { ...target, workspaceId: "tmux:ws:$1" });
+    await openMuxTerminal(paseo, { ...target, attach: { command: "herdr-core", args: ["attach", "other"] } });
     expect(create).toHaveBeenCalledTimes(2);
 
     list.mockRejectedValueOnce(new Error("daemon busy"));
-    await openMuxTerminal(paseo, { ...target, workspaceId: "tmux:ws:$1" });
+    await openMuxTerminal(paseo, { ...target, attach: { command: "herdr-core", args: ["attach", "other"] } });
     expect(create).toHaveBeenCalledTimes(3);
   });
 });

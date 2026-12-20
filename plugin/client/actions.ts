@@ -103,7 +103,10 @@ export async function openMuxTerminal(
   const workspace = await paseo.workspaces.open(localCwd);
   // A second "Terminal" press on the same pane reuses the terminal this client already attached (its tab is then
   // focused, not duplicated). A different attach command, or a terminal Paseo no longer lists, creates a new one.
-  const reuseKey = target.terminalId ? `${workspace.id}\0${target.terminalId}` : null;
+  // Only for an attach that is tied to its one pane: a command chain (`tmux attach-session … ; select-pane …`)
+  // joins a session whose current window and pane are shared by every client, so an old terminal may show another
+  // pane by now and a new attach is what selects the pane again.
+  const reuseKey = target.terminalId && attachIsPaneBound(attach) ? `${workspace.id}\0${target.terminalId}` : null;
   const attachKey = JSON.stringify([attach.command, attach.args]);
   const known = reuseKey ? openedTerminals.get(reuseKey) : undefined;
   if (reuseKey && known) {
@@ -120,6 +123,11 @@ export async function openMuxTerminal(
     if (openedTerminals.size > MAX_OPENED_TERMINALS) openedTerminals.delete(openedTerminals.keys().next().value!);
   }
   return { workspaceId: workspace.id, terminalId };
+}
+
+/** True when the attach argv is one plain command for one pane (`herdr-core attach <addr>`), not a `;`-chained selection. */
+export function attachIsPaneBound(attach: AttachSpec): boolean {
+  return !attach.args.includes(";");
 }
 
 const MAX_OPENED_TERMINALS = 128;
