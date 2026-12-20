@@ -1,18 +1,13 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { lstat, open, type FileHandle } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../../../shared/model.js";
 import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../types.js";
+import { claudeContextWindowMax } from "./model-window.js";
 import { claudeModeLaunchArgs } from "./modes.js";
 import { claudeConfigDir } from "./paths.js";
-
-const MAX_SETTINGS_BYTES = 256 * 1024;
-const SAFE_OPEN_FLAGS =
-  fsConstants.O_RDONLY |
-  (fsConstants.O_NOFOLLOW ?? 0) |
-  (fsConstants.O_NONBLOCK ?? 0);
+import { readClaudeSettingsFile } from "./settings-file.js";
 
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,127}$/;
 
@@ -36,17 +31,18 @@ interface ClaudeAliasSpec {
   thinkingLevels: readonly string[];
 }
 
+// Aliases follow the newest model of each family, which all have a native 1M window.
 const STANDARD_CLAUDE_ALIASES: readonly ClaudeAliasSpec[] = [
-  { id: "sonnet", label: "Claude Sonnet", contextWindow: 200_000, thinkingLevels: CLAUDE_EFFORTS },
-  { id: "opus", label: "Claude Opus", contextWindow: 200_000, thinkingLevels: CLAUDE_EFFORTS },
-  { id: "haiku", label: "Claude Haiku", contextWindow: 200_000, thinkingLevels: CLAUDE_HAIKU_EFFORTS },
+  { id: "sonnet", label: "Claude Sonnet", contextWindow: 1_000_000, thinkingLevels: CLAUDE_EFFORTS },
+  { id: "opus", label: "Claude Opus", contextWindow: 1_000_000, thinkingLevels: CLAUDE_EFFORTS },
+  { id: "haiku", label: "Claude Haiku", contextWindow: 1_000_000, thinkingLevels: CLAUDE_HAIKU_EFFORTS },
   { id: "sonnet[1m]", label: "Claude Sonnet (1M)", contextWindow: 1_000_000, thinkingLevels: CLAUDE_EFFORTS },
   { id: "opus[1m]", label: "Claude Opus (1M)", contextWindow: 1_000_000, thinkingLevels: CLAUDE_EFFORTS },
   {
     id: "opusplan",
     label: "Opus Plan",
     description: "Opus for planning, Sonnet for execution",
-    contextWindow: 200_000,
+    contextWindow: 1_000_000,
     thinkingLevels: CLAUDE_EFFORTS,
   },
 ];
@@ -82,33 +78,21 @@ interface ParsedClaudeSettings {
 }
 
 async function readClaudeSettings(configDir: string): Promise<ParsedClaudeSettings> {
-  const empty: ParsedClaudeSettings = { model: null, effortLevel: null, availableModels: [] };
-  let handle: FileHandle | null = null;
-  try {
-    handle = await open(join(configDir, "settings.json"), SAFE_OPEN_FLAGS);
-    const info = await handle.stat();
-    if (!info.isFile() || info.size <= 0 || info.size > MAX_SETTINGS_BYTES) return empty;
-    const parsed: unknown = JSON.parse(await handle.readFile("utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return empty;
-    const record = parsed as Record<string, unknown>;
-    const rawModel = typeof record.model === "string" ? record.model.trim() : "";
-    const model = rawModel && isSafeClaudeModelId(rawModel) ? rawModel : null;
-    const rawEffort = typeof record.effortLevel === "string" ? record.effortLevel.trim().toLowerCase() : "";
-    const effortLevel = rawEffort && CLAUDE_EFFORT_SET.has(rawEffort) ? rawEffort : null;
-    const availableModels: string[] = [];
-    if (Array.isArray(record.availableModels)) {
-      for (const item of record.availableModels) {
-        if (typeof item !== "string") continue;
-        const id = item.trim();
-        if (id && isSafeClaudeModelId(id)) availableModels.push(id);
-      }
+  const record = await readClaudeSettingsFile(configDir);
+  if (!record) return { model: null, effortLevel: null, availableModels: [] };
+  const rawModel = typeof record.model === "string" ? record.model.trim() : "";
+  const model = rawModel && isSafeClaudeModelId(rawModel) ? rawModel : null;
+  const rawEffort = typeof record.effortLevel === "string" ? record.effortLevel.trim().toLowerCase() : "";
+  const effortLevel = rawEffort && CLAUDE_EFFORT_SET.has(rawEffort) ? rawEffort : null;
+  const availableModels: string[] = [];
+  if (Array.isArray(record.availableModels)) {
+    for (const item of record.availableModels) {
+      if (typeof item !== "string") continue;
+      const id = item.trim();
+      if (id && isSafeClaudeModelId(id)) availableModels.push(id);
     }
-    return { model, effortLevel, availableModels };
-  } catch {
-    return empty;
-  } finally {
-    await handle?.close().catch(() => undefined);
   }
+  return { model, effortLevel, availableModels };
 }
 
 function buildClaudeModel(id: string, defaultEffort: string): HarnessModel {
@@ -127,7 +111,7 @@ function buildClaudeModel(id: string, defaultEffort: string): HarnessModel {
       contextWindow: known.contextWindow,
     };
   }
-  const has1m = /(?:^|[-_\s[])1m(?:\]|$)/i.test(id);
+  const contextWindow = claudeContextWindowMax(id);
   const thinkingLevels: readonly string[] = /haiku/i.test(id) ? CLAUDE_HAIKU_EFFORTS : CLAUDE_EFFORTS;
   const defaultThinkingLevel = thinkingLevels.includes(defaultEffort) ? defaultEffort : thinkingLevels.at(-1);
   return {
@@ -137,7 +121,7 @@ function buildClaudeModel(id: string, defaultEffort: string): HarnessModel {
     allowThinkingOff: false,
     thinkingLevelLabels: CLAUDE_THINKING_LABELS,
     ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
-    ...(has1m ? { contextWindow: 1_000_000 } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
   };
 }
 
@@ -236,6 +220,6 @@ export async function claudeCatalogCacheKey(options: {
   const envEffort = typeof env.CLAUDE_CODE_EFFORT_LEVEL === "string" ? env.CLAUDE_CODE_EFFORT_LEVEL.trim() : "";
   const settingsStat = await fileStatKey(join(configDir, "settings.json"));
   return createHash("sha256")
-    .update(JSON.stringify(["claude/2", configDir, envModel, envEffort, settingsStat]))
+    .update(JSON.stringify(["claude/3", configDir, envModel, envEffort, settingsStat]))
     .digest("hex");
 }

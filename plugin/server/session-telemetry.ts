@@ -74,8 +74,9 @@ export class SessionTelemetry {
         usage.contextWindowMaxTokens = raw.contextWindowMaxTokens;
       }
     }
-    // Fall back to the cached/live model contextWindow only when the transcript already reports usage.
-    if (Object.keys(usage).length > 0 && usage.contextWindowMaxTokens === undefined && snapshot?.model) {
+    // Use the cached/live model contextWindow only when the transcript reports usage but no window, or just a guess.
+    const windowUnreported = usage.contextWindowMaxTokens === undefined || raw?.contextWindowMaxInferred === true;
+    if (Object.keys(usage).length > 0 && windowUnreported && snapshot?.model) {
       const cached = session.config.contextWindowForModel(snapshot.model);
       if (cached !== undefined) {
         usage.contextWindowMaxTokens = cached;

@@ -142,6 +142,8 @@ export interface TranscriptUsage {
   totalCostUsd?: number;
   contextWindowUsedTokens?: number;
   contextWindowMaxTokens?: number;
+  /** `contextWindowMaxTokens` is only inferred from the model name; a window from the live model list is preferred. */
+  contextWindowMaxInferred?: boolean;
 }
 
 export interface QuotaWindow {

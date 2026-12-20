@@ -1,4 +1,5 @@
 import type { NativeTurnEnd } from "../types.js";
+import { claudeEffectiveContextWindow, type ClaudeWindowSettings } from "./context-window.js";
 import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
@@ -15,17 +16,6 @@ export interface ClaudeUsageSummary {
   totalCostUsd?: number;
   contextWindowUsedTokens?: number;
   contextWindowMaxTokens?: number;
-}
-
-/**
- * Context window max tokens for Claude Code models (`1M` for `[1m]`/`1m` variants, `200k` for standard Claude models).
- * Returns `undefined` for unknown/custom/proxy models rather than fabricating a 200k limit.
- */
-export function claudeContextWindowMax(model: string | undefined): number | undefined {
-  if (!model) return undefined;
-  if (/\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i.test(model)) return 1_000_000;
-  if (/claude|opus|sonnet|haiku/i.test(model)) return 200_000;
-  return undefined;
 }
 
 function lookupModelContextWindow(
@@ -54,6 +44,8 @@ export interface ClaudeObservation {
 
 export interface ClaudeObservationState {
   recordedModel?: string;
+  /** Claude Code version that wrote the latest assistant entry. */
+  cliVersion?: string;
   thinkingLevel?: string | null;
   turnState: "idle" | "working" | "unknown";
   lastTurnEnd?: NativeTurnEnd;
@@ -151,6 +143,7 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
       const message = record(entry.raw.message);
       const recordedModel = string(message?.model);
       if (recordedModel) state.recordedModel = recordedModel;
+      state.cliVersion = string(entry.raw.version) ?? state.cliVersion;
 
       const effort = string(entry.raw.effort);
       if (effort) state.thinkingLevel = effort === "off" ? null : effort;
@@ -237,13 +230,25 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
   }
 }
 
+export interface ClaudeObservationOptions {
+  readonly fallbackModel?: string;
+  readonly totalCostUsd?: number;
+  readonly modelContextWindows?: ReadonlyMap<string, number>;
+  readonly windowSettings?: ClaudeWindowSettings;
+}
+
 export function claudeObservationFromState(
   state: ClaudeObservationState,
-  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
+  options: ClaudeObservationOptions = {},
 ): ClaudeObservation {
   const model = state.recordedModel ?? options.fallbackModel;
-  const contextWindowMaxTokens =
-    lookupModelContextWindow(model, options.modelContextWindows) ?? claudeContextWindowMax(model);
+  const contextWindowMaxTokens = claudeEffectiveContextWindow({
+    model,
+    cliVersion: state.cliVersion,
+    reportedWindow: lookupModelContextWindow(model, options.modelContextWindows),
+    usedTokens: state.latestContextUsed,
+    settings: options.windowSettings,
+  });
   const usage: ClaudeUsageSummary | undefined =
     state.sawAnyTokenUsage || options.totalCostUsd !== undefined
       ? {
@@ -278,7 +283,7 @@ export function claudeObservationFromState(
  */
 export function observeClaudeBranch(
   branch: readonly ClaudeEntry[],
-  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
+  options: ClaudeObservationOptions = {},
 ): ClaudeObservation {
   const state = createClaudeObservationState();
   foldClaudeObservation(state, branch);
