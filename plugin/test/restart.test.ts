@@ -41,6 +41,8 @@ function rig(options: {
   startErrors?: Error[];
   restartedRef?: typeof SESSION | null;
   ready?: boolean;
+  /** How many `agent.list` replies after the start still report `launch_pending`. */
+  pendingLists?: number;
   kind?: string;
   identity?: Partial<{ remote: boolean; host: string | null; pid: number | null; instanceId: string | null }>;
   readProcessInstanceId?: RestartDeps["readProcessInstanceId"];
@@ -52,6 +54,7 @@ function rig(options: {
   const inspectLocalCalls: number[] = [];
   let phase: "old" | "shell" | "new" = "old";
   let oldAgentListCount = 0;
+  let newAgentListCount = 0;
   let oldProcInfoCount = 0;
   const startErrors = [...(options.startErrors ?? [])];
   let clock = 0;
@@ -74,13 +77,15 @@ function rig(options: {
     request: mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
       if (method === "agent.list") {
+        if (phase === "new") newAgentListCount += 1;
         let status = "idle";
         if (phase === "old") {
           oldAgentListCount += 1;
           status = oldAgentListCount > 1 && options.preKillStatus ? options.preKillStatus : (options.status ?? "idle");
         }
         return { type: "agent_list", agents: phase === "shell" ? [] : [agentInfo({ agent: options.kind ?? "pi", name: options.name ?? null,
-          ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
+          ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true,
+            launch_pending: newAgentListCount <= (options.pendingLists ?? 0) } : {}),
           agent_status: status })] };
       }
       if (method === "pane.process_info") {
@@ -143,6 +148,13 @@ it("reconciles an uncertain start with the companion even when the backend readi
   const { deps, calls } = rig({ startErrors: [new Error("socket timed out")], ready: false });
   await expect(restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
   expect(calls.filter(c => c.method === "agent.start")).toHaveLength(1);
+});
+
+it("waits until the backend stops reporting the restarted agent as launching", async () => {
+  const { deps, calls } = rig({ pendingLists: 3 });
+  await expect(restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  const started = calls.findIndex((call) => call.method === "agent.start");
+  expect(calls.slice(started).filter((call) => call.method === "agent.list")).toHaveLength(4);
 });
 
 it("does not report success for a different native session or an unavailable input companion", async () => {
