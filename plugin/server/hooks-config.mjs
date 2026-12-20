@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { buildChainedStatusLineCommand, parseChainedStatusLineCommand } from "./statusline-chain.mjs";
 import {
+  CLAUDE_STATUSLINE_SCRIPT_NAME,
   existingFileMode as existingMode,
   isManagedClaudeStatusLine,
   isManagedHookCommand,
@@ -99,6 +101,27 @@ export function readJsonSafe(filePath) {
 }
 
 /**
+ * How the configured statusLine relates to the managed script at `scriptPath`:
+ * - `absent`: none configured; the managed script can be set.
+ * - `managed`: the plain managed script.
+ * - `chained`: the managed script running the user's own command after it (`--chain`).
+ * - `chainable`: the user's own `command` statusLine, which can be chained.
+ * - `foreign`: anything else; left alone.
+ * @param {unknown} statusLine
+ * @param {string} scriptPath
+ * @returns {"absent" | "managed" | "chained" | "chainable" | "foreign"}
+ */
+export function classifyClaudeStatusLine(statusLine, scriptPath) {
+  if (statusLine === undefined || statusLine === null) return "absent";
+  if (isManagedClaudeStatusLine(statusLine, scriptPath)) return "managed";
+  if (!isPlainObject(statusLine)) return "foreign";
+  if (statusLine.type !== undefined && statusLine.type !== "command") return "foreign";
+  if (typeof statusLine.command !== "string" || !statusLine.command.trim()) return "foreign";
+  if (parseChainedStatusLineCommand(statusLine.command, CLAUDE_STATUSLINE_SCRIPT_NAME)) return "chained";
+  return "chainable";
+}
+
+/**
  * @param {string} configPath
  * @param {string} scriptPath
  * @returns {boolean}
@@ -107,35 +130,38 @@ export function hasForeignClaudeStatusLine(configPath, scriptPath) {
   if (isNonRegularPath(configPath)) return true;
   if (!fs.existsSync(configPath)) return false;
   const cfg = readJsonSafe(configPath);
-  if (cfg.statusLine === undefined || cfg.statusLine === null) return false;
-  return !isManagedClaudeStatusLine(cfg.statusLine, scriptPath);
+  return classifyClaudeStatusLine(cfg.statusLine, scriptPath) === "foreign";
 }
 
 /**
+ * Point Claude's statusLine at the managed script. A user's own command statusLine is chained rather than
+ * replaced: the script records quota from stdin, then runs that command with the same stdin and passes its
+ * output and exit code through. Removal restores the original command.
  * @param {string} configPath
  * @param {string} scriptPath
  * @param {boolean} dryRun
- * @returns {"skipped-symlink" | "preserved-custom" | "unchanged" | "updated"}
+ * @returns {"skipped-symlink" | "preserved-custom" | "unchanged" | "updated" | "chained"}
  */
 export function upsertClaudeStatusLineConfig(configPath, scriptPath, dryRun) {
   if (isNonRegularPath(configPath)) return "skipped-symlink";
   const cfg = readJsonSafe(configPath);
-  if (cfg.statusLine !== undefined && cfg.statusLine !== null) {
-    if (!isManagedClaudeStatusLine(cfg.statusLine, scriptPath)) return "preserved-custom";
-    if (
-      typeof cfg.statusLine === "object" &&
-      "command" in cfg.statusLine &&
-      cfg.statusLine.command === scriptPath
-    ) {
-      return "unchanged";
-    }
+  const kind = classifyClaudeStatusLine(cfg.statusLine, scriptPath);
+  if (kind === "foreign") return "preserved-custom";
+  /** @type {Record<string, unknown>} */
+  let statusLine = { type: "command", command: scriptPath };
+  if (kind === "chained" || kind === "chainable") {
+    const current = /** @type {Record<string, unknown>} */ (cfg.statusLine);
+    const original =
+      kind === "chained"
+        ? parseChainedStatusLineCommand(current.command, CLAUDE_STATUSLINE_SCRIPT_NAME)?.originalCommand
+        : current.command;
+    if (typeof original !== "string") return "preserved-custom";
+    statusLine = { ...current, command: buildChainedStatusLineCommand(scriptPath, original) };
   }
-  const next = {
-    ...cfg,
-    statusLine: { type: "command", command: scriptPath },
-  };
+  if (isPlainObject(cfg.statusLine) && cfg.statusLine.command === statusLine.command) return "unchanged";
+  const next = { ...cfg, statusLine };
   if (!dryRun) writeAtomic(configPath, JSON.stringify(next, null, 2) + "\n", existingMode(configPath, 0o600));
-  return "updated";
+  return kind === "chainable" ? "chained" : "updated";
 }
 
 /**
