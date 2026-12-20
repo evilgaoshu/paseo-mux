@@ -45,7 +45,13 @@ interface MutableSubagentSpawn {
   readonly description?: string;
   cancelledWithParentTurn: boolean;
   parentOutcome: SubagentTerminalStatus | null;
+  parentOutcomeAt?: string;
   linkedChildId?: string;
+}
+
+function recordSpawnOutcome(spawn: MutableSubagentSpawn, outcome: SubagentTerminalStatus, at: string | undefined): void {
+  spawn.parentOutcome = outcome;
+  spawn.parentOutcomeAt = at;
 }
 
 function mapTaskNotificationStatus(raw: string | undefined): SubagentTerminalStatus | null {
@@ -56,7 +62,7 @@ function mapTaskNotificationStatus(raw: string | undefined): SubagentTerminalSta
   return null;
 }
 
-function applyTaskNotificationText(spawns: Map<string, MutableSubagentSpawn>, text: string | undefined): void {
+function applyTaskNotificationText(spawns: Map<string, MutableSubagentSpawn>, text: string | undefined, at: string | undefined): void {
   if (!text?.includes("<task-notification>")) return;
   for (const match of text.matchAll(TASK_NOTIF_BLOCK_RE)) {
     const block = match[1];
@@ -65,11 +71,12 @@ function applyTaskNotificationText(spawns: Map<string, MutableSubagentSpawn>, te
     if (!status) continue;
     const toolUseId = TASK_NOTIF_TOOL_ID_RE.exec(block)?.[1]?.trim();
     const taskId = TASK_NOTIF_TASK_ID_RE.exec(block)?.[1]?.trim();
+    // A resumed agent's notification names the `SendMessage` call that resumed it, so fall back to the agent id.
     const target =
       (toolUseId ? spawns.get(toolUseId) : undefined) ??
-      (!toolUseId && taskId ? [...spawns.values()].find((s) => s.linkedChildId === taskId) : undefined);
+      (taskId ? [...spawns.values()].find((s) => s.linkedChildId === taskId) : undefined);
     if (!target) continue;
-    target.parentOutcome = status;
+    recordSpawnOutcome(target, status, at);
     if (taskId && !target.linkedChildId) target.linkedChildId = taskId;
   }
 }
@@ -83,6 +90,7 @@ export function serializeSubagentSpawns(spawns: ReadonlyMap<string, MutableSubag
     ...(s.description ? { description: s.description } : {}),
     cancelledWithParentTurn: s.cancelledWithParentTurn,
     parentOutcome: s.parentOutcome,
+    ...(s.parentOutcomeAt ? { parentOutcomeAt: s.parentOutcomeAt } : {}),
     ...(s.linkedChildId ? { linkedChildId: s.linkedChildId } : {}),
   }));
 }
@@ -218,7 +226,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     if (entry.type === "attachment") {
       const attachment = record(entry.raw.attachment);
       if (attachment?.type === "queued_command" && typeof attachment.prompt === "string") {
-        applyTaskNotificationText(state.subagentSpawns, attachment.prompt);
+        applyTaskNotificationText(state.subagentSpawns, attachment.prompt, entry.timestamp);
       }
       const text = extractUserPromptText(entry);
       if (text) {
@@ -363,12 +371,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
             if (isAsyncLaunch) {
               // Async launch acknowledgement is NOT completion; agent keeps running independently of parent Esc.
               spawn.cancelledWithParentTurn = false;
-            } else if (isInterrupted) {
-              spawn.parentOutcome = "canceled";
-            } else if (part.is_error === true) {
-              spawn.parentOutcome = "failed";
             } else {
-              spawn.parentOutcome = "completed";
+              recordSpawnOutcome(spawn, isInterrupted ? "canceled" : part.is_error === true ? "failed" : "completed", entry.timestamp);
             }
           }
         });
@@ -381,7 +385,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       // Never truncate: the closing tag and any later blocks follow the full sub-agent result.
       const rawNotifText = contentText(content, Number.MAX_SAFE_INTEGER);
       if (rawNotifText && (isExplicitTaskNotif || (!isExplicitHuman && rawNotifText.trimStart().startsWith("<task-notification>")))) {
-        applyTaskNotificationText(state.subagentSpawns, rawNotifText);
+        applyTaskNotificationText(state.subagentSpawns, rawNotifText, entry.timestamp);
       }
 
       const interruptKind = classifyClaudeInterruptEntry(entry, {
@@ -406,7 +410,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           } else {
             const spawn = state.subagentSpawns.get(toolId);
             if (spawn && spawn.parentOutcome === null && spawn.cancelledWithParentTurn) {
-              spawn.parentOutcome = "canceled";
+              recordSpawnOutcome(spawn, "canceled", entry.timestamp);
             }
           }
         }

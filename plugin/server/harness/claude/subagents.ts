@@ -1,9 +1,10 @@
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
-import { confinedRegularSessionPath } from "../../activity.js";
-import type { DiscoveredSubagent, SubagentDiscoveryContext, SubagentSupport, SubagentTurnState } from "../subagent-types.js";
-import type { HarnessHostContext, TranscriptLocator, TranscriptReader } from "../types.js";
+import { confinedRegularSessionPath, lexicallyInside } from "../../activity.js";
+import { StatWatch, watchDirectoryChanges } from "../../stat-watch.js";
+import type { DiscoveredSubagent, SubagentDiscoveryContext, SubagentSupport, SubagentTurnState, SubagentWatchContext } from "../subagent-types.js";
+import type { HarnessHostContext, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { claudeSessionRoots } from "./paths.js";
 import { bounded } from "./tool-detail.js";
 import { record, string } from "./transcript.js";
@@ -23,6 +24,12 @@ interface ClaudeSubagentMeta {
   readonly parentAgentId?: string;
   readonly requestShape?: string;
   readonly finished?: boolean;
+  readonly writtenAtMs: number;
+}
+
+/** When the child last produced a row (epoch ms), or NaN when its transcript carries no usable timestamp. */
+function lastRowAtMs(snapshot: TranscriptSnapshot): number {
+  return Date.parse(snapshot.timestamps[snapshot.items.at(-1)?.id ?? ""] ?? "");
 }
 
 /** Resolve and confine `<sessionDir>/subagents` without following symlinks or escaping Claude's session roots. */
@@ -78,6 +85,7 @@ async function readSafeClaudeMeta(metaPath: string, realDir: string, signal?: Ab
       parentAgentId: string(obj.parentAgentId)?.trim() || undefined,
       requestShape: string(obj.requestShape)?.trim() || undefined,
       finished: typeof obj.finished === "boolean" ? obj.finished : undefined,
+      writtenAtMs: info.mtimeMs,
     };
   } catch { return null; } finally { await handle.close().catch(() => undefined); }
 }
@@ -151,8 +159,10 @@ export function createClaudeSubagentSupport(
           } as TranscriptLocator,
           title: spawn.title ?? bounded(meta?.agentType, 256), description: spawn.description ?? bounded(meta?.description, 2048),
           cwd: ctx.cwd,
-          cancelledWithParentTurn: meta?.requestShape === "background" ? false : meta?.requestShape === "foreground" ? true : spawn.cancelledWithParentTurn,
-          statusHint: meta?.finished === true ? "completed" : null, childAgentId: agentId,
+          // `requestShape` records the request, not what happened: a foreground agent moved to the background stays "foreground".
+          cancelledWithParentTurn: meta?.requestShape === "background" ? false : spawn.cancelledWithParentTurn,
+          ...(meta?.finished === true ? { statusHint: "completed" as const, statusHintAtMs: meta.writtenAtMs } : { statusHint: null }),
+          childAgentId: agentId,
         });
       }
       return spawns.flatMap((s) => { const hit = matched.get(s.toolCallId); return hit ? [hit] : []; });
@@ -160,17 +170,115 @@ export function createClaudeSubagentSupport(
 
     childTurnState({ discovered, childSnapshot, parentSpawn }): SubagentTurnState {
       if (childSnapshot.unreadable) return null;
-      if (parentSpawn?.parentOutcome) return parentSpawn.parentOutcome;
+      // Claude records an outcome only after the run's last line, so a newer row means the agent was resumed since. The
+      // resume prompt itself is a hidden `isMeta` line and cannot mark the start. Without timestamps (NaN) evidence is kept.
+      const lastRowAt = lastRowAtMs(childSnapshot);
+      const isStale = (recordedAt: number) => recordedAt < lastRowAt;
+      const parentOutcome = isStale(Date.parse(parentSpawn?.parentOutcomeAt ?? "")) ? null : (parentSpawn?.parentOutcome ?? null);
+      const statusHint = isStale(discovered.statusHintAtMs ?? Number.NaN) ? null : (discovered.statusHint ?? null);
+      if (parentOutcome === "failed" || parentOutcome === "canceled") return parentOutcome;
       if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
       if (childSnapshot.lastTurnEnd === "error") return "failed";
       const hasPendingGrandchild = Boolean(childSnapshot.subagentSpawns?.some((s) => s.parentOutcome === null));
+      const lastItem = childSnapshot.items.at(-1);
+      // A subagent that finishes via `SubagentHandback` (tool_use + tool_result with no trailing `end_turn` line)
+      // leaves `turnState === "working"` with its final `assistant_message` at the tail. Honor explicit completion
+      // evidence (`parentOutcome` or `meta.finished`) while still treating resumed/in-progress turns (trailing user
+      // prompt or tool call) as `"running"`.
+      const completedViaHandback =
+        lastItem?.type === "assistant_message" &&
+        !hasPendingGrandchild &&
+        (statusHint === "completed" || parentOutcome === "completed");
+      if (completedViaHandback) return "completed";
+      if (childSnapshot.turnState === "working") return "running";
+      if (parentOutcome === "completed") return "completed";
       if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed" && !hasPendingGrandchild) {
         return "completed";
       }
-      if (discovered.statusHint === "completed" && !hasPendingGrandchild && childSnapshot.items.at(-1)?.type !== "user_message") {
+      if (statusHint === "completed" && !hasPendingGrandchild && lastItem?.type !== "user_message") {
         return "completed";
       }
       return "running";
+    },
+
+    watchForNewSubagents(ctx: SubagentWatchContext): (() => void) | null {
+      const pathCtx = ctx.host ?? (ctx.parentLocator as { pathContext?: HarnessHostContext }).pathContext;
+      const roots = claudeSessionRoots(pathCtx);
+      const allRoots = [...new Set([...roots, ...roots.flatMap((r) => { try { return [realpathSync(r)]; } catch { return []; } })])];
+      const normalParent = lexicallyInside(ctx.parentLocator.path, allRoots);
+      if (!normalParent) return null;
+      const subagentsDir = join(normalParent.slice(0, -".jsonl".length), "subagents");
+
+      let stopped = false;
+      let watchedRealDir: string | null = null;
+      let dirWatchStop: (() => void) | null = null;
+      let lastKey: string | null = null;
+      let sawMissing = false;
+
+      const detachDirWatch = () => {
+        dirWatchStop?.();
+        dirWatchStop = null;
+        watchedRealDir = null;
+      };
+
+      const syncDirWatch = async (): Promise<{ changed: boolean; missing: boolean }> => {
+        if (stopped) return { changed: false, missing: true };
+        const realDir = await resolveConfinedSubagentsDir(ctx.parentLocator.path, false, pathCtx);
+        if (stopped) return { changed: false, missing: true };
+        if (!realDir) {
+          detachDirWatch();
+          const changed = lastKey !== null;
+          lastKey = null;
+          sawMissing = true;
+          return { changed, missing: true };
+        }
+        if (watchedRealDir !== realDir || !dirWatchStop) {
+          detachDirWatch();
+          watchedRealDir = realDir;
+          dirWatchStop = watchDirectoryChanges(realDir, () => {
+            if (!stopped) ctx.onChange();
+          });
+          // Appends do not touch the directory's mtime: report once for writes from before the watch was attached,
+          // and on every poll while `fs.watch` is unavailable.
+          ctx.onChange();
+        }
+        const st = await lstat(realDir).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+          detachDirWatch();
+          sawMissing = true;
+          return { changed: false, missing: true };
+        }
+        const key = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.nlink}`;
+        const becameAvailable = sawMissing;
+        sawMissing = false;
+        const changed = becameAvailable || (lastKey !== null && lastKey !== key);
+        lastKey = key;
+        return { changed, missing: false };
+      };
+
+      const statWatch = new StatWatch({
+        path: subagentsDir,
+        fastMs: 2000,
+        idleMs: 10_000,
+        notify: () => {
+          if (stopped) return;
+          void syncDirWatch();
+          ctx.onChange();
+        },
+        poll: async () => {
+          const res = await syncDirWatch();
+          if (res.changed && !stopped) ctx.onChange();
+          return res;
+        },
+      });
+      statWatch.start();
+      void syncDirWatch();
+
+      return () => {
+        stopped = true;
+        statWatch.stop();
+        detachDirWatch();
+      };
     },
   };
 }

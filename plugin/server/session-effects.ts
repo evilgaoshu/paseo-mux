@@ -27,6 +27,7 @@ export function applyTurnEffect(session: MuxHarnessSession, effect: TurnEffect, 
     if (effect.state !== "started") hooks.noteTurnEnded(effect.turnId, effect.state, effect.error);
     session.emit({ type: "session.turn", sessionId: session.sessionId, turnId: effect.turnId, state: effect.state,
       ...(effect.error ? { error: { message: effect.error, ...(effect.code ? { code: effect.code } : {}) } } : {}) });
+    if (effect.state === "canceled") session.subsessions.onParentTurnCanceled();
     if (
       effect.state === "completed" &&
       session.lazySessionRef &&

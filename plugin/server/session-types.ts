@@ -6,6 +6,7 @@ import type {
   HarnessCommand,
   HarnessHostContext,
   TerminalOverlayState,
+  TranscriptLocator,
   TranscriptReader,
   TranscriptSnapshot,
 } from "./harness/types.js";
@@ -170,6 +171,7 @@ export interface SessionState {
   paneId: string | null;
   /** Foreground process of the pane as last validated; the pane half of an adapter's input target. */
   process: PaneProcessInfo | null;
+  locator: TranscriptLocator | null;
   reader: TranscriptReader | null;
   timeline: TimelineState;
   snapshot: TranscriptSnapshot | null;

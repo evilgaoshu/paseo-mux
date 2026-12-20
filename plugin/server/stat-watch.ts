@@ -60,6 +60,7 @@ const defaultWatch: WatchFn = (dir, listener) => fsWatch(dir, { persistent: fals
 
 interface DirWatcherSubscriber {
   readonly base: string;
+  readonly wildcard?: boolean;
   onSharedEvent(entry: SharedDirWatcher, handle: WatchHandle): void;
   onWatcherReplaced(entry: SharedDirWatcher, handle: WatchHandle): void;
   onWatcherLost(entry: SharedDirWatcher): void;
@@ -92,6 +93,7 @@ function getWatcherRegistry(watchFn: WatchFn): Map<string, SharedDirWatcher> {
 class SharedDirWatcher {
   private handle?: WatchHandle;
   private readonly all = new Set<DirWatcherSubscriber>();
+  private readonly wildcards = new Set<DirWatcherSubscriber>();
   private readonly byBasename = new Map<string, Set<DirWatcherSubscriber>>();
 
   private constructor(
@@ -143,6 +145,10 @@ class SharedDirWatcher {
 
   private add(subscriber: DirWatcherSubscriber): void {
     this.all.add(subscriber);
+    if (subscriber.wildcard) {
+      this.wildcards.add(subscriber);
+      return;
+    }
     let bucket = this.byBasename.get(subscriber.base);
     if (!bucket) {
       bucket = new Set();
@@ -153,10 +159,14 @@ class SharedDirWatcher {
 
   release(subscriber: DirWatcherSubscriber): void {
     if (!this.all.delete(subscriber)) return;
-    const bucket = this.byBasename.get(subscriber.base);
-    if (bucket) {
-      bucket.delete(subscriber);
-      if (bucket.size === 0) this.byBasename.delete(subscriber.base);
+    if (subscriber.wildcard) {
+      this.wildcards.delete(subscriber);
+    } else {
+      const bucket = this.byBasename.get(subscriber.base);
+      if (bucket) {
+        bucket.delete(subscriber);
+        if (bucket.size === 0) this.byBasename.delete(subscriber.base);
+      }
     }
     if (this.all.size > 0) return;
     if (this.registry.get(this.dir) === this) {
@@ -189,6 +199,7 @@ class SharedDirWatcher {
       if (this.registry.get(this.dir) === this) this.registry.delete(this.dir);
       const subscribers = [...this.all];
       this.all.clear();
+      this.wildcards.clear();
       this.byBasename.clear();
       for (const subscriber of subscribers) {
         subscriber.onWatcherLost(this);
@@ -209,6 +220,7 @@ class SharedDirWatcher {
     }
     const subscribers = [...this.all];
     this.all.clear();
+    this.wildcards.clear();
     this.byBasename.clear();
     try {
       handle.close();
@@ -223,9 +235,19 @@ class SharedDirWatcher {
   private dispatch(handle: WatchHandle, file: string | Buffer | null): void {
     if (this.handle !== handle) return;
     const name = file == null ? "" : file.toString();
-    const bucket = name.length > 0 && name !== "." ? this.byBasename.get(name) : this.all;
-    if (!bucket || bucket.size === 0) return;
-    const targets = [...bucket];
+    let targets: DirWatcherSubscriber[];
+    if (name.length > 0 && name !== ".") {
+      const named = this.byBasename.get(name);
+      if (!named?.size && this.wildcards.size === 0) return;
+      targets = named?.size
+        ? this.wildcards.size > 0
+          ? [...named, ...this.wildcards]
+          : [...named]
+        : [...this.wildcards];
+    } else {
+      if (this.all.size === 0) return;
+      targets = [...this.all];
+    }
     let firstError: unknown;
     let hasError = false;
     for (const subscriber of targets) {
@@ -451,4 +473,39 @@ export class StatWatch {
     this.lastPollHandle = undefined;
     entry?.release(this.subscriber);
   }
+}
+
+/**
+ * Subscribe to any entry change inside `dir` using the shared reference-counted {@link SharedDirWatcher}.
+ * Returns a disposer, or `null` if `fs.watch` cannot be opened on `dir`.
+ */
+export function watchDirectoryChanges(
+  dir: string,
+  onChange: () => void,
+  deps?: StatWatchDeps,
+): (() => void) | null {
+  const watchFn = deps?.watch ?? defaultWatch;
+  let closed = false;
+  let entry: SharedDirWatcher | undefined;
+  const subscriber: DirWatcherSubscriber = {
+    base: "*",
+    wildcard: true,
+    onSharedEvent: () => {
+      if (!closed) onChange();
+    },
+    onWatcherReplaced: () => {},
+    onWatcherLost: (lost) => {
+      if (entry === lost) entry = undefined;
+    },
+  };
+  const acquired = SharedDirWatcher.acquire(watchFn, dir, subscriber);
+  if (!acquired) return null;
+  entry = acquired.entry;
+  return () => {
+    if (closed) return;
+    closed = true;
+    const active = entry;
+    entry = undefined;
+    active?.release(subscriber);
+  };
 }
