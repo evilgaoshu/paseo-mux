@@ -214,6 +214,31 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
     }
   });
 
+  it("shows a recap written while the user is away as a notice, without touching the finished turn", () => {
+    const recap = (content: unknown, uuid = "r1", parentUuid = "d1") =>
+      line({ type: "system", subtype: "away_summary", uuid, parentUuid, content, timestamp: "2026-10-01T10:05:00.000Z" });
+    const turn = [
+      line({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "Fix it" } }),
+      line({
+        type: "assistant", uuid: "a1", parentUuid: "u1",
+        message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Fixed." }], stop_reason: "end_turn" },
+      }),
+      line({ type: "system", subtype: "turn_duration", uuid: "d1", parentUuid: "a1", durationMs: 10 }),
+    ];
+    const before = parseClaudeSnapshot(turn, "claude:s");
+    const after = parseClaudeSnapshot([...turn, recap("PR #1 已合并，下一步是发布。 (turn off recaps in /config)")], "claude:s");
+
+    expect(after.items.slice(0, -1)).toEqual(before.items);
+    expect(after.items.at(-1)).toMatchObject({ type: "notification", level: "info", message: "Recap: PR #1 已合并，下一步是发布。" });
+    expect(after.timestamps[after.items.at(-1)!.id]).toBe("2026-10-01T10:05:00.000Z");
+    expect(after).toMatchObject({ turnState: "idle", lastTurnEnd: before.lastTurnEnd, lastTurnEndId: before.lastTurnEndId });
+
+    expect(parseClaudeSnapshot([...turn, recap("Plain recap.")], "claude:s").items.at(-1)).toMatchObject({ message: "Recap: Plain recap." });
+    for (const empty of [undefined, "", " (turn off recaps in /config)"]) {
+      expect(parseClaudeSnapshot([...turn, recap(empty)], "claude:s").items).toEqual(before.items);
+    }
+  });
+
   it("reconstructs active branch via parentUuid and preserves history across compact_boundary logicalParentUuid", () => {
     const lines = [
       line({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "First" } }),
