@@ -381,7 +381,7 @@ export class RexAgents {
     const deadline = Date.now() + REX_RESET_SETTLE_TIMEOUT_MS;
     for (;;) {
       const modes = await this.inspector.inspectTerminalModes(block, options);
-      if (!modes || modes.screen !== "alternate") return { type: "ok" };
+      if (modes?.screen !== "alternate") return { type: "ok" };
       if (Date.now() >= deadline) {
         throw new BackendError(
           "rex_error",
