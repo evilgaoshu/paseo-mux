@@ -3078,3 +3078,53 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(collectElements(afterPoll, (el) => el.type === Chip && el.props?.label === "All")[0]!.props?.selected).toBe(false);
   });
 });
+
+describe("QA #505 overview details", () => {
+  const connected = { status: "connected", version: "0.1.0", autoStarted: false } as const;
+
+  it("labels the empty-section button for what it does (it opens the + New sheet) on every backend", async () => {
+    const wsModPath = "../client/ui/workspace-section.js";
+    const actualMod = (await vi.importActual(wsModPath)) as {
+      WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
+      EMPTY_SECTION_NEW_LABEL: string;
+    };
+    const styles = new Proxy({}, { get: () => ({}) });
+    for (const terminalId of ["tmux:%1", "hc:t1", "rex:b1"]) {
+      const onNew = vi.fn();
+      const section = paneSections(workspaceWith([]), "all", "", "all", "all")[0]!;
+      const tree = actualMod.WorkspaceSection.type({
+        section: { ...section, backends: [terminalId.startsWith("rex:") ? "rex" : terminalId.startsWith("hc:") ? "herdr-core" : "tmux"] },
+        skewMs: 0,
+        multiHost: false,
+        compact: true,
+        theme,
+        styles,
+        navigation: {},
+        onChanged: vi.fn(),
+        onMore: vi.fn(),
+        onNew,
+      });
+      expect(textContent(tree)).toContain("No agents running here.");
+      const button = collectElements(tree, (el) => el.type === RowButton && el.props?.label === actualMod.EMPTY_SECTION_NEW_LABEL)[0];
+      expect(button, terminalId).toBeDefined();
+      // The old label promised a terminal while the action opened the + New sheet.
+      expect(collectElements(tree, (el) => el.type === RowButton && el.props?.label === "Terminal")).toEqual([]);
+      (button!.props!.onPress as () => void)();
+      expect(onNew).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("wraps the backend status pill and shortens the search hint on compact layouts", async () => {
+    const data = { connection: connected, piEnabled: true, chatError: null, workspaces: workspaceWith([piAgent("hc:t1")]) };
+    const wide = await renderOverview(data, undefined, { compact: false });
+    const compactTree = await renderOverview(data, undefined, { compact: true });
+    for (const tree of [wide, compactTree]) {
+      // Three backends read "herdr-core · Rex (Experimental) · tmux": it wraps instead of ending in "…".
+      expect(collectElements(tree, (el) => el.type === Badge && el.props?.dot === true)[0]!.props?.wrap).toBe(true);
+    }
+    const hint = (tree: unknown) =>
+      String(collectElements(tree, (el) => el.type === "TextInput" && el.props?.accessibilityLabel === "Search panes")[0]!.props?.placeholder);
+    expect(hint(wide)).toBe("Search agents, terminals, hosts, folders");
+    expect(hint(compactTree).length).toBeLessThanOrEqual(25);
+  });
+});

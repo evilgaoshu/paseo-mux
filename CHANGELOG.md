@@ -18,6 +18,9 @@ All notable changes to `paseo-mux` are documented in this file.
 - tmux and Rex: a message sent while something else on the screen repainted, such as Claude Code's startup logo animation, could stay unsent in the input box. Mux now verifies the input box again and presses Enter.
 - Fixed the Context window of Claude models with a native 1M window (Opus 4.7+, Sonnet 5+, Haiku 5.5, Fable) showing a 200k limit. Claude Code chats now count against the auto-compact window like `/context`, and Pi chats prefer the window from Pi's live model list over one guessed from the model name (#489).
 - Fixed the Context window still showing the size from before a compaction until the next reply, most visibly after Claude Code compacts while idle. Claude Code chats now show an estimate marked `~`, and Pi chats show no size, until then.
+- The button in an empty workspace ("No agents running here.") is now labelled **New…**: it opens the `+ New` sheet, not a terminal, and is no longer called **Terminal** on tmux, herdr-core and Rex alike (#505).
+- Pressing **Terminal** again on a pane reuses the Paseo terminal tab that is already attached to it instead of opening another `tmux attach-session` tab (#505).
+- Phone layout (#505): the backend status pill wraps instead of ending in "…" with three backends, the search hint is short enough to read, Status/Host/Backend pills are 44 pt tall, and the `+ New` workspace list shows whole rows.
 
 ## 0.5.0 (2026-12-14)
 

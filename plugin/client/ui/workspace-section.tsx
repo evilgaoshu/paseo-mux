@@ -13,6 +13,13 @@ import { PaneRow } from "./pane-row.js";
 import { AgentGroupBadge, BackendIcon, Badge, GroupByIcon, HostBadge, HostIcon, IconButton, RowButton, StatusSectionIcon } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
+/**
+ * The empty-section button opens the `+ New` sheet (agent or terminal; the sheet itself says "Open terminal" or "Create
+ * pane" by backend capability), so it is labelled for what it does on every backend. Rex has no embedded terminal and
+ * herdr-core/tmux do, which is why a bare "Terminal" label was wrong for the action on all three.
+ */
+export const EMPTY_SECTION_NEW_LABEL = "New…";
+
 function statusBucketTone(bucket: StatusSectionBucket | null | undefined): StatusTone {
   switch (bucket) {
     case "blocked":
@@ -346,9 +353,9 @@ export const WorkspaceSection = memo(function WorkspaceSection({ section, skewMs
               <Text style={[styles.muted, styles.grow]}>No agents running here.</Text>
               {showNew ? (
                 <RowButton
-                  icon={<Icon name="Terminal" size={12} color={theme.colors.foregroundMuted} />}
-                  label="Terminal"
-                  accessibilityLabel={`Terminal in ${title}`}
+                  icon={<Icon name="Plus" size={12} color={theme.colors.foregroundMuted} />}
+                  label={EMPTY_SECTION_NEW_LABEL}
+                  accessibilityLabel={`Open the New sheet for ${title}`}
                   onPress={handleNew}
                   styles={styles}
                 />

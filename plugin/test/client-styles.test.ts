@@ -58,6 +58,7 @@ async function loadStyles() {
   const stylesPath = "../client/ui/styles.js";
   return (await import(stylesPath)) as {
     HIT: number;
+    NEW_SHEET_VISIBLE_ROWS: number;
     MAX_WIDTH: number;
     WEB_MONO_FONT_FAMILY: string;
     monoFontFamily: () => string;
@@ -221,6 +222,9 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     expect(hitSlop).toBeDefined();
     expect((compactStyles.chip.minHeight as number) + hitSlop.top + hitSlop.bottom).toBeGreaterThanOrEqual(HIT);
     expect((wideStyles.chip.minHeight as number) + hitSlop.top + hitSlop.bottom).toBeGreaterThanOrEqual(HIT);
+    // #505: a phone's pills are 44pt tall themselves, not 32pt that rely on `hitSlop` (which not every host honours).
+    expect(compactStyles.chip.minHeight).toBeGreaterThanOrEqual(HIT);
+    expect(compactStyles.chipOn.minHeight).toBeGreaterThanOrEqual(HIT);
 
     // Chip truncation: pill shrinks within 100%, label truncates, count never collapses.
     expect(compactStyles.chip).toMatchObject({ maxWidth: "100%", flexShrink: 1 });
@@ -312,6 +316,17 @@ describe("client styles & primitives (Issue #21 P3)", () => {
       expect(compactStyles[key]).toMatchObject({ flexShrink: 1, textAlign: "center" });
     }
     expect(compactStyles.codeBox.paddingLeft).toBeGreaterThan(compactStyles.codeBox.padding as number);
+  });
+
+  it("shows the + New list in whole rows (no row cut at the scroll edge) on compact and wide layouts (#505)", async () => {
+    const { HIT, NEW_SHEET_VISIBLE_ROWS, useStyles } = await loadStyles();
+    const compactStyles = useStyles(THEME, true);
+    const wideStyles = useStyles(THEME, false);
+    for (const [styles, minRow] of [[compactStyles, HIT], [wideStyles, 0]] as const) {
+      const row = styles.newSheetRow.height as number;
+      expect(row).toBeGreaterThanOrEqual(minRow);
+      expect(styles.newSheetListCard.maxHeight).toBe(row * NEW_SHEET_VISIBLE_ROWS);
+    }
   });
 
   it("enforces >= 44pt compact touch targets on sortTrigger and sortOption, and renders sort/group icons", async () => {
