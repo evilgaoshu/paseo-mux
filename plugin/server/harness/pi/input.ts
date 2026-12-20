@@ -607,11 +607,11 @@ export async function configurePi(pid: number, ref: AgentSessionRef, instanceId:
   }
   if (outcome.reply.type === "configured") {
     try { return { type: "configured", config: parseConfig(outcome.reply) }; }
-    catch { return { type: "uncertain", message: "Pi configuration reply was malformed; the change may have been applied." }; }
+    catch { return { type: "uncertain", message: "Pi configuration reply was malformed." }; }
   }
   const refused = refusal(outcome.reply);
   if (refused) return { type: "rejected", ...refused };
-  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply; the change is uncertain.") };
+  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply.") };
 }
 
 /** Stop through Pi's own `abort()`, bound to the verified process, generation and session. No terminal key is sent. */

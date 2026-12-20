@@ -16,6 +16,7 @@ export const DEFAULT_CONFIGURE_POLL_MS = 120;
 
 export type TuiConfigureEvidence =
   | { readonly status: "confirmed"; readonly model: string | null; readonly thinkingLevel: string | null }
+  /** The CLI itself reported that it refused the change (nothing was applied). */
   | { readonly status: "failed"; readonly message: string }
   | { readonly status: "pending" };
 
@@ -183,7 +184,8 @@ export function createTuiConfigureSupport<TBaseline>(
           if (evidence.status === "confirmed") {
             return { type: "configured", config: { model: evidence.model, thinkingLevel: evidence.thinkingLevel, models: [] } };
           }
-          if (evidence.status === "failed") return { type: "uncertain", message: evidence.message };
+          // The CLI printed its own refusal after the write: report what it said, as a refusal rather than as a guess.
+          if (evidence.status === "failed") return { type: "uncertain", message: evidence.message, refused: true };
           const remaining = deadline - ctx.now();
           if (remaining <= 0 || ++pollCount >= maxPolls) break;
           await sleep(Math.min(pollMs, remaining), effectiveSignal);

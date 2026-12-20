@@ -607,7 +607,7 @@ export function buildHealthCheckReport(diagnostics: Diagnostics): HealthCheckRep
     },
     {
       id: "paseo",
-      label: "Paseo",
+      label: "Paseo CLI (on PATH)",
       version: paseoVersion,
       statusLabel: paseoVersion ?? "Version not detected",
       tone: paseoWarnings.length > 0 ? "warning" : paseoVersion ? "success" : "muted",
