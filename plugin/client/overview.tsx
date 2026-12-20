@@ -118,7 +118,8 @@ export const OverviewStatusBadge = memo(function OverviewStatusBadge({
         pressed && styles.pressed,
       ]}
     >
-      <Badge label={status.text} tone={status.tone} dot styles={styles} />
+      {/* The full backend list is the point of this pill: wrap it (3 backends overflow a phone) rather than cut it with "…". */}
+      <Badge label={status.text} tone={status.tone} dot wrap styles={styles} />
     </Pressable>
   );
 });

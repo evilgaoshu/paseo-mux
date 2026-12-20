@@ -101,9 +101,54 @@ export async function openMuxTerminal(
       : "This pane can't be opened as a terminal here: the pane has no folder");
   }
   const workspace = await paseo.workspaces.open(localCwd);
+  // A second "Terminal" press on the same pane reuses the terminal this client already attached (its tab is then
+  // focused, not duplicated). A different attach command, or a terminal Paseo no longer lists, creates a new one.
+  // Only for an attach that is tied to its one pane: a command chain (`tmux attach-session … ; select-pane …`)
+  // joins a session whose current window and pane are shared by every client, so an old terminal may show another
+  // pane by now and a new attach is what selects the pane again.
+  const reuseKey = target.terminalId && attachIsPaneBound(attach) ? `${workspace.id}\0${target.terminalId}` : null;
+  const attachKey = JSON.stringify([attach.command, attach.args]);
+  const known = reuseKey ? openedTerminals.get(reuseKey) : undefined;
+  if (reuseKey && known) {
+    if (known.attachKey === attachKey && (await isTerminalListed(workspace, known.terminalId))) {
+      return { workspaceId: workspace.id, terminalId: known.terminalId };
+    }
+    openedTerminals.delete(reuseKey);
+  }
   const created = await workspace.terminals.create({ name: target.name, command: attach.command, args: attach.args });
   const terminalId = typeof created?.id === "string" && created.id.trim().length > 0 ? created.id : null;
+  if (reuseKey && terminalId) {
+    openedTerminals.set(reuseKey, { terminalId, attachKey });
+    // Bounded: drop the oldest entry once a long session has opened many panes.
+    if (openedTerminals.size > MAX_OPENED_TERMINALS) openedTerminals.delete(openedTerminals.keys().next().value!);
+  }
   return { workspaceId: workspace.id, terminalId };
+}
+
+/** True when the attach argv is one plain command for one pane (`herdr-core attach <addr>`), not a `;`-chained selection. */
+export function attachIsPaneBound(attach: AttachSpec): boolean {
+  return !attach.args.includes(";");
+}
+
+const MAX_OPENED_TERMINALS = 128;
+/** `workspace id + pane terminal id` -> the Paseo terminal this client attached to it, and the attach command it runs. */
+const openedTerminals = new Map<string, { readonly terminalId: string; readonly attachKey: string }>();
+
+/** True only when Paseo lists the terminal; a failed or unusable listing means "not known", so a fresh terminal is created. */
+async function isTerminalListed(
+  workspace: { readonly terminals: { list(): Promise<{ entries: readonly { id: string }[] }> } },
+  terminalId: string,
+): Promise<boolean> {
+  try {
+    return (await workspace.terminals.list()).entries.some((entry) => entry.id === terminalId);
+  } catch {
+    return false;
+  }
+}
+
+/** Forgets every remembered pane terminal (tests). */
+export function resetOpenedTerminals(): void {
+  openedTerminals.clear();
 }
 
 /**
