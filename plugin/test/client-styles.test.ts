@@ -323,7 +323,7 @@ describe("client styles & primitives (Issue #21 P3)", () => {
     const compactStyles = useStyles(THEME, true);
     const wideStyles = useStyles(THEME, false);
     for (const [styles, minRow] of [[compactStyles, HIT], [wideStyles, 0]] as const) {
-      const row = styles.newSheetRow.height as number;
+      const row = styles.newSheetRow.minHeight as number;
       expect(row).toBeGreaterThanOrEqual(minRow);
       expect(styles.newSheetListCard.maxHeight).toBe(row * NEW_SHEET_VISIBLE_ROWS);
     }

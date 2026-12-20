@@ -508,8 +508,8 @@ export function useStyles(theme: Theme, compact: boolean) {
       },
       sortOptionSelected: { backgroundColor: p.accentTint },
       sortOptionCheck: { flexShrink: 0 },
-      // Fixed-height rows and a viewport of whole rows: a row cut in half at the scroll edge reads as a rendering fault.
-      newSheetRow: { height: newSheetRowHeight },
+      // Rows of one nominal height (never clipping their text) and a viewport of whole rows: a row cut in half at the scroll edge reads as a rendering fault.
+      newSheetRow: { minHeight: newSheetRowHeight },
       newSheetListCard: { maxHeight: newSheetRowHeight * NEW_SHEET_VISIBLE_ROWS },
       codeInline: { fontFamily: monoFontFamily(), backgroundColor: p.surface3, color: c.foreground, fontSize: 11 },
       label: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const, letterSpacing: 0.4 },
