@@ -43,6 +43,7 @@ import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
 import {
   isDefinitePreWriteStartError,
+  isRetryablePreWriteStartError,
   resetTerminalAfterStop,
   verifyPaneWritableBeforeStop,
   verifySurvivingParentShell,
@@ -677,7 +678,7 @@ export async function resetAgentInPane(
   const shellPid = before.foreground_process_group_id ?? undefined;
   if (previousPid !== null) {
     try {
-      await resetTerminalAfterStop({ request: deps.request, capabilities: deps.capabilities, paneId: target.paneId, expectedPid: shellPid, signal });
+      await resetTerminalAfterStop({ request: deps.request, capabilities: deps.capabilities, paneId: target.paneId, expectedPid: shellPid, signal, retry: { now, sleep, windowMs: BUSY_WINDOW_MS, pollMs: POLL_MS } });
     } catch (error) {
       if (signal.aborted) throw abortedError();
       throw fail("not_ready", `${adapter.label} stopped, but resetting the terminal failed: ${describe(error)}. Run \`${[kind, ...launchArgs].join(" ")}\` in the pane`);
@@ -739,7 +740,8 @@ export async function resetAgentInPane(
       break;
     } catch (error) {
       if (signal.aborted) throw abortedError();
-      if (error instanceof BackendError && error.code === "agent_pane_busy" && now() - paneReadyAt < BUSY_WINDOW_MS) {
+      // Pre-write rejections only (see `isRetryablePreWriteStartError`): never retried once a byte was written.
+      if (isRetryablePreWriteStartError(error) && now() - paneReadyAt < BUSY_WINDOW_MS) {
         await sleep(POLL_MS);
         if (signal.aborted) throw abortedError();
         continue;

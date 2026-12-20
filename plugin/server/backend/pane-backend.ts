@@ -258,8 +258,9 @@ export interface BackendCapabilities {
    */
   readonly nativeInterrupt?: boolean;
   /**
-   * Backend supports resetting dirty terminal emulator modes (`pane.reset_terminal`, e.g. Rex
-   * `com.superlogical.terminal.reset`) after a SIGTERM stop returns a pane to an idle shell.
+   * Backend needs `pane.reset_terminal` after a SIGTERM stop returns a pane to an idle shell (Rex: the verified shell
+   * prints the leave-alternate-screen / pop-Kitty / paste / modifyOtherKeys-off sequences so `agent.start`'s
+   * alternate-screen guard passes). It must keep the scrollback: never use a backend's own terminal reset.
    */
   readonly resetTerminal?: boolean;
   /**

@@ -3185,6 +3185,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
       resetTerminalCap: boolean;
       resetTerminalError?: Error;
       startError?: Error;
+      /** Pre-write rejections served first (nothing was typed), then the call succeeds. */
+      resetPreErrors?: BackendError[];
+      startPreErrors?: BackendError[];
     }) => {
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       let phase: "old" | "shell" | "restarted" = "old";
@@ -3269,10 +3272,14 @@ describe("preserving model and thinking across /clear (#438)", () => {
         }
         if (method === "pane.send_keys") return { type: "ok" };
         if (method === "pane.reset_terminal") {
+          const pre = opts.resetPreErrors?.shift();
+          if (pre) throw pre;
           if (opts.resetTerminalError) throw opts.resetTerminalError;
           return { type: "ok" };
         }
         if (method === "agent.start") {
+          const pre = opts.startPreErrors?.shift();
+          if (pre) throw pre;
           phase = "restarted";
           if (opts.startError) throw opts.startError;
           return {
@@ -3356,6 +3363,31 @@ describe("preserving model and thinking across /clear (#438)", () => {
     expect(String(failedReset.result)).toContain("Codex stopped, but resetting the terminal failed:");
     expect(String(failedReset.result)).toContain("Run `codex --no-daemon` in the pane");
     expect(failedReset.calls.some((c) => c.method === "agent.start")).toBe(false);
+
+    // 3b. A brief foreground change (prompt hook running an external command) is rejected before any write:
+    //     retried within the window, re-verified live by the backend each time, and never once a byte was written.
+    const transient = () => new BackendError("process_changed", "The foreground process in the terminal changed");
+    const retriedReset = await runScenario({
+      resetTerminalCap: true,
+      resetPreErrors: [transient(), transient()],
+      startPreErrors: [transient(), new BackendError("agent_pane_busy", "busy"), transient()],
+    });
+    expect(retriedReset.result).toMatchObject({ terminalId: "rex:block:b-1" });
+    expect(retriedReset.calls.filter((c) => c.method === "pane.reset_terminal")).toHaveLength(3);
+    expect(retriedReset.calls.filter((c) => c.method === "agent.start")).toHaveLength(4);
+    for (const call of retriedReset.calls.filter((c) => c.method === "agent.start")) {
+      expect(call.params).toMatchObject({ expected_pid: 4000 });
+    }
+    // A foreground that never goes back to the shell gives up when the window ends (no unbounded retry, no write).
+    const stuck = await runScenario({
+      resetTerminalCap: false,
+      startPreErrors: Array.from({ length: 200 }, transient),
+    });
+    expect(stuck.result).toBeInstanceOf(LaunchError);
+    expect(String(stuck.result)).toContain("process_changed");
+    const stuckStarts = stuck.calls.filter((c) => c.method === "agent.start").length;
+    expect(stuckStarts).toBeGreaterThan(3);
+    expect(stuckStarts).toBeLessThan(40);
 
     // 4. Uncertain post-write BackendErrors on agent.start -> observes and succeeds WITHOUT retrying agent.start.
     for (const code of ["hc_timeout", "hc_closed", "hc_unavailable", "rex_timeout"]) {

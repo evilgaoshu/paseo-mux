@@ -12,6 +12,7 @@ import { BackendError } from "./backend/types.js";
 import { isPlainShellForeground } from "./shell.js";
 import {
   isDefinitePreWriteStartError,
+  isRetryablePreWriteStartError,
   resetTerminalAfterStop,
   verifyPaneWritableBeforeStop,
   verifySurvivingParentShell,
@@ -209,6 +210,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
         capabilities: deps.capabilities,
         paneId: target.paneId,
         expectedPid: shellPid,
+        retry: { now, sleep, windowMs: BUSY_WINDOW_MS, pollMs: POLL_MS },
       });
     } catch (error) {
       throw new RestartError(
@@ -233,7 +235,9 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
       AgentStartedResultSchema.parse(await deps.request("agent.start", params));
       break;
     } catch (error) {
-      if (error instanceof BackendError && error.code === "agent_pane_busy" && now() < deadline) {
+      // Rejected before any byte was written (backends re-verify the live foreground and `expected_pid` first), so
+      // a brief foreground change (a prompt hook running an external command) is retried; never after a write.
+      if (isRetryablePreWriteStartError(error) && now() < deadline) {
         await sleep(POLL_MS);
         continue;
       }

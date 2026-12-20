@@ -47,6 +47,8 @@ function rig(options: {
   identity?: Partial<{ remote: boolean; host: string | null; pid: number | null; instanceId: string | null }>;
   resetTerminal?: boolean;
   resetTerminalError?: Error;
+  /** Pre-write rejections served first by `pane.reset_terminal`, then it succeeds. */
+  resetPreErrors?: Error[];
   readProcessInstanceId?: RestartDeps["readProcessInstanceId"];
   inspectLocalProcess?: RestartDeps["inspectLocalProcess"];
 } = {}) {
@@ -125,6 +127,8 @@ function rig(options: {
         return { type: "ok" };
       }
       if (method === "pane.reset_terminal") {
+        const pre = options.resetPreErrors?.shift();
+        if (pre) throw pre;
         if (options.resetTerminalError) throw options.resetTerminalError;
         return { type: "ok" };
       }
@@ -337,6 +341,30 @@ it("treats non-definite post-write BackendErrors (hc_timeout, hc_closed, hc_unav
     await expect(restartAgent(r.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }), code).resolves.toEqual({ pid: 20 });
     expect(r.calls.filter((c) => c.method === "agent.start"), code).toHaveLength(1);
   }
+});
+
+it("retries a pre-write process_changed / agent_pane_busy from pane.reset_terminal and agent.start for a bounded window (a prompt hook running an external command briefly owns the foreground), re-sending nothing once written (#513)", async () => {
+  const changed = () => new BackendError("process_changed", "The foreground process in the terminal changed");
+  const transient = rig({
+    resetTerminal: true,
+    resetPreErrors: [changed(), changed()],
+    startErrors: [changed(), new BackendError("agent_pane_busy", "busy"), changed()],
+  });
+  await expect(restartAgent(transient.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  expect(transient.calls.filter((c) => c.method === "pane.reset_terminal")).toHaveLength(3);
+  const starts = transient.calls.filter((c) => c.method === "agent.start");
+  expect(starts).toHaveLength(4);
+  for (const call of starts) expect(call.params).toMatchObject({ expected_pid: 5 });
+
+  // A foreground that never returns to the shell still fails once the window ends, with the manual command.
+  const stuck = rig({ startErrors: Array.from({ length: 200 }, changed) });
+  const err = await restartAgent(stuck.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toContain("starting it again failed");
+  expect(String(err)).toContain("Run `pi --session /s/a.jsonl` in the pane.");
+  const stuckStarts = stuck.calls.filter((c) => c.method === "agent.start").length;
+  expect(stuckStarts).toBeGreaterThan(3);
+  expect(stuckStarts).toBeLessThan(40);
 });
 
 it("freezes an active session claiming a restarted pane so an immediate rebind never races the 2s poll (#192)", () => {

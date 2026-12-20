@@ -20,6 +20,7 @@ import {
 } from "../server/backend/protocol.js";
 import { clearRexSessionHook, readRexSessionHook, writeRexSessionHook } from "../server/rex/hooks.js";
 import { createRexClient } from "../server/rex/client.js";
+import { REX_LEAVE_DIRTY_MODES_COMMAND } from "../server/rex/agents.js";
 import {
   isRexId,
   parseRexPaneId,
@@ -3398,7 +3399,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     }
   });
 
-  it("implements pane.reset_terminal with live plain-shell/expected_pid/inputMode guards, tolerates method_not_found, and sends raw \\x05\\x15<cmd>\\r in startAgent (#498, #501)", async () => {
+  it("implements pane.reset_terminal by typing the leave-modes printf into the verified idle shell (never Rex `reset`, which deletes scrollback), with live plain-shell/expected_pid/inputMode guards, and sends raw \\x05\\x15<cmd>\\r in startAgent (#498, #501)", async () => {
     const cliCalls: Array<{ args: string[]; stdin?: string }> = [];
     let procPayload: unknown = {
       child: { pid: 6000, name: "sh" },
@@ -3407,7 +3408,8 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     let procArgv: string[] | null = ["/bin/sh"];
     let inputModePayload: unknown = { echo: true, canonical: true, signals: true };
     let modesPayload: unknown = { screen: "primary", bracketed_paste: false };
-    let resetBehavior: "ok" | "method_not_found" | "not_found" = "ok";
+    let modesQueue: unknown[] = [];
+    let sendBehavior: "ok" | "not_found" = "ok";
 
     const client = createRexClient({
       home: dir,
@@ -3441,44 +3443,45 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
           const method = rest[rest.indexOf("-b") + 2];
           if (method === "process") return { stdout: JSON.stringify(procPayload), stderr: "" };
           if (method === "input_mode") return { stdout: JSON.stringify(inputModePayload), stderr: "" };
-          if (method === "modes") return { stdout: JSON.stringify(modesPayload), stderr: "" };
+          if (method === "modes") return { stdout: JSON.stringify(modesQueue.length > 0 ? modesQueue.shift() : modesPayload), stderr: "" };
           if (method === "program_status") return { stdout: JSON.stringify({ state: "idle" }), stderr: "" };
           if (method === "pwd") return { stdout: JSON.stringify("/repo"), stderr: "" };
           if (method === "title") return { stdout: JSON.stringify({ title: "sh" }), stderr: "" };
-          if (method === "reset") {
-            if (resetBehavior === "method_not_found") {
-              throw Object.assign(new Error("method_not_found: no handler for method reset"), { stderr: "method_not_found" });
-            }
-            if (resetBehavior === "not_found") {
-              throw Object.assign(new Error("block not found"), { code: 3, stderr: "block not found" });
-            }
-            return { stdout: "{}", stderr: "" };
-          }
+        }
+        if (rest[0] === "send" && sendBehavior === "not_found") {
+          throw Object.assign(new Error("block not found"), { code: 3, stderr: "block not found" });
         }
         return { stdout: "{}", stderr: "" };
       },
     });
-    const resetCalls = () => cliCalls.filter((c) => c.args[0] === "block" && c.args[1] === "call" && c.args.includes("reset"));
+    // Rex's own `reset` wipes the scrollback: it must never be called. The reset is one raw `rex send` into the shell.
+    const rexResetCalls = () => cliCalls.filter((c) => c.args[0] === "block" && c.args[1] === "call" && c.args.includes("reset"));
+    const resetCalls = () => cliCalls.filter((c) => c.args[0] === "send");
+    const RESET_STDIN = `\x05\x15${REX_LEAVE_DIRTY_MODES_COMMAND}\r`;
 
     try {
-      // 1. Happy path: plain shell + matching expected_pid + writable inputMode -> calls `block call reset`.
+      // 1. Happy path: plain shell + matching expected_pid + writable inputMode -> ONE raw `rex send` with the printf.
       expect(await client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).toEqual({ type: "ok" });
       expect(resetCalls()).toHaveLength(1);
-      expect(resetCalls()[0]?.args).toEqual(["block", "call", "-s", "session:s-1", "-b", "block:b-1", "reset"]);
+      expect(resetCalls()[0]).toEqual({ args: ["send", "-s", "session:s-1", "-b", "block:b-1"], stdin: RESET_STDIN });
+      expect(RESET_STDIN).toContain("printf '\\033[?1049l");
+      expect(RESET_STDIN).not.toMatch(/clear|reset|\\033c|\\033\[[23]J/);
+      expect(cliCalls.some((c) => c.args.includes("send-key"))).toBe(false);
 
-      // 2. Older Rex server returning method_not_found -> tolerated cleanly as { type: "ok" }.
-      resetBehavior = "method_not_found";
+      // 2. Still on the alternate screen right after the write -> waits (bounded) until the emulator reports primary.
+      modesQueue = [{ screen: "alternate", bracketed_paste: true }, { screen: "alternate", bracketed_paste: true }, { screen: "primary", bracketed_paste: false }];
       expect(await client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).toEqual({ type: "ok" });
       expect(resetCalls()).toHaveLength(2);
+      expect(modesQueue).toEqual([]);
 
-      // 3. Disappeared block during reset -> maps to pane_not_found.
-      resetBehavior = "not_found";
+      // 3. Disappeared block during the write -> maps to pane_not_found.
+      sendBehavior = "not_found";
       await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).rejects.toMatchObject({
         code: "pane_not_found",
       });
-      resetBehavior = "ok";
+      sendBehavior = "ok";
 
-      // 4. Fail-closed guards (zero `block call reset` invocations):
+      // 4. Fail-closed guards (zero writes):
       const beforeGuards = resetCalls().length;
       // 4a. expected_pid mismatch -> process_changed
       await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 9999 })).rejects.toMatchObject({
@@ -3510,6 +3513,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         code: "agent_not_ready",
       });
       expect(resetCalls()).toHaveLength(beforeGuards);
+      expect(rexResetCalls()).toEqual([]);
 
       // 5. startAgent with expected_pid mismatch -> process_changed (zero `rex send`); match -> raw \x05\x15<quoted cmd>\r with zero `send-key`.
       inputModePayload = { echo: true, canonical: true, signals: true };

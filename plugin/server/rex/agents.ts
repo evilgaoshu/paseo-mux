@@ -45,8 +45,18 @@ import {
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
-import { isRexBlockNotFoundError, isRexMethodNotFoundError } from "./block-call.js";
+import { isRexBlockNotFoundError } from "./block-call.js";
 import type { RexInspector } from "./session-resolve.js";
+
+/**
+ * Typed into an idle shell after an agent was stopped with SIGTERM: leave the alternate screen (`?1049l`), stop
+ * focus reporting (`?1004l`) and bracketed paste (`?2004l`), show the cursor, pop every Kitty keyboard level
+ * (`<99u`) and turn xterm `modifyOtherKeys` off (`>4;0m`). Plain `printf` (no `reset`/`clear`) keeps scrollback.
+ */
+export const REX_LEAVE_DIRTY_MODES_COMMAND =
+  "printf '\\033[?1049l\\033[?1004l\\033[?2004l\\033[?25h\\033[<99u\\033[>4;0m'";
+const REX_RESET_SETTLE_TIMEOUT_MS = 3_000;
+const REX_RESET_SETTLE_POLL_MS = 100;
 
 function rootPane(sessionId: string, windowId: string, blockId: string, cwd: string | undefined) {
   const paneId = toRexPaneId(blockId);
@@ -348,22 +358,38 @@ export class RexAgents {
     if (blockReason) {
       throw new BackendError("agent_not_ready", blockReason);
     }
+    // Rex's own `reset` also deletes the scrollback, so never call it. Instead the verified idle shell prints
+    // the standard "leave alternate screen / pop Kitty keyboard / disable bracketed paste, focus reporting and
+    // modifyOtherKeys" sequences itself: history survives, and it works in sh, zsh and fish (`printf` is a builtin
+    // in all of them and `\033` is an octal escape in the single-quoted format). `rex send` writes raw bytes
+    // (`\x05\x15` clears a stale line, `\r` submits), so the dirty keyboard/paste modes cannot re-encode them.
     try {
-      await this.transport.run(["block", "call", "-s", block.sessionId, "-b", block.id, "reset"], {
+      await this.transport.run(["send", "-s", block.sessionId, "-b", block.id], {
+        stdin: `\x05\x15${REX_LEAVE_DIRTY_MODES_COMMAND}\r`,
         signal: options.signal,
       });
     } catch (error) {
       if (isAbortedOrRetiredError(error)) throw error;
-      if (isRexMethodNotFoundError(error)) {
-        return { type: "ok" };
-      }
       if (isRexBlockNotFoundError(error)) {
         throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
       }
       throw error;
     }
     this.snapshots.invalidate();
-    return { type: "ok" };
+    // The command is now in the shell's input and the outcome is no longer a pre-write fact: wait (bounded) until
+    // the emulator reports the primary screen again so `agent.start`'s alternate-screen guard sees the clean state.
+    const deadline = Date.now() + REX_RESET_SETTLE_TIMEOUT_MS;
+    for (;;) {
+      const modes = await this.inspector.inspectTerminalModes(block, options);
+      if (!modes || modes.screen !== "alternate") return { type: "ok" };
+      if (Date.now() >= deadline) {
+        throw new BackendError(
+          "rex_error",
+          `Rex block ${nsPaneId} is still in alternate screen mode after the shell was asked to leave it`,
+        );
+      }
+      await sleep(REX_RESET_SETTLE_POLL_MS, options.signal);
+    }
   }
 
   async sendText(

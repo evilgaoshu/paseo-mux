@@ -76,10 +76,23 @@ export async function verifyPaneWritableBeforeStop(params: {
 }
 
 /**
+ * Pre-write rejections of `agent.start` / `pane.reset_terminal` that are worth retrying for a short window:
+ * `agent_pane_busy` (the backend still reports the old agent or a non-shell foreground) and `process_changed`
+ * (the live foreground is not the expected idle shell RIGHT NOW, e.g. while a prompt hook such as `git status`
+ * in PS1 runs as an external command). Every backend throws both before writing a single byte and re-reads the
+ * live foreground on each call, so the retry re-verifies the shell each time; once the window ends the original
+ * error stands. Never use this for an error that can follow a write.
+ */
+export function isRetryablePreWriteStartError(error: unknown): error is BackendError {
+  return error instanceof BackendError && (error.code === "agent_pane_busy" || error.code === "process_changed");
+}
+
+/**
  * Reset dirty terminal emulator modes after a `SIGTERM` stop returns a pane to an idle shell,
  * only on backends whose `capabilities(paneId).resetTerminal` is true. Tolerates `unknown_method`
  * as defense in depth; all safety, identity, precondition, or transport errors throw so callers
- * fail closed before `agent.start`.
+ * fail closed before `agent.start`. A pre-write `process_changed` / `agent_pane_busy` is retried within
+ * `retry.windowMs` (the foreground is re-verified live by the backend on every attempt).
  */
 export async function resetTerminalAfterStop(params: {
   request: BackendRequestFn;
@@ -87,20 +100,29 @@ export async function resetTerminalAfterStop(params: {
   paneId: string;
   expectedPid?: number;
   signal?: AbortSignal;
+  retry?: { now: () => number; sleep: (ms: number) => Promise<void>; windowMs: number; pollMs: number };
 }): Promise<void> {
   if (!params.capabilities?.(params.paneId)?.resetTerminal) return;
-  try {
-    await params.request(
-      "pane.reset_terminal",
-      {
-        pane_id: params.paneId,
-        ...(params.expectedPid !== undefined ? { expected_pid: params.expectedPid } : {}),
-      },
-      params.signal ? { signal: params.signal } : undefined,
-    );
-  } catch (error) {
-    if (error instanceof BackendError && error.code === "unknown_method") return;
-    throw error;
+  const deadline = params.retry ? params.retry.now() + params.retry.windowMs : 0;
+  for (;;) {
+    try {
+      await params.request(
+        "pane.reset_terminal",
+        {
+          pane_id: params.paneId,
+          ...(params.expectedPid !== undefined ? { expected_pid: params.expectedPid } : {}),
+        },
+        params.signal ? { signal: params.signal } : undefined,
+      );
+      return;
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "unknown_method") return;
+      if (params.retry && isRetryablePreWriteStartError(error) && params.retry.now() < deadline && !params.signal?.aborted) {
+        await params.retry.sleep(params.retry.pollMs);
+        continue;
+      }
+      throw error;
+    }
   }
 }
 
