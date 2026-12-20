@@ -18,12 +18,14 @@ import {
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
 import { launchAgent } from "../server/launch.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { isPlainShellForeground, isShellProcess } from "../server/shell.js";
 import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
+import { readTtyInputMode } from "../server/tmux/launch-settle.js";
 import {
   launchTmuxReplayPane,
   loadRecordedTuiSequence,
@@ -1022,6 +1024,55 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
     }
   }, 20_000);
+
+  it("reads the terminal input mode and reports an agent that exits without reading input as exited, not ready", async () => {
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-early-exit"), home: smokeRoot, env: {} },
+      snapshotCacheTtlMs: 0,
+    });
+    const binDir = await mkdtemp(join(smokeRoot, "bin-"));
+    const cwd = await realpath(await mkdtemp(join(smokeRoot, "early-exit-")));
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+    const holder = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: workDir, label: "holder" }));
+    const tmux = (...args: string[]) => execFileAsync("tmux", args, { env: tmuxEnv, timeout: 5000 });
+    const ttyOf = async (paneId: string) =>
+      (await tmux("display-message", "-p", "-t", parseTmuxPaneId(paneId)!, "#{pane_tty}")).stdout.trim();
+    const modeBecomes = async (tty: string, mode: string) => {
+      for (const end = Date.now() + 5000; Date.now() < end; ) {
+        if ((await readTtyInputMode(tty)) === mode) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return false;
+    };
+    try {
+      const tty = await ttyOf(holder.root_pane.pane_id);
+      await client.sendText(holder.root_pane.pane_id, "sleep 2; stty raw; sleep 30", {}, false);
+      await client.paneSendKeys(holder.root_pane.pane_id, ["Enter"]);
+      expect(await modeBecomes(tty, "line")).toBe(true);
+      expect(await modeBecomes(tty, "raw")).toBe(true);
+      expect(await readTtyInputMode("/dev/pmx-no-such-tty")).toBe("unknown");
+
+      const codex = join(binDir, "codex");
+      await writeFile(codex, "#!/bin/bash\nexec -a codex sleep 2\n", "utf8");
+      await chmod(codex, 0o755);
+      // A login shell may reset PATH from /etc/profile, so start panes with a shell that reads no startup files.
+      await tmux("set-option", "-g", "default-command", `PATH="${binDir}:$PATH" exec bash --norc --noprofile`);
+      await expect(
+        launchAgent(
+          { request: client.request.bind(client) },
+          codexAdapter,
+          { cwd, env: {}, mcpServers: {}, settings: {}, persist: true },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: "exited" });
+    } finally {
+      await tmux("set-option", "-gu", "default-command").catch(() => undefined);
+      for (const ws of WorkspaceListResultSchema.parse(await client.listWorkspaces()).workspaces) {
+        await client.request("workspace.close", { workspace_id: ws.workspace_id }).catch(() => undefined);
+      }
+    }
+  }, 30_000);
 
   it("refuses startAgent in a real tmux pane running sh -c 'sleep 30; true' with zero command injected (#271 P0-3)", async () => {
     const client = createTmuxClient({

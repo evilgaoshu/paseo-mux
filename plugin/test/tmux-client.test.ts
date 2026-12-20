@@ -210,6 +210,11 @@ describe("TmuxClient (mocked tmux runner)", () => {
     ]);
     expect(sent.find((args) => args[0] === "set-buffer")?.at(-1)).toBe("col1\tcol2");
 
+    // `bracketed` -> one paste even for plain single-line text
+    sent.length = 0;
+    await client.request("agent.prompt", { target: "tmux:%5", text: "Fix tests", bracketed: true });
+    expect(sent.map((args) => args[0])).toEqual(["set-buffer", "paste-buffer", "send-keys"]);
+
     // 1d. Prompt containing non-whitespace C0/DEL control chars -> rejected before writing anything
     sent.length = 0;
     for (const badText of ["abort\x03now", "esc\x1b[31m", "nul\x00byte", "del\x7f"]) {
@@ -809,6 +814,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
         virtualNow += ms;
       },
       realpath: async (p) => realpaths[p] ?? p,
+      readTtyInputMode: async () => "raw",
       execTmux: async (args) => {
         if (args[0] === "-V") return { stdout: "tmux 3.5a\n", stderr: "" };
         if (args[0] === "list-sessions") {
@@ -881,7 +887,9 @@ describe("TmuxClient (mocked tmux runner)", () => {
         checkDirectory: async () => undefined,
         realpath: async (p) => realpaths[p] ?? p,
         makeName: () => "paseo-tmux02",
-        sleep: async () => undefined,
+        sleep: async (ms) => {
+          virtualNow += ms;
+        },
       },
       codexAdapter,
       { cwd: "/tmp/pmx-server/w", env: {}, mcpServers: {}, settings: {}, persist: true },
@@ -1561,6 +1569,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
       inspectProcess,
       hookStore: { stateDir: join(dir, "empty-hooks"), home: dir, env: {} },
       getProbes: getDefaultAgentProbes,
+      readTtyInputMode: async () => "unknown",
       ttlMs: 0,
       now: Date.now,
     });

@@ -13,6 +13,7 @@ import { detectScreenBlockedPrompt, looksLikeSelectionMenu } from "../backend/sc
 import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
+import { isLaunchSettled, nextLaunchSettle, type LaunchObservation, type LaunchSettle } from "./launch-settle.js";
 
 const statusLog = createLogger("status");
 
@@ -219,6 +220,9 @@ export interface TrackedPaneState {
   name: string | null;
   launchPending: boolean;
   launchKind: TmuxDetectedAgentKind | null;
+  /** The launched agent's process was observed at least once during this launch. */
+  launchSeen: boolean;
+  launchSettle: LaunchSettle | null;
 }
 
 /**
@@ -252,6 +256,8 @@ export class TmuxStateTracker {
       name,
       launchPending: false,
       launchKind: null,
+      launchSeen: false,
+      launchSettle: null,
     });
   }
 
@@ -268,6 +274,8 @@ export class TmuxStateTracker {
       name,
       launchPending: true,
       launchKind: kind,
+      launchSeen: false,
+      launchSettle: null,
     };
     this.states.set(paneId, next);
     return next;
@@ -293,6 +301,8 @@ export class TmuxStateTracker {
       hookStatusResult?: HookStatusReadResult;
       hookStaleSettle?: HookStaleStatusSettleTracker;
       nowMs?: number;
+      /** Read only while the pane is launching; without it a pending launch stays pending. */
+      launch?: LaunchObservation;
     },
   ): {
     state: TrackedPaneState;
@@ -396,8 +406,21 @@ export class TmuxStateTracker {
       revision++;
     }
 
-    const launchPending =
-      prev?.launchPending === true && (agent === null || (prev.launchKind !== null && agent !== prev.launchKind));
+    // A launch is over once the launched agent takes terminal input (or shows a dialog), or has come and gone. Seeing its
+    // process is not enough: until it reads the terminal, typed text stays queued there and reaches the shell if it exits.
+    let launchPending = prev?.launchPending === true;
+    let launchSeen = prev?.launchSeen === true;
+    let launchSettle: LaunchSettle | null = null;
+    if (launchPending && prev) {
+      if (agent !== null && (prev.launchKind === null || agent === prev.launchKind)) {
+        launchSeen = true;
+        const nowMs = options?.nowMs ?? Date.now();
+        launchSettle = options?.launch ? nextLaunchSettle(prev.launchSettle, options.launch, nowMs) : prev.launchSettle;
+        launchPending = status !== "blocked" && !isLaunchSettled(launchSettle, nowMs);
+      } else if (agent === null && launchSeen && options?.launch?.atShell === true) {
+        launchPending = false;
+      }
+    }
     const name = agent === null && !launchPending ? null : (prev?.name ?? null);
 
     const state: TrackedPaneState = {
@@ -411,6 +434,8 @@ export class TmuxStateTracker {
       name,
       launchPending,
       launchKind: launchPending ? prev?.launchKind ?? null : null,
+      launchSeen: launchPending && launchSeen,
+      launchSettle: launchPending ? launchSettle : null,
     };
     this.states.set(paneId, state);
 

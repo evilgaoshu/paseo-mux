@@ -110,8 +110,9 @@ export interface BackendParams {
   /**
    * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group is this PID.
    * Enforced before writing by herdr-core, Rex, and tmux; backends without it must reject (`invalid_params`) rather than ignore it.
+   * `bracketed`: deliver the text as one bracketed paste on backends that would otherwise type it (tmux).
    */
-  "agent.prompt": { target: string; text: string; allowWorking?: boolean; expected_pid?: number };
+  "agent.prompt": { target: string; text: string; allowWorking?: boolean; expected_pid?: number; bracketed?: boolean };
 }
 
 export type BackendMethod = keyof BackendParams;
@@ -486,6 +487,7 @@ export function dispatchBackendRequest<M extends BackendMethod>(
             target: String(raw.target ?? ""),
             text: String(raw.text ?? ""),
             ...(raw.allowWorking === true ? { allowWorking: true } : {}),
+            ...(raw.bracketed === true ? { bracketed: true } : {}),
             ...(typeof raw.expected_pid === "number" && Number.isFinite(raw.expected_pid)
               ? { expectedPid: raw.expected_pid }
               : {}),
