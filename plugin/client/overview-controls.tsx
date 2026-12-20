@@ -16,6 +16,10 @@ import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./u
 import { Chip, IconButton, SearchIcon, SortDirectionIcon, SortIcon, StatusIcon } from "./ui/primitives.js";
 import { toneColor, type Styles, type WebPressableState } from "./ui/styles.js";
 
+/** The compact (phone) search box sits beside the Filter and Sort buttons and fits ~25 characters, so its hint is shorter. */
+export const SEARCH_PLACEHOLDER = "Search agents, terminals, hosts, folders";
+export const SEARCH_PLACEHOLDER_COMPACT = "Search agents, folders";
+
 export interface OverviewControlsProps {
   search: string;
   searchFocused: boolean;
@@ -81,7 +85,7 @@ export function renderOverviewControls({
           </View>
           <TextInput
             accessibilityLabel="Search panes"
-            placeholder="Search agents, terminals, hosts, folders"
+            placeholder={compact ? SEARCH_PLACEHOLDER_COMPACT : SEARCH_PLACEHOLDER}
             placeholderTextColor={theme.colors.foregroundMuted}
             value={search}
             onChangeText={setSearch}

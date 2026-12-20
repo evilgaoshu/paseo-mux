@@ -93,7 +93,7 @@ export interface SessionDeps {
   interruptConfirmMs?: number;
   /** Tests: override poll cadence while watching a non-nativeInterrupt Stop (default 500ms). */
   interruptPollMs?: number;
-  /** Tests: clock for the passive quota read throttle (default `Date.now`). */
+  /** Tests: clock for the passive quota read throttle and the pending-confirmation bound (default `Date.now`). */
   now?: () => number;
   /** Optional daemon host paths/env forwarded to local adapter helpers (defaults to `os.homedir()` / `process.env`). */
   host?: HarnessHostContext;

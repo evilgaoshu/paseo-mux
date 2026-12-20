@@ -23,7 +23,11 @@ export interface ConfigureTarget {
 export type ConfigureResult =
   | { type: "configured"; config: HarnessConfig }
   | { type: "rejected"; code: string; message: string; overlayReason?: PromptRejectionReason }
-  | { type: "uncertain"; message: string; overlayReason?: PromptRejectionReason };
+  /**
+   * Bytes were written, so this is never `rejected`. `refused: true` means the agent itself reported, after the write,
+   * that it did not apply the change; the caller then must not say the change "may have been applied".
+   */
+  | { type: "uncertain"; message: string; overlayReason?: PromptRejectionReason; refused?: true };
 
 export interface ConfigureContext {
   readonly paneId: string;

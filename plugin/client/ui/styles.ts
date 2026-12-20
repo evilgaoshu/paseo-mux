@@ -17,6 +17,8 @@ export const SPACE = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 } as const;
 const RADIUS = { sm: 6, md: 8, lg: 12, pill: 9999 } as const;
 /** Smallest comfortable touch target. */
 export const HIT = 44;
+/** How many whole `+ New` workspace rows show before the list scrolls. */
+export const NEW_SHEET_VISIBLE_ROWS = 4;
 /** Wide layouts center a readable column aligned with Paseo's `contentMaxWidth`. */
 export const MAX_WIDTH = 820;
 
@@ -63,7 +65,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       borderRadius: RADIUS.pill,
       borderWidth: 1,
       paddingHorizontal: SPACE.md,
-      minHeight: compact ? 32 : 30,
+      minHeight: compact ? HIT : 30,
       maxWidth: "100%" as const,
       flexShrink: 1,
       justifyContent: "center" as const,
@@ -92,6 +94,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       gap: 5,
     };
     const iconSize = compact ? HIT : 32;
+    const newSheetRowHeight = compact ? 60 : 58;
     return {
       screen: { flex: 1, backgroundColor: c.surface0 },
       // The overview list. A virtualized list spaces its cells with a separator, not `gap`: gap would also pad the spacers standing in for
@@ -505,7 +508,9 @@ export function useStyles(theme: Theme, compact: boolean) {
       },
       sortOptionSelected: { backgroundColor: p.accentTint },
       sortOptionCheck: { flexShrink: 0 },
-      newSheetListCard: { maxHeight: compact ? 190 : 220 },
+      // Rows of one nominal height (never clipping their text) and a viewport of whole rows: a row cut in half at the scroll edge reads as a rendering fault.
+      newSheetRow: { minHeight: newSheetRowHeight },
+      newSheetListCard: { maxHeight: newSheetRowHeight * NEW_SHEET_VISIBLE_ROWS },
       codeInline: { fontFamily: monoFontFamily(), backgroundColor: p.surface3, color: c.foreground, fontSize: 11 },
       label: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const, letterSpacing: 0.4 },
       // In compact column mode, `flexWrap: "wrap"` triggers Yoga's multi-line column path where `alignContent`
