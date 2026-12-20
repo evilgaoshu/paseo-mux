@@ -47,6 +47,7 @@ import type { HookStatusComparison } from "../../shared/rpc.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
 import type { ActiveHookPermissionLookup } from "../backend/hook-status.js";
 import { TmuxStateTracker } from "./detect.js";
+import { readTtyInputMode, type TtyInputModeReader } from "./launch-settle.js";
 import type { TmuxHookShadowTracker } from "./hook-shadow.js";
 import { listTmuxHookIntegrations, type TmuxHookStoreOptions } from "./hooks.js";
 import {
@@ -116,6 +117,8 @@ export interface TmuxClientOptions {
   getActiveHookPermission?: ActiveHookPermissionLookup;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
   processDeps?: Partial<ProcessInspectDeps>;
+  /** Injectable terminal input mode reader (default `stty`), used while an agent is launching. */
+  readTtyInputMode?: TtyInputModeReader;
   /** Options for locating the tmux session hook state dir and agent config dirs. */
   hookStore?: TmuxHookStoreOptions;
   /** Delay between typing literal prompt text and pressing Enter (default 120ms). */
@@ -182,6 +185,7 @@ export class TmuxClient implements PaneBackend {
       inspectProcess,
       hookStore: this.hookStore,
       getProbes,
+      readTtyInputMode: options.readTtyInputMode ?? readTtyInputMode,
       scope: this.scope,
       ttlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS),
       now: options.now ?? Date.now,

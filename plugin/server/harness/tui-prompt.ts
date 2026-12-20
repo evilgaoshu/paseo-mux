@@ -36,6 +36,11 @@ export interface TuiPromptOptions {
   readonly nativeKind: string;
   /** Settle delay between pasting text and re-reading the visible screen before Enter on split-verify backends (default 120ms). */
   readonly defaultSettleMs?: number;
+  /**
+   * Send text other than `/commands` as one bracketed paste. For TUIs that take fast typing for a paste and then swallow
+   * the Enter that follows; `/commands` stay typed so the completion menu opens as usual.
+   */
+  readonly pasteText?: boolean;
   /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
   readonly detectPanelMarker?: (screenText: string) => boolean;
 }
@@ -255,6 +260,7 @@ export function createTuiPromptSupport(
   options: TuiPromptOptions,
 ): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
+  const pastesText = (text: string): boolean => options.pasteText === true && !isSlashInput(text);
 
   return {
     ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
@@ -589,7 +595,7 @@ export function createTuiPromptSupport(
             {
               pane_id: target.paneId,
               text,
-              bracketed: /[\r\n\t]/.test(text),
+              bracketed: pastesText(text) || /[\r\n\t]/.test(text),
               ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
             },
             { signal: ctx.signal },
@@ -751,6 +757,7 @@ export function createTuiPromptSupport(
                 target: target.paneId,
                 text,
                 ...(isSteer ? { allowWorking: true } : {}),
+                ...(pastesText(text) ? { bracketed: true } : {}),
                 ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
               },
               { signal: ctx.signal },

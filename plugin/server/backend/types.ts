@@ -121,4 +121,6 @@ export interface AgentPromptParams {
   wait?: AgentPromptWaitOptions;
   /** Expected foreground process group PID of the target pane, re-verified live before writing (tmux and Rex). */
   expectedPid?: number;
+  /** Deliver the text as one bracketed paste. Backends that always paste prompts (herdr-core, Rex) ignore it. */
+  bracketed?: boolean;
 }

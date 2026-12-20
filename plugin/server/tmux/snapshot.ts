@@ -28,7 +28,7 @@ import { isShellPs1Title } from "../../shared/labels.js";
 import { remoteHostOf } from "../../shared/remote.js";
 import type { HookStatusResolution } from "../../shared/observability.js";
 import type { HookStatusComparison } from "../../shared/rpc.js";
-import { isShellProcess } from "../shell.js";
+import { isPlainShellForeground, isShellProcess } from "../shell.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { TmuxHookShadowTracker } from "./hook-shadow.js";
 import {
@@ -38,6 +38,7 @@ import {
   tmuxEventsStateDir,
   type TmuxHookStoreOptions,
 } from "./hooks.js";
+import type { TtyInputMode, TtyInputModeReader } from "./launch-settle.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import type { PollObserverSnapshot } from "../backend/poll-observer.js";
 import type { TmuxPaneSeed } from "./process.js";
@@ -59,6 +60,8 @@ interface InspectedPane {
 
 interface EnrichedPane extends InspectedPane {
   screenText: string | null;
+  /** Set only while the pane is launching an agent. */
+  launchInputMode?: TtyInputMode;
   agentSession: AgentInfo["agent_session"];
 }
 
@@ -96,6 +99,7 @@ export interface TmuxSnapshotStoreDeps {
   inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
   hookStore: TmuxHookStoreOptions;
   getProbes: () => AgentProbeTable;
+  readTtyInputMode: TtyInputModeReader;
   scope?: DisposeScope;
   /** TTL in ms for cached snapshots (`0` disables caching). */
   ttlMs: number;
@@ -122,6 +126,7 @@ export class TmuxSnapshotStore {
   private readonly inspectProcess: (seed: TmuxPaneSeed) => Promise<PaneProcessInfo>;
   private readonly hookStore: TmuxHookStoreOptions;
   private readonly getProbes: () => AgentProbeTable;
+  private readonly readTtyInputMode: TtyInputModeReader;
   private readonly scope?: DisposeScope;
   readonly ttlMs: number;
   private readonly now: () => number;
@@ -141,6 +146,7 @@ export class TmuxSnapshotStore {
     this.inspectProcess = deps.inspectProcess;
     this.hookStore = deps.hookStore;
     this.getProbes = deps.getProbes;
+    this.readTtyInputMode = deps.readTtyInputMode;
     this.scope = deps.scope;
     this.ttlMs = deps.ttlMs;
     this.now = deps.now;
@@ -391,7 +397,7 @@ export class TmuxSnapshotStore {
       (proc.foreground_process_group_id != null
         ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
         : undefined) ?? proc.foreground_processes[0];
-    const [screenText, agentSession] = await Promise.all([
+    const [screenText, agentSession, launchInputMode] = await Promise.all([
       this.execTmux(["capture-pane", "-p", "-t", raw.id], { signal: options.signal })
         .then(({ stdout }) => stdout)
         .catch((err) => {
@@ -416,13 +422,16 @@ export class TmuxSnapshotStore {
         pidContext: { home: this.hookStore.home, env: this.hookStore.env },
         probes,
       }),
+      this.tracker.get(entry.nsPaneId)?.launchPending
+        ? this.readTtyInputMode(raw.tty, options.signal)
+        : undefined,
     ]);
-    return { ...entry, screenText, agentSession };
+    return { ...entry, screenText, agentSession, ...(launchInputMode ? { launchInputMode } : {}) };
   }
 
   /** Feeds the pane's screen to the state tracker and builds its `PaneInfo` (and `AgentInfo` when it hosts an agent). */
   private buildPane(
-    { raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession }: EnrichedPane,
+    { raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession, launchInputMode }: EnrichedPane,
     hookResult?: HookStatusReadResult,
   ): {
     pane: PaneInfo;
@@ -436,6 +445,11 @@ export class TmuxSnapshotStore {
       ...(hookResult ? { hookStatusResult: hookResult } : {}),
       hookStaleSettle: this.hookStaleSettle,
       nowMs: this.now(),
+      launch: {
+        inputMode: launchInputMode ?? "unknown",
+        foregroundPid: proc.foreground_unknown ? null : (proc.foreground_process_group_id ?? null),
+        atShell: !proc.foreground_unknown && isPlainShellForeground(proc),
+      },
     });
     const fgCwd = proc.foreground_processes[0]?.cwd ?? raw.cwd ?? null;
     const rawTitle = raw.title || null;

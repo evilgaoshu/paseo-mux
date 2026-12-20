@@ -823,6 +823,43 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     ]);
   });
 
+  it.each([
+    { delivery: "auto", text: "Fix the flaky test", bracketed: true },
+    { delivery: "auto", text: "/status", bracketed: false },
+    { delivery: "steer", text: "Also check edge cases", bracketed: true },
+    { delivery: "steer", text: "/status", bracketed: undefined },
+  ] as const)("Codex gets text as a real paste but /commands typed ($delivery: $text)", async ({ delivery, text, bracketed }) => {
+    // Codex takes fast typing for a paste and swallows an Enter that follows within ~120 ms.
+    let wrote = false;
+    const writes: Array<Record<string, unknown> | undefined> = [];
+    const result = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex", ref: null }), text, {
+      delivery,
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        const status = delivery === "steer" ? "working" : "idle";
+        const occupant = occupantReply(method, { agent: { agent: "codex", agent_status: status } });
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          const screen = wrote ? CODEX_EMPTY_SCREEN.replace("› ", `› ${text}`) : CODEX_EMPTY_SCREEN;
+          return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+        }
+        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        writes.push(params);
+        wrote = true;
+        if (method === "agent.prompt") {
+          return { type: "agent_prompted", agent: makeAgent({ pane_id: "tmux:%1", terminal_id: "tmux:%1", agent: "codex", agent_status: "working", agent_session: null }) };
+        }
+        return { type: "ok" };
+      }),
+    });
+    expect(result).toEqual({ type: "accepted" });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ text });
+    expect(writes[0]?.bracketed).toBe(bracketed);
+  });
+
   it("uses bracketed paste for multi-line prompts on tmux", async () => {
     const promptText = "Line one\nLine two";
     const postScreen = claudeScreenWith("❯ Line one\n  Line two");

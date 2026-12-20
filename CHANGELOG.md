@@ -9,6 +9,11 @@ All notable changes to `paseo-mux` are documented in this file.
 - Cut the Experimental Rex backend down to its local core (`server/rex` 7,669 -> 3,819 lines). Rex is now polled through the shared poll observer like tmux instead of a `rex events` child; it lists local blocks only (no `rex -S <host>`; a chat bound to a remote Rex pane from an older version reports the pane as gone); session refs come from hook files, PID refs and argv instead of OSC 7577 resume records (`liveSessionRef: false`, so daemon-mode Codex on Rex needs `--no-daemon` like tmux); and a screen read makes one bounded `format` call plus at most one tail `blob_read` (#463, #464, #465, #466).
 - Changed the Rex support policy: Rex is no longer feature-frozen and is a supported backend for the core scenarios alongside `tmux` and `herdr-core`. It keeps the **Experimental** label for now, and the Generic adapter stays feature-frozen.
 
+### Fixes
+
+- tmux: `+ New` no longer reports an agent as ready before it takes terminal input. A CLI that exited early (for example on a configuration error) could leave the first prompt to be run by the shell; the launch now fails with the CLI's own output instead.
+- Codex on tmux and Rex: prompts are sent as a real paste. Codex took fast typing for a paste and swallowed the Enter that followed, leaving the prompt unsent in the composer.
+
 ## 0.5.0 (2026-12-14)
 
 ### Features

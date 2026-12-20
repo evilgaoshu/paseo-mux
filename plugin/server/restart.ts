@@ -242,14 +242,14 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     const sessionMatches = restarted?.agent_session != null
       ? restarted.agent_session.kind === ref.kind && restarted.agent_session.value === ref.value
       : adapter.sessionRefTiming === "lazy";
-    if (restarted?.terminal_id === target.terminalId && restarted.agent === kind &&
+    // While `launch_pending`, the backend refuses prompts: reporting success then would lose the next message.
+    if (restarted?.terminal_id === target.terminalId && restarted.agent === kind && !restarted.launch_pending &&
         sessionMatches &&
         (restarted.agent_status === "idle" || restarted.agent_status === "done")) {
       const after = await foreground();
       const nextPid = after.foreground_process_group_id;
       if (after.pane_id === target.paneId && nextPid && nextPid !== pid && adapter.isOccupant(after)) {
-        // Resumed agents can remain launch_pending in the backend even with a working
-        // TUI. The process-local companion proves that input is actually enabled.
+        // `interactive_ready` can lag behind a working TUI; the process-local companion proves that input is enabled.
         const identity = await adapter.inspectInput({ pid: nextPid, ref: { kind: ref.kind, value: ref.value } }).catch(() => null);
         if (identity?.pid === nextPid) return { pid: nextPid };
       }

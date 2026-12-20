@@ -331,7 +331,9 @@ describe.skipIf(!runnable)("paseo daemon + real herdr-core & tmux dual-backend e
         'process.stdout.write("\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
         'process.stdout.write("\\x1b]0;claude-e2e-stub\\x07");',
         'process.stdout.write("\\n❯ \\n? for shortcuts\\n");',
-        "process.stdin.resume();",
+        // Like the real CLI, read keys in raw mode: a launch on tmux is not ready before that.
+        "process.stdin.setRawMode?.(true);",
+        'process.stdin.on("data", (keys) => keys.includes(3) && exitClean());',
         "setInterval(() => {}, 60_000);",
         "",
       ].join("\n"),

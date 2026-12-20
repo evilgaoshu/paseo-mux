@@ -131,6 +131,7 @@ const codexPromptSupport = createTuiPromptSupport({
   label: "Codex",
   nativeKind: "codex",
   detectPanelMarker: hasCodexPanelMarker,
+  pasteText: true,
 });
 
 export const codexAdapter: CodexAdapter = {
