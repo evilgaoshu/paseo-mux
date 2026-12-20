@@ -24,6 +24,19 @@ const HIGHLIGHTED_SLASH_ROW_RE =
   /^\s*[❯›>▶]\s+(\/[A-Za-z][A-Za-z0-9:_-]*)(?:\s+\(([^)\n]+)\))?(?:\s{2,}\S.*|\s*)$/;
 
 /**
+ * Bare column-0 prompt echo of an already-submitted slash command in transcript history
+ * (e.g. `❯ /model`, `› /status`, `> /model`): no leading indentation, no parenthetical aliases,
+ * and no multi-space description column.
+ */
+const BARE_PROMPT_SLASH_HISTORY_RE = /^[❯›>]\s+\/[A-Za-z][A-Za-z0-9:_-]*\s*$/;
+
+/**
+ * Transcript command/assistant output line immediately following an executed slash command
+ * (`  ⎿  ...`, `• ...`, `● ...`, `⏺ ...`). Never appears inside a completion popup below a candidate row.
+ */
+const TRANSCRIPT_OUTPUT_FOLLOW_RE = /^(?:\s*⎿(?:\s|$)|\s*[•●⏺]\s+)/;
+
+/**
  * A parenthetical after a highlighted slash command is read as aliases only when it is wholly a
  * comma-separated list of command names (`(cost)`, `(reset, new)`, `(/q)`); anything else such as
  * `(current: opus)` or `(runs the tests)` is a label, not an alias, and grants nothing.
@@ -310,12 +323,26 @@ export function detectCompletionOverlayAbove(
   let otherBodyRows = 0;
   let hasHint = false;
 
-  for (const line of rawAbove) {
+  const overlayLines: string[] = [];
+
+  for (let i = 0; i < rawAbove.length; i++) {
+    const line = rawAbove[i]!;
     const trimmed = line.trim();
     if (COMPLETION_HINT_RE.test(trimmed)) {
       hasHint = true;
+      overlayLines.push(line);
       continue;
     }
+    if (
+      !insidePopupBox &&
+      BARE_PROMPT_SLASH_HISTORY_RE.test(line) &&
+      i + 1 < rawAbove.length &&
+      TRANSCRIPT_OUTPUT_FOLLOW_RE.test(rawAbove[i + 1]!)
+    ) {
+      otherBodyRows++;
+      continue;
+    }
+    overlayLines.push(line);
     if (SLASH_COMPLETION_ROW_RE.test(line)) {
       slashRows++;
       if (COMPLETION_CURSOR_ROW_RE.test(line)) cursorRows++;
@@ -361,7 +388,7 @@ export function detectCompletionOverlayAbove(
     return null;
   }
 
-  const slashOverlay = (): DetectedOverlay => buildSlashOverlay(rawAbove);
+  const slashOverlay = (): DetectedOverlay => buildSlashOverlay(overlayLines);
 
   if (hasHint) {
     if (fileRows > 0 || hasAtTrigger) return { kind: "mention" };
@@ -372,7 +399,13 @@ export function detectCompletionOverlayAbove(
   if (plusFileRows >= 2 || (plusFileRows >= 1 && (hasAtTrigger || cursorRows >= 1))) {
     return { kind: "mention" };
   }
-  if (slashRows >= 2 || (slashRows >= 1 && (hasSlashTrigger || cursorRows >= 1 || insidePopupBox))) {
+  // A lone unboxed, unhinted slash row above a non-slash input box (e.g. a prior `❯ /model` or
+  // `› /status` history line bridged to the top rule by a status notice) is transcript history, not
+  // an open slash menu; real single-row slash menus require a `/` trigger, popup box, or hint.
+  if (
+    (slashRows >= 2 && (hasSlashTrigger || cursorRows >= 1 || insidePopupBox)) ||
+    (slashRows >= 1 && (hasSlashTrigger || insidePopupBox))
+  ) {
     return slashOverlay();
   }
   if (fileRows >= 2 && (hasAtTrigger || cursorRows >= 1 || insidePopupBox)) {
@@ -381,7 +414,7 @@ export function detectCompletionOverlayAbove(
   if (fileRows >= 1 && hasAtTrigger && (cursorRows >= 1 || insidePopupBox || rawAbove.length === fileRows)) {
     return { kind: "mention" };
   }
-  if (cursorRows >= 1 && rawAbove.length >= 2 && (fileRows >= 1 || slashRows >= 1 || insidePopupBox)) {
+  if (cursorRows >= 1 && rawAbove.length >= 2 && insidePopupBox) {
     return fileRows >= 1 ? { kind: "mention" } : slashOverlay();
   }
   return null;

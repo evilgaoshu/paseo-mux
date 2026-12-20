@@ -24,6 +24,7 @@ import {
   type GuardedPromptHarnessId,
   type ParsedInputBox,
   type PastedInputCheck,
+  type VerifyPastedInputOptions,
 } from "../server/harness/prompt-guards.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
@@ -46,7 +47,7 @@ interface Case {
   /** Pre-check verdict on the ANSI screen. */
   pre: ParsedInputBox;
   /** Text that was typed/pasted, and the post-paste verdict on the stripped screen. */
-  post?: { text: string; result: PastedInputCheck };
+  post?: { text: string; options?: VerifyPastedInputOptions; result: PastedInputCheck };
 }
 
 const CLAUDE_CASES: Case[] = [
@@ -94,6 +95,39 @@ const CLAUDE_CASES: Case[] = [
     scenario: "input-slash-filtered-narrow",
     pre: { kind: "completion_menu", text: "/eff", menuKind: "slash", highlightedSlashCommands: ["/effort"] },
     post: { text: "/eff", result: { ok: false, reason: "completion_menu" } },
+  },
+  // Issue #503 counterexample: single-row cursor-highlighted slash match must remain a completion menu.
+  {
+    scenario: "input-slash-single",
+    pre: { kind: "completion_menu", text: "/keyb", menuKind: "slash", highlightedSlashCommands: ["/keybindings"] },
+    post: { text: "/keyb", result: { ok: false, reason: "completion_menu" } },
+  },
+  // Issue #503: prior `❯ /model` + `⎿ Set model to …` bridged to the top rule by a status line must NOT
+  // trigger `completion_menu` for plain text, image+file attachments, or short panes, while a real `@`
+  // popup opened after `/model` history still must.
+  {
+    scenario: "input-after-slash-history-draft",
+    pre: { kind: "draft", text: "fix the failing parser test" },
+    post: { text: "fix the failing parser test", result: { ok: true } },
+  },
+  {
+    scenario: "input-after-slash-history-attachment",
+    pre: { kind: "draft", text: "[Image #1] [Attached file: /tmp/pmx-workspace/qa-notes.txt]" },
+    post: {
+      text: "[Attached file: /tmp/pmx-workspace/qa-notes.txt]",
+      options: { allowLeadingAttachments: true },
+      result: { ok: true },
+    },
+  },
+  {
+    scenario: "input-after-slash-history-short",
+    pre: { kind: "draft", text: "[Attached file: /tmp/pmx-workspace/qa-notes.txt]" },
+    post: { text: "[Attached file: /tmp/pmx-workspace/qa-notes.txt]", result: { ok: true } },
+  },
+  {
+    scenario: "input-after-slash-history-mention",
+    pre: { kind: "completion_menu", text: "look at @src", menuKind: "mention" },
+    post: { text: "look at @src", result: { ok: false, reason: "completion_menu" } },
   },
   // The dim `Try "…"` placeholder stays visible after `!`; only the non-dim text counts.
   { scenario: "input-bash-empty", pre: { kind: "bash_mode", text: "" } },
@@ -217,7 +251,7 @@ describe.each([
 
     expect(parseInputBox(agent, fixture.screen)).toEqual(c.pre);
     if (c.post) {
-      expect(verifyPastedInput(agent, fixture.plain, c.post.text)).toEqual(c.post.result);
+      expect(verifyPastedInput(agent, fixture.plain, c.post.text, c.post.options)).toEqual(c.post.result);
     }
   });
 });

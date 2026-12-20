@@ -1069,6 +1069,51 @@
       "expectedStatus": "blocked",
       "expectedDialog": false,
       "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-slash-single",
+      "screenFile": "claude/input-slash-single.screen.txt",
+      "metaFile": "claude/input-slash-single.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-draft",
+      "screenFile": "claude/input-after-slash-history-draft.screen.txt",
+      "metaFile": "claude/input-after-slash-history-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-attachment",
+      "screenFile": "claude/input-after-slash-history-attachment.screen.txt",
+      "metaFile": "claude/input-after-slash-history-attachment.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-short",
+      "screenFile": "claude/input-after-slash-history-short.screen.txt",
+      "metaFile": "claude/input-after-slash-history-short.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-mention",
+      "screenFile": "claude/input-after-slash-history-mention.screen.txt",
+      "metaFile": "claude/input-after-slash-history-mention.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
     }
   ],
   "sequences": [
@@ -1193,7 +1238,7 @@
     }
   ],
   "cliVersions": {
-    "claude": "2.1.353 (Claude Code)",
+    "claude": "2.1.352 (Claude Code)",
     "codex": "codex-cli 0.178.0",
     "agy": "1.6.0",
     "pi": "1.10.0"
