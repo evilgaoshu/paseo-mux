@@ -1,4 +1,5 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
+import type { RequestOptions } from "./backend/types.js";
 import type { BackendKind, BackendsHealth } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import { listPaneTargets } from "./backend/targets.js";
@@ -21,9 +22,9 @@ export interface ActiveBackend {
   req: BackendRequestFn;
   capabilities?: (paneId?: string) => BackendCapabilities;
   subscribe?: CompositeBackendClient["subscribe"];
-  listAgents: () => Promise<{ agents: AgentInfo[]; succeededBackends: SucceededBackends }>;
+  listAgents: (options?: RequestOptions) => Promise<{ agents: AgentInfo[]; succeededBackends: SucceededBackends }>;
   /** `pane.list` with the backends that answered it (otherwise a partial outage silently drops that backend's panes). */
-  listPanes: () => Promise<{ panes: PaneInfo[]; succeededBackends: SucceededBackends }>;
+  listPanes: (options?: RequestOptions) => Promise<{ panes: PaneInfo[]; succeededBackends: SucceededBackends }>;
   version: string;
   backends?: BackendsHealth;
 }
@@ -142,8 +143,14 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
         req,
         ...(deps.backend.capabilities ? { capabilities: (paneId?: string) => deps.backend!.capabilities!(paneId) } : {}),
         ...(deps.backend.subscribe ? { subscribe: deps.backend.subscribe.bind(deps.backend) } : {}),
-        listAgents: async () => ({ agents: await listPaneTargets(req), succeededBackends: "all" as const }),
-        listPanes: async () => ({ panes: PaneListResultSchema.parse(await req("pane.list", {})).panes, succeededBackends: "all" as const }),
+        listAgents: async (reqOptions) => ({
+          agents: await listPaneTargets(req, reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          succeededBackends: "all" as const,
+        }),
+        listPanes: async (reqOptions) => ({
+          panes: PaneListResultSchema.parse(await req("pane.list", {}, reqOptions)).panes,
+          succeededBackends: "all" as const,
+        }),
         version,
       };
     }
@@ -218,8 +225,8 @@ export function createActiveBackendResolver(deps: ManagementDeps, now: () => num
       req: (method, params, reqOptions) => composite.request(method, params, reqOptions),
       capabilities: (paneId?: string) => composite.capabilities(paneId),
       subscribe: (subscriptions, subOptions) => composite.subscribe(subscriptions, subOptions),
-      listAgents: () => composite.listAgentsWithSources({}),
-      listPanes: () => composite.listPanesWithSources({}),
+      listAgents: (reqOptions) => composite.listAgentsWithSources({}, reqOptions),
+      listPanes: (reqOptions) => composite.listPanesWithSources({}, reqOptions),
       version: versionParts.join(" · ") || "available",
       backends,
     };
