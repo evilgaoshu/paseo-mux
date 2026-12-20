@@ -1,5 +1,7 @@
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { LiveLocalProcess } from "./backend/process-instance.js";
 import type { PaneProcessInfo } from "./backend/protocol.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "./backend/types.js";
 import { isPlainShellProcess } from "./shell.js";
 
 export type ParentShellCheckResult =
@@ -43,4 +45,81 @@ export async function verifySurvivingParentShell(
     return { ok: false, reason: "non_shell_root", detail: parent.cmdline || parent.name };
   }
   return { ok: true, shellPid: proc.shell_pid, parent };
+}
+
+/**
+ * Verify that `paneId` can accept automated writes (not copy-mode, dead, or hidden password prompt)
+ * and still has `expectedPid` in the foreground BEFORE sending `SIGTERM`. Tolerates `unknown_method`
+ * on minimal test backends without `pane.send_keys`.
+ */
+export async function verifyPaneWritableBeforeStop(params: {
+  request: BackendRequestFn;
+  paneId: string;
+  expectedPid: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  try {
+    await params.request(
+      "pane.send_keys",
+      {
+        pane_id: params.paneId,
+        keys: [],
+        check_writable: true,
+        expected_pid: params.expectedPid,
+      },
+      params.signal ? { signal: params.signal } : undefined,
+    );
+  } catch (error) {
+    if (error instanceof BackendError && error.code === "unknown_method") return;
+    throw error;
+  }
+}
+
+/**
+ * Reset dirty terminal emulator modes after a `SIGTERM` stop returns a pane to an idle shell,
+ * only on backends whose `capabilities(paneId).resetTerminal` is true. Tolerates `unknown_method`
+ * as defense in depth; all safety, identity, precondition, or transport errors throw so callers
+ * fail closed before `agent.start`.
+ */
+export async function resetTerminalAfterStop(params: {
+  request: BackendRequestFn;
+  capabilities?: (paneId?: string) => BackendCapabilities;
+  paneId: string;
+  expectedPid?: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (!params.capabilities?.(params.paneId)?.resetTerminal) return;
+  try {
+    await params.request(
+      "pane.reset_terminal",
+      {
+        pane_id: params.paneId,
+        ...(params.expectedPid !== undefined ? { expected_pid: params.expectedPid } : {}),
+      },
+      params.signal ? { signal: params.signal } : undefined,
+    );
+  } catch (error) {
+    if (error instanceof BackendError && error.code === "unknown_method") return;
+    throw error;
+  }
+}
+
+const DEFINITE_PRE_WRITE_START_EXTRA_ERRORS: ReadonlySet<string> = new Set([
+  "invalid_request",
+  "unsupported_agent_kind",
+  "agent_pane_busy",
+  "agent_name_taken",
+]);
+
+/**
+ * True only when `error` is a `BackendError` proven to have rejected `agent.start` before writing
+ * any bytes to the target PTY. Transport, timeout, and socket errors (`timeout`, `hc_timeout`,
+ * `hc_closed`, `hc_unavailable`, `rex_timeout`, etc.) return `false` so callers observe instead of
+ * retrying or misreporting `not_written`.
+ */
+export function isDefinitePreWriteStartError(error: unknown): error is BackendError {
+  return (
+    error instanceof BackendError &&
+    (DEFINITE_PRE_WRITE_ERRORS.has(error.code) || DEFINITE_PRE_WRITE_START_EXTRA_ERRORS.has(error.code))
+  );
 }

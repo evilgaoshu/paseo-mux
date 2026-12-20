@@ -1,5 +1,11 @@
 import { sleep } from "../backend/async.js";
-import type { ClosePaneOptions, SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
+import type {
+  ClosePaneOptions,
+  ResetTerminalOptions,
+  SendKeysOptions,
+  SendTextOptions,
+  StartAgentParams,
+} from "../backend/pane-backend.js";
 import { BackendError, isAbortedOrRetiredError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -39,7 +45,7 @@ import {
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
-import { isRexBlockNotFoundError } from "./block-call.js";
+import { isRexBlockNotFoundError, isRexMethodNotFoundError } from "./block-call.js";
 import type { RexInspector } from "./session-resolve.js";
 
 function rootPane(sessionId: string, windowId: string, blockId: string, cwd: string | undefined) {
@@ -316,6 +322,50 @@ export class RexAgents {
     return { type: "ok" };
   }
 
+  async resetTerminal(paneId: string, options: ResetTerminalOptions = {}): Promise<{ type: "ok" }> {
+    if (
+      options.expectedPid !== undefined &&
+      (!Number.isSafeInteger(options.expectedPid) || options.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
+    }
+    const block = await this.inspector.resolveBlockTarget(paneId, options, true);
+    const nsPaneId = toRexPaneId(block.id);
+    const [proc, inputMode] = await Promise.all([
+      this.inspector.inspectLiveForegroundProcess(block, options, { enrichArgv: true }),
+      this.inspector.inspectInputMode(block, options),
+    ]);
+    if (proc.foreground_unknown) {
+      throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`);
+    }
+    if (options.expectedPid !== undefined && proc.foreground_process_group_id !== options.expectedPid) {
+      throw new BackendError("process_changed", "The foreground process in the terminal changed");
+    }
+    if (!isPlainShellForeground(proc)) {
+      throw new BackendError("agent_pane_busy", `Rex block ${nsPaneId} is not at an idle shell prompt`);
+    }
+    const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
+    if (blockReason) {
+      throw new BackendError("agent_not_ready", blockReason);
+    }
+    try {
+      await this.transport.run(["block", "call", "-s", block.sessionId, "-b", block.id, "reset"], {
+        signal: options.signal,
+      });
+    } catch (error) {
+      if (isAbortedOrRetiredError(error)) throw error;
+      if (isRexMethodNotFoundError(error)) {
+        return { type: "ok" };
+      }
+      if (isRexBlockNotFoundError(error)) {
+        throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+      }
+      throw error;
+    }
+    this.snapshots.invalidate();
+    return { type: "ok" };
+  }
+
   async sendText(
     paneId: string,
     text: string,
@@ -452,17 +502,15 @@ export class RexAgents {
   }
 
   async startAgent(
-    params: {
-      name?: string;
-      kind: string;
-      paneId?: string;
-      workspaceId?: string;
-      tabId?: string;
-      cwd?: string;
-      args?: readonly string[];
-    },
+    params: StartAgentParams,
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
+    if (
+      params.expectedPid !== undefined &&
+      (!Number.isSafeInteger(params.expectedPid) || params.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(params.expectedPid)}`);
+    }
     const extraArgs = params.args ?? [];
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg) || DISALLOWED_CONTROL_CHAR_RE.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
@@ -476,7 +524,7 @@ export class RexAgents {
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
-      const block = await this.inspector.resolveBlockTarget(params.paneId, options);
+      const block = await this.inspector.resolveBlockTarget(params.paneId, options, true);
       const [inspected, writeState] = await Promise.all([
         this.inspector.inspectBlock(block, options, { live: true }),
         this.inspector.inspectWriteState(block, options),
@@ -486,6 +534,11 @@ export class RexAgents {
       }
       const { pane, proc } = inspected;
       const paneId = toRexPaneId(block.id);
+      if (params.expectedPid !== undefined) {
+        if (proc.foreground_unknown || proc.foreground_process_group_id !== params.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      }
       if (pane.agent !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
       }
@@ -510,12 +563,12 @@ export class RexAgents {
           })
           .catch(() => undefined);
       }
+      // Prepend raw Ctrl+E Ctrl+U (\x05\x15) to clear any leftover shell buffer and submit with raw \r
+      // in one `rex send` (`com.superlogical.terminal.write`) call, avoiding Kitty CSI-u encoding of
+      // `ctrl+e`/`ctrl+u`/`enter` (flag 8) and multi-write split uncertainty.
       const commandLine = argv.map(posixQuote).join(" ");
       await this.transport.run(["send", "-s", block.sessionId, "-b", block.id], {
-        stdin: commandLine,
-        signal: options.signal,
-      });
-      await this.transport.run(["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
+        stdin: `\x05\x15${commandLine}\r`,
         signal: options.signal,
       });
       this.blocks.pendingLaunches.set(paneId, { name: agentName, kind: params.kind, startedAt: Date.now() });

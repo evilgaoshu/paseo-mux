@@ -10,6 +10,7 @@ import {
   type PaneBackend,
   type SendKeysOptions,
   type SendTextOptions,
+  type StartAgentParams,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import type { HookStatusResolution } from "../../shared/observability.js";
@@ -151,6 +152,7 @@ export class HerdrCoreClient implements PaneBackend {
       // `terminal.read` returns plain text without ANSI styling (#140), so herdr-core keeps its non-ANSI `agent.prompt` path.
       ansiScreenRead: false,
       nativeInterrupt: true,
+      resetTerminal: false,
       // Local `herdr-core` persists OSC 7577 resume records to `terminals.json`; remote panes have no RPC resume channel.
       liveSessionRef: paneId ? !isRemoteHcAddress(paneId) : true,
       requireRecognisedInputBox: true,
@@ -374,15 +376,7 @@ export class HerdrCoreClient implements PaneBackend {
   }
 
   startAgent(
-    params: {
-      name?: string;
-      kind: string;
-      paneId?: string;
-      workspaceId?: string;
-      tabId?: string;
-      cwd?: string;
-      args?: readonly string[];
-    },
+    params: StartAgentParams,
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     return this.agents.startAgent(params, options);

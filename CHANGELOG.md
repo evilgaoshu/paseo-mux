@@ -18,6 +18,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - tmux and Rex: a message sent while something else on the screen repainted, such as Claude Code's startup logo animation, could stay unsent in the input box. Mux now verifies the input box again and presses Enter.
 - Fixed the Context window of Claude models with a native 1M window (Opus 4.7+, Sonnet 5+, Haiku 5.5, Fable) showing a 200k limit. Claude Code chats now count against the auto-compact window like `/context`, and Pi chats prefer the window from Pi's live model list over one guessed from the model name (#489).
 - Fixed the Context window still showing the size from before a compaction until the next reply, most visibly after Claude Code compacts while idle. Claude Code chats now show an estimate marked `~`, and Pi chats show no size, until then.
+- Fixed `Restart` and `/clear` failing after `SIGTERM` left bracketed-paste, Kitty keyboard, `modifyOtherKeys`, or alternate-screen modes active in `/bin/sh` (and `/bin/zsh -f`) panes across `herdr-core`, Rex, and `tmux` (`extended-keys on` + `csi-u`/`xterm`). Relaunches now reset dirty terminal modes on Rex (`pane.reset_terminal`) and send raw shell line-clear + launch bytes (`\x05\x15<cmd>\r`) instead of key-encoded `ctrl+e`/`ctrl+u`/`enter` or paste-wrapped input (#498, #501).
 
 ## 0.5.0 (2026-12-14)
 

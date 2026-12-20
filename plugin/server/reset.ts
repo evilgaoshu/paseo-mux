@@ -41,7 +41,12 @@ import { sameRef, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
-import { verifySurvivingParentShell } from "./signal-guard.js";
+import {
+  isDefinitePreWriteStartError,
+  resetTerminalAfterStop,
+  verifyPaneWritableBeforeStop,
+  verifySurvivingParentShell,
+} from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
 import {
   normalizeResetInputs,
@@ -634,20 +639,10 @@ export async function resetAgentInPane(
         // Verify the pane can accept automated writes (not in copy-mode, dead, or at a hidden password prompt)
         // and still has the expected foreground PID BEFORE sending SIGTERM so nothing is killed unnecessarily.
         try {
-          await call("pane.send_keys", {
-            pane_id: target.paneId,
-            keys: [],
-            check_writable: true,
-            expected_pid: pid,
-          });
+          await verifyPaneWritableBeforeStop({ request: deps.request, paneId: target.paneId, expectedPid: pid, signal });
         } catch (error) {
           if (signal.aborted) throw abortedError();
-          if (!(error instanceof BackendError && error.code === "unknown_method")) {
-            throw fail(
-              "not_ready",
-              `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`,
-            );
-          }
+          throw fail("not_ready", `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`);
         }
         if (signal.aborted) throw abortedError();
         kill(pid, "SIGTERM");
@@ -677,14 +672,17 @@ export async function resetAgentInPane(
   }
 
   // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
-  const { stage2Config, clearArgv } = planInPaneResetConfig(
-    launch.args,
-    effectiveConfig,
-    effectiveOrigin,
-    leaderArgv,
-    planOptions,
-  );
+  const { stage2Config, clearArgv } = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
   const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(stage2Config), clearArgv);
+  const shellPid = before.foreground_process_group_id ?? undefined;
+  if (previousPid !== null) {
+    try {
+      await resetTerminalAfterStop({ request: deps.request, capabilities: deps.capabilities, paneId: target.paneId, expectedPid: shellPid, signal });
+    } catch (error) {
+      if (signal.aborted) throw abortedError();
+      throw fail("not_ready", `${adapter.label} stopped, but resetting the terminal failed: ${describe(error)}. Run \`${[kind, ...launchArgs].join(" ")}\` in the pane`);
+    }
+  }
   let name = agentName ?? makeName();
   let namesUsed = 1;
   let startOk = false;
@@ -734,25 +732,26 @@ export async function resetAgentInPane(
           pane_id: target.paneId,
           args: launchArgs,
           timeout_ms: START_TIMEOUT_MS,
+          ...(shellPid !== undefined ? { expected_pid: shellPid } : {}),
         }),
       );
       startOk = true;
       break;
     } catch (error) {
       if (signal.aborted) throw abortedError();
-      if (!(error instanceof BackendError)) {
-        noteTransportFailure(error);
-        break;
-      }
-      if (error.code === "agent_pane_busy" && now() - paneReadyAt < BUSY_WINDOW_MS) {
+      if (error instanceof BackendError && error.code === "agent_pane_busy" && now() - paneReadyAt < BUSY_WINDOW_MS) {
         await sleep(POLL_MS);
         if (signal.aborted) throw abortedError();
         continue;
       }
-      if (error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
+      if (error instanceof BackendError && error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
         name = makeName();
         namesUsed += 1;
         continue;
+      }
+      if (!isDefinitePreWriteStartError(error)) {
+        noteTransportFailure(error);
+        break;
       }
       throw fail("start_rejected", `The terminal backend rejected agent.start (${error.code}): ${error.message}`);
     }

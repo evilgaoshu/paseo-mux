@@ -128,7 +128,11 @@ export function registerAgentRestartRpc(server: Pick<PluginServerContext, "handl
       // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
       // Freeze the old session synchronously on confirmed replacement PID so the client's immediate
       // rebind does not race against the old session's 2s reconcile poll.
-      const restarted = await (deps.restart ?? restartAgent)({ request: active.req }, adapter, { terminalId, paneId });
+      const restarted = await (deps.restart ?? restartAgent)(
+        { request: active.req, ...(active.capabilities ? { capabilities: active.capabilities } : {}) },
+        adapter,
+        { terminalId, paneId },
+      );
       paneClaims.freezeRestarted(terminalId, restarted.pid);
       return restarted;
     });

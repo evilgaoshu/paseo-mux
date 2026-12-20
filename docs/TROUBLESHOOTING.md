@@ -194,7 +194,7 @@ Installing from a directory (`paseo plugin install /path`) skips this step; run 
 | The pane's foreground process changed before restart; nothing was changed. | Another process took over (or the PID was reused) before `SIGTERM`; refresh and try again |
 | Pane … is not writable before restart (…); nothing was changed. | The pane is in copy-mode, dead, or waiting for hidden password input (or its foreground process changed); resolve it in the terminal and try again |
 | … didn't exit within 5 s; nothing was started | Quit it in the terminal |
-| … stopped, but clearing the shell prompt failed: … | The pane became unwritable after the agent exited; exit copy-mode / clear the prompt and run the command shown in the pane |
+| … stopped, but resetting the terminal failed: … | The pane became unwritable or its foreground changed after the agent exited; check the pane and run the command shown |
 | … stopped, but starting it again failed: … | Run the command shown in the pane |
 | … input couldn't be verified after 30 s | Pi: check the companion is current |
 

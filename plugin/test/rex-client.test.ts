@@ -562,10 +562,10 @@ describe("RexClient (mocked execRex runner)", () => {
       workspaceId: "rex:session:s-9",
       cwd: "/repo",
     });
-    // Launched in-place via `rex send` + `rex send-key enter`, never spawning a second `rex run` block!
+    // Launched in-place via single raw `rex send` (\x05\x15<cmd>\r), never `rex send-key enter` or a second `rex run`!
     expect(sent.some((c) => c.args[1] === "run")).toBe(false);
-    expect(sent.some((c) => c.args[1] === "send" && c.stdin === "agy")).toBe(true);
-    expect(sent.some((c) => c.args[1] === "send-key" && c.args.includes("enter"))).toBe(true);
+    expect(sent.some((c) => c.args[1] === "send" && c.stdin === "\x05\x15agy\r")).toBe(true);
+    expect(sent.some((c) => c.args[1] === "send-key")).toBe(false);
   });
 
   it("auto-discovers rex binary from explicit setting, PATH, macOS Rex.app bundle, and ~/.local/bin", async () => {
@@ -890,14 +890,14 @@ describe("RexClient live validation reads", () => {
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
     expect(sentCalls).toEqual([]);
 
-    // 4. Idle login shell (`-zsh`) -> allowed and sends command + enter
+    // 4. Idle login shell (`-zsh`) -> allowed and sends raw \x05\x15<cmd>\r via `rex send` (never `send-key enter`)
     processPayload = { child: { pid: 5000 }, foreground: { pid: 5000, name: "-zsh", argv0: "-zsh", cwd: "/repo" } };
     const started = AgentStartedResultSchema.parse(
       await client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "c4" }),
     );
     expect(started.agent.pane_id).toBe("rex:block:b-1");
     expect(sentCalls.some((c) => c[0] === "send")).toBe(true);
-    expect(sentCalls.some((c) => c[0] === "send-key" && c.includes("enter"))).toBe(true);
+    expect(sentCalls.some((c) => c[0] === "send-key")).toBe(false);
   });
 
   it("tracks per-block monotonic state_change_seq and completion_seq without regressing across agentPrompt, pid changes, or block reconstruction", async () => {
@@ -3232,7 +3232,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         args: ["--model", "gpt-5.4"],
       });
       const inPlaceSend = sent.find((c) => c.args.includes("send") && c.stdin !== undefined);
-      expect(inPlaceSend?.stdin).toBe("codex --no-daemon --model gpt-5.4");
+      expect(inPlaceSend?.stdin).toBe("\x05\x15codex --no-daemon --model gpt-5.4\r");
 
       // 2. In-place relaunch/reset where args already include --no-daemon -> no duplicate
       sent.length = 0;
@@ -3243,7 +3243,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         args: ["--no-daemon", "--model", "gpt-5.4"],
       });
       const dedupSend = sent.find((c) => c.args.includes("send") && c.stdin !== undefined);
-      expect(dedupSend?.stdin).toBe("codex --no-daemon --model gpt-5.4");
+      expect(dedupSend?.stdin).toBe("\x05\x15codex --no-daemon --model gpt-5.4\r");
 
       // 3. Direct `rex run` with already-present --no-daemon -> no duplicate
       sent.length = 0;
@@ -3393,6 +3393,143 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         client.sendText("rex:block:b-1", "/tmp/bad.png", { expectedPid: -3 }, true),
       ).rejects.toMatchObject({ code: "invalid_params" });
       expect(writeCalls().length).toBe(writesBefore);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("implements pane.reset_terminal with live plain-shell/expected_pid/inputMode guards, tolerates method_not_found, and sends raw \\x05\\x15<cmd>\\r in startAgent (#498, #501)", async () => {
+    const cliCalls: Array<{ args: string[]; stdin?: string }> = [];
+    let procPayload: unknown = {
+      child: { pid: 6000, name: "sh" },
+      foreground: { pid: 6000, name: "sh", argv0: "/bin/sh", cwd: "/repo" },
+    };
+    let procArgv: string[] | null = ["/bin/sh"];
+    let inputModePayload: unknown = { echo: true, canonical: true, signals: true };
+    let modesPayload: unknown = { screen: "primary", bracketed_paste: false };
+    let resetBehavior: "ok" | "method_not_found" | "not_found" = "ok";
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "reset-term-hooks"),
+      env: {},
+      readProcArgv: async () => procArgv,
+      execRex: async (args, opts) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        cliCalls.push({ args: [...rest], stdin: opts?.stdin });
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              active_window_id: "window:w-1",
+              windows: [{ window_id: "window:w-1", label: "main", focused_block_id: "block:b-1" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "sh", placement: "placed" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "process") return { stdout: JSON.stringify(procPayload), stderr: "" };
+          if (method === "input_mode") return { stdout: JSON.stringify(inputModePayload), stderr: "" };
+          if (method === "modes") return { stdout: JSON.stringify(modesPayload), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ state: "idle" }), stderr: "" };
+          if (method === "pwd") return { stdout: JSON.stringify("/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "sh" }), stderr: "" };
+          if (method === "reset") {
+            if (resetBehavior === "method_not_found") {
+              throw Object.assign(new Error("method_not_found: no handler for method reset"), { stderr: "method_not_found" });
+            }
+            if (resetBehavior === "not_found") {
+              throw Object.assign(new Error("block not found"), { code: 3, stderr: "block not found" });
+            }
+            return { stdout: "{}", stderr: "" };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    const resetCalls = () => cliCalls.filter((c) => c.args[0] === "block" && c.args[1] === "call" && c.args.includes("reset"));
+
+    try {
+      // 1. Happy path: plain shell + matching expected_pid + writable inputMode -> calls `block call reset`.
+      expect(await client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).toEqual({ type: "ok" });
+      expect(resetCalls()).toHaveLength(1);
+      expect(resetCalls()[0]?.args).toEqual(["block", "call", "-s", "session:s-1", "-b", "block:b-1", "reset"]);
+
+      // 2. Older Rex server returning method_not_found -> tolerated cleanly as { type: "ok" }.
+      resetBehavior = "method_not_found";
+      expect(await client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).toEqual({ type: "ok" });
+      expect(resetCalls()).toHaveLength(2);
+
+      // 3. Disappeared block during reset -> maps to pane_not_found.
+      resetBehavior = "not_found";
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).rejects.toMatchObject({
+        code: "pane_not_found",
+      });
+      resetBehavior = "ok";
+
+      // 4. Fail-closed guards (zero `block call reset` invocations):
+      const beforeGuards = resetCalls().length;
+      // 4a. expected_pid mismatch -> process_changed
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 9999 })).rejects.toMatchObject({
+        code: "process_changed",
+      });
+      // 4b. Non-shell foreground (`vim`) -> agent_pane_busy
+      procPayload = { child: { pid: 6000, name: "sh" }, foreground: { pid: 6001, name: "vim", argv0: "vim", cwd: "/repo" } };
+      procArgv = ["vim", "a.ts"];
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6001 })).rejects.toMatchObject({
+        code: "agent_pane_busy",
+      });
+      // 4c. Shell wrapper (`sh -c ...`) enriched via readProcArgv -> agent_pane_busy
+      procPayload = { child: { pid: 6000, name: "sh" }, foreground: { pid: 6002, name: "sh", argv0: "sh", cwd: "/repo" } };
+      procArgv = ["/bin/sh", "-c", "sleep 60"];
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6002 })).rejects.toMatchObject({
+        code: "agent_pane_busy",
+      });
+      // 4d. Missing/unknown foreground -> unavailable
+      procPayload = {};
+      procArgv = null;
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1" })).rejects.toMatchObject({
+        code: "unavailable",
+      });
+      // 4e. Hidden password prompt (`canonical: true, echo: false`) -> agent_not_ready
+      procPayload = { child: { pid: 6000, name: "sh" }, foreground: { pid: 6000, name: "sh", argv0: "/bin/sh", cwd: "/repo" } };
+      procArgv = ["/bin/sh"];
+      inputModePayload = { echo: false, canonical: true, signals: true };
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).rejects.toMatchObject({
+        code: "agent_not_ready",
+      });
+      expect(resetCalls()).toHaveLength(beforeGuards);
+
+      // 5. startAgent with expected_pid mismatch -> process_changed (zero `rex send`); match -> raw \x05\x15<quoted cmd>\r with zero `send-key`.
+      inputModePayload = { echo: true, canonical: true, signals: true };
+      modesPayload = { screen: "primary", bracketed_paste: true };
+      cliCalls.length = 0;
+      await expect(
+        client.request("agent.start", { pane_id: "rex:block:b-1", kind: "codex", expected_pid: 9999 }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      expect(cliCalls.some((c) => c.args[0] === "send" || c.args[0] === "send-key")).toBe(false);
+
+      await client.request("agent.start", {
+        pane_id: "rex:block:b-1",
+        kind: "codex",
+        args: ["resume", "sess with space"],
+        expected_pid: 6000,
+      });
+      expect(cliCalls.filter((c) => c.args[0] === "send")).toEqual([
+        { args: ["send", "-s", "session:s-1", "-b", "block:b-1"], stdin: "\x05\x15codex --no-daemon resume 'sess with space'\r" },
+      ]);
+      expect(cliCalls.some((c) => c.args[0] === "send-key")).toBe(false);
     } finally {
       client.dispose();
     }

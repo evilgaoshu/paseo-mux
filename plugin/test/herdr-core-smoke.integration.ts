@@ -22,9 +22,12 @@ import {
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
 import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-core/client.js";
+import { resetAgentInPane } from "../server/reset.js";
 import { RestartError, restartAgent } from "../server/restart.js";
+import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -872,4 +875,129 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
       await client.closePane(paneId).catch(() => undefined);
     }
   }, 20_000);
+
+  it("restarts and /clear-resets a dirty-mode agent cleanly in /bin/sh with stale shell buffer and quoted/spaced args (#498, #501)", async () => {
+    const fakeCodex = await createDirtyModeFakeCodex(workDir);
+    const sessionUuid = "44444444-5555-4666-8777-888888888888";
+    const codexClient = createHerdrCoreClient({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+      hookStateDir,
+      snapshotCacheTtlMs: 0,
+      probes: createAgentProbeTable([
+        {
+          kind: "codex",
+          appHints: ["codex"],
+          isProcess: (proc) => codexAdapter.isOccupant(proc),
+        },
+      ]),
+    });
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await codexClient.createWorkspace({ cwd: workDir, label: "dirty-sh" }),
+    );
+    const paneId = createdWs.root_pane.pane_id;
+    const waitForCodexPid = async (excludePid = 0, expectSession?: string): Promise<number> => {
+      const deadline = Date.now() + 12_000;
+      let lastAgent: unknown = null;
+      let lastProc: unknown = null;
+      while (Date.now() < deadline) {
+        const listed = await codexClient.agentList({}, paneId, true).catch(() => ({ agents: [] }));
+        const agent = listed.agents.find((a) => a.pane_id === paneId);
+        const proc = await codexClient
+          .paneProcessInfo(paneId)
+          .then((r) => PaneProcessInfoResultSchema.parse(r).process_info)
+          .catch(() => null);
+        lastAgent = agent ?? null;
+        lastProc = proc;
+        const pid = proc?.foreground_process_group_id ?? 0;
+        if (
+          agent?.agent === "codex" &&
+          agent.agent_status === "idle" &&
+          pid > 0 &&
+          pid !== excludePid &&
+          proc &&
+          codexAdapter.isOccupant(proc) &&
+          (!expectSession || agent.agent_session?.value === expectSession)
+        ) {
+          return pid;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const screen = await codexClient.readPane(paneId, { source: "recent", lines: 40 }).then((r) => r.read.text).catch(() => "");
+      throw new Error(`Timed out waiting for fake codex on ${paneId}: agent=${JSON.stringify(lastAgent)}; proc=${JSON.stringify(lastProc)}; screen=${JSON.stringify(screen)}`);
+    };
+
+    try {
+      // Configure PATH inside the /bin/sh pane and start fake codex (enables 2004, Kitty >7u/>15u, modifyOtherKeys, 1049h).
+      await codexClient.sendText(paneId, `export PATH='${fakeCodex.binDir}':"$PATH"; codex --no-daemon resume ${sessionUuid}`, {}, false);
+      await codexClient.paneSendKeys(paneId, ["Enter"]);
+      const pid1 = await waitForCodexPid(0, sessionUuid);
+      trackedPids.add(pid1);
+
+      // 1. Restart via `restartAgent`: SIGTERM leaves all emulator modes dirty in /bin/sh; relaunch MUST NOT leak 00~/01~ or CSI-u.
+      const restarted = await restartAgent(
+        { request: codexClient.request.bind(codexClient), capabilities: codexClient.capabilities.bind(codexClient) },
+        codexAdapter,
+        { terminalId: paneId, paneId },
+      );
+      expect(restarted.pid).not.toBe(pid1);
+      trackedPids.add(restarted.pid);
+
+      // 2. Stage 2 `/clear` reset via `resetAgentInPane` (in-process reset skipped because session is argv-pinned):
+      //    SIGTERM again leaves all modes dirty; relaunch MUST succeed cleanly.
+      const stage2Adapter = { ...codexAdapter, checkPromptInput: async () => null, checkResetInput: async () => null };
+      const resetRes = await resetAgentInPane(
+        { request: codexClient.request.bind(codexClient), capabilities: codexClient.capabilities.bind(codexClient) },
+        stage2Adapter,
+        { cwd: workDir, env: {}, mcpServers: {}, settings: {}, persist: true },
+        { terminalId: paneId, paneId },
+        new AbortController().signal,
+      );
+      expect(resetRes).not.toBeNull();
+      const pid3 = await waitForCodexPid(restarted.pid);
+      trackedPids.add(pid3);
+
+      // 3. Stale shell buffer + dirty modes + quoted/spaced args via `agent.start`:
+      //    Kill pid3 with SIGTERM (leaving dirty modes active), type stale junk into /bin/sh without Enter, then startAgent.
+      process.kill(pid3, "SIGTERM");
+      const shellDeadline = Date.now() + 5_000;
+      let shellPid = 0;
+      while (Date.now() < shellDeadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await codexClient.paneProcessInfo(paneId)).process_info;
+        if (!proc.foreground_unknown && !codexAdapter.isOccupant(proc) && proc.foreground_process_group_id) {
+          shellPid = proc.foreground_process_group_id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(shellPid).toBeGreaterThan(0);
+      await codexClient.sendText(paneId, "STALE_JUNK_BUFFER_SHOULD_BE_CLEARED", { expectedPid: shellPid }, false);
+      await codexClient.startAgent({
+        paneId,
+        kind: "codex",
+        name: "codex-quoted",
+        args: ["-c", "approval_policy=on-request", "resume", "sess with space"],
+        expectedPid: shellPid,
+      });
+      const pid4 = await waitForCodexPid(pid3);
+      trackedPids.add(pid4);
+
+      const launches = await fakeCodex.readLaunches();
+      expect(launches.length).toBeGreaterThanOrEqual(4);
+      expect(launches.at(-1)).toEqual({
+        pid: pid4,
+        argv: ["--no-daemon", "-c", "approval_policy=on-request", "resume", "sess with space"],
+      });
+      const screen = PaneReadResultSchema.parse(await codexClient.readPane(paneId, { source: "recent", lines: 80 })).read.text;
+      expect(screen).not.toContain("command not found");
+      expect(screen).not.toContain("00~");
+      expect(screen).not.toContain("01;5u");
+      expect(screen).not.toContain("STALE_JUNK_BUFFER_SHOULD_BE_CLEARED");
+    } finally {
+      codexClient.dispose();
+      await client.closePane(paneId).catch(() => undefined);
+    }
+  }, 30_000);
 });

@@ -3170,4 +3170,201 @@ describe("preserving model and thinking across /clear (#438)", () => {
     expect(nonReasoningCfg?.thinkingOption).toBeUndefined();
     expect(nonReasoningCfg?.providerOptions?.[MUX_ORIGIN_OPTION]).toBeUndefined();
   });
+
+  it("Stage 2 resetAgentInPane calls pane.reset_terminal only when capabilities.resetTerminal is true, fails closed on reset error, forwards shell expected_pid, and treats post-write BackendErrors as uncertain without retrying (#498, #501)", async () => {
+    const workDir = await makeTempDir();
+    const adapter: HarnessAdapter = {
+      ...codexAdapter,
+      inProcessResetCommand: undefined,
+      inspectInput: async ({ pid }) => ({ pid, instanceId: `inst-${pid}` }),
+      checkPromptInput: async () => null,
+      checkResetInput: async () => null,
+    };
+
+    const runScenario = async (opts: {
+      resetTerminalCap: boolean;
+      resetTerminalError?: Error;
+      startError?: Error;
+    }) => {
+      const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      let phase: "old" | "shell" | "restarted" = "old";
+      let clock = 0;
+      const request = mockBackendRequest(async (method, params) => {
+        calls.push({ method, params });
+        if (method === "pane.list") {
+          return {
+            type: "pane_list",
+            panes: [
+              {
+                pane_id: "rex:block:b-1",
+                terminal_id: "rex:block:b-1",
+                workspace_id: "rex:session:s-1",
+                tab_id: "rex:window:w-1",
+                focused: true,
+                agent_status: phase === "shell" ? "unknown" : "idle",
+                cwd: workDir,
+                foreground_cwd: workDir,
+                revision: 1,
+              },
+            ],
+          };
+        }
+        if (method === "agent.list") {
+          return {
+            type: "agent_list",
+            agents:
+              phase === "shell"
+                ? []
+                : [
+                    makePaneAgent({
+                      terminalId: "rex:block:b-1",
+                      name: "codex-1",
+                      agent: "codex",
+                      cwd: workDir,
+                      sessionRef: null,
+                    }),
+                  ],
+          };
+        }
+        if (method === "agent.get") {
+          if (phase !== "restarted") throw new BackendError("agent_not_found", "not yet");
+          return {
+            type: "agent_info",
+            agent: makePaneAgent({
+              terminalId: "rex:block:b-1",
+              name: "codex-1",
+              agent: "codex",
+              cwd: workDir,
+              sessionRef: null,
+            }),
+          };
+        }
+        if (method === "pane.process_info") {
+          const pid = phase === "old" ? 4100 : phase === "shell" ? 4000 : 4200;
+          const proc =
+            phase === "shell"
+              ? { pid: 4000, name: "sh", argv0: "/bin/sh", argv: ["/bin/sh"] }
+              : { pid, name: "codex", argv0: "codex", argv: ["codex", "--no-daemon"] };
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: "rex:block:b-1",
+              shell_pid: 4000,
+              tty: "/dev/ttys001",
+              foreground_process_group_id: pid,
+              foreground_processes: [proc],
+            },
+          };
+        }
+        if (method === "pane.process_identity") {
+          return {
+            type: "pane_process_identity",
+            supported: true,
+            remote: false,
+            host: null,
+            pid: 4100,
+            instanceId: "inst-4100",
+            tty: "/dev/ttys001",
+          };
+        }
+        if (method === "pane.send_keys") return { type: "ok" };
+        if (method === "pane.reset_terminal") {
+          if (opts.resetTerminalError) throw opts.resetTerminalError;
+          return { type: "ok" };
+        }
+        if (method === "agent.start") {
+          phase = "restarted";
+          if (opts.startError) throw opts.startError;
+          return {
+            type: "agent_started",
+            agent: {
+              ...makePaneAgent({
+                terminalId: "rex:block:b-1",
+                name: "codex-1",
+                agent: "codex",
+                cwd: workDir,
+                sessionRef: null,
+              }),
+              agent: null,
+              launch_pending: true,
+              interactive_ready: false,
+            },
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const deps: ResetInPaneDeps = {
+        request,
+        capabilities: () => ({
+          closePane: true,
+          processIdentity: { local: true, remote: false },
+          guardedWrite: "best-effort",
+          terminalAttach: false,
+          ansiScreenRead: true,
+          resetTerminal: opts.resetTerminalCap,
+        }),
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        signal: () => {
+          phase = "shell";
+        },
+        readProcessInstanceId: async (p) => `inst-${p}`,
+        inspectLocalProcess: async (p) => ({
+          pid: p,
+          name: "sh",
+          argv: ["/bin/sh"],
+          cmdline: "/bin/sh",
+          instanceId: `inst-${p}`,
+        }),
+      };
+
+      const result = await resetAgentInPane(
+        deps,
+        adapter,
+        { ...BASE_CONFIG, cwd: workDir },
+        { terminalId: "rex:block:b-1", paneId: "rex:block:b-1" },
+        new AbortController().signal,
+      ).catch((err: unknown) => err);
+
+      return { result, calls };
+    };
+
+    // 1. resetTerminal: true -> calls pane.reset_terminal with expected_pid: 4000 BEFORE agent.start, and passes expected_pid: 4000 to agent.start.
+    const withReset = await runScenario({ resetTerminalCap: true });
+    expect(withReset.result).toMatchObject({ terminalId: "rex:block:b-1", paneId: "rex:block:b-1" });
+    const resetIdx = withReset.calls.findIndex((c) => c.method === "pane.reset_terminal");
+    const startIdx = withReset.calls.findIndex((c) => c.method === "agent.start");
+    expect(resetIdx).toBeGreaterThan(-1);
+    expect(startIdx).toBeGreaterThan(resetIdx);
+    expect(withReset.calls[resetIdx]?.params).toEqual({ pane_id: "rex:block:b-1", expected_pid: 4000 });
+    expect(withReset.calls[startIdx]?.params).toMatchObject({ pane_id: "rex:block:b-1", expected_pid: 4000 });
+
+    // 2. resetTerminal: false -> skips pane.reset_terminal completely.
+    const withoutReset = await runScenario({ resetTerminalCap: false });
+    expect(withoutReset.result).toMatchObject({ terminalId: "rex:block:b-1" });
+    expect(withoutReset.calls.some((c) => c.method === "pane.reset_terminal")).toBe(false);
+
+    // 3. pane.reset_terminal failure -> fails closed BEFORE agent.start with manual command.
+    const failedReset = await runScenario({
+      resetTerminalCap: true,
+      resetTerminalError: new BackendError("process_changed", "The foreground process in the terminal changed"),
+    });
+    expect(failedReset.result).toBeInstanceOf(LaunchError);
+    expect(String(failedReset.result)).toContain("Codex stopped, but resetting the terminal failed:");
+    expect(String(failedReset.result)).toContain("Run `codex --no-daemon` in the pane");
+    expect(failedReset.calls.some((c) => c.method === "agent.start")).toBe(false);
+
+    // 4. Uncertain post-write BackendErrors on agent.start -> observes and succeeds WITHOUT retrying agent.start.
+    for (const code of ["hc_timeout", "hc_closed", "hc_unavailable", "rex_timeout"]) {
+      const uncertain = await runScenario({
+        resetTerminalCap: false,
+        startError: new BackendError(code, `simulated ${code}`),
+      });
+      expect(uncertain.result, code).toMatchObject({ terminalId: "rex:block:b-1" });
+      expect(uncertain.calls.filter((c) => c.method === "agent.start"), code).toHaveLength(1);
+    }
+  });
 });

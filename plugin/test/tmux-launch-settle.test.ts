@@ -40,7 +40,9 @@ function launchedPane(timeline: Phase[]) {
       if (args[0] === "display-message") return ok(`${CWD}\n`);
       if (args[0] === "select-pane") paneTitle = args[args.indexOf("-T") + 1] ?? "";
       if (args[0] === "send-keys" && args[1] === "-l") written.push(args.at(-1)!);
-      if (args[0] === "send-keys" && args.at(-1) === "Enter") enteredAt ??= now;
+      if (args[0] === "send-keys" && (args.at(-1) === "Enter" || (args[1] === "-H" && args.at(-1) === "0d"))) {
+        enteredAt ??= now;
+      }
       if (args[0] === "list-panes" && created) {
         const command = phase().foreground === "codex" ? "codex" : "bash";
         return ok(["%1", "$1", "w", "@1", "shell", "0", "1", CWD, "100", "/dev/pts/1", command, paneTitle].join(SEP) + "\n");

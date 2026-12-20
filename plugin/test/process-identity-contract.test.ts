@@ -92,6 +92,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
       });
@@ -102,6 +103,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: true,
       });
@@ -112,6 +114,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: true,
         liveSessionRef: false,
       });
       expect(tmux.capabilities()).toEqual({
@@ -121,6 +124,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: false,
       });
@@ -133,6 +137,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
           terminalAttach: false,
           ansiScreenRead: true,
           nativeInterrupt: false,
+          resetTerminal: true,
           liveSessionRef: true,
         }),
         request: mockBackendRequest(async () => ({ type: "ok" })),
@@ -156,6 +161,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
       });
@@ -166,6 +172,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: true,
       });
@@ -176,6 +183,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: true,
         liveSessionRef: true,
       });
       expect(composite.capabilities("tmux:%1")).toEqual({
@@ -185,6 +193,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: false,
       });
@@ -197,6 +206,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: true,
+        resetTerminal: true,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
       });
@@ -210,6 +220,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: false,
         ansiScreenRead: false,
         nativeInterrupt: false,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: false,
       });
@@ -220,6 +231,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: false,
       });

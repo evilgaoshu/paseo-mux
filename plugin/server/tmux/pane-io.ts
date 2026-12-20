@@ -1,4 +1,4 @@
-import type { SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
+import type { SendKeysOptions, SendTextOptions, StartAgentParams } from "../backend/pane-backend.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
@@ -264,17 +264,15 @@ export class TmuxPaneIo {
   }
 
   async startAgent(
-    params: {
-      name?: string;
-      kind: string;
-      paneId?: string;
-      workspaceId?: string;
-      tabId?: string;
-      cwd?: string;
-      args?: readonly string[];
-    },
+    params: StartAgentParams,
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
+    if (
+      params.expectedPid !== undefined &&
+      (!Number.isSafeInteger(params.expectedPid) || params.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(params.expectedPid)}`);
+    }
     const extraArgs = params.args ?? [];
     const argv = mapAgentExecutable(params.kind, extraArgs, { backendLabel: "tmux", codexNoDaemon: true });
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f\u0080-\u009f]/.test(arg))) {
@@ -322,6 +320,11 @@ export class TmuxPaneIo {
         },
         { fresh: true },
       );
+      if (params.expectedPid !== undefined) {
+        if (proc.foreground_unknown || proc.foreground_process_group_id !== params.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      }
       if (!proc.foreground_unknown && detectTmuxAgentKind(proc, probes) !== null) {
         throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
       }
@@ -352,11 +355,13 @@ export class TmuxPaneIo {
       () => undefined,
     );
     if (reusingPane) {
-      // Clear any leftover buffered shell line input before typing the start command (never send C-c).
-      await this.execTmux(["send-keys", "-t", rawPane, "--", "C-e", "C-u"], { signal: options.signal });
+      // Clear any leftover buffered shell line input with raw 0x05 (Ctrl-E) + 0x15 (Ctrl-U) hex bytes
+      // so tmux extended-keys / CSI-u / modifyOtherKeys cannot encode C-e/C-u as escape sequences (never C-c).
+      await this.execTmux(["send-keys", "-H", "-t", rawPane, "05", "15"], { signal: options.signal });
     }
     await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", commandLine], { signal: options.signal });
-    await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
+    // Submit via raw 0x0d (CR) so extended-keys / Kitty flag 8 never encodes Enter as CSI-u.
+    await this.execTmux(["send-keys", "-H", "-t", rawPane, "0d"], { signal: options.signal });
     this.snapshots.invalidate();
 
     const agent: AgentInfo = {

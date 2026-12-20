@@ -1182,7 +1182,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
   });
 
-  it("agent.start with pane_id launches in-place via terminal.send + pendingLaunches so launchAgent succeeds without creating a duplicate terminal", async () => {
+  it("agent.start with pane_id launches in-place via framed AUTOMATIC_INPUT (\\x05\\x15<cmd>\\r) + pendingLaunches without terminal.send or duplicate terminal", async () => {
     let pollCount = 0;
     const labelsByAddr: Record<string, Record<string, string>> = {
       t10: { "herdr.space": "repo", "herdr.tab": "main" },
@@ -1224,7 +1224,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
         labelsByAddr[addr] = { ...(labelsByAddr[addr] ?? {}), ...(params.labels as Record<string, string>) };
         return { ok: true };
       })
-      .on("terminal.send", () => ({ turn: 0, started: true }));
+      .on("terminal.attach", () => ({ channel: 7, automatic_input: true }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
 
@@ -1247,13 +1247,16 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       paneId: "hc:t10",
       cwd: "/repo",
     });
-    // Exactly ONE terminal.run (for workspace.create) — agent.start launched in-place via terminal.send!
+    // Exactly ONE terminal.run (for workspace.create) — agent.start launched in-place via framed AUTOMATIC_INPUT, never terminal.send!
     expect(fake.calls.filter((c) => c.method === "terminal.run")).toHaveLength(1);
-    expect(fake.calls.find((c) => c.method === "terminal.send")?.params).toEqual({
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+    expect(fake.calls.find((c) => c.method === "terminal.attach")?.params).toMatchObject({
       terminal: "t10",
-      text: "claude",
-      force: false,
+      history: 0,
+      resumed: true,
     });
+    const autoFrames = fake.frames.filter((f) => f.channel === 7 && f.kind === HC_FRAME_KIND.AUTOMATIC_INPUT);
+    expect(autoFrames.map((f) => f.payload.toString("utf8"))).toEqual(["\x05\x15claude\r"]);
     expect(fake.calls.find((c) => c.method === "terminal.label")?.params).toEqual({
       terminal: "t10",
       labels: { "paseo.name": "paseo-test01" },
@@ -1265,7 +1268,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
   });
 
-  it("agent.start with pane_id rejects non-shell foreground, spoofed argv0, and null foreground before labeling or sending", async () => {
+  it("agent.start with pane_id rejects non-shell foreground, spoofed argv0, null foreground, and mismatched expected_pid before labeling or sending", async () => {
     let fg: { pid: number; name: string; argv: string[]; cwd: string } | null = {
       pid: 801,
       name: "vim",
@@ -1285,35 +1288,47 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
         foreground: fg,
       }))
       .on("terminal.label", () => ({ ok: true }))
-      .on("terminal.send", () => ({ turn: 0, started: true }));
+      .on("terminal.attach", () => ({ channel: 9, automatic_input: true }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
 
-    // 1. Non-shell foreground (`vim`) -> rejected with agent_pane_busy, zero terminal.label / terminal.send calls
+    // 1. Non-shell foreground (`vim`) -> rejected with agent_pane_busy, zero terminal.label / terminal.attach calls
     await expect(
       client.request("agent.start", { pane_id: "hc:t20", name: "paseo-1", kind: "claude" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
-    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
 
     // 2. Spoofed argv0 (`exec -a zsh python3`) -> kernel name is `python3`, rejected
     fg = { pid: 802, name: "python3", argv: ["zsh", "-i"], cwd: "/repo" };
     await expect(
       client.request("agent.start", { pane_id: "hc:t20", name: "paseo-2", kind: "claude" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
-    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
 
     // 3. Missing foreground (`null`) -> fail-closed, rejected
     fg = null;
     await expect(
       client.request("agent.start", { pane_id: "hc:t20", name: "paseo-3", kind: "claude" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
-    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
 
-    // 4. Idle shell (`zsh`) -> allowed
+    // 4. Idle shell (`zsh`) with wrong expected_pid -> rejected with process_changed, zero writes
     fg = { pid: 800, name: "/bin/zsh", argv: ["-zsh"], cwd: "/repo" };
-    const started = await client.request("agent.start", { pane_id: "hc:t20", name: "paseo-4", kind: "claude" });
+    await expect(
+      client.request("agent.start", { pane_id: "hc:t20", name: "paseo-bad-pid", kind: "claude", expected_pid: 999 }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
+
+    // 5. Idle shell (`zsh`) with matching expected_pid -> allowed, sends raw framed \x05\x15claude\r
+    const started = await client.request("agent.start", { pane_id: "hc:t20", name: "paseo-4", kind: "claude", expected_pid: 800 });
     expect(started).toMatchObject({ type: "agent_started", agent: { pane_id: "hc:t20", name: "paseo-4" } });
-    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach")).toHaveLength(1);
+    expect(
+      fake.frames
+        .filter((f) => f.channel === 9 && f.kind === HC_FRAME_KIND.AUTOMATIC_INPUT)
+        .map((f) => f.payload.toString("utf8")),
+    ).toEqual(["\x05\x15claude\r"]);
   });
 
   it("caps framed stream rxBuf, rejects oversized frame length header before buffering, and caps RPC buffer (#23 A1)", async () => {
@@ -1804,22 +1819,12 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
         }),
       ).toEqual({ type: "accepted" });
 
-      // 2. startAgent (in-pane terminal.send) also uses HC_SEND_TIMEOUT_MS and succeeds after 35s (> 15s).
-      sendDelayMs = 35_000;
-      agentMode = "shell";
-      const startPromise = client.startAgent({ name: "delayed-claude", kind: "claude", paneId: "hc:t6" });
-      await waitForSendCount(2);
-      await vi.advanceTimersByTimeAsync(35_000);
-      const started = AgentStartedResultSchema.parse(await startPromise);
-      expect(started.agent.name).toBe("delayed-claude");
-      expect(started.agent.pane_id).toBe("hc:t6");
-
-      // 3. A stalled terminal.send still times out cleanly past HC_SEND_TIMEOUT_MS (classifying as uncertain).
+      // 2. A stalled terminal.send still times out cleanly past HC_SEND_TIMEOUT_MS (classifying as uncertain).
       sendDelayMs = null;
       agentMode = "claude";
       const stalledPromise = client.agentPrompt({ target: "hc:t6", text: "stalled forever" });
       const stalledErrPromise = stalledPromise.then(() => null, (err: unknown) => err);
-      await waitForSendCount(3);
+      await waitForSendCount(2);
       await vi.advanceTimersByTimeAsync(HC_SEND_TIMEOUT_MS - 1);
       // Still pending just before HC_SEND_TIMEOUT_MS.
       let settledEarly = false;
@@ -2065,7 +2070,7 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
         throw { kind: "not_found", message: "not found" };
       })
       .on("terminal.label", () => ({ ok: true }))
-      .on("terminal.send", () => ({ turn: 1, started: true }));
+      .on("terminal.attach", () => ({ channel: 11, automatic_input: true }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
 
