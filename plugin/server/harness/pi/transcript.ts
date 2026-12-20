@@ -210,6 +210,8 @@ export function observePiBranch(branch: readonly PiEntry[]) {
         turnState = "idle";
       }
     }
+    // Like Pi itself: the last reply's usage is from before the compaction, so the size is unknown until the next one.
+    if (entry.type === "compaction") latestAssistantContextTokens = undefined;
     // Summary usage is distinct from assistant and explicit cache-warm records.
     const raw = record(message?.role === "assistant" || message?.role === "toolResult" ? message.usage :
       ["usage", "compaction", "branch_summary"].includes(entry.type) ? entry.usage : undefined);

@@ -15,6 +15,7 @@ export interface ClaudeUsageSummary {
   outputTokens?: number;
   totalCostUsd?: number;
   contextWindowUsedTokens?: number;
+  contextWindowUsedEstimated?: boolean;
   contextWindowMaxTokens?: number;
 }
 
@@ -58,6 +59,10 @@ export interface ClaudeObservationState {
   totalCacheRead: number;
   sawAnyTokenUsage: boolean;
   latestContextUsed?: number;
+  /** `latestContextUsed` is an estimate made at a compaction, until the next reply reports real usage. */
+  contextUsedEstimated: boolean;
+  /** Context of the session's first request: mostly the system prompt and tool definitions. */
+  firstContextUsed?: number;
   countedMessageIds: Set<string>;
 }
 
@@ -70,8 +75,21 @@ export function createClaudeObservationState(): ClaudeObservationState {
     totalOutput: 0,
     totalCacheRead: 0,
     sawAnyTokenUsage: false,
+    contextUsedEstimated: false,
     countedMessageIds: new Set(),
   };
+}
+
+/**
+ * Context size right after a compaction. Claude Code records no usage until the next reply, and its `postTokens` counts
+ * only the kept messages, so the session's first request stands in for the system prompt and tools. Unknown if either is
+ * missing: the size from before the compaction no longer applies.
+ */
+function contextUsedAfterCompaction(state: ClaudeObservationState, entry: ClaudeEntry): number | undefined {
+  const meta = record(entry.raw.compactMetadata) ?? record(entry.raw.compact_metadata);
+  const postTokens = count(meta?.postTokens ?? meta?.post_tokens);
+  if (!postTokens || state.firstContextUsed === undefined || state.latestContextUsed === undefined) return undefined;
+  return Math.min(postTokens + state.firstContextUsed, state.latestContextUsed);
 }
 
 export function foldClaudeObservation(state: ClaudeObservationState, entries: readonly ClaudeEntry[]): void {
@@ -166,7 +184,11 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         const turnCacheRead = count(rawUsage.cache_read_input_tokens) ?? 0;
         const turnCacheWrite = count(rawUsage.cache_creation_input_tokens) ?? 0;
         const turnContextUsed = turnInput + turnCacheRead + turnCacheWrite;
-        if (turnContextUsed > 0) state.latestContextUsed = turnContextUsed;
+        if (turnContextUsed > 0) {
+          state.latestContextUsed = turnContextUsed;
+          state.contextUsedEstimated = false;
+          state.firstContextUsed ??= turnContextUsed;
+        }
         if (!msgId || !state.countedMessageIds.has(msgId)) {
           if (msgId) state.countedMessageIds.add(msgId);
           state.sawAnyTokenUsage = true;
@@ -212,6 +234,9 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.turnState = "idle";
         state.lastTurnEnd = state.lastTurnEnd ?? "completed";
         state.lastTurnEndId = entry.id;
+      } else if (subtype === "compact_boundary") {
+        state.latestContextUsed = contextUsedAfterCompaction(state, entry);
+        state.contextUsedEstimated = state.latestContextUsed !== undefined;
       } else if (subtype === "api_error") {
         const isTransientRetry =
           entry.raw.isRetry === true ||
@@ -261,6 +286,7 @@ export function claudeObservationFromState(
             : {}),
           ...(options.totalCostUsd !== undefined ? { totalCostUsd: options.totalCostUsd } : {}),
           ...(state.latestContextUsed !== undefined ? { contextWindowUsedTokens: state.latestContextUsed } : {}),
+          ...(state.contextUsedEstimated ? { contextWindowUsedEstimated: true } : {}),
           ...(state.latestContextUsed !== undefined && contextWindowMaxTokens !== undefined
             ? { contextWindowMaxTokens }
             : {}),

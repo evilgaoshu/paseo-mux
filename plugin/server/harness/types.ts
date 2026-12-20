@@ -144,6 +144,8 @@ export interface TranscriptUsage {
   contextWindowMaxTokens?: number;
   /** `contextWindowMaxTokens` is only inferred from the model name; a window from the live model list is preferred. */
   contextWindowMaxInferred?: boolean;
+  /** `contextWindowUsedTokens` is estimated: the conversation was compacted and the model has not replied since. */
+  contextWindowUsedEstimated?: boolean;
 }
 
 export interface QuotaWindow {
