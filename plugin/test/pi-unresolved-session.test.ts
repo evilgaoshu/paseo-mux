@@ -15,8 +15,7 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { clearPiCompanionStatusCache } from "../server/harness/pi/companion-install.js";
 import { COMPANION_SOURCE } from "../server/harness/pi/companion-source.js";
 import {
-  PI_NO_SESSION_DESCRIPTION,
-  PI_NO_SESSION_NOTICE,
+  PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION,
   PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION,
   PI_UNRESOLVED_SESSION_NOTICE,
   PI_UNRESOLVED_SESSION_RELOAD_DESCRIPTION,
@@ -204,55 +203,6 @@ function createPiSession(options: {
 }
 
 describe("predictPiUnresolvableSessionRef (unit)", () => {
-  it("returns PI_NO_SESSION_NOTICE for --no-session across all backends (including remote) without reading local disk", async () => {
-    let hostTouched = false;
-    const poisonedHost = {
-      get home(): string {
-        hostTouched = true;
-        return "/should-never-be-read";
-      },
-      env: {},
-    };
-
-    const argvs: string[][] = [
-      ["pi", "--no-session"],
-      ["/opt/homebrew/bin/pi", "--model", "claude-sonnet", "--no-session"],
-      ["node", "--no-warnings", "/opt/pi/dist/cli.js", "--no-session"],
-      ["nodejs", "/opt/pi/cli.js", "--no-session"],
-      ["bun", "/opt/pi/cli.js", "--no-session"],
-      ["env", "FOO=1", "pi", "--no-session"],
-      ["env", "PI_CODING_AGENT_DIR=/custom/dir", "pi", "--no-session"],
-      ["env", "-i", "pi", "--no-session"],
-    ];
-
-    for (const argv of argvs) {
-      for (const caps of [capsWith(false), capsWith(true), capsWith(undefined), undefined]) {
-        for (const isRemote of [false, true]) {
-          expect(await predictPiUnresolvableSessionRef(argv, caps, { isRemote, host: poisonedHost })).toEqual({
-            unresolvable: true,
-            notice: PI_NO_SESSION_NOTICE,
-          });
-        }
-      }
-    }
-    expect(hostTouched).toBe(false);
-  });
-
-  it("does NOT treat --no-session after -- or as a flag value as --no-session", async () => {
-    const dir = await makeTempDir();
-    const host = { home: dir, env: {} };
-
-    for (const argv of [
-      ["pi", "--", "--no-session"],
-      ["pi", "--name", "--no-session"],
-      ["pi", "-n", "--no-session"],
-      ["pi", "--system-prompt", "--no-session"],
-    ]) {
-      // On liveSessionRef: true (local herdr-core), should return false (NOT PI_NO_SESSION_NOTICE).
-      expect(await predictPiUnresolvableSessionRef(argv, capsWith(true), { isRemote: false, host })).toBe(false);
-    }
-  });
-
   it("returns 'unknown' for remote panes without reading local disk", async () => {
     let hostTouched = false;
     const poisonedHost = {
@@ -278,43 +228,21 @@ describe("predictPiUnresolvableSessionRef (unit)", () => {
     expect(await predictPiUnresolvableSessionRef(["node", "/opt/pi/cli.js"], capsWith(true), { isRemote: false, host })).toBe(false);
   });
 
-  it("returns 'unknown' on liveSessionRef: false for empty argv, env overrides, relative --agent-dir, --session/-s, --extension/-e, or aborted signal", async () => {
+  it("never reads argv: a running Pi retitles itself `pi`, so flags are invisible and every argv gives the same answer", async () => {
     const dir = await makeTempDir();
     const host = { home: dir, env: {} };
-
-    const unknownArgvs: string[][] = [
-      [],
-      ["env"],
-      ["node"],
-      ["env", "-S", "pi"],
-      ["env", "-i", "pi"],
-      ["env", "-", "pi"],
-      ["env", "-u", "PI_CODING_AGENT_DIR", "pi"],
-      ["env", "--unset=PI_CODING_AGENT_DIR", "pi"],
-      ["env", "PI_CODING_AGENT_DIR=/custom/pi", "pi"],
-      ["env", "HOME=/other/home", "pi"],
-      ["env", "-u", "HOME", "pi"],
-      ["pi", "--agent-dir", "./relative-agent"],
-      ["pi", "--agent-dir=relative-agent"],
-      ["pi", "--agent-dir"],
-      ["pi", "--agent-dir="],
-      ["pi", "--session", "/tmp/foo.jsonl"],
-      ["pi", "--session=/tmp/foo.jsonl"],
-      ["pi", "-s", "abc12345"],
-      ["pi", "-s=abc12345"],
-      ["pi", "-sabc12345"],
-      ["pi", "--extension", "/tmp/ext.ts"],
-      ["pi", "--extension=/tmp/ext.ts"],
-      ["pi", "-e", "/tmp/ext.ts"],
-      ["pi", "-e=/tmp/ext.ts"],
-      ["pi", "-e/tmp/ext.ts"],
-    ];
-
-    for (const argv of unknownArgvs) {
-      expect(await predictPiUnresolvableSessionRef(argv, capsWith(false), { isRemote: false, host }), JSON.stringify(argv)).toBe("unknown");
+    const same = {
+      unresolvable: true,
+      notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION },
+    };
+    for (const argv of [[], ["pi"], ["pi", "--no-session"], ["pi", "--session", "/tmp/foo.jsonl"], ["node", "/opt/pi/cli.js", "-e", "/tmp/x.ts"]]) {
+      expect(await predictPiUnresolvableSessionRef(argv, capsWith(false), { isRemote: false, host }), JSON.stringify(argv)).toEqual(same);
+      expect(await predictPiUnresolvableSessionRef(argv, capsWith(true), { isRemote: false, host }), JSON.stringify(argv)).toBe(false);
     }
+  });
 
-    // Relative PI_CODING_AGENT_DIR in env also returns "unknown".
+  it("returns 'unknown' on liveSessionRef: false for a relative PI_CODING_AGENT_DIR or an aborted signal", async () => {
+    const dir = await makeTempDir();
     expect(
       await predictPiUnresolvableSessionRef(["pi"], capsWith(false), {
         isRemote: false,
@@ -322,10 +250,9 @@ describe("predictPiUnresolvableSessionRef (unit)", () => {
       }),
     ).toBe("unknown");
 
-    // Aborted signal returns "unknown".
     const ac = new AbortController();
     ac.abort();
-    expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host, signal: ac.signal })).toBe("unknown");
+    expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host: { home: dir, env: {} }, signal: ac.signal })).toBe("unknown");
   });
 
   it("tailors the open-time notice to companion state (missing, foreign, outdated, current) when session hook is absent", async () => {
@@ -333,23 +260,23 @@ describe("predictPiUnresolvableSessionRef (unit)", () => {
     const extDir = path.join(dir, ".pi", "agent", "extensions");
     const host = { home: dir, env: {} };
 
-    // 1. Missing extensions dir -> ENOENT -> install notice (also works through unrelated env wrapper).
-    for (const argv of [["pi"], ["env", "FOO=bar", "pi"], ["node", "/opt/pi/cli.js"]]) {
-      expect(await predictPiUnresolvableSessionRef(argv, capsWith(false), { isRemote: false, host })).toEqual({
-        unresolvable: true,
-        notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION },
-      });
-    }
+    // 1. Missing extensions dir -> ENOENT -> install notice.
+    expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host })).toEqual({
+      unresolvable: true,
+      notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION },
+    });
 
-    // 2. Foreign file at companion path -> install notice.
+    // 2. Foreign file at companion path -> replace notice (the Mux button is "Replace file", not "Install companion").
     await mkdir(extDir, { recursive: true });
     const companionPath = path.join(extDir, PI_COMPANION_NAME);
     await writeFile(companionPath, "// some unrelated file\n");
     clearPiCompanionStatusCache();
     expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host })).toEqual({
       unresolvable: true,
-      notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION },
+      notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION },
     });
+    expect(PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION).toContain("Replace file");
+    expect(PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION).not.toContain("Install companion");
 
     // 3. Outdated companion (marker present, stale contents) -> update notice.
     await writeFile(companionPath, `${PI_COMPANION_MARKER}\n// old version\n`);
@@ -367,17 +294,7 @@ describe("predictPiUnresolvableSessionRef (unit)", () => {
       notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_RELOAD_DESCRIPTION },
     });
 
-    // 5. Explicit absolute --agent-dir inspects that custom directory for hook and companion.
-    const customAgentDir = path.join(dir, "custom-pi");
-    await mkdir(path.join(customAgentDir, "extensions"), { recursive: true });
-    await writeFile(path.join(customAgentDir, "extensions", PI_COMPANION_NAME), `${PI_COMPANION_MARKER}\n// old\n`);
-    clearPiCompanionStatusCache();
-    expect(
-      await predictPiUnresolvableSessionRef(["pi", "--agent-dir", customAgentDir], capsWith(false), { isRemote: false, host }),
-    ).toEqual({
-      unresolvable: true,
-      notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION },
-    });
+    // 5. A relative companion path or unreadable companion file is "unknown", never a guessed wording (see the hook test).
   });
 
   it("returns 'unknown' when session hook exists on disk (file or symlink) or lstat fails with non-ENOENT error", async () => {
@@ -415,16 +332,13 @@ describe("predictPiUnresolvableSessionRef (unit)", () => {
       expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host })).toBe("unknown");
       await chmod(extDir, 0o755);
 
-      // Unreadable companion file inside readable extensions dir -> falls back safely to install notice.
+      // Unreadable companion file inside readable extensions dir -> "unknown" (which step fixes it is not known).
       const unreadableCompanion = path.join(extDir, PI_COMPANION_NAME);
       await writeFile(unreadableCompanion, COMPANION_SOURCE);
       await chmod(unreadableCompanion, 0o000);
       chmodRestores.push({ target: unreadableCompanion, mode: 0o644 });
       clearPiCompanionStatusCache();
-      expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host })).toEqual({
-        unresolvable: true,
-        notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION },
-      });
+      expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host })).toBe("unknown");
     }
   });
 });
@@ -634,28 +548,26 @@ describe("Pi unresolved-session-ref session lifecycle (#502)", () => {
     expect(assistantItems[0]!.type === "timeline.item" && assistantItems[0]!.item.type === "assistant_message" ? assistantItems[0]!.item.text : null).toBe("late reply");
   });
 
-  it("emits PI_NO_SESSION_NOTICE on open for --no-session even on herdr-core (liveSessionRef: true)", async () => {
+  it("does not warn at open when the backend already reports the session (hook ref on tmux), and never claims --no-session", async () => {
     const dir = await makeTempDir();
     const emptySock = await makeTempDir("pi-sock-");
     process.env.XDG_RUNTIME_DIR = emptySock;
+    const sessionFile = path.join(dir, "2026-12-20_hook.jsonl");
+    await writeFile(sessionFile, [piHeaderLine("hook-ref", BASE_CONFIG.cwd), piUserLine("u1", null, "hi")].join("\n") + "\n");
 
     const { session, events } = createPiSession({
-      agent: makePiAgent({ terminal_id: "hc:t-nosess", pane_id: "hc:t-nosess", agent_session: null }),
-      argv: ["pi", "--no-session"],
-      capabilities: capsWith(true),
+      agent: makePiAgent({
+        terminal_id: "tmux:%7",
+        pane_id: "tmux:%7",
+        agent_session: { source: "tmux:pi", agent: "pi", kind: "path", value: sessionFile },
+      }),
+      capabilities: capsWith(false),
       host: { home: dir, env: {} },
     });
-
     await session.open(BASE_CONFIG, "skip");
     expect(session.state.outcome).toBe("active");
-    const openUnresolved = unresolvedNoticesOf(events).filter((e) => !e.notice.dismissed);
-    expect(openUnresolved).toHaveLength(1);
-    expect(openUnresolved[0]!.notice).toEqual({
-      id: "unresolved-session-ref",
-      severity: "warning",
-      title: PI_UNRESOLVED_SESSION_TITLE,
-      description: PI_NO_SESSION_DESCRIPTION,
-    });
+    expect(session.state.binding.sessionRef).toEqual({ kind: "path", value: sessionFile });
+    expect(unresolvedNoticesOf(events)).toHaveLength(0);
   });
 
   it("defers open-time notice on remote panes (without reading local disk) and on FS read errors (never freezing), then emits fallback after Turn 1", async () => {
