@@ -18,6 +18,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - tmux and Rex: a message sent while something else on the screen repainted, such as Claude Code's startup logo animation, could stay unsent in the input box. Mux now verifies the input box again and presses Enter.
 - Fixed the Context window of Claude models with a native 1M window (Opus 4.7+, Sonnet 5+, Haiku 5.5, Fable) showing a 200k limit. Claude Code chats now count against the auto-compact window like `/context`, and Pi chats prefer the window from Pi's live model list over one guessed from the model name (#489).
 - Fixed the Context window still showing the size from before a compaction until the next reply, most visibly after Claude Code compacts while idle. Claude Code chats now show an estimate marked `~`, and Pi chats show no size, until then.
+- Pi: chats opened without an active Pi input companion, optional session hook, or live session ref (for example on `tmux` or Rex) no longer appear silently blank after turns run in the terminal; Mux now displays an actionable `unresolved-session-ref` warning explaining that history and replies are hidden and how to install, update, replace, or `/reload` the companion and reopen from Mux. The warning also names `--no-session`, which Mux cannot see because a running Pi rewrites its command line (#502).
 
 ## 0.5.0 (2026-12-14)
 
