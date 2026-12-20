@@ -279,7 +279,7 @@ describe("buildHealthCheckReport", () => {
 
     expect(report.environment).toEqual([
       { id: "plugin", label: "Mux plugin", version: "0.6.4", statusLabel: "0.6.4", tone: "success", warnings: [] },
-      { id: "paseo", label: "Paseo", version: "0.21.0", statusLabel: "0.21.0", tone: "success", warnings: [] },
+      { id: "paseo", label: "Paseo CLI (on PATH)", version: "0.21.0", statusLabel: "0.21.0", tone: "success", warnings: [] },
       { id: "node", label: "Node", version: "v22.14.0", statusLabel: "v22.14.0", tone: "success", warnings: [] },
     ]);
 
@@ -376,7 +376,7 @@ describe("buildHealthCheckReport", () => {
 
     expect(report.environment[1]).toEqual({
       id: "paseo",
-      label: "Paseo",
+      label: "Paseo CLI (on PATH)",
       version: null,
       statusLabel: "Version not detected",
       tone: "warning",

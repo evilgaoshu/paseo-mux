@@ -18,6 +18,9 @@ All notable changes to `paseo-mux` are documented in this file.
 - tmux and Rex: a message sent while something else on the screen repainted, such as Claude Code's startup logo animation, could stay unsent in the input box. Mux now verifies the input box again and presses Enter.
 - Fixed the Context window of Claude models with a native 1M window (Opus 4.7+, Sonnet 5+, Haiku 5.5, Fable) showing a 200k limit. Claude Code chats now count against the auto-compact window like `/context`, and Pi chats prefer the window from Pi's live model list over one guessed from the model name (#489).
 - Fixed the Context window still showing the size from before a compaction until the next reply, most visibly after Claude Code compacts while idle. Claude Code chats now show an estimate marked `~`, and Pi chats show no size, until then.
+- A Claude Code Deny or Stop row could keep reading `Awaiting confirmation` (`Deny sent to Claude Code via hook`) for good when the chat was closed, frozen or reloaded before the 15 s confirmation window ended. Such a row now settles to `Unconfirmed` (never to success), and a reopened chat still takes the hook's own result if it arrives in time (#505).
+- Codex: when Codex itself refuses a model switch (for example an unavailable model), the message no longer adds that the change "may have been applied". That sentence now appears only when the outcome is really unknown. Pi no longer repeats it twice (#505).
+- Health check: the Paseo row is now called **Paseo CLI (on PATH)**. It shows the version of the `paseo` command found on `PATH`, which can differ from the running daemon; the plugin API gives no way to read the daemon's own version (#505).
 
 ## 0.5.0 (2026-12-14)
 

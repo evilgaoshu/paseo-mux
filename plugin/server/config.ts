@@ -844,12 +844,17 @@ export class ConfigController {
         if (result.overlayReason) applyTerminalOverlayFromRejection(session, { reason: result.overlayReason });
         fail(result.message, result.code);
       } else {
-        // The change may have applied; settle the request first, then reconcile best-effort.
-        const suffix =
-          caps.transport === "tui-slash"
-            ? "The change may have been applied; check the terminal."
-            : "The change may have been applied; check the agent.";
-        fail(`${result.message} ${suffix}`, "uncertain");
+        // Settle the request first, then reconcile best-effort. Only an unknown outcome may say the change was applied:
+        // an agent that reported its own refusal did not apply it.
+        if (result.refused) {
+          fail(result.message, "rejected_by_agent");
+        } else {
+          const suffix =
+            caps.transport === "tui-slash"
+              ? "The change may have been applied; check the terminal."
+              : "The change may have been applied; check the agent.";
+          fail(`${result.message} ${suffix}`, "uncertain");
+        }
         if (result.overlayReason) applyTerminalOverlayFromRejection(session, { reason: result.overlayReason });
         if (supportsLiveReadConfig(this.adapter)) {
           const fresh = await this.read(READ_TIMEOUT_MS);

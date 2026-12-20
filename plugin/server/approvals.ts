@@ -26,6 +26,7 @@ import {
 import { readOnlyQuestionNotice } from "./approvals-questions.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability } from "./observability.js";
+import { replayedPendingSince, stalePendingIds } from "./approvals-pending.js";
 
 const approvalsLog = createLogger("approvals");
 
@@ -82,7 +83,8 @@ export class ApprovalController {
   private closed = false;
   private queue: Promise<void> = Promise.resolve();
   private readonly notices = new Set<string>();
-  private readonly pendingConfirmations = new Set<string>();
+  /** Decision row id -> when this controller started waiting for its confirmation (ms, session clock). */
+  private readonly pendingConfirmations = new Map<string, number>();
   private confirmingNoticeActive = false;
 
   private static readonly CONFIRMING_NOTICE_ID = "approval-confirming";
@@ -155,7 +157,29 @@ export class ApprovalController {
 
   /** Re-send persisted decision rows so they survive a plugin reload. */
   replay(): void {
-    for (const stored of this.decisions) this.emitRow(stored.id, stored.data);
+    const now = this.clockNow();
+    for (const stored of this.decisions) {
+      this.emitRow(stored.id, stored.data);
+      // Still waiting for evidence when the session went away: the adapter may still track it, so keep listening.
+      if (stored.data.confirmation === "pending") this.pendingConfirmations.set(stored.id, replayedPendingSince(stored.data.at, now));
+    }
+    // A read-only chat observes nothing, so nothing can settle a row there but this.
+    this.settleStalePending(!this.active());
+    if (this.pendingConfirmations.size > 0) this.startLoop({ skipImmediate: true });
+  }
+
+  private clockNow(): number { return (this.session.deps.now ?? Date.now)(); }
+
+  /** A row still waiting past the bound (or at all, with `force`) gets no evidence any more: `unconfirmed`, never success. */
+  private settleStalePending(force = false): void {
+    for (const id of stalePendingIds(this.pendingConfirmations, this.clockNow(), force)) {
+      this.pendingConfirmations.delete(id);
+      const stored = this.decisions.find((entry) => entry.id === id);
+      if (stored?.data.confirmation !== "pending") continue;
+      stored.data = { ...stored.data, confirmation: "unconfirmed" };
+      this.emitRow(id, stored.data);
+      this.session.persist();
+    }
   }
 
   /** First read after open validation; decides whether this chat has approvals at all. */
@@ -248,7 +272,8 @@ export class ApprovalController {
   /** The harness can no longer be trusted (frozen, closed, replaced): take every card down. */
   withdrawAll(reason: string): void {
     if (this.closed) return;
-    this.pendingConfirmations.clear();
+    // Nothing observes the harness any more, so no confirmation evidence can arrive for a row still waiting for it.
+    this.settleStalePending(true);
     this.adapter.cancelPendingHookApprovals?.(this.session.state.binding.terminalId, reason, "fallback");
     for (const card of [...this.cards.values()]) {
       if (card.state === "open") void this.withdraw(card, `Card withdrawn: ${reason}; decide in the terminal`, `Card withdrawn: ${reason}; decide in the terminal`);
@@ -317,6 +342,7 @@ export class ApprovalController {
   }
 
   private async pollNow(): Promise<void> {
+    if (this.enabled !== "off" && this.active()) this.settleStalePending();
     if (this.enabled === "off" || !this.active() || !this.session.state.connected) return;
     const target = this.target();
     const snapshot = this.adapter.snapshotApprovals;
@@ -523,7 +549,7 @@ export class ApprovalController {
       const evicted = list.splice(0, list.length - MAX_DECISIONS);
       for (const item of evicted) this.pendingConfirmations.delete(item.id);
     }
-    if (data.confirmation === "pending") this.pendingConfirmations.add(card.id);
+    if (data.confirmation === "pending") this.pendingConfirmations.set(card.id, this.clockNow());
     else this.pendingConfirmations.delete(card.id);
     this.emitRow(card.id, data);
     this.session.persist();
