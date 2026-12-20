@@ -437,7 +437,23 @@ function finishTurn(promptText, replyText = `echo: ${promptText}`) {
     stop_hook_active: false,
   });
   logEvent({ event: "turn_completed", text: promptText, queuedCount: queuedSteers.length });
+  drainNextSteer();
+}
 
+/** Esc mid-turn, as real Claude Code 2.1.332+ records it: a harness-written interrupt row, no reply and no Stop hook. */
+function interruptTurn() {
+  appendJsonl({
+    type: "user",
+    rowSource: "harness",
+    message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+  });
+  working = false;
+  render();
+  logEvent({ event: "turn_interrupted" });
+  drainNextSteer();
+}
+
+function drainNextSteer() {
   if (queuedSteers.length > 0) {
     const nextSteer = queuedSteers.shift();
     activeTimer = setTimeout(() => {
@@ -911,7 +927,7 @@ function handleStandaloneEsc() {
     clearInterval(activeTimer);
     clearTimeout(activeTimer);
     activeTimer = null;
-    finishTurn("interrupted", "interrupted(esc)");
+    interruptTurn();
   }
 }
 
