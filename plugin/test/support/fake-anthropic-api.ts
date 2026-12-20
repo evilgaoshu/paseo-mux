@@ -39,6 +39,12 @@ const typedTexts = (message: ApiMessage): string[] =>
     ? blocksOf(message.content).flatMap((b) => (b.type === "text" && isTyped((b.text ?? "").trim()) ? [(b.text ?? "").trim()] : []))
     : [];
 
+/**
+ * No real model answers at once. When one does, herdr-core can miss the whole turn and then spends about 5 s waiting for
+ * it to start before `terminal.send` returns.
+ */
+const ANSWER_DELAY_MS = 500;
+
 type Answer = { text: string; hold?: string } | { command: string };
 
 function answerFor(messages: ApiMessage[]): Answer {
@@ -83,7 +89,9 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
       // Side requests (titles, summaries) carry no tools and are not part of the conversation.
       const main = (body.tools?.length ?? 0) > 0;
       if (main) conversation = body.messages;
-      sendAnswer(res, `${++counter}`, body.model, body.stream === true, main ? answerFor(body.messages) : { text: "ok" });
+      const answer: Answer = main ? answerFor(body.messages) : { text: "ok" };
+      const id = `${++counter}`;
+      setTimeout(() => sendAnswer(res, id, body.model, body.stream === true, answer), ANSWER_DELAY_MS);
     });
   });
 

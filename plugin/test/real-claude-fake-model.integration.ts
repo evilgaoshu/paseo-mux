@@ -88,6 +88,8 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       const terminalId = (await overviewRow().catch(() => undefined))?.terminalId;
       const screen = terminalId ? await sandbox.readScreen(terminalId).catch(String) : "(no pane)";
       console.log(`[${backend}] screen when "${task.name}" failed:\n${screen}\ntyped so far: ${JSON.stringify(api.userTexts())}`);
+      const logs = await sandbox.client.getPluginLogs("paseo-mux").catch(() => []);
+      console.log(`plugin warnings:\n${logs.map((l) => l.message).filter((m) => /level=(warn|error)/.test(m)).join("\n")}`);
     });
 
     afterAll(async () => {
@@ -102,17 +104,9 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       // The startup dialog counts as a turn, and messages are refused until it has ended.
       await waitFor("the startup turn to end", async () => ((await overviewRow())?.finishedUnseen ? true : undefined));
       await waitForIdle();
-      // Claude plays a logo animation for about a second after it starts. On tmux and Rex a message sent meanwhile can
-      // stay unsent in the input box, because Enter is refused once anything on the screen has changed. That is a
-      // known product bug; drop this wait when it is fixed.
-      const { terminalId } = (await overviewRow())!;
-      await waitFor("the startup animation to end", async () => {
-        const before = await sandbox.readScreen(terminalId);
-        await new Promise((r) => setTimeout(r, 1_000));
-        return (await sandbox.readScreen(terminalId)) === before ? true : undefined;
-      });
     }, 60_000);
 
+    // On tmux the first message usually meets Claude's startup logo animation.
     it("delivers messages once and shows each reply once", async () => {
       const messages = ["hello", "first line\nsecond line", "你好，世界"];
       for (const text of messages) {

@@ -14,6 +14,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - tmux: `+ New` no longer reports an agent as ready before it takes terminal input. A CLI that exited early (for example on a configuration error) could leave the first prompt to be run by the shell; the launch now fails with the CLI's own output instead.
 - Codex on tmux and Rex: prompts are sent as a real paste. Codex took fast typing for a paste and swallowed the Enter that followed, leaving the prompt unsent in the composer.
+- tmux and Rex: a message sent while something else on the screen repainted, such as Claude Code's startup logo animation, could stay unsent in the input box. Mux now verifies the input box again and presses Enter.
 - Fixed the Context window of Claude models with a native 1M window (Opus 4.7+, Sonnet 5+, Haiku 5.5, Fable) showing a 200k limit. Claude Code chats now count against the auto-compact window like `/context`, and Pi chats prefer the window from Pi's live model list over one guessed from the model name (#489).
 - Fixed the Context window still showing the size from before a compaction until the next reply, most visibly after Claude Code compacts while idle. Claude Code chats now show an estimate marked `~`, and Pi chats show no size, until then.
 
