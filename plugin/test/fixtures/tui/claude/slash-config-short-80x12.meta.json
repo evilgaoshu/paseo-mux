@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-config-short-80x12",
+  "description": "Claude /config panel in short 80x12 viewport where footer scrolls off leaving top `▔` border and tab header (safe mode, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 80,
+    "rows": 12
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--bare"
+  ],
+  "capturedAt": "2026-12-20T12:28:07.124Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "c9adb593a42d5d762142375b59bdc11f9a22ccc6f4f1c30a15683af003cf0342"
+}

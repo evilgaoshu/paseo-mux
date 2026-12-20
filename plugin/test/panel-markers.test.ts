@@ -48,16 +48,28 @@ interface FixtureManifest {
 /** Real slash-panel fixtures where an interactive panel/modal/sidebar/editor stays open (`observed.json` `overlay_left_open: true`). */
 const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
   claude: new Set([
+    "slash-config-collapsed-80x24",
+    "slash-config-expanded-120x70",
+    "slash-config-no-results-80x24",
+    "slash-config-search-80x24",
+    "slash-config-short-80x12",
     "slash-cost-5.0s",
     "slash-diff-5.0s",
     "slash-export-5.0s",
     "slash-fast-5.0s",
     "slash-keybindings-5.0s",
+    "slash-model",
+    "slash-model-narrow80",
+    "slash-status-80x24",
   ]),
   codex: new Set([
     "slash-btw-1.5s",
     "slash-diff-1.5s",
+    "slash-model",
+    "slash-model-effort",
+    "slash-model-narrow80",
     "slash-new-1.5s",
+    "slash-resume-80x24",
     "slash-status-1.5s",
   ]),
   agy: new Set([
@@ -162,6 +174,11 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
 
     const adversarialProse = [
       "The user can press esc to close the dialog in vim.",
+      "The user can press esc to go back in settings.",
+      "Press esc to clear the search filter.",
+      "  esc to go back",
+      "  esc to clear",
+      "  esc again to clear",
       "Use enter select · esc back in your TUI docs.",
       "Note: esc to cancel stops the current request.",
       "Run Keyboard: foo bar in docs.",
@@ -176,7 +193,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 15 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 27 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -188,7 +205,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(15);
+    expect(checkedSlashPanels).toBe(27);
 
     for (const stepFile of CODEX_OPEN_PICKER_STEPS) {
       const screen = await readFixtureScreen(stepFile);
@@ -235,24 +252,70 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     // 1. Claude: verbatim panel markers in transcript immediately above the composer must NOT false-positive.
     const claudeQuoted = insertAboveFirstRule(claudeIdle, [
       "● Here are the footer strings from the docs:",
+      "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
       "  esc to close",
       "  ←/→ to switch · esc to close",
       "  ↑/↓ to navigate · enter to select · esc to cancel",
+      "  ↑/↓ to navigate · enter to select · esc to go back",
+      "  ↓ to navigate · ↑ to switch tabs · esc to go back",
+      "  ↓ to navigate · ↑ to switch tabs · esc to clear",
+      "  Select model",
+      "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel",
       "  esc to cancel",
       "  Settings  Status   Config   Usage   Stats",
     ]);
     expect(claudeAdapter.detectTerminalPanelMarker!(claudeQuoted)).toBe(false);
     expect(await inspectOverlayOnScreen(claudeAdapter, claudeQuoted)).toBe("closed");
 
-    // Claude: multiline draft quoting `esc to close` inside composer must NOT trigger panel marker.
+    // Claude: multiline draft quoting `esc to close`, `esc to go back`, `esc to clear`, or Settings header inside composer must NOT trigger panel marker.
     const claudeDraftQuotingMarker = [
       "────────────────────────────────────────────────────────────────────────",
-      "❯ Explain what this footer means:",
+      "❯ Explain what these footers mean:",
+      "  ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+      "  Settings  Status   Config   Usage   Stats",
       "  esc to close",
+      "  ↓ to navigate · ↑ to switch tabs · esc to go back",
+      "  ↓ to navigate · ↑ to switch tabs · esc to clear",
       "────────────────────────────────────────────────────────────────────────",
       "  ? for shortcuts",
     ].join("\n");
     expect(claudeAdapter.detectTerminalPanelMarker!(claudeDraftQuotingMarker)).toBe(false);
+
+    // Claude: composer draft after first Esc shows `esc again to clear` above the composer — must NOT trigger panel marker.
+    const claudeDraftEscAgainToClear = [
+      "                                                            esc again to clear",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "❯ some draft text",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "  ⏸ manual mode on",
+    ].join("\n");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeDraftEscAgainToClear)).toBe(false);
+    expect(await inspectOverlayOnScreen(claudeAdapter, claudeDraftEscAgainToClear)).toBe("closed");
+
+    // Claude: /config submenu (`Theme`) and top-clipped /config panels (top `▔` border and header scrolled off) STILL detect via structured footers.
+    const claudeConfigTopClipped = stripAnsi(
+      await readFixtureScreen("claude/slash-config-collapsed-80x24.screen.txt"),
+    )
+      .split(/\r?\n/)
+      .slice(5)
+      .join("\n");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeConfigTopClipped)).toBe(true);
+    const claudeConfigSearchTopClipped = stripAnsi(
+      await readFixtureScreen("claude/slash-config-search-80x24.screen.txt"),
+    )
+      .split(/\r?\n/)
+      .slice(5)
+      .join("\n");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeConfigSearchTopClipped)).toBe(true);
+    const claudeConfigThemeSubmenu = [
+      "▔".repeat(80),
+      "  Theme",
+      "  Choose the text style that looks best with your terminal",
+      "  ❯ ✔ Dark mode",
+      "      Light mode",
+      "  ↑/↓ to navigate · enter to select · esc to go back",
+    ].join("\n");
+    expect(claudeAdapter.detectTerminalPanelMarker!(claudeConfigThemeSubmenu)).toBe(true);
 
     // Claude: floating /diff panel with transcript above it STILL detects, and standalone floating box STILL detects.
     const claudeDiffWithTranscript = [
@@ -271,8 +334,12 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     // 2. Codex: verbatim panel markers in transcript above bordered OR unbordered composer (including below a markdown rule).
     const codexQuoted = insertAboveFirstRule(codexIdle, [
       "Here are the Codex key hints:",
+      "  Select Model and Effort",
+      "  Select Reasoning Level for GPT-6.3-Astra",
       "  esc close",
       "  enter select · esc back",
+      "  enter resume   esc exit   ⌃c exit   tab focus   ←/→ option",
+      "  enter default · s session · esc back",
       "  ←/→ tabs · ↑/↓/j/k select · esc close",
     ]);
     expect(codexAdapter.detectTerminalPanelMarker!(codexQuoted)).toBe(false);
@@ -282,6 +349,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       "Codex reply:",
       "────────────────────────────────────────────────────────",
       "  enter select · esc back",
+      "  enter resume   esc exit   ⌃c exit   tab focus   ←/→ option",
       "  ←/→ tabs · ↑/↓/j/k select · esc close",
       "  esc close",
       "› Ask Codex to do anything",
@@ -445,5 +513,59 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     expect(piAdapter.detectTerminalPanelMarker!(`User: Do you want to allow this?\n${piModelPanel}`)).toBe(true);
     expect(piAdapter.detectTerminalPanelMarker!(`Do you want to allow this?\n${piModelPanel}`)).toBe(true);
     expect(piAdapter.detectTerminalPanelMarker!(`Trust project folder?\n${piModelPanel}`)).toBe(true);
+  });
+
+  it("refuses prompt sends with not_written (zero terminal writes) on tmux/Rex when Claude /config, /status, or Codex /resume is open (#499)", async () => {
+    const cases: Array<{ adapter: HarnessAdapter; screenFile: string }> = [
+      { adapter: claudeAdapter, screenFile: "claude/slash-config-collapsed-80x24.screen.txt" },
+      { adapter: claudeAdapter, screenFile: "claude/slash-config-search-80x24.screen.txt" },
+      { adapter: claudeAdapter, screenFile: "claude/slash-config-no-results-80x24.screen.txt" },
+      { adapter: claudeAdapter, screenFile: "claude/slash-config-short-80x12.screen.txt" },
+      { adapter: claudeAdapter, screenFile: "claude/slash-config-expanded-120x70.screen.txt" },
+      { adapter: claudeAdapter, screenFile: "claude/slash-status-80x24.screen.txt" },
+      { adapter: codexAdapter, screenFile: "codex/slash-resume-80x24.screen.txt" },
+    ];
+
+    for (const { adapter, screenFile } of cases) {
+      const screen = await readFixtureScreen(screenFile);
+      const writes: string[] = [];
+      const ac = new AbortController();
+      const ctx = {
+        request: mockBackendRequest(async (method) => {
+          if (method === "pane.read") {
+            return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+          }
+          writes.push(method);
+          throw new Error(`unexpected write method ${method} for ${screenFile}`);
+        }),
+        signal: ac.signal,
+        // tmux/Rex-like capabilities: requireRecognisedInputBox is false, so panel-marker detection
+        // is the gate that prevents falling through to `agent.prompt` and typing into Search settings.
+        capabilities: () => ({
+          closePane: true,
+          processIdentity: { local: true, remote: false },
+          guardedWrite: "best-effort" as const,
+          terminalAttach: true,
+          ansiScreenRead: true,
+          nativeInterrupt: false,
+          liveSessionRef: false,
+          requireRecognisedInputBox: false,
+        }),
+      };
+      const target = { paneId: "tmux:%1", terminalId: "tmux:%1", pid: 4242, instanceId: "4242@1", ref: null };
+
+      const preCheck = await adapter.checkPromptInput!(target, "should-be-blocked-by-panel", ctx);
+      expect(preCheck, `${screenFile} checkPromptInput`).toMatchObject({
+        type: "rejected",
+        reason: "terminal_panel_open",
+      });
+
+      const delivered = await adapter.submitPrompt(target, "should-be-blocked-by-panel", ctx);
+      expect(delivered, `${screenFile} submitPrompt`).toMatchObject({
+        type: "rejected",
+        reason: "terminal_panel_open",
+      });
+      expect(writes, `${screenFile} must issue zero write RPCs`).toEqual([]);
+    }
   });
 });
