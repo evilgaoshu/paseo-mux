@@ -102,6 +102,15 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       // The startup dialog counts as a turn, and messages are refused until it has ended.
       await waitFor("the startup turn to end", async () => ((await overviewRow())?.finishedUnseen ? true : undefined));
       await waitForIdle();
+      // Claude plays a logo animation for about a second after it starts. On tmux and Rex a message sent meanwhile can
+      // stay unsent in the input box, because Enter is refused once anything on the screen has changed. That is a
+      // known product bug; drop this wait when it is fixed.
+      const { terminalId } = (await overviewRow())!;
+      await waitFor("the startup animation to end", async () => {
+        const before = await sandbox.readScreen(terminalId);
+        await new Promise((r) => setTimeout(r, 1_000));
+        return (await sandbox.readScreen(terminalId)) === before ? true : undefined;
+      });
     }, 60_000);
 
     it("delivers messages once and shows each reply once", async () => {
