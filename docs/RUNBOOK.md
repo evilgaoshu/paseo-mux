@@ -454,9 +454,10 @@ Overview pane list is wrong
 
 ```
 Chat opened, but prior history is empty or new replies do not appear in timeline
-├─ Chat shows notice `id: "unresolved-session-ref"` ("Codex replies are hidden in this chat")
-│  └─ Codex started with `daemon_auto_start` enabled in `config.toml` on a backend without `capabilities.liveSessionRef` (e.g. `tmux` or `Rex` without `--no-daemon`), OR launched with `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `-a never`.
-│     In daemon mode the foreground Codex PID does not hold the rollout/lock FDs, so `/proc/<pid>/fd` and `lsof` cannot find it (`plugin/server/harness/codex/session-prediction.ts`, `plugin/server/harness/codex/paths.ts`, `plugin/server/session.ts`).
+├─ Chat shows notice `id: "unresolved-session-ref"` ("Codex replies are hidden in this chat" or "Pi history and replies are hidden in this chat")
+│  ├─ Codex: started with `daemon_auto_start` enabled in `config.toml` on a backend without `capabilities.liveSessionRef` (e.g. `tmux` or `Rex` without `--no-daemon`), OR launched with `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `-a never`.
+│  │  In daemon mode the foreground Codex PID does not hold the rollout/lock FDs, so `/proc/<pid>/fd` and `lsof` cannot find it (`plugin/server/harness/codex/session-prediction.ts`, `plugin/server/harness/codex/paths.ts`, `plugin/server/session.ts`).
+│  └─ Pi: running without an active Pi input companion, optional Pi session hook (`paseo-mux-tmux-session.ts`), or live OSC 7577 ref (local `tmux`/`Rex`, remote panes, or `--no-session`, which Mux cannot see because a running Pi retitles itself `pi` and so hides its argv; every notice names it). Pi closes its `.jsonl` FD after each write and writes no PID/lock file, so Mux never guesses by cwd/mtime (`plugin/server/harness/pi/session-prediction.ts`, `plugin/server/harness/pi/adapter.ts`). Install/update the companion, run `/reload` in Pi (or restart it), and reopen the chat from Mux (reloading the companion freezes the old degraded chat with `input_identity_changed`).
 │
 ├─ Bound chat stayed empty for ~5 s, then suddenly loaded
 │  └─ `bind()` holds `pendingHistory` until the client sends `mux.chat.ready({ terminalId })` (`plugin/server/session.ts`, `plugin/server/rpc-reconnect.ts`; logs `[paseo-mux:transcript] level=info event=bind_history_ready terminalId=... flushed=...`) or `BIND_HISTORY_FALLBACK_MS = 5000` ms fires (logs `[paseo-mux:transcript] level=warn event=bind_history_fallback_flushed paneId=... terminalId=... adapter=... delayMs=...` and increments `observability.transcript.bindFallbackFlushes`; always hits the 5 s fallback for cross-host binds; `plugin/client/ui/remote-open.ts`).
