@@ -453,8 +453,10 @@ export class PromptController {
     try {
       await run;
     } finally {
-      if (this.inFlight === run) this.inFlight = null;
-      this.endedSteer = null;
+      if (this.inFlight === run) {
+        this.inFlight = null;
+        this.endedSteer = null;
+      }
     }
   }
 
@@ -491,6 +493,8 @@ export class PromptController {
     state.admitting = true;
     const generation = state.generation;
     let reserved = false;
+    /** A nested admission took over and has already released `admitting`, which may belong to another prompt by now. */
+    let handedOver = false;
     let pastedCount = 0;
     try {
       const agent = await session.validateAgent();
@@ -520,7 +524,7 @@ export class PromptController {
       const baselineUserIds = new Set(snapshot?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
-          if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) return;
+          if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) { handedOver = true; return; }
           return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
         }
         if (agent.agent_status === "blocked") {
@@ -604,7 +608,7 @@ export class PromptController {
         }
         if (isSteer) {
           if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
-            if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) return;
+            if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) { handedOver = true; return; }
             return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
           }
           if (postSaveAgent.agent_status === "blocked") {
@@ -704,7 +708,7 @@ export class PromptController {
       }
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
-          if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) return;
+          if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) { handedOver = true; return; }
           return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
         }
       } else {
@@ -880,7 +884,7 @@ export class PromptController {
         );
       }
     } finally {
-      state.admitting = false;
+      if (!handedOver) state.admitting = false;
     }
   }
 

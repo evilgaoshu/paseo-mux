@@ -331,6 +331,32 @@ describe("a steer that reaches a turn which has just ended (#504)", () => {
     } finally { r.session.close(); }
   });
 
+  it("does not release the admission of a message that started as soon as this one was delivered", async () => {
+    const r = await rig();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await r.startTurn("turn-1", "task", 2);
+      r.duringAdmission.run = () => r.finishTurn(3);
+      const first = steer(r, "steer-1", "follow up");
+      for (let i = 0; i < 100_000 && r.session.state.admitting; i++) await Promise.resolve();
+      expect(resultOf(r, "steer-1")).toMatchObject([{ type: "steer" }]);
+      // The very first moment another message can be admitted: it must keep its reservation while it is being checked.
+      r.duringAdmission.run = () => gate;
+      const second = steer(r, "steer-2", "second");
+      expect(r.session.state.admitting).toBe(true);
+      await first;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(r.session.state.admitting).toBe(true);
+      await steer(r, "steer-3", "third");
+      expect(r.submissions.some((s) => s.text === "third")).toBe(false);
+      expect(resultOf(r, "steer-3")).toMatchObject([{ type: "failed", error: { code: "not_written" } }]);
+      release();
+      await second;
+      expect(r.session.state.admitting).toBe(false);
+    } finally { release(); r.session.close(); }
+  });
+
   it("still steers into a turn that is running, as before", async () => {
     const r = await rig();
     try {
