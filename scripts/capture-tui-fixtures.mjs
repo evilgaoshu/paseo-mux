@@ -888,7 +888,7 @@ function createHostCodexAuthSeed() {
  * @param {string | Record<string, ReadonlyArray<{ name: string; input: Record<string, unknown> }>>} planSpec
  * @returns {Promise<{ baseUrl: string; close: () => Promise<void> }>}
  */
-async function startFakeAnthropicMessagesServer(planSpec) {
+async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done") {
   /** @type {Record<string, ReadonlyArray<{ name: string; input: Record<string, unknown> }>>} */
   const triggerMap =
     typeof planSpec === "string"
@@ -965,7 +965,7 @@ async function startFakeAnthropicMessagesServer(planSpec) {
       if (toolCalls.length === 0) {
         events.push(
           { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: defaultText } },
           { type: "content_block_stop", index: 0 },
         );
       }
@@ -1323,6 +1323,19 @@ function inputBoxSteps(agent, readyPattern) {
         expectedVerifyPasted: { text: "please review @src/app", ok: false, reason: "completion_menu", stripAnsi: true },
         run: typedAfterSettle("please review @src/app"),
       },
+      {
+        scenario: "input-slash-single",
+        description: "Slash popup filtered by `/keyb` leaving a single cursor-highlighted candidate row (`/keybindings`)",
+        input: "send-keys -l '/keyb'",
+        expectedInputBox: {
+          kind: "completion_menu",
+          menuKind: "slash",
+          text: "/keyb",
+          highlightedSlashIncludes: "/keybindings",
+        },
+        expectedVerifyPasted: { text: "/keyb", ok: false, reason: "completion_menu", stripAnsi: true },
+        run: typed("/keyb", /^\s+❯ \/keybindings\s{2,}\S/m),
+      },
     );
   }
   return steps;
@@ -1428,6 +1441,220 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           },
           interact: step.run,
         });
+      }
+      for (const geom of [
+        { scenario: "slash-model", description: "Interactive /model selector panel at 120x40" },
+        { scenario: "slash-model-narrow80", description: "Interactive /model selector panel at 80x24", cols: 80, rows: 24 },
+      ]) {
+        specs.push({
+          agent: "claude",
+          scenario: geom.scenario,
+          description: `${geom.description} (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, zero tokens, dismissed with Esc)`,
+          expectedStatus: "idle",
+          expectedDialog: false,
+          expectedInputBox: { kind: "unknown" },
+          captureMode: "safe",
+          isolatedConfig: true,
+          gitInit: true,
+          captureAnsi: true,
+          input: "/model",
+          ...(geom.cols ? { cols: geom.cols } : {}),
+          ...(geom.rows ? { rows: geom.rows } : {}),
+          argv: ["claude"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            ANTHROPIC_BASE_URL: "http://127.0.0.1:1",
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true } },
+              }),
+            );
+          },
+          interact: async ({ sendText, sendKeys, sleep, waitFor }) => {
+            if ((await waitFor(/Try "|^❯/m, 15_000)) === null) return null;
+            await sendText("/model");
+            await sleep(400);
+            await sendKeys(["Enter"]);
+            const screen = await waitFor(/Select model[\s\S]*enter to save\s*·\s*esc to cancel/i, 12_000);
+            await sendKeys(["Escape"]).catch(() => undefined);
+            return screen;
+          },
+        });
+      }
+      {
+        // Issue #503: Claude Code history containing `❯ /model` + `⎿  Set model to …` directly above the
+        // input box (bridged by the above-box hint/status line in full viewports or short panes).
+        // Strictly zero tokens: local loopback fake Anthropic API + isolated CLAUDE_CONFIG_DIR; Enter is never pressed on the final draft.
+        const viewportFillReply = Array.from(
+          { length: 28 },
+          (_, i) => `Line ${String(i + 1).padStart(2, "0")}: fixture transcript output for viewport fill.`,
+        ).join("\n");
+        const tinyPngBytes = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+          "base64",
+        );
+        /** @type {Map<string, () => Promise<void>>} */
+        const slashHistoryFakeServers = new Map();
+        /**
+         * @type {Array<{
+         *   scenario: string;
+         *   description: string;
+         *   input: string;
+         *   rows?: number;
+         *   useFakeTurn: boolean;
+         *   expectedInputBox: ExpectedInputBoxSpec;
+         *   expectedVerifyPasted: ExpectedVerifyPastedSpec;
+         *   enterFinalDraft: (ctx: InteractContext) => Promise<string | null>;
+         * }>}
+         */
+        const slashHistoryScenarios = [
+          {
+            scenario: "input-after-slash-history-draft",
+            description:
+              "Plain-text draft in input box after viewport-filling turn and `/model` history (`❯ /model` + `⎿ Set model to …` above the input border; issue #503)",
+            input: "1 fake turn -> /model -> Enter -> send-keys -l 'fix the failing parser test'",
+            useFakeTurn: true,
+            expectedInputBox: { kind: "draft", text: "fix the failing parser test" },
+            expectedVerifyPasted: { text: "fix the failing parser test", ok: true, stripAnsi: true },
+            enterFinalDraft: async (ctx) => {
+              await ctx.sendText("fix the failing parser test");
+              return ctx.waitFor(/^❯\s+fix the failing parser test/m, 15_000);
+            },
+          },
+          {
+            scenario: "input-after-slash-history-attachment",
+            description:
+              "Image badge + attached file path in input box after viewport-filling turn and `/model` history (`❯ /model` + `⎿ Set model to …` above the input border; issue #503)",
+            input: "1 fake turn -> /model -> Enter -> paste PNG path + ' [Attached file: <CWD>/qa-notes.txt]'",
+            useFakeTurn: true,
+            expectedInputBox: {
+              kind: "draft",
+              text: "[Image #1] [Attached file: /tmp/pmx-workspace/qa-notes.txt]",
+            },
+            expectedVerifyPasted: {
+              text: "[Image #1] [Attached file: /tmp/pmx-workspace/qa-notes.txt]",
+              ok: true,
+              stripAnsi: true,
+            },
+            enterFinalDraft: async (ctx) => {
+              await ctx.pasteText(path.join(ctx.cwd, "sample.png"));
+              if ((await ctx.waitFor(/\[Image #1\]/, 10_000)) === null) return null;
+              await ctx.sendText(` [Attached file: ${path.join(ctx.cwd, "qa-notes.txt")}]`);
+              return ctx.waitFor(/qa-notes\.txt\]/, 15_000);
+            },
+          },
+          {
+            scenario: "input-after-slash-history-short",
+            description:
+              "Short 120x12 pane with `/model` history (`❯ /model` + `⎿ Set model to …`) above the input border and attachment text in input box (issue #503)",
+            input: "120x12 pane -> /model -> Enter -> send-keys -l '[Attached file: <CWD>/qa-notes.txt]'",
+            rows: 12,
+            useFakeTurn: false,
+            expectedInputBox: {
+              kind: "draft",
+              text: "[Attached file: /tmp/pmx-workspace/qa-notes.txt]",
+            },
+            expectedVerifyPasted: {
+              text: "[Attached file: /tmp/pmx-workspace/qa-notes.txt]",
+              ok: true,
+              stripAnsi: true,
+            },
+            enterFinalDraft: async (ctx) => {
+              await ctx.sendText(`[Attached file: ${path.join(ctx.cwd, "qa-notes.txt")}]`);
+              return ctx.waitFor(/qa-notes\.txt\]/, 15_000);
+            },
+          },
+          {
+            scenario: "input-after-slash-history-mention",
+            description:
+              "Real `@` file-mention popup (`+ src/app.ts`) open after `/model` history — must still be classified as `completion_menu` (issue #503 counterexample)",
+            input: "1 fake turn -> /model -> Enter -> send-keys -l 'look at @src'",
+            useFakeTurn: true,
+            expectedInputBox: { kind: "completion_menu", menuKind: "mention", text: "look at @src" },
+            expectedVerifyPasted: { text: "look at @src", ok: false, reason: "completion_menu", stripAnsi: true },
+            enterFinalDraft: async (ctx) => {
+              await ctx.sendText("look at @src");
+              return ctx.waitFor(/\+ src\/app\.ts/, 15_000);
+            },
+          },
+        ];
+
+        for (const cfg of slashHistoryScenarios) {
+          specs.push({
+            agent: "claude",
+            scenario: cfg.scenario,
+            description: `${cfg.description} (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)`,
+            expectedStatus: "idle",
+            expectedDialog: false,
+            expectedInputBox: cfg.expectedInputBox,
+            expectedVerifyPasted: cfg.expectedVerifyPasted,
+            captureMode: "safe",
+            isolatedConfig: true,
+            gitInit: true,
+            captureAnsi: true,
+            input: cfg.input,
+            ...(cfg.rows ? { rows: cfg.rows } : {}),
+            argv: ["claude"],
+            extraEnv: ({ configDir }) => ({
+              CLAUDE_CONFIG_DIR: configDir,
+              ANTHROPIC_API_KEY: placeholderAnthropicKey,
+              CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+              DISABLE_AUTOUPDATER: "1",
+            }),
+            setup: async ({ cwd, configDir }) => {
+              await seedDummyWorkspace(cwd);
+              await fsp.writeFile(path.join(cwd, "qa-notes.txt"), "fixture attachment notes\n");
+              await fsp.writeFile(path.join(cwd, "sample.png"), tinyPngBytes);
+              await fsp.writeFile(
+                path.join(configDir, ".claude.json"),
+                JSON.stringify({
+                  hasCompletedOnboarding: true,
+                  theme: "dark",
+                  customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                  projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+                }),
+              );
+              if (cfg.useFakeTurn) {
+                const srv = await startFakeAnthropicMessagesServer({}, viewportFillReply);
+                slashHistoryFakeServers.set(configDir, srv.close);
+                return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+              }
+              return undefined;
+            },
+            teardown: async ({ configDir }) => {
+              const close = slashHistoryFakeServers.get(configDir);
+              slashHistoryFakeServers.delete(configDir);
+              if (close) await close();
+            },
+            interact: async (ctx) => {
+              if ((await ctx.waitFor(/Try "|^❯/m, 30_000)) === null) return null;
+              await ctx.waitStable(3000);
+              if (cfg.useFakeTurn) {
+                await ctx.sendText("fill");
+                await ctx.sleep(200);
+                await ctx.sendKeys(["Enter"]);
+                if ((await ctx.waitFor(/Line 28:/, 20_000)) === null) return null;
+                await ctx.waitStable(2000);
+              }
+              await ctx.sendText("/model");
+              await ctx.sleep(300);
+              await ctx.sendKeys(["Enter"]);
+              if ((await ctx.waitFor(/Select model|enter to save/i, 15_000)) === null) return null;
+              await ctx.sendKeys(["Enter"]);
+              if ((await ctx.waitFor(/Set model to|Kept model as/i, 15_000)) === null) return null;
+              await ctx.waitStable(2000);
+              return cfg.enterFinalDraft(ctx);
+            },
+          });
+        }
       }
       {
         const longCommand = [
@@ -1856,6 +2083,99 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           ),
         );
       }
+      {
+        /**
+         * Safe-mode zero-token Claude slash-panel captures (e.g. `/config`, `/status`) using
+         * isolated `CLAUDE_CONFIG_DIR` + placeholder API key (local UI panels, zero network/LLM calls).
+         * @param {string} scenario
+         * @param {string} description
+         * @param {{ cols: number; rows: number; command: string; afterOpenText?: string; waitPattern: RegExp }} opts
+         * @returns {ScenarioSpec}
+         */
+        const claudePanelScenario = (scenario, description, opts) => ({
+          agent: "claude",
+          scenario,
+          description,
+          expectedStatus: "idle",
+          expectedDialog: false,
+          captureMode: "safe",
+          isolatedConfig: true,
+          captureAnsi: true,
+          cols: opts.cols,
+          rows: opts.rows,
+          argv: ["claude", "--bare"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasTrustDialogHooksAccepted: true } },
+              }),
+            );
+          },
+          interact: async (ctx) => {
+            const ready = await ctx.waitFor(/\? for shortcuts|^❯/m, 12_000);
+            if (ready === null) return null;
+            await ctx.sleep(250);
+            await ctx.sendText(opts.command);
+            await ctx.sleep(300);
+            await ctx.sendKeys(["Enter"]);
+            const opened = await ctx.waitFor(/Settings\s+Status\s+Config\s+Usage\s+Stats/, 8_000);
+            if (opened === null) return null;
+            if (opts.afterOpenText) {
+              await ctx.sendText(opts.afterOpenText);
+              await ctx.sleep(400);
+            }
+            const settled = await ctx.waitFor(opts.waitPattern, 5_000);
+            return settled ?? ctx.capture();
+          },
+        });
+        specs.push(
+          claudePanelScenario(
+            "slash-config-collapsed-80x24",
+            "Claude /config panel at 80x24 with collapsed settings list and `esc to go back` search-focus footer (safe mode, zero tokens)",
+            { cols: 80, rows: 24, command: "/config", waitPattern: /esc to go back/i },
+          ),
+          claudePanelScenario(
+            "slash-config-search-80x24",
+            "Claude /config panel at 80x24 with matching search query `auto` and `esc to clear` footer (safe mode, zero tokens)",
+            { cols: 80, rows: 24, command: "/config", afterOpenText: "auto", waitPattern: /esc to clear/i },
+          ),
+          claudePanelScenario(
+            "slash-config-no-results-80x24",
+            "Claude /config panel at 80x24 with non-matching search query and `esc to clear` footer (safe mode, zero tokens)",
+            {
+              cols: 80,
+              rows: 24,
+              command: "/config",
+              afterOpenText: "zzznomatch",
+              waitPattern: /No settings match/i,
+            },
+          ),
+          claudePanelScenario(
+            "slash-config-short-80x12",
+            "Claude /config panel in short 80x12 viewport where footer scrolls off leaving top `▔` border and tab header (safe mode, zero tokens)",
+            { cols: 80, rows: 12, command: "/config", waitPattern: /↓ \d+ more/i },
+          ),
+          claudePanelScenario(
+            "slash-config-expanded-120x70",
+            "Claude /config panel at 120x70 with all settings expanded and `esc to go back` search-focus footer (safe mode, zero tokens)",
+            { cols: 120, rows: 70, command: "/config", waitPattern: /esc to go back/i },
+          ),
+          claudePanelScenario(
+            "slash-status-80x24",
+            "Claude /status panel at 80x24 where footer scrolls off leaving top `▔` border and tab header (safe mode, zero tokens)",
+            { cols: 80, rows: 24, command: "/status", waitPattern: /Version:/i },
+          ),
+        );
+      }
       if (includePrompts) {
         /**
          * Opt-in LLM-backed Claude tool-approval capture in an isolated, pre-trusted CLAUDE_CONFIG_DIR. The dialog is
@@ -2072,6 +2392,112 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             );
           },
           interact: step.run,
+        });
+      }
+      specs.push({
+        agent: "codex",
+        scenario: "slash-resume-80x24",
+        description:
+          "Codex /resume session picker at 80x24 with space-separated `enter resume   esc exit` footer (safe mode, zero tokens)",
+        expectedStatus: "idle",
+        expectedDialog: false,
+        captureMode: "safe",
+        isolatedConfig: true,
+        gitInit: true,
+        captureAnsi: true,
+        cols: 80,
+        rows: 24,
+        argv: ["codex", "--no-daemon", "-c", 'approval_policy="on-request"'],
+        extraEnv: ({ configDir }) => ({
+          CODEX_HOME: configDir,
+          OPENAI_API_KEY: placeholderOpenAiKey,
+        }),
+        setup: async ({ cwd, configDir }) => {
+          await fsp.writeFile(path.join(configDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: placeholderOpenAiKey }));
+          await fsp.writeFile(
+            path.join(configDir, "config.toml"),
+            `check_for_update_on_startup = false\n\n[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"\n`,
+          );
+        },
+        interact: async (ctx) => {
+          const ready = await ctx.waitFor(/\? for shortcuts|^›\s/m, 12_000);
+          if (ready === null) return null;
+          await ctx.sleep(300);
+          await ctx.sendText("/resume");
+          await ctx.sleep(300);
+          await ctx.sendKeys(["Enter"]);
+          const opened = await ctx.waitFor(/enter resume/i, 8_000);
+          return opened ?? ctx.capture();
+        },
+      });
+      for (const cfg of [
+        {
+          scenario: "slash-model",
+          description: "Interactive /model selector panel (Select Model and Effort) at 120x40",
+          openEffort: false,
+        },
+        {
+          scenario: "slash-model-narrow80",
+          description: "Interactive /model selector panel (Select Model and Effort) at 80x24",
+          cols: 80,
+          rows: 24,
+          openEffort: false,
+        },
+        {
+          scenario: "slash-model-effort",
+          description: "Interactive /model reasoning-level sub-panel (Select Reasoning Level) at 120x40",
+          openEffort: true,
+        },
+      ]) {
+        specs.push({
+          agent: "codex",
+          scenario: cfg.scenario,
+          description: `${cfg.description} (ANSI; isolated pre-trusted CODEX_HOME, placeholder API key, zero tokens, dismissed with Esc)`,
+          expectedStatus: "idle",
+          expectedDialog: false,
+          expectedInputBox: { kind: "unknown" },
+          captureMode: "safe",
+          isolatedConfig: true,
+          gitInit: true,
+          captureAnsi: true,
+          input: cfg.openEffort ? "/model -> Enter" : "/model",
+          ...(cfg.cols ? { cols: cfg.cols } : {}),
+          ...(cfg.rows ? { rows: cfg.rows } : {}),
+          argv: ["codex", "--no-daemon", "-c", 'approval_policy="on-request"'],
+          extraEnv: ({ configDir }) => ({
+            CODEX_HOME: configDir,
+            OPENAI_API_KEY: placeholderOpenAiKey,
+            OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(path.join(configDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: placeholderOpenAiKey }));
+            await fsp.writeFile(
+              path.join(configDir, "config.toml"),
+              `check_for_update_on_startup = false\n\n[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"\n`,
+            );
+          },
+          interact: async ({ sendText, sendKeys, sleep, waitFor }) => {
+            if ((await waitFor(/Ask Codex to do anything|^›\s/m, 15_000)) === null) return null;
+            // Codex disables `/model` briefly until startup completes; wait and retry once if needed.
+            await sleep(2000);
+            let screen = null;
+            for (let attempt = 0; attempt < 2 && screen === null; attempt++) {
+              await sendText("/model");
+              await sleep(500);
+              await sendKeys(["Enter"]);
+              screen = await waitFor(/Select Model and Effort[\s\S]*enter select\s*·\s*esc back/i, 6_000);
+              if (screen === null) await sleep(2000);
+            }
+            if (screen === null) return null;
+            if (cfg.openEffort) {
+              await sendKeys(["Enter"]);
+              screen = await waitFor(/Select Reasoning Level for [\s\S]*enter default\s*·\s*s session\s*·\s*esc back/i, 8_000);
+              await sendKeys(["Escape"]).catch(() => undefined);
+              await sleep(200);
+            }
+            await sendKeys(["Escape"]).catch(() => undefined);
+            return screen;
+          },
         });
       }
       if (includePrompts) {

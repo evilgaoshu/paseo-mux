@@ -1,0 +1,40 @@
+
+
+[38;5;231m⏺[39m Line 01: fixture transcript output for viewport fill.
+  Line 02: fixture transcript output for viewport fill.
+  Line 03: fixture transcript output for viewport fill.
+  Line 04: fixture transcript output for viewport fill.
+  Line 05: fixture transcript output for viewport fill.
+  Line 06: fixture transcript output for viewport fill.
+  Line 07: fixture transcript output for viewport fill.
+  Line 08: fixture transcript output for viewport fill.
+  Line 09: fixture transcript output for viewport fill.
+  Line 10: fixture transcript output for viewport fill.
+  Line 11: fixture transcript output for viewport fill.
+  Line 12: fixture transcript output for viewport fill.
+  Line 13: fixture transcript output for viewport fill.
+  Line 14: fixture transcript output for viewport fill.
+  Line 15: fixture transcript output for viewport fill.
+  Line 16: fixture transcript output for viewport fill.
+  Line 17: fixture transcript output for viewport fill.
+  Line 18: fixture transcript output for viewport fill.
+  Line 19: fixture transcript output for viewport fill.
+  Line 20: fixture transcript output for viewport fill.
+  Line 21: fixture transcript output for viewport fill.
+  Line 22: fixture transcript output for viewport fill.
+  Line 23: fixture transcript output for viewport fill.
+  Line 24: fixture transcript output for viewport fill.
+  Line 25: fixture transcript output for viewport fill.
+  Line 26: fixture transcript output for viewport fill.
+  Line 27: fixture transcript output for viewport fill.
+  Line 28: fixture transcript output for viewport fill.
+
+[38;5;248m✻[39m [38;5;248mCrunched for 0s · done 8:27 PM[39m
+
+  [38;5;248m  + src/[39m
+  [38;5;248m  + src/app.ts[39m
+  [38;5;248m  + src/util.ts[39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ look at @src[7m [0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;248m (shift+tab to cycle)[39m

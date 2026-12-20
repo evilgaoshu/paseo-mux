@@ -1016,4 +1016,105 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
     expect(res.reason).toMatch(/foreground process.*changed/i);
     expect(rig.sentReqs.some((r) => r.method === "pane.send_keys")).toBe(false);
   });
+
+  it("sends at most one Esc per Close panel click across Claude /config search -> go back -> close states (#499)", async () => {
+    const searchScreen = readFixture("claude/slash-config-search-80x24.screen.txt");
+    const goBackScreen = readFixture("claude/slash-config-collapsed-80x24.screen.txt");
+    const closeScreen = goBackScreen.replace(
+      "↓ to navigate · ↑ to switch tabs · esc to go back",
+      "↑/↓ to navigate · space to toggle · / to search · esc to close",
+    );
+    const idleScreen = readFixture("claude/idle.screen.txt");
+
+    // Mirrors real Claude 2.1.352 /config Esc transitions:
+    // 1st Esc clears search (`esc to clear` -> `esc to go back`),
+    // 2nd Esc leaves search focus (`esc to go back` -> `esc to close`),
+    // 3rd Esc closes the panel (`esc to close` -> idle composer).
+    const stages = [searchScreen, goBackScreen, closeScreen, idleScreen];
+    let stage = 0;
+
+    const rig = await setupFixtureRig({
+      adapter: claudeAdapter,
+      agentKind: "claude",
+      processName: "claude",
+      terminalId: "tmux:%1",
+      paneId: "tmux:%1",
+      initialScreen: stages[0]!,
+      capabilities: { ansiScreenRead: true, requireRecognisedInputBox: false },
+      onPaneRead: () => stages[stage]!,
+      onSendKeys: () => {
+        stage = Math.min(stage + 1, stages.length - 1);
+      },
+    });
+    applyTerminalOverlayState(rig.session, "open");
+    rig.clearLogs();
+
+    const first = await rig.invokeClosePanel();
+    expect(first).toEqual({
+      result: "still_open",
+      reason:
+        "Sent Esc, but the panel is still open. Click Close panel again if it needs another Esc, or close it in the terminal.",
+    });
+    expect(rig.sentReqs.filter((r) => r.method === "pane.send_keys")).toHaveLength(1);
+    expect(rig.session.state.terminalOverlay).toBe("open");
+
+    const second = await rig.invokeClosePanel();
+    expect(second).toEqual({
+      result: "still_open",
+      reason:
+        "Sent Esc, but the panel is still open. Click Close panel again if it needs another Esc, or close it in the terminal.",
+    });
+    expect(rig.sentReqs.filter((r) => r.method === "pane.send_keys")).toHaveLength(2);
+    expect(rig.session.state.terminalOverlay).toBe("open");
+
+    const third = await rig.invokeClosePanel();
+    expect(third).toEqual({ result: "closed" });
+    expect(rig.sentReqs.filter((r) => r.method === "pane.send_keys")).toHaveLength(3);
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+  });
+
+  it("passively detects Claude /config on tmux/Rex (requireRecognisedInputBox: false) via marker-only reconcile without false positives on unrecognised or unreadable screens (#499)", async () => {
+    const idleScreen = readFixture("claude/idle.screen.txt");
+    const configScreen = readFixture("claude/slash-config-collapsed-80x24.screen.txt");
+    let screenMode: "idle" | "unrecognised" | "read_fail" | "config" = "idle";
+
+    const rig = await setupFixtureRig({
+      adapter: claudeAdapter,
+      agentKind: "claude",
+      processName: "claude",
+      terminalId: "tmux:%9",
+      paneId: "tmux:%9",
+      initialScreen: idleScreen,
+      capabilities: { ansiScreenRead: true, requireRecognisedInputBox: false },
+      onPaneRead: () => {
+        if (screenMode === "read_fail") {
+          throw new BackendError("timeout", "pane.read timed out");
+        }
+        if (screenMode === "unrecognised") return "Custom screen without box chrome or markers";
+        if (screenMode === "config") return configScreen;
+        return idleScreen;
+      },
+    });
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+
+    // 1. Unrecognised screen without panel markers must stay "closed" (never "open" or "unknown").
+    screenMode = "unrecognised";
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+
+    // 2. Transient pane.read error while closed must stay "closed" (never "unknown").
+    screenMode = "read_fail";
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+
+    // 3. Opening /config directly in the terminal passively flips to "open" so Close panel appears immediately.
+    screenMode = "config";
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("open");
+
+    // 4. Closing /config back to the idle composer clears terminalOverlay back to "closed".
+    screenMode = "idle";
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("closed");
+  });
 });

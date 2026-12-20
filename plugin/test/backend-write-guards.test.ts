@@ -579,6 +579,9 @@ describe("Stop fallback write guards with real TmuxClient and RexClient (#271 P0
           if (args[0] === "list-panes") {
             return { stdout: makeTmuxPaneLine({ command: "claude", paneInMode, paneDead }), stderr: "" };
           }
+          if (args[0] === "capture-pane") {
+            return { stdout: "", stderr: "" };
+          }
           writeCalls.push([...args]);
           return { stdout: "", stderr: "" };
         },
