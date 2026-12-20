@@ -124,10 +124,6 @@ function isNotFound(error: unknown): boolean {
   return error instanceof BackendError && error.code === "agent_not_found";
 }
 
-function isIdleShell(proc: PaneProcessInfo): boolean {
-  return isPlainShellForeground(proc);
-}
-
 /**
  * Reset or relaunch a coding agent in-place inside `origin.terminalId` when Paseo's `/clear` or `/new`
  * archived the previous chat and opened a fresh replacement session:
@@ -647,18 +643,22 @@ export async function resetAgentInPane(
         }
         if (signal.aborted) throw abortedError();
         kill(pid, "SIGTERM");
+        let lastForeign: PaneProcessInfo | null = null;
         for (const exitDeadline = now() + EXIT_TIMEOUT_MS; ;) {
           await sleep(POLL_MS);
           if (signal.aborted) throw abortedError();
           const current = await foreground();
           if (!current.foreground_unknown && !adapter.isOccupant(current)) {
-            before = current;
-            break;
+            lastForeign = current;
+            // A prompt hook (`git status` in PS1) may briefly own the foreground: keep polling for the idle shell.
+            if (isPlainShellForeground(current)) break;
           }
           if (now() >= exitDeadline) {
-            throw fail("not_ready", `${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000}s; nothing was started`);
+            if (!lastForeign) throw fail("not_ready", `${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000}s; nothing was started`);
+            break; // never became an idle shell: fails closed below
           }
         }
+        if (lastForeign) before = lastForeign;
       } else {
         before = preKill;
       }
@@ -667,7 +667,7 @@ export async function resetAgentInPane(
 
   // If the pane is not at an idle shell (e.g. occupied by `vim` or another foreign process), leave it untouched
   // when we never touched it (`previousPid === null`), or fail closed if our own stop left a non-shell foreground.
-  if (!isIdleShell(before) || adapter.isOccupant(before)) {
+  if (!isPlainShellForeground(before) || adapter.isOccupant(before)) {
     if (previousPid === null) return null;
     throw fail("not_ready", `Pane ${target.paneId} is not at an idle shell prompt after stopping ${adapter.label}`);
   }
@@ -838,7 +838,7 @@ export async function resetAgentInPane(
         let idle = false;
         try {
           const info = await foreground();
-          idle = !info.foreground_unknown && isIdleShell(info) && !adapter.isOccupant(info);
+          idle = !info.foreground_unknown && isPlainShellForeground(info) && !adapter.isOccupant(info);
         } catch {
           if (signal.aborted) throw abortedError();
         }

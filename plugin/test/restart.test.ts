@@ -38,6 +38,8 @@ function rig(options: {
   oldProc?: ReturnType<typeof proc>;
   preKillProc?: ReturnType<typeof proc>;
   afterExitProc?: ReturnType<typeof proc>;
+  /** Foregrounds served first after the agent exits (a prompt hook running `git status`), then the shell. */
+  afterExitSeq?: Array<ReturnType<typeof proc>>;
   startErrors?: Error[];
   restartedRef?: typeof SESSION | null;
   ready?: boolean;
@@ -110,7 +112,8 @@ function rig(options: {
           if (oldProcInfoCount > 1 && options.preKillProc) return options.preKillProc;
           return options.oldProc ?? proc(10, "node", "pi");
         }
-        return phase === "shell" ? (options.afterExitProc ?? proc(5, "zsh")) : proc(20, "node", "pi");
+        if (phase === "shell") return options.afterExitSeq?.shift() ?? options.afterExitProc ?? proc(5, "zsh");
+        return proc(20, "node", "pi");
       }
       if (method === "pane.process_identity") {
         return {
@@ -341,6 +344,20 @@ it("treats non-definite post-write BackendErrors (hc_timeout, hc_closed, hc_unav
     await expect(restartAgent(r.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }), code).resolves.toEqual({ pid: 20 });
     expect(r.calls.filter((c) => c.method === "agent.start"), code).toHaveLength(1);
   }
+});
+
+it("keeps polling after SIGTERM until the foreground is an idle shell, so the terminal reset and expected_pid always run (a prompt hook running git status), and fails closed if it never is (#513)", async () => {
+  const hook = rig({ resetTerminal: true, afterExitSeq: [proc(88, "git"), proc(89, "git")] });
+  await expect(restartAgent(hook.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  expect(hook.calls.find((c) => c.method === "pane.reset_terminal")?.params).toEqual({ pane_id: "w1:p1", expected_pid: 5 });
+  expect(hook.calls.find((c) => c.method === "agent.start")?.params).toMatchObject({ expected_pid: 5 });
+
+  const never = rig({ resetTerminal: true, afterExitProc: proc(88, "git") });
+  const err = await restartAgent(never.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toContain("did not return to an idle shell prompt");
+  expect(String(err)).toContain("Run `pi --session /s/a.jsonl` in the pane.");
+  expect(never.calls.some((c) => c.method === "agent.start" || c.method === "pane.reset_terminal")).toBe(false);
 });
 
 it("retries a pre-write process_changed / agent_pane_busy from pane.reset_terminal and agent.start for a bounded window (a prompt hook running an external command briefly owns the foreground), re-sending nothing once written (#513)", async () => {

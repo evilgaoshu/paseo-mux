@@ -189,34 +189,38 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
 
   kill(pid, "SIGTERM");
   let afterExit = before;
+  let exited = false;
   for (const deadline = now() + EXIT_TIMEOUT_MS; ;) {
     await sleep(POLL_MS);
     afterExit = await foreground();
-    if (!afterExit.foreground_unknown && !adapter.isOccupant(afterExit)) break;
-    if (now() >= deadline) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
+    if (!afterExit.foreground_unknown && !adapter.isOccupant(afterExit)) {
+      exited = true;
+      // A prompt hook (`git status` in PS1) may briefly own the foreground: keep polling for the idle shell, so the
+      // terminal reset and the `expected_pid` check below always run against a verified shell.
+      if (isPlainShellForeground(afterExit) && afterExit.foreground_process_group_id) break;
+    }
+    if (now() >= deadline) {
+      if (!exited) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
+      throw new RestartError(`${adapter.label} stopped, but the pane did not return to an idle shell prompt within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Run \`${[kind, ...args].join(" ")}\` in the pane.`);
+    }
   }
 
   // Reset dirty terminal emulator modes on backends that require it (e.g. clearing leftover
   // alternate-screen / Kitty / bracketed-paste modes after SIGTERM). Shell line clearing
   // (\x05\x15) happens inside `agent.start` as raw bytes so key encoding never leaks CSI-u.
-  const shellPid =
-    isPlainShellForeground(afterExit) && afterExit.foreground_process_group_id
-      ? afterExit.foreground_process_group_id
-      : undefined;
-  if (shellPid !== undefined) {
-    try {
-      await resetTerminalAfterStop({
-        request: deps.request,
-        capabilities: deps.capabilities,
-        paneId: target.paneId,
-        expectedPid: shellPid,
-        retry: { now, sleep, windowMs: BUSY_WINDOW_MS, pollMs: POLL_MS },
-      });
-    } catch (error) {
-      throw new RestartError(
-        `${adapter.label} stopped, but resetting the terminal failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`,
-      );
-    }
+  const shellPid = afterExit.foreground_process_group_id as number;
+  try {
+    await resetTerminalAfterStop({
+      request: deps.request,
+      capabilities: deps.capabilities,
+      paneId: target.paneId,
+      expectedPid: shellPid,
+      retry: { now, sleep, windowMs: BUSY_WINDOW_MS, pollMs: POLL_MS },
+    });
+  } catch (error) {
+    throw new RestartError(
+      `${adapter.label} stopped, but resetting the terminal failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`,
+    );
   }
 
   // The pane is back at its shell; the backend may still report the old agent for a moment (agent_pane_busy).
@@ -227,7 +231,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     timeout_ms: READY_TIMEOUT_MS,
     args,
     name: agent.name ?? `paseo-${randomBytes(6).toString("hex")}`,
-    ...(shellPid !== undefined ? { expected_pid: shellPid } : {}),
+    expected_pid: shellPid,
   };
   let startError: unknown;
   for (const deadline = now() + BUSY_WINDOW_MS; ;) {

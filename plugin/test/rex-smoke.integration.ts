@@ -810,4 +810,58 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       await client.closeWorkspace(workspaceId).catch(() => undefined);
     }
   }, 45_000);
+
+  it("pane.reset_terminal on the primary screen with a saved cursor above leaves every visible and scrollback line intact and the prompt after them", async () => {
+    const created = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: workDir, label: "reset-primary" }));
+    const paneId = created.root_pane.pane_id;
+    const getProc = () => client.paneProcessInfo(paneId).then((r) => PaneProcessInfoResultSchema.parse(r).process_info).catch(() => null);
+    const isShell = (proc: Awaited<ReturnType<typeof getProc>>) => Boolean(proc && !proc.foreground_unknown && isPlainShellForeground(proc));
+    try {
+      await waitFor(getProc, isShell, 8_000);
+      await runInPane(paneId, "exec /bin/sh");
+      await waitFor(getProc, (proc) => isShell(proc) && proc!.foreground_processes.some((p) => /(?:^|\/)sh$/.test(p.name)), 8_000);
+      const run = async (command: string, needle: string): Promise<void> => {
+        await runInPane(paneId, command);
+        await waitFor(() => readText(paneId), (text) => text.split("\n").some((l) => l.trim() === needle), 8_000);
+      };
+      // History beyond one screen, then visible lines, with a cursor save slot filled ABOVE the final cursor row by
+      // a previous alternate-screen program that exited cleanly (so the pane is on the primary screen).
+      await run("i=1; while [ $i -le 60 ]; do echo SCROLL_MARK_$i; i=$((i+1)); done", "SCROLL_MARK_60");
+      await run("echo TOP_1; echo TOP_2", "TOP_2");
+      await run("printf '\\033[?1049h'; echo ALT_SCREEN_TEXT; printf '\\033[?1049l'; echo ALT_DONE", "ALT_DONE");
+      await run("i=1; while [ $i -le 6 ]; do echo VIS_MARK_$i; i=$((i+1)); done", "VIS_MARK_6");
+      const modes = parseRexModesPayload(await rexJson(["block", "call", "-s", parseRexWorkspaceId(created.workspace.workspace_id)!, "-b", parseRexPaneId(paneId)!, "modes"]));
+      expect(modes?.screen).toBe("primary");
+
+      const shellPid = (await getProc())?.foreground_process_group_id ?? 0;
+      expect(shellPid).toBeGreaterThan(0);
+      expect(await client.resetTerminal(paneId, { expectedPid: shellPid })).toEqual({ type: "ok" });
+      await waitFor(() => readText(paneId), (text) => text.includes("printf '\\033[?1049l"), 8_000);
+      await new Promise((r) => setTimeout(r, 500));
+
+      const text = PaneReadResultSchema.parse(await client.readPane(paneId, { source: "recent", lines: 2000, stripAnsi: true })).read.text;
+      const lines = text.split("\n").map((l) => l.trim());
+      const expected = [
+        ...Array.from({ length: 60 }, (_, i) => `SCROLL_MARK_${i + 1}`),
+        "TOP_1",
+        "TOP_2",
+        "ALT_DONE",
+        ...Array.from({ length: 6 }, (_, i) => `VIS_MARK_${i + 1}`),
+      ];
+      let from = 0;
+      const missing: string[] = [];
+      for (const line of expected) {
+        const at = lines.indexOf(line, from);
+        if (at === -1) missing.push(line);
+        else from = at + 1;
+      }
+      expect(missing, `lines lost or reordered by the reset:\n${text}`).toEqual([]);
+      // The printed reset command and the new prompt come after the last marker, not on top of earlier lines.
+      const echo = lines.findIndex((l, i) => i >= from && l.includes("printf '\\033[?1049l"));
+      expect(echo, text).toBeGreaterThan(-1);
+      expect(lines.slice(echo + 1).some((l) => /[#$]$/.test(l))).toBe(true);
+    } finally {
+      await client.closeWorkspace(created.workspace.workspace_id).catch(() => undefined);
+    }
+  }, 60_000);
 });

@@ -3188,6 +3188,8 @@ describe("preserving model and thinking across /clear (#438)", () => {
       /** Pre-write rejections served first (nothing was typed), then the call succeeds. */
       resetPreErrors?: BackendError[];
       startPreErrors?: BackendError[];
+      /** Polls after SIGTERM that see a prompt hook (`git status`) instead of the idle shell. */
+      foreignPolls?: number;
     }) => {
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       let phase: "old" | "shell" | "restarted" = "old";
@@ -3244,6 +3246,19 @@ describe("preserving model and thinking across /clear (#438)", () => {
         }
         if (method === "pane.process_info") {
           const pid = phase === "old" ? 4100 : phase === "shell" ? 4000 : 4200;
+          if (phase === "shell" && (opts.foreignPolls ?? 0) > 0) {
+            opts.foreignPolls = (opts.foreignPolls ?? 0) - 1;
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: "rex:block:b-1",
+                shell_pid: 4000,
+                tty: "/dev/ttys001",
+                foreground_process_group_id: 4999,
+                foreground_processes: [{ pid: 4999, name: "git", argv0: "git", argv: ["git", "status"] }],
+              },
+            };
+          }
           const proc =
             phase === "shell"
               ? { pid: 4000, name: "sh", argv0: "/bin/sh", argv: ["/bin/sh"] }
@@ -3388,6 +3403,17 @@ describe("preserving model and thinking across /clear (#438)", () => {
     const stuckStarts = stuck.calls.filter((c) => c.method === "agent.start").length;
     expect(stuckStarts).toBeGreaterThan(3);
     expect(stuckStarts).toBeLessThan(40);
+
+    // 3c. A prompt hook owning the foreground on the first polls after SIGTERM is waited out; the relaunch then
+    //     targets the verified idle shell. A foreground that never becomes the shell fails closed, nothing written.
+    const hooked = await runScenario({ resetTerminalCap: true, foreignPolls: 3 });
+    expect(hooked.result).toMatchObject({ terminalId: "rex:block:b-1" });
+    expect(hooked.calls.find((c) => c.method === "pane.reset_terminal")?.params).toEqual({ pane_id: "rex:block:b-1", expected_pid: 4000 });
+    expect(hooked.calls.find((c) => c.method === "agent.start")?.params).toMatchObject({ expected_pid: 4000 });
+    const neverShell = await runScenario({ resetTerminalCap: true, foreignPolls: 1000 });
+    expect(neverShell.result).toBeInstanceOf(LaunchError);
+    expect(String(neverShell.result)).toContain("is not at an idle shell prompt after stopping");
+    expect(neverShell.calls.some((c) => c.method === "agent.start" || c.method === "pane.reset_terminal")).toBe(false);
 
     // 4. Uncertain post-write BackendErrors on agent.start -> observes and succeeds WITHOUT retrying agent.start.
     for (const code of ["hc_timeout", "hc_closed", "hc_unavailable", "rex_timeout"]) {
