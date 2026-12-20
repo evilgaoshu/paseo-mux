@@ -32,6 +32,16 @@ export function isSyntheticUserText(text: string): boolean {
   return SYNTHETIC_USER_PREFIX_RE.test(trimmed);
 }
 
+function hasHumanOrigin(raw: Row): boolean {
+  return record(raw.origin)?.kind === "human" || raw.turnOrigin === "human";
+}
+
+/** `isSyntheticUserText`, except that a prompt recorded as human-typed may start with a quoted `<task-notification>`. */
+export function isSyntheticUserEntryText(raw: Row, text: string): boolean {
+  if (hasHumanOrigin(raw) && TASK_NOTIFICATION_PREFIX_RE.test(text.trimStart())) return false;
+  return isSyntheticUserText(text);
+}
+
 /** True when a `user` entry carries a rejected or interrupted `tool_result` (e.g. Deny / Esc during tool use). */
 export function isRejectedOrInterruptedToolResult(entry: ClaudeEntry): boolean {
   if (entry.type !== "user") return false;
@@ -139,7 +149,7 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   if (!message) return undefined;
   const content = message.content;
   if (typeof content === "string") {
-    return isSyntheticUserText(content) ? undefined : content;
+    return isSyntheticUserEntryText(entry.raw, content) ? undefined : content;
   }
   if (Array.isArray(content)) {
     const parts: string[] = [];
@@ -153,7 +163,7 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
       }
     }
     const joined = parts.join("\n");
-    if (joined && !isSyntheticUserText(joined)) return joined;
+    if (joined && !isSyntheticUserEntryText(entry.raw, joined)) return joined;
     if (!joined && hasImage) return "[Image attached]";
   }
   return undefined;
@@ -172,7 +182,7 @@ export function isClaudeTaskNotificationEntry(entry: ClaudeEntry): boolean {
   if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return false;
   const originKind = string(record(entry.raw.origin)?.kind);
   const turnOrigin = string(entry.raw.turnOrigin);
-  if (originKind === "human" || turnOrigin === "human") return false;
+  if (hasHumanOrigin(entry.raw)) return false;
   if (originKind === "task-notification" || turnOrigin === "task_notification") return true;
   const content = record(entry.raw.message)?.content;
   if (typeof content === "string") {

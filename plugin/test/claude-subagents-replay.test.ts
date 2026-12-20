@@ -1,13 +1,17 @@
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
+import { EMPTY_SUMMARY } from "../server/activity.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
+import { foldClaudeTranscriptLines } from "../server/harness/claude/activity.js";
 import { claudeAdapter, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
-import { MAX_CLAUDE_SUBAGENT_META_BYTES } from "../server/harness/claude/subagents.js";
+import { MAX_CLAUDE_SUBAGENT_CANDIDATES, MAX_CLAUDE_SUBAGENT_META_BYTES } from "../server/harness/claude/subagents.js";
+import type { TranscriptSnapshot } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
@@ -538,6 +542,58 @@ describe("Claude sub-agent historical replay", () => {
     expect(byId.get("tu-m1")?.parentOutcome).toBe("completed");
     expect(byId.get("tu-m2")?.parentOutcome).toBe("failed");
     expect(snap.items.some((i) => i.type === "user_message" && i.text.includes("Please explain"))).toBe(true);
+    // The human prompt that STARTS with the tag keeps its row and never counts as a system turn start.
+    expect(snap.items.some((i) => i.type === "user_message" && i.text.startsWith("<task-notification><tool-use-id>tu-spoof"))).toBe(true);
+    expect(snap.lastSystemTurnStartId).toBe("tn-multi");
+
+    const at = "2026-12-19T10:00:00.000Z";
+    const typed = { type: "user", timestamp: at, message: { role: "user", content: "<task-notification> what is this?" } };
+    expect(foldClaudeTranscriptLines(EMPTY_SUMMARY, [j({ ...typed, origin: { kind: "human" } })]).lastUserAt).toBe(at);
+    expect(foldClaudeTranscriptLines(EMPTY_SUMMARY, [j(typed)]).lastUserAt).toBeNull();
+  });
+
+  it("settles every spawn when <task-notification> results exceed 16 KiB", () => {
+    const ids = ["tu-long", "tu-next"];
+    const block = (id: string) =>
+      `<task-notification>\n<tool-use-id>${id}</tool-use-id>\n<status>completed</status>\n<result>${"r".repeat(20_000)}</result>\n</task-notification>`;
+    const snap = parseClaudeSnapshot(
+      [
+        j({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "Launch" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1",
+          message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: ids.map((id) => ({ type: "tool_use", id, name: "Agent", input: { run_in_background: true } })) },
+        }),
+        j({ type: "user", uuid: "tn", parentUuid: "a1", origin: { kind: "task-notification" }, message: { role: "user", content: ids.map(block).join("\n") } }),
+      ],
+      "claude:long-notif",
+    );
+    expect(snap.subagentSpawns?.map((s) => [s.toolCallId, s.parentOutcome])).toEqual(ids.map((id) => [id, "completed"]));
+  });
+
+  it("discovers the most recent linked agents and a still-unlinked one regardless of directory order", async () => {
+    const env = await makeTempClaudeEnv("sess-many");
+    await writeFile(env.sessionPath, "{}\n");
+    const total = MAX_CLAUDE_SUBAGENT_CANDIDATES + 144;
+    // Scrambled names so that directory order (sorted or hashed) never matches spawn order.
+    const agentId = (i: number) => `a${createHash("sha256").update(String(i)).digest("hex").slice(0, 16)}`;
+    await Promise.all(
+      Array.from({ length: total }, async (_, i) => {
+        await writeFile(join(env.subagentsDir, `agent-${agentId(i)}.meta.json`), j({ toolUseId: `tu-${i}` }));
+        await writeFile(join(env.subagentsDir, `agent-${agentId(i)}.jsonl`), "{}\n");
+      }),
+    );
+    const subagentSpawns = Array.from({ length: total }, (_, i) => ({
+      toolCallId: `tu-${i}`, timelineItemId: `item-${i}`, parentOutcome: null,
+      // The newest spawn is a running foreground agent: no result yet, so only meta.json links it.
+      ...(i === total - 1 ? {} : { linkedChildId: agentId(i) }),
+    }));
+    const found = await claudeAdapter.subagents!.discover({
+      parentLocator: { path: env.sessionPath, nativeSessionKey: "sess-many" },
+      parentSnapshot: { ...parseClaudeSnapshot([], "claude:many"), subagentSpawns } as unknown as TranscriptSnapshot,
+      parentCanonicalId: null, parentAgentId: null, cwd: env.cwd,
+      host: { home: env.configDir, env: { CLAUDE_CONFIG_DIR: env.configDir } },
+    });
+    expect(found.map((d) => d.toolCallId)).toEqual(subagentSpawns.slice(-(MAX_CLAUDE_SUBAGENT_CANDIDATES + 1)).map((s) => s.toolCallId));
   });
 
   it("renders ExitPlanMode (inline and confined planFilePath fallback) inside a subagent transcript and cancels both ExitPlanMode and subagent spawns on interrupt", async () => {
