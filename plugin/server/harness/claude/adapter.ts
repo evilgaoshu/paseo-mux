@@ -425,6 +425,11 @@ export const claudeAdapter: ClaudeAdapter = {
   muxIntegration: "claude",
   binding: "native-ref",
   sessionRefTiming: "lazy",
+  unresolvedSessionNotice: {
+    title: "Claude Code history and replies are hidden in this chat",
+    description:
+      "Paseo can't find this Claude Code session, so prior history and replies will not appear here (messages still run in Claude Code in the terminal). Mux reads the session ID from CLAUDE_CONFIG_DIR/sessions (default ~/.claude/sessions) on the Paseo host, which does not work for remote panes or when Claude Code runs with a different CLAUDE_CONFIG_DIR than the Paseo daemon. Restart Claude Code with `claude --resume <session-id>` (the ID shown by /status) or start a new session with `claude --session-id <uuid>`, or, on a local pane, start the Paseo daemon with the same CLAUDE_CONFIG_DIR, then reopen this chat from the Mux screen.",
+  },
   turnEvidence: "transcript",
   launch: {
     kind: "claude",

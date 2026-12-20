@@ -12,6 +12,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- Claude Code and Antigravity (`agy`): a chat whose session could not be found after turn 1 (a remote `herdr-core` pane started without `--resume` / `--session-id` / `--conversation`, a `CLAUDE_CONFIG_DIR` or `AGY_DATA_DIR` that differs from the Paseo daemon's, or `lsof` failing on macOS) no longer stays silently blank. Mux now shows an `unresolved-session-ref` warning that explains why history and replies are hidden and what to do, and dismisses it if the session is found later (#509).
 - tmux: `+ New` no longer reports an agent as ready before it takes terminal input. A CLI that exited early (for example on a configuration error) could leave the first prompt to be run by the shell; the launch now fails with the CLI's own output instead.
 - Codex on tmux and Rex: prompts are sent as a real paste. Codex took fast typing for a paste and swallowed the Enter that followed, leaving the prompt unsent in the composer.
 - A chat could become read-only for good although nothing had changed, when Mux read the agent's session file or open files at a moment they could not be read (seen with Claude Code, which rewrites its session file in place). Mux now pauses the chat and tries again.
