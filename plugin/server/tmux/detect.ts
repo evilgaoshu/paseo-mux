@@ -9,7 +9,7 @@ import {
   type HookStatusResolutionOutcome,
 } from "../backend/hook-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
-import { detectScreenBlockedPrompt, looksLikeSelectionMenu } from "../backend/screen-blocked.js";
+import { detectScreenBlockedPrompt, isInteractiveModelPickerScreen, looksLikeSelectionMenu } from "../backend/screen-blocked.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
@@ -164,13 +164,15 @@ export function classifyTmuxScreenStatus(
   }
 
   // 2. Working (active spinner or cancel/interrupt footer)
-  // Antigravity also prints `esc to cancel` in idle composer modes (bash mode and open slash menus).
+  // Antigravity also prints `esc to cancel` in idle composer modes (bash mode and open slash menus),
+  // and Claude's interactive `/model` picker prints `… · enter to save · esc to cancel`.
   const isAgyComposerEscHint =
     kind === "agy" &&
     (bottom2.includes("activated bash mode") || (bottom2.includes("navigate") && bottom2.includes("tab complete")));
+  const isModelPicker = isInteractiveModelPickerScreen(kind, clean);
   const composerFooterLines = kind === "claude" ? findComposerFooterLines(bottom12Lines) : null;
   if (
-    (ESC_CANCEL_FOOTER_RE.test(bottom2) && !isAgyComposerEscHint) ||
+    (ESC_CANCEL_FOOTER_RE.test(bottom2) && !isAgyComposerEscHint && !isModelPicker) ||
     (composerFooterLines !== null && ESC_CANCEL_FOOTER_RE.test(composerFooterLines.join("\n")))
   ) {
     return { status: "working", rule: "esc_cancel_footer" };
@@ -186,6 +188,11 @@ export function classifyTmuxScreenStatus(
     (kind === "claude" && bottom20Lines.some((line) => CLAUDE_SPINNER_RE.test(line)))
   ) {
     return { status: "working", rule: "working_indicator" };
+  }
+  if (isModelPicker) {
+    // Keep interactive `/model` / reasoning-effort pickers `idle_default` even across arrow-key redraws
+    // (never claiming positive `idle_prompt`, and never flickering to `working` via `screen_changed`).
+    return { status: "idle", rule: "idle_default" };
   }
   const looksIdle =
     bottom2.includes("? for shortcuts") ||

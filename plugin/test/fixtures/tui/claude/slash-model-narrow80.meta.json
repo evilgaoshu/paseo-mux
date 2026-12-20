@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-model-narrow80",
+  "description": "Interactive /model selector panel at 80x24 (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, zero tokens, dismissed with Esc)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "input": "/model",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-20T12:34:37.037Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "caf196a9fcdc210c0d6e625f57ddbe0937eab381386a68af3db812fe2d60e32a"
+}
