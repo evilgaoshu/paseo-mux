@@ -27,6 +27,7 @@ import {
 import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
+import { answerEndedSteer, EndedTurnLedger } from "./ended-turn-ledger.js";
 import {
   applyTerminalOverlayFromRejection,
   classifySessionSlashInput,
@@ -54,6 +55,18 @@ interface DeliveryProgress {
   /** Set just before the first terminal write; until then nothing of this attempt can have reached the pane. */
   deliveryStarted: boolean;
 }
+
+interface ParsedPrompt {
+  isSteer: boolean;
+  steerTurnId: string | null;
+  imageParts: ImageAttachmentInput[];
+  uploadedPaths: string[];
+  rawText: string;
+  hasAttachments: boolean;
+  slash: ClassifiedSlashInput | null;
+}
+
+type FailFn = (message: string, code?: PromptErrorCode, reason?: string, backendErrorCode?: string) => void;
 
 function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean {
   return ids.some((id) => typeof id === "string" && remoteHostOf(id) !== null);
@@ -115,6 +128,12 @@ export class PromptController {
   private writtenNotSubmittedFormat: ((reason: string) => string) | null = null;
   /** Scoped observability metadata passed synchronously through `TurnTracker` effects into `emitResult`. */
   private pendingResultMeta: EmitPromptResultMeta | null = null;
+  private readonly endedTurns = new EndedTurnLedger();
+  /**
+   * Set while a `steer` prompt that reached an ended turn is delivered as a new turn: its accepted result is
+   * reported to Paseo as `steer` for that ended turn, the only answer Paseo takes as "delivered, do not send again".
+   */
+  private endedSteer: { readonly clientMessageId: string; readonly turnId: string } | null = null;
 
   constructor(private readonly session: MuxHarnessSession, options?: { maxResultCache?: number }) {
     this.idempotency = new PromptIdempotencyStore(session, options?.maxResultCache);
@@ -157,6 +176,7 @@ export class PromptController {
 
   /** Record how a turn ended on every `turn`/`steer` record that names it, so duplicates replay the real outcome. */
   noteTurnEnded(turnId: string, state: TurnEnd["state"], message?: string): void {
+    this.endedTurns.note(turnId, state, this.session.now());
     this.idempotency.noteTurnEnded(turnId, state, message);
   }
 
@@ -182,6 +202,11 @@ export class PromptController {
   /** Single choke point for all session-level `session.prompt_result` emissions (recording, waiter wakeup, emit). */
   emitResult(clientMessageId: string, result: PromptResult, meta?: EmitPromptResultMeta): void {
     const effectiveMeta = meta ?? this.pendingResultMeta ?? undefined;
+    const endedSteer = this.endedSteer;
+    let recordAs = result;
+    if (endedSteer && endedSteer.clientMessageId === clientMessageId && result.type === "turn") {
+      ({ result, recordAs } = answerEndedSteer(result, endedSteer.turnId, effectiveMeta?.outcomeOverride === "delivery_uncertain"));
+    }
     if (!this.session.isAborted) {
       const paneId = this.session.state.paneId ?? undefined;
       const terminalId = this.session.state.binding.terminalId || undefined;
@@ -234,7 +259,7 @@ export class PromptController {
         });
       }
     }
-    this.idempotency.emitResult(clientMessageId, result);
+    this.idempotency.emitResult(clientMessageId, result, recordAs);
   }
 
   /** Release cached results and wake any pending duplicate waiters when the session closes. */
@@ -324,12 +349,15 @@ export class PromptController {
     if (prompt.delivery !== "auto" && prompt.delivery !== "steer") {
       return fail("Only auto and steer delivery prompts are supported", "not_written", "unsupported_delivery");
     }
-    const isSteer = prompt.delivery === "steer";
-    if (isSteer) {
+    const requestedSteer = prompt.delivery === "steer";
+    // A steer whose turn has already ended is delivered as a new turn (see `EndedTurnLedger`).
+    let endedTurnId: string | null = null;
+    if (requestedSteer) {
       if (!session.adapter.supportsSteer) return fail("Mid-turn steering is not supported for this agent", "not_written", "steer_unsupported");
       if (state.admitting) return fail("Another message is already being delivered", "not_written", "already_admitting");
       if (!state.tracker.activeTurn || state.tracker.isPending) {
-        return fail("No active turn is running to steer", "not_written", "steer_no_active_turn");
+        endedTurnId = state.tracker.isPending ? null : this.endedTurns.steerTarget(session.now());
+        if (endedTurnId === null) return fail("No active turn is running to steer", "not_written", "steer_no_active_turn");
       }
     } else if (state.admitting || state.tracker.activeTurn) {
       return fail("Agent is already working", "not_written", "agent_busy");
@@ -394,14 +422,14 @@ export class PromptController {
         "slash_panel_refused",
       );
     }
-    if (isSteer && slash?.effect === "local") {
+    if (requestedSteer && slash?.effect === "local") {
       return fail(
         `${slash.commandLabel} runs locally in the terminal and can only be sent when the agent is idle.`,
         "not_written",
         "slash_local_steer_refused",
       );
     }
-    if (isSteer && slash?.effect === "session") {
+    if (requestedSteer && slash?.effect === "session") {
       return fail(
         `${slash.commandLabel} switches the terminal session and can only be sent when the agent is idle.`,
         "not_written",
@@ -415,30 +443,45 @@ export class PromptController {
         "slash_attachments_refused",
       );
     }
+    const isSteer = requestedSteer && endedTurnId === null;
     const steerTurnId = isSteer ? state.tracker.activeTurn : null;
+    if (endedTurnId !== null) this.endedSteer = { clientMessageId: prompt.clientMessageId, turnId: endedTurnId };
     // Only track `this.inFlight` once entering the `state.admitting = true` critical section so
     // fast-fail rejections and duplicate dedup hits never clobber an active admission's `inFlight`.
-    const run = this.admitAndDeliver(prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, slash }, fail, progress);
+    const run = this.admitAndDeliver(endedTurnId !== null ? { ...prompt, delivery: "auto" } : prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, slash }, fail, progress);
     this.inFlight = run;
     try {
       await run;
     } finally {
       if (this.inFlight === run) this.inFlight = null;
+      this.endedSteer = null;
     }
+  }
+
+  /**
+   * The steer this admission was started for found its turn ended, with nothing written yet. If it ended
+   * `completed` and the session is idle, admit the message again as a new turn, with every check of a normal one.
+   */
+  private async deliverAfterTurnEnded(
+    prompt: ProviderPrompt,
+    parsed: ParsedPrompt,
+    fail: FailFn,
+    progress: DeliveryProgress,
+  ): Promise<boolean> {
+    const state = this.session.state;
+    if (state.tracker.activeTurn !== null || state.tracker.isPending || !parsed.steerTurnId) return false;
+    const endedTurnId = this.endedTurns.steerTarget(this.session.now(), parsed.steerTurnId);
+    if (endedTurnId === null) return false;
+    this.endedSteer = { clientMessageId: prompt.clientMessageId, turnId: endedTurnId };
+    log.info("steer_after_turn_end", { paneId: state.paneId ?? undefined, adapter: this.session.adapter.id });
+    await this.admitAndDeliver({ ...prompt, delivery: "auto" }, { ...parsed, isSteer: false, steerTurnId: null }, fail, progress);
+    return true;
   }
 
   private async admitAndDeliver(
     prompt: ProviderPrompt,
-    parsed: {
-      isSteer: boolean;
-      steerTurnId: string | null;
-      imageParts: ImageAttachmentInput[];
-      uploadedPaths: string[];
-      rawText: string;
-      hasAttachments: boolean;
-      slash: ClassifiedSlashInput | null;
-    },
-    fail: (message: string, code?: PromptErrorCode, reason?: string, backendErrorCode?: string) => void,
+    parsed: ParsedPrompt,
+    fail: FailFn,
     progress: DeliveryProgress,
   ): Promise<void> {
     const session = this.session;
@@ -477,6 +520,7 @@ export class PromptController {
       const baselineUserIds = new Set(snapshot?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
+          if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) return;
           return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
         }
         if (agent.agent_status === "blocked") {
@@ -560,6 +604,7 @@ export class PromptController {
         }
         if (isSteer) {
           if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
+            if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) return;
             return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
           }
           if (postSaveAgent.agent_status === "blocked") {
@@ -659,6 +704,7 @@ export class PromptController {
       }
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
+          if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) return;
           return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
         }
       } else {

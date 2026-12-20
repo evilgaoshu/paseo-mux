@@ -171,11 +171,11 @@ export class PromptIdempotencyStore {
   }
 
   /** Single choke point for all session-level `session.prompt_result` emissions (recording, waiter wakeup, emit). */
-  emitResult(clientMessageId: string, result: PromptResult): void {
+  emitResult(clientMessageId: string, result: PromptResult, recordAs: PromptResult = result): void {
     if (this.session.isAborted) return;
     const key = dedupKey(clientMessageId);
     if (key !== null) {
-      this.recordResult(key, result);
+      this.recordResult(key, recordAs);
       const inflight = this.inFlightById.get(key);
       if (inflight) {
         if (!inflight.settled) {

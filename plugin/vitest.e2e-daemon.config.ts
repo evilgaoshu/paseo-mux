@@ -5,6 +5,7 @@ export const E2E_DAEMON_SHARDS = {
   "hook-approval": ["test/daemon-e2e-hook-approval.integration.ts"],
   "pi-core-catalog": [
     "test/daemon-e2e-pi-zero-turn.integration.ts",
+    "test/daemon-e2e-steer-race.integration.ts",
     "test/daemon-e2e.integration.ts",
     "test/daemon-e2e-catalog.integration.ts",
   ],
