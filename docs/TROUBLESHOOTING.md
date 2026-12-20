@@ -102,20 +102,22 @@ For harnesses that queue steered input until the turn finishes — especially An
 
 ## A message sent right after a fast reply fails with "Active turn changed"
 
-Paseo shows this error when you send a message in the second or so after a short reply finished (seen with Codex and Pi on tmux, but not specific to them):
+When you send a message in the second or so after a short reply finished, Paseo can still show that turn as running and asks Mux to steer the message into it. If Mux finds that turn has just completed, the agent is idle and nothing else is pending, it sends your message as a normal new turn (with the same terminal checks as any other message) and tells Paseo the steer was delivered. You see no error and the message is sent once. Because Paseo shows your message as soon as the steer is accepted, it can appear for a moment above the previous reply, which then appears right after it.
+
+Mux still refuses, and writes nothing, when it cannot be sure that sending is right. Paseo then shows its own error:
 
 ```text
 Active turn changed before steering could be delivered
 ```
 
-**This text comes from the Paseo daemon, not from Mux.** Paseo still showed the previous turn as running when you pressed send, so it asked Mux to steer the message into that turn. By the time Mux looked at the agent, the turn had already ended, so Mux refused the steer before writing anything (the plugin log shows `delivery_failed` with code `not_written` and reason `steer_turn_ended`; the refusal text is "The active turn ended before steering could be delivered"). Paseo then saw that its active turn had changed and reported the error instead of sending the message as a new turn.
+**This text comes from the Paseo daemon, not from Mux.** The plugin log shows `delivery_failed` with code `not_written` and a reason that starts with `steer_` or `agent_`. Your text stays in the composer, so nothing is lost or duplicated. Mux refuses when:
 
-Nothing was written to the terminal, so there is no duplicate and nothing is lost: your text stays in the composer.
+- the agent is working again, is waiting for approval, or has a draft or a panel open in the terminal;
+- the turn ended with **Stop**, or failed (a message must never be delivered right after a Stop as a surprise);
+- the turn ended more than 2 seconds ago, or another turn ended within a quarter of a second before it, so Mux cannot tell which turn Paseo means;
+- the message is a slash command that only runs when the agent is idle (the usual "can only be sent when the agent is idle" refusal).
 
-- **Send it again.** About 1–2 seconds after the reply, Paseo knows the turn has ended and sends the message as a normal new turn.
-- **Or queue it.** Press `Cmd/Ctrl+Enter`, or set **Settings → Send behavior** to **Queue**, so Paseo holds the message until the turn has ended instead of steering it.
-
-Mux does not hide this by ending turns earlier or by writing the message anyway: a steer that Paseo did not get a "steered" answer for may be sent a second time by Paseo, which would type the message twice. The fix belongs in Paseo's `AgentManager` (`steerOrReplaceActiveTurn` / `assertSteerAdmissionOwnsTurn`): when the provider refuses a steer and the turn has ended, the message should go out as a new turn.
+Send the message again, or press `Cmd/Ctrl+Enter` (or set **Settings → Send behavior** to **Queue**) so Paseo holds the message until the turn has ended instead of steering it.
 
 ## Allow or Deny was refused
 
