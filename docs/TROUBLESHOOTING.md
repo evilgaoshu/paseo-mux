@@ -150,6 +150,25 @@ Mux never guesses transcripts by folder or timestamp. To show replies in Paseo C
 2. Start Codex manually with `codex --no-daemon` (or `codex resume <id>`), or
 3. Run standard `codex` (without bypass flags) in local `herdr-core` (replies appear once turn 1 starts).
 
+## Pi history and replies are hidden in this chat
+
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Install the Pi input companion (Install companion on the Mux screen or Install in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.
+>
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Update the Pi input companion (Update companion on the Mux screen or Update in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.
+>
+> The Pi input companion is installed on disk but not active in this Pi process (and no session hook or live session ref is reporting a session file), so prior history and replies will not appear here (messages still run in Pi in the terminal). Run /reload in Pi (or restart it), then reopen this chat from the Mux screen.
+>
+> Pi was started with --no-session, so no session file is saved and prior history and replies will not appear here (messages still run in Pi in the terminal). Restart Pi without --no-session to show history and replies here.
+
+Without an active [Pi input companion](#pi-input-companion), optional session hook, or a backend that reports live OSC 7577 resume records (local `herdr-core` after turn 1), Pi holds no open file descriptor or PID/lock file for its `.jsonl` transcript — and Mux never guesses a session file by folder or timestamp. Messages you send from Paseo still run in Pi in the terminal through degraded backend delivery, but Paseo cannot display prior history or replies until it receives a session file reference.
+
+Mux warns **immediately when you open the chat** when it can prove deterministically that no session reference will arrive (for example, Pi launched with `--no-session` on any backend, or local Pi running in `tmux` or `Rex` without the companion, optional Pi session hook, or `--session` flag). On local `herdr-core`, brand-new Pi chats stay quiet at turn 0 because Pi reports its session on turn 1 via OSC 7577; if turn 1 still finishes without a session reference (or on remote panes / unreadable hook directories), Mux emits the fallback warning once. If a session reference is later adopted on the same degraded chat (for example via the optional session hook or delayed OSC 7577), the notice dismisses automatically.
+
+To show Pi history and replies in Paseo Chat:
+
+1. If Pi was started with `--no-session`, restart Pi without `--no-session`.
+2. Otherwise, install or update the Pi input companion (**Install companion** / **Update companion** on the **Mux** screen, or **Install** / **Update** in **Settings → Plugins → Mux → Pi input companion**), run `/reload` in Pi (or restart it), then **reopen this chat from the Mux screen** (reloading the companion switches input identity, so the old degraded chat freezes read-only and reopening starts a fresh companion chat with full history).
+
 ## Agent is read-only
 
 On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without automatic session-file discovery (unless started with `--session` or an optional session hook), exact dialog guards, native abort, or live model/thinking controls. A row or chat goes **read-only** only on a definitive mismatch, missing agent, or non-recoverable companion/validation failure (for example an outdated companion or an unsupported remote pane) — never because a backend or process check timed out.
