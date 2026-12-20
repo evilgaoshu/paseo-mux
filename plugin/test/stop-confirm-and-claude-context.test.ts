@@ -5,7 +5,7 @@ import { BackendError } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
 import { ModelCache } from "../server/config.js";
 import { createClaudeIncrementalParser, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
-import { claudeContextWindowMax } from "../server/harness/claude/transcript-observation.js";
+import { claudeContextWindowMax } from "../server/harness/claude/model-window.js";
 import type { HarnessAdapter, TranscriptUsage } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -581,6 +581,23 @@ describe("Context display for custom / proxy models in Claude and MuxHarnessSess
     });
     expect(bare.events.find((e) => e.type === "session.usage")).toMatchObject({
       usage: { contextWindowUsedTokens: 50_000, contextWindowMaxTokens: 256_000 },
+    });
+
+    // A window the adapter only inferred from the model name yields to the live model list, and stands without one.
+    const inferredUsage = { contextWindowUsedTokens: 50_000, contextWindowMaxTokens: 200_000, contextWindowMaxInferred: true };
+    const inferred = await openTelemetrySession({
+      model: "my-proxy/qwen3-coder",
+      usage: inferredUsage,
+      cacheModels: [{ id: "my-proxy/qwen3-coder", label: "Qwen3 Coder", contextWindow: 256_000 }],
+    });
+    expect(inferred.events.find((e) => e.type === "session.usage")).toMatchObject({
+      usage: { contextWindowUsedTokens: 50_000, contextWindowMaxTokens: 256_000 },
+    });
+    const inferredOnly = await openTelemetrySession({ model: "my-proxy/qwen3-coder", usage: inferredUsage });
+    expect(inferredOnly.events.find((e) => e.type === "session.usage")).toEqual({
+      type: "session.usage",
+      sessionId: "s-ctx",
+      usage: { contextWindowUsedTokens: 50_000, contextWindowMaxTokens: 200_000 },
     });
 
     // Ambiguous bare-id across two providers -> NEVER guesses; falls back to token-only Context row.

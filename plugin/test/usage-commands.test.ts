@@ -366,8 +366,10 @@ describe("Pi adapter usage & commands", () => {
       totalCostUsd: 0.17,
       contextWindowUsedTokens: 12500,
       contextWindowMaxTokens: 200_000,
+      contextWindowMaxInferred: true,
     });
     expect(piModelContextWindow("anthropic/claude-opus-4-6[1m]")).toBe(1_000_000);
+    expect(piModelContextWindow("anthropic/claude-opus-5-5")).toBe(1_000_000);
     expect(piModelContextWindow("google/gemini-2.5-pro")).toBe(1_000_000);
     expect(piModelContextWindow("openai/gpt-5.4")).toBe(400_000);
   });

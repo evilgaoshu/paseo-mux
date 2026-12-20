@@ -455,7 +455,7 @@ describe.skipIf(!runnable)("paseo daemon cold-start model & thinking catalog E2E
     expect(haiku).toMatchObject({
       id: "haiku",
       label: "Claude Haiku",
-      contextWindowMaxTokens: 200_000,
+      contextWindowMaxTokens: 1_000_000,
       defaultThinkingOptionId: "high",
     });
     expect(thinkingPairs(haiku)).toEqual([

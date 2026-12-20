@@ -14,6 +14,7 @@ import { createClaudeTuiDecisionSupport } from "./ask-user-question-support.js";
 import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
 import { createClaudeHookApprovalRuntime } from "./hook-approval-decision.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
+import { createClaudeWindowSettingsSource, type ClaudeWindowSettingsSource } from "./context-window.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 import type {
@@ -171,6 +172,7 @@ interface ClaudeSnapshotRevision {
 
 export interface ClaudeIncrementalParserOptions extends ClaudeTranscriptParseOptions {
   readonly unresolvedPlanFilesByChain?: WeakMap<readonly string[], readonly UnresolvedClaudePlanFile[]>;
+  readonly windowSettings?: Pick<ClaudeWindowSettingsSource, "current">;
 }
 
 export function createClaudeIncrementalParser(
@@ -218,6 +220,7 @@ export function createClaudeIncrementalParser(
         fallbackModel: state.transcript.fallbackModel,
         totalCostUsd: state.transcript.totalCostUsd,
         modelContextWindows: state.transcript.modelContextWindows,
+        windowSettings: options?.windowSettings?.current,
       });
       const chainIds = [...state.chainIds];
       const branchSnapshot = [...state.transcript.branch];
@@ -340,9 +343,11 @@ export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: 
   const unresolvedPlanFilesByChain = locator.remote === true
     ? undefined
     : new WeakMap<readonly string[], readonly UnresolvedClaudePlanFile[]>();
-  const incremental = createClaudeIncrementalParser(namespace, { unresolvedPlanFilesByChain });
+  // A remote pane runs on another host's settings; only the defaults apply there.
+  const windowSettings = locator.remote === true ? undefined : createClaudeWindowSettingsSource(locator.pathContext);
+  const incremental = createClaudeIncrementalParser(namespace, { unresolvedPlanFilesByChain, windowSettings });
 
-  const inner =
+  const opened =
     locator.ref?.kind === "id" && !locator.resolved
       ? (() => {
           const ref = locator.ref;
@@ -360,6 +365,15 @@ export function openClaudeTranscript(locator: ClaudeTranscriptLocator, options: 
           pollMs: options.pollMs,
         });
 
+  const inner: TranscriptReader = windowSettings
+    ? {
+        ...opened,
+        async snapshot(signal) {
+          await windowSettings.refresh();
+          return opened.snapshot(signal);
+        },
+      }
+    : opened;
   return unresolvedPlanFilesByChain
     ? wrapClaudePlanFileFallback(inner, unresolvedPlanFilesByChain, locator.pathContext)
     : inner;
