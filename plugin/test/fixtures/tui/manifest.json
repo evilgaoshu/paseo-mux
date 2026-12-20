@@ -1069,6 +1069,69 @@
       "expectedStatus": "blocked",
       "expectedDialog": false,
       "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-collapsed-80x24",
+      "screenFile": "claude/slash-config-collapsed-80x24.screen.txt",
+      "metaFile": "claude/slash-config-collapsed-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-search-80x24",
+      "screenFile": "claude/slash-config-search-80x24.screen.txt",
+      "metaFile": "claude/slash-config-search-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-no-results-80x24",
+      "screenFile": "claude/slash-config-no-results-80x24.screen.txt",
+      "metaFile": "claude/slash-config-no-results-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-short-80x12",
+      "screenFile": "claude/slash-config-short-80x12.screen.txt",
+      "metaFile": "claude/slash-config-short-80x12.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-expanded-120x70",
+      "screenFile": "claude/slash-config-expanded-120x70.screen.txt",
+      "metaFile": "claude/slash-config-expanded-120x70.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-status-80x24",
+      "screenFile": "claude/slash-status-80x24.screen.txt",
+      "metaFile": "claude/slash-status-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-resume-80x24",
+      "screenFile": "codex/slash-resume-80x24.screen.txt",
+      "metaFile": "codex/slash-resume-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
     }
   ],
   "sequences": [
@@ -1193,8 +1256,8 @@
     }
   ],
   "cliVersions": {
-    "claude": "2.1.353 (Claude Code)",
-    "codex": "codex-cli 0.178.0",
+    "claude": "2.1.352 (Claude Code)",
+    "codex": "codex-cli 0.179.0",
     "agy": "1.6.0",
     "pi": "1.10.0"
   }

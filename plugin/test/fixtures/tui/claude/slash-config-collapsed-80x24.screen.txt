@@ -1,0 +1,24 @@
+[38;5;174m▎[39m [38;5;248mthe ones it assesses as lower-risk, and blocks the rest.[39m
+[38;5;174m▎[39m [38;5;248m]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes[39m]8;;\
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mSettings[0m  Status  [1;7m Config [0m  Usage   Stats
+
+  [38;5;153m⌕[39m [7mS[0m[38;5;248mearch settings…
+[39m
+  [38;5;248m❯[39m Auto-compact                      [38;5;248mon[39m
+    Auto-compact window               [38;5;248mauto (400k tokens) ›[39m
+    Idle compaction                   [38;5;248mon[39m
+    Continue automatically at usage   [38;5;248mon
+[39m      limit
+    Switch models when a message is   [38;5;248mSwitch automatically ›[39m
+      flagged
+    Show tips                         [38;5;248mon[39m
+    Reduce motion                     [38;5;248moff[39m
+    [38;5;248mThinking mode[39m                     [38;5;248mon[39m
+    Session recap                     [38;5;248mon[39m
+    Rewind code (checkpoints)         [38;5;248mon[39m
+    Dynamic workflows                 [38;5;248mon[39m
+    Ultracode keyword trigger         [38;5;248mon
+[39m    [38;5;248m↓ 30 more[39m
+
+  [38;5;248m↓ to navigate · ↑ to switch tabs · esc to go back[39m
