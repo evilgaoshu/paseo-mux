@@ -192,7 +192,7 @@ export const agyAdapter: AgyAdapter = {
   unresolvedSessionNotice: {
     title: "Antigravity history and replies are hidden in this chat",
     description:
-      "Paseo can't find this Antigravity conversation, so prior history and replies will not appear here (messages still run in agy in the terminal). Mux reads the conversation ID from the open presence lock under AGY_DATA_DIR (default ~/.gemini/antigravity-cli) on the Paseo host, which does not work for remote panes, when agy runs with a different AGY_DATA_DIR than the Paseo daemon, or when /usr/sbin/lsof fails on macOS. Restart agy with `agy --conversation <id>` (a folder name under brain/ in that data directory), or, on a local pane, start the Paseo daemon with the same AGY_DATA_DIR or install the session hooks (Hooks on the Mux screen; agy 1.5.22 or newer) and restart agy, then reopen this chat from the Mux screen.",
+      "Paseo can't find this Antigravity conversation, so prior history and replies will not appear here (messages still run in agy in the terminal). Mux reads the conversation ID from the open presence lock under AGY_DATA_DIR (default ~/.gemini/antigravity-cli) on the Paseo host, which does not work for remote panes, when agy runs with a different AGY_DATA_DIR than the Paseo daemon, or when /usr/sbin/lsof fails on macOS. Restart agy with `agy --conversation <id>` (a folder name under brain/ in agy's data directory on the pane's host), or, on a local pane, start the Paseo daemon with the same AGY_DATA_DIR or install the session hooks (Hooks on the Mux screen; agy 1.5.22 or newer) and restart agy, then reopen this chat from the Mux screen.",
   },
   turnEvidence: "transcript",
   launch: {
