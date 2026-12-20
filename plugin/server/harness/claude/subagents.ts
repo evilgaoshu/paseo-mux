@@ -11,7 +11,8 @@ import { record, string } from "./transcript.js";
 export const CLAUDE_SUBAGENT_JSONL_RE = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
 export const CLAUDE_SUBAGENT_META_RE = /^agent-([A-Za-z0-9_-]{1,128})\.meta\.json$/;
 export const MAX_CLAUDE_SUBAGENT_META_BYTES = 64 * 1024;
-export const MAX_CLAUDE_SUBAGENT_DIR_ENTRIES = 512;
+/** Agents inspected per discovery, for each of: linked by the parent transcript (newest first), and not linked yet. */
+export const MAX_CLAUDE_SUBAGENT_CANDIDATES = 256;
 export const MAX_CLAUDE_SUBAGENT_FILE_BYTES = 32 * 1024 * 1024;
 const SAFE_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
@@ -102,8 +103,7 @@ export function createClaudeSubagentSupport(
 
       const jsonlByAgent = new Map<string, string>();
       const metaByAgent = new Map<string, string>();
-      for (let i = 0; i < entries.length && i < MAX_CLAUDE_SUBAGENT_DIR_ENTRIES; i++) {
-        const entry = entries[i]!;
+      for (const entry of entries) {
         if (entry.isSymbolicLink() || !entry.isFile()) continue;
         const jMatch = CLAUDE_SUBAGENT_JSONL_RE.exec(entry.name);
         if (jMatch?.[1]) { jsonlByAgent.set(jMatch[1], join(realDir, entry.name)); continue; }
@@ -116,8 +116,14 @@ export function createClaudeSubagentSupport(
       const spawnByAgentId = new Map<string, (typeof spawns)[number]>();
       for (const s of spawns) if (s.linkedChildId && !spawnByAgentId.has(s.linkedChildId)) spawnByAgentId.set(s.linkedChildId, s);
 
+      // Directory order is arbitrary, so cap by spawn recency: a plain entry cap would drop recent agents at random.
+      const linked = [...spawnByAgentId.keys()].reverse().filter((id) => jsonlByAgent.has(id));
+      const unlinked = [...jsonlByAgent.keys()].filter((id) => !spawnByAgentId.has(id));
+      const candidates = [...linked.slice(0, MAX_CLAUDE_SUBAGENT_CANDIDATES), ...unlinked.slice(0, MAX_CLAUDE_SUBAGENT_CANDIDATES)];
+
       const matched = new Map<string, DiscoveredSubagent>();
-      for (const [agentId, rawJsonlPath] of jsonlByAgent) {
+      for (const agentId of candidates) {
+        const rawJsonlPath = jsonlByAgent.get(agentId)!;
         ctx.signal?.throwIfAborted();
         if (nested && agentId === ctx.parentAgentId) continue;
         const metaPath = metaByAgent.get(agentId);

@@ -372,7 +372,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       const turnOrigin = string(entry.raw.turnOrigin);
       const isExplicitTaskNotif = originKind === "task-notification" || turnOrigin === "task_notification";
       const isExplicitHuman = originKind === "human" || turnOrigin === "human";
-      const rawNotifText = contentText(content, 16_384);
+      // Never truncate: the closing tag and any later blocks follow the full sub-agent result.
+      const rawNotifText = contentText(content, Number.MAX_SAFE_INTEGER);
       if (rawNotifText && (isExplicitTaskNotif || (!isExplicitHuman && rawNotifText.trimStart().startsWith("<task-notification>")))) {
         applyTaskNotificationText(state.subagentSpawns, rawNotifText);
       }
