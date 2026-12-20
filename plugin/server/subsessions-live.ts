@@ -1,9 +1,10 @@
+import { stat } from "node:fs/promises";
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
-import type { DiscoveredSubagent, ParentSubagentSpawn, SubagentTerminalStatus } from "./harness/subagent-types.js";
+import type { DiscoveredSubagent, ParentSubagentSpawn, SubagentTerminalStatus, SubagentTurnState } from "./harness/subagent-types.js";
 import type { TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
-import { fitRowToBudget, selectBoundedChildRowsWithStats, serializedItemBytes } from "./subsessions-bounds.js";
-import { diffTimeline, emptyTimelineState, seedTimeline, type TimelineState } from "./timeline.js";
+import { ChildRowBudget } from "./subsessions-bounds.js";
+import { diffTimeline, emptyTimelineState, seedTimeline, type TimelineEntry, type TimelineRow, type TimelineState } from "./timeline.js";
 
 export const DEFAULT_MAX_SUBAGENTS = 32;
 export const DEFAULT_MAX_SUBAGENT_ITEMS = 200;
@@ -33,8 +34,17 @@ export function unreadableChildMessage(snapshot: TranscriptSnapshot | null, read
   return readFailed ? "Sub-agent transcript could not be read." : "Sub-agent transcript is unavailable.";
 }
 
+/** Identity of a transcript file's current content, or null when it cannot be checked. */
+export async function transcriptFileKey(locator: TranscriptLocator): Promise<string | null> {
+  const st = await stat(locator.path).catch(() => null);
+  return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}` : null;
+}
+
 const WATCH_DEBOUNCE_MS = 40;
 const FINAL_FLUSH_MS = 250;
+const READ_RETRY_MS = 250;
+/** Failed reads in a row before the child is reported as unreadable; it is still retried on its next change. */
+const MAX_READ_FAILURES = 3;
 
 export interface LiveSubsessionSeed {
   readonly sessionId: string;
@@ -43,16 +53,15 @@ export interface LiveSubsessionSeed {
   readonly depth: number;
   readonly canParentNested: boolean;
   readonly snapshot: TranscriptSnapshot | null;
+  readonly readFailed: boolean;
+  readonly fileKey: string | null;
   readonly timeline: TimelineState;
-  readonly emittedItems: number;
-  readonly emittedBytes: number;
-  readonly truncated: boolean;
-  readonly turnNumber: number;
+  readonly budget: ChildRowBudget;
   readonly settled: boolean;
+  readonly outcome: SubagentTerminalStatus | null;
+  readonly turnStarted: boolean;
   readonly cancelledWithParentTurn: boolean;
-  readonly hasDiscoveredChildren: boolean;
   readonly childLinks: Map<string, string>;
-  readonly unreadableNotified: boolean;
 }
 
 interface LiveSubsession {
@@ -61,33 +70,45 @@ interface LiveSubsession {
   readonly depth: number;
   readonly canParentNested: boolean;
   discovered: DiscoveredSubagent;
-  locator: TranscriptLocator;
   reader: TranscriptReader | null;
   unsubscribe: (() => void) | null;
+  /** Last readable snapshot, or null when none was read yet. */
   snapshot: TranscriptSnapshot | null;
+  /** {@link transcriptFileKey} taken just before the last applied read. */
+  fileKey: string | null;
   timeline: TimelineState;
-  emittedItems: number;
-  emittedBytes: number;
-  truncated: boolean;
+  readonly budget: ChildRowBudget;
   turnNumber: number;
+  turnStarted: boolean;
   settled: boolean;
-  settledChainHead: string | null;
+  /** How the latest finished turn ended. */
+  outcome: SubagentTerminalStatus | null;
   closed: boolean;
+  /** No longer read for good: unsafe, oversized or branched. */
+  stopped: boolean;
+  readFailures: number;
+  retryTimer: NodeJS.Timeout | undefined;
+  /** Parent outcome already recorded when the current turn resumed; it describes an earlier turn. */
+  staleParentOutcomeAt: string | null | undefined;
   cancelledWithParentTurn: boolean;
   pendingParentCancel: boolean;
-  hasDiscoveredChildren: boolean;
   readonly childLinks: Map<string, string>;
-  unreadableNotified: boolean;
   readInFlight: boolean;
   readQueued: boolean;
 }
+
+export type CapNoticeKind = "older-omitted" | "all-running";
 
 export interface LiveRunnerHost {
   isLocalEligible(): boolean;
   allocateId(canonicalId: string, onClose: () => boolean): string;
   recordRootLink(timelineItemId: string, sessionId: string): boolean;
-  emitCapNotice(maxSubagents: number): void;
+  emitCapNotice(maxSubagents: number, kind: CapNoticeKind): void;
   emitTerminalTurn(sessionId: string, turnId: string, state: SubagentTerminalStatus, message?: string): void;
+}
+
+function isTerminal(state: SubagentTurnState): state is SubagentTerminalStatus {
+  return state === "completed" || state === "failed" || state === "canceled";
 }
 
 /**
@@ -97,57 +118,71 @@ export interface LiveRunnerHost {
 export class LiveSubsessionRunner {
   private readonly byId = new Map<string, LiveSubsession>();
   private readonly byCanonical = new Map<string, LiveSubsession>();
+  /** Children that must not be opened (again): closed by the user, or given up for newer ones at the count cap. */
+  private readonly dismissed = new Set<string>();
+  /** Finished spawns a discovery pass found no child for (e.g. a failed launch); they do not trigger another pass. */
+  private readonly childless = new Set<string>();
   private parentLocator: TranscriptLocator | null = null;
   private parentSnapshot: TranscriptSnapshot | null = null;
   private dirWatchStop: (() => void) | null = null;
   private watchLocatorPath: string | null = null;
   private discoverTimer: NodeJS.Timeout | undefined;
-  private readonly pendingFlushes = new Set<{ timer: NodeJS.Timeout; finish: () => void }>();
+  private readonly pendingFlushes = new Set<{ timer: NodeJS.Timeout; children: readonly LiveSubsession[]; finish: () => void }>();
   private discoverInFlight = false;
   private discoverQueued = false;
+  private blockedByCap = false;
   private closingOrFrozen = false;
+  /** Bumped whenever the parent conversation ends, so discovery still awaiting the old one drops its result. */
+  private epoch = 0;
 
   constructor(
     private readonly session: MuxHarnessSession,
     private readonly host: LiveRunnerHost,
   ) {}
 
-  get activeCount(): number { return this.byId.size; }
+  private get halted(): boolean { return this.closingOrFrozen || this.session.isAborted; }
+  private isCurrent(epoch: number): boolean { return epoch === this.epoch && !this.halted; }
+  private get maxSubagents(): number { return Math.max(1, this.session.deps.subsessionMaxCount ?? DEFAULT_MAX_SUBAGENTS); }
+
+  newBudget(sessionId: string): ChildRowBudget {
+    return new ChildRowBudget(
+      sessionId,
+      Math.max(1, this.session.deps.subsessionMaxItems ?? DEFAULT_MAX_SUBAGENT_ITEMS),
+      Math.max(256, this.session.deps.subsessionMaxBytes ?? DEFAULT_MAX_SUBAGENT_BYTES),
+    );
+  }
+
+  dismiss(canonicalIds: Iterable<string>): void {
+    for (const id of canonicalIds) this.dismissed.add(id);
+  }
 
   /** Adopt a replayed subsession from `SubsessionManager.emitPreparedReplay()` into live tracking. */
   adoptReplayed(seed: LiveSubsessionSeed, parentLocator: TranscriptLocator, parentSnapshot: TranscriptSnapshot | null): void {
     this.parentLocator = parentLocator;
     if (parentSnapshot) this.parentSnapshot = parentSnapshot;
+    const { readFailed, snapshot, ...rest } = seed;
+    const node = this.track({
+      ...rest,
+      snapshot: snapshot?.unreadable ? null : snapshot,
+      stopped: Boolean(snapshot?.unreadable),
+      readFailures: readFailed ? MAX_READ_FAILURES : 0,
+    });
+    if (!node.settled && !node.stopped) this.attachReader(node);
+    this.syncWatcher();
+    // The replay may have been held back for seconds: pick up what the child wrote since it was read.
+    void this.follow(node);
+  }
+
+  private track(
+    init: Omit<LiveSubsessionSeed, "readFailed"> & Pick<LiveSubsession, "stopped" | "readFailures">,
+  ): LiveSubsession {
     const node: LiveSubsession = {
-      sessionId: seed.sessionId,
-      parentSessionId: seed.parentSessionId,
-      depth: seed.depth,
-      canParentNested: seed.canParentNested,
-      discovered: seed.discovered,
-      locator: seed.discovered.locator,
-      reader: null,
-      unsubscribe: null,
-      snapshot: seed.snapshot,
-      timeline: seed.timeline,
-      emittedItems: seed.emittedItems,
-      emittedBytes: seed.emittedBytes,
-      truncated: seed.truncated,
-      turnNumber: seed.turnNumber,
-      settled: seed.settled,
-      settledChainHead: seed.settled ? (seed.snapshot?.chainHead ?? null) : null,
-      closed: false,
-      cancelledWithParentTurn: seed.cancelledWithParentTurn,
-      pendingParentCancel: false,
-      hasDiscoveredChildren: seed.hasDiscoveredChildren,
-      childLinks: seed.childLinks,
-      unreadableNotified: seed.unreadableNotified,
-      readInFlight: false,
-      readQueued: false,
+      ...init, reader: null, unsubscribe: null, turnNumber: 1, closed: false, retryTimer: undefined,
+      staleParentOutcomeAt: null, pendingParentCancel: false, readInFlight: false, readQueued: false,
     };
     this.byId.set(node.sessionId, node);
     this.byCanonical.set(node.discovered.canonicalId, node);
-    if (!node.settled && !node.unreadableNotified) this.attachReader(node);
-    this.syncWatcher();
+    return node;
   }
 
   /** Handle an accepted parent snapshot update (0 overhead when no spawns and no active subsessions). */
@@ -156,29 +191,26 @@ export class LiveSubsessionRunner {
     if (locator) this.parentLocator = locator;
     if (!this.parentLocator) return;
     this.parentSnapshot = snapshot;
-    const spawns = snapshot.subagentSpawns;
-    if (!spawns?.length && this.byId.size === 0) {
+    if (!snapshot.subagentSpawns?.length && this.byId.size === 0) {
       this.stopDirWatch();
       return;
     }
-
-    let hasUnlinked = false;
-    for (const s of spawns ?? []) {
-      const existing = this.byCanonical.get(s.toolCallId);
-      if (!existing) {
-        hasUnlinked = true;
-        continue;
-      }
-      if (s.cancelledWithParentTurn !== undefined && existing.discovered.cancelledWithParentTurn === undefined) {
-        existing.cancelledWithParentTurn = s.cancelledWithParentTurn;
-      }
-      if (!existing.settled && s.parentOutcome !== null) {
-        void this.pollChild(existing);
-      }
-    }
-
+    this.applySpawnUpdates(snapshot.subagentSpawns);
     this.syncWatcher();
-    if (hasUnlinked || this.hasUnsettled()) this.scheduleDiscover();
+    if (this.needsDiscovery(snapshot.subagentSpawns) || this.hasUnsettled()) this.scheduleDiscover();
+  }
+
+  /** Carry what a parent (root or nested) transcript now says about its children over to the tracked ones. */
+  private applySpawnUpdates(spawns: readonly ParentSubagentSpawn[] | undefined): void {
+    for (const s of spawns ?? []) {
+      const child = this.byCanonical.get(s.toolCallId);
+      if (!child) continue;
+      // An explicit "runs independently" (async launch, moved to the background) wins over what discovery assumed.
+      if (s.cancelledWithParentTurn === false || (s.cancelledWithParentTurn && child.discovered.cancelledWithParentTurn === undefined)) {
+        child.cancelledWithParentTurn = s.cancelledWithParentTurn;
+      }
+      if (!child.settled && s.parentOutcome !== null) void this.follow(child);
+    }
   }
 
   /** Parent turn was canceled (Stop): cancel ONLY children with `cancelledWithParentTurn === true`. */
@@ -186,7 +218,8 @@ export class LiveSubsessionRunner {
     if (this.closingOrFrozen) return;
     for (const child of this.byId.values()) {
       if (child.closed || child.settled || !child.cancelledWithParentTurn) continue;
-      void this.pollChild(child, { settleOnParentCancel: true });
+      child.pendingParentCancel = true;
+      void this.follow(child);
     }
   }
 
@@ -206,32 +239,34 @@ export class LiveSubsessionRunner {
     child.closed = true;
     child.settled = true;
     this.detachReader(child);
-    this.byId.delete(sessionId);
-    this.byCanonical.delete(child.discovered.canonicalId);
+    this.untrack(child);
     this.syncWatcher();
     return wasClosed;
   }
 
+  private untrack(child: LiveSubsession): void {
+    this.byId.delete(child.sessionId);
+    this.byCanonical.delete(child.discovered.canonicalId);
+    this.dismissed.add(child.discovered.canonicalId);
+  }
+
   /** Freeze/rebind teardown: snapshot old children synchronously, flush readable unsettled ones (≤ 250ms), never race with a new conversation. */
   teardownWithFinalFlush(cancelMessage: string, resetForRebind: boolean): void {
-    this.stopDirWatch();
-    this.clearDiscoverTimer();
     if (!resetForRebind) this.closingOrFrozen = true;
-    const oldChildren = [...this.byId.values()];
-    this.byId.clear();
-    this.byCanonical.clear();
+    const oldChildren = this.endEpoch();
     if (resetForRebind) {
       this.parentLocator = null;
       this.parentSnapshot = null;
     }
-    const toFlush = oldChildren.filter((c) => !c.closed && !c.settled && !c.unreadableNotified);
+    const toFlush = oldChildren.filter((c) => !c.closed && !c.settled && !c.stopped);
     if (toFlush.length === 0) {
       this.teardownChildren(oldChildren, cancelMessage);
       return;
     }
     let done = false;
-    const entry: { timer: NodeJS.Timeout; finish: () => void } = {
+    const entry: { timer: NodeJS.Timeout; children: readonly LiveSubsession[]; finish: () => void } = {
       timer: undefined as unknown as NodeJS.Timeout,
+      children: oldChildren,
       finish: () => {
         if (done) return;
         done = true;
@@ -249,13 +284,24 @@ export class LiveSubsessionRunner {
   /** Immediate synchronous teardown (used on `session.close()`). */
   close(): void {
     this.closingOrFrozen = true;
-    this.stopDirWatch();
-    this.clearDiscoverTimer();
     for (const pf of [...this.pendingFlushes]) pf.finish();
-    const remaining = [...this.byId.values()];
+    this.teardownChildren(this.endEpoch(), "Chat closed while sub-agent was still running.");
+  }
+
+  /** Stop watching, forget everything known about the current conversation and return the children it had. */
+  private endEpoch(): LiveSubsession[] {
+    this.epoch++;
+    this.stopDirWatch();
+    if (this.discoverTimer) { clearTimeout(this.discoverTimer); this.discoverTimer = undefined; }
+    this.discoverInFlight = false;
+    this.discoverQueued = false;
+    this.blockedByCap = false;
+    const children = [...this.byId.values()];
     this.byId.clear();
     this.byCanonical.clear();
-    this.teardownChildren(remaining, "Chat closed while sub-agent was still running.");
+    this.dismissed.clear();
+    this.childless.clear();
+    return children;
   }
 
   private hasUnsettled(): boolean {
@@ -263,12 +309,13 @@ export class LiveSubsessionRunner {
     return false;
   }
 
-  private hasUnlinkedSpawns(): boolean {
-    const spawns = this.parentSnapshot?.subagentSpawns;
-    if (spawns?.some((s) => !this.byCanonical.has(s.toolCallId))) return true;
-    for (const c of this.byId.values()) {
-      if (!c.closed && c.canParentNested && c.snapshot?.subagentSpawns?.some((s) => !this.byCanonical.has(s.toolCallId))) return true;
-    }
+  private needsDiscovery(spawns: readonly ParentSubagentSpawn[] | undefined): boolean {
+    return Boolean(spawns?.some((s) => !this.byCanonical.has(s.toolCallId) && !this.dismissed.has(s.toolCallId) && !this.childless.has(s.toolCallId)));
+  }
+
+  private awaitsNewChild(): boolean {
+    if (this.needsDiscovery(this.parentSnapshot?.subagentSpawns)) return true;
+    for (const c of this.byId.values()) if (!c.closed && c.canParentNested && this.needsDiscovery(c.snapshot?.subagentSpawns)) return true;
     return false;
   }
 
@@ -280,7 +327,7 @@ export class LiveSubsessionRunner {
     const support = this.session.adapter.subagents;
     if (!support?.watchForNewSubagents) return;
     const needWatch =
-      this.hasUnlinkedSpawns() ||
+      this.awaitsNewChild() ||
       this.hasUnsettled() ||
       (this.byId.size > 0 && this.parentSnapshot?.turnState === "working");
     if (!needWatch) {
@@ -294,10 +341,7 @@ export class LiveSubsessionRunner {
       parentLocator: this.parentLocator,
       cwd: this.session.state.binding.cwd,
       host: this.session.deps.host,
-      onChange: () => {
-        this.scheduleDiscover();
-        this.checkSettledForResume();
-      },
+      onChange: () => this.scheduleDiscover(),
     });
   }
 
@@ -307,109 +351,127 @@ export class LiveSubsessionRunner {
     this.watchLocatorPath = null;
   }
 
-  private clearDiscoverTimer(): void {
-    if (this.discoverTimer) { clearTimeout(this.discoverTimer); this.discoverTimer = undefined; }
-  }
-
   private scheduleDiscover(): void {
-    if (this.closingOrFrozen || this.session.isAborted) return;
-    if (this.discoverTimer) return;
+    if (this.halted || this.discoverTimer) return;
     this.discoverTimer = setTimeout(() => {
       this.discoverTimer = undefined;
+      // A settled child has no reader of its own: a directory change is what reveals that it was resumed.
+      for (const node of this.byId.values()) if (node.settled && !node.stopped) void this.follow(node);
       void this.runDiscovery();
     }, WATCH_DEBOUNCE_MS);
     this.discoverTimer.unref?.();
   }
 
   private async runDiscovery(): Promise<void> {
-    if (this.closingOrFrozen || this.session.isAborted || !this.parentLocator || !this.parentSnapshot) return;
+    if (this.halted) return;
     if (this.discoverInFlight) { this.discoverQueued = true; return; }
+    const epoch = this.epoch;
     this.discoverInFlight = true;
     try {
       do {
         this.discoverQueued = false;
-        await this.discoverTree(this.parentLocator, this.parentSnapshot, null, null, this.session.sessionId, 1, null);
-      } while (this.discoverQueued && !this.closingOrFrozen && !this.session.isAborted);
+        if (!this.parentLocator || !this.parentSnapshot) break;
+        await this.discoverTree(epoch, this.parentLocator, this.parentSnapshot, null, 1);
+      } while (this.isCurrent(epoch) && this.discoverQueued);
     } finally {
-      this.discoverInFlight = false;
-      this.syncWatcher();
+      if (epoch === this.epoch) {
+        this.discoverInFlight = false;
+        this.syncWatcher();
+      }
     }
   }
 
   private async discoverTree(
-    locator: TranscriptLocator, snapshot: TranscriptSnapshot, parentCanonicalId: string | null,
-    parentAgentId: string | null, parentSessionId: string, depth: number, parentNode: LiveSubsession | null,
+    epoch: number, locator: TranscriptLocator, snapshot: TranscriptSnapshot, parent: LiveSubsession | null, depth: number,
   ): Promise<void> {
     const support = this.session.adapter.subagents;
-    if (!support || this.closingOrFrozen || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return;
+    // Paseo drops the whole provider connection when a child names a closed parent, so re-check it after every await.
+    const isStale = () => !this.isCurrent(epoch) || parent?.closed === true;
+    if (!support || isStale() || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return;
     const discovered = await support.discover({
-      parentLocator: locator, parentSnapshot: snapshot, parentCanonicalId, parentAgentId,
+      parentLocator: locator, parentSnapshot: snapshot, parentCanonicalId: parent?.discovered.canonicalId ?? null,
+      parentAgentId: parent?.discovered.childAgentId ?? null,
       cwd: this.session.state.binding.cwd, host: this.session.deps.host, signal: this.session.signal,
-    }).catch(() => [] as readonly DiscoveredSubagent[]);
-    if (this.closingOrFrozen || this.session.isAborted) return;
+    }).catch(() => null);
+    if (!discovered || isStale()) return;
 
-    const maxSubagents = Math.max(1, this.session.deps.subsessionMaxCount ?? DEFAULT_MAX_SUBAGENTS);
+    const { maxSubagents } = this;
     const spawnByTool = new Map(snapshot.subagentSpawns.map((s) => [s.toolCallId, s]));
+    const unseen = discovered.filter((child) => !this.byCanonical.has(child.canonicalId) && !this.dismissed.has(child.canonicalId));
+    if (unseen.length > maxSubagents) {
+      this.dismiss(unseen.slice(0, unseen.length - maxSubagents).map((child) => child.canonicalId));
+      this.host.emitCapNotice(maxSubagents, "older-omitted");
+    }
 
     for (const child of discovered) {
-      if (this.closingOrFrozen || this.session.isAborted) return;
+      if (isStale()) return;
       const existing = this.byCanonical.get(child.canonicalId);
       if (existing) {
-        const prevHint = existing.discovered.statusHint;
+        const previous = existing.discovered;
         existing.discovered = child;
         if (child.cancelledWithParentTurn !== undefined) existing.cancelledWithParentTurn = child.cancelledWithParentTurn;
-        if (!existing.settled && child.statusHint && child.statusHint !== prevHint) {
-          void this.pollChild(existing);
+        if (!existing.settled && child.statusHint && (child.statusHint !== previous.statusHint || child.statusHintAtMs !== previous.statusHintAtMs)) {
+          void this.follow(existing);
         }
-        if (existing.canParentNested && existing.snapshot && !existing.snapshot.unreadable && existing.snapshot.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
-          await this.discoverTree(existing.locator, existing.snapshot, existing.discovered.canonicalId, existing.discovered.childAgentId ?? null, existing.sessionId, depth + 1, existing);
-        }
+        if (existing.canParentNested && existing.snapshot) await this.discoverTree(epoch, child.locator, existing.snapshot, existing, depth + 1);
         continue;
       }
-
-      if (this.byId.size >= maxSubagents) {
-        this.host.emitCapNotice(maxSubagents);
-        break;
+      if (this.dismissed.has(child.canonicalId)) continue;
+      if (!this.makeRoom(parent)) {
+        this.blockedByCap = true;
+        this.host.emitCapNotice(maxSubagents, "all-running");
+        continue;
       }
-      await this.admitLiveChild(child, parentSessionId, depth, spawnByTool.get(child.toolCallId), parentNode);
+      await this.admitLiveChild(epoch, child, parent, depth, spawnByTool.get(child.toolCallId));
     }
+    if (isStale()) return;
+    const found = new Set(discovered.map((child) => child.toolCallId));
+    for (const s of snapshot.subagentSpawns) if (s.parentOutcome !== null && !found.has(s.toolCallId)) this.childless.add(s.toolCallId);
+  }
+
+  /** At the count cap, close the oldest finished child that no open child hangs from; false when all are still in use. */
+  private makeRoom(parent: LiveSubsession | null): boolean {
+    if (this.byId.size < this.maxSubagents) return true;
+    const inUse = new Set<string>([...this.byId.values()].map((c) => c.parentSessionId));
+    for (const node of this.byId.values()) {
+      if (!node.settled || node === parent || inUse.has(node.sessionId)) continue;
+      this.untrack(node);
+      this.teardownChildren([node], undefined);
+      this.host.emitCapNotice(this.maxSubagents, "older-omitted");
+      return true;
+    }
+    return false;
   }
 
   private async admitLiveChild(
-    discovered: DiscoveredSubagent, parentSessionId: string, depth: number,
-    parentSpawn: ParentSubagentSpawn | undefined, parentNode: LiveSubsession | null,
+    epoch: number, discovered: DiscoveredSubagent, parent: LiveSubsession | null, depth: number, parentSpawn: ParentSubagentSpawn | undefined,
   ): Promise<void> {
     const support = this.session.adapter.subagents;
-    if (!support || this.closingOrFrozen || this.session.isAborted) return;
-
-    let sessionId = "";
-    sessionId = this.host.allocateId(discovered.canonicalId, () => this.handleExternalClose(sessionId));
+    if (!support) return;
+    const fileKey = await transcriptFileKey(discovered.locator);
+    if (!this.isCurrent(epoch)) return;
     const reader = support.openSubagentTranscript(discovered.locator);
-    let childSnap: TranscriptSnapshot | null = null;
-    let readFailed = false;
-    try { childSnap = await reader.snapshot(this.session.signal); } catch { readFailed = true; }
-    if (this.closingOrFrozen || this.session.isAborted) {
+    const snapshot = await reader.snapshot(this.session.signal).catch(() => null);
+    if (!this.isCurrent(epoch) || parent?.closed) {
       reader.close();
-      this.session.deps.subsessionRegistry?.release(sessionId);
       return;
     }
 
-    const turnState = childSnap ? support.childTurnState({ discovered, childSnapshot: childSnap, parentSpawn }) : null;
-    const isTerminal = turnState === "completed" || turnState === "failed" || turnState === "canceled";
-    const hasNestedSpawns = Boolean(childSnap && !childSnap.unreadable && childSnap.subagentSpawns?.length);
-    const canParentNested = depth < MAX_SUBAGENT_DEPTH && Boolean(support.supportsNesting) && (!isTerminal || hasNestedSpawns);
-
-    const node: LiveSubsession = {
-      sessionId, parentSessionId, depth, canParentNested, discovered, locator: discovered.locator,
-      reader: null, unsubscribe: null, snapshot: childSnap, timeline: emptyTimelineState(),
-      emittedItems: 0, emittedBytes: 0, truncated: false, turnNumber: 1,
-      settled: isTerminal, settledChainHead: isTerminal ? (childSnap?.chainHead ?? null) : null,
-      closed: false, cancelledWithParentTurn: discovered.cancelledWithParentTurn ?? parentSpawn?.cancelledWithParentTurn ?? false,
-      pendingParentCancel: false, hasDiscoveredChildren: false, childLinks: new Map(), unreadableNotified: false,
-      readInFlight: false, readQueued: false,
-    };
-    this.byId.set(sessionId, node);
-    this.byCanonical.set(discovered.canonicalId, node);
+    // From here to `session.ready` there is no await: the parent cannot close in between.
+    this.finishFlushOf(discovered.canonicalId);
+    let sessionId = "";
+    sessionId = this.host.allocateId(discovered.canonicalId, () => this.handleExternalClose(sessionId));
+    const parentSessionId = parent?.sessionId ?? this.session.sessionId;
+    const turnState = snapshot ? support.childTurnState({ discovered, childSnapshot: snapshot, parentSpawn }) : null;
+    const settled = isTerminal(turnState);
+    const hasNestedSpawns = Boolean(snapshot && !snapshot.unreadable && snapshot.subagentSpawns?.length);
+    const canParentNested = depth < MAX_SUBAGENT_DEPTH && Boolean(support.supportsNesting) && (!settled || hasNestedSpawns);
+    const node = this.track({
+      sessionId, parentSessionId, depth, canParentNested, discovered, fileKey, settled, outcome: isTerminal(turnState) ? turnState : null,
+      snapshot: null, timeline: emptyTimelineState(), budget: this.newBudget(sessionId), turnStarted: turnState === "running",
+      cancelledWithParentTurn: discovered.cancelledWithParentTurn ?? parentSpawn?.cancelledWithParentTurn ?? false,
+      childLinks: new Map(), stopped: Boolean(snapshot?.unreadable), readFailures: snapshot ? 0 : 1,
+    });
 
     this.session.emit({
       type: "session.opened", sessionId, parentSessionId,
@@ -419,97 +481,57 @@ export class LiveSubsessionRunner {
       ...(discovered.description ? { description: discovered.description } : {}),
       cwd: discovered.cwd || this.session.state.binding.cwd || "/",
     });
-
-    this.emitInitialChildItems(node, readFailed);
-
+    if (snapshot?.unreadable) this.emitNotification(node, "unreadable", "warning", unreadableChildMessage(snapshot, false));
+    else if (snapshot) this.emitRows(node, this.takeRows(node, snapshot));
     const turnId = `${sessionId}:turn:1`;
-    if (isTerminal) {
-      this.host.emitTerminalTurn(sessionId, turnId, turnState);
-    } else if (turnState === "running") {
-      this.session.emit({ type: "session.turn", sessionId, turnId, state: "started" });
-    }
+    if (isTerminal(turnState)) this.host.emitTerminalTurn(sessionId, turnId, turnState);
+    else if (turnState === "running") this.session.emit({ type: "session.turn", sessionId, turnId, state: "started" });
     this.session.emit({ type: "session.ready", sessionId });
 
     // Link & upsert parent's `sub_agent` tool card AFTER child `session.opened` + `session.ready` (no dangling childSessionId).
     if (discovered.parentTimelineItemId) {
-      if (parentNode) {
-        parentNode.hasDiscoveredChildren = true;
-        parentNode.childLinks.set(discovered.parentTimelineItemId, sessionId);
-        this.emitUpdatedChildLinks(parentNode);
+      if (parent) {
+        parent.childLinks.set(discovered.parentTimelineItemId, sessionId);
+        if (parent.snapshot) this.emitRows(parent, this.takeRows(parent, parent.snapshot));
       } else if (this.host.recordRootLink(discovered.parentTimelineItemId, sessionId)) {
         this.session.refreshParentSubagentItems();
       }
     }
 
-    if (isTerminal || node.unreadableNotified) {
+    if (settled || node.stopped) {
       reader.close();
     } else {
-      node.reader = reader;
-      node.unsubscribe = reader.subscribe(() => { void this.pollChild(node); });
+      this.attachReader(node, reader);
+      if (!snapshot) this.scheduleRetry(node);
     }
-
-    if (node.canParentNested && childSnap && !childSnap.unreadable && childSnap.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
-      await this.discoverTree(node.locator, childSnap, node.discovered.canonicalId, node.discovered.childAgentId ?? null, node.sessionId, depth + 1, node);
-    }
+    if (canParentNested && node.snapshot) await this.discoverTree(epoch, discovered.locator, node.snapshot, node, depth + 1);
   }
 
-  private attachReader(node: LiveSubsession): void {
+  /** A child kept across a rebind (e.g. `/resume` of the same conversation) reuses its id: close the old one first. */
+  private finishFlushOf(canonicalId: string): void {
+    for (const pf of [...this.pendingFlushes]) if (pf.children.some((c) => c.discovered.canonicalId === canonicalId)) pf.finish();
+  }
+
+  private attachReader(node: LiveSubsession, opened?: TranscriptReader): void {
     const support = this.session.adapter.subagents;
     if (!support || node.reader || node.closed || this.closingOrFrozen) return;
-    const reader = support.openSubagentTranscript(node.locator);
+    const reader = opened ?? support.openSubagentTranscript(node.discovered.locator);
     node.reader = reader;
-    node.unsubscribe = reader.subscribe(() => { void this.pollChild(node); });
+    node.unsubscribe = reader.subscribe(() => { void this.follow(node); });
   }
 
   private detachReader(node: LiveSubsession): void {
+    if (node.retryTimer) { clearTimeout(node.retryTimer); node.retryTimer = undefined; }
     node.unsubscribe?.();
     node.unsubscribe = null;
     node.reader?.close();
     node.reader = null;
   }
 
-  private checkSettledForResume(): void {
-    if (this.closingOrFrozen || this.session.isAborted) return;
-    for (const node of this.byId.values()) {
-      if (node.closed || !node.settled || node.unreadableNotified || node.readInFlight) continue;
-      void this.probeSettledChild(node);
-    }
-  }
-
-  private async probeSettledChild(node: LiveSubsession): Promise<void> {
-    const support = this.session.adapter.subagents;
-    if (!support || node.closed || !node.settled || this.closingOrFrozen || this.session.isAborted) return;
-    node.readInFlight = true;
-    const reader = support.openSubagentTranscript(node.locator);
-    try {
-      const snap = await reader.snapshot(this.session.signal).catch(() => null);
-      if (!snap || snap.unreadable || node.closed || this.closingOrFrozen || this.session.isAborted) return;
-      if (snap.chainHead === node.settledChainHead) return;
-      if (node.snapshot && !snap.extendsPrevious(node.snapshot)) return;
-      const parentSpawn = this.parentSpawnFor(node);
-      const nextState = support.childTurnState({ discovered: node.discovered, childSnapshot: snap, parentSpawn });
-      node.turnNumber++;
-      const turnId = `${node.sessionId}:turn:${node.turnNumber}`;
-      this.session.emit({ type: "session.turn", sessionId: node.sessionId, turnId, state: "started" });
-      node.snapshot = snap;
-      this.emitDiffedChildItems(node, snap);
-      if (nextState === "completed" || nextState === "failed" || nextState === "canceled") {
-        this.host.emitTerminalTurn(node.sessionId, turnId, nextState);
-        node.settled = true;
-        node.settledChainHead = snap.chainHead;
-      } else {
-        node.settled = false;
-        node.settledChainHead = null;
-        this.attachReader(node);
-        this.syncWatcher();
-      }
-      if (node.canParentNested && snap.subagentSpawns?.length && node.depth < MAX_SUBAGENT_DEPTH) {
-        this.scheduleDiscover();
-      }
-    } finally {
-      reader.close();
-      node.readInFlight = false;
-    }
+  private scheduleRetry(node: LiveSubsession): void {
+    if (node.retryTimer || node.closed || this.halted) return;
+    node.retryTimer = setTimeout(() => { node.retryTimer = undefined; void this.follow(node); }, READ_RETRY_MS);
+    node.retryTimer.unref?.();
   }
 
   private parentSpawnFor(node: LiveSubsession): ParentSubagentSpawn | undefined {
@@ -519,86 +541,104 @@ export class LiveSubsessionRunner {
     return parentSnap?.subagentSpawns?.find((s) => s.toolCallId === node.discovered.toolCallId);
   }
 
-  private async pollChild(node: LiveSubsession, opts?: { settleOnParentCancel?: boolean }): Promise<void> {
-    if (node.closed || this.closingOrFrozen || this.session.isAborted) return;
-    if (opts?.settleOnParentCancel) node.pendingParentCancel = true;
+  /** Catch up with a child's transcript: one read at a time, and a change during a read triggers another. */
+  private async follow(node: LiveSubsession): Promise<void> {
+    if (node.closed || this.halted) return;
     if (node.readInFlight) { node.readQueued = true; return; }
     node.readInFlight = true;
     try {
       do {
         node.readQueued = false;
-        await this.readAndApplyChild(node);
-      } while (node.readQueued && !node.closed && !node.settled && !this.closingOrFrozen && !this.session.isAborted);
+        await (node.settled ? this.checkForResume(node) : this.readAndApplyChild(node));
+      } while (node.readQueued && !node.closed && !this.halted);
     } finally {
       node.readInFlight = false;
     }
   }
 
+  private async checkForResume(node: LiveSubsession): Promise<void> {
+    const support = this.session.adapter.subagents;
+    if (!support || node.stopped) return;
+    const fileKey = await transcriptFileKey(node.discovered.locator);
+    if (fileKey === null || fileKey === node.fileKey || node.closed || this.halted) return;
+    const reader = support.openSubagentTranscript(node.discovered.locator);
+    const snap = await reader.snapshot(this.session.signal).catch(() => null).finally(() => reader.close());
+    if (!snap || snap.unreadable || node.closed || this.halted) return;
+    node.fileKey = fileKey;
+    if (node.snapshot && (snap.chainHead === node.snapshot.chainHead || !snap.extendsPrevious(node.snapshot))) return;
+
+    const parentSpawn = this.parentSpawnFor(node);
+    const nextState = support.childTurnState({ discovered: node.discovered, childSnapshot: snap, parentSpawn });
+    const hasNewPrompt = node.snapshot !== null && snap.items.some((item) => item.type === "user_message" && !node.timeline.has(item.id));
+    const rows = this.takeRows(node, snap);
+    // Trailing lines of the turn that already ended are not a new turn. A resume prompt may be hidden, so a changed
+    // outcome also proves one.
+    if (isTerminal(nextState) && !hasNewPrompt && nextState === node.outcome) {
+      this.emitRows(node, rows);
+      this.emitConclusion(node);
+      return;
+    }
+    node.turnNumber++;
+    node.turnStarted = true;
+    node.settled = false;
+    node.pendingParentCancel = false;
+    node.staleParentOutcomeAt = parentSpawn?.parentOutcomeAt;
+    this.session.emit({ type: "session.turn", sessionId: node.sessionId, turnId: `${node.sessionId}:turn:${node.turnNumber}`, state: "started" });
+    this.emitRows(node, rows);
+    if (isTerminal(nextState)) {
+      this.settleChild(node, nextState);
+    } else {
+      this.attachReader(node);
+      this.syncWatcher();
+      // Anything written before the new reader subscribed.
+      node.readQueued = true;
+    }
+    if (node.canParentNested && this.needsDiscovery(snap.subagentSpawns)) this.scheduleDiscover();
+  }
+
   private async readAndApplyChild(node: LiveSubsession): Promise<void> {
     const support = this.session.adapter.subagents;
     if (!support || node.closed || this.session.isAborted) return;
-    const cancelIfUnsettled = node.pendingParentCancel;
-    node.pendingParentCancel = false;
-    let snap: TranscriptSnapshot | null = null;
-    if (node.reader) {
-      snap = await node.reader.snapshot(this.session.signal).catch(() => null);
-    } else {
-      const temp = support.openSubagentTranscript(node.locator);
-      try { snap = await temp.snapshot(this.session.signal).catch(() => null); } finally { temp.close(); }
-    }
-    if (node.closed || this.session.isAborted) return;
+    if (node.stopped) { this.settleWithoutTranscript(node); return; }
+    const fileKey = await transcriptFileKey(node.discovered.locator);
+    if (node.closed || node.settled || this.session.isAborted) return;
+    const temporary = node.reader ? null : support.openSubagentTranscript(node.discovered.locator);
+    const snap = await (node.reader ?? temporary!).snapshot(this.session.signal).catch(() => null);
+    temporary?.close();
+    if (node.closed || node.settled || this.session.isAborted) return;
 
-    if (!snap || snap.unreadable) {
-      if (!node.unreadableNotified) {
-        node.unreadableNotified = true;
-        this.session.emit({
-          type: "timeline.item", sessionId: node.sessionId,
-          item: { type: "notification", id: `${node.sessionId}:unreadable`, level: "warning", message: unreadableChildMessage(snap, snap === null) },
-        });
-      }
-      if (snap?.unreadable) {
-        this.detachReader(node);
-        this.syncWatcher();
-      }
-      const parentOutcome = this.parentSpawnFor(node)?.parentOutcome;
-      if (parentOutcome && !node.settled) {
-        this.settleChild(node, parentOutcome);
-      } else if (cancelIfUnsettled && !node.settled) {
-        this.settleChild(node, "canceled", "Parent turn was stopped.");
-      }
+    if (!snap) {
+      // One failed read proves nothing about the child: retry before telling the user or settling without its last rows.
+      node.readFailures++;
+      if (node.readFailures < MAX_READ_FAILURES) { this.scheduleRetry(node); return; }
+      if (node.readFailures === MAX_READ_FAILURES) this.emitNotification(node, "unreadable", "warning", unreadableChildMessage(null, true));
+      this.settleWithoutTranscript(node);
       return;
     }
-
+    if (snap.unreadable) {
+      this.stopFollowing(node, "unreadable", unreadableChildMessage(snap, false));
+      return;
+    }
     if (node.snapshot && !snap.extendsPrevious(node.snapshot)) {
-      if (!node.unreadableNotified) {
-        node.unreadableNotified = true;
-        this.session.emit({
-          type: "timeline.item", sessionId: node.sessionId,
-          item: { type: "notification", id: `${node.sessionId}:branched`, level: "warning", message: "Sub-agent transcript branched; live updates stopped." },
-        });
-      }
-      this.detachReader(node);
-      this.syncWatcher();
+      this.stopFollowing(node, "branched", "Sub-agent transcript branched; live updates stopped.");
       return;
     }
+    if (node.readFailures >= MAX_READ_FAILURES) this.emitNotification(node, "unreadable", "info", "Sub-agent transcript is readable again.");
+    node.readFailures = 0;
+    node.fileKey = fileKey;
+    this.emitRows(node, this.takeRows(node, snap));
+    this.applySpawnUpdates(snap.subagentSpawns);
 
-    node.snapshot = snap;
-    this.emitDiffedChildItems(node, snap);
-
-    const turnState = support.childTurnState({
-      discovered: node.discovered,
-      childSnapshot: snap,
-      parentSpawn: this.parentSpawnFor(node),
-    });
-    if (turnState === "completed" || turnState === "failed" || turnState === "canceled") {
+    const turnState = support.childTurnState({ discovered: node.discovered, childSnapshot: snap, parentSpawn: this.parentSpawnFor(node) });
+    if (isTerminal(turnState)) {
       this.settleChild(node, turnState);
-    } else if (cancelIfUnsettled && !node.settled) {
+    } else if (node.pendingParentCancel) {
       this.settleChild(node, "canceled", "Parent turn was stopped.");
+    } else if (turnState === "running" && !node.turnStarted) {
+      node.turnStarted = true;
+      this.session.emit({ type: "session.turn", sessionId: node.sessionId, turnId: `${node.sessionId}:turn:${node.turnNumber}`, state: "started" });
     }
-
-    if (node.canParentNested && snap.subagentSpawns?.length && node.depth < MAX_SUBAGENT_DEPTH) {
-      this.scheduleDiscover();
-    }
+    if (node.canParentNested && this.needsDiscovery(snap.subagentSpawns)) this.scheduleDiscover();
   }
 
   private async flushOneBeforeFreeze(node: LiveSubsession): Promise<void> {
@@ -606,84 +646,61 @@ export class LiveSubsessionRunner {
     await this.readAndApplyChild(node);
   }
 
-  private settleChild(node: LiveSubsession, state: SubagentTerminalStatus, message?: string): void {
-    if (node.settled || node.closed) return;
-    node.settled = true;
-    node.settledChainHead = node.snapshot?.chainHead ?? null;
-    this.host.emitTerminalTurn(node.sessionId, `${node.sessionId}:turn:${node.turnNumber}`, state, message);
+  private stopFollowing(node: LiveSubsession, idSuffix: string, message: string): void {
+    node.stopped = true;
+    this.emitNotification(node, idSuffix, "warning", message);
     this.detachReader(node);
+    this.settleWithoutTranscript(node);
     this.syncWatcher();
   }
 
-  private emitInitialChildItems(node: LiveSubsession, readFailed: boolean): void {
-    if (readFailed || !node.snapshot || node.snapshot.unreadable) {
-      node.unreadableNotified = true;
-      this.session.emit({
-        type: "timeline.item", sessionId: node.sessionId,
-        item: { type: "notification", id: `${node.sessionId}:unreadable`, level: "warning", message: unreadableChildMessage(node.snapshot, readFailed) },
-      });
-      return;
-    }
-    const maxItems = Math.max(1, this.session.deps.subsessionMaxItems ?? DEFAULT_MAX_SUBAGENT_ITEMS);
-    const maxBytes = Math.max(256, this.session.deps.subsessionMaxBytes ?? DEFAULT_MAX_SUBAGENT_BYTES);
-    const seeded = seedTimeline(annotateSubagentToolItems(node.snapshot, node.childLinks));
-    node.timeline = seeded.state;
-    const bounded = selectBoundedChildRowsWithStats(seeded.rows, node.sessionId, maxItems, maxBytes);
-    node.emittedItems = bounded.contentItems;
-    node.emittedBytes = bounded.contentBytes;
-    node.truncated = bounded.truncated;
-    for (const row of bounded.rows) {
-      this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
-    }
+  /** The child cannot be read: only the parent's word about this turn, or a Stop, can end it. */
+  private settleWithoutTranscript(node: LiveSubsession): void {
+    const spawn = this.parentSpawnFor(node);
+    if (spawn?.parentOutcome && spawn.parentOutcomeAt !== node.staleParentOutcomeAt) this.settleChild(node, spawn.parentOutcome);
+    else if (node.pendingParentCancel) this.settleChild(node, "canceled", "Parent turn was stopped.");
   }
 
-  private emitDiffedChildItems(node: LiveSubsession, snap: TranscriptSnapshot): void {
-    const updated: Array<{ id: string; entry: ReturnType<TimelineState["get"]> }> = [];
-    const rows = diffTimeline(annotateSubagentToolItems(snap, node.childLinks), node.timeline, {}, {
-      onEntry: (id, entry) => { updated.push({ id, entry }); },
+  private settleChild(node: LiveSubsession, state: SubagentTerminalStatus, message?: string): void {
+    if (node.settled || node.closed) return;
+    node.settled = true;
+    node.outcome = state;
+    this.emitConclusion(node);
+    this.host.emitTerminalTurn(node.sessionId, `${node.sessionId}:turn:${node.turnNumber}`, state, message);
+    this.detachReader(node);
+    this.syncWatcher();
+    if (this.blockedByCap) { this.blockedByCap = false; this.scheduleDiscover(); }
+  }
+
+  /** Make `snap` the child's current snapshot and return the rows to emit for it, bounded by the child's budget. */
+  private takeRows(node: LiveSubsession, snap: TranscriptSnapshot): TimelineRow[] {
+    const isFirst = node.snapshot === null;
+    node.snapshot = snap;
+    const annotated = annotateSubagentToolItems(snap, node.childLinks);
+    if (isFirst) {
+      const seeded = seedTimeline(annotated);
+      node.timeline = seeded.state;
+      return node.budget.seed(seeded.rows);
+    }
+    const updated: Array<[string, TimelineEntry]> = [];
+    const rows = diffTimeline(annotated, node.timeline, {}, { onEntry: (id, entry) => { updated.push([id, entry]); } });
+    for (const [id, entry] of updated) node.timeline.set(id, entry);
+    return node.budget.admit(rows);
+  }
+
+  private emitRows(node: LiveSubsession, rows: readonly TimelineRow[]): void {
+    for (const row of rows) this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
+  }
+
+  private emitConclusion(node: LiveSubsession): void {
+    if (node.snapshot) this.emitRows(node, node.budget.conclusion(node.snapshot.items, node.snapshot.timestamps));
+  }
+
+  private emitNotification(node: LiveSubsession, idSuffix: string, level: "info" | "warning", message: string): void {
+    this.session.emit({
+      type: "timeline.item", sessionId: node.sessionId,
+      item: { type: "notification", id: `${node.sessionId}:${idSuffix}`, level, message },
     });
-    for (const { id, entry } of updated) if (entry) node.timeline.set(id, entry);
-    this.emitRowsBounded(node, rows);
-  }
-
-  private emitUpdatedChildLinks(parentNode: LiveSubsession): void {
-    if (!parentNode.snapshot || parentNode.snapshot.unreadable || parentNode.closed) return;
-    this.emitDiffedChildItems(parentNode, parentNode.snapshot);
-  }
-
-  private emitRowsBounded(node: LiveSubsession, rows: readonly { item: ProviderTimelineItem; timestamp?: string }[]): void {
-    const maxItems = Math.max(1, this.session.deps.subsessionMaxItems ?? DEFAULT_MAX_SUBAGENT_ITEMS);
-    const maxBytes = Math.max(256, this.session.deps.subsessionMaxBytes ?? DEFAULT_MAX_SUBAGENT_BYTES);
-    for (const row of rows) {
-      if (node.truncated) break;
-      const size = serializedItemBytes(row.item);
-      if (node.emittedItems >= maxItems || node.emittedBytes + size > maxBytes) {
-        if (node.emittedItems < maxItems && node.emittedBytes + size > maxBytes) {
-          const remaining = maxBytes - node.emittedBytes;
-          if (remaining >= 256 || node.emittedItems === 0) {
-            const fitted = fitRowToBudget(row, Math.max(128, remaining), `${node.sessionId}:oversized:live`);
-            node.emittedItems++;
-            node.emittedBytes += fitted.bytes;
-            this.session.emit({
-              type: "timeline.item",
-              sessionId: node.sessionId,
-              item: fitted.row.item,
-              timestamp: fitted.row.timestamp,
-            });
-          }
-        }
-        node.truncated = true;
-        const reason = node.emittedItems >= maxItems ? `capped at ${maxItems} items` : "size limit reached";
-        this.session.emit({
-          type: "timeline.item", sessionId: node.sessionId,
-          item: { type: "notification", id: `${node.sessionId}:truncated`, level: "info", message: `Sub-agent timeline ${reason}; further live entries are omitted until reopen.` },
-        });
-        break;
-      }
-      node.emittedItems++;
-      node.emittedBytes += size;
-      this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
-    }
   }
 
   private teardownChildren(children: readonly LiveSubsession[], cancelMessage: string | undefined): void {

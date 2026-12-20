@@ -71,31 +71,22 @@ export function fitRowToBudget(
   return { row: { item: compact, timestamp: row.timestamp }, bytes: serializedItemBytes(compact), truncated: true };
 }
 
-export interface BoundedChildSelection {
-  readonly rows: TimelineRow[];
-  readonly contentItems: number;
-  readonly contentBytes: number;
-  readonly truncated: boolean;
-}
-
 /**
  * Bound a child timeline to `maxItems` and `maxBytes` while preserving the initial task instruction,
  * the most recent items, and ALWAYS the final conclusion, inserting any omission notice at the exact omission site.
  */
-export function selectBoundedChildRowsWithStats(
+export function selectBoundedChildRows(
   rows: readonly TimelineRow[],
   sessionId: string,
   maxItems: number,
   maxBytes: number,
-): BoundedChildSelection {
+): TimelineRow[] {
   const total = rows.length;
-  if (total === 0) return { rows: [], contentItems: 0, contentBytes: 0, truncated: false };
+  if (total === 0) return [];
   const sizes = rows.map((row) => serializedItemBytes(row.item));
   let totalBytes = 0;
   for (const s of sizes) totalBytes += s;
-  if (total <= maxItems && totalBytes <= maxBytes) {
-    return { rows: [...rows], contentItems: total, contentBytes: totalBytes, truncated: false };
-  }
+  if (total <= maxItems && totalBytes <= maxBytes) return [...rows];
 
   if (total === 1 || maxItems === 1) {
     const fittedLast = fitRowToBudget(rows[total - 1]!, maxBytes, `${sessionId}:oversized:last`);
@@ -105,15 +96,7 @@ export function selectBoundedChildRowsWithStats(
       omitted > 0
         ? `Omitted ${omitted} earlier ${omitted === 1 ? "entry" : "entries"} (${reason}); showing the most recent entry.`
         : `Sub-agent timeline ${reason}; entry was truncated to fit.`;
-    return {
-      rows: [
-        { item: { type: "notification", id: `${sessionId}:truncated`, level: "info", message } },
-        fittedLast.row,
-      ],
-      contentItems: 1,
-      contentBytes: fittedLast.bytes,
-      truncated: true,
-    };
+    return [{ item: { type: "notification", id: `${sessionId}:truncated`, level: "info", message } }, fittedLast.row];
   }
 
   // Keep the initial task instruction when budget allows leaving >= 75% of maxBytes for the recent tail & conclusion.
@@ -170,31 +153,92 @@ export function selectBoundedChildRowsWithStats(
     noticeMessage = `Sub-agent timeline ${reason}; oversized content was truncated to fit.`;
   }
 
-  const truncated = omittedCount > 0 || anyRowCondensed;
-  if (!truncated) {
-    return {
-      rows: headRow ? [headRow, ...tail] : tail,
-      contentItems: keptCount,
-      contentBytes: usedBytes,
-      truncated: false,
-    };
-  }
+  if (omittedCount === 0 && !anyRowCondensed) return headRow ? [headRow, ...tail] : tail;
   const noticeRow: TimelineRow = {
     item: { type: "notification", id: `${sessionId}:truncated`, level: "info", message: noticeMessage },
   };
-  return {
-    rows: headRow ? [headRow, noticeRow, ...tail] : [noticeRow, ...tail],
-    contentItems: keptCount,
-    contentBytes: usedBytes,
-    truncated: true,
-  };
+  return headRow ? [headRow, noticeRow, ...tail] : [noticeRow, ...tail];
 }
 
-export function selectBoundedChildRows(
-  rows: readonly TimelineRow[],
-  sessionId: string,
-  maxItems: number,
-  maxBytes: number,
-): TimelineRow[] {
-  return selectBoundedChildRowsWithStats(rows, sessionId, maxItems, maxBytes).rows;
+const MIN_CONCLUSION_BYTES = 256;
+
+/**
+ * Item and byte budget of one child timeline across replay and live rows. An update of a shown row replaces it, so it never
+ * counts as another item and is never dropped; once the budget is spent, new rows are withheld except each turn's conclusion.
+ */
+export class ChildRowBudget {
+  private readonly shown = new Map<string, { item: ProviderTimelineItem; bytes: number }>();
+  private bytes = 0;
+  private capped = false;
+
+  constructor(
+    private readonly sessionId: string,
+    private readonly maxItems: number,
+    private readonly maxBytes: number,
+  ) {}
+
+  /** Bound a full first read (or replay) and account for the rows it keeps. */
+  seed(rows: readonly TimelineRow[]): TimelineRow[] {
+    const kept = selectBoundedChildRows(rows, this.sessionId, this.maxItems, this.maxBytes);
+    for (const row of kept) if (row.item.id !== `${this.sessionId}:truncated`) this.show(row);
+    return kept;
+  }
+
+  /** Rows to emit for a live diff. */
+  admit(rows: readonly TimelineRow[]): TimelineRow[] {
+    const out: TimelineRow[] = [];
+    for (const row of rows) {
+      const previous = this.shown.get(row.item.id);
+      if (previous) {
+        out.push(this.show(this.fitUpdate(row, previous)));
+        continue;
+      }
+      if (this.capped) continue;
+      const remaining = this.maxBytes - this.bytes;
+      const hitItemCap = this.shown.size >= this.maxItems;
+      if (!hitItemCap && serializedItemBytes(row.item) <= remaining) {
+        out.push(this.show(row));
+        continue;
+      }
+      if (!hitItemCap && remaining >= 256) {
+        out.push(this.show(fitRowToBudget(row, remaining, `${this.sessionId}:oversized:live`).row));
+      }
+      this.capped = true;
+      out.push({
+        item: {
+          type: "notification", id: `${this.sessionId}:truncated:live`, level: "info",
+          message: `Sub-agent timeline ${hitItemCap ? `capped at ${this.maxItems} items` : "size limit reached"}; further live entries are omitted until reopen, except the final reply.`,
+        },
+      });
+    }
+    return out;
+  }
+
+  /** The latest turn's final reply if the cap withheld it; it gets its own allowance so a long run never hides the answer. */
+  conclusion(items: readonly ProviderTimelineItem[], timestamps: Readonly<Record<string, string>>): TimelineRow[] {
+    if (!this.capped) return [];
+    const item = items.findLast((candidate) => candidate.type === "assistant_message" || candidate.type === "user_message");
+    if (item?.type !== "assistant_message" || this.shown.has(item.id)) return [];
+    const allowance = Math.max(MIN_CONCLUSION_BYTES, Math.floor(this.maxBytes / 4));
+    return [this.show(fitRowToBudget({ item, timestamp: timestamps[item.id] }, allowance, `${this.sessionId}:oversized:last`).row)];
+  }
+
+  private show(row: TimelineRow): TimelineRow {
+    const bytes = serializedItemBytes(row.item);
+    this.bytes += bytes - (this.shown.get(row.item.id)?.bytes ?? 0);
+    this.shown.set(row.item.id, { item: row.item, bytes });
+    return row;
+  }
+
+  /** Over budget, a tool call keeps its shown detail but still gets its new status; a longer text is cut to fit. */
+  private fitUpdate(row: TimelineRow, previous: { item: ProviderTimelineItem; bytes: number }): TimelineRow {
+    const room = Math.max(previous.bytes, this.maxBytes - this.bytes + previous.bytes);
+    if (serializedItemBytes(row.item) <= room) return row;
+    if (row.item.type === "tool_call") {
+      if (previous.item.type !== "tool_call" || row.item.detail.type === "sub_agent") return row;
+      return { item: { ...row.item, detail: previous.item.detail }, timestamp: row.timestamp };
+    }
+    const fitted = fitRowToBudget(row, room, row.item.id).row;
+    return fitted.item.type === row.item.type ? fitted : { item: previous.item, timestamp: row.timestamp };
+  }
 }
