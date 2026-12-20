@@ -159,6 +159,8 @@ export function createClaudeTimelineState(
 }
 
 const USER_TEXT_LIMIT = 32_768;
+/** Terminal-only hint that Claude Code appends to some recaps. */
+const RECAP_CONFIG_HINT_RE = /\s*\(turn off recaps in \/config\)\s*$/;
 
 export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly ClaudeEntry[]): void {
   const { namespace, items, timestamps, pending } = state;
@@ -188,6 +190,10 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           ...(trigger ? { trigger } : {}),
           ...(preTokens !== undefined ? { preTokens } : {}),
         });
+      } else if (subtype === "away_summary") {
+        // Written between turns while the user is away: display only, it neither starts nor ends a turn.
+        const recap = bounded(string(entry.raw.content)?.replace(RECAP_CONFIG_HINT_RE, ""), 2000)?.trim();
+        if (recap) emit({ type: "notification", id: id("recap"), level: "info", message: `Recap: ${recap}` });
       } else if (subtype === "turn_duration") {
         state.turnActive = false;
         state.lastEntryWasRejectedToolResult = false;
