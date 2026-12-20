@@ -15,6 +15,8 @@ import { muxHooksOutputSchema, muxHooksRpc, type MuxHooksInput, type MuxHooksOut
 import { harnesses } from "../server/harness/registry.js";
 import { clearCliVersionsCache, setDefaultCliVersionRunner } from "../server/cli-versions.js";
 import { registerHooksRpc } from "../server/rpc-hooks.js";
+import { CHAINED_STATUSLINE_DETAIL } from "../server/hooks-installer-core.mjs";
+import { buildChainedStatusLineCommand } from "../server/statusline-chain.mjs";
 
 type HooksHandler = (input: MuxHooksInput) => Promise<MuxHooksOutput>;
 
@@ -284,7 +286,7 @@ describe("mux.hooks RPC & shared hooks installer core", () => {
     expect(existsSync(stateFile)).toBe(false);
   });
 
-  it("refuses to overwrite foreign hook scripts, foreign config hooks, custom Claude statusLine, and symlinks", async () => {
+  it("refuses to overwrite foreign hook scripts, foreign config hooks, and symlinks, and chains a custom Claude statusLine", async () => {
     const home = join(dir, "foreign-home");
     const { claudeDir, codexDir, agyDir, piDir } = await createAllProfileDirs(home);
 
@@ -335,12 +337,12 @@ describe("mux.hooks RPC & shared hooks installer core", () => {
     expect(st.agents.find((a) => a.id === "agy")?.installFiles.some((f) => f.path === agyConfigSymlink)).toBe(false);
     expect(st.agents.find((a) => a.id === "pi")?.foreignConflict).toBe(true);
     expect(st.agents.find((a) => a.id === "pi")?.installFiles).toEqual([]);
-    // Claude should NOT plan creating statusLine script because user has custom statusLine
-    expect(
-      st.agents.find((a) => a.id === "claude")?.installFiles.some((f) => f.path.endsWith(CLAUDE_STATUSLINE_SCRIPT_NAME)),
-    ).toBe(false);
+    // Claude plans the statusLine script and says the custom statusLine keeps running behind it
+    const claudeStatus = st.agents.find((a) => a.id === "claude");
+    expect(claudeStatus?.installFiles.some((f) => f.path.endsWith(CLAUDE_STATUSLINE_SCRIPT_NAME))).toBe(true);
+    expect(claudeStatus?.detail).toContain(CHAINED_STATUSLINE_DETAIL);
 
-    // Install: codex & pi skipped, agy symlink untouched, Claude installs hook while preserving custom statusLine + user hook
+    // Install: codex & pi skipped, agy symlink untouched, Claude installs hook, chains the custom statusLine, keeps user hook
     const inst = await call({ action: "install" });
     expect(inst.ok).toBe(true);
     expect(inst.results.find((r) => r.id === "codex")?.outcome).toBe("skipped");
@@ -350,15 +352,29 @@ describe("mux.hooks RPC & shared hooks installer core", () => {
     expect(await readFile(outsideAgyConfig, "utf8")).toBe('{"custom":{"SessionStart":[]}}\n');
     expect((await lstat(piSymlink)).isSymbolicLink()).toBe(true);
 
+    const slPath = join(claudeDir, "hooks", CLAUDE_STATUSLINE_SCRIPT_NAME);
     const parsedClaude = JSON.parse(await readFile(claudeSettings, "utf8"));
-    expect(parsedClaude.statusLine).toEqual({ type: "command", command: "/usr/local/bin/my-statusline.sh" });
+    expect(parsedClaude.statusLine).toEqual({
+      type: "command",
+      command: buildChainedStatusLineCommand(slPath, "/usr/local/bin/my-statusline.sh"),
+    });
     expect(parsedClaude.hooks.SessionStart).toHaveLength(2);
-    expect(existsSync(join(claudeDir, "hooks", CLAUDE_STATUSLINE_SCRIPT_NAME))).toBe(false);
+    expect(existsSync(slPath)).toBe(true);
     expect((await stat(claudeSettings)).mode & 0o777).toBe(0o600);
-    // Claude state is "installed" when hook + config are current and custom statusLine is preserved
     expect(inst.agents.find((a) => a.id === "claude")?.state).toBe("installed");
 
-    // Remove: foreign files, custom hooks, custom statusLine, and symlinks all survive untouched
+    // An unchained custom statusLine (hooks installed before chaining existed) is optional, not outdated,
+    // while Install still offers to chain it.
+    await writeFile(
+      claudeSettings,
+      `${JSON.stringify({ ...parsedClaude, statusLine: { type: "command", command: "/usr/local/bin/my-statusline.sh" } }, null, 2)}\n`,
+    );
+    const stUnchained = await call({ action: "status", targets: ["claude"] });
+    expect(stUnchained.agents[0]?.state).toBe("installed");
+    expect(stUnchained.installFiles.map((f) => f.path)).toEqual([claudeSettings]);
+    expect((await call({ action: "install", targets: ["claude"] })).ok).toBe(true);
+
+    // Remove: foreign files, custom hooks, and symlinks survive untouched; the custom statusLine is restored
     const rem = await call({ action: "remove" });
     expect(rem.ok).toBe(true);
     expect(await readFile(foreignCodexHook, "utf8")).toBe("#!/bin/sh\necho custom-codex\n");

@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { cleanupHookSocketDir, computeHookSocketFallbackDir, HOOK_DECISION_SOCKET_NAME, HOOK_DECISION_SOCKET_SUBDIR } from "./hook-socket-path.mjs";
+import { unchainStatusLine } from "./statusline-chain.mjs";
 
 export { HOOK_DECISION_SOCKET_NAME, HOOK_DECISION_SOCKET_SUBDIR };
 
@@ -632,10 +633,13 @@ export function removeClaudeStatusLineConfig(configPath, statusLineCommand, opti
   if (read.status !== "ok") return read.status === "skipped-symlink" ? "skipped-symlink" : "absent";
 
   const raw = read.data;
-  if (!isManagedClaudeStatusLine(raw.statusLine, statusLineCommand)) return "unchanged";
+  // A chained statusLine gets the user's own command back; a plain managed one is removed.
+  const unchained = unchainStatusLine(raw.statusLine, CLAUDE_STATUSLINE_SCRIPT_NAME);
+  if (!unchained && !isManagedClaudeStatusLine(raw.statusLine, statusLineCommand)) return "unchanged";
 
   const next = { ...raw };
-  delete next.statusLine;
+  if (unchained) next.statusLine = unchained;
+  else delete next.statusLine;
   if (!dryRun) {
     writeAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`, existingFileMode(configPath, 0o600));
   }
