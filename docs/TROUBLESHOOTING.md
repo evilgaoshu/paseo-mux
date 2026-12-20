@@ -100,6 +100,23 @@ Once Paseo persists a steered bubble in its append-only timeline, later transcri
 
 For harnesses that queue steered input until the turn finishes — especially Antigravity — set **Settings → Send behavior** to **Queue** (shown in the **`Queued (…)`** popover tip above) so Paseo holds follow-up messages until the active turn ends and each bubble lands right before the turn that answers it, or press `Cmd/Ctrl+Enter` to queue a single message in Paseo without changing the default.
 
+## A message sent right after a fast reply fails with "Active turn changed"
+
+Paseo shows this error when you send a message in the second or so after a short reply finished (seen with Codex and Pi on tmux, but not specific to them):
+
+```text
+Active turn changed before steering could be delivered
+```
+
+**This text comes from the Paseo daemon, not from Mux.** Paseo still showed the previous turn as running when you pressed send, so it asked Mux to steer the message into that turn. By the time Mux looked at the agent, the turn had already ended, so Mux refused the steer before writing anything (the plugin log shows `delivery_failed` with code `not_written` and reason `steer_turn_ended`; the refusal text is "The active turn ended before steering could be delivered"). Paseo then saw that its active turn had changed and reported the error instead of sending the message as a new turn.
+
+Nothing was written to the terminal, so there is no duplicate and nothing is lost: your text stays in the composer.
+
+- **Send it again.** About 1–2 seconds after the reply, Paseo knows the turn has ended and sends the message as a normal new turn.
+- **Or queue it.** Press `Cmd/Ctrl+Enter`, or set **Settings → Send behavior** to **Queue**, so Paseo holds the message until the turn has ended instead of steering it.
+
+Mux does not hide this by ending turns earlier or by writing the message anyway: a steer that Paseo did not get a "steered" answer for may be sent a second time by Paseo, which would type the message twice. The fix belongs in Paseo's `AgentManager` (`steerOrReplaceActiveTurn` / `assertSteerAdmissionOwnsTurn`): when the provider refuses a steer and the turn has ended, the message should go out as a new turn.
+
 ## Allow or Deny was refused
 
 Approval cards label the exact scope of Allow: **`Allow once`** (primary one-time confirmation), optional secondary buttons labelled with the CLI's own option text (for example Claude Code's "Yes, and always allow access to <folder> from this project") for narrow remember-this-command or remember-this-path rules on fully visible, navigable screen dialogs or main-thread hook cards bound to a verified matching live terminal dialog (the terminal number is added only when two options read the same, prefaced with `Persistent options save permission beyond this session. Check the exact option below before choosing one.` or `Session options apply for the rest of this session. Check the exact option below before choosing one.`, and suppressed whenever any actionable option or command would be truncated; an option too long for a button is never shortened and stays listed without a button), **`Trust folder`** (persistent workspace trust, prefaced with `This choice is saved for this folder and is not a one-time approval.`), or **`Deny`** only when the blocked screen is unrecognised, cut off above the visible terminal screen or truncated to fit the card, or offers no one-time allow or workspace-trust option (for example only session/persistent/deny options). Cards also show their delivery channel: main-thread hook cards offering matched secondary buttons note `Via hook · falls back to terminal in … (or decide in the terminal).` (clicking a secondary button releases the hook and completes via the verified screen path), while subagent and unmatched hook cards stay one-time allow only and note `Via hook · one-time allow only · falls back to terminal in … (or decide in the terminal).` (or `Via hook (subagent) · one-time allow only · falls back to terminal in …`), and screen-keystroke cards note `Via screen · sends a guarded terminal keystroke.`. A Deny-only card is prefaced with `Answer this prompt in the terminal (use Terminal from the chat input), or tap Deny below.` — or, for incomplete/truncated cards, `Incomplete dialog: part of this request is cut off in the terminal. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.` / `Truncated preview: part of this request was shortened to fit this card. Inspect and decide in the terminal (use Terminal from the chat input), or tap Deny below.` (without `(use Terminal from the chat input)` on backends without terminal attach such as Rex). Once an unrecognised, cut-off, or Deny-only dialog becomes fully visible and confirmable — or changes between one-time and workspace trust — Mux withdraws the old card (`Replaced by a card with full dialog details`) and shows a fresh card with **`Allow once`** or **`Trust folder`**. Options that change how the agent asks for approval (auto mode, accept edits, bypass, "all"/"every" grants, or trust grants other than the folder-trust dialog) never get a button: they are listed as `Mode change · terminal only` so you can choose them in the terminal, and a forced attempt is refused with zero keys sent (`… changes how the agent asks for approval; choose it in the terminal.`).
@@ -149,6 +166,30 @@ Mux never guesses transcripts by folder or timestamp. To show replies in Paseo C
 1. Start Codex from Mux **+ New** (Mux passes `--no-daemon` so the foreground process owns its rollout FD), or
 2. Start Codex manually with `codex --no-daemon` (or `codex resume <id>`), or
 3. Run standard `codex` (without bypass flags) in local `herdr-core` (replies appear once turn 1 starts).
+
+## Pi history and replies are hidden in this chat
+
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Install the Pi input companion (Install companion on the Mux screen or Install in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
+
+>
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Update the Pi input companion (Update companion on the Mux screen or Update in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
+
+>
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). A file that is not this plugin's companion is in the companion's place: inspect it, then press Replace file on the Mux screen (or Replace in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
+
+>
+> The Pi input companion is installed on disk but not active in this Pi process (and no session hook or live session ref is reporting a session file), so prior history and replies will not appear here (messages still run in Pi in the terminal). Run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
+
+Without an active [Pi input companion](#pi-input-companion), optional session hook, or a backend that reports live OSC 7577 resume records (local `herdr-core` after turn 1), Pi holds no open file descriptor or PID/lock file for its `.jsonl` transcript — and Mux never guesses a session file by folder or timestamp. Messages you send from Paseo still run in Pi in the terminal through degraded backend delivery, but Paseo cannot display prior history or replies until it receives a session file reference.
+
+Mux warns **immediately when you open the chat** when it can tell that no session reference will arrive: local Pi running in `tmux` or `Rex` without the companion and without the optional Pi session hook. The wording follows the companion's state on disk (not installed, outdated, replaced by another file, or installed but not loaded in this Pi). On local `herdr-core`, brand-new Pi chats stay quiet at turn 0 because Pi reports its session on turn 1 via OSC 7577; if turn 1 still finishes without a session reference (or on remote panes, or when the hook or companion file cannot be read), Mux shows the install wording once instead. If a session reference is later adopted on the same degraded chat (for example via the optional session hook or delayed OSC 7577), the notice dismisses automatically.
+
+A running Pi retitles itself `pi`, which hides its launch arguments, so Mux cannot tell whether Pi was started with `--no-session` (nothing is saved, so there is never a history to show). Every wording therefore ends with that hint.
+
+To show Pi history and replies in Paseo Chat:
+
+1. If Pi was started with `--no-session`, restart Pi without it.
+2. Otherwise, install or update the Pi input companion (**Install companion** / **Update companion** on the **Mux** screen, or **Install** / **Update** in **Settings → Plugins → Mux → Pi input companion**; for a file that is not the plugin's companion, inspect it and use **Replace file** / **Replace**), run `/reload` in Pi (or restart it), then **reopen this chat from the Mux screen** (reloading the companion switches input identity, so the old degraded chat freezes read-only and reopening starts a fresh companion chat with full history).
 
 ## Agent is read-only
 

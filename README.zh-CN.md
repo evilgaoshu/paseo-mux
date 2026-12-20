@@ -217,7 +217,7 @@ Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后
 | **Claude Code** | 多问题、多选、显示不完整和自由输入的提问在 Paseo 中只读 | 在终端中回答 |
 | **Codex** | Codex 在 `tmux` 或 Rex 中使用共享守护进程、带 `--yolo` / `-a never` 启动，或运行在远程主机上时，在 Mux 识别到会话 ID 之前不会显示回复 | 使用 **+ New** 或 `codex --no-daemon`。[详情](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
 | **Antigravity** | 只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent | `/refresh-quota` 或 `Mod+Shift+U`。[快捷键](docs/USAGE.md#keyboard-shortcuts) |
-| **Pi** | 未安装 Companion 或位于远程面板时：只做基本的草稿检查，用 `Esc` 停止，并且可能找不到会话文件 | [安装 Companion](#pi-input-companion)。[详情](docs/TROUBLESHOOTING.md#agent-is-read-only) |
+| **Pi** | 在 `tmux` 或 Rex 中未安装 Companion（或会话 Hook）、带 `--no-session` 启动或位于远程面板时：对话中会隐藏历史与回复（消息仍会在 Pi 中运行），且只做基本草稿检查并用 `Esc` 停止 | [安装 Companion](#pi-input-companion)、执行 `/reload` 并从 Mux 重新打开（若带 `--no-session` 启动，请不带该参数重启 Pi）。[详情](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
 | **Generic**（Experimental） | 每回合只采样一次屏幕，仅支持附着 | 打开 **Terminal** 查看完整输出。[详情](docs/USAGE.md#generic-experimental-screen-samples) |
 | **审批** | 弹窗显示不完整、无法识别或没有单次允许选项时，不提供 Allow；如果屏幕先发生变化，则不发送任何按键 | 在终端中处理，或点击 **Deny**。[详情](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |
 | **附件** | 仅支持图片、文件和文本，且不能发送到远程面板 | 其他资源以文件路径形式发送 |
