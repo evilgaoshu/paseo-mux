@@ -3,6 +3,7 @@ import { lstat, readdir, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { SessionRefUnreadableError } from "../../backend/agent-probes.js";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { confinedRegularSessionPath } from "../../activity.js";
 import { createLogger, extractErrorCode } from "../../log.js";
@@ -280,14 +281,13 @@ async function listOpenFilesLinux(pid: number, procRoot: string): Promise<string
     entries = await readdir(fdDir);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT" && code !== "ENOTDIR") {
-      const errno = extractErrorCode(err);
-      sessionRefLog.debug(
-        "proc_fd_unreadable",
-        { adapter: "codex", pid, errno },
-        { key: `proc_fd:codex:${pid}:${errno}`, ...LSOF_LOG_RATE_LIMIT },
-      );
-    }
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    const errno = extractErrorCode(err);
+    sessionRefLog.debug(
+      "proc_fd_unreadable",
+      { adapter: "codex", pid, errno },
+      { key: `proc_fd:codex:${pid}:${errno}`, ...LSOF_LOG_RATE_LIMIT },
+    );
     return null;
   }
   const targets: string[] = [];
@@ -395,7 +395,7 @@ interface CodexPidCandidate {
  *
  * Inspects both `$CODEX_HOME` (when set) and default `~/.codex` to stay resilient to daemon/pane env
  * mismatches. Uses `/proc/<pid>/fd/*` on Linux (or explicit `procRoot`) and `/usr/sbin/lsof -nP -Fn -p <pid>`
- * on macOS (`darwin`). Silently returns `null` when open-file inspection is unsupported or unreadable.
+ * on macOS (`darwin`). Throws {@link SessionRefUnreadableError} when open-file inspection is unsupported or unreadable.
  */
 export async function readCodexPidSessionId(
   pid: number,
@@ -421,7 +421,7 @@ export async function readCodexPidSessionId(
       : platform === "darwin"
         ? await listOpenFilesDarwin(pid)
         : await listOpenFilesLinux(pid, "/proc");
-  if (!targets) return null;
+  if (!targets) throw new SessionRefUnreadableError("open files");
 
   const candidates = new Map<string, CodexPidCandidate>();
   for (const target of targets) {

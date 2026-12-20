@@ -200,6 +200,7 @@ export function buildInspectedBlock(
         agent_status: status,
         screen_detection_skipped: Boolean(progStatus?.state),
         agent_session: agentSession,
+        ...(state.sessionUnreadable ? { agent_session_unreadable: true } : {}),
         launch_pending: false,
         interactive_ready: status === "idle" || status === "done",
       }
@@ -298,7 +299,10 @@ export async function inspectRexBlock(
   }
 
   const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-  const agentSession = agentKind ? await resolveBlockSessionRef(config, block, agentKind, proc) : null;
+  let sessionUnreadable = false;
+  const agentSession = agentKind
+    ? await resolveBlockSessionRef(config, block, agentKind, proc, () => { sessionUnreadable = true; })
+    : null;
   const nextState: RexBlockInspectState = {
     block,
     pwd,
@@ -307,6 +311,7 @@ export async function inspectRexBlock(
     proc,
     agentKind,
     agentSession,
+    sessionUnreadable,
     stale,
     consecutiveFailures: failures,
   };

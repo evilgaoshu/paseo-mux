@@ -1,6 +1,8 @@
 import { lstat, opendir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve } from "node:path";
+import { SessionRefUnreadableError } from "../../backend/agent-probes.js";
+import { sleep } from "../../backend/async.js";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { confinedRegularSessionPath } from "../../activity.js";
 import { createLogger, extractErrorCode } from "../../log.js";
@@ -127,9 +129,23 @@ async function isRegularFile(path: string): Promise<boolean> {
   }
 }
 
+const PID_SESSION_READ_ATTEMPTS = 3;
+const PID_SESSION_RETRY_DELAY_MS = 20;
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read a live Claude Code process's native PID session record (`${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<pid>.json`).
- * Rejects symlinks, oversized files, PID mismatches, and invalid session IDs.
+ * Rejects symlinks, oversized files, PID mismatches, and invalid session IDs. Claude rewrites the file in place, so a
+ * read can catch it half-written: invalid JSON is read again, and then throws {@link SessionRefUnreadableError} like
+ * any other failed read.
  */
 export async function readClaudePidSessionId(
   pid: number,
@@ -157,37 +173,39 @@ export async function readClaudePidSessionId(
     return null;
   };
 
+  const unreadable = (errno: string): SessionRefUnreadableError => {
+    reject("read_error", errno);
+    return new SessionRefUnreadableError("PID session file");
+  };
+
   let stat;
   try {
     stat = await lstat(filePath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") return null;
-    return reject("read_error", extractErrorCode(err));
+    throw unreadable(extractErrorCode(err));
   }
   if (!stat.isFile() || stat.size > MAX_PID_SESSION_BYTES) {
     return reject("unsafe_or_oversized");
   }
 
-  let text: string;
-  try {
-    text = await readFile(filePath, "utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR") return null;
-    return reject("read_error", extractErrorCode(err));
+  let record: Record<string, unknown> | null = null;
+  for (let attempt = 1; record === null; attempt++) {
+    let text: string;
+    try {
+      text = await readFile(filePath, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      throw unreadable(extractErrorCode(err));
+    }
+    record = parseJsonObject(text);
+    if (record === null) {
+      if (attempt === PID_SESSION_READ_ATTEMPTS) throw unreadable("invalid_json");
+      await sleep(PID_SESSION_RETRY_DELAY_MS);
+    }
   }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text) as unknown;
-  } catch {
-    return reject("read_error", "invalid_json");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return reject("read_error", "invalid_json");
-  }
-  const record = parsed as Record<string, unknown>;
   if (record.pid !== pid) {
     return reject("pid_mismatch");
   }

@@ -151,6 +151,7 @@ Prompt failed
    - `level=warn event=session_disconnected` (rate-limited per terminal + reason) — fields: `paneId`, `terminalId`, `adapter`, `reasonCode` (`extractErrorCode(err)`, `observer_disconnected`, `events_lost`, `pane_moved`)
    - `level=info event=session_reconnected` — fields: `paneId`, `terminalId`, `adapter`
    - `level=warn event=foreground_unknown` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`
+   - `level=warn event=session_ref_unreadable` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`; a source of the native session could not be read, so the chat disconnects and tries again instead of freezing
    - `level=warn event=pid_session_ref_error` / `event=predict_unresolvable_error` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`, `pid`, `backendErrorCode`
    - `level=info event=input_degraded` — fields: `paneId`, `terminalId`, `adapter`, `pid`
 2. Check `mux.diagnostics`:
@@ -206,7 +207,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
    └─ `companion_unavailable`, `companion_incompatible` (SHA-256 mismatch — check `diagnostics.companions.pi.state`), `session_mismatch` (`ref_mismatch`), `process_replaced` (`identity_mismatch`), `remote_unsupported`, `non_interactive` (`plugin/server/harness/pi/input.ts`, `plugin/server/harness/pi/adapter.ts`)
 ```
 
-> **Bug signal:** If a chat froze during a backend timeout, `foreground_unknown`, `/proc`/`ps` error, or temporary companion socket timeout, that violates the freeze safety invariant in `AGENTS.md` — check whether a transient error was mistakenly wrapped in `InputValidationFreezeError` or treated as a definitive mismatch in `validateAgent` (`plugin/server/session.ts`).
+> **Bug signal:** If a chat froze during a backend timeout, `foreground_unknown`, `session_ref_unreadable`, `/proc`/`ps` error, or temporary companion socket timeout, that violates the freeze safety invariant in `AGENTS.md` — check whether a transient error was mistakenly wrapped in `InputValidationFreezeError` or treated as a definitive mismatch in `validateAgent` (`plugin/server/session.ts`).
 
 ### How to reproduce
 

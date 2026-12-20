@@ -1,5 +1,16 @@
 import type { AgentSessionRef, PaneProcessInfo } from "./protocol.js";
 
+/**
+ * Thrown by a PID session reader whose source exists but could not be read this time (a file caught half-written, a
+ * timeout, a permission error). `null` means the source was read and names no session.
+ */
+export class SessionRefUnreadableError extends Error {
+  constructor(source: string) {
+    super(`Could not read the agent's session from its ${source}`);
+    this.name = "SessionRefUnreadableError";
+  }
+}
+
 /** Host path/env context passed to local Layer-3 PID session readers. */
 export interface AgentPidSessionContext {
   home?: string;
@@ -19,7 +30,7 @@ export interface AgentProcessProbe {
   readonly appHints?: readonly string[];
   /** Identify whether this agent is currently the foreground occupant of a pane. */
   isProcess(proc: PaneProcessInfo): boolean;
-  /** Optional local Layer-3 PID-to-session-ID reader (e.g. PID session file or open lock FD). */
+  /** Optional local Layer-3 PID-to-session-ID reader (e.g. PID session file or open lock FD). May throw {@link SessionRefUnreadableError}. */
   readPidSessionId?(pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
   /** Optional local Layer-3 PID-to-session-ref reader when a harness can supply a typed ref (`path` or `id`). */
   readPidSessionRef?(pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null>;

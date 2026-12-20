@@ -43,6 +43,8 @@ export const AgentInfoSchema = z.object({
   state_labels: z.record(z.string(), z.string()).default({}),
   tokens: z.record(z.string(), z.string()).default({}),
   agent_session: agentSessionInfoSchema.nullish(),
+  /** True when a source of `agent_session` could not be read, so a missing or different value proves nothing. */
+  agent_session_unreadable: z.boolean().optional(),
   workspace_id: z.string(),
   tab_id: z.string(),
   pane_id: z.string(),

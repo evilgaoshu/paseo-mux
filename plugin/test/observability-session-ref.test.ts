@@ -13,6 +13,7 @@ import {
 } from "../server/backend/session-ref.js";
 import { buildDiagnostics } from "../server/diagnostics.js";
 import { execLsofDarwin } from "../server/harness/agy/paths.js";
+import { SessionRefUnreadableError } from "../server/backend/agent-probes.js";
 import { readClaudePidSessionId } from "../server/harness/claude/paths.js";
 import { listOpenFilesDarwin } from "../server/harness/codex/paths.js";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
@@ -444,7 +445,7 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
     // 2. Corrupt terminals.json -> warn invalid_json
     const terminalsPath = join(hcDir, "terminals.json");
     await writeFile(terminalsPath, `{ broken ${CANARIES.filePath}`);
-    expect(await readHcPersistedResumeState("t1", "codex", 100, { hcStateDir: hcDir })).toEqual({ kind: "absent" });
+    expect(await readHcPersistedResumeState("t1", "codex", 100, { hcStateDir: hcDir })).toEqual({ kind: "unreadable" });
 
     // 3. Valid terminals.json with cleared, stale (foregroundPid match), and ambiguous (with stale entry)
     await writeFile(
@@ -533,12 +534,12 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
 
       // 4. process_identity_error -> debug + counter
       identityMode = "throw";
-      expect(await discoverPiSessionRef(pid, undefined, deps)).toBeNull();
+      await expect(discoverPiSessionRef(pid, undefined, deps)).rejects.toBeInstanceOf(SessionRefUnreadableError);
 
       // 5. socket_unavailable (malformed reply) -> debug + counter
       identityMode = "stable";
       replyMode = "malformed";
-      expect(await discoverPiSessionRef(pid, undefined, deps)).toBeNull();
+      await expect(discoverPiSessionRef(pid, undefined, deps)).rejects.toBeInstanceOf(SessionRefUnreadableError);
     } finally {
       await srv.close();
     }
@@ -589,7 +590,7 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
 
     // 5. Claude corrupt JSON -> read_error
     await writeFile(join(sessionsDir, "1005.json"), `{ bad ${CANARIES.errorMessage}`);
-    expect(await readClaudePidSessionId(1005, ctx)).toBeNull();
+    await expect(readClaudePidSessionId(1005, ctx)).rejects.toBeInstanceOf(SessionRefUnreadableError);
 
     // 6. Codex lsof timeout (killed/SIGTERM) + non-timeout error (EACCES)
     const timeoutErr = Object.assign(new Error(`lsof timeout ${CANARIES.errorMessage} /tmp/${CANARIES.filePath}`), {

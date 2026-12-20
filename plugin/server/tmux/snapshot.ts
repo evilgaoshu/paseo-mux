@@ -63,6 +63,8 @@ interface EnrichedPane extends InspectedPane {
   /** Set only while the pane is launching an agent. */
   launchInputMode?: TtyInputMode;
   agentSession: AgentInfo["agent_session"];
+  /** A source of `agentSession` could not be read. */
+  sessionUnreadable?: boolean;
 }
 
 /** A pane title that doubles as an agent name (`select-pane -T <name>` on launch/rename). */
@@ -397,6 +399,7 @@ export class TmuxSnapshotStore {
       (proc.foreground_process_group_id != null
         ? proc.foreground_processes.find((p) => p.pid === proc.foreground_process_group_id)
         : undefined) ?? proc.foreground_processes[0];
+    let sessionUnreadable = false;
     const [screenText, agentSession, launchInputMode] = await Promise.all([
       this.execTmux(["capture-pane", "-p", "-t", raw.id], { signal: options.signal })
         .then(({ stdout }) => stdout)
@@ -421,17 +424,18 @@ export class TmuxSnapshotStore {
         proc,
         pidContext: { home: this.hookStore.home, env: this.hookStore.env },
         probes,
+        onUnreadable: () => { sessionUnreadable = true; },
       }),
       this.tracker.get(entry.nsPaneId)?.launchPending
         ? this.readTtyInputMode(raw.tty, options.signal)
         : undefined,
     ]);
-    return { ...entry, screenText, agentSession, ...(launchInputMode ? { launchInputMode } : {}) };
+    return { ...entry, screenText, agentSession, sessionUnreadable, ...(launchInputMode ? { launchInputMode } : {}) };
   }
 
   /** Feeds the pane's screen to the state tracker and builds its `PaneInfo` (and `AgentInfo` when it hosts an agent). */
   private buildPane(
-    { raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession, launchInputMode }: EnrichedPane,
+    { raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession, sessionUnreadable, launchInputMode }: EnrichedPane,
     hookResult?: HookStatusReadResult,
   ): {
     pane: PaneInfo;
@@ -501,6 +505,7 @@ export class TmuxSnapshotStore {
       state_labels: {},
       tokens: {},
       agent_session: agentSession,
+      ...(sessionUnreadable ? { agent_session_unreadable: true } : {}),
       workspace_id: nsWorkspaceId,
       tab_id: nsTabId,
       pane_id: nsPaneId,

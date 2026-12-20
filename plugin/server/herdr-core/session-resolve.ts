@@ -38,6 +38,8 @@ export interface HcSessionResolveOptions {
   session?: string;
   procRoot?: string;
   probes?: AgentProbeTable;
+  /** See `LayeredSessionRefOptions.onUnreadable`. */
+  onUnreadable?: () => void;
 }
 
 export interface HcHookSessionRecord {
@@ -150,9 +152,10 @@ interface PersistedTerminalsCache {
 
 let persistedCache: PersistedTerminalsCache | null = null;
 
+/** The parsed `terminals.json`, null when there is none, or `"unreadable"` when it exists but could not be read. */
 async function readPersistedTerminals(
   opts: HcSessionResolveOptions,
-): Promise<Record<string, Record<string, unknown>> | null> {
+): Promise<Record<string, Record<string, unknown>> | "unreadable" | null> {
   const filePath = join(hcCoreStateDir(opts), "terminals.json");
   let stat;
   try {
@@ -167,7 +170,7 @@ async function readPersistedTerminals(
       { reason: "read_error", errno },
       { key: `hc_terminals:read_error:${errno}`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
     );
-    return null;
+    return "unreadable";
   }
   if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
     observability.recordSessionRefMiss("hc_terminals_unreadable");
@@ -176,7 +179,7 @@ async function readPersistedTerminals(
       { reason: "unsafe_or_oversized" },
       { key: "hc_terminals:unsafe_or_oversized", ...HC_SESSION_REF_LOG_RATE_LIMIT },
     );
-    return null;
+    return "unreadable";
   }
   if (
     persistedCache &&
@@ -200,7 +203,7 @@ async function readPersistedTerminals(
       { reason: "read_error", errno },
       { key: `hc_terminals:read_error:${errno}`, ...HC_SESSION_REF_LOG_RATE_LIMIT },
     );
-    return null;
+    return "unreadable";
   }
   let parsed: Record<string, unknown>;
   try {
@@ -212,7 +215,7 @@ async function readPersistedTerminals(
       { reason: "invalid_json" },
       { key: "hc_terminals:invalid_json", ...HC_SESSION_REF_LOG_RATE_LIMIT },
     );
-    return null;
+    return "unreadable";
   }
   const rawTerms = parsed?.terminals;
   if (!rawTerms || typeof rawTerms !== "object" || Array.isArray(rawTerms)) {
@@ -222,7 +225,7 @@ async function readPersistedTerminals(
       { reason: "invalid_json" },
       { key: "hc_terminals:invalid_json", ...HC_SESSION_REF_LOG_RATE_LIMIT },
     );
-    return null;
+    return "unreadable";
   }
   const terminals = rawTerms as Record<string, Record<string, unknown>>;
   persistedCache = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, terminals };
@@ -290,6 +293,7 @@ export async function readHcPersistedResumeState(
     return { kind: "absent" };
   }
   const terminals = await readPersistedTerminals(opts);
+  if (terminals === "unreadable") return { kind: "unreadable" };
   if (!terminals) return { kind: "absent" };
 
   const entry = terminals[parsedAddr] ?? Object.values(terminals).find((t) => t?.address === parsedAddr);
@@ -420,5 +424,6 @@ export async function resolveHcSessionRef(
     pid: input.foregroundPid,
     pidContext: { home: opts.home, env: opts.env, procRoot: opts.procRoot },
     probes: opts.probes,
+    onUnreadable: opts.onUnreadable,
   });
 }
