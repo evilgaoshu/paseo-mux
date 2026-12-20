@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "input-after-slash-history-draft",
+  "description": "Plain-text draft in input box after viewport-filling turn and `/model` history (`❯ /model` + `⎿ Set model to …` above the input border; issue #503) (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "1 fake turn -> /model -> Enter -> send-keys -l 'fix the failing parser test'",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-20T12:26:38.949Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "b69f5d483bd9910d585b568df9a060bc04573cb1c976ea31432cd03f2e691215"
+}

@@ -7,11 +7,12 @@ const MAX_FLOATING_BOX_LINES = 40;
 const MAX_PROMPT_TAIL_LINES = 6;
 
 /**
- * Horizontal separator or composer border line (plain rule, split-pane rule ending in `│`,
- * rounded box top/bottom border, overflow rule `─── ↑ N more ───`, or busy-status rule).
+ * Horizontal separator or composer border line (plain rule `─`/`━`/`═`, upper-eighth top border `▔`,
+ * split-pane rule ending in `│`, rounded box top/bottom border, overflow rule `─── ↑ N more ───`,
+ * or busy-status rule).
  */
 const HORIZONTAL_RULE_RE =
-  /^\s*(?:[─━═]{8,}|╭[─━═]{8,}╮|╰[─━═]{8,}╯|[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}|[─━═]{2,}\s+\S+\s+Working\s+[─━═]{8,})\s*$|^\s*[─━═]{20,}│/;
+  /^\s*(?:[─━═]{8,}|▔{8,}|╭[─━═]{8,}╮|╰[─━═]{8,}╯|[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}|[─━═]{2,}\s+\S+\s+Working\s+[─━═]{8,})\s*$|^\s*[─━═]{20,}│/;
 
 /** Bottom border of a floating rounded box (`╰────...────╯`). */
 const FLOATING_BOX_BOTTOM_RE = /^\s*╰[─━═]{8,}╯\s*$/;
@@ -50,6 +51,13 @@ export interface PanelMarkerDetectorOptions {
    * anchors the composer region (default 4).
    */
   readonly footerLines?: number;
+  /**
+   * When `false`, do not slice at a trailing prompt glyph (`❯`, `›`, `>`) below a single top
+   * horizontal rule, keeping the full top-ruled panel region even when a menu selection cursor
+   * sits near the bottom of a short viewport. Defaults to `true` so unbordered composers beneath
+   * a transcript rule still drop transcript lines above the prompt.
+   */
+  readonly hasUnborderedComposer?: boolean;
 }
 
 /**
@@ -108,12 +116,13 @@ export function selectPanelMarkerLines(
   lines: readonly string[],
   options: Pick<
     PanelMarkerDetectorOptions,
-    "excludeComposerInterior" | "allowFloatingBoxAboveComposer" | "footerLines"
+    "excludeComposerInterior" | "allowFloatingBoxAboveComposer" | "footerLines" | "hasUnborderedComposer"
   > = {},
 ): string[] {
   if (lines.length === 0) return [];
   const excludeInterior = options.excludeComposerInterior === true;
   const allowFloatingAbove = options.allowFloatingBoxAboveComposer === true;
+  const hasUnborderedComposer = options.hasUnborderedComposer !== false;
   const footerLines = options.footerLines ?? DEFAULT_FOOTER_LINES;
   const { lastRuleIdx, prevRuleIdx } = findBottomHorizontalRules(lines);
 
@@ -146,11 +155,14 @@ export function selectPanelMarkerLines(
 
     // Content extends well below the last horizontal rule (below-composer panel, single-top-rule
     // panel replacing the composer, or an unbordered composer sitting beneath a stray rule in the
-    // transcript). If a prompt glyph appears near the bottom below that rule, drop lines above it.
-    const promptFloor = Math.max(lastRuleIdx + 1, lines.length - MAX_PROMPT_TAIL_LINES);
-    for (let i = lines.length - 1; i >= promptFloor; i--) {
-      if (PROMPT_GLYPH_LINE_RE.test(lines[i]!)) {
-        return lines.slice(i + 1);
+    // transcript). When the harness can render an unbordered composer, drop lines above a trailing
+    // prompt glyph; bordered-composer harnesses keep the full panel from `lastRuleIdx` downward.
+    if (hasUnborderedComposer) {
+      const promptFloor = Math.max(lastRuleIdx + 1, lines.length - MAX_PROMPT_TAIL_LINES);
+      for (let i = lines.length - 1; i >= promptFloor; i--) {
+        if (PROMPT_GLYPH_LINE_RE.test(lines[i]!)) {
+          return lines.slice(i + 1);
+        }
       }
     }
     return lines.slice(lastRuleIdx);

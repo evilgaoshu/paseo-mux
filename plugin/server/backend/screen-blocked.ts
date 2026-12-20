@@ -1,4 +1,4 @@
-import { HORIZONTAL_RULE_RE } from "./approval-anchor.js";
+import { APPROVAL_PROMPT_TITLE_RE, HORIZONTAL_RULE_RE } from "./approval-anchor.js";
 
 const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
@@ -6,6 +6,17 @@ const TALL_MENU_NAV_FOOTER_RE = /↑\/↓\s+to\s+navigate\b.*\besc\s+to\s+cancel
 const BYPASS_CONFIRM_HEADER_RE = /\brunning in bypass permissions mode\b/i;
 const BYPASS_CONFIRM_OPTION_OR_FOOTER_RE = /\b(?:no,\s*exit|yes,\s*i accept|enter to confirm)\b/i;
 const CLAUDE_TRUST_CURSOR_OPTION_RE = /^❯\s*(?:\d+[.)]\s*)?(?:no,\s*exit|yes,\s*i\s+trust\b)/i;
+/** Top rule for Claude's interactive panels (includes U+2594 `▔` used by Claude Code 2.1.352+ `/model`). */
+const CLAUDE_PICKER_RULE_RE = /^\s*(?:[│┃║]\s*)?[─━═▔]{4,}\s*$/;
+const CLAUDE_MODEL_HEADER_RE = /^select\s+model$/i;
+const CLAUDE_MODEL_EFFORT_ROW_RE = /\beffort\b.*←\/→\s+to\s+adjust/i;
+const CLAUDE_APPROVAL_ONLY_HINT_RE = /\b(?:tab\s+to\s+amend|enter\s+to\s+confirm)\b/i;
+const CODEX_MODEL_HEADER_RE = /^select\s+model(?:\s+and\s+effort)?$/i;
+const CODEX_EFFORT_HEADER_RE = /^(?:select\s+reasoning\s+level\s+for\s+\S.*|advanced\s+reasoning)$/i;
+const CODEX_MODEL_FOOTER_RE = /^enter\s+select\s*·\s*esc\s+back$/i;
+const CODEX_EFFORT_FOOTER_RE = /^enter\s+default\s*·\s*s\s+session\s*·\s*esc\s+back$/i;
+const CODEX_APPROVAL_ONLY_HINT_RE =
+  /\b(?:press\s+enter\s+to\s+confirm|enter\s+continue|yes,\s*proceed|no,\s*and\s+tell\s+codex)\b/i;
 
 const SCREEN_BLOCKED_KINDS = new Set(["agy", "claude", "codex", "pi"]);
 
@@ -62,6 +73,95 @@ export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean 
     bottomLines.some((line) => CURSOR_ON_NUMBERED_OPTION_RE.test(line)) &&
     bottomLines.filter((line) => NUMBERED_OPTION_RE.test(line)).length >= 2
   );
+}
+
+function isClaudeModelPickerScreen(viewportLines: readonly string[]): boolean {
+  let lastRuleIdx = -1;
+  for (let i = viewportLines.length - 1; i >= 0; i--) {
+    if (CLAUDE_PICKER_RULE_RE.test(viewportLines[i]!)) {
+      lastRuleIdx = i;
+      break;
+    }
+  }
+  const region = lastRuleIdx >= 0 ? viewportLines.slice(lastRuleIdx + 1) : viewportLines;
+  if (region.length < 4) return false;
+  if (region.some((line) => APPROVAL_PROMPT_TITLE_RE.test(line) || CLAUDE_APPROVAL_ONLY_HINT_RE.test(line))) {
+    return false;
+  }
+  const lastLineLower = region.at(-1)!.toLowerCase();
+  if (!lastLineLower.includes("esc to cancel")) return false;
+  const footerText = collapseLower(region.slice(-2));
+  const hasModelFooter =
+    footerText.includes("enter to save") &&
+    footerText.includes("esc to cancel") &&
+    (footerText.includes("↑/↓ to navigate") || footerText.includes("s to use this session only"));
+  if (!hasModelFooter) return false;
+  const body = region.slice(0, -1);
+  if (!looksLikeSelectionMenu(body)) return false;
+  const hasModelHeader = body.some((line) => CLAUDE_MODEL_HEADER_RE.test(line));
+  const hasSessionEffortProof =
+    footerText.includes("s to use this session only") && body.some((line) => CLAUDE_MODEL_EFFORT_ROW_RE.test(line));
+  return hasModelHeader || hasSessionEffortProof;
+}
+
+function isCodexModelPickerScreen(viewportLines: readonly string[]): boolean {
+  let lastRuleIdx = -1;
+  for (let i = viewportLines.length - 1; i >= 0; i--) {
+    if (HORIZONTAL_RULE_RE.test(viewportLines[i]!)) {
+      lastRuleIdx = i;
+      break;
+    }
+  }
+  const region = lastRuleIdx >= 0 ? viewportLines.slice(lastRuleIdx + 1) : viewportLines;
+  if (region.length < 4) return false;
+  const lastLine = region.at(-1)!;
+  if (!lastLine.toLowerCase().includes("esc back")) return false;
+  const tail1 = lastLine;
+  const tail2 = collapseLower(region.slice(-2));
+  let footerKind: "model" | "effort" | null = null;
+  let footerLines = 1;
+  if (CODEX_MODEL_FOOTER_RE.test(tail1)) {
+    footerKind = "model";
+  } else if (CODEX_EFFORT_FOOTER_RE.test(tail1)) {
+    footerKind = "effort";
+  } else if (CODEX_MODEL_FOOTER_RE.test(tail2)) {
+    footerKind = "model";
+    footerLines = 2;
+  } else if (CODEX_EFFORT_FOOTER_RE.test(tail2)) {
+    footerKind = "effort";
+    footerLines = 2;
+  }
+  if (footerKind === null) return false;
+
+  const headerRe = footerKind === "model" ? CODEX_MODEL_HEADER_RE : CODEX_EFFORT_HEADER_RE;
+  let headerIdx = -1;
+  for (let i = region.length - footerLines - 1; i >= 0; i--) {
+    if (headerRe.test(region[i]!)) {
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx < 0) return false;
+  const pickerLines = region.slice(headerIdx);
+  if (pickerLines.some((line) => APPROVAL_PROMPT_TITLE_RE.test(line) || CODEX_APPROVAL_ONLY_HINT_RE.test(line))) {
+    return false;
+  }
+  const body = pickerLines.slice(1, pickerLines.length - footerLines);
+  return looksLikeSelectionMenu(body);
+}
+
+/**
+ * True when `plainScreen` positively proves that the active bottom UI is an interactive `/model`
+ * or reasoning-effort picker (never an approval, workspace-trust, or `AskUserQuestion` dialog).
+ * Shared by `detectScreenBlockedPrompt` (avoid false `"blocked"` cards) and `tmux/detect.ts`
+ * (avoid classifying Claude `/model`'s `esc to cancel` footer as `"working"`).
+ */
+export function isInteractiveModelPickerScreen(kind: string, plainScreen: string): boolean {
+  if (kind !== "claude" && kind !== "codex") return false;
+  const viewportLines = bottomNonEmptyLines(plainScreen, 36);
+  if (viewportLines.length < 4) return false;
+  if (kind === "claude") return isClaudeModelPickerScreen(viewportLines);
+  return isCodexModelPickerScreen(viewportLines);
 }
 
 /** True when `kind` has screen-based blocked-prompt patterns supported by {@link detectScreenBlockedPrompt}. */
@@ -128,6 +228,12 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
     ) {
       return "blocked_prompt";
     }
+  }
+
+  // Interactive `/model` and reasoning-effort pickers are non-blocking terminal panels (handled by Close panel),
+  // not tool/permission approvals; only skip the generic numbered-menu fallback when positively proven.
+  if (isInteractiveModelPickerScreen(kind, plainScreen)) {
+    return null;
   }
 
   if (looksLikeSelectionMenu(bottom12Lines)) {
