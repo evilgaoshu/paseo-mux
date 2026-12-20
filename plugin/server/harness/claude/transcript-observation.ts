@@ -4,6 +4,7 @@ import {
   classifyClaudeInterruptEntry,
   extractUserPromptText,
   hasToolResultBlocks,
+  isClaudeTaskNotificationEntry,
   isRejectedOrInterruptedToolResult,
 } from "./transcript-entry.js";
 
@@ -48,6 +49,7 @@ export interface ClaudeObservation {
   readonly turnState: "idle" | "working" | "unknown";
   readonly lastTurnEnd?: NativeTurnEnd;
   readonly lastTurnEndId?: string;
+  readonly lastSystemTurnStartId?: string;
 }
 
 export interface ClaudeObservationState {
@@ -56,6 +58,7 @@ export interface ClaudeObservationState {
   turnState: "idle" | "working" | "unknown";
   lastTurnEnd?: NativeTurnEnd;
   lastTurnEndId?: string;
+  lastSystemTurnStartId?: string;
   pendingToolIds: Set<string>;
   lastEntryWasRejectedToolResult: boolean;
   totalInput: number;
@@ -87,6 +90,12 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
         state.lastEntryWasRejectedToolResult = false;
+      } else if (isClaudeTaskNotificationEntry(entry)) {
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
+        state.lastEntryWasRejectedToolResult = false;
+        state.lastSystemTurnStartId = entry.id;
       }
       continue;
     }
@@ -127,6 +136,12 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
         state.lastEntryWasRejectedToolResult = false;
+      } else if (isClaudeTaskNotificationEntry(entry)) {
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
+        state.lastEntryWasRejectedToolResult = false;
+        state.lastSystemTurnStartId = entry.id;
       }
       continue;
     }
@@ -254,6 +269,7 @@ export function claudeObservationFromState(
     turnState: state.turnState,
     lastTurnEnd: state.lastTurnEnd,
     lastTurnEndId: state.lastTurnEndId,
+    ...(state.lastSystemTurnStartId ? { lastSystemTurnStartId: state.lastSystemTurnStartId } : {}),
   };
 }
 
@@ -298,7 +314,7 @@ export function findTrailingUnansweredUser(
     const entry = branch[i];
     if (!entry.uuid) return null;
     if (entry.type === "attachment") {
-      if (extractUserPromptText(entry) !== undefined) return null;
+      if (extractUserPromptText(entry) !== undefined || isClaudeTaskNotificationEntry(entry)) return null;
       continue;
     }
     if (entry.type === "user") {
@@ -380,7 +396,8 @@ export function isUnansweredTailUserReplacement(
     if (node.uuid && tu.droppedUuids.has(node.uuid)) continue;
     const nodeParent = node.parentUuid ?? node.logicalParentUuid;
     if (!nodeParent || !descendants.has(nodeParent)) continue;
-    const allowedAttachment = node.type === "attachment" && extractUserPromptText(node) === undefined;
+    const allowedAttachment =
+      node.type === "attachment" && extractUserPromptText(node) === undefined && !isClaudeTaskNotificationEntry(node);
     const allowedMeta = node.type === "user" && node.raw.isMeta === true && !hasToolResultBlocks(node);
     if (!allowedAttachment && !allowedMeta) return false;
     if (node.uuid) descendants.add(node.uuid);

@@ -34,6 +34,7 @@ import { applyTurnEffect, discardRestoredPromptForSession } from "./session-effe
 import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
 import { closeTerminalOverlayForSession } from "./close-panel.js";
 import type { ChatClosePanelOutput } from "../shared/close-panel.js";
+import { annotateSubagentToolItems, SubsessionManager } from "./subsessions.js";
 import { createLogger } from "./log.js";
 import { observability } from "./observability.js";
 
@@ -73,12 +74,13 @@ export class MuxHarnessSession {
   readonly live: LiveSession;
   readonly config: ConfigController;
   readonly approvals: ApprovalController;
+  readonly subsessions: SubsessionManager;
   private readonly telemetry: SessionTelemetry;
   private readonly validator: SessionValidator;
   /** This session launched its agent (create path), so its open is not an import. */
   private launchedHere = false;
-  /** Bind path: live timeline rows held back until the replayed history has been sent. */
-  private heldRows: Array<Extract<ProviderEvent, { type: "timeline.item" }>> | null = null;
+  /** Bind path: live timeline/subsession events held back until the replayed history has been sent. */
+  private heldEvents: ProviderEvent[] | null = null;
   private historyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingHistory: TimelineRow[] | null = null;
   /** Pane-bound open: events emitted by the validation that runs before `session.opened`, replayed right after it. */
@@ -129,6 +131,7 @@ export class MuxHarnessSession {
     this.live = new LiveSession(this);
     this.config = new ConfigController(this);
     this.approvals = new ApprovalController(this);
+    this.subsessions = new SubsessionManager(this);
     this.telemetry = new SessionTelemetry(this);
     this.validator = new SessionValidator(this, {
       originOptionValue: () => this.originOptionValue(),
@@ -142,23 +145,33 @@ export class MuxHarnessSession {
   get isAborted(): boolean { return this.signal.aborted; }
   get capabilities(): readonly string[] { return capabilitiesFor(this.adapter); }
   get compactTimeline(): boolean { return this.deps.compactTimeline !== false; }
-  /** Apply Mode A timeline compaction when enabled and `timeline.plugin` is negotiated/supported. */
+  /** Apply Mode A timeline compaction (when enabled/negotiated) and retain admitted `childSessionId` links. */
   transformSnapshot(snapshot: TranscriptSnapshot): TranscriptSnapshot {
     const activeCapabilities = this.deps.negotiatedCapabilities ?? this.capabilities;
-    if (!this.compactTimeline || !activeCapabilities.includes("timeline.plugin")) return snapshot;
-    return compactTimelineSnapshot(snapshot, { cwd: this.state.binding.cwd || undefined });
+    const compacted =
+      this.compactTimeline && activeCapabilities.includes("timeline.plugin")
+        ? compactTimelineSnapshot(snapshot, { cwd: this.state.binding.cwd || undefined })
+        : snapshot;
+    return annotateSubagentToolItems(compacted, this.subsessions.rootChildLinks);
   }
   current(generation: number): boolean { return !this.isAborted && this.state.generation === generation; }
   emit(event: ProviderEvent): void {
     if (this.isAborted) return;
     if (this.deferred) { this.deferred.push(event); return; }
-    if (this.heldRows && event.type === "timeline.item") this.heldRows.push(event);
-    else this.deps.emit(event);
+    if (
+      this.heldEvents &&
+      (event.type === "timeline.item" || ("sessionId" in event && event.sessionId !== this.sessionId))
+    ) {
+      this.heldEvents.push(event);
+    } else {
+      this.deps.emit(event);
+    }
   }
-  /** Called after every accepted transcript snapshot: terminal-made model/thinking/usage changes surface here. */
+  /** Called after every accepted transcript snapshot: terminal-made model/thinking/usage and sub-agent outcomes surface here. */
   onSnapshot(previous: TranscriptSnapshot | null, snapshot: TranscriptSnapshot): void {
     this.config.onSnapshot(previous, snapshot);
     this.publishSnapshotTelemetry(snapshot);
+    this.subsessions.onParentSnapshot(snapshot);
   }
 
   /** Re-read passive quota (or apply a freshly fetched snapshot or concise error) and push updated `session.metrics` immediately. */
@@ -387,6 +400,14 @@ export class MuxHarnessSession {
         this.state.binding.importTitled = true;
         this.state.binding.importTitle = { id: titleRow.item.id, text: titleRow.item.text };
       }
+      if (history === "replay" || history === "replay-live") {
+        await this.subsessions.prepareReplay(locator, snapshot);
+      }
+      if (!this.current(generation)) {
+        this.subsessions.discardPrepared();
+        this.deferred = null;
+        return;
+      }
       const seeded = seedTimeline(this.transformSnapshot(snapshot), this.state.binding.submittedMessages);
       this.state.timeline = seeded.state;
       emitOpened();
@@ -471,6 +492,7 @@ export class MuxHarnessSession {
     } else if (active) {
       this.state.connected = false;
     }
+    if (history === "replay") this.subsessions.emitPreparedReplay();
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
     if (active) {
       // Live loop's initial reconcile emits `session.usage` / `session.metrics` after `session.ready`,
@@ -484,7 +506,7 @@ export class MuxHarnessSession {
             },
       );
     }
-    if (live.length) this.replayLive(live);
+    if (live.length || this.subsessions.hasPreparedReplay) this.replayLive(live);
   }
 
   /**
@@ -540,7 +562,7 @@ export class MuxHarnessSession {
 
   /** Re-send history as live rows once the host is listening; rows that arrive meanwhile queue behind it. */
   private replayLive(rows: TimelineRow[]): void {
-    this.heldRows = [];
+    this.heldEvents = [];
     this.pendingHistory = rows;
     const delayMs = this.deps.bindHistoryDelayMs ?? BIND_HISTORY_FALLBACK_MS;
     this.historyTimer = setTimeout(() => this.flushHistory("fallback_timer"), delayMs);
@@ -551,9 +573,9 @@ export class MuxHarnessSession {
     if (this.historyTimer) clearTimeout(this.historyTimer);
     this.historyTimer = null;
     const rows = this.pendingHistory;
-    const held = this.heldRows ?? [];
+    const held = this.heldEvents ?? [];
     this.pendingHistory = null;
-    this.heldRows = null;
+    this.heldEvents = null;
     if (!rows || this.isAborted) return;
     if (source === "fallback_timer") {
       observability.recordTranscriptEvent("bind_fallback_flush");
@@ -565,6 +587,7 @@ export class MuxHarnessSession {
       });
     }
     for (const row of rows) this.emit({ type: "timeline.item", sessionId: this.sessionId, item: row.item, timestamp: row.timestamp });
+    this.subsessions.emitPreparedReplay();
     for (const event of held) this.emit(event);
   }
 
@@ -587,12 +610,13 @@ export class MuxHarnessSession {
   closeTerminalOverlay(): Promise<ChatClosePanelOutput> { return closeTerminalOverlayForSession(this); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
   close(): void {
+    this.subsessions.close();
     this.controller.abort();
     clearSoftSlashTimer(this);
     this.metadata.close();
     if (this.historyTimer) clearTimeout(this.historyTimer);
     this.historyTimer = null;
-    this.heldRows = null;
+    this.heldEvents = null;
     this.pendingHistory = null;
     this.prompts.close();
     this.config.close();
@@ -669,6 +693,7 @@ export class MuxHarnessSession {
     this.live.stop();
     this.state.reader?.close();
     this.state.reader = null;
+    this.subsessions.onParentFreeze(description);
     this.approvals.withdrawAll(title);
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "history-or-agent-unavailable", severity: "warning", title, description,
@@ -698,6 +723,7 @@ export class MuxHarnessSession {
     this.state.workingSeen = false;
     this.state.uncorrelatedPrompts = [];
     this.clearPendingSteers();
+    this.subsessions.onParentRebind();
     if (newRef === null && this.lazySessionRef) {
       this.state.tracker.setEvidenceMode("status");
     } else if (newRef !== null) {
