@@ -1177,6 +1177,51 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-slash-single",
+      "screenFile": "claude/input-slash-single.screen.txt",
+      "metaFile": "claude/input-slash-single.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-draft",
+      "screenFile": "claude/input-after-slash-history-draft.screen.txt",
+      "metaFile": "claude/input-after-slash-history-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-attachment",
+      "screenFile": "claude/input-after-slash-history-attachment.screen.txt",
+      "metaFile": "claude/input-after-slash-history-attachment.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-short",
+      "screenFile": "claude/input-after-slash-history-short.screen.txt",
+      "metaFile": "claude/input-after-slash-history-short.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-after-slash-history-mention",
+      "screenFile": "claude/input-after-slash-history-mention.screen.txt",
+      "metaFile": "claude/input-after-slash-history-mention.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
     }
   ],
   "sequences": [

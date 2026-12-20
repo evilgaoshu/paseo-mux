@@ -33,6 +33,7 @@ import {
   type PiPathContext,
   type PiSessionRef,
 } from "./session-path.js";
+import { PI_UNRESOLVED_SESSION_NOTICE, predictPiUnresolvableSessionRef } from "./session-prediction.js";
 import { record } from "./transcript.js";
 import { openPiTranscript, type PiTranscriptLocator, type PiTranscriptReader } from "./transcript-reader.js";
 
@@ -205,6 +206,8 @@ export const piAdapter: PiAdapter = {
   matches: (agent) => agent.agent === "pi",
   binding: "native-ref",
   sessionRefTiming: "lazy",
+  unresolvedSessionNotice: PI_UNRESOLVED_SESSION_NOTICE,
+  predictUnresolvableSessionRef: predictPiUnresolvableSessionRef,
   turnEvidence: "transcript",
   sessionRoots: ({ home, env }) => [join(piAgentDir({ cwd: home, env, home }), "sessions")],
   resolveSessionFile: async (ref, ctx) =>
