@@ -103,12 +103,13 @@ export class SessionTelemetry {
       if (displayModel) baseMetrics.push({ label: "Model", value: shortModelName(displayModel) });
       if (displayThinking !== undefined) baseMetrics.push({ label: "Thinking", value: displayThinking });
       if (usage.contextWindowUsedTokens !== undefined) {
+        const used = `${raw?.contextWindowUsedEstimated ? "~" : ""}${formatTokenCount(usage.contextWindowUsedTokens)}`;
         if (usage.contextWindowMaxTokens !== undefined && usage.contextWindowMaxTokens > 0) {
           const pct = Math.min(100, Math.round((usage.contextWindowUsedTokens / usage.contextWindowMaxTokens) * 100));
           const tone: ProviderMetric["tone"] = pct >= 90 ? "danger" : pct >= 75 ? "warning" : "default";
           baseMetrics.push({
             label: "Context",
-            value: `${formatTokenCount(usage.contextWindowUsedTokens)} / ${formatTokenCount(usage.contextWindowMaxTokens)} (${pct}%)`,
+            value: `${used} / ${formatTokenCount(usage.contextWindowMaxTokens)} (${pct}%)`,
             tone,
           });
         } else {
@@ -116,7 +117,7 @@ export class SessionTelemetry {
           // Context Window popover without fabricating a max limit.
           baseMetrics.push({
             label: "Context",
-            value: `${formatTokenCount(usage.contextWindowUsedTokens)} tokens`,
+            value: `${used} tokens`,
           });
         }
       }

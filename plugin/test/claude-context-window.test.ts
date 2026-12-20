@@ -141,3 +141,59 @@ describe("Claude context window (#489)", () => {
     for (const alias of ["sonnet", "opus", "haiku", "opusplan"]) expect(windowOf(alias)).toBe(1_000_000);
   });
 });
+
+describe("Claude context usage after a compaction", () => {
+  const boundary = (compactMetadata: Record<string, unknown>, uuid = "cmp", logicalParentUuid = "a2") =>
+    JSON.stringify({ type: "system", subtype: "compact_boundary", uuid, parentUuid: null, logicalParentUuid, compactMetadata });
+  const before = [
+    assistantLine({ uuid: "a1", input: 44_000 }),
+    assistantLine({ uuid: "a2", parentUuid: "a1", input: 367_000 }),
+  ];
+  const compaction = boundary({ trigger: "auto", preTokens: 383_889, postTokens: 39_472 });
+  const usageOf = (lines: string[]) => parseClaudeSnapshot(lines, "claude:s").usage;
+
+  it("estimates the size from the kept messages plus the first request until the next reply", () => {
+    expect(usageOf(before)).not.toHaveProperty("contextWindowUsedEstimated");
+    expect(usageOf([...before, compaction])).toMatchObject({
+      contextWindowUsedTokens: 83_472,
+      contextWindowUsedEstimated: true,
+      contextWindowMaxTokens: 400_000,
+    });
+
+    const replied = usageOf([...before, compaction, assistantLine({ uuid: "a3", parentUuid: "cmp", input: 100_000 })]);
+    expect(replied).toMatchObject({ contextWindowUsedTokens: 100_000 });
+    expect(replied).not.toHaveProperty("contextWindowUsedEstimated");
+  });
+
+  it("never estimates more than the size before the compaction", () => {
+    const lines = [assistantLine({ uuid: "a2", input: 300_000 }), compaction];
+    expect(usageOf(lines)).toMatchObject({ contextWindowUsedTokens: 300_000, contextWindowUsedEstimated: true });
+  });
+
+  it.each([
+    ["postTokens is missing", [...before, boundary({ trigger: "auto", preTokens: 383_889 })]],
+    ["no request came before it", [boundary({ trigger: "auto", postTokens: 39_472 })]],
+  ])("drops the old size when %s", (_name, lines) => {
+    const usage = usageOf(lines) ?? {};
+    expect(usage).not.toHaveProperty("contextWindowUsedTokens");
+    expect(usage).not.toHaveProperty("contextWindowUsedEstimated");
+  });
+
+  it("updates an open transcript when the compaction is appended", async () => {
+    const home = await mkdtemp(join(tmpdir(), "claude-compact-"));
+    tempDirs.push(home);
+    const path = join(home, "s.jsonl");
+    await writeFile(path, `${before.join("\n")}\n`);
+    const transcript = openClaudeTranscript({ path, nativeSessionKey: "s", resolved: true, pathContext: { home, env: {} } });
+    try {
+      expect((await transcript.snapshot()).usage?.contextWindowUsedTokens).toBe(367_000);
+      await writeFile(path, `${compaction}\n`, { flag: "a" });
+      expect((await transcript.snapshot()).usage).toMatchObject({
+        contextWindowUsedTokens: 83_472,
+        contextWindowUsedEstimated: true,
+      });
+    } finally {
+      transcript.close();
+    }
+  });
+});

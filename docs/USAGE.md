@@ -197,4 +197,5 @@ Important semantics:
 - Generic (Experimental) shows screen samples, not a transcript.
 - Context-cache estimates are for Anthropic models only and are always marked "est.".
 - Claude Code usage is counted against the auto-compact window, like `/context`: your `settings.json` size (`/autocompact`), or 400k by default on models with a native 1M window. A size set with `--autocompact`, in the shell environment or in project or managed settings is not visible to Mux, nor is the 1M window Claude Code can give a resumed long conversation, so the percentage can differ from `/context` there until usage passes the assumed window.
+- Right after Claude Code compacts a conversation, the Context Window details show an estimate marked `~` until the next reply reports the real size; it can be off by about 20%. Pi chats show no context size until the next reply.
 - Custom or proxy models whose context window size is not reported in the transcript or local model cache show used tokens (`Context: … tokens`) in the Context Window details without fabricating a limit or percentage (Paseo's circular context meter only fills when both used and max tokens are known).
