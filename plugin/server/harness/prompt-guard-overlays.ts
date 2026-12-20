@@ -333,11 +333,14 @@ export function detectCompletionOverlayAbove(
       overlayLines.push(line);
       continue;
     }
+    // A bare column-0 `❯ /cmd` echo is transcript history, not a menu row (Claude menu rows are indented and
+    // carry a description). Skip it when `⎿`/`•` output follows, or when the box text is not a `/` command
+    // (a status line can bridge it to the top rule). With a `/` trigger and no output marker it still counts.
     if (
       !insidePopupBox &&
       BARE_PROMPT_SLASH_HISTORY_RE.test(line) &&
-      i + 1 < rawAbove.length &&
-      TRANSCRIPT_OUTPUT_FOLLOW_RE.test(rawAbove[i + 1]!)
+      ((i + 1 < rawAbove.length && TRANSCRIPT_OUTPUT_FOLLOW_RE.test(rawAbove[i + 1]!)) ||
+        (!hasSlashTrigger && boxText.trim() !== ""))
     ) {
       otherBodyRows++;
       continue;
@@ -399,13 +402,10 @@ export function detectCompletionOverlayAbove(
   if (plusFileRows >= 2 || (plusFileRows >= 1 && (hasAtTrigger || cursorRows >= 1))) {
     return { kind: "mention" };
   }
-  // A lone unboxed, unhinted slash row above a non-slash input box (e.g. a prior `❯ /model` or
-  // `› /status` history line bridged to the top rule by a status notice) is transcript history, not
-  // an open slash menu; real single-row slash menus require a `/` trigger, popup box, or hint.
-  if (
-    (slashRows >= 2 && (hasSlashTrigger || cursorRows >= 1 || insidePopupBox)) ||
-    (slashRows >= 1 && (hasSlashTrigger || insidePopupBox))
-  ) {
+  // Real Claude Code also opens a mid-text menu (`x /keyb` -> `  ❯ /keybindings …`) once a row is highlighted
+  // and Enter then accepts that row instead of submitting, so a highlighted slash row stays a menu even when
+  // the box text does not start with `/`. Bare column-0 history echoes are excluded in the loop above.
+  if (slashRows >= 2 || (slashRows >= 1 && (hasSlashTrigger || cursorRows >= 1 || insidePopupBox))) {
     return slashOverlay();
   }
   if (fileRows >= 2 && (hasAtTrigger || cursorRows >= 1 || insidePopupBox)) {
@@ -414,7 +414,7 @@ export function detectCompletionOverlayAbove(
   if (fileRows >= 1 && hasAtTrigger && (cursorRows >= 1 || insidePopupBox || rawAbove.length === fileRows)) {
     return { kind: "mention" };
   }
-  if (cursorRows >= 1 && rawAbove.length >= 2 && insidePopupBox) {
+  if (cursorRows >= 1 && rawAbove.length >= 2 && (fileRows >= 1 || slashRows >= 1 || insidePopupBox)) {
     return fileRows >= 1 ? { kind: "mention" } : slashOverlay();
   }
   return null;
