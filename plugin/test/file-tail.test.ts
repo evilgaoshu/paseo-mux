@@ -539,3 +539,61 @@ it("streams a >= 200 MB JSONL file with bounded heap in both FileTail and increm
     reader.close();
   }
 });
+
+it("retries cleanly instead of emitting a torn empty reset when a concurrent O_TRUNC rewrite causes shortRead, and rejects with EAGAIN if shortRead persists", async () => {
+  const { path, tail } = await setup();
+  const initialLines = ['{"step":0,"role":"user","text":"hi"}', '{"step":1,"role":"assistant","text":"ok"}'];
+  const rewrittenLines = [
+    ...initialLines,
+    '{"step":2,"role":"user","text":"hi"}',
+    '{"step":3,"role":"assistant","text":"ok"}',
+  ];
+  await writeFile(path, `${initialLines.join("\n")}\n`);
+  const d1 = await tail.readDelta();
+  expect(d1.lines).toEqual(initialLines);
+
+  const probe = await open(path, "r");
+  const proto = Object.getPrototypeOf(probe) as {
+    read: (buffer: Buffer, offset?: number, length?: number, position?: number | null) => Promise<{ bytesRead: number; buffer: Buffer }>;
+  };
+  await probe.close();
+
+  // 1. Simulate O_TRUNC landing right between fstat() and file.read() on attempt 1, then rewrite completing before retry.
+  let injectedShortRead = false;
+  const origRead = proto.read;
+  const readSpy = vi.spyOn(proto, "read").mockImplementation(async function (this: unknown, buffer, offset, length, position) {
+    if (!injectedShortRead) {
+      injectedShortRead = true;
+      await writeFile(path, `${rewrittenLines.join("\n")}\n`);
+      return { bytesRead: 0, buffer };
+    }
+    return origRead.call(this, buffer, offset, length, position);
+  });
+  try {
+    let resetCalls = 0;
+    const delivered: string[] = [];
+    const res = await tail.read({
+      onReset() {
+        resetCalls++;
+      },
+      onLines(batch) {
+        delivered.push(...batch);
+      },
+    });
+    expect(injectedShortRead).toBe(true);
+    expect(resetCalls).toBe(0);
+    expect(res.reset).toBe(false);
+    expect(res.lineCount).toBe(4);
+    expect(delivered).toEqual(rewrittenLines.slice(2));
+  } finally {
+    readSpy.mockRestore();
+  }
+
+  // 2. Persistent shortRead across all retries must fail with EAGAIN instead of returning a fabricated empty reset.
+  const alwaysShortSpy = vi.spyOn(proto, "read").mockImplementation(async (buffer) => ({ bytesRead: 0, buffer }));
+  try {
+    await expect(tail.read()).rejects.toMatchObject({ code: "EAGAIN" });
+  } finally {
+    alwaysShortSpy.mockRestore();
+  }
+});

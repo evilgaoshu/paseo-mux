@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -843,6 +843,62 @@ describe("Pi transcript reader", () => {
       if (tool.detail.type === "search") {
         expect(tool.detail.truncated).toBeUndefined();
       }
+    }
+  });
+
+  it("retries cleanly on concurrent truncation short_read instead of returning an unknown empty snapshot, and rejects with EAGAIN if short_read persists", async () => {
+    const dir = await sandbox();
+    const path = join(dir, "pi-short-read.jsonl");
+    const initial = await fixture("plain-chat");
+    await writeFile(path, initial);
+    const reader = openPiTranscript({ path, nativeSessionKey: path });
+    try {
+      const s1 = await reader.snapshot();
+      expect(s1.items.length).toBeGreaterThan(0);
+
+      const extraUser = JSON.stringify({
+        type: "message",
+        id: "u-after-short-read",
+        parentId: s1.chainHead,
+        timestamp: "2026-10-01T00:05:00.000Z",
+        message: { role: "user", content: [{ type: "text", text: "after rewrite" }] },
+      });
+
+      const probe = await open(path, "r");
+      const proto = Object.getPrototypeOf(probe) as {
+        read: (buffer: Buffer, offset?: number, length?: number, position?: number | null) => Promise<{ bytesRead: number; buffer: Buffer }>;
+      };
+      await probe.close();
+
+      // 1. Inject a single transient short_read (bytesRead === 0) while rewriting the file with an appended user turn.
+      let injected = false;
+      const origRead = proto.read;
+      const readSpy = vi.spyOn(proto, "read").mockImplementation(async function (this: unknown, buffer, offset, length, position) {
+        if (!injected) {
+          injected = true;
+          await writeFile(path, `${initial.trimEnd()}\n${extraUser}\n`);
+          return { bytesRead: 0, buffer };
+        }
+        return origRead.call(this, buffer, offset, length, position);
+      });
+      try {
+        const s2 = await reader.snapshot();
+        expect(injected).toBe(true);
+        expect(s2.extendsPrevious(s1)).toBe(true);
+        expect(s2.chainHead).toBe("u-after-short-read");
+      } finally {
+        readSpy.mockRestore();
+      }
+
+      // 2. Persistent short_read across all retries rejects with EAGAIN instead of returning an unknown empty snapshot.
+      const alwaysShort = vi.spyOn(proto, "read").mockImplementation(async (buffer) => ({ bytesRead: 0, buffer }));
+      try {
+        await expect(reader.snapshot()).rejects.toMatchObject({ code: "EAGAIN" });
+      } finally {
+        alwaysShort.mockRestore();
+      }
+    } finally {
+      reader.close();
     }
   });
 });

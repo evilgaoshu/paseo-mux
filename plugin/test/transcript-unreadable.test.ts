@@ -308,4 +308,44 @@ describe("LiveSession reports an unreadable transcript accurately (#154)", () =>
     expect(titles).toContainEqual(expect.stringContaining("too large for Mux to follow"));
     expect(titles).not.toContain("The native conversation branched");
   });
+
+  it("recovers without freezing when a concurrent O_TRUNC + write rewrite briefly exposes an empty or partial prefix, and still freezes on a settled truncation", async () => {
+    const dir = await sandbox();
+    const file = join(dir, "session-rewrite.jsonl");
+    await writeFile(file, HISTORY);
+    const { session, events } = await openSession(file, { incremental: true });
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.snapshot?.chainIds).toEqual(["u1", "a1"]);
+
+    // Submit a second identical user prompt, then simulate reading in the exact O_TRUNC -> write window:
+    // truncate to 0 bytes before reconcile starts, and complete the full 4-line rewrite 5ms later.
+    await session.prompt({
+      clientMessageId: "cm-rewrite-2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "hello" }] },
+    });
+    await session.live.drain();
+    await truncate(file, 0);
+    const rewriteTimer = setTimeout(() => {
+      void writeFile(file, HISTORY + line("u2", "user", "hello") + line("a2", "assistant", "world"));
+    }, 5);
+    try {
+      await session.live.reconcile();
+    } finally {
+      clearTimeout(rewriteTimer);
+    }
+
+    expect(session.state.outcome).toBe("active");
+    expect(noticeTitles(events)).not.toContain("The native conversation branched");
+    const emittedUsers = events.flatMap((e) =>
+      e.type === "timeline.item" && e.item.type === "user_message" ? [[e.item.id, e.item.text, e.item.clientMessageId] as const] : [],
+    );
+    expect(emittedUsers).toContainEqual(["t:u2", "hello", "cm-rewrite-2"]);
+
+    // A settled truncation (file stays truncated with no follow-up rewrite) MUST still freeze as branched.
+    await truncate(file, 0);
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("readonly");
+    expect(noticeTitles(events)).toContain("The native conversation branched");
+  });
 });
