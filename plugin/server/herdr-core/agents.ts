@@ -8,7 +8,13 @@ import {
 } from "../backend/shell-quote.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
-import type { ClosePaneOptions, InterruptPaneOptions, SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
+import type {
+  ClosePaneOptions,
+  InterruptPaneOptions,
+  SendKeysOptions,
+  SendTextOptions,
+  StartAgentParams,
+} from "../backend/pane-backend.js";
 import {
   PaneInterruptOutcomeSchema,
   type AgentInfo,
@@ -540,17 +546,15 @@ export class HerdrCoreAgents {
   }
 
   async startAgent(
-    params: {
-      name?: string;
-      kind: string;
-      paneId?: string;
-      workspaceId?: string;
-      tabId?: string;
-      cwd?: string;
-      args?: readonly string[];
-    },
+    params: StartAgentParams,
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
+    if (
+      params.expectedPid !== undefined &&
+      (!Number.isSafeInteger(params.expectedPid) || params.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(params.expectedPid)}`);
+    }
     const extraArgs = params.args ?? [];
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f\u0080-\u009f]/.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
@@ -575,6 +579,11 @@ export class HerdrCoreAgents {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
       const proc = buildProcessInfo(term, null);
+      if (params.expectedPid !== undefined) {
+        if (proc.foreground_unknown || proc.foreground_process_group_id !== params.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      }
       if (detectHcAgentKind(term, proc, this.config.getProbes()) !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `herdr-core terminal ${params.paneId} is not at an idle shell prompt`);
       }
@@ -599,12 +608,16 @@ export class HerdrCoreAgents {
         options.signal,
       ).catch(() => undefined);
 
+      // Deliver raw Ctrl+E Ctrl+U + command + CR over framed `terminal.attach` (`AUTOMATIC_INPUT`) so
+      // leftover DECSET 2004 bracketed paste or Kitty keyboard modes from a SIGTERM'd agent cannot wrap
+      // the shell command in `\x1b[200~...\x1b[201~` or CSI-u escape sequences.
       const commandLine = argv.map(posixQuote).join(" ");
-      await this.rpc.rpcCall(
-        "terminal.send",
-        { terminal: addr, text: commandLine, force: false },
-        HC_SEND_TIMEOUT_MS,
+      await this.rpc.sendFramedInput(
+        addr,
+        Buffer.from(`\x05\x15${commandLine}\r`, "utf8"),
+        DEFAULT_REQUEST_TIMEOUT_MS,
         options.signal,
+        term,
       );
 
       this.addresses.pendingLaunches.set(addr, { name: agentName, kind: params.kind, startedAt: this.config.now() });

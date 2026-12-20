@@ -6,6 +6,7 @@ import { access, constants, realpath as defaultRealpath, stat } from "node:fs/pr
 import { basename, isAbsolute, normalize, sep } from "node:path";
 import { sleep as defaultSleep } from "./backend/async.js";
 import { BackendError } from "./backend/types.js";
+import { isDefinitePreWriteStartError } from "./signal-guard.js";
 import { attachHint, readHint } from "./backend/attach.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import { supportsApprovals } from "./approvals.js";
@@ -403,11 +404,7 @@ export async function launchAgent(
         break;
       } catch (error) {
         if (signal.aborted) throw abortedError();
-        if (!(error instanceof BackendError)) {
-          noteTransportFailure(error); // starts the unreachable clock; polling decides whether the backend comes back
-          break; // Unknown whether the start happened: reconcile by polling.
-        }
-        if (error.code === "agent_pane_busy") {
+        if (error instanceof BackendError && error.code === "agent_pane_busy") {
           if (now() - paneCreatedAt < BUSY_WINDOW_MS) {
             startAttempted = false; // rejected before anything was typed
             await sleep(BUSY_RETRY_MS);
@@ -420,10 +417,14 @@ export async function launchAgent(
           }
           throw fail("start_rejected", `The terminal backend kept reporting the new pane as busy: ${error.message}`);
         }
-        if (error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
+        if (error instanceof BackendError && error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
           name = makeName();
           namesUsed += 1;
           continue;
+        }
+        if (!isDefinitePreWriteStartError(error)) {
+          noteTransportFailure(error); // starts the unreachable clock; polling decides whether the backend comes back
+          break; // Unknown whether the start happened: reconcile by polling.
         }
         throw fail("start_rejected", `The terminal backend rejected agent.start (${error.code}): ${error.message}`);
       }

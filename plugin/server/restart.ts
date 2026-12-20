@@ -1,4 +1,4 @@
-import type { BackendRequestFn } from "./backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { remoteHostOf } from "../shared/remote.js";
@@ -10,7 +10,13 @@ import {
 } from "./backend/process-instance.js";
 import { BackendError } from "./backend/types.js";
 import { isPlainShellForeground } from "./shell.js";
-import { verifySurvivingParentShell } from "./signal-guard.js";
+import {
+  isDefinitePreWriteStartError,
+  isRetryablePreWriteStartError,
+  resetTerminalAfterStop,
+  verifyPaneWritableBeforeStop,
+  verifySurvivingParentShell,
+} from "./signal-guard.js";
 import {
   AgentListResultSchema,
   AgentStartedResultSchema,
@@ -29,6 +35,8 @@ import {
 
 export interface RestartDeps {
   request: BackendRequestFn;
+  /** Backend capabilities for the target pane(s). */
+  capabilities?: (paneId?: string) => BackendCapabilities;
   /** Default: `process.kill`. */
   signal?(pid: number, signal: NodeJS.Signals): void;
   now?: () => number;
@@ -172,67 +180,79 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
   // Verify the pane can accept automated writes (not in copy-mode, dead, or at a hidden password prompt)
   // and still has the expected foreground PID BEFORE sending SIGTERM so nothing is killed if relaunch would fail.
   try {
-    await deps.request("pane.send_keys", {
-      pane_id: target.paneId,
-      keys: [],
-      check_writable: true,
-      expected_pid: pid,
-    });
+    await verifyPaneWritableBeforeStop({ request: deps.request, paneId: target.paneId, expectedPid: pid });
   } catch (error) {
-    if (!(error instanceof BackendError && error.code === "unknown_method")) {
-      throw new RestartError(
-        `Pane ${target.paneId} is not writable before restart (${error instanceof Error ? error.message : String(error)}); nothing was changed.`,
-      );
-    }
+    throw new RestartError(
+      `Pane ${target.paneId} is not writable before restart (${error instanceof Error ? error.message : String(error)}); nothing was changed.`,
+    );
   }
 
   kill(pid, "SIGTERM");
   let afterExit = before;
+  let exited = false;
   for (const deadline = now() + EXIT_TIMEOUT_MS; ;) {
     await sleep(POLL_MS);
     afterExit = await foreground();
-    if (!afterExit.foreground_unknown && !adapter.isOccupant(afterExit)) break;
-    if (now() >= deadline) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
+    if (!afterExit.foreground_unknown && !adapter.isOccupant(afterExit)) {
+      exited = true;
+      // A prompt hook (`git status` in PS1) may briefly own the foreground: keep polling for the idle shell, so the
+      // terminal reset and the `expected_pid` check below always run against a verified shell.
+      if (isPlainShellForeground(afterExit) && afterExit.foreground_process_group_id) break;
+    }
+    if (now() >= deadline) {
+      if (!exited) throw new RestartError(`${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Check the pane in a terminal.`);
+      throw new RestartError(`${adapter.label} stopped, but the pane did not return to an idle shell prompt within ${EXIT_TIMEOUT_MS / 1000} s; nothing was started. Run \`${[kind, ...args].join(" ")}\` in the pane.`);
+    }
   }
 
-  // Clear any leftover buffered shell line input before `agent.start` types the relaunch command.
-  // Only send C-e / C-u when the live foreground is a shell — never send C-c or write into a non-shell process.
-  if (isPlainShellForeground(afterExit)) {
-    try {
-      await deps.request("pane.send_keys", {
-        pane_id: target.paneId,
-        keys: ["ctrl+e", "ctrl+u"],
-        check_writable: true,
-        ...(afterExit.foreground_process_group_id ? { expected_pid: afterExit.foreground_process_group_id } : {}),
-      });
-    } catch (error) {
-      throw new RestartError(
-        `${adapter.label} stopped, but clearing the shell prompt failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`,
-      );
-    }
+  // Reset dirty terminal emulator modes on backends that require it (e.g. clearing leftover
+  // alternate-screen / Kitty / bracketed-paste modes after SIGTERM). Shell line clearing
+  // (\x05\x15) happens inside `agent.start` as raw bytes so key encoding never leaks CSI-u.
+  const shellPid = afterExit.foreground_process_group_id as number;
+  try {
+    await resetTerminalAfterStop({
+      request: deps.request,
+      capabilities: deps.capabilities,
+      paneId: target.paneId,
+      expectedPid: shellPid,
+      retry: { now, sleep, windowMs: BUSY_WINDOW_MS, pollMs: POLL_MS },
+    });
+  } catch (error) {
+    throw new RestartError(
+      `${adapter.label} stopped, but resetting the terminal failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`,
+    );
   }
 
   // The pane is back at its shell; the backend may still report the old agent for a moment (agent_pane_busy).
   // Manually started agents can be unnamed, but the backend's agent.start requires a name.
-  const params = { kind, pane_id: target.paneId, timeout_ms: READY_TIMEOUT_MS, args,
-    name: agent.name ?? `paseo-${randomBytes(6).toString("hex")}` };
+  const params = {
+    kind,
+    pane_id: target.paneId,
+    timeout_ms: READY_TIMEOUT_MS,
+    args,
+    name: agent.name ?? `paseo-${randomBytes(6).toString("hex")}`,
+    expected_pid: shellPid,
+  };
   let startError: unknown;
   for (const deadline = now() + BUSY_WINDOW_MS; ;) {
     try {
       AgentStartedResultSchema.parse(await deps.request("agent.start", params));
       break;
     } catch (error) {
-      // A timed-out or transport-error reply does not prove the start failed. Observe the process
-      // below; never send agent.start again after an uncertain outcome. Definite pre-write backend
-      // rejections (including `agent_not_ready` for copy-mode / dead / password panes) fail immediately.
-      if (!(error instanceof BackendError) || error.code === "timeout") {
+      // Rejected before any byte was written (backends re-verify the live foreground and `expected_pid` first), so
+      // a brief foreground change (a prompt hook running an external command) is retried; never after a write.
+      if (isRetryablePreWriteStartError(error) && now() < deadline) {
+        await sleep(POLL_MS);
+        continue;
+      }
+      // A timed-out or transport-error reply (including `hc_timeout`, `hc_closed`, `hc_unavailable`,
+      // `rex_timeout`, etc.) does not prove the start failed. Observe the process below without ever
+      // resending `agent.start`. Definite pre-write rejections fail immediately with the manual command.
+      if (!isDefinitePreWriteStartError(error)) {
         startError = error;
         break;
       }
-      if (!(error instanceof BackendError && error.code === "agent_pane_busy") || now() >= deadline) {
-        throw new RestartError(`${adapter.label} stopped, but starting it again failed: ${error instanceof Error ? error.message : String(error)}. Run \`${[kind, ...args].join(" ")}\` in the pane.`);
-      }
-      await sleep(POLL_MS);
+      throw new RestartError(`${adapter.label} stopped, but starting it again failed: ${error.message}. Run \`${[kind, ...args].join(" ")}\` in the pane.`);
     }
   }
 

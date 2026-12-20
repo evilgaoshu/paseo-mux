@@ -748,7 +748,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
         }
         if (args[0] === "send-keys") {
           sent.push([...args]);
-          if (args.includes("Enter")) started = true;
+          if (args.includes("Enter") || (args[1] === "-H" && args.at(-1) === "0d")) started = true;
           return { stdout: "", stderr: "" };
         }
         if (args[0] === "capture-pane") return { stdout: "codex> \n", stderr: "" };
@@ -860,7 +860,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
           return { stdout: "", stderr: "" };
         }
         if (args[0] === "send-keys") {
-          if (args.includes("Enter")) started = true;
+          if (args.includes("Enter") || (args[1] === "-H" && args.at(-1) === "0d")) started = true;
           return { stdout: "", stderr: "" };
         }
         if (args[0] === "capture-pane") return { stdout: "codex> \n", stderr: "" };
@@ -1751,7 +1751,7 @@ describe("TmuxClient (mocked tmux runner)", () => {
     expect(altWriteCalls.filter((c) => c[0] === "send-keys").length).toBe(4);
   });
 
-  it("clears leftover shell line input with C-e + C-u (never C-c) before typing start command on pane reuse, and never sends keys to a busy pane (#154)", async () => {
+  it("clears leftover shell line input with raw hex -H 05 15 and submits with -H 0d (never C-c or key-encoded C-e/Enter) on pane reuse, and never sends keys to a busy pane (#154, #501)", async () => {
     const calls: string[][] = [];
     let fgProcess = { pid: 400, name: "zsh", argv0: "-zsh", argv: ["-zsh"], cmdline: "-zsh", cwd: "/repo" };
     let fgCmd = "zsh";
@@ -1782,15 +1782,25 @@ describe("TmuxClient (mocked tmux runner)", () => {
       kind: "claude",
       pane_id: "tmux:%4",
       args: ["--resume", "sess-123"],
+      expected_pid: 400,
     });
 
     const sendKeyCalls = calls.filter((c) => c[0] === "send-keys");
     expect(sendKeyCalls).toEqual([
-      ["send-keys", "-t", "%4", "--", "C-e", "C-u"],
+      ["send-keys", "-H", "-t", "%4", "05", "15"],
       ["send-keys", "-l", "-t", "%4", "--", "env 'PASEO_MUX_TMUX_PANE=%4' 'claude' '--resume' 'sess-123'"],
-      ["send-keys", "-t", "%4", "Enter"],
+      ["send-keys", "-H", "-t", "%4", "0d"],
     ]);
     expect(sendKeyCalls.flat()).not.toContain("C-c");
+    expect(sendKeyCalls.flat()).not.toContain("C-e");
+    expect(sendKeyCalls.flat()).not.toContain("Enter");
+
+    // Mismatched expected_pid -> rejected with process_changed before sending any keys.
+    calls.length = 0;
+    await expect(
+      client.request("agent.start", { name: "claude-wrong-pid", kind: "claude", pane_id: "tmux:%4", expected_pid: 999 }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    expect(calls.filter((c) => c[0] === "send-keys")).toEqual([]);
 
     // Busy pane with a running non-shell process -> refused before sending any keys.
     calls.length = 0;

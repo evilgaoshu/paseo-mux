@@ -768,7 +768,8 @@ describe("restartAgent and resetAgentInPane write guards (#271 P0-3)", () => {
 
   function makeRestartRig(opts: {
     preKillSendKeysError?: Error;
-    postExitSendKeysError?: Error;
+    resetTerminal?: boolean;
+    resetTerminalError?: Error;
     startError?: Error;
   }) {
     const signals: number[] = [];
@@ -777,6 +778,18 @@ describe("restartAgent and resetAgentInPane write guards (#271 P0-3)", () => {
     let clock = 0;
 
     const deps: RestartDeps = {
+      ...(opts.resetTerminal
+        ? {
+            capabilities: () => ({
+              closePane: true,
+              processIdentity: { local: true, remote: false },
+              guardedWrite: "best-effort",
+              terminalAttach: false,
+              ansiScreenRead: true,
+              resetTerminal: true,
+            }),
+          }
+        : {}),
       now: () => clock,
       sleep: async (ms) => {
         clock += ms;
@@ -851,9 +864,10 @@ describe("restartAgent and resetAgentInPane write guards (#271 P0-3)", () => {
           if (keys.length === 0 && opts.preKillSendKeysError && params?.check_writable === true) {
             throw opts.preKillSendKeysError;
           }
-          if (keys.length > 0 && opts.postExitSendKeysError && params?.check_writable === true) {
-            throw opts.postExitSendKeysError;
-          }
+          return { type: "ok" };
+        }
+        if (method === "pane.reset_terminal") {
+          if (opts.resetTerminalError) throw opts.resetTerminalError;
           return { type: "ok" };
         }
         if (method === "agent.start") {
@@ -900,16 +914,17 @@ describe("restartAgent and resetAgentInPane write guards (#271 P0-3)", () => {
     ).toEqual([]);
   });
 
-  it("reports reason and manual launch command when clearing the shell line fails after SIGTERM", async () => {
+  it("reports reason and manual launch command when resetting the terminal fails after SIGTERM", async () => {
     const blockReason = "Rex pane rex:block:b-1 is waiting for hidden password input (echo disabled) and cannot accept automated writes";
     const { deps, signals, calls } = makeRestartRig({
-      postExitSendKeysError: new BackendError("agent_not_ready", blockReason),
+      resetTerminal: true,
+      resetTerminalError: new BackendError("agent_not_ready", blockReason),
     });
 
     const err = await restartAgent(deps, piAdapter, { terminalId: "tmux:%5", paneId: "tmux:%5" }).catch((e) => e);
     expect(err).toBeInstanceOf(RestartError);
     expect(signals).toEqual([10]);
-    expect(String(err)).toContain("Pi stopped, but clearing the shell prompt failed:");
+    expect(String(err)).toContain("Pi stopped, but resetting the terminal failed:");
     expect(String(err)).toContain(blockReason);
     expect(String(err)).toContain("Run `pi --session /s/a.jsonl` in the pane.");
     expect(calls.some((c) => c.method === "agent.start")).toBe(false);

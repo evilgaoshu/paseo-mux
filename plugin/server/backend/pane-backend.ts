@@ -59,6 +59,16 @@ export interface BackendParams {
     expected_pid?: number;
   };
   /**
+   * Reset dirty terminal emulator modes (e.g. alternate screen, Kitty keyboard protocol,
+   * bracketed paste) on an idle shell pane after an occupant exited without cleanup.
+   * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground
+   * process group is this PID and is a plain interactive shell.
+   */
+  "pane.reset_terminal": {
+    pane_id: string;
+    expected_pid?: number;
+  };
+  /**
    * Native backend interrupt (e.g. `herdr-core` `terminal.interrupt`, which chooses `esc` for
    * status-reporting programs or `ctrl+c` otherwise and reports the observed outcome).
    * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process
@@ -104,6 +114,8 @@ export interface BackendParams {
     tab_id?: string;
     cwd?: string;
     args?: readonly string[];
+    /** Optional expected foreground shell PID to re-verify live before writing into an existing pane. */
+    expected_pid?: number;
     /** Accepted for wire compatibility; current backends report readiness through status, not this timeout. */
     timeout_ms?: number;
   };
@@ -135,6 +147,7 @@ export interface BackendResults {
   "pane.process_identity": PaneProcessIdentityResult;
   "pane.read": PaneReadResult;
   "pane.send_keys": OkResult;
+  "pane.reset_terminal": OkResult;
   "pane.interrupt": PaneInterruptResult;
   "pane.guarded_send_keys": GuardedSendKeysResult;
   "pane.send_text": OkResult;
@@ -170,6 +183,11 @@ export interface SendKeysOptions extends RequestOptions {
   expectedPid?: number;
 }
 
+export interface ResetTerminalOptions extends RequestOptions {
+  /** Optional expected foreground process group PID to re-verify live immediately before resetting. */
+  expectedPid?: number;
+}
+
 export interface InterruptPaneOptions extends RequestOptions {
   /** Optional expected foreground process group PID to re-verify immediately before interrupting. */
   expectedPid?: number;
@@ -201,6 +219,8 @@ export interface StartAgentParams {
   tabId?: string;
   cwd?: string;
   args?: readonly string[];
+  /** Optional expected foreground shell PID to re-verify live before writing into an existing pane. */
+  expectedPid?: number;
 }
 
 export interface ProcessIdentityCapability {
@@ -237,6 +257,12 @@ export interface BackendCapabilities {
    * returns an observed outcome instead of blind raw keystrokes.
    */
   readonly nativeInterrupt?: boolean;
+  /**
+   * Backend needs `pane.reset_terminal` after a SIGTERM stop returns a pane to an idle shell (Rex: the verified shell
+   * prints the leave-alternate-screen / pop-Kitty / paste / modifyOtherKeys-off sequences so `agent.start`'s
+   * alternate-screen guard passes). It must keep the scrollback: never use a backend's own terminal reset.
+   */
+  readonly resetTerminal?: boolean;
   /**
    * Backend can report a live session reference for this pane (e.g. via OSC 7577 resume records)
    * without relying on local open-FD inspection. `false` means the pane deterministically lacks a
@@ -279,6 +305,8 @@ export interface PaneBackend {
   inspectProcessIdentity(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessIdentityResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
   paneSendKeys(paneId: string, keys: readonly string[], options?: SendKeysOptions): Promise<OkResult>;
+  /** Optional: backends without a terminal-mode reset primitive reject `pane.reset_terminal` as unknown. */
+  resetTerminal?(paneId: string, options?: ResetTerminalOptions): Promise<OkResult>;
   /** Optional: backends without a native interrupt primitive reject `pane.interrupt` as unknown. */
   interruptPane?(paneId: string, options?: InterruptPaneOptions): Promise<PaneInterruptResult>;
   guardedSendKeys(
@@ -392,6 +420,26 @@ export function dispatchBackendRequest<M extends BackendMethod>(
             : options,
         );
       }
+      case "pane.reset_terminal": {
+        if (!backend.resetTerminal) break;
+        let expectedPid: number | undefined;
+        if (raw.expected_pid !== undefined) {
+          if (
+            typeof raw.expected_pid !== "number" ||
+            !Number.isSafeInteger(raw.expected_pid) ||
+            raw.expected_pid <= 0
+          ) {
+            return Promise.reject(
+              new BackendError("invalid_params", `Invalid expected_pid: ${String(raw.expected_pid)}`),
+            );
+          }
+          expectedPid = raw.expected_pid;
+        }
+        return backend.resetTerminal(
+          String(raw.pane_id ?? ""),
+          expectedPid !== undefined ? { ...options, expectedPid } : options,
+        );
+      }
       case "pane.interrupt": {
         if (!backend.interruptPane) break;
         const expectedPid =
@@ -468,7 +516,20 @@ export function dispatchBackendRequest<M extends BackendMethod>(
         return backend.agentGet(String(raw.target ?? ""), options);
       case "agent.rename":
         return backend.renameAgent(String(raw.target ?? ""), str(raw.name) ?? null, options);
-      case "agent.start":
+      case "agent.start": {
+        let expectedPid: number | undefined;
+        if (raw.expected_pid !== undefined) {
+          if (
+            typeof raw.expected_pid !== "number" ||
+            !Number.isSafeInteger(raw.expected_pid) ||
+            raw.expected_pid <= 0
+          ) {
+            return Promise.reject(
+              new BackendError("invalid_params", `Invalid expected_pid: ${String(raw.expected_pid)}`),
+            );
+          }
+          expectedPid = raw.expected_pid;
+        }
         return backend.startAgent(
           {
             name: str(raw.name),
@@ -478,9 +539,11 @@ export function dispatchBackendRequest<M extends BackendMethod>(
             tabId: str(raw.tab_id),
             cwd: str(raw.cwd),
             args: Array.isArray(raw.args) ? raw.args.map(String) : [],
+            ...(expectedPid !== undefined ? { expectedPid } : {}),
           },
           options,
         );
+      }
       case "agent.prompt":
         return backend.agentPrompt(
           {

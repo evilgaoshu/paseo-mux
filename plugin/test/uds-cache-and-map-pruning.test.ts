@@ -14,6 +14,7 @@ import {
   piCompanionInstallStatus,
 } from "../server/harness/pi/companion-install.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
+import { encodeHcFrame, HC_FRAME_KIND } from "../server/herdr-core/transport.js";
 import {
   checkPaseoUsageGuard,
   clearPaseoUsageGuardCache,
@@ -61,48 +62,64 @@ async function startMockHcServer(
   const server: Server = createServer((sock) => {
     connectionCount += 1;
     sockets.push(sock);
-    let buf = "";
-    sock.setEncoding("utf8");
+    let rxBuf: Buffer = Buffer.alloc(0);
+    let isFramed = false;
     sock.on("error", () => {});
-    sock.on("data", (chunk: string) => {
-      buf += chunk;
-      let nl = buf.indexOf("\n");
-      while (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        nl = buf.indexOf("\n");
+
+    const dispatch = (req: { id: number | string; method: string; params?: Record<string, unknown> }, framedReply: boolean) => {
+      calls.push({ id: req.id, method: req.method, params: req.params ?? {} });
+      const writeReply = (payload: Record<string, unknown>) => {
+        if (sock.destroyed) return;
+        const json = JSON.stringify({ jsonrpc: "2.0", id: req.id, ...payload });
+        if (framedReply) sock.write(encodeHcFrame(0, HC_FRAME_KIND.DATA, Buffer.from(json, "utf8")));
+        else sock.write(`${json}\n`);
+      };
+      if (req.method === "hello") {
+        helloCount += 1;
+        const wantFramed = req.params?.framed === true;
+        if (wantFramed) isFramed = true;
+        writeReply({ result: { generation: 1, version: "0.1.23", framed: wantFramed, features: ["automatic_input"] } });
+        return;
+      }
+      if (req.method === "events.subscribe") {
+        subSockets.push(sock);
+      }
+      void Promise.resolve()
+        .then(() => handler(req.method, req.params ?? {}, sock))
+        .then(
+          (result) => writeReply({ result }),
+          (err: unknown) => {
+            const e = err as { kind?: string; message?: string };
+            writeReply({
+              error: { code: -32000, message: e.message ?? String(err), data: { kind: e.kind ?? "hc_error" } },
+            });
+          },
+        );
+    };
+
+    sock.on("data", (chunk: Buffer) => {
+      rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+      while (!isFramed) {
+        const nl = rxBuf.indexOf(0x0a);
+        if (nl === -1) return;
+        const line = rxBuf.subarray(0, nl).toString("utf8").trim();
+        rxBuf = rxBuf.subarray(nl + 1);
         if (!line) continue;
         const req = JSON.parse(line) as { id: number | string; method: string; params?: Record<string, unknown> };
-        calls.push({ id: req.id, method: req.method, params: req.params ?? {} });
-        if (req.method === "hello") {
-          helloCount += 1;
-          sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { generation: 1, version: "0.1.23" } })}\n`);
-          continue;
+        dispatch(req, false);
+        if (isFramed) break;
+      }
+      while (isFramed && rxBuf.length >= 9) {
+        const channel = rxBuf.readUInt32LE(0);
+        const kind = rxBuf.readUInt8(4);
+        const len = rxBuf.readUInt32LE(5);
+        if (rxBuf.length < 9 + len) return;
+        const payload = rxBuf.subarray(9, 9 + len);
+        rxBuf = rxBuf.subarray(9 + len);
+        if (channel === 0 && kind === HC_FRAME_KIND.DATA) {
+          const req = JSON.parse(payload.toString("utf8")) as { id: number | string; method: string; params?: Record<string, unknown> };
+          dispatch(req, true);
         }
-        if (req.method === "events.subscribe") {
-          subSockets.push(sock);
-        }
-        void Promise.resolve()
-          .then(() => handler(req.method, req.params ?? {}, sock))
-          .then(
-            (result) => {
-              if (!sock.destroyed) {
-                sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
-              }
-            },
-            (err: unknown) => {
-              const e = err as { kind?: string; message?: string };
-              if (!sock.destroyed) {
-                sock.write(
-                  `${JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: req.id,
-                    error: { code: -32000, message: e.message ?? String(err), data: { kind: e.kind ?? "hc_error" } },
-                  })}\n`,
-                );
-              }
-            },
-          );
       }
     });
   });
@@ -511,6 +528,7 @@ describe("ID-keyed Map pruning against live IDs (#17-5)", () => {
         return match;
       }
       if (method === "terminal.label") return { ok: true };
+      if (method === "terminal.attach") return { channel: 1, automatic_input: true };
       if (method === "terminal.send") return { turn: 2, started: true };
       if (method === "terminal.kill") {
         liveTerminals = liveTerminals.filter((t) => t.address !== params.terminal);

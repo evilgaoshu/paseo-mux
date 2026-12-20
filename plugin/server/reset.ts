@@ -41,7 +41,13 @@ import { sameRef, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { isPlainShellForeground } from "./shell.js";
-import { verifySurvivingParentShell } from "./signal-guard.js";
+import {
+  isDefinitePreWriteStartError,
+  isRetryablePreWriteStartError,
+  resetTerminalAfterStop,
+  verifyPaneWritableBeforeStop,
+  verifySurvivingParentShell,
+} from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
 import {
   normalizeResetInputs,
@@ -116,10 +122,6 @@ function describe(error: unknown): string {
 
 function isNotFound(error: unknown): boolean {
   return error instanceof BackendError && error.code === "agent_not_found";
-}
-
-function isIdleShell(proc: PaneProcessInfo): boolean {
-  return isPlainShellForeground(proc);
 }
 
 /**
@@ -634,35 +636,29 @@ export async function resetAgentInPane(
         // Verify the pane can accept automated writes (not in copy-mode, dead, or at a hidden password prompt)
         // and still has the expected foreground PID BEFORE sending SIGTERM so nothing is killed unnecessarily.
         try {
-          await call("pane.send_keys", {
-            pane_id: target.paneId,
-            keys: [],
-            check_writable: true,
-            expected_pid: pid,
-          });
+          await verifyPaneWritableBeforeStop({ request: deps.request, paneId: target.paneId, expectedPid: pid, signal });
         } catch (error) {
           if (signal.aborted) throw abortedError();
-          if (!(error instanceof BackendError && error.code === "unknown_method")) {
-            throw fail(
-              "not_ready",
-              `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`,
-            );
-          }
+          throw fail("not_ready", `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`);
         }
         if (signal.aborted) throw abortedError();
         kill(pid, "SIGTERM");
+        let lastForeign: PaneProcessInfo | null = null;
         for (const exitDeadline = now() + EXIT_TIMEOUT_MS; ;) {
           await sleep(POLL_MS);
           if (signal.aborted) throw abortedError();
           const current = await foreground();
           if (!current.foreground_unknown && !adapter.isOccupant(current)) {
-            before = current;
-            break;
+            lastForeign = current;
+            // A prompt hook (`git status` in PS1) may briefly own the foreground: keep polling for the idle shell.
+            if (isPlainShellForeground(current)) break;
           }
           if (now() >= exitDeadline) {
-            throw fail("not_ready", `${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000}s; nothing was started`);
+            if (!lastForeign) throw fail("not_ready", `${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000}s; nothing was started`);
+            break; // never became an idle shell: fails closed below
           }
         }
+        if (lastForeign) before = lastForeign;
       } else {
         before = preKill;
       }
@@ -671,20 +667,23 @@ export async function resetAgentInPane(
 
   // If the pane is not at an idle shell (e.g. occupied by `vim` or another foreign process), leave it untouched
   // when we never touched it (`previousPid === null`), or fail closed if our own stop left a non-shell foreground.
-  if (!isIdleShell(before) || adapter.isOccupant(before)) {
+  if (!isPlainShellForeground(before) || adapter.isOccupant(before)) {
     if (previousPid === null) return null;
     throw fail("not_ready", `Pane ${target.paneId} is not at an idle shell prompt after stopping ${adapter.label}`);
   }
 
   // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
-  const { stage2Config, clearArgv } = planInPaneResetConfig(
-    launch.args,
-    effectiveConfig,
-    effectiveOrigin,
-    leaderArgv,
-    planOptions,
-  );
+  const { stage2Config, clearArgv } = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
   const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(stage2Config), clearArgv);
+  const shellPid = before.foreground_process_group_id ?? undefined;
+  if (previousPid !== null) {
+    try {
+      await resetTerminalAfterStop({ request: deps.request, capabilities: deps.capabilities, paneId: target.paneId, expectedPid: shellPid, signal, retry: { now, sleep, windowMs: BUSY_WINDOW_MS, pollMs: POLL_MS } });
+    } catch (error) {
+      if (signal.aborted) throw abortedError();
+      throw fail("not_ready", `${adapter.label} stopped, but resetting the terminal failed: ${describe(error)}. Run \`${[kind, ...launchArgs].join(" ")}\` in the pane`);
+    }
+  }
   let name = agentName ?? makeName();
   let namesUsed = 1;
   let startOk = false;
@@ -734,25 +733,27 @@ export async function resetAgentInPane(
           pane_id: target.paneId,
           args: launchArgs,
           timeout_ms: START_TIMEOUT_MS,
+          ...(shellPid !== undefined ? { expected_pid: shellPid } : {}),
         }),
       );
       startOk = true;
       break;
     } catch (error) {
       if (signal.aborted) throw abortedError();
-      if (!(error instanceof BackendError)) {
-        noteTransportFailure(error);
-        break;
-      }
-      if (error.code === "agent_pane_busy" && now() - paneReadyAt < BUSY_WINDOW_MS) {
+      // Pre-write rejections only (see `isRetryablePreWriteStartError`): never retried once a byte was written.
+      if (isRetryablePreWriteStartError(error) && now() - paneReadyAt < BUSY_WINDOW_MS) {
         await sleep(POLL_MS);
         if (signal.aborted) throw abortedError();
         continue;
       }
-      if (error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
+      if (error instanceof BackendError && error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
         name = makeName();
         namesUsed += 1;
         continue;
+      }
+      if (!isDefinitePreWriteStartError(error)) {
+        noteTransportFailure(error);
+        break;
       }
       throw fail("start_rejected", `The terminal backend rejected agent.start (${error.code}): ${error.message}`);
     }
@@ -837,7 +838,7 @@ export async function resetAgentInPane(
         let idle = false;
         try {
           const info = await foreground();
-          idle = !info.foreground_unknown && isIdleShell(info) && !adapter.isOccupant(info);
+          idle = !info.foreground_unknown && isPlainShellForeground(info) && !adapter.isOccupant(info);
         } catch {
           if (signal.aborted) throw abortedError();
         }

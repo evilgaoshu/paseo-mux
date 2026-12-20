@@ -118,6 +118,7 @@ const SAMPLE_RESULTS: BackendResults = {
   },
   "pane.read": { type: "pane_read", read: { pane_id: "tmux:%1", text: "$ " } },
   "pane.send_keys": { type: "ok" },
+  "pane.reset_terminal": { type: "ok" },
   "pane.interrupt": { type: "pane_interrupted", key: "esc", outcome: "stopped" },
   "pane.guarded_send_keys": { type: "ok", mode: "best-effort" },
   "pane.send_text": { type: "ok" },
@@ -152,6 +153,7 @@ function makeTypedBackend(withClosePane = true): PaneBackend {
     inspectProcessIdentity: vi.fn(async () => SAMPLE_RESULTS["pane.process_identity"]),
     readPane: vi.fn(async () => SAMPLE_RESULTS["pane.read"]),
     paneSendKeys: vi.fn(async () => SAMPLE_RESULTS["pane.send_keys"]),
+    ...(withClosePane ? { resetTerminal: vi.fn(async () => SAMPLE_RESULTS["pane.reset_terminal"]) } : {}),
     guardedSendKeys: vi.fn(async () => SAMPLE_RESULTS["pane.guarded_send_keys"]),
     sendText: vi.fn(async () => SAMPLE_RESULTS["pane.send_text"]),
     agentList: vi.fn(async () => SAMPLE_RESULTS["agent.list"]),
@@ -183,6 +185,7 @@ describe("BackendResults typed contract", () => {
     expectTypeOf(request("pane.process_identity", { pane_id: "p1" })).toEqualTypeOf<Promise<PaneProcessIdentityResult>>();
     expectTypeOf(request("pane.read", { pane_id: "p1" })).toEqualTypeOf<Promise<PaneReadResult>>();
     expectTypeOf(request("pane.send_keys", { pane_id: "p1", keys: ["enter"] })).toEqualTypeOf<Promise<OkResult>>();
+    expectTypeOf(request("pane.reset_terminal", { pane_id: "p1", expected_pid: 42 })).toEqualTypeOf<Promise<OkResult>>();
     expectTypeOf(
       request("pane.guarded_send_keys", { pane_id: "p1", keys: ["enter"], expected_screen_hash: "h" }),
     ).toEqualTypeOf<Promise<GuardedSendKeysResult>>();
@@ -307,6 +310,11 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
       await dispatchBackendRequest(b, "test", "pane.send_keys", { pane_id: "tmux:%1", keys: ["esc", "enter"] }, opts),
     ).toEqual(SAMPLE_RESULTS["pane.send_keys"]);
     expect(b.paneSendKeys).toHaveBeenCalledWith("tmux:%1", ["esc", "enter"], opts);
+
+    expect(
+      await dispatchBackendRequest(b, "test", "pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 4242 }, opts),
+    ).toEqual(SAMPLE_RESULTS["pane.reset_terminal"]);
+    expect(b.resetTerminal).toHaveBeenCalledWith("rex:block:b-1", { ...opts, expectedPid: 4242 });
 
     expect(
       await dispatchBackendRequest(
@@ -513,6 +521,11 @@ describe("dispatchBackendRequest runtime routing and defensive conversion", () =
       name: "BackendError",
       code: "unknown_method",
       message: "tmux backend does not implement method: pane.close",
+    });
+    await expect(dispatchBackendRequest(b, "tmux", "pane.reset_terminal", { pane_id: "tmux:%1" })).rejects.toMatchObject({
+      name: "BackendError",
+      code: "unknown_method",
+      message: "tmux backend does not implement method: pane.reset_terminal",
     });
     await expect(
       dispatchBackendRequest(b, "herdr-core", "unknown.op" as BackendMethod),

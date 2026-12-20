@@ -146,12 +146,18 @@ export class RexInspector {
     return parseRexSizePayload(await blockCallJson(this.transport, block.sessionId, block.id, "size", options));
   }
 
-  /** Live, uncached foreground process payload check (`block call process` only, without `program_status` or `ps` argv scan). */
+  /** Live, uncached foreground process payload check (`block call process` only, with optional `ps` argv enrichment). */
   async inspectLiveForegroundProcess(
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
+    extra: { enrichArgv?: boolean } = {},
   ): Promise<PaneProcessInfo> {
-    return parseProcessPayload(toRexPaneId(block.id), await this.readProcess(block, options), null);
+    const procRaw = await this.readProcess(block, options);
+    const proc = parseProcessPayload(toRexPaneId(block.id), procRaw, null);
+    if (extra.enrichArgv) {
+      await enrichLocalProcess(this.config, proc, procRaw, { skipTty: true });
+    }
+    return proc;
   }
 
   /** Live, uncached foreground process group check performed immediately before guarded text writes. */
