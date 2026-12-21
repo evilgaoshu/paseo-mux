@@ -787,6 +787,37 @@ describe("Declarative Mux composer pills", () => {
     });
   });
 
+  it("appends the background shell count to the Terminal pill label only when at least one shell runs (#543)", async () => {
+    const { MuxTerminalPill } = await loadHomeModule();
+    mockPaseoInstance = makeMockPaseo() as never;
+    const labelFor = (id: string, backgroundShellCount?: unknown): string => {
+      mockAgentSnapshots.set(id, {
+        id,
+        provider: "mux-claude",
+        workspaceId: "ws-1",
+        status: "idle",
+        cwd: "/repo",
+        metadata: {
+          mux: {
+            backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0",
+            ...(backgroundShellCount !== undefined ? { backgroundShellCount } : {}),
+          },
+        },
+      });
+      const pill = renderInstance(createInstance(MuxTerminalPill, makePillProps({ agentId: id }))) as ElementNode;
+      expect(pill.props).toMatchObject({ icon: "Terminal", title: "Terminal (tmux:%0 · local)" });
+      return pill.props!.label as string;
+    };
+    expect(labelFor("bg-1", 1)).toBe("Terminal · 1 shell");
+    expect(labelFor("bg-2", 2)).toBe("Terminal · 2 shells");
+    // 0, unknown (null), absent (older server) and malformed values leave the label unchanged.
+    expect(labelFor("bg-3", 0)).toBe("Terminal");
+    expect(labelFor("bg-4", null)).toBe("Terminal");
+    expect(labelFor("bg-5")).toBe("Terminal");
+    expect(labelFor("bg-6", "2")).toBe("Terminal");
+    expect(labelFor("bg-7", -1)).toBe("Terminal");
+  });
+
   it("shows MuxReconnectPill on error or closed+lastError, auto-reconnects once, and handles manual loading/failure/retry", async () => {
     const { MuxReconnectPill } = await loadHomeModule();
     expect(typeof MuxReconnectPill).toBe("function");

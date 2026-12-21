@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "background-shell-one",
+  "description": "Idle composer with one background shell (`sleep 900`, run_in_background) running: footer shows `· 1 shell · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-21T13:24:33.658Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "cb3d6f7de74d1eb5b371cfb13493aa57ba0617c94d6423260634d8fbe9dc1e89"
+}

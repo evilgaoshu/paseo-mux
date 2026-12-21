@@ -107,7 +107,7 @@ export class MuxHarnessSession {
       binding, paneId: null, process: null, locator: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
       pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
-      discoveredCommands: [], terminalOverlay: "closed",
+      discoveredCommands: [], terminalOverlay: "closed", backgroundShellCount: null,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {
@@ -772,7 +772,7 @@ export class MuxHarnessSession {
     this.onSnapshot(null, snap);
   }
 
-  /** Mirror overlay changes into `agent.metadata.mux` and mark overview subscribers dirty. */
+  /** Mirror overlay (and background shell count) changes into `agent.metadata.mux` and mark overview subscribers dirty. */
   onTerminalOverlayChanged(): void {
     this.syncAgentMetadata();
     this.deps.onOverlayChange?.();
@@ -801,6 +801,10 @@ export class MuxHarnessSession {
       canConfigureModel: canConfigureModel(configureParams),
       canConfigureThinking: canConfigureThinking(configureParams),
       terminalOverlay: this.state.outcome === "active" ? this.state.terminalOverlay : "closed",
+      // Only adapters that can read the count report it; a frozen or readonly chat's count is unknown.
+      ...(this.adapter.parseBackgroundShellCount
+        ? { backgroundShellCount: this.state.outcome === "active" ? this.state.backgroundShellCount : null }
+        : {}),
     });
     if (payload) this.metadata.update(payload);
   }

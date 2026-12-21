@@ -352,6 +352,20 @@ describe("compact vs expanded row view", () => {
     });
   });
 
+  it("lists background shells in Details only when the footer reported at least one (#543)", () => {
+    const labels = (extra: object) => detailLines(item(extra), NOW).filter((line) => line.label === "Background shells");
+    expect(labels({ backgroundShellCount: 1 })).toEqual([{ label: "Background shells", value: "1 shell (from the terminal footer)" }]);
+    expect(labels({ backgroundShellCount: 3 })).toEqual([{ label: "Background shells", value: "3 shells (from the terminal footer)" }]);
+    // Known none, unknown (omitted) and older servers add no line; the overview rows never mention shells.
+    expect(labels({ backgroundShellCount: 0 })).toEqual([]);
+    expect(labels({})).toEqual([]);
+    const withShells = item({ backgroundShellCount: 2 });
+    const without = item({});
+    expect(rowTexts(withShells, "x", NOW, { compact: false, grouped: false, expanded: false })).toEqual(
+      rowTexts(without, "x", NOW, { compact: false, grouped: false, expanded: false }),
+    );
+  });
+
   it("falls back to inline state duration without repeating status on wide or compact rows, then session start, then cache, then empty", () => {
     const stateOnly = item({
       status: "working",

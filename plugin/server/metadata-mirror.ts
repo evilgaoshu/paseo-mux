@@ -21,6 +21,9 @@ function toMetadataPatchValue(payload: MuxAgentMetadata): AgentMetadataPatch[str
   if (payload.terminalOverlay !== undefined) {
     out.terminalOverlay = payload.terminalOverlay;
   }
+  if (payload.backgroundShellCount !== undefined) {
+    out.backgroundShellCount = payload.backgroundShellCount;
+  }
   return out;
 }
 

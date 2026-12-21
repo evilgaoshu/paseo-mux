@@ -253,6 +253,8 @@ export const overviewAgentSchema = z.object({
   closeIdentity: paneCloseIdentitySchema.nullable().optional(),
   /** Non-blocking interactive terminal panel/overlay state from an active connected session; omitted when closed or by older daemons. */
   terminalOverlay: TerminalOverlayStateSchema.optional(),
+  /** Display-only background shell count read from the live footer of an active connected session; omitted when unknown or unsupported. */
+  backgroundShellCount: z.number().int().min(0).optional(),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 

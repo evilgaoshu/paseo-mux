@@ -1,0 +1,290 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
+import type { AgentInfo } from "../server/backend/protocol.js";
+import { bindingOf } from "../server/binding.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { parseClaudeBackgroundShellCount } from "../server/harness/claude/background-shells.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import type { HarnessAdapter } from "../server/harness/types.js";
+import type { AgentMetadataPatch, PaseoSessionApi } from "../server/host.js";
+import { buildMuxAgentMetadata } from "../server/session-types.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { MUX_METADATA_KEY, muxAgentMetadataSchema, type MuxAgentMetadata } from "../shared/contracts.js";
+import { backgroundShellText, parseBackgroundShellCount, withBackgroundShells } from "../client/background-shells.js";
+import { mockBackendRequest } from "./fake-backend.js";
+import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+
+const FIXTURES_ROOT = fileURLToPath(new URL("./fixtures/tui", import.meta.url));
+const fixture = (name: string): string => readFileSync(join(FIXTURES_ROOT, "claude", `${name}.screen.txt`), "utf8");
+
+describe("parseClaudeBackgroundShellCount on real Claude Code 2.1.353 screens", () => {
+  it("reads the count from the composer footer, in every permission mode", () => {
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-one"))).toBe(1);
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-two"))).toBe(2);
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-accept-edits"))).toBe(1);
+  });
+
+  it("reads the count when an unsent draft shortens the footer to `mode · N shell`", () => {
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-draft"))).toBe(1);
+  });
+
+  it("reads the count when the footer is cut off with an ellipsis after the shell segment", () => {
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-two-narrow"))).toBe(2);
+  });
+
+  it("reports 0 only for a recognised footer without a shell segment", () => {
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-gone"))).toBe(0);
+    expect(parseClaudeBackgroundShellCount(fixture("idle"))).toBe(0);
+    expect(parseClaudeBackgroundShellCount(fixture("input-placeholder"))).toBe(0);
+  });
+
+  it("is null (unknown, not 0) when the composer footer is not recognised", () => {
+    for (const name of [
+      "trust-prompt",
+      "approval-bash",
+      "approval-write",
+      "question-single-select",
+      "question-multi-select",
+      "slash-config-collapsed-80x24",
+    ]) {
+      expect(parseClaudeBackgroundShellCount(fixture(name)), name).toBeNull();
+    }
+    expect(parseClaudeBackgroundShellCount("")).toBeNull();
+    expect(parseClaudeBackgroundShellCount("$ npm run dev\nlistening on :3000\n")).toBeNull();
+  });
+
+  it("is null for a composer whose footer names no mode or shortcuts hint (e.g. a working or dialog footer)", () => {
+    const working = fixture("idle").replace(/⏸ manual mode on · \? for shortcuts · ← for agents/, "esc to interrupt · 1 shell");
+    expect(working).not.toBe(fixture("idle"));
+    expect(parseClaudeBackgroundShellCount(working)).toBeNull();
+  });
+
+  it("is null when the footer was cut off before a shell segment could be seen", () => {
+    const cut = fixture("background-shell-two").replace(/ · 2 shells · ← for agents · ↓ to manage/, " · ← for…");
+    expect(cut).not.toBe(fixture("background-shell-two"));
+    expect(parseClaudeBackgroundShellCount(cut)).toBeNull();
+  });
+
+  it("is null when the footer is ambiguous (two shell segments)", () => {
+    const doubled = fixture("background-shell-one").replace("manual mode on · 1 shell", "manual mode on · 1 shell · 2 shells");
+    expect(doubled).toContain("manual mode on · 1 shell · 2 shells");
+    expect(parseClaudeBackgroundShellCount(doubled)).toBeNull();
+  });
+
+  it("ignores ANSI styling and trailing right-aligned indicators on the footer line", () => {
+    const styled = fixture("background-shell-two").replace(
+      /(⏸ manual mode on · 2 shells · ← for agents · ↓ to manage)/,
+      "\u001b[38;5;246m$1\u001b[39m                          ◐ medium · /effort",
+    );
+    expect(parseClaudeBackgroundShellCount(styled)).toBe(2);
+  });
+
+  it("does not take text outside the footer for a shell segment", () => {
+    const transcriptMention = `● 3 shells · 2 shells\n${fixture("idle")}`;
+    expect(parseClaudeBackgroundShellCount(transcriptMention)).toBe(0);
+  });
+});
+
+describe("client helpers", () => {
+  it("appends the count to the Terminal label only when at least one shell runs", () => {
+    expect(withBackgroundShells("Terminal", 1)).toBe("Terminal · 1 shell");
+    expect(withBackgroundShells("Terminal", 2)).toBe("Terminal · 2 shells");
+    expect(withBackgroundShells("Terminal", 0)).toBe("Terminal");
+    expect(withBackgroundShells("Terminal", null)).toBe("Terminal");
+    expect(backgroundShellText(3)).toBe("3 shells");
+  });
+
+  it("parses the mirrored metadata value as a non-negative integer, otherwise null", () => {
+    expect(parseBackgroundShellCount(2)).toBe(2);
+    expect(parseBackgroundShellCount(0)).toBe(0);
+    for (const bad of [undefined, null, -1, 1.5, "2", Number.NaN, {}]) expect(parseBackgroundShellCount(bad)).toBeNull();
+  });
+});
+
+describe("metadata contract", () => {
+  const binding = { harness: "claude", terminalId: "tmux:%1", sessionRef: null };
+  it("keeps null as null and omits the key when the adapter cannot tell", () => {
+    expect(buildMuxAgentMetadata(binding, null, "active", { backgroundShellCount: null })).toMatchObject({ backgroundShellCount: null });
+    expect(buildMuxAgentMetadata(binding, null, "active", { backgroundShellCount: 0 })).toMatchObject({ backgroundShellCount: 0 });
+    expect(buildMuxAgentMetadata(binding, null, "active")).not.toHaveProperty("backgroundShellCount");
+    const parsed = muxAgentMetadataSchema.safeParse(buildMuxAgentMetadata(binding, null, "active", { backgroundShellCount: 2 }));
+    expect(parsed.success && parsed.data.backgroundShellCount).toBe(2);
+    expect(muxAgentMetadataSchema.safeParse({ ...buildMuxAgentMetadata(binding, null, "active"), backgroundShellCount: -1 }).success).toBe(false);
+  });
+});
+
+const caps = (over: Partial<BackendCapabilities> = {}): BackendCapabilities => ({
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: true,
+  ansiScreenRead: false,
+  nativeInterrupt: true,
+  liveSessionRef: true,
+  requireRecognisedInputBox: false,
+  ...over,
+});
+
+const sessions: MuxHarnessSession[] = [];
+afterEach(() => {
+  for (const s of sessions.splice(0)) s.close();
+});
+
+async function rig(opts: { adapter: HarnessAdapter; kind: string; screen: string; capabilities?: Partial<BackendCapabilities> }) {
+  const transcript = new FakeTranscript();
+  transcript.set([{ id: "u0", kind: "user", text: "init" }, { id: "a0", kind: "assistant", text: "ready" }]);
+  const fake = makeFakeAdapter(transcript);
+  const adapter: HarnessAdapter = {
+    ...opts.adapter,
+    resolveTranscript: async () => ({ path: "/tmp/bg-shells.jsonl", nativeSessionKey: transcript.nativeSessionKey }),
+    openTranscript: fake.openTranscript,
+    inspectInput: async ({ pid }) => ({ pid, instanceId: `${pid}@start-1` }),
+    isOccupant: (proc) => proc.foreground_processes.some((p) => p.name === opts.kind),
+  };
+  let screen: string | Error = opts.screen;
+  const reads: unknown[] = [];
+  const makeAgent = (): AgentInfo => ({
+    terminal_id: "hc:t1", pane_id: "hc:t1", agent: opts.kind, name: `${opts.kind}-1`, cwd: "/work", foreground_cwd: "/work",
+    title: null, terminal_title: null, terminal_title_stripped: null, display_agent: opts.kind, agent_status: "idle",
+    screen_detection_skipped: false, state_labels: {}, tokens: {},
+    agent_session: { source: `herdr:${opts.kind}`, agent: opts.kind, kind: "id", value: "sess-bg-1" },
+    workspace_id: "hc:ws:1", tab_id: "hc:tab:1", focused: true, launch_pending: false, interactive_ready: true,
+    state_change_seq: 1, completion_seq: 0, revision: 1,
+  });
+  const writes: MuxAgentMetadata[] = [];
+  const paseo: PaseoSessionApi = {
+    agents: {
+      ref: () => ({
+        respondToPermission: async () => {},
+        setMetadata: async (patch: AgentMetadataPatch) => {
+          const mux = patch[MUX_METADATA_KEY] as MuxAgentMetadata | undefined;
+          if (mux) writes.push(mux);
+        },
+      }),
+    },
+  };
+  const onOverlayChange = vi.fn();
+  const request = mockBackendRequest(async (method) => {
+    if (method === "pane.process_info") {
+      return {
+        type: "pane_process_info",
+        process_info: {
+          pane_id: "hc:t1", foreground_process_group_id: 4242, tty: "/dev/pts/1",
+          foreground_processes: [{ pid: 4242, name: opts.kind, argv: [opts.kind] }],
+        },
+      };
+    }
+    if (method === "pane.process_identity") {
+      return { type: "pane_process_identity", supported: true, remote: false, host: null, pid: 4242, instanceId: "4242@start-1", tty: "/dev/pts/1" };
+    }
+    if (method === "pane.read") {
+      reads.push(method);
+      if (screen instanceof Error) throw screen;
+      return { type: "pane_read", read: { pane_id: "hc:t1", text: screen } };
+    }
+    if (method === "agent.get") return { type: "agent_info", agent: makeAgent() };
+    throw new Error(`unexpected backend method: ${method}`);
+  });
+  const session = new MuxHarnessSession("s-bg-shells", bindingOf(makeAgent(), adapter), {
+    adapter,
+    capabilities: () => caps(opts.capabilities),
+    listAgents: async () => [makeAgent()],
+    request,
+    subscribe: async (_subs, subOpts) => {
+      let closed = Boolean(subOpts?.signal?.aborted);
+      let wake: (() => void) | null = null;
+      subOpts?.signal?.addEventListener("abort", () => { closed = true; wake?.(); }, { once: true });
+      return {
+        async *[Symbol.asyncIterator]() {
+          while (!closed) await new Promise<void>((resolve) => { wake = resolve; });
+        },
+        close: () => { closed = true; wake?.(); },
+      };
+    },
+    emit: () => {},
+    getPaseo: () => paseo,
+    onOverlayChange,
+    readProcessInstanceId: async (pid) => `${pid}@start-1`,
+  });
+  sessions.push(session);
+  const config: ProviderSessionConfig = { cwd: "/work", env: { PASEO_AGENT_ID: "agent-bg-1" }, mcpServers: {}, settings: {}, persist: true };
+  await session.open(config, "skip");
+  await session.live.reconcile();
+  await vi.waitFor(() => expect(writes.length).toBeGreaterThanOrEqual(1));
+  return {
+    session, writes, reads, onOverlayChange,
+    setScreen: (next: string | Error) => { screen = next; },
+    lastWrite: () => writes.at(-1),
+  };
+}
+
+describe.each([
+  ["tmux/Rex-style backend (marker-only passive read)", false],
+  ["herdr-core-style backend (recognised-input-box read)", true],
+])("session background shell count on a %s", (_name, requireRecognisedInputBox) => {
+  const options = (screen: string) => ({
+    adapter: claudeAdapter, kind: "claude", screen, capabilities: { requireRecognisedInputBox },
+  });
+
+  it("follows the live footer from the screen read the idle reconcile already does", async () => {
+    const r = await rig(options(fixture("idle")));
+    expect(r.session.state.backgroundShellCount).toBe(0);
+    expect(r.lastWrite()?.backgroundShellCount).toBe(0);
+
+    r.onOverlayChange.mockClear();
+    r.setScreen(fixture("background-shell-two"));
+    const readsBefore = r.reads.length;
+    await r.session.live.reconcile();
+    // One screen read per idle reconcile, same as before: the count adds no backend request.
+    expect(r.reads.length - readsBefore).toBe(1);
+    expect(r.session.state.backgroundShellCount).toBe(2);
+    await vi.waitFor(() => expect(r.lastWrite()?.backgroundShellCount).toBe(2));
+    expect(r.onOverlayChange).toHaveBeenCalled();
+
+    r.setScreen(fixture("background-shell-one"));
+    await r.session.live.reconcile();
+    expect(r.session.state.backgroundShellCount).toBe(1);
+
+    r.setScreen(fixture("background-shell-gone"));
+    await r.session.live.reconcile();
+    expect(r.session.state.backgroundShellCount).toBe(0);
+    await vi.waitFor(() => expect(r.lastWrite()?.backgroundShellCount).toBe(0));
+  });
+
+  it("goes unknown (null, never 0) when the screen cannot be read or its footer is not recognised", async () => {
+    const r = await rig(options(fixture("background-shell-one")));
+    expect(r.session.state.backgroundShellCount).toBe(1);
+
+    r.setScreen(new Error("pane read failed"));
+    await r.session.live.reconcile();
+    expect(r.session.state.backgroundShellCount).toBeNull();
+    await vi.waitFor(() => expect(r.lastWrite()).toHaveProperty("backgroundShellCount", null));
+
+    r.setScreen(fixture("background-shell-two"));
+    await r.session.live.reconcile();
+    expect(r.session.state.backgroundShellCount).toBe(2);
+
+    r.setScreen(fixture("approval-bash"));
+    await r.session.live.reconcile();
+    expect(r.session.state.backgroundShellCount).toBeNull();
+  });
+});
+
+describe("session background shell count for adapters that cannot read it", () => {
+  it("stays null and is not mirrored for an adapter without parseBackgroundShellCount", async () => {
+    const r = await rig({ adapter: codexAdapter, kind: "codex", screen: fixture("background-shell-one") });
+    await r.session.live.reconcile();
+    expect(r.session.state.backgroundShellCount).toBeNull();
+    for (const write of r.writes) expect(write).not.toHaveProperty("backgroundShellCount");
+  });
+
+  it("does not exist on the fake adapter either, so the core never invents a count", async () => {
+    const r = await rig({ adapter: makeFakeAdapter(new FakeTranscript()), kind: FAKE_HARNESS_ID, screen: "plain screen" });
+    expect(r.session.state.backgroundShellCount).toBeNull();
+    expect(r.lastWrite()).not.toHaveProperty("backgroundShellCount");
+  });
+});

@@ -1,5 +1,6 @@
 import type { BlockingSubprocess } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
+import { backgroundShellDetailLine } from "./background-shells.js";
 import { agentSpeech, isFinishedUnseen, statusLabel } from "./helpers.js";
 import { paneText, plainState, shortPath, tabText, workspaceText } from "./helpers-place.js";
 import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, TICK_SLOW_MS, TICK_SPEECH_MS, tickIntervalMs, type CacheState } from "./time.js";
@@ -218,6 +219,8 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
     const formatted = formatBlockingSubprocess(agent.blockingSubprocess);
     if (formatted) lines.push({ label: "Running", value: formatted });
   }
+  const shells = backgroundShellDetailLine(agent.backgroundShellCount);
+  if (shells) lines.push(shells);
   const pidTty = [agent.pid ? `PID ${agent.pid}` : null, agent.tty ?? null].filter(Boolean);
   if (pidTty.length > 0) lines.push({ label: "Process", value: pidTty.join(" · ") });
   if (agent.cwd) lines.push({ label: "Folder", value: agent.cwd });

@@ -1818,6 +1818,127 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           },
         });
 
+        // Background shell footer (issue #543): the model "runs" `sleep 900` with `run_in_background`, so the composer
+        // footer shows `· N shell(s) · ↓ to manage`. Zero tokens (loopback fake API); `Bash(sleep:*)` is allowed in the
+        // isolated `settings.json` so no approval dialog interrupts. Claude Code stops its background shells on exit.
+        /**
+         * @param {string} scenario
+         * @param {string} description
+         * @param {string} trigger
+         * @param {number} shells
+         * @param {RegExp} waitPattern
+         * @param {{ argv?: string[]; command?: string; afterShells?: RegExp; cols?: number; draft?: string }} [cfg]
+         * @returns {ScenarioSpec}
+         */
+        const claudeBackgroundShellScenario = (scenario, description, trigger, shells, waitPattern, cfg = {}) => ({
+          agent: "claude",
+          scenario,
+          description,
+          expectedStatus: "idle",
+          expectedDialog: false,
+          captureMode: "safe",
+          isolatedConfig: true,
+          ...(cfg.cols ? { cols: cfg.cols } : {}),
+          argv: cfg.argv ?? ["claude", "--permission-mode", "default"],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+            await fsp.writeFile(
+              path.join(configDir, "settings.json"),
+              JSON.stringify({ permissions: { allow: ["Bash(sleep:*)"] } }, null, 2),
+            );
+            const srv = await startFakeAnthropicMessagesServer({
+              [trigger]: Array.from({ length: shells }, (_, i) => ({
+                name: "Bash",
+                input: { command: cfg.command ?? "sleep 900", description: `Background sleep ${i + 1}`, run_in_background: true },
+              })),
+            });
+            fakeServers.set(configDir, srv.close);
+            return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+          },
+          teardown: async ({ configDir }) => {
+            const close = fakeServers.get(configDir);
+            fakeServers.delete(configDir);
+            if (close) await close();
+          },
+          interact: async ({ sendText, sendKeys, sleep, waitFor, capture }) => {
+            if ((await waitFor(/Try "|^❯/m, 12_000)) === null) return null;
+            await sendText(trigger);
+            await sendKeys(["Enter"]);
+            const screen = await waitForDialog(capture, waitPattern, 30_000);
+            if (screen !== null && cfg.draft) {
+              // Unsent draft in the composer (Enter is never pressed): the footer can change while one is typed.
+              await sendText(cfg.draft);
+              await sleep(1500);
+              return capture();
+            }
+            if (screen === null || !cfg.afterShells) return screen;
+            // The short-lived shell exits by itself; capture once the footer has dropped its shell segment.
+            return waitForDialog(capture, cfg.afterShells, 30_000);
+          },
+        });
+        specs.push(
+          claudeBackgroundShellScenario(
+            "background-shell-one",
+            "Idle composer with one background shell (`sleep 900`, run_in_background) running: footer shows `· 1 shell · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg",
+            1,
+            /· 1 shell\b/,
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-two",
+            "Idle composer with two background shells running: plural footer `· 2 shells · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg2",
+            2,
+            /· 2 shells\b/,
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-accept-edits",
+            "Idle composer with one background shell under `--permission-mode acceptEdits`: footer `⏵⏵ accept edits on · 1 shell · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg",
+            1,
+            /· 1 shell\b/,
+            { argv: ["claude", "--permission-mode", "acceptEdits"] },
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-two-narrow",
+            "Two background shells in a 40-column pane: the footer is cut with `…` after the mode, shell and agents segments (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg2",
+            2,
+            /· 2 shells\b/,
+            { cols: 40 },
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-draft",
+            "One background shell running while an unsent draft is typed in the composer (Enter never pressed): footer with a draft present (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg",
+            1,
+            /· 1 shell\b/,
+            { draft: "explain how reconnect backoff works" },
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-gone",
+            "Idle composer after a short-lived background shell (`sleep 3`) has exited on its own: the footer is back to the plain mode line, no shell segment (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg",
+            1,
+            /· 1 shell\b/,
+            { command: "sleep 3", afterShells: /(?:manual mode on|plan mode on|accept edits on) · (?!\d+ shells?\b)/ },
+          ),
+        );
+
         // Safe-mode zero-token Claude Code AskUserQuestion TUI fixtures (local loopback fake Anthropic API).
         /**
          * @param {string} scenario

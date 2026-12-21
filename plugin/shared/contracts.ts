@@ -49,6 +49,11 @@ export const muxAgentMetadataSchema = z.object({
    * `"closed"` when clear or readonly; omitted by older servers).
    */
   terminalOverlay: z.enum(["closed", "open", "unknown"]).optional(),
+  /**
+   * Optional: background shells the adapter read from the live terminal footer (`null` = unknown, never 0 by default;
+   * omitted when the adapter cannot read it or by older servers). Display-only integer.
+   */
+  backgroundShellCount: z.number().int().min(0).nullable().optional(),
 });
 
 export type MuxAgentMetadata = z.infer<typeof muxAgentMetadataSchema>;

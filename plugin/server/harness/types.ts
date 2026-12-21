@@ -826,6 +826,8 @@ export interface HarnessAdapter {
       request: BackendRequestFn;
       signal: AbortSignal;
       capabilities?: (paneId?: string) => BackendCapabilities;
+      /** Called with the visible screen this inspection read (or `null` when the read failed); lets the core reuse it. */
+      onScreen?: (screenText: string | null) => void;
     },
   ): Promise<TerminalOverlayState>;
   /**
@@ -835,6 +837,8 @@ export interface HarnessAdapter {
    * when verifying unknown slash commands.
    */
   detectTerminalPanelMarker?(screenText: string): boolean;
+  /** Optional: pure count of background shells in the composer footer; `null` = unknown, `0` only when the footer is recognised. */
+  parseBackgroundShellCount?(screenText: string): number | null;
   /** Optional: local quota cache path and safe passive reader owned by this harness. */
   readonly quotaCache?: QuotaCacheCapability;
   /** Optional: passive subscription quota windows (5h / weekly) surfaced inside Paseo's Context Window (`session.metrics`). */

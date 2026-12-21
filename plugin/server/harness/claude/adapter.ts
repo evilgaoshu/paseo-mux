@@ -25,6 +25,7 @@ import type {
 } from "../types.js";
 import { foldClaudeTranscriptLines } from "./activity.js";
 import { classifyClaudeSlashInput, listClaudeCommands, type ClaudeCommand } from "./commands.js";
+import { parseClaudeBackgroundShellCount } from "./background-shells.js";
 import { hasClaudePanelMarker } from "./panel-markers.js";
 import { lstat } from "node:fs/promises";
 import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
@@ -515,6 +516,7 @@ export const claudeAdapter: ClaudeAdapter = {
     nativeKind: "claude",
     detectPanelMarker: hasClaudePanelMarker,
   }),
+  parseBackgroundShellCount: parseClaudeBackgroundShellCount,
   unwrapRecordedPrompt: unwrapClaudePrompt,
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
