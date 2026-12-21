@@ -741,4 +741,184 @@ describe("MuxClosePanelPill", () => {
       warn.mockRestore();
     }
   });
+
+  it("reappears when terminalOverlay flips to closed before mux.chat.close-panel resolves and later reopens (#532)", async () => {
+    const { MuxClosePanelPill } = await loadClosePanelModule();
+    const firstClose = createDeferred<{ result: "closed" }>();
+    const secondClose = createDeferred<{ result: "closed" }>();
+    mockClosePanelRpc
+      .mockReturnValueOnce(firstClose.promise)
+      .mockReturnValueOnce(secondClose.promise);
+
+    mockAgentSnapshots.set("a-reopen-race", {
+      id: "a-reopen-race",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      metadata: makeMuxMetadata("open"),
+    });
+    mockFullAgents.set("a-reopen-race", {
+      id: "a-reopen-race",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      metadata: makeMuxMetadata("closed"),
+    });
+
+    const root = createInstance(MuxClosePanelPill, makePillProps({ agentId: "a-reopen-race" }));
+    const initialPill = renderInstance(root) as ElementNode;
+    expect(initialPill).not.toBeNull();
+    expect(initialPill.props).toMatchObject({ label: "Close panel", disabled: false });
+
+    // Click Close panel -> enters "closing" state.
+    (initialPill.props!.onPress as () => void)();
+    expect((renderInstance(root) as ElementNode).props).toMatchObject({
+      label: "Closing…",
+      disabled: true,
+    });
+
+    // Server flushes setMetadata("closed") and broadcasts agent_update BEFORE the RPC response arrives!
+    mockAgentSnapshots.set("a-reopen-race", {
+      id: "a-reopen-race",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      metadata: makeMuxMetadata("closed"),
+    });
+    expect(renderInstance(root)).toBeNull();
+
+    // Now the RPC resolves with { result: "closed" } while overlayActive is ALREADY false.
+    firstClose.resolve({ result: "closed" });
+    await flushMicrotasks();
+    expect(renderInstance(root)).toBeNull();
+
+    // Another turn runs while panel stays closed (same chat, no unmount/switch).
+    mockAgentSnapshots.set("a-reopen-race", {
+      id: "a-reopen-race",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "running",
+      metadata: makeMuxMetadata("closed"),
+    });
+    expect(renderInstance(root)).toBeNull();
+    mockAgentSnapshots.set("a-reopen-race", {
+      id: "a-reopen-race",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      metadata: makeMuxMetadata("closed"),
+    });
+    expect(renderInstance(root)).toBeNull();
+
+    // User opens /config or /model again in the terminal -> terminalOverlay flips back to "open".
+    mockAgentSnapshots.set("a-reopen-race", {
+      id: "a-reopen-race",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "idle",
+      metadata: makeMuxMetadata("open"),
+    });
+    const reopenedPill = renderInstance(root) as ElementNode;
+    expect(reopenedPill).not.toBeNull();
+    expect(reopenedPill.props).toMatchObject({
+      label: "Close panel",
+      disabled: false,
+    });
+
+    // Clicking Close panel a second time still works cleanly.
+    (reopenedPill.props!.onPress as () => void)();
+    expect(mockClosePanelRpc).toHaveBeenCalledTimes(2);
+    secondClose.resolve({ result: "closed" });
+    await flushMicrotasks();
+  });
+
+  it("reappears without observing an intermediate closed render when post-close refresh sees an open panel, overlay flips to unknown, or hide grace expires (#532)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { MuxClosePanelPill } = await loadClosePanelModule();
+
+      // Case 1: Rapid reopen where post-close ref.refresh() already sees terminalOverlay: "open"
+      // (client never rendered overlayActive === false).
+      const deferred1 = createDeferred<{ result: "closed" }>();
+      mockClosePanelRpc.mockReturnValueOnce(deferred1.promise);
+      mockAgentSnapshots.set("a-rapid", {
+        id: "a-rapid",
+        provider: "mux-claude",
+        workspaceId: "ws-1",
+        status: "idle",
+        metadata: makeMuxMetadata("open"),
+      });
+      mockFullAgents.set("a-rapid", {
+        id: "a-rapid",
+        provider: "mux-claude",
+        workspaceId: "ws-1",
+        status: "idle",
+        metadata: makeMuxMetadata("open"),
+      });
+
+      const rapidRoot = createInstance(MuxClosePanelPill, makePillProps({ agentId: "a-rapid" }));
+      const rapidPill = renderInstance(rapidRoot) as ElementNode;
+      (rapidPill.props!.onPress as () => void)();
+      deferred1.resolve({ result: "closed" });
+      await flushMicrotasks();
+      const rapidReopened = renderInstance(rapidRoot) as ElementNode;
+      expect(rapidReopened).not.toBeNull();
+      expect(rapidReopened.props).toMatchObject({ label: "Close panel", disabled: false });
+
+      // Case 2: Overlay transitions open -> unknown while optimistically hidden (no intermediate closed render).
+      mockClosePanelRpc.mockResolvedValueOnce({ result: "closed" });
+      mockAgentSnapshots.set("a-unk-reopen", {
+        id: "a-unk-reopen",
+        provider: "mux-codex",
+        workspaceId: "ws-1",
+        status: "idle",
+        metadata: makeMuxMetadata("open"),
+      });
+      const unkRoot = createInstance(MuxClosePanelPill, makePillProps({ agentId: "a-unk-reopen" }));
+      const unkPill = renderInstance(unkRoot) as ElementNode;
+      (unkPill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(renderInstance(unkRoot)).toBeNull();
+
+      mockAgentSnapshots.set("a-unk-reopen", {
+        id: "a-unk-reopen",
+        provider: "mux-codex",
+        workspaceId: "ws-1",
+        status: "idle",
+        metadata: makeMuxMetadata("unknown"),
+      });
+      // First render runs the effect that clears optimistic hide; second render shows the pill.
+      renderInstance(unkRoot);
+      const unkReopened = renderInstance(unkRoot) as ElementNode;
+      expect(unkReopened).not.toBeNull();
+      expect(unkReopened.props).toMatchObject({
+        label: "Close panel",
+        title: "Send Esc to close a panel that may be open in the terminal",
+        disabled: false,
+      });
+
+      // Case 3: Coalesced closed -> open where ref.refresh() returns null (offline/unavailable):
+      // pill hides optimistically, then releases after bounded grace timeout so it is never permanently stuck.
+      mockClosePanelRpc.mockResolvedValueOnce({ result: "closed" });
+      mockAgentSnapshots.set("a-grace", {
+        id: "a-grace",
+        provider: "mux-claude",
+        workspaceId: "ws-1",
+        status: "idle",
+        metadata: makeMuxMetadata("open"),
+      });
+      const graceRoot = createInstance(MuxClosePanelPill, makePillProps({ agentId: "a-grace" }));
+      const gracePill = renderInstance(graceRoot) as ElementNode;
+      (gracePill.props!.onPress as () => void)();
+      await flushMicrotasks();
+      expect(renderInstance(graceRoot)).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(2_500);
+      const graceReopened = renderInstance(graceRoot) as ElementNode;
+      expect(graceReopened).not.toBeNull();
+      expect(graceReopened.props).toMatchObject({ label: "Close panel", disabled: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

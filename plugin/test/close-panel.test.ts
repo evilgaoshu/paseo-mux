@@ -96,6 +96,7 @@ interface FixtureRigOptions {
   inspectInput?: HarnessAdapter["inspectInput"];
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
   closePanelSettleMs?: number;
+  onSetMetadata?: (mux: MuxAgentMetadata) => void | Promise<void>;
 }
 
 async function setupFixtureRig(opts: FixtureRigOptions) {
@@ -170,7 +171,10 @@ async function setupFixtureRig(opts: FixtureRigOptions) {
         respondToPermission: async () => {},
         setMetadata: async (patch: AgentMetadataPatch) => {
           const mux = patch[MUX_METADATA_KEY] as MuxAgentMetadata | undefined;
-          if (mux) metadataWrites.push(mux);
+          if (mux) {
+            await opts.onSetMetadata?.(mux);
+            metadataWrites.push(mux);
+          }
         },
       }),
     },
@@ -1116,5 +1120,73 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
     screenMode = "idle";
     await rig.session.live.reconcile();
     expect(rig.session.state.terminalOverlay).toBe("closed");
+  });
+
+  it("awaits agent.metadata.mux flush before resolving mux.chat.close-panel so client refresh never races stale open state (#532)", async () => {
+    const panelScreen = readFixture("claude/slash-config-collapsed-80x24.screen.txt");
+    const idleScreen = readFixture("claude/idle.screen.txt");
+    let currentScreen = idleScreen;
+    let releaseClosedWrite: (() => void) | null = null;
+    let closedWriteStarted!: () => void;
+    const closedWriteStartedPromise = new Promise<void>((resolve) => {
+      closedWriteStarted = resolve;
+    });
+    let gateClosedWrite = false;
+    let persistedOverlay: TerminalOverlayState | undefined;
+
+    const rig = await setupFixtureRig({
+      adapter: claudeAdapter,
+      agentKind: "claude",
+      processName: "claude",
+      terminalId: "tmux:%12",
+      paneId: "tmux:%12",
+      initialScreen: idleScreen,
+      capabilities: { ansiScreenRead: true, requireRecognisedInputBox: false },
+      onPaneRead: () => currentScreen,
+      onSendKeys: () => {
+        currentScreen = idleScreen;
+      },
+      onSetMetadata: async (mux) => {
+        if (gateClosedWrite && mux.terminalOverlay === "closed") {
+          closedWriteStarted();
+          await new Promise<void>((resolve) => {
+            releaseClosedWrite = resolve;
+          });
+        }
+        persistedOverlay = mux.terminalOverlay;
+      },
+    });
+
+    // Open panel -> metadata mirrors "open".
+    currentScreen = panelScreen;
+    await rig.session.live.reconcile();
+    await vi.waitFor(() => expect(persistedOverlay).toBe("open"));
+
+    // Gate the "closed" setMetadata write and invoke Close panel.
+    gateClosedWrite = true;
+    let rpcSettled = false;
+    const closePromise = rig.invokeClosePanel().then((res) => {
+      rpcSettled = true;
+      return res;
+    });
+
+    await closedWriteStartedPromise;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // RPC must still be waiting for setMetadata("closed") to finish!
+    expect(rpcSettled).toBe(false);
+    expect(persistedOverlay).toBe("open");
+
+    // Release setMetadata("closed") -> RPC now resolves with persistedOverlay already "closed".
+    releaseClosedWrite!();
+    const res = await closePromise;
+    expect(res).toEqual({ result: "closed" });
+    expect(persistedOverlay).toBe("closed");
+
+    // Reopening /config afterward transitions cleanly back to "open" and mirrors "open".
+    gateClosedWrite = false;
+    currentScreen = panelScreen;
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("open");
+    await vi.waitFor(() => expect(persistedOverlay).toBe("open"));
   });
 });
