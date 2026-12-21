@@ -1,7 +1,7 @@
 import { appendFile, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { ProviderEventSchema, type ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaneBackendClient } from "../server/backend/composite.js";
 import { bindingOf } from "../server/binding.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -10,7 +10,10 @@ import { capabilitiesFor } from "../server/session-types.js";
 import { cleanUpClaudeEnvs, j, makeClaudeAgent, makeConfig, makeTempClaudeEnv, openLiveClaudeSession, waitFor } from "./claude-live-subagent-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
-afterEach(cleanUpClaudeEnvs);
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await cleanUpClaudeEnvs();
+});
 
 describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () => {
   it("streams live parallel & nested depth-2 sub-agents, upserts parent childSessionId, handles late/corrupt meta & half-line JSON, and supports multi-turn resume", async () => {
@@ -308,14 +311,18 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
         prompt: { clientMessageId: "live-cm-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "nope" }] } },
       });
       await conn.send({ type: "session.interrupt", requestId: "live-int-1", sessionId: "tu-c1" });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(
+        () =>
+          evs.some((e) => e.type === "session.prompt_result" && e.sessionId === "tu-c1" && e.clientMessageId === "live-cm-1") &&
+          evs.some((e) => e.type === "request.failed" && e.requestId === "live-int-1"),
+      );
       expect(requests.filter((r) => ["pane.send_text", "pane.send_keys", "pane.guarded_send_keys", "pane.interrupt", "agent.prompt", "agent.start"].includes(r.method))).toEqual([]);
       expect(evs).toContainEqual(expect.objectContaining({ type: "session.prompt_result", sessionId: "tu-c1", clientMessageId: "live-cm-1" }));
       expect(evs).toContainEqual(expect.objectContaining({ type: "request.failed", requestId: "live-int-1" }));
 
       // Close & reopen main session: same deterministic IDs, no duplicates.
       await conn.send({ type: "session.close", requestId: "close-main-1", sessionId: "main-live" });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(() => evs.some((e) => e.type === "request.completed" && e.requestId === "close-main-1"));
       evs.length = 0;
       await conn.send({
         type: "session.open",
@@ -357,6 +364,27 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
         j({ type: "assistant", uuid: "l-a1", parentUuid: "l-u1", isSidechain: true, message: { id: "lm1", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "leaf done" }] } }),
       ].join("\n")}\n`,
     );
+
+    let holdLeafFlush = false;
+    let leafFlushEntered = false;
+    let releaseLeafFlush!: () => void;
+    const leafFlushGate = new Promise<void>((resolve) => { releaseLeafFlush = resolve; });
+    const subagents = claudeAdapter.subagents!;
+    const origOpenSubagent = subagents.openSubagentTranscript.bind(subagents);
+    vi.spyOn(subagents, "openSubagentTranscript").mockImplementation((locator, options) => {
+      const reader = origOpenSubagent(locator, options);
+      if (!locator.path.endsWith("agent-aleaf.jsonl")) return reader;
+      return {
+        ...reader,
+        snapshot: async (signal) => {
+          if (holdLeafFlush) {
+            leafFlushEntered = true;
+            await leafFlushGate;
+          }
+          return reader.snapshot(signal);
+        },
+      };
+    });
 
     const { session, events, pushParentUpdate } = await openLiveClaudeSession({ sessionId: sid1, cwd: env1.cwd, configDir: env1.configDir });
     try {
@@ -400,21 +428,30 @@ describe("Claude live sub-agent streaming, Stop/freeze semantics, and caps", () 
       const newLocator = { path: env2.sessionPath, nativeSessionKey: sid2, pathContext: { home: env2.configDir, env: { CLAUDE_CONFIG_DIR: env2.configDir } } };
       const newReader = claudeAdapter.openTranscript(newLocator);
       const newSnap = await newReader.snapshot();
-      newReader.close();
 
+      holdLeafFlush = true;
+      const prevReader = session.state.reader;
+      session.state.reader = null;
+      prevReader?.close();
+      session.live.onReaderReplaced();
       session.subsessions.onParentRebind();
-      // Immediately switch host/locator and push new conversation snapshot before old 250ms flush finishes.
+      // Immediately switch host/locator/reader and push new conversation snapshot while old flush is in flight.
       session.deps.host = { home: env2.configDir, env: { CLAUDE_CONFIG_DIR: env2.configDir } };
       session.state.locator = newLocator;
+      session.state.reader = newReader;
       session.state.snapshot = newSnap;
+      session.live.onReaderReplaced();
       session.subsessions.onParentSnapshot(newLocator, newSnap);
 
-      await waitFor(() => events.some((e) => e.type === "session.opened" && e.sessionId === "tu-new"));
+      await waitFor(() => leafFlushEntered && events.some((e) => e.type === "session.opened" && e.sessionId === "tu-new"));
+      releaseLeafFlush();
       await waitFor(() => events.some((e) => e.type === "session.closed" && e.sessionId === "tu-leaf"));
-      await new Promise((r) => setTimeout(r, 320));
-      // Old child closed, new conversation child MUST STILL BE OPEN (never closed by old flush)!
+      await session.live.reconcile();
+      // Old child closed, parent stayed active (never frozen as branched), and new conversation child MUST STILL BE OPEN!
+      expect(session.state.outcome).toBe("active");
       expect(events.some((e) => e.type === "session.closed" && e.sessionId === "tu-new")).toBe(false);
     } finally {
+      releaseLeafFlush();
       session.close();
     }
   });
