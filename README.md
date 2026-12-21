@@ -247,7 +247,7 @@ paseo plugin install evilgaoshu/paseo-mux
 This installs the release reviewed for the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux), pinned to its exact commit. To install from git instead, pin a release tag with `--ref`; without it, Paseo installs whatever is on `main` right now:
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.5.0
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.0
 ```
 
 ### 2. Disable Paseo's built-in usage polling
@@ -288,7 +288,7 @@ Neither is ever installed automatically. Direct approvals wait up to 30 s, and o
 # Review and apply available updates (a registry install moves to the newest reviewed release)
 paseo plugin update paseo-mux
 # Move a git install to another release tag (registry installs do not take --ref)
-paseo plugin update paseo-mux --ref v0.5.0
+paseo plugin update paseo-mux --ref v0.6.0
 
 # Remove plugin + all hooks, caches, and Pi companion it installed
 paseo plugin remove paseo-mux
