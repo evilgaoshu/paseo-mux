@@ -127,6 +127,8 @@ interface AgentDetailEntry {
   listeners: Set<() => void>;
   inFlight: boolean;
   pendingRefresh: boolean;
+  inFlightWaiters: Array<(detail: MuxAgentDetail | null) => void>;
+  pendingWaiters: Array<(detail: MuxAgentDetail | null) => void>;
   lastTrigger: unknown;
   lastRefreshAt: number | null;
   lastPaseo: PluginPaseoApi | null;
@@ -247,6 +249,8 @@ function acquireAgentDetailEntry(agentId: string, paseo: PluginPaseoApi | null):
       listeners: new Set(),
       inFlight: false,
       pendingRefresh: false,
+      inFlightWaiters: [],
+      pendingWaiters: [],
       lastTrigger: undefined,
       lastRefreshAt: null,
       lastPaseo: paseo,
@@ -287,7 +291,11 @@ function acquireAgentDetailEntry(agentId: string, paseo: PluginPaseoApi | null):
       current.unsubscribe?.();
       current.unsubscribe = null;
       current.listeners.clear();
+      const waiters = [...current.inFlightWaiters, ...current.pendingWaiters];
+      current.inFlightWaiters = [];
+      current.pendingWaiters = [];
       entriesByAgent.delete(agentId);
+      for (const resolve of waiters) resolve(null);
     }
   };
 }
@@ -297,10 +305,17 @@ function requestAgentDetailRefresh(
   paseo: PluginPaseoApi | null,
   trigger: unknown,
   options: { readonly force?: boolean; readonly minIntervalMs?: number } = {},
+  onSettled?: (detail: MuxAgentDetail | null) => void,
 ): void {
   const entry = entriesByAgent.get(agentId);
-  if (!entry || !paseo || typeof paseo.agents?.ref !== "function") return;
-  if (!isForegroundState()) return;
+  if (!entry || !paseo || typeof paseo.agents?.ref !== "function") {
+    onSettled?.(null);
+    return;
+  }
+  if (!isForegroundState()) {
+    onSettled?.(null);
+    return;
+  }
   const now = Date.now();
   if (options.force) {
     const hasUnseenTrigger = entry.lastTrigger !== trigger || entry.pendingRefresh;
@@ -310,38 +325,58 @@ function requestAgentDetailRefresh(
       entry.lastRefreshAt !== null &&
       now - entry.lastRefreshAt < options.minIntervalMs
     ) {
+      onSettled?.(entry.detail);
       return;
     }
     if (entry.inFlight) {
       if (hasUnseenTrigger) {
         entry.lastTrigger = trigger;
+        entry.lastPaseo = paseo;
         entry.pendingRefresh = true;
+      }
+      if (onSettled) {
+        (hasUnseenTrigger ? entry.pendingWaiters : entry.inFlightWaiters).push(onSettled);
       }
       return;
     }
     entry.lastTrigger = trigger;
     entry.lastPaseo = paseo;
   } else {
-    if (entry.lastTrigger === trigger) return;
+    if (entry.lastTrigger === trigger) {
+      onSettled?.(entry.detail);
+      return;
+    }
     entry.lastTrigger = trigger;
     entry.lastPaseo = paseo;
     if (entry.inFlight) {
       entry.pendingRefresh = true;
+      if (onSettled) entry.pendingWaiters.push(onSettled);
       return;
     }
   }
 
+  if (onSettled) entry.inFlightWaiters.push(onSettled);
+
+  const drainWaiters = (waiters: Array<(detail: MuxAgentDetail | null) => void>, value: MuxAgentDetail | null) => {
+    for (const resolve of waiters.splice(0)) resolve(value);
+  };
+
   const run = (activePaseo: PluginPaseoApi) => {
-    if (!isForegroundState()) return;
-    const ref = activePaseo.agents.ref(agentId);
-    if (typeof ref?.refresh !== "function") return;
+    const ref = isForegroundState() ? activePaseo.agents.ref(agentId) : null;
+    if (typeof ref?.refresh !== "function") {
+      drainWaiters(entry.inFlightWaiters, null);
+      drainWaiters(entry.pendingWaiters, null);
+      return;
+    }
     entry.inFlight = true;
     entry.pendingRefresh = false;
     entry.lastRefreshAt = Date.now();
+    let fetchedDetail: MuxAgentDetail | null = null;
     void Promise.resolve(ref.refresh())
       .then(
         (result) => {
-          updateEntryDetail(agentId, entry, toMuxAgentDetail(agentId, result?.agent ?? null));
+          fetchedDetail = toMuxAgentDetail(agentId, result?.agent ?? null);
+          updateEntryDetail(agentId, entry, fetchedDetail);
         },
         () => {
           // Best-effort: retain last known detail if a single fetch fails while offline.
@@ -349,9 +384,13 @@ function requestAgentDetailRefresh(
       )
       .finally(() => {
         entry.inFlight = false;
+        drainWaiters(entry.inFlightWaiters, fetchedDetail);
         if (entriesByAgent.get(agentId) === entry && entry.pendingRefresh && entry.lastPaseo && isForegroundState()) {
           entry.pendingRefresh = false;
+          entry.inFlightWaiters.push(...entry.pendingWaiters.splice(0));
           run(entry.lastPaseo);
+        } else {
+          drainWaiters(entry.pendingWaiters, null);
         }
       });
   };
@@ -372,9 +411,14 @@ function readAgentDetail(agentId: string): MuxAgentDetail | null {
   return entriesByAgent.get(agentId)?.detail ?? null;
 }
 
-/** Request an immediate single-agent detail refresh (e.g. after a user-initiated panel close). */
-export function refreshMuxAgentDetail(agentId: string, paseo: PluginPaseoApi | null): void {
-  requestAgentDetailRefresh(agentId, paseo, Symbol("manual-refresh"), { force: true });
+/**
+ * Request an immediate single-agent detail refresh (e.g. after a user-initiated panel close).
+ * Resolves with the refreshed detail once the request settles, or `null` if unavailable/failed.
+ */
+export function refreshMuxAgentDetail(agentId: string, paseo: PluginPaseoApi | null): Promise<MuxAgentDetail | null> {
+  return new Promise<MuxAgentDetail | null>((resolve) => {
+    requestAgentDetailRefresh(agentId, paseo, Symbol("manual-refresh"), { force: true }, resolve);
+  });
 }
 
 /**

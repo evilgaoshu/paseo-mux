@@ -46,6 +46,7 @@ import {
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
+import { TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,6 +57,15 @@ const SETTINGS_ID = "mux-connection";
 const PLUGIN_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE_CLAUDE_SRC = join(PLUGIN_DIR, "test", "support", "fake-claude.cjs");
 const TRUST_FIXTURE_PATH = join(PLUGIN_DIR, "test", "fixtures", "tui", "claude", "trust-prompt-allow.00-initial.screen.txt");
+const CLAUDE_CONFIG_PANEL_FIXTURE_PATH = join(
+  PLUGIN_DIR,
+  "test",
+  "fixtures",
+  "tui",
+  "claude",
+  "slash-config-collapsed-80x24.screen.txt",
+);
+const CLAUDE_IDLE_FIXTURE_PATH = join(PLUGIN_DIR, "test", "fixtures", "tui", "claude", "idle.screen.txt");
 const SCREENSHOT_DIR = resolve(
   process.env.PASEO_MUX_E2E_SCREENSHOT_DIR?.trim() || join(PLUGIN_DIR, "test-results", "e2e-frontend-screenshots"),
 );
@@ -2579,6 +2589,206 @@ esac
       await mobileContext?.close().catch(() => {});
     }
   }, 120_000);
+
+  it("shows Close panel pill, hides on close, and reappears when panel reopens in the same chat (#532)", async () => {
+    if (!(await desktopPage.getByTestId("plugin-sidebar-paseo-mux-mux-agents").isVisible().catch(() => false))) {
+      await approvePluginIfPrompted(desktopPage);
+    }
+
+    // Prepare a deterministic PTY-replayed Claude pane using real recorded `/config` panel and idle captures (zero LLM tokens).
+    const claudeSessionsDir = join(root, "h", ".claude", "sessions");
+    const claudeProjectDir = join(root, "h", ".claude", "projects", workDir.replace(/[^A-Za-z0-9]/g, "-"));
+    await mkdir(claudeSessionsDir, { recursive: true });
+    await mkdir(claudeProjectDir, { recursive: true });
+
+    const panelSessionId = "e2e-close-panel-1";
+    await writeFile(
+      join(claudeProjectDir, `${panelSessionId}.jsonl`),
+      `${JSON.stringify({
+        type: "assistant",
+        uuid: "a-panel-1",
+        parentUuid: null,
+        timestamp: "2026-10-01T10:05:00.000Z",
+        message: {
+          id: "msg-e2e-panel-1",
+          role: "assistant",
+          model: "claude-sonnet-4-5",
+          content: [{ type: "text", text: "Ready for panel test." }],
+          stop_reason: "end_turn",
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const replayDir = join(binDir, "claude-code");
+    await mkdir(replayDir, { recursive: true });
+    const replayScriptBin = join(replayDir, "replay-close-panel.mjs");
+    const replaySource = await readFile(TUI_REPLAY_PTY_SCRIPT, "utf8");
+    await writeFile(replayScriptBin, replaySource, "utf8");
+    await chmod(replayScriptBin, 0o755);
+
+    const panelScreen = await readFile(CLAUDE_CONFIG_PANEL_FIXTURE_PATH, "utf8");
+    const idleScreen = await readFile(CLAUDE_IDLE_FIXTURE_PATH, "utf8");
+    const panelKeyLog = join(root, "close-panel-keys.jsonl");
+    const panelReplayConfig = join(root, "close-panel-replay.json");
+    await writeFile(
+      panelReplayConfig,
+      JSON.stringify({
+        logFile: panelKeyLog,
+        steps: [
+          { label: "panel-open-1", screen: panelScreen },
+          { label: "idle-after-close-1", screen: idleScreen, expectKeys: ["esc"] },
+          { label: "panel-open-2", screen: panelScreen, expectKeys: ["/", "c", "o", "n", "f", "i", "g", "enter"] },
+          { label: "idle-after-close-2", screen: idleScreen, expectKeys: ["esc"] },
+        ],
+      }),
+      "utf8",
+    );
+
+    const readPanelReplayEvents = async (): Promise<Array<{ type?: string; key?: string; label?: string }>> => {
+      const raw = await readFile(panelKeyLog, "utf8").catch(() => "");
+      const out: Array<{ type?: string; key?: string; label?: string }> = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          out.push(JSON.parse(line) as { type?: string; key?: string; label?: string });
+        } catch {
+          // Ignore partial line during concurrent append.
+        }
+      }
+      return out;
+    };
+
+    const createdPane = await call(muxPaneCreateRpc, { workspaceId: tmuxWorkspaceId });
+    const panelPaneId = createdPane.terminalId;
+    const rawPane = panelPaneId.slice("tmux:".length);
+    const nodeLink = join(binDir, "node");
+    await tmux(["resize-window", "-t", rawPane, "-x", "120", "-y", "40"]).catch(() => {});
+    await tmux([
+      "send-keys",
+      "-t",
+      rawPane,
+      `sh -c 'printf "{\\"pid\\":%s,\\"sessionId\\":\\"${panelSessionId}\\"}\\n" "$$" > "${claudeSessionsDir}/$$.json"; exec "${nodeLink}" "${replayScriptBin}" "${panelReplayConfig}"'`,
+      "Enter",
+    ]);
+
+    await waitFor(
+      "close-panel PTY replay pane detected as idle claude in mux.overview",
+      async () => {
+        const overview = await call(muxOverviewRpc, {});
+        const agents = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
+        const match = agents.find(
+          (a) => a.terminalId === panelPaneId && a.kind === "claude" && (a.status === "idle" || a.status === "done"),
+        );
+        return match ? true : undefined;
+      },
+      25_000,
+    );
+
+    const panelAgent = await client.createAgent({
+      provider: "mux-claude",
+      cwd: workDir,
+      workspaceId: paseoWorkspaceId,
+      title: "E2E Close Panel",
+      providerOptions: { [MUX_BIND_OPTION]: { terminalId: panelPaneId, paneId: panelPaneId } },
+    });
+    const panelAgentId = panelAgent.id;
+
+    // Open the bound chat in Paseo Web UI and stay on this exact tab for the full open -> close -> reopen -> close cycle.
+    const wsRow = desktopPage.getByTestId("sidebar-project-workspace-list-scroll").getByText("work", { exact: true }).last();
+    await wsRow.waitFor({ state: "visible", timeout: 15_000 });
+    await wsRow.click();
+    const panelTab = desktopPage.getByTestId(`workspace-tab-agent_${panelAgentId}`);
+    await panelTab.waitFor({ state: "visible", timeout: 15_000 });
+    await panelTab.click();
+    await desktopPage
+      .locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible")
+      .first()
+      .waitFor({ state: "visible", timeout: 15_000 });
+
+    const closePanelPill = desktopPage.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-close-panel']:visible").first();
+
+    // 1. Initial open terminal panel -> Close panel pill appears.
+    await waitFor(
+      "Close panel pill visible for initial open terminal panel",
+      async () => {
+        if ((await closePanelPill.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const label = (await closePanelPill.innerText()).trim();
+        return label === "Close panel" ? label : undefined;
+      },
+      20_000,
+    );
+
+    // 2. Click Close panel -> guarded Esc closes the panel and hides the pill.
+    await closePanelPill.click();
+    await waitFor(
+      "PTY replay received Esc and returned to idle after first Close panel click",
+      async () => {
+        const events = await readPanelReplayEvents();
+        return events.some((e) => e.type === "frame" && e.label === "idle-after-close-1") ? events : undefined;
+      },
+      20_000,
+    );
+    const eventsAfterFirstClose = await readPanelReplayEvents();
+    expect(eventsAfterFirstClose.filter((e) => e.type === "key").map((e) => e.key)).toEqual(["esc"]);
+    await closePanelPill.waitFor({ state: "detached", timeout: 15_000 });
+    await desktopPage.waitForTimeout(200);
+    await desktopPage.screenshot({ path: shot("09a-close-panel-closed-1280.png") });
+
+    // 3. Reopen the panel in the terminal WITHOUT switching chats -> Close panel pill MUST reappear (#532).
+    expect(await panelTab.getAttribute("aria-selected")).toBe("true");
+    await tmux(["send-keys", "-t", rawPane, "/config", "Enter"]);
+    await waitFor(
+      "PTY replay reopened /config panel (panel-open-2)",
+      async () => {
+        const events = await readPanelReplayEvents();
+        return events.some((e) => e.type === "frame" && e.label === "panel-open-2") ? events : undefined;
+      },
+      15_000,
+    );
+    await waitFor(
+      "Close panel pill reappears in the same chat after panel reopens (#532)",
+      async () => {
+        if ((await closePanelPill.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const label = (await closePanelPill.innerText()).trim();
+        return label === "Close panel" ? label : undefined;
+      },
+      20_000,
+    );
+    expect(await panelTab.getAttribute("aria-selected")).toBe("true");
+    await desktopPage.waitForTimeout(200);
+    await desktopPage.screenshot({ path: shot("09b-close-panel-reopened-1280.png") });
+
+    // 4. Click Close panel a second time -> sends a second Esc, closes the panel, and hides the pill again.
+    // Close panel only sends Esc to an idle agent, and tmux reads the freshly redrawn panel as `working`
+    // until a quiet sample; wait for idle as step 1 did, or the click is refused with nothing sent.
+    await waitFor(
+      "close-panel PTY replay pane idle again after the panel reopened",
+      async () => {
+        const overview = await call(muxOverviewRpc, {});
+        const agents = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
+        const match = agents.find(
+          (a) => a.terminalId === panelPaneId && (a.status === "idle" || a.status === "done"),
+        );
+        return match ? true : undefined;
+      },
+      15_000,
+    );
+    await closePanelPill.click();
+    await waitFor(
+      "PTY replay received second Esc and returned to idle after second Close panel click",
+      async () => {
+        const events = await readPanelReplayEvents();
+        return events.some((e) => e.type === "frame" && e.label === "idle-after-close-2") ? events : undefined;
+      },
+      20_000,
+    );
+    const eventsAfterSecondClose = await readPanelReplayEvents();
+    expect(eventsAfterSecondClose.filter((e) => e.type === "key" && e.key === "esc")).toHaveLength(2);
+    await closePanelPill.waitFor({ state: "detached", timeout: 15_000 });
+  }, 90_000);
 
   it("logged zero uncaught page errors, browser console violations, or daemon/plugin runtime failures", async () => {
     browserLogs.assertClean();

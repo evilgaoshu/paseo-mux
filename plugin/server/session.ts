@@ -778,6 +778,11 @@ export class MuxHarnessSession {
     this.deps.onOverlayChange?.();
   }
 
+  /** Best-effort wait for any in-flight `agent.metadata.mux` mirror write to settle (never throws or hangs). */
+  flushAgentMetadata(): Promise<void> {
+    return this.metadata.flush({ signal: this.signal });
+  }
+
   /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */
   private syncAgentMetadata(): void {
     if (this.isAborted || !this.metadataArmed || !this.paseoAgentId) return;

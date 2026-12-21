@@ -121,4 +121,90 @@ describe("MetadataMirror", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(other.calls).toHaveLength(1);
   });
+
+  it("flush() waits for in-flight and chained updates, never hangs on retries/missing paseo/abort/timeout (#532)", async () => {
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    let callCount = 0;
+    const calls: AgentMetadataPatch[] = [];
+    const paseo: PaseoSessionApi = {
+      agents: {
+        ref: () => ({
+          respondToPermission: async () => {},
+          setMetadata: async (patch: AgentMetadataPatch) => {
+            calls.push(patch);
+            const idx = ++callCount;
+            if (idx === 1) {
+              await new Promise<void>((resolve) => { releaseFirst = resolve; });
+            } else if (idx === 2) {
+              await new Promise<void>((resolve) => { releaseSecond = resolve; });
+            }
+          },
+        }),
+      },
+    };
+    const mirror = new MetadataMirror({ agentId: () => "a1", getPaseo: () => paseo });
+
+    // Idle flush resolves immediately.
+    await mirror.flush();
+
+    // Flush waits for both in-flight ACTIVE and queued READONLY.
+    mirror.update(ACTIVE);
+    mirror.update(READONLY);
+    let flushed = false;
+    const flushPromise = mirror.flush({ timeoutMs: 10_000 }).then(() => { flushed = true; });
+    await Promise.resolve();
+    expect(flushed).toBe(false);
+
+    releaseFirst();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(2);
+    expect(flushed).toBe(false);
+
+    releaseSecond();
+    await flushPromise;
+    expect(flushed).toBe(true);
+    expect(outcomes(calls)).toEqual(["active", "readonly"]);
+
+    // Missing paseo handle (waiting on timer, nothing in flight) resolves immediately.
+    const noHostMirror = new MetadataMirror({ agentId: () => "a2", getPaseo: () => null, retryBaseMs: 10_000 });
+    noHostMirror.update(ACTIVE);
+    await noHostMirror.flush();
+
+    // Failed write (scheduled on retry timer) resolves promptly without waiting for backoff.
+    const failHost = fakeHost({ reject: () => new Error("transient") });
+    const failMirror = new MetadataMirror({
+      agentId: () => "a3",
+      getPaseo: () => failHost.paseo,
+      retryBaseMs: 10_000,
+      warn: () => {},
+    });
+    failMirror.update(ACTIVE);
+    await failMirror.flush();
+    expect(failHost.calls).toHaveLength(1);
+
+    // Abort signal and timeout both bound a stalled write cleanly.
+    const stalledPaseo: PaseoSessionApi = {
+      agents: {
+        ref: () => ({
+          respondToPermission: async () => {},
+          setMetadata: () => new Promise<void>(() => {}),
+        }),
+      },
+    };
+    const stalledMirror = new MetadataMirror({ agentId: () => "a4", getPaseo: () => stalledPaseo });
+    stalledMirror.update(ACTIVE);
+    const ac = new AbortController();
+    const abortedFlush = stalledMirror.flush({ signal: ac.signal, timeoutMs: 60_000 });
+    ac.abort();
+    await abortedFlush;
+
+    let timedOut = false;
+    const timeoutFlush = stalledMirror.flush({ timeoutMs: 50 }).then(() => { timedOut = true; });
+    await vi.advanceTimersByTimeAsync(49);
+    expect(timedOut).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await timeoutFlush;
+    expect(timedOut).toBe(true);
+  });
 });
