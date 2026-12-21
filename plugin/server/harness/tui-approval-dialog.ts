@@ -12,6 +12,7 @@ import {
   type UpperDialogContext,
 } from "../backend/approval-anchor.js";
 import {
+  addsToAffirmative,
   BOX_BOTTOM_BORDER_RE,
   BOX_TOP_BORDER_RE,
   grantsBeyondOnce,
@@ -524,7 +525,7 @@ export function formatCardDetail(dialog: ParsedDialog): ProviderToolCallDetail |
 export function isOneTimeAllowOption(option: string | null): boolean {
   if (!option) return false;
   const text = option.trim();
-  return ONE_TIME_ALLOW_RE.test(text) && !grantsBeyondOnce(text);
+  return ONE_TIME_ALLOW_RE.test(text) && !grantsBeyondOnce(text) && !addsToAffirmative(text);
 }
 
 export function isConfirmableOnceOption(opt: ApprovalOptionDescriptor | null | undefined): boolean {
