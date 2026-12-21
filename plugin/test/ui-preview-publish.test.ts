@@ -573,6 +573,10 @@ describe("sticky comment marker upsert and markdown/HTML escaping", () => {
   });
 });
 
+// These cases run dozens of real `git` subprocesses; on macOS runners they take 3.5–5+ s, past vitest's
+// default 5 s timeout (#540).
+const REAL_GIT_TEST_TIMEOUT_MS = 20_000;
+
 describe("orphan branch publishing and stale SHA pruning (real local bare git repo)", () => {
   it("creates orphan ui-previews branch, prunes older SHAs for the same PR, preserves other PRs, and retries on push race", async () => {
     const bareRepo = makeTempDir("ui-preview-bare-");
@@ -653,7 +657,7 @@ describe("orphan branch publishing and stale SHA pruning (real local bare git re
     ]);
     expect(branchCommitCount(bareRepo)).toBe(1);
     expect(branchTip(bareRepo)).toBe(second.commitSha);
-  });
+  }, REAL_GIT_TEST_TIMEOUT_MS);
 
   it("collapses existing history to one parentless commit and drops folders of PRs that are no longer open", async () => {
     const bareRepo = makeTempDir("ui-preview-bare-");
@@ -714,7 +718,7 @@ describe("orphan branch publishing and stale SHA pruning (real local bare git re
       "pr-8/888888888888/06-overview-390.png",
       "pr-9/999999999999/03-overview-1280.png",
     ]);
-  });
+  }, REAL_GIT_TEST_TIMEOUT_MS);
 });
 
 describe("open PR listing for closed-PR pruning", () => {
