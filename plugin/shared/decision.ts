@@ -25,7 +25,10 @@ export interface ApprovalOptionDescriptor {
   keySequence: readonly string[] | null;
   /** True when the harness selection cursor uniquely highlights this option. */
   highlighted: boolean;
-  /** True when the option is read-only on mobile (always true for unrecognized options and Stage 1 session/persistent scopes). */
+  /**
+   * True when the primary Allow action must not confirm this option: unrecognized options and session/persistent
+   * scopes (except workspace trust). A narrow session/persistent option may still get its own secondary button.
+   */
   readOnly: boolean;
   /**
    * The affirmative answer of a workspace-trust dialog ("Do you trust the files in this folder?").
