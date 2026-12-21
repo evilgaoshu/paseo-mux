@@ -617,6 +617,38 @@ describe("Pi MuxHarnessSession early Stop via adapter.interrupt (#395)", () => {
     expect(promptResults(events)).toEqual(["p2:turn", "p3:turn"]);
   });
 
+  it("ends the turn as canceled from Pi's aborted assistant row well inside Paseo's 2 s Stop window, then admits the next prompt (#521)", async () => {
+    const { session, file, events, submitted } = await setupPiSession({
+      initialLines: [
+        HEADER,
+        userEntry("u1", null, "Turn 1", 1),
+        assistantEntry("a1", "u1", { text: "OK", stopReason: "stop" }, 2),
+      ],
+      interruptResult: () => ({ type: "stopped" }),
+    });
+
+    await session.prompt(promptOf("p2", "Slow turn"));
+    await appendFile(file, `${userEntry("u2", "a1", "Slow turn", 3)}\n`);
+    await session.live.reconcile();
+    expect(session.state.snapshot?.turnState).toBe("working");
+
+    // Pi records an aborted run as an empty assistant message with stopReason "aborted" (pi-agent-core handleRunFailure).
+    const stoppedAt = Date.now();
+    await session.interrupt("stop-slow");
+    await appendFile(file, `${assistantEntry("a2", "u2", { text: "", stopReason: "aborted" }, 4)}\n`);
+    await session.live.reconcile();
+    await new Promise((r) => setTimeout(r, 80));
+    await session.live.reconcile();
+
+    expect(Date.now() - stoppedAt).toBeLessThan(1_000);
+    expect(turnStates(events)).toEqual(["started", "canceled"]);
+    expect(session.state.tracker.activeTurn).toBeNull();
+
+    await session.prompt(promptOf("p3", "After the stop"));
+    expect(promptResults(events)).toEqual(["p2:turn", "p3:turn"]);
+    expect(submitted).toEqual(["Slow turn", "After the stop"]);
+  });
+
   it("keeps session active on live-leaf rewind of an unanswered prompt, and still freezes on a real /tree branch", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     let leaf: string | null | undefined = "a1";

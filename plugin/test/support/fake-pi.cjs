@@ -132,6 +132,11 @@ const encodedCwd = resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
 const sessionDir = join(agentDir, "sessions", `--${encodedCwd}--`);
 const eventLogPath = process.env.FAKE_PI_EVENT_LOG || join(home, ".fake-pi-events.jsonl");
 const quickTurnMs = Number(process.env.FAKE_PI_TURN_MS ?? "200");
+/** A prompt starting with `SLOW:<ms> ` runs for that long instead, so a test can press Stop mid-turn. */
+function turnMsFor(promptText) {
+  const m = /^SLOW:(\d+) /.exec(promptText);
+  return m ? Number(m[1]) : quickTurnMs;
+}
 const steerDrainDelayMs = Number(process.env.FAKE_PI_STEER_DRAIN_MS ?? "250");
 const withCompanion = process.env.FAKE_PI_WITH_COMPANION === "1";
 const companionSha256 = process.env.FAKE_PI_COMPANION_SHA256?.trim() || null;
@@ -153,6 +158,8 @@ let working = false;
 let draft = "";
 let inBracketedPaste = false;
 let rawCarry = "";
+let carryTimer = null;
+let flushingCarry = false;
 let currentModel = cli.model || AVAILABLE_MODELS[0].id;
 let currentThinkingLevel = cli.thinking || "off";
 const queuedSteers = [];
@@ -343,7 +350,7 @@ function appendUserMessage(text) {
   });
 }
 
-function appendAssistantMessage(replyText) {
+function appendAssistantMessage(replyText, stopReason = "stop") {
   const slashIdx = currentModel.indexOf("/");
   const provider = slashIdx > 0 ? currentModel.slice(0, slashIdx) : "fake";
   const model = slashIdx > 0 ? currentModel.slice(slashIdx + 1) : currentModel;
@@ -354,7 +361,7 @@ function appendAssistantMessage(replyText) {
       provider,
       model,
       content: [{ type: "text", text: replyText }],
-      stopReason: "stop",
+      stopReason,
       usage: {
         input: 10,
         output: 10,
@@ -365,6 +372,15 @@ function appendAssistantMessage(replyText) {
       timestamp: Date.now(),
     },
   });
+}
+
+/**
+ * Like real Pi (pi-agent-core `Agent.handleRunFailure`): a run that is aborted still records an assistant message with
+ * `stopReason: "aborted"`, so the transcript always shows how the turn ended. Only a turn in progress writes one.
+ */
+function recordAbortedTurn() {
+  if (!working) return;
+  appendAssistantMessage("", "aborted");
 }
 
 function emitOscStatus(state) {
@@ -419,7 +435,7 @@ function startTurn(promptText, source) {
   activeTimer = setTimeout(() => {
     activeTimer = null;
     finishTurn(promptText, source);
-  }, quickTurnMs);
+  }, turnMsFor(promptText));
 }
 
 function companionState(withModels) {
@@ -564,6 +580,7 @@ function handleCompanionRequest(request, socket) {
       activeTimer = null;
     }
     queuedSteers.length = 0;
+    recordAbortedTurn();
     working = false;
     render();
     logEvent({ event: "companion_abort" });
@@ -753,8 +770,20 @@ function processInputChunk(chunk) {
       continue;
     }
 
-    if (buf[0] === "\x1b" && buf.length < BRACKET_START.length && BRACKET_START.startsWith(buf)) {
+    if (!flushingCarry && buf[0] === "\x1b" && buf.length < BRACKET_START.length && BRACKET_START.startsWith(buf)) {
       rawCarry = buf;
+      // A key press that stays a lone Esc (a Stop) is not the start of a bracketed paste: act on it once nothing follows.
+      if (carryTimer) clearTimeout(carryTimer);
+      carryTimer = setTimeout(() => {
+        carryTimer = null;
+        if (!rawCarry) return;
+        flushingCarry = true;
+        try {
+          processInputChunk("");
+        } finally {
+          flushingCarry = false;
+        }
+      }, 40);
       break;
     }
 
@@ -789,6 +818,7 @@ function processInputChunk(chunk) {
           activeTimer = null;
         }
         queuedSteers.length = 0;
+        recordAbortedTurn();
         working = false;
         render();
         logEvent({ event: "stdin_abort" });
