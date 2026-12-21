@@ -49,6 +49,7 @@ import {
   assertDaemonLogClean,
   assertPluginLogsClean,
   auditDaemonLogFiles,
+  createScopedAgentWriteRefusalAllowlistEntry,
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
@@ -57,18 +58,6 @@ import {
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
-
-const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
-  allowlist: [
-    {
-      id: "intentional_frozen_chat_write",
-      pattern:
-        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only)).*$/,
-      reason:
-        "Tests 6 and 6b intentionally send a message to a frozen bound Pi chat and assert refusal.",
-    },
-  ],
-};
 
 const execFileAsync = promisify(execFile);
 
@@ -353,6 +342,22 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
     let compTerminalId = "";
     let compAgentId = "";
     let compPid = 0;
+    const intentionalWriteWindows: Array<{
+      agentId: string;
+      startMs: number;
+      endMs: number;
+      allowSuspended?: boolean;
+    }> = [];
+    const daemonLogGateOptions: DaemonLogGateOptions = {
+      allowlist: [
+        createScopedAgentWriteRefusalAllowlistEntry({
+          id: "intentional_frozen_chat_write",
+          getWindows: () => intentionalWriteWindows,
+          reason:
+            "Tests 6 and 6b intentionally send a message to a replaced/frozen bound Pi chat and assert not_written refusal (Test 6 may land in the brief disconnected-before-freeze window).",
+        }),
+      ],
+    };
 
     beforeAll(async () => {
       // Short path under `/tmp` keeps macOS Unix socket paths (paseo, tmux, herdr-core, companion) under 104 bytes.
@@ -626,7 +631,7 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
             paseoHome: ctx.paseoHome,
             daemonOutPath: ctx.daemonLog,
           },
-          DAEMON_LOG_GATE_OPTIONS,
+          daemonLogGateOptions,
         );
         if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
       }
@@ -1089,11 +1094,20 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
       });
 
       const forbiddenText = "must-never-reach-pi-replacement";
+      const writeWindow = {
+        agentId: compAgentId,
+        startMs: Date.now(),
+        endMs: Date.now(),
+        allowSuspended: true,
+      };
+      intentionalWriteWindows.push(writeWindow);
       let sendError: unknown = null;
       try {
         await ctx.client.sendMessage(compAgentId, forbiddenText, { messageId: "pi-frozen-write" });
       } catch (error) {
         sendError = error;
+      } finally {
+        writeWindow.endMs = Date.now();
       }
 
       await waitFor("freeze readonly state or write rejection", async () => {
@@ -1104,11 +1118,12 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
           /replaced|changed|unavailable|read-only/i.test(`${n.title ?? ""} ${n.description ?? ""}`),
         );
         const lastError = (snap as { agent?: { lastError?: string } } | null)?.agent?.lastError ?? "";
-        const hasReadonlyError = /read-only|replaced|changed|unavailable/i.test(lastError);
+        const hasReadonlyError = /read-only|replaced|changed|unavailable|suspended/i.test(lastError);
         return outcome === "readonly" || hasFreezeNotice || hasReadonlyError || sendError !== null
           ? true
           : undefined;
       });
+      writeWindow.endMs = Date.now();
 
       await waitFor("mux metadata outcome=readonly", async () => {
         const snap = await ctx.client.fetchAgent(compAgentId);
@@ -1204,20 +1219,30 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
       });
       expect(finalRow.duplicateChatIds).toEqual([]);
 
+      const oldWriteWindow = {
+        agentId: noCompAgentId,
+        startMs: Date.now(),
+        endMs: Date.now(),
+        allowSuspended: false,
+      };
+      intentionalWriteWindows.push(oldWriteWindow);
       let oldErr: unknown = null;
       try {
         await ctx.client.sendMessage(noCompAgentId, "must-remain-readonly", { messageId: "pi-old-still-frozen" });
       } catch (error) {
         oldErr = error;
+      } finally {
+        oldWriteWindow.endMs = Date.now();
       }
       expect(oldErr).not.toBeNull();
       const oldSnap = await ctx.client.fetchAgent(noCompAgentId);
+      oldWriteWindow.endMs = Date.now();
       expect(extractMuxMetadata(oldSnap)?.outcome).toBe("readonly");
     }, 90_000);
 
     it("7. logged ZERO uncaught errors, slow-request stalls, or agent.provider_history.diverged events", async () => {
       assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));
-      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, DAEMON_LOG_GATE_OPTIONS);
+      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, daemonLogGateOptions);
     }, 30_000);
   });
 }

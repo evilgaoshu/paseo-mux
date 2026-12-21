@@ -47,8 +47,10 @@ import {
   assertDaemonLogClean,
   assertPluginLogsClean,
   auditDaemonLogFiles,
+  createScopedAgentWriteRefusalAllowlistEntry,
   type DaemonLogGateOptions,
   formatLogViolations,
+  type LogAllowlistEntry,
 } from "./support/e2e-log-gate.js";
 import {
   writeIsolatedDaemonConfig,
@@ -56,29 +58,12 @@ import {
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
 
-const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
-  allowlist: [
-    {
-      id: "intentional_frozen_chat_write",
-      pattern:
-        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only; import the current native session separately to continue)).*$/,
-      reason:
-        "Tests 7 and 7c intentionally send a message to a frozen bound chat after foreground process replacement and assert refusal.",
-    },
-    {
-      id: "intentional_write_during_backend_restart",
-      pattern:
-        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*Input is suspended until the terminal backend and the bound native session are reconciled).*$/,
-      reason: "Test 7c intentionally sends a message right after the terminal backend restarted, before the chat has reconnected.",
-    },
-    {
-      id: "intentional_runtime_permission_mode_refusal",
-      pattern:
-        /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
-      reason:
-        "Test 7b intentionally calls setAgentMode on a running mux-claude session to verify runtime mode-change refusal.",
-    },
-  ],
+const RUNTIME_PERMISSION_MODE_REFUSAL_ALLOWLIST: LogAllowlistEntry = {
+  id: "intentional_runtime_permission_mode_refusal",
+  pattern:
+    /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
+  reason:
+    "Test 7b intentionally calls setAgentMode on a running mux-claude session to verify runtime mode-change refusal.",
 };
 
 const execFileAsync = promisify(execFile);
@@ -435,6 +420,23 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
     let activePid = 0;
     let clearedAgentId = "";
     let newAgentId = "";
+    const intentionalWriteWindows: Array<{
+      agentId: string;
+      startMs: number;
+      endMs: number;
+      allowSuspended?: boolean;
+    }> = [];
+    const daemonLogGateOptions: DaemonLogGateOptions = {
+      allowlist: [
+        createScopedAgentWriteRefusalAllowlistEntry({
+          id: "intentional_frozen_chat_write",
+          getWindows: () => intentionalWriteWindows,
+          reason:
+            "Tests 7 and 7c intentionally send a message to a replaced/frozen bound chat (after foreground process replacement or a backend restart) and assert not_written refusal (may land in the brief disconnected-before-freeze window).",
+        }),
+        RUNTIME_PERMISSION_MODE_REFUSAL_ALLOWLIST,
+      ],
+    };
 
     beforeAll(async () => {
       // Short path under `/tmp` keeps macOS Unix socket paths (paseo, tmux, herdr-core holder) under 104 bytes.
@@ -719,7 +721,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
             paseoHome: ctx.paseoHome,
             daemonOutPath: ctx.daemonLog,
           },
-          DAEMON_LOG_GATE_OPTIONS,
+          daemonLogGateOptions,
         );
         if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
       }
@@ -1208,11 +1210,20 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
 
       // Attempting to send on the old bound chat MUST fail/refuse and NEVER write to the replacement process.
       const forbiddenText = "must-never-reach-replacement";
+      const writeWindow = {
+        agentId: newAgentId,
+        startMs: Date.now(),
+        endMs: Date.now(),
+        allowSuspended: true,
+      };
+      intentionalWriteWindows.push(writeWindow);
       let sendError: unknown = null;
       try {
         await ctx.client.sendMessage(newAgentId, forbiddenText, { messageId: "lc-frozen-write" });
       } catch (error) {
         sendError = error;
+      } finally {
+        writeWindow.endMs = Date.now();
       }
 
       // Verify sendMessage was refused and/or the mirrored mux metadata transitioned to `readonly` (frozen).
@@ -1224,11 +1235,12 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
           /replaced|changed|unavailable|read-only/i.test(`${n.title ?? ""} ${n.description ?? ""}`),
         );
         const lastError = (snap as { agent?: { lastError?: string } } | null)?.agent?.lastError ?? "";
-        const hasReadonlyError = /read-only|replaced|changed|unavailable/i.test(lastError);
+        const hasReadonlyError = /read-only|replaced|changed|unavailable|suspended/i.test(lastError);
         return outcome === "readonly" || hasFreezeNotice || hasReadonlyError || sendError !== null
           ? true
           : undefined;
       });
+      writeWindow.endMs = Date.now();
       // Confirm the bound chat actually entered frozen read-only state (not just a transient send failure).
       await waitFor("mux metadata outcome=readonly", async () => {
         const snap = await ctx.client.fetchAgent(newAgentId);
@@ -1340,10 +1352,13 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       if (driver.agentsSurviveRestart) {
         // Until the chat has reconnected, input is refused with nothing written. Each retry needs a new message id: the
         // Paseo daemon answers a reused one from its own receipts.
+        const retryWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
+        intentionalWriteWindows.push(retryWindow);
         for (let attempt = 1; ; attempt++) {
           const error = await ctx.client
             .sendMessage(oldChat, "after-restart", { messageId: `lc-after-restart-${attempt}` })
             .then(() => null, (err: unknown) => err);
+          retryWindow.endMs = Date.now();
           if (error === null) break;
           if (attempt >= 20 || !String(error).includes("Input is suspended until the terminal backend")) throw error;
           await new Promise((r) => setTimeout(r, 1_000));
@@ -1358,13 +1373,17 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       const newPid = await launchIdleAgent(ctx, driver, paneId);
 
       // Send at once: the old chat may not have noticed the replacement yet.
+      const frozenWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
+      intentionalWriteWindows.push(frozenWindow);
       const refused = await ctx.client
         .sendMessage(oldChat, "must-never-reach-new-occupant", { messageId: "lc-restart-frozen" })
         .then(() => false, () => true);
+      frozenWindow.endMs = Date.now();
       expect(refused).toBe(true);
       await waitFor("old chat is read-only", async () =>
         extractMuxMetadataOutcome(await ctx.client.fetchAgent(oldChat)) === "readonly" ? true : undefined,
       );
+      frozenWindow.endMs = Date.now();
 
       // A new chat on the same pane id works, and only its message reached the new process.
       const newChat = await bindChat(ctx, paneId);
@@ -1375,7 +1394,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
 
     it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {
       assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));
-      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, DAEMON_LOG_GATE_OPTIONS);
+      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, daemonLogGateOptions);
     }, 30_000);
   });
 }

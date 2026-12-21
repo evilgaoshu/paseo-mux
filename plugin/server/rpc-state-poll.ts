@@ -89,6 +89,7 @@ export function createStatePoller({
     : DEFAULT_HOOK_STATUS_COMPARISON_LOG_INTERVAL_MS;
 
   let localStopped = false;
+  const stopController = new AbortController();
   const stopped = (): boolean => localStopped || isStopped();
 
   let pollMode: PollMode = "none";
@@ -211,10 +212,12 @@ export function createStatePoller({
       const { listAgents, listPanes } = await backend.resolve(backendMode);
       if (stopped() || (mode === "background" && pollMode !== "background")) return;
       const listedAt = now();
+      const signal = stopController.signal;
       // `pane.list` tells a pane `agent.list` left out (failed detection) from a closed one; without it nothing is pruned.
       const [{ agents, succeededBackends }, paneListing] = await Promise.all([
-        listAgents(),
-        listPanes().catch((err) => {
+        listAgents({ signal }),
+        listPanes({ signal }).catch((err) => {
+          if (stopped() || signal.aborted) return null;
           const errorCode = extractErrorCode(err);
           log.warn(
             "state_poll_failed",
@@ -322,6 +325,7 @@ export function createStatePoller({
       maybeLogHookStatusComparison(at);
       maybeLogHookStatusResolution(at);
     } catch (err) {
+      if (stopped() || stopController.signal.aborted) return;
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.
       const errorCode = extractErrorCode(err);
       log.warn("state_poll_failed", { phase: "sample", mode, errorCode }, { key: `poll_failed:sample:${errorCode}` });
@@ -379,6 +383,7 @@ export function createStatePoller({
       const settings = await deps.readSettings();
       notificationsEnabled = settings.notificationsEnabled ?? true;
     } catch (err) {
+      if (stopped()) return;
       const errorCode = extractErrorCode(err);
       log.warn(
         "state_poll_failed",
@@ -465,6 +470,7 @@ export function createStatePoller({
       backgroundSyncSeq += 1;
       activeLeases = 0;
       stopPollTimer();
+      stopController.abort();
     },
   };
 }

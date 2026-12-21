@@ -36,12 +36,45 @@ export const DEFAULT_HEAVY_WS_REQUEST_THRESHOLDS_MS: Readonly<Record<string, num
 
 export const DEFAULT_CONTEXT_RADIUS = 2;
 
+export interface LogAllowlistContext {
+  readonly source: LogSource;
+  readonly origin?: string;
+  readonly rule: string;
+  readonly lineNumber: number;
+  readonly raw: string;
+  readonly detail: string;
+  /** Parsed structured JSON log object when available, otherwise `null`. */
+  readonly parsed: Readonly<Record<string, unknown>> | null;
+  /** Parsed epoch timestamp in ms (from JSON `time` number or ISO string), or `null` when unavailable. */
+  readonly timestampMs: number | null;
+}
+
 export interface LogAllowlistEntry {
   id: string;
   pattern: RegExp;
+  /**
+   * Optional structural predicate evaluated after `pattern` matches (e.g. exact `agentId` + timestamp window).
+   * Returning `false` rejects the allowlist match so scoped entries never mask unrelated tests or sessions.
+   */
+  match?: (context: LogAllowlistContext) => boolean;
   /** Why this noise is benign, or link the tracking issue if tolerating a known bug. */
   reason: string;
   issue?: string;
+}
+
+export interface ScopedAgentWriteRefusalWindow {
+  /** Exact Paseo `agentId` whose intentional write refusal is being audited. */
+  readonly agentId: string;
+  /** Epoch ms recorded right before calling `sendMessage`. */
+  readonly startMs: number;
+  /** Epoch ms recorded after the intentional write refusal/freeze settled. */
+  readonly endMs: number;
+  /**
+   * Whether `"Input is suspended until the terminal backend and the bound native session are reconciled"`
+   * is expected in this window (true for pre-freeze replacement writes that can land during a transient
+   * disconnect-before-freeze window; false for already-frozen chats).
+   */
+  readonly allowSuspended?: boolean;
 }
 
 /**
@@ -226,14 +259,108 @@ function testRegex(pattern: RegExp, text: string): boolean {
   return pattern.test(text);
 }
 
-function isAllowlisted(allowlist: readonly LogAllowlistEntry[] | undefined, ...candidates: string[]): boolean {
+function isAllowlisted(
+  allowlist: readonly LogAllowlistEntry[] | undefined,
+  context: LogAllowlistContext,
+  ...candidates: string[]
+): boolean {
   if (!allowlist || allowlist.length === 0) return false;
   for (const entry of allowlist) {
+    let matchedPattern = false;
     for (const candidate of candidates) {
-      if (candidate && testRegex(entry.pattern, candidate)) return true;
+      if (candidate && testRegex(entry.pattern, candidate)) {
+        matchedPattern = true;
+        break;
+      }
     }
+    if (!matchedPattern) continue;
+    if (entry.match && !entry.match(context)) continue;
+    return true;
   }
   return false;
+}
+
+export function parseLogTimestampMs(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+const INTENTIONAL_SEND_FAILURE_PATTERN =
+  /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only|Input is suspended until the terminal backend and the bound native session are reconciled)).*$/;
+
+const SUSPENDED_INPUT_MESSAGE =
+  "Input is suspended until the terminal backend and the bound native session are reconciled";
+
+const FROZEN_OR_UNAVAILABLE_MESSAGES = [
+  "The bound native agent is unavailable; input was not sent",
+  "This conversation is read-only",
+] as const;
+
+/**
+ * Builds a tightly scoped allowlist entry for intentional negative write-refusal tests
+ * (e.g. sending a prompt to a replaced or frozen bound agent). Fails closed unless the
+ * log line is a structured `daemon.error_level` send-failure entry whose `agentId` and
+ * `time` fall strictly inside a recorded test window (and whose `Agent stream failed`
+ * error code is `not_written`). `Input is suspended...` is only permitted inside windows
+ * that explicitly opt in via `allowSuspended: true`.
+ */
+export function createScopedAgentWriteRefusalAllowlistEntry(options: {
+  id: string;
+  reason: string;
+  issue?: string;
+  getWindows: () => readonly ScopedAgentWriteRefusalWindow[];
+}): LogAllowlistEntry {
+  return {
+    id: options.id,
+    pattern: INTENTIONAL_SEND_FAILURE_PATTERN,
+    reason: options.reason,
+    ...(options.issue ? { issue: options.issue } : {}),
+    match(context: LogAllowlistContext): boolean {
+      if (context.rule !== "daemon.error_level") return false;
+      const parsed = context.parsed;
+      if (!parsed || context.timestampMs === null) return false;
+      const agentId = typeof parsed.agentId === "string" ? parsed.agentId : "";
+      if (!agentId) return false;
+      const msg = typeof parsed.msg === "string" ? parsed.msg : "";
+      const isAgentStreamFailed = msg === "Agent stream failed";
+      const isSendMessageFailed = msg.startsWith("Failed to send agent message");
+      if (!isAgentStreamFailed && !isSendMessageFailed) return false;
+
+      const err = parsed.err;
+      const errMessage =
+        typeof err === "string"
+          ? err
+          : err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string"
+            ? (err as { message: string }).message
+            : "";
+      if (!errMessage) return false;
+
+      if (isAgentStreamFailed) {
+        const errCode =
+          err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string"
+            ? (err as { code: string }).code
+            : "";
+        if (errCode !== "not_written") return false;
+      }
+
+      const isSuspended = errMessage.includes(SUSPENDED_INPUT_MESSAGE);
+      const isFrozenOrUnavailable = FROZEN_OR_UNAVAILABLE_MESSAGES.some((phrase) => errMessage.includes(phrase));
+      if (!isSuspended && !isFrozenOrUnavailable) return false;
+
+      const ts = context.timestampMs;
+      return options.getWindows().some(
+        (win) =>
+          win.agentId === agentId &&
+          ts >= win.startMs &&
+          ts <= win.endMs &&
+          (!isSuspended || win.allowSuspended === true),
+      );
+    },
+  };
 }
 
 function parseLogLevel(value: unknown): number | undefined {
@@ -404,9 +531,24 @@ export function auditDaemonLogText(
   const lines = splitLogLines(text);
   const violations: LogViolation[] = [];
 
-  const pushViolation = (lineIndex: number, rule: string, detail: string) => {
+  const pushViolation = (
+    lineIndex: number,
+    rule: string,
+    detail: string,
+    parsed: Record<string, unknown> | null = null,
+  ) => {
     const raw = lines[lineIndex] ?? "";
-    if (isAllowlisted(allowlist, raw, detail)) return;
+    const context: LogAllowlistContext = {
+      source,
+      origin,
+      rule,
+      lineNumber: lineIndex + 1,
+      raw,
+      detail,
+      parsed,
+      timestampMs: parsed ? parseLogTimestampMs(parsed.time) : null,
+    };
+    if (isAllowlisted(allowlist, context, raw, detail)) return;
     violations.push({
       source,
       origin,
@@ -434,6 +576,7 @@ export function auditDaemonLogText(
           i,
           "daemon.unhandled_crash",
           `${msg || `level=${String(obj.level)}`}${errDetail ? ` (${errDetail})` : ""}`,
+          obj,
         );
         continue;
       }
@@ -442,7 +585,12 @@ export function auditDaemonLogText(
       if (msg === "agent.provider_history.diverged") {
         const agentId = typeof obj.agentId === "string" ? obj.agentId : "unknown";
         const reason = typeof obj.reason === "string" ? obj.reason : "unknown";
-        pushViolation(i, "daemon.provider_history_diverged", `agent.provider_history.diverged agentId=${agentId} reason=${reason}`);
+        pushViolation(
+          i,
+          "daemon.provider_history_diverged",
+          `agent.provider_history.diverged agentId=${agentId} reason=${reason}`,
+          obj,
+        );
         continue;
       }
 
@@ -450,7 +598,7 @@ export function auditDaemonLogText(
       if (CANCEL_AGENT_RUN_TIMEOUT_RE.test(msg)) {
         const agentId = typeof obj.agentId === "string" ? obj.agentId : "unknown";
         const kind = typeof obj.kind === "string" ? ` kind=${obj.kind}` : "";
-        pushViolation(i, "daemon.cancel_agent_run_timeout", `${msg} (agentId=${agentId}${kind})`);
+        pushViolation(i, "daemon.cancel_agent_run_timeout", `${msg} (agentId=${agentId}${kind})`, obj);
         continue;
       }
 
@@ -473,6 +621,7 @@ export function auditDaemonLogText(
             i,
             "daemon.ws_slow_request",
             `ws_slow_request durationMs=${durationMs} (> ${effectiveThresholdMs}ms) requestType=${reqType}${rpcBits ? ` ${rpcBits}` : ""}`,
+            obj,
           );
         }
         continue;
@@ -486,7 +635,7 @@ export function auditDaemonLogText(
         const stream = typeof obj.stream === "string" ? obj.stream : "stdout";
         const message = typeof obj.message === "string" ? obj.message : "";
         if (stream === "stderr" || isPluginMessageErrorLevel(message)) {
-          pushViolation(i, "daemon.plugin_error_log", `plugin=${linePluginId} stream=${stream}: ${message}`);
+          pushViolation(i, "daemon.plugin_error_log", `plugin=${linePluginId} stream=${stream}: ${message}`, obj);
         }
         continue;
       }
@@ -501,6 +650,7 @@ export function auditDaemonLogText(
           i,
           "daemon.error_level",
           `level=${level} ${msg || "(no msg)"}${errDetail ? ` (${errDetail})` : ""}`,
+          obj,
         );
       }
       continue;
@@ -651,7 +801,19 @@ export function auditPluginLogs(
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const formatted = formattedLines[i]!;
-    if (isAllowlisted(allowlist, entry.message, formatted)) continue;
+    const rule = entry.stream === "stderr" ? "plugin.stderr" : "plugin.error_log";
+    const parsed = tryParseJsonObject(entry.message);
+    const context: LogAllowlistContext = {
+      source: "plugin.logs",
+      origin: DEFAULT_PLUGIN_ID,
+      rule,
+      lineNumber: entry.sequence ?? i + 1,
+      raw: entry.message,
+      detail: formatted,
+      parsed,
+      timestampMs: parseLogTimestampMs(entry.timestamp ?? parsed?.time),
+    };
+    if (isAllowlisted(allowlist, context, entry.message, formatted)) continue;
 
     if (entry.stream === "stderr") {
       violations.push({
@@ -745,7 +907,17 @@ export function createBrowserLogCollector(options: BrowserLogCollectorOptions = 
         const formatted = formattedLines[i]!;
 
         if (entry.kind === "pageerror") {
-          if (isAllowlisted(allowErrorList, entry.text, formatted)) continue;
+          const context: LogAllowlistContext = {
+            source: "browser.pageerror",
+            origin: entry.pageLabel,
+            rule: "browser.pageerror",
+            lineNumber: entry.index,
+            raw: entry.text,
+            detail: formatted,
+            parsed: null,
+            timestampMs: null,
+          };
+          if (isAllowlisted(allowErrorList, context, entry.text, formatted)) continue;
           violations.push({
             source: "browser.pageerror",
             origin: entry.pageLabel,
@@ -760,7 +932,17 @@ export function createBrowserLogCollector(options: BrowserLogCollectorOptions = 
 
         // Playwright reports console.error as `"error"` and console.warn as `"warning"`.
         if (entry.consoleType === "error") {
-          if (isAllowlisted(allowErrorList, entry.text, formatted)) continue;
+          const context: LogAllowlistContext = {
+            source: "browser.console.error",
+            origin: entry.pageLabel,
+            rule: "browser.console_error",
+            lineNumber: entry.index,
+            raw: entry.text,
+            detail: formatted,
+            parsed: null,
+            timestampMs: null,
+          };
+          if (isAllowlisted(allowErrorList, context, entry.text, formatted)) continue;
           violations.push({
             source: "browser.console.error",
             origin: entry.pageLabel,
@@ -774,16 +956,27 @@ export function createBrowserLogCollector(options: BrowserLogCollectorOptions = 
         }
 
         if (entry.consoleType === "warning") {
-          if (isAllowlisted(allowWarningList, entry.text, formatted)) continue;
           const matchedRule = warnDenyRules.find((rule) => testRegex(rule.pattern, entry.text));
           if (matchedRule) {
+            const rule = `browser.console_warning.${matchedRule.id}`;
+            const context: LogAllowlistContext = {
+              source: "browser.console.warning",
+              origin: entry.pageLabel,
+              rule,
+              lineNumber: entry.index,
+              raw: entry.text,
+              detail: formatted,
+              parsed: null,
+              timestampMs: null,
+            };
+            if (isAllowlisted(allowWarningList, context, entry.text, formatted)) continue;
             violations.push({
               source: "browser.console.warning",
               origin: entry.pageLabel,
-              rule: `browser.console_warning.${matchedRule.id}`,
+              rule,
               lineNumber: entry.index,
               detail: entry.text,
-              fingerprint: `browser.console_warning.${matchedRule.id}|${entry.pageLabel}|${entry.text.trim()}`,
+              fingerprint: `${rule}|${entry.pageLabel}|${entry.text.trim()}`,
               context: sliceLineContext(formattedLines, i, radius),
             });
           }
