@@ -28,6 +28,37 @@ export const METADATA_RETRY_BASE_MS = 1_000;
 export const METADATA_RETRY_MAX_MS = 30_000;
 /** Consecutive rejections of one payload before the mirror stops retrying it (a new payload starts over). */
 export const METADATA_MAX_FAILURES = 6;
+/** Default upper bound (ms) for `MetadataMirror.flush()` waiting on an in-flight metadata write. */
+export const DEFAULT_METADATA_FLUSH_TIMEOUT_MS = 2_000;
+
+function waitForSettlement(
+  promise: Promise<void>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number | null,
+): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  if (timeoutMs !== null && timeoutMs <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    signal?.addEventListener("abort", finish, { once: true });
+    if (timeoutMs !== null) {
+      timer = setTimeout(finish, timeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+    }
+    void promise.then(finish, finish);
+  });
+}
 
 export interface MetadataMirrorDeps {
   agentId: () => string | null;
@@ -56,6 +87,7 @@ export class MetadataMirror {
   private written: string | null = null;
   private pending: Pending | null = null;
   private inFlight: string | null = null;
+  private inFlightPromise: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private failures = 0;
   private waits = 0;
@@ -83,6 +115,23 @@ export class MetadataMirror {
     this.closed = true;
     this.clearTimer();
     this.drain();
+  }
+
+  /**
+   * Best-effort wait for any in-flight (and immediately chained) metadata write to settle.
+   * Never throws and never waits on retry or deferred-handle timers.
+   */
+  async flush(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<void> {
+    const signal = options?.signal;
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_METADATA_FLUSH_TIMEOUT_MS;
+    if (signal?.aborted || this.inFlightPromise === null) return;
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : null;
+    while (this.inFlightPromise !== null && !signal?.aborted) {
+      const current = this.inFlightPromise;
+      const remaining = deadline !== null ? deadline - Date.now() : null;
+      if (remaining !== null && remaining <= 0) return;
+      await waitForSettlement(current, signal, remaining);
+    }
   }
 
   private clearTimer(): void {
@@ -127,27 +176,31 @@ export class MetadataMirror {
     }
     this.pending = null;
     this.inFlight = next.json;
-    void write.then(
-      () => {
-        this.written = next.json;
-        this.failures = 0;
-        this.lastError = null;
-      },
-      (error: unknown) => {
-        const detail = error instanceof Error ? error.message : String(error);
-        if (detail !== this.lastError) {
-          this.lastError = detail;
-          (this.deps.warn ?? console.warn)(`[paseo-mux] failed to mirror agent metadata for ${agentId}: ${detail}`);
-        }
-        // A newer payload queued meanwhile supersedes this one; otherwise retry this one.
-        if (this.pending) return;
-        this.pending = next;
-        if (++this.failures < (this.deps.maxFailures ?? METADATA_MAX_FAILURES)) this.schedule(this.failures);
-        // Out of retries: `pending` stays set so an identical update stays a no-op; a new payload resets.
-      },
-    ).finally(() => {
-      this.inFlight = null;
-      if (this.pending && this.failures === 0) this.drain();
-    });
+    const attempt = write
+      .then(
+        () => {
+          this.written = next.json;
+          this.failures = 0;
+          this.lastError = null;
+        },
+        (error: unknown) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (detail !== this.lastError) {
+            this.lastError = detail;
+            (this.deps.warn ?? console.warn)(`[paseo-mux] failed to mirror agent metadata for ${agentId}: ${detail}`);
+          }
+          // A newer payload queued meanwhile supersedes this one; otherwise retry this one.
+          if (this.pending) return;
+          this.pending = next;
+          if (++this.failures < (this.deps.maxFailures ?? METADATA_MAX_FAILURES)) this.schedule(this.failures);
+          // Out of retries: `pending` stays set so an identical update stays a no-op; a new payload resets.
+        },
+      )
+      .then(() => {
+        this.inFlight = null;
+        this.inFlightPromise = null;
+        if (this.pending && this.failures === 0) this.drain();
+      });
+    this.inFlightPromise = attempt;
   }
 }

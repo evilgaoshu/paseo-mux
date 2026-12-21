@@ -985,6 +985,33 @@ describe("createTuiApprovalSupport", () => {
       expect(h.sentKeys).toEqual([["esc"]]);
     });
 
+    it("refuses Allow when the cursor moved onto a persistent option spelled with a curly apostrophe (#531)", async () => {
+      // Claude Code 2.1.35x prints `don’t` with U+2019. The card opens with the cursor on 1; the user then moves it.
+      const command = "sh -c 'echo OK > /tmp/qa/allow.txt'";
+      const options = (cursorOn: 1 | 2) => [
+        `${cursorOn === 1 ? "❯" : " "} 1. Yes`,
+        `${cursorOn === 2 ? "❯" : " "} 2. Yes, and don\u2019t ask again for: ${command}`,
+        "  3. Yes, and switch to auto mode · auto mode handles these prompts for you",
+        "  4. No",
+      ];
+      const h = harness(dialog(command, options(1)), { label: "Claude Code", harness: "claude" });
+      const [card] = await h.snap();
+      h.state.screen = dialog(command, options(2));
+      const res = await h.resolve(card!.id, "allow");
+      expect(h.sentKeys).toEqual([]);
+      expect(res).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      const opts = card!.kind === "tool" ? (card!.options ?? []) : [];
+      expect(opts.find((o) => o.index === 2)).toMatchObject({ scope: "persistent", label: `Yes, and don\u2019t ask again for: ${command}` });
+      expect(opts.filter((o) => o.scope === "once").map((o) => o.index)).toEqual([1]);
+    });
+
+    it("refuses Allow when the cursor is on an affirmative that adds an unrecognised clause (#531)", async () => {
+      const h = harness(dialog("npm test", ["  1. Yes", "❯ 2. Yes, and tell me what changed", "  3. No"]));
+      const [card] = await h.snap();
+      expect(await h.resolve(card!.id, "allow")).toMatchObject({ type: "rejected", code: "unsafe_selection" });
+      expect(h.sentKeys).toEqual([]);
+    });
+
     it("refuses Allow when no selected option is visible", async () => {
       const h = harness(dialog("npm test", ["1. Yes", "2. No"]));
       const [card] = await h.snap();
