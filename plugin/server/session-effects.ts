@@ -9,7 +9,8 @@ import type { TurnEffect } from "./turns.js";
 export interface TurnEffectHooks {
   noteTurnEnded(turnId: string, state: "completed" | "failed" | "canceled", error?: string): void;
   emitPromptResult(clientMessageId: string, result: PromptResult): void;
-  emitUnresolvedSessionNotice(notice: { readonly title: string; readonly description: string }): void;
+  /** Emit the adapter's unresolved-session notice for this pane (remote-aware); once per session. */
+  emitUnresolvedSessionNotice(): void;
 }
 
 /** Apply a `TurnTracker` effect to a live session (provider events, unseen dots, prompt results, notices). */
@@ -34,7 +35,7 @@ export function applyTurnEffect(session: MuxHarnessSession, effect: TurnEffect, 
       sessionRef === null &&
       session.adapter.unresolvedSessionNotice
     ) {
-      hooks.emitUnresolvedSessionNotice(session.adapter.unresolvedSessionNotice);
+      hooks.emitUnresolvedSessionNotice();
     }
   } else if (effect.type === "prompt_failed") {
     const code = effect.code ?? "delivery_uncertain";

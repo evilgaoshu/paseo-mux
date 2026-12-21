@@ -680,6 +680,8 @@ export interface HarnessAdapter {
    * Dismissed automatically if a native session reference is later adopted.
    */
   readonly unresolvedSessionNotice?: { readonly title: string; readonly description: string };
+  /** Optional pane-aware variant of `unresolvedSessionNotice` (same title) for remedies that only work on the Paseo host. */
+  unresolvedSessionNoticeFor?(ctx: { readonly isRemote: boolean }): { readonly title: string; readonly description: string };
   /**
    * Optional open-time predictor for `sessionRefTiming: "lazy"` adapters: returns `true` (or
    * `{ unresolvable: true, notice? }`) only when the running process's `argv` and backend capabilities

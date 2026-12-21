@@ -37,6 +37,8 @@ export class SessionValidator {
   private unresolvedSessionNoticeEmitted = false;
   private unresolvedSessionNoticeTitle: string | null = null;
   private lastUnresolvablePredictionKey: string | null = null;
+  /** Whether the last validation saw a remote pane (a backend can report remote without a host in the pane id). */
+  private paneIsRemote = false;
 
   constructor(
     private readonly session: MuxHarnessSession,
@@ -227,6 +229,7 @@ export class SessionValidator {
     }
     const isRemote = remoteHost !== null || procIdentity?.remote === true || procIdentity?.host != null;
     const effectiveRemoteHost = procIdentity?.host ?? remoteHost;
+    this.paneIsRemote = isRemote;
     if (isRemote) {
       if (!procIdentity?.supported || !procIdentity.remote || !effectiveRemoteHost || !procIdentity.instanceId) {
         return freezeRemote(effectiveRemoteHost ?? "unknown", procIdentity?.reason, agent.pane_id);
@@ -416,9 +419,9 @@ export class SessionValidator {
           !this.unresolvedSessionNoticeEmitted
         ) {
           if (prediction === true && session.adapter.unresolvedSessionNotice) {
-            this.emitUnresolvedSessionNotice(session.adapter.unresolvedSessionNotice);
+            this.emitAdapterUnresolvedSessionNotice();
           } else if (typeof prediction === "object" && prediction !== null && prediction.unresolvable) {
-            const notice = prediction.notice ?? session.adapter.unresolvedSessionNotice;
+            const notice = prediction.notice ?? this.adapterUnresolvedSessionNotice();
             if (notice) this.emitUnresolvedSessionNotice(notice);
           }
         }
@@ -493,6 +496,18 @@ export class SessionValidator {
     this.committed = agent;
     this.hooks.syncAgentMetadata();
     return agent;
+  }
+
+  /** The adapter's notice for this pane: its remote-aware variant when it has one, else the fixed notice. */
+  private adapterUnresolvedSessionNotice(): { readonly title: string; readonly description: string } | undefined {
+    const { adapter, state } = this.session;
+    const isRemote = this.paneIsRemote || remoteHostOf(state.binding.terminalId) !== null;
+    return adapter.unresolvedSessionNoticeFor?.({ isRemote }) ?? adapter.unresolvedSessionNotice;
+  }
+
+  emitAdapterUnresolvedSessionNotice(): void {
+    const notice = this.adapterUnresolvedSessionNotice();
+    if (notice) this.emitUnresolvedSessionNotice(notice);
   }
 
   emitUnresolvedSessionNotice(notice: { readonly title: string; readonly description: string }): void {

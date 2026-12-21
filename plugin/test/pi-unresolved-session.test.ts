@@ -19,6 +19,7 @@ import {
   PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION,
   PI_UNRESOLVED_SESSION_NOTICE,
   PI_UNRESOLVED_SESSION_RELOAD_DESCRIPTION,
+  PI_UNRESOLVED_SESSION_REMOTE_DESCRIPTION,
   PI_UNRESOLVED_SESSION_TITLE,
   PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION,
   predictPiUnresolvableSessionRef,
@@ -593,7 +594,14 @@ describe("Pi unresolved-session-ref session lifecycle (#502)", () => {
     await remote.session.prompt(textPrompt("c-remote-1", "hi remote"));
     remote.setAgent(makePiAgent({ terminal_id: "hc:box/t1", pane_id: "hc:box/t1", agent_status: "idle", state_change_seq: 2, completion_seq: 1, agent_session: null }));
     await remote.session.live.reconcile();
-    expect(unresolvedNoticesOf(remote.events).filter((e) => !e.notice.dismissed)).toHaveLength(1);
+    const remoteShown = unresolvedNoticesOf(remote.events).filter((e) => !e.notice.dismissed);
+    expect(remoteShown).toHaveLength(1);
+    // #523: the local install buttons cannot reach a remote Pi, so the notice must send the user to the remote machine.
+    expect(remoteShown[0]!.notice).toMatchObject({
+      title: PI_UNRESOLVED_SESSION_TITLE,
+      description: PI_UNRESOLVED_SESSION_REMOTE_DESCRIPTION,
+    });
+    expect(remoteShown[0]!.notice.description).not.toBe(PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION);
 
     // 2. Local FS error (EACCES on extensions dir) -> "unknown" on open (stays active, never freezes), post-Turn-1 fallback fires.
     if (process.getuid?.() !== 0) {

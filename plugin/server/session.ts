@@ -804,7 +804,7 @@ export class MuxHarnessSession {
     applyTurnEffect(this, effect, {
       noteTurnEnded: (turnId, state, error) => this.prompts.noteTurnEnded(turnId, state, error),
       emitPromptResult: (clientMessageId, result) => this.prompts.emitResult(clientMessageId, result),
-      emitUnresolvedSessionNotice: (notice) => this.validator.emitUnresolvedSessionNotice(notice),
+      emitUnresolvedSessionNotice: () => this.validator.emitAdapterUnresolvedSessionNotice(),
     });
   }
 }
