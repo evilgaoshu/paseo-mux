@@ -22,6 +22,7 @@ import {
 } from "../shared/rpc.js";
 import { openMuxTerminal, type AttachSpec, type ResolveHome } from "./actions.js";
 import { backendLabel, errorMessage, localTerminalIdOnRemote, OVERVIEW_SCREEN_ID, remoteHostOf } from "./helpers.js";
+import { parseBackgroundShellCount, withBackgroundShells } from "./background-shells.js";
 import { createCatalogFollower } from "./catalog.js";
 import { focusWorkspaceTerminal } from "./terminal-focus.js";
 import { isForegroundState, useAppForeground } from "./ui/base-hooks.js";
@@ -95,6 +96,8 @@ export interface MuxBindingMeta {
   readonly canConfigureModel: boolean | null;
   readonly canConfigureThinking: boolean | null;
   readonly terminalOverlay: TerminalOverlayStateWire | null;
+  /** Background shells read from the live terminal footer; `null` = unknown (never treated as 0). */
+  readonly backgroundShellCount: number | null;
 }
 
 interface AgentSnapshotLike {
@@ -164,6 +167,7 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     canConfigureModel?: unknown;
     canConfigureThinking?: unknown;
     terminalOverlay?: unknown;
+    backgroundShellCount?: unknown;
   };
   const parsedBackend = backendKindSchema.safeParse(record.backend);
   if (!parsedBackend.success || typeof record.terminalId !== "string" || !record.terminalId.trim()) return null;
@@ -176,6 +180,7 @@ function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     canConfigureModel: typeof record.canConfigureModel === "boolean" ? record.canConfigureModel : null,
     canConfigureThinking: typeof record.canConfigureThinking === "boolean" ? record.canConfigureThinking : null,
     terminalOverlay: parsedOverlay.success ? parsedOverlay.data : null,
+    backgroundShellCount: parseBackgroundShellCount(record.backgroundShellCount),
   };
 }
 
@@ -229,7 +234,8 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     (a.muxMeta?.workspaceId ?? null) === (b.muxMeta?.workspaceId ?? null) &&
     (a.muxMeta?.canConfigureModel ?? null) === (b.muxMeta?.canConfigureModel ?? null) &&
     (a.muxMeta?.canConfigureThinking ?? null) === (b.muxMeta?.canConfigureThinking ?? null) &&
-    (a.muxMeta?.terminalOverlay ?? null) === (b.muxMeta?.terminalOverlay ?? null)
+    (a.muxMeta?.terminalOverlay ?? null) === (b.muxMeta?.terminalOverlay ?? null) &&
+    (a.muxMeta?.backgroundShellCount ?? null) === (b.muxMeta?.backgroundShellCount ?? null)
   );
 }
 
@@ -563,7 +569,7 @@ function MuxTerminalPillActive({ agentId }: { agentId: string }) {
   return (
     <ComposerPill
       icon="Terminal"
-      label={opening ? "Opening…" : "Terminal"}
+      label={opening ? "Opening…" : withBackgroundShells("Terminal", muxMeta.backgroundShellCount)}
       title={opening ? "Terminal (opening…)" : `Terminal (${formatMuxPaneContext(muxMeta)})`}
       disabled={opening}
       onPress={() => void handlePress()}

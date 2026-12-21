@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "background-shell-accept-edits",
+  "description": "Idle composer with one background shell under `--permission-mode acceptEdits`: footer `⏵⏵ accept edits on · 1 shell · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.5a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "acceptEdits"
+  ],
+  "capturedAt": "2026-12-21T13:24:46.399Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "5b290d19e51b9abc6a7d207c88cb28056d23ffb38e953e0594b1ea4a4341ed60"
+}

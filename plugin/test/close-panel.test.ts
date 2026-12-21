@@ -935,14 +935,15 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
 
     try {
       const overviewHandler = handlers.get(muxOverviewRpc.name)!;
-      const readOverlay = async (): Promise<TerminalOverlayState | undefined> => {
+      const readAgent = async () => {
         const parsed = muxOverviewRpc.output.parse(
           await overviewHandler({ noAutoStart: true }, { paseo }),
         );
         expect(parsed.connection.status).toBe("connected");
         expect(parsed.workspaces).toHaveLength(1);
-        return parsed.workspaces[0]?.tabs[0]?.agents[0]?.terminalOverlay;
+        return parsed.workspaces[0]?.tabs[0]?.agents[0];
       };
+      const readOverlay = async (): Promise<TerminalOverlayState | undefined> => (await readAgent())?.terminalOverlay;
 
       expect(await readOverlay()).toBeUndefined();
 
@@ -954,6 +955,16 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
 
       applyTerminalOverlayState(rig.session, "closed");
       expect(await readOverlay()).toBeUndefined();
+
+      // The background shell count rides along when known and is omitted (not 0) while unknown (#543).
+      rig.session.state.backgroundShellCount = null;
+      expect(await readAgent()).not.toHaveProperty("backgroundShellCount");
+      rig.session.state.backgroundShellCount = 2;
+      expect((await readAgent())?.backgroundShellCount).toBe(2);
+      rig.session.state.backgroundShellCount = 0;
+      expect((await readAgent())?.backgroundShellCount).toBe(0);
+      rig.session.state.backgroundShellCount = null;
+      expect(await readAgent()).not.toHaveProperty("backgroundShellCount");
     } finally {
       stop();
     }

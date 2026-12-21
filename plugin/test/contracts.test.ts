@@ -30,6 +30,7 @@ describe("external plugin contracts", () => {
       "canConfigureModel",
       "canConfigureThinking",
       "terminalOverlay",
+      "backgroundShellCount",
     ]);
     expect(muxAgentMetadataSchema.shape.version.value).toBe(1);
     expect(muxAgentMetadataSchema.shape.backend.options).toEqual(["herdr-core", "rex", "tmux"]);
@@ -39,6 +40,8 @@ describe("external plugin contracts", () => {
     expect(muxAgentMetadataSchema.shape.canConfigureThinking.isOptional()).toBe(true);
     expect(muxAgentMetadataSchema.shape.terminalOverlay.isOptional()).toBe(true);
     expect(muxAgentMetadataSchema.shape.terminalOverlay.unwrap().options).toEqual(["closed", "open", "unknown"]);
+    expect(muxAgentMetadataSchema.shape.backgroundShellCount.isOptional()).toBe(true);
+    expect(muxAgentMetadataSchema.shape.backgroundShellCount.isNullable()).toBe(true);
   });
 
   it("accepts valid active and readonly payloads (including nullable and optional fields) and fits JsonValue", () => {

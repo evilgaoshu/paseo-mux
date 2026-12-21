@@ -1222,6 +1222,60 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-one",
+      "screenFile": "claude/background-shell-one.screen.txt",
+      "metaFile": "claude/background-shell-one.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-two",
+      "screenFile": "claude/background-shell-two.screen.txt",
+      "metaFile": "claude/background-shell-two.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-accept-edits",
+      "screenFile": "claude/background-shell-accept-edits.screen.txt",
+      "metaFile": "claude/background-shell-accept-edits.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-gone",
+      "screenFile": "claude/background-shell-gone.screen.txt",
+      "metaFile": "claude/background-shell-gone.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-two-narrow",
+      "screenFile": "claude/background-shell-two-narrow.screen.txt",
+      "metaFile": "claude/background-shell-two-narrow.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-draft",
+      "screenFile": "claude/background-shell-draft.screen.txt",
+      "metaFile": "claude/background-shell-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
     }
   ],
   "sequences": [
@@ -1346,7 +1400,7 @@
     }
   ],
   "cliVersions": {
-    "claude": "2.1.352 (Claude Code)",
+    "claude": "2.1.353 (Claude Code)",
     "codex": "codex-cli 0.179.0",
     "agy": "1.6.0",
     "pi": "1.10.0"

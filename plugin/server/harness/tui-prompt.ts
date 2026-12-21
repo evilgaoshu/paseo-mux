@@ -289,6 +289,7 @@ export function createTuiPromptSupport(
         phase: "overlay_check",
         adapter: options.harness,
       });
+      ctx.onScreen?.(screen);
       if (screen === null || ctx.signal.aborted) return "unknown";
       if (options.detectPanelMarker?.(screen)) return "open";
       const parsed = parseInputBox(options.harness, screen);

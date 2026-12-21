@@ -4,6 +4,7 @@ import { processInstanceId, type ProcessIdentityReadOptions } from "./backend/pr
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, PaneReadResultSchema } from "./backend/protocol.js";
 import { sameRef, sessionRefOf } from "./binding.js";
+import { observeBackgroundShells } from "./background-shells.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type {
   InputTarget,
@@ -249,6 +250,7 @@ export async function inspectOverlayOnce(
         request: session.deps.request,
         signal: session.signal,
         ...(session.deps.capabilities ? { capabilities: session.deps.capabilities } : {}),
+        onScreen: (screenText) => observeBackgroundShells(session, screenText),
       },
     );
   } catch {
@@ -326,10 +328,12 @@ export async function reconcileTerminalOverlay(
         { signal: session.signal },
       );
     } catch {
+      if (session.current(generation)) observeBackgroundShells(session, null);
       return;
     }
     if (!session.current(generation) || state.outcome !== "active" || state.terminalOverlay !== "closed") return;
     const parsed = PaneReadResultSchema.safeParse(raw);
+    observeBackgroundShells(session, parsed.success ? parsed.data.read.text : null);
     if (!parsed.success) return;
     if (detectMarker(parsed.data.read.text)) {
       applyTerminalOverlayState(session, "open");
