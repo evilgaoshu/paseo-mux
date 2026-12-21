@@ -857,6 +857,66 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
       }
     }, 30_000 + 40_000 * Math.max(1, Number(process.env.PASEO_MUX_STOP_ROUNDS ?? "1") || 1));
 
+    it("2c. accepts immediate plain follow-up messages across 10 fast-reply rounds without false agent_busy (#533)", async () => {
+      // Real Pi renders two plain horizontal rules around an empty editor + cwd + token/context status line
+      // (never `? for shortcuts`). Sending the next plain message immediately after a <1 s reply returns Paseo
+      // to idle (while the pane just redrew its idle screen since the last poll) must recognise Pi's idle screen
+      // and never refuse with `agent_busy`.
+      const rounds = 10;
+      const rawTmuxPane = driver.backend === "tmux" ? compTerminalId.slice("tmux:".length) : null;
+      for (let round = 1; round <= rounds; round++) {
+        if (round > 1) {
+          const redrawsBefore = (await readEvents(ctx.eventLogPath)).filter(
+            (e) => e.pid === compPid && e.event === "idle_redrawn",
+          ).length;
+          process.kill(compPid, "SIGUSR1");
+          const redraw = await waitFor(
+            `idle redraw before round ${round}`,
+            async () => {
+              const list = (await readEvents(ctx.eventLogPath)).filter(
+                (e) => e.pid === compPid && e.event === "idle_redrawn",
+              );
+              return list.length > redrawsBefore ? list[list.length - 1] : undefined;
+            },
+            5_000,
+            20,
+          );
+          const expectedTokens = (redraw as FakePiEvent & { totalInputTokens?: number }).totalInputTokens;
+          if (rawTmuxPane && typeof expectedTokens === "number") {
+            await waitFor(
+              `tmux pane painted idle redraw before round ${round}`,
+              async () => {
+                const { stdout } = await ctx.tmux(["capture-pane", "-p", "-t", rawTmuxPane]);
+                return stdout.includes(`↑${expectedTokens} `) ? true : undefined;
+              },
+              5_000,
+              20,
+            );
+          }
+        }
+        const text = `SLOW:80 fast-reply-${round}`;
+        await ctx.client.sendMessage(compAgentId, text, { messageId: `pi-fast-reply-${round}` });
+        await waitFor(
+          `fast-reply round ${round} settled idle with reply`,
+          async () => {
+            const [tl, snap] = await Promise.all([
+              ctx.client.fetchAgentTimeline(compAgentId),
+              ctx.client.fetchAgent(compAgentId),
+            ]);
+            const hasReply = extractTimelineTexts(tl).some((t) => t.text.includes(`pi-echo: ${text}`));
+            return hasReply && extractAgentStatus(snap) === "idle" ? true : undefined;
+          },
+          20_000,
+          50,
+        );
+      }
+      const events = await readEvents(ctx.eventLogPath);
+      for (let round = 1; round <= rounds; round++) {
+        const text = `SLOW:80 fast-reply-${round}`;
+        expect(events.filter((e) => e.pid === compPid && e.event === "turn_completed" && e.text === text)).toHaveLength(1);
+      }
+    }, 90_000);
+
     it("3. launches '+ New' Pi via createAgent(mux-pi) at Turn 0 without freezing and completes Turn 1", async () => {
       const eventsBefore = (await readEvents(ctx.eventLogPath)).length;
       const launched = await ctx.client.createAgent({
