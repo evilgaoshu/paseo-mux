@@ -94,14 +94,25 @@ function holdDiscovery(match: (parentCanonicalId: string | null, found: number) 
   return state;
 }
 
-/** Run `before` ahead of every child transcript read; it can wait or throw. */
-function interceptReads(before: (path: string, readerNumber: number) => Promise<void>): void {
+/** Run `before` ahead of every child transcript read; it can wait or throw. Optional `after` runs once a read completes. */
+function interceptReads(
+  before: (path: string, readerNumber: number) => Promise<void>,
+  after?: (path: string, readerNumber: number) => void,
+): void {
   const original = support.openSubagentTranscript.bind(support);
   let readers = 0;
   vi.spyOn(support, "openSubagentTranscript").mockImplementation((locator, options): TranscriptReader => {
     const reader = original(locator, options);
     const readerNumber = ++readers;
-    return { ...reader, snapshot: async (signal) => { await before(locator.path, readerNumber); return reader.snapshot(signal); } };
+    return {
+      ...reader,
+      snapshot: async (signal) => {
+        await before(locator.path, readerNumber);
+        const snap = await reader.snapshot(signal);
+        after?.(locator.path, readerNumber);
+        return snap;
+      },
+    };
   });
 }
 const closeChild = (session: { subsessions: unknown }, id: string) =>
@@ -174,14 +185,16 @@ describe("Claude live sub-agents across conversations", () => {
     const env = await setUp("sess-life-bind", [user("u1", null, "go"), ...launches([1]).lines], {
       k1: { meta: { toolUseId: "t1", requestShape: "background" }, lines: running() },
     });
+    const openSubagent = support.openSubagentTranscript.bind(support);
+    vi.spyOn(support, "openSubagentTranscript").mockImplementation((locator, options) => openSubagent(locator, { ...options, pollMs: 60_000 }));
     const { session, events, pushParentUpdate } = await openLiveClaudeSession({
       sessionId: "sess-life-bind", cwd: env.cwd, configDir: env.configDir, history: "replay-live", bindHistoryDelayMs: 300,
     });
     try {
       await pushParentUpdate();
       await appendChild(env, "k1", assistant("c1", "c0", [say("finished while held")], "end_turn"));
-      // Sooner than the reader's 2 s fallback poll.
-      await waitFor(() => turns(events, "t1").includes("1:completed"), 1500);
+      // Proves catch-up came from `adoptReplayed` (not the reader's 60 s fallback poll), without a tight wall-clock cap.
+      await waitFor(() => turns(events, "t1").includes("1:completed"));
       await settle();
       expect(opened(events)).toEqual(["t1"]);
       expect(turns(events, "t1")).toEqual(["1:started", "1:completed"]);
@@ -371,11 +384,15 @@ describe("Claude live sub-agent limits and cost", () => {
       k1: { meta: { toolUseId: "t1", requestShape: "background" }, lines: running() },
     });
     let failures = 0;
-    interceptReads(async () => { if (failures > 0) { failures--; throw new Error("EMFILE"); } });
+    let initialCatchUpDone = false;
+    interceptReads(
+      async () => { if (failures > 0) { failures--; throw new Error("EMFILE"); } },
+      (_path, reader) => { if (reader >= 2) initialCatchUpDone = true; },
+    );
     const { session, events } = await openLiveClaudeSession({ sessionId: "sess-life-read", cwd: env.cwd, configDir: env.configDir });
     try {
       const notes = () => items(events, "t1").flatMap((i) => (i.type === "notification" ? [`${i.level}: ${i.message}`] : []));
-      await settle();
+      await waitFor(() => initialCatchUpDone);
       failures = 1;
       await appendChild(env, "k1", assistant("c1", "c0", [say("one")], null));
       await waitFor(() => texts(events, "t1").includes("one"));

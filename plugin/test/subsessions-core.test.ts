@@ -109,6 +109,15 @@ function makeMemoryReader(snap: TranscriptSnapshot | Error): TranscriptReader {
   };
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 4000, stepMs = 10): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  if (!predicate()) throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
 function buildFakeSubagentAdapter(opts: {
   parentSnapshot: TranscriptSnapshot;
   discover: SubagentSupport["discover"];
@@ -227,7 +236,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
         persistence: { version: 1, data: binding as unknown as Record<string, never> },
         history: "replay",
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "main-1"));
 
       const childOpened = events.find(
         (e): e is Extract<ProviderEvent, { type: "session.opened" }> =>
@@ -287,7 +296,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
       });
       await conn.send({ type: "session.can_stop_runtime", requestId: "stop-check", sessionId: "toolu-sub-1" });
       await conn.send({ type: "session.close", requestId: "close-sub", sessionId: "toolu-sub-1" });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor(() => events.some((e) => e.type === "request.completed" && e.requestId === "close-sub"));
 
       // Post-close prompt must also write zero bytes.
       await conn.send({
@@ -295,7 +304,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
         sessionId: "toolu-sub-1",
         prompt: { clientMessageId: "cm-3", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "late" }] } },
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => events.some((e) => e.type === "session.prompt_result" && e.clientMessageId === "cm-3"));
 
       const writeMethods = backend.requests.filter((r) =>
         ["pane.send_text", "pane.send_keys", "pane.guarded_send_keys", "pane.interrupt", "agent.prompt", "agent.start"].includes(r.method),
@@ -478,12 +487,12 @@ describe("subsession core contract, routing, isolation & caps", () => {
         persistence: { version: 1, data: binding as unknown as Record<string, never> },
         history: "replay",
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "main-reopen"));
       const firstOpens = events.filter((e) => e.type === "session.opened" && e.sessionId !== "main-reopen");
       expect(firstOpens.map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["tu-stable"]);
 
       await conn.send({ type: "session.close", requestId: "r-close-1", sessionId: "main-reopen" });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(() => events.some((e) => e.type === "request.completed" && e.requestId === "r-close-1"));
       events.length = 0;
 
       await conn.send({
@@ -494,7 +503,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
         persistence: { version: 1, data: binding as unknown as Record<string, never> },
         history: "replay",
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "main-reopen"));
       const secondOpens = events.filter((e) => e.type === "session.opened" && e.sessionId !== "main-reopen");
       expect(secondOpens.map((e) => (e.type === "session.opened" ? e.sessionId : ""))).toEqual(["tu-stable"]);
     } finally {
@@ -921,7 +930,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
         persistence: { version: 1, data: binding as unknown as Record<string, never> },
         history: "replay",
       });
-      await new Promise((r) => setTimeout(r, 60));
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "main-cap35"));
 
       const expectedIds = spawns.slice(3).map((s) => s.toolCallId);
       const firstOpened = events
@@ -935,7 +944,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
 
       // Reopen produces the exact same deterministic IDs in the exact same chronological order.
       await conn.send({ type: "session.close", requestId: "cap35-close", sessionId: "main-cap35" });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(() => events.some((e) => e.type === "request.completed" && e.requestId === "cap35-close"));
       events.length = 0;
 
       await conn.send({
@@ -946,7 +955,7 @@ describe("subsession core contract, routing, isolation & caps", () => {
         persistence: { version: 1, data: binding as unknown as Record<string, never> },
         history: "replay",
       });
-      await new Promise((r) => setTimeout(r, 60));
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "main-cap35"));
       const secondOpened = events
         .filter((e): e is Extract<ProviderEvent, { type: "session.opened" }> => e.type === "session.opened" && e.sessionId !== "main-cap35")
         .map((e) => e.sessionId);
@@ -1197,14 +1206,14 @@ describe("subsession core contract, routing, isolation & caps", () => {
         persistence: { version: 1, data: binding as unknown as Record<string, never> },
         history: "replay",
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor(() => eventsA.some((e) => e.type === "session.ready" && e.sessionId === "main-a"));
       eventsA.length = 0;
 
       // Close running child first, then already-settled child, then parent.
       await connA.send({ type: "session.close", requestId: "close-run", sessionId: "tu-running" });
       await connA.send({ type: "session.close", requestId: "close-done", sessionId: "tu-done" });
       await connA.send({ type: "session.close", requestId: "close-main", sessionId: "main-a" });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor(() => eventsA.some((e) => e.type === "request.completed" && e.requestId === "close-main"));
 
       const cancelIdx = eventsA.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
       const closedIdx = eventsA.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
@@ -1236,11 +1245,11 @@ describe("subsession core contract, routing, isolation & caps", () => {
         persistence: { version: 1, data: binding as unknown as Record<string, never> },
         history: "replay",
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor(() => eventsB.some((e) => e.type === "session.ready" && e.sessionId === "main-b"));
       eventsB.length = 0;
 
       await connB.send({ type: "session.close", requestId: "close-parent-first", sessionId: "main-b" });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor(() => eventsB.some((e) => e.type === "request.completed" && e.requestId === "close-parent-first"));
 
       const cancelIdx = eventsB.findIndex((e) => e.type === "session.turn" && e.sessionId === "tu-running" && e.state === "canceled");
       const childClosedIdx = eventsB.findIndex((e) => e.type === "session.closed" && e.sessionId === "tu-running");
@@ -1386,15 +1395,16 @@ describe("subsession core contract, routing, isolation & caps", () => {
         "p:tick-2",
       );
       await session.live.reconcile();
-      await new Promise((r) => setTimeout(r, 25));
+      await waitFor(() => events.filter((e) => e.type === "session.turn" && e.sessionId !== "p22-parent").length >= 3);
 
       const childTurns = events.filter(
         (e): e is Extract<ProviderEvent, { type: "session.turn" }> => e.type === "session.turn" && e.sessionId !== "p22-parent",
       );
-      expect(childTurns.map((e) => [e.sessionId, e.state])).toEqual([
+      expect(childTurns).toHaveLength(3);
+      expect(childTurns.map((e) => [e.sessionId, e.state] as const).sort(([a], [b]) => a.localeCompare(b))).toEqual([
+        ["tu-canc", "canceled"],
         ["tu-comp", "completed"],
         ["tu-fail", "failed"],
-        ["tu-canc", "canceled"],
       ]);
       expect(childTurns.some((e) => e.sessionId === "tu-still")).toBe(false);
 
