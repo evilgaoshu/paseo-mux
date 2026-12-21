@@ -29,9 +29,13 @@ export const PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION =
 export const PI_UNRESOLVED_SESSION_RELOAD_DESCRIPTION =
   `The Pi input companion is installed on disk but not active in this Pi process (and no session hook or live session ref is reporting a session file), so prior history and replies will not appear here (messages still run in Pi in the terminal). Run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
 
-/** Remote pane: the Mux install buttons only act on the Paseo host, so the notice must not point at them. */
+/**
+ * Remote pane: the Mux install buttons only act on the Paseo host, and this daemon reads the companion socket, the
+ * session hook file and live session refs only for local panes, so installing them on the remote machine does not help
+ * this chat either. Only a Paseo daemon on Pi's own machine (cross-host attach) can see Pi's session file.
+ */
 export const PI_UNRESOLVED_SESSION_REMOTE_DESCRIPTION =
-  `${PI_NOT_REPORTING} This Pi runs on a remote machine, and Mux can only install the Pi input companion and session hook on the machine running the Paseo daemon, so Install companion on the Mux screen and Install in Settings → Plugins → Mux → Pi input companion do not apply to it. Install the Pi input companion or the session hook on the remote machine where Pi runs (its Pi agent directory, \`~/.pi/agent/extensions\` by default), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
+  `${PI_NOT_REPORTING} This Pi runs on a remote machine. Mux reads a Pi session file only for panes on the machine running this Paseo daemon, so Install companion on the Mux screen and Install in Settings → Plugins → Mux → Pi input companion do not apply, and installing the companion or session hook on the remote machine does not reach this chat either. Run Paseo with paseo-mux on the machine where Pi runs and connect it as a host in Paseo, open this Pi from the Mux screen (the chat then runs on that host; use Map host if the machine name does not match), and install the Pi input companion on that host.${PI_NO_SESSION_HINT}`;
 
 export const PI_UNRESOLVED_SESSION_NOTICE = {
   title: PI_UNRESOLVED_SESSION_TITLE,

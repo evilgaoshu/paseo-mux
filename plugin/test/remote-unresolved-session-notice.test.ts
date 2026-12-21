@@ -14,7 +14,7 @@ import {
 // running the Paseo daemon, so a notice for a remote pane must not tell the user to use them.
 
 describe("unresolved-session-ref notice for local vs remote panes (#523)", () => {
-  it("Pi: a local pane keeps the install-companion notice, a remote pane is sent to the remote machine", () => {
+  it("Pi: a local pane keeps the install-companion notice, a remote pane is sent to Paseo on the remote machine", () => {
     const local = piAdapter.unresolvedSessionNoticeFor!({ isRemote: false });
     const remote = piAdapter.unresolvedSessionNoticeFor!({ isRemote: true });
     expect(local).toEqual(PI_UNRESOLVED_SESSION_NOTICE);
@@ -23,7 +23,11 @@ describe("unresolved-session-ref notice for local vs remote panes (#523)", () =>
     expect(remote.description).toBe(PI_UNRESOLVED_SESSION_REMOTE_DESCRIPTION);
     expect(remote.description).toContain("remote machine");
     expect(remote.description).toContain("do not apply");
-    expect(remote.description).toContain("/reload");
+    // The companion socket, session hook file and live session refs are read only for local panes, so installing them on
+    // the remote machine does not help this daemon: only Paseo on Pi's own machine can see the session file.
+    expect(remote.description).toContain("does not reach this chat");
+    expect(remote.description).toContain("Run Paseo with paseo-mux on the machine where Pi runs");
+    expect(remote.description).not.toContain("~/.pi/agent/extensions");
     expect(remote.description).not.toBe(local.description);
   });
 
