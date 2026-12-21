@@ -370,7 +370,7 @@ export async function resolveTuiApproval(
       if (selected.scope === "session" || selected.scope === "persistent") {
         return reject(
           "unsafe_selection",
-          `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a one-time allow; decide in the terminal.`,
+          `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}) selected, not a one-time allow; use that option's own button if the card has one, or decide in the terminal.`,
           { reason: "grants_beyond_once" },
         );
       }
@@ -396,7 +396,7 @@ export async function resolveTuiApproval(
         if (selected.scope === "session" || selected.scope === "persistent") {
           return reject(
             "unsafe_selection",
-            `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}, read-only on mobile) selected, not a workspace-trust option; decide in the terminal.`,
+            `The terminal has "${selected.label.slice(0, 80)}" (${selected.scope}) selected, not a workspace-trust option; decide in the terminal.`,
             { reason: "grants_beyond_once" },
           );
         }

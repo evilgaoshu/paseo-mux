@@ -1219,7 +1219,8 @@ describe("createTuiApprovalSupport", () => {
         const res = await h.resolve(card!.id, "allow");
         expect(res, tc.name).toMatchObject({ type: "rejected", code: "unsafe_selection" });
         if (tc.expectReadOnlyMessage && res.type === "rejected") {
-          expect(res.message).toContain("read-only on mobile");
+          expect(res.message).toContain("not a one-time allow; use that option's own button if the card has one, or decide in the terminal.");
+          expect(res.message).not.toContain("mobile");
         }
         expect(h.sentKeys, tc.name).toEqual([]);
       }
