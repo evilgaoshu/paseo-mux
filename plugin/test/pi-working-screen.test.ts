@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { stripAnsi } from "../server/backend/shell-quote.js";
 import { detectPiScreenDraft } from "../server/harness/pi/screen-draft.js";
-import { classifyTmuxScreenStatus, detectTmuxScreenStatus } from "../server/tmux/detect.js";
+import { classifyTmuxScreenStatus, detectTmuxScreenStatus, TmuxStateTracker } from "../server/tmux/detect.js";
 
 const PI_FIXTURES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "fixtures", "tui", "pi");
 
@@ -213,5 +213,159 @@ describe("Pi working-screen detection (real Pi 1.8.0–1.10.0 fixtures)", () => 
     expect(detectTmuxScreenStatus("claude", nonPiBorderLine)).toBe("idle");
     expect(detectTmuxScreenStatus("codex", nonPiBorderLine)).toBe("idle");
     expect(detectTmuxScreenStatus("agy", nonPiBorderLine)).toBe("idle");
+  });
+
+  it("classifies genuine idle Pi screens as idle_prompt even when changedSinceLastSample is true (#533)", () => {
+    // All real captured idle Pi fixtures (v1.8.0–1.10.0) must classify as positive `idle_prompt`
+    // both on steady polls and on changed screens right after a fast reply.
+    for (const file of [
+      "idle.screen.txt",
+      "trust-prompt-allow.01-after-enter.screen.txt",
+      "trust-prompt-deny.01-after-esc.screen.txt",
+      "slash-session-1.5s.screen.txt",
+    ] as const) {
+      const plain = stripAnsi(readPiFixture(file));
+      expect(classifyTmuxScreenStatus("pi", plain), `${file} steady`).toEqual({
+        status: "idle",
+        rule: "idle_prompt",
+      });
+      expect(classifyTmuxScreenStatus("pi", plain, { changedSinceLastSample: true }), `${file} changed`).toEqual({
+        status: "idle",
+        rule: "idle_prompt",
+      });
+    }
+
+    // Exact Pi 1.10.0 fast-reply idle layout from #533 (2 blank lines in editor, indented cwd + stats line).
+    const fastReplyIdle = [
+      " fast: p2b-turn1",
+      "",
+      " OK: p2b-turn1",
+      "",
+      "─".repeat(120),
+      "",
+      "",
+      "─".repeat(120),
+      "  /tmp/pmx-workspace",
+      "  ↑10 ↓12 0.0%/128k (auto)                                                               (localfake) fake-fast • medium",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("pi", fastReplyIdle, { changedSinceLastSample: true })).toEqual({
+      status: "idle",
+      rule: "idle_prompt",
+    });
+
+    // Real Pi footer variants: auto-compact off, post-compaction `?/<window>`, cache stats, narrow terminal,
+    // cursor cell in empty editor, and optional 3rd extension status line.
+    const rule = "─".repeat(80);
+    for (const [label, screen] of [
+      ["auto-compact off", [rule, " ", rule, "/tmp/w", "↑10 ↓12 0.0%/128k   (localfake) fake-fast • medium"].join("\n")],
+      ["post-compaction unknown pct", [rule, "", rule, "~/repo (main)", "?/1.0M (auto)   gemini-3.5-flash-lite • low"].join("\n")],
+      [
+        "cache tokens and hit rate",
+        [rule, "█", rule, "~/repo (main) • s1", "↑1.2k ↓345 R10k W2.5k CH80.0% $0.012 12.3%/200k (auto)   claude • high"].join("\n"),
+      ],
+      ["narrow stats-only line", ["─".repeat(24), "", "─".repeat(24), "/tmp/w", "0.0%/128k (auto)"].join("\n")],
+      [
+        "with extension status line",
+        [rule, "", rule, "/tmp/w", "$0.000 (sub) 0.1%/1.0M (auto)   gemini-3.5-flash-lite • low", "ext: ready"].join("\n"),
+      ],
+    ] as const) {
+      expect(classifyTmuxScreenStatus("pi", screen, { changedSinceLastSample: true }), label).toEqual({
+        status: "idle",
+        rule: "idle_prompt",
+      });
+    }
+
+    // TmuxStateTracker must stay idle (not flip to working via screen_changed) when a fast reply repaints the screen.
+    const tracker = new TmuxStateTracker();
+    const first = tracker.observe("tmux:%0", "pi", fastReplyIdle);
+    expect(first.state.status).toBe("idle");
+    const second = tracker.observe(
+      "tmux:%0",
+      "pi",
+      fastReplyIdle.replace("OK: p2b-turn1", "OK: p2b-turn2").replace("↑10 ↓12", "↑20 ↓24"),
+    );
+    expect(second.screenStatus).toBe("idle");
+    expect(second.state.status).toBe("idle");
+    expect(second.statusChanged).toBe(false);
+  });
+
+  it("refuses idle_prompt on working, draft, selector-panel, blocked, truncated, or ambiguous Pi screens (#533)", () => {
+    // Working fixtures MUST stay working even with changedSinceLastSample: true.
+    for (const file of [
+      "working.screen.txt",
+      "working-hc.screen.txt",
+      "working-draft.screen.txt",
+      "working-draft-hc.screen.txt",
+      "slash-clear-1.5s.screen.txt",
+      "slash-help-1.5s.screen.txt",
+      "slash-resume-arg-1.5s.screen.txt",
+    ] as const) {
+      const plain = stripAnsi(readPiFixture(file));
+      expect(classifyTmuxScreenStatus("pi", plain, { changedSinceLastSample: true }).status, file).toBe("working");
+    }
+
+    // Draft in editor (`slash-model-arg-1.5s`) and open selector panels (`slash-model-1.5s`, `slash-thinking-1.5s`)
+    // MUST NOT match positive `idle_prompt`: when steady they stay `idle_default`, when changing they stay `working`.
+    for (const file of ["slash-model-arg-1.5s.screen.txt", "slash-model-1.5s.screen.txt", "slash-thinking-1.5s.screen.txt"] as const) {
+      const plain = stripAnsi(readPiFixture(file));
+      expect(classifyTmuxScreenStatus("pi", plain), `${file} steady`).toEqual({
+        status: "idle",
+        rule: "idle_default",
+      });
+      expect(classifyTmuxScreenStatus("pi", plain, { changedSinceLastSample: true }), `${file} changed`).toEqual({
+        status: "working",
+        rule: "screen_changed",
+      });
+    }
+
+    // Trust prompt fixtures stay blocked even when changing.
+    for (const file of [
+      "trust-prompt.screen.txt",
+      "trust-prompt-allow.00-initial.screen.txt",
+      "trust-prompt-deny.00-initial.screen.txt",
+    ] as const) {
+      expect(classifyTmuxScreenStatus("pi", readPiFixture(file), { changedSinceLastSample: true }).status, file).toBe("blocked");
+    }
+
+    const rule = "─".repeat(80);
+    for (const [label, screen] of [
+      ["draft text in box", [rule, "follow-up draft", rule, "/tmp/w", "0.0%/128k (auto)   model"].join("\n")],
+      ["non-braille text in top border", ["── Working ────────────────────────────────────────────", "", rule, "/tmp/w", "0.0%/128k (auto)   model"].join("\n")],
+      ["overflow top border", ["──── ↑ 2 more ─────────────────────────────────────────", "", rule, "/tmp/w", "0.0%/128k (auto)   model"].join("\n")],
+      ["missing top border (truncated)", ["streaming response...", rule, "/tmp/w", "0.0%/128k (auto)   model"].join("\n")],
+      ["zero interior rows between rules", [rule, rule, "/tmp/w", "0.0%/128k (auto)   model"].join("\n")],
+      ["missing stats line", [rule, "", rule, "/tmp/w"].join("\n")],
+      ["non-Pi text in stats slot", [rule, "", rule, "/tmp/w", "Running tests: 50%/100 complete"].join("\n")],
+      ["blank screen", "   \n\n  "],
+      ["bare shell", "user@host:~/repo$ ls\nREADME.md\nuser@host:~/repo$ "],
+      ["scrolled buffer without bottom editor", [rule, "", rule, "/tmp/w", "0.0%/128k (auto)", "line 1", "line 2", "line 3", "line 4"].join("\n")],
+      [
+        "panel navigation hint in footer below box",
+        [rule, "", rule, "/tmp/w", "0.0%/128k (auto)   model", "↑↓ navigate · enter select"].join("\n"),
+      ],
+    ] as const) {
+      expect(classifyTmuxScreenStatus("pi", screen, { changedSinceLastSample: true }), label).toEqual({
+        status: "working",
+        rule: "screen_changed",
+      });
+    }
+
+    // Cancel hint in footer below box stays working via esc_cancel_footer.
+    expect(
+      classifyTmuxScreenStatus(
+        "pi",
+        [rule, "", rule, "/tmp/w", "0.0%/128k (auto)   model", "Enter to select · Escape/Ctrl+C to cancel"].join("\n"),
+        { changedSinceLastSample: true },
+      ),
+    ).toEqual({ status: "working", rule: "esc_cancel_footer" });
+
+    // Pi idle screen must NOT trigger positive `idle_prompt` for other agents.
+    const piIdle = [rule, "", rule, "/tmp/w", "0.0%/128k (auto)   model"].join("\n");
+    for (const kind of ["claude", "codex", "agy"] as const) {
+      expect(classifyTmuxScreenStatus(kind, piIdle, { changedSinceLastSample: true }), kind).toEqual({
+        status: "working",
+        rule: "screen_changed",
+      });
+    }
   });
 });

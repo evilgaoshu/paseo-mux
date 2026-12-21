@@ -81,6 +81,7 @@ const PI_INPUT_PROTOCOL = 1;
 const BRACKET_START = "\x1b[200~";
 const BRACKET_END = "\x1b[201~";
 const RULE = "─".repeat(60);
+const WORKING_TOP_RULE = `── ⠼ Working ${"─".repeat(47)}`;
 
 const AVAILABLE_MODELS = [
   {
@@ -156,6 +157,9 @@ let osc7577Reported = false;
 let lastEntryId = null;
 let working = false;
 let draft = "";
+let lastReplyLine = "";
+let totalInputTokens = 0;
+let totalOutputTokens = 0;
 let inBracketedPaste = false;
 let rawCarry = "";
 let carryTimer = null;
@@ -272,6 +276,9 @@ function initSession(reason, resumeArg = null) {
   filePersisted = false;
   osc7577Reported = false;
   lastEntryId = null;
+  lastReplyLine = "";
+  totalInputTokens = 0;
+  totalOutputTokens = 0;
 
   if (resumeArg) {
     if (isAbsolute(resumeArg) && resumeArg.endsWith(".jsonl")) {
@@ -354,6 +361,9 @@ function appendAssistantMessage(replyText, stopReason = "stop") {
   const slashIdx = currentModel.indexOf("/");
   const provider = slashIdx > 0 ? currentModel.slice(0, slashIdx) : "fake";
   const model = slashIdx > 0 ? currentModel.slice(slashIdx + 1) : currentModel;
+  totalInputTokens += 10;
+  totalOutputTokens += 10;
+  if (replyText) lastReplyLine = replyText;
   return appendEntry({
     type: "message",
     message: {
@@ -389,17 +399,17 @@ function emitOscStatus(state) {
 
 function render() {
   emitOscStatus(working ? "working" : "idle");
-  const lines = [];
-  if (working) {
-    lines.push("⠋ Working...");
-  } else {
-    lines.push(`Fake Pi ready (${currentSessionId})`);
-  }
-  lines.push(RULE);
-  // Keep the interior empty when draft === "" so `detectPiScreenDraft` sees "empty" (NO false draft text).
-  lines.push(draft);
-  lines.push(RULE);
-  lines.push(working ? "esc to interrupt" : "? for shortcuts");
+  const tokenPrefix = totalInputTokens > 0 ? `↑${totalInputTokens} ↓${totalOutputTokens} ` : "";
+  const lines = [
+    `Fake Pi ready (${currentSessionId})`,
+    ...(lastReplyLine ? [lastReplyLine] : []),
+    working ? WORKING_TOP_RULE : RULE,
+    // Keep the interior empty when draft === "" so `detectPiScreenDraft` sees "empty" (NO false draft text).
+    draft,
+    RULE,
+    cwd,
+    `${tokenPrefix}0.0%/200k (auto)  ${currentModel} • ${currentThinkingLevel}`,
+  ];
   process.stdout.write(`\x1b[2J\x1b[H${lines.join("\n")}\n`);
 }
 
@@ -861,6 +871,13 @@ if (isNonTuiMode) {
   process.on("SIGINT", () => {
     logEvent({ event: "signal", signal: "SIGINT" });
     cleanupAndExit(0);
+  });
+  // Trigger a benign idle footer redraw (e.g. token/status refresh after a fast reply) for tmux #533 E2E tests.
+  process.on("SIGUSR1", () => {
+    if (working) return;
+    totalInputTokens += 1;
+    render();
+    logEvent({ event: "idle_redrawn", totalInputTokens });
   });
 
   initSession(cli.session ? "resume" : "startup", cli.session);

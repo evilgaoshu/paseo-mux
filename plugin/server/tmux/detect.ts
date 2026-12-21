@@ -68,9 +68,18 @@ function bottomNonEmptyLines(text: string, count: number): string[] {
 }
 
 const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]\s+[^\s\u2800-\u28FF]/;
+const PI_PLAIN_RULE_RE = /^[─━═]{8,}$/;
 const PI_BORDER_RULE_RE = /^[─━═]{8,}$|^[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}$/;
 const PI_BORDER_BRAILLE_SPINNER_RE =
   /^[─━═]{2,}\s+[\u2801-\u28FF](?:\s+[^\s\u2800-\u28FF].*?)?\s+[─━═]{3,}$|^[─━═]{1,3}[\u2801-\u28FF][─━═]{4,}$/;
+const PI_EMPTY_EDITOR_LINE_RE = /^[█▏▎▍▌▋▊▉\s]*$/;
+const PI_FOOTER_EXCLUDE_RE =
+  /(?:escape|esc)\/ctrl\+c\s+(?:to\s+)?(?:cancel|close|skip\b)|↑↓\s*navigate|enter\s+to\s+select/i;
+const PI_AUTOCOMPLETE_OR_MENU_ROW_RE = /^[→›❯]\s|^\/[a-z0-9:_-]+\s{2,}\S/;
+const PI_TOKEN_COUNT_PAT = "\\d+(?:\\.\\d+)?[kM]?";
+const PI_STATUS_LINE_RE = new RegExp(
+  `^(?:(?:↑${PI_TOKEN_COUNT_PAT}|↓${PI_TOKEN_COUNT_PAT}|R${PI_TOKEN_COUNT_PAT}|W${PI_TOKEN_COUNT_PAT}|CH\\d+(?:\\.\\d+)?%|\\$\\d+(?:\\.\\d+)?(?:\\s+\\(sub\\))?)\\s+)*(?:\\d+(?:\\.\\d+)?%|\\?)\\/${PI_TOKEN_COUNT_PAT}(?:\\s+\\(auto\\))?(?:\\s|$)`,
+);
 
 /**
  * Pi 1.10.0 embeds its working spinner into the editor's top horizontal border (`── ⠼ Working ────…`).
@@ -90,6 +99,63 @@ function hasPiWorkingBorder(lines: readonly string[]): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Recognize positive idle evidence for Pi's bottom editor + footer chrome:
+ * two plain horizontal rules enclosing 1..5 strictly empty (or cursor-only) rows, immediately followed
+ * by Pi's cwd line and context/usage status line (`0.0%/128k (auto)`, `↑… ↓…`, `?/1.0M`, etc.), plus an
+ * optional single extension status line. Fails closed (`false`) on working/overflow borders, drafts,
+ * selector panels, dialogs, truncated screens, or missing status lines.
+ */
+function hasPiIdlePrompt(plainScreen: string): boolean {
+  const rawLines = plainScreen.split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1]!.trim() === "") {
+    rawLines.pop();
+  }
+  if (rawLines.length < 5) return false;
+
+  const bottomScanStart = Math.max(0, rawLines.length - 5);
+  let bottomIdx = -1;
+  for (let i = rawLines.length - 1; i >= bottomScanStart; i--) {
+    if (PI_PLAIN_RULE_RE.test(rawLines[i]!.trim())) {
+      bottomIdx = i;
+      break;
+    }
+  }
+  if (bottomIdx < 2) return false;
+
+  const belowRaw = rawLines.slice(bottomIdx + 1);
+  if (belowRaw.length !== 2 && belowRaw.length !== 3) return false;
+  const below = belowRaw.map((line) => line.trim());
+  if (below[0]!.length === 0 || below[1]!.length === 0) return false;
+  if (below.length === 3 && below[2]!.length === 0) return false;
+  if (
+    below.some(
+      (line) =>
+        ESC_CANCEL_FOOTER_RE.test(line) ||
+        BRAILLE_SPINNER_RE.test(line) ||
+        PI_FOOTER_EXCLUDE_RE.test(line),
+    )
+  ) {
+    return false;
+  }
+  if (PI_AUTOCOMPLETE_OR_MENU_ROW_RE.test(below[0]!)) return false;
+  if (!PI_STATUS_LINE_RE.test(below[1]!)) return false;
+
+  const minTopIdx = Math.max(0, bottomIdx - 6);
+  let topIdx = -1;
+  for (let i = bottomIdx - 1; i >= minTopIdx; i--) {
+    const trimmed = rawLines[i]!.trim();
+    if (PI_PLAIN_RULE_RE.test(trimmed)) {
+      topIdx = i;
+      break;
+    }
+    if (!PI_EMPTY_EDITOR_LINE_RE.test(trimmed)) {
+      return false;
+    }
+  }
+  return topIdx >= 0 && bottomIdx - topIdx >= 2;
 }
 
 const ESC_CANCEL_FOOTER_RE = /(?:esc to (?:cancel|interrupt)|ctrl\+c to (?:cancel|interrupt))/i;
@@ -197,7 +263,8 @@ export function classifyTmuxScreenStatus(
   const looksIdle =
     bottom2.includes("? for shortcuts") ||
     /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "") ||
-    (kind === "claude" && hasComposerIdlePrompt(composerFooterLines));
+    (kind === "claude" && hasComposerIdlePrompt(composerFooterLines)) ||
+    (kind === "pi" && hasPiIdlePrompt(clean));
   if (options.changedSinceLastSample) {
     // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
     if (!looksIdle) return { status: "working", rule: "screen_changed" };
