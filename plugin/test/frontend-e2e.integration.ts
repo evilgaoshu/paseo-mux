@@ -2762,6 +2762,20 @@ esac
     await desktopPage.screenshot({ path: shot("09b-close-panel-reopened-1280.png") });
 
     // 4. Click Close panel a second time -> sends a second Esc, closes the panel, and hides the pill again.
+    // Close panel only sends Esc to an idle agent, and tmux reads the freshly redrawn panel as `working`
+    // until a quiet sample; wait for idle as step 1 did, or the click is refused with nothing sent.
+    await waitFor(
+      "close-panel PTY replay pane idle again after the panel reopened",
+      async () => {
+        const overview = await call(muxOverviewRpc, {});
+        const agents = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
+        const match = agents.find(
+          (a) => a.terminalId === panelPaneId && (a.status === "idle" || a.status === "done"),
+        );
+        return match ? true : undefined;
+      },
+      15_000,
+    );
     await closePanelPill.click();
     await waitFor(
       "PTY replay received second Esc and returned to idle after second Close panel click",
