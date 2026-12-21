@@ -146,6 +146,33 @@ export interface ParseHarnessOptionsContext {
 /** Any selection-cursor glyph across all supported harnesses; used for cross-cursor ambiguity detection. */
 export const ANY_CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
 
+/** Typographic apostrophes and single quotes; Claude Code 2.1.35x prints `don’t` (U+2019) in its approval options. */
+const TYPOGRAPHIC_APOSTROPHE_RE = /[\u2018\u2019\u201A\u201B\u02BC\u2032\uFF07]/g;
+/** Non-breaking and narrow spaces, which would otherwise split multi-word wording such as `do not ask`. */
+const NON_BREAKING_SPACE_RE = /[\u00A0\u2007\u202F]/g;
+
+/**
+ * Fold typographic apostrophes and non-breaking spaces to ASCII before matching option or question wording. Only the
+ * classifiers see the folded text: labels, card text, screen hashes and button labels keep the CLI's own characters.
+ */
+export function normalizeOptionWording(text: string): string {
+  return text.replace(TYPOGRAPHIC_APOSTROPHE_RE, "'").replace(NON_BREAKING_SPACE_RE, " ");
+}
+
+/**
+ * "Yes, and …" adds something to the yes. Real one-time answers ("Yes", "Yes, proceed (y)", "Yes, run command") do
+ * not, so an affirmative joined by "and" that matches no grant wording is unrecognised rather than one-time. The one
+ * real exception keeps prompting for each action: Claude Code's plan approval "Yes, and manually approve edits".
+ */
+const CONJOINED_ADDITION_RE = /\band\b/i;
+const ONE_TIME_ADDITION_RE = /^yes[.,]?\s+and\s+manually\s+approve\s+edits\b/i;
+
+/** True when an affirmative label adds a clause with "and" that is not a known one-time answer, so it is never once. */
+export function addsToAffirmative(label: string): boolean {
+  const text = normalizeOptionWording(label.trim());
+  return CONJOINED_ADDITION_RE.test(text) && !ONE_TIME_ADDITION_RE.test(text);
+}
+
 /** Wording that limits a grant to the current session / conversation. */
 const SESSION_QUALIFIER_RE = /\b(?:session|conversation)\b/i;
 /**
@@ -176,7 +203,7 @@ const NARROW_RULE_TARGET_RE =
  * still pick them in the terminal.
  */
 export function isModeChangingOptionLabel(label: string): boolean {
-  const text = label.trim();
+  const text = normalizeOptionWording(label.trim());
   if (MODE_CHANGE_RE.test(text) || TRUST_WORD_RE.test(text) || text.includes("*")) return true;
   return !NARROW_RULE_TARGET_RE.test(text);
 }
@@ -197,7 +224,8 @@ const WORKSPACE_TRUST_OPTION_RE =
  * automatic, folder-wide or a trust grant. Shared with the Allow pre-write check in `tui-approvals.ts`.
  */
 export function grantsBeyondOnce(label: string): boolean {
-  return SESSION_QUALIFIER_RE.test(label) || GRANT_QUALIFIER_RE.test(label) || TRUST_WORD_RE.test(label) || MODE_CHANGE_RE.test(label);
+  const text = normalizeOptionWording(label);
+  return SESSION_QUALIFIER_RE.test(text) || GRANT_QUALIFIER_RE.test(text) || TRUST_WORD_RE.test(text) || MODE_CHANGE_RE.test(text);
 }
 
 /**
@@ -206,8 +234,9 @@ export function grantsBeyondOnce(label: string): boolean {
  */
 export function trustDialogKind(questionLine: string | undefined): "workspace" | "other" | null {
   if (questionLine === undefined) return null;
-  if (WORKSPACE_TRUST_QUESTION_RE.test(questionLine)) return "workspace";
-  return TRUST_WORD_RE.test(questionLine) ? "other" : null;
+  const text = normalizeOptionWording(questionLine);
+  if (WORKSPACE_TRUST_QUESTION_RE.test(text)) return "workspace";
+  return TRUST_WORD_RE.test(text) ? "other" : null;
 }
 
 /** Common navigation/footer/status hints drawn below interactive TUI menus. */
@@ -256,7 +285,7 @@ const UNRECOGNIZED: Classified = { scope: null, workspaceTrust: false };
  * qualifier; when the question asks for trust, every affirmative is a persistent trust grant.
  */
 function classifyOption(label: string, vocab: OptionVocabulary, trustDialog: "workspace" | "other" | null): Classified {
-  const text = label.trim();
+  const text = normalizeOptionWording(label.trim());
   if (!text) return UNRECOGNIZED;
   if (vocab.deny.test(text)) return { scope: "deny", workspaceTrust: false };
   if (trustDialog === "workspace" && !SESSION_QUALIFIER_RE.test(text) && WORKSPACE_TRUST_OPTION_RE.test(text)) {
@@ -268,6 +297,7 @@ function classifyOption(label: string, vocab: OptionVocabulary, trustDialog: "wo
   if (!vocab.affirmative.test(text)) return UNRECOGNIZED;
   if (SESSION_QUALIFIER_RE.test(text)) return grant("session");
   if (trustDialog !== null || grantsBeyondOnce(text)) return grant("persistent");
+  if (addsToAffirmative(text)) return UNRECOGNIZED;
   return { scope: "once", workspaceTrust: false };
 }
 
