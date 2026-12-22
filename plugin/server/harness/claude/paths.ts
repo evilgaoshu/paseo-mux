@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve } from "node:path";
 import { SessionRefUnreadableError } from "../../backend/agent-probes.js";
 import { sleep } from "../../backend/async.js";
+import { pidExists } from "../../backend/process-instance.js";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { confinedRegularSessionPath } from "../../activity.js";
 import { createLogger, extractErrorCode } from "../../log.js";
@@ -145,7 +146,8 @@ function parseJsonObject(text: string): Record<string, unknown> | null {
  * Read a live Claude Code process's native PID session record (`${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<pid>.json`).
  * Rejects symlinks, oversized files, PID mismatches, and invalid session IDs. Claude rewrites the file in place, so a
  * read can catch it half-written: invalid JSON is read again, and then throws {@link SessionRefUnreadableError} like
- * any other failed read.
+ * any other failed read. So does a missing file while the process lives: `/restart` deletes it and replaces the program
+ * under the same PID, and the new one writes it again a second or two later. `null` when the process is gone too.
  */
 export async function readClaudePidSessionId(
   pid: number,
@@ -178,12 +180,18 @@ export async function readClaudePidSessionId(
     return new SessionRefUnreadableError("PID session file");
   };
 
+  // Not logged: every Claude process is without the file for a moment after it starts.
+  const missing = (): null => {
+    if (pidExists(pid)) throw new SessionRefUnreadableError("PID session file");
+    return null;
+  };
+
   let stat;
   try {
     stat = await lstat(filePath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    if (code === "ENOENT" || code === "ENOTDIR") return missing();
     throw unreadable(extractErrorCode(err));
   }
   if (!stat.isFile() || stat.size > MAX_PID_SESSION_BYTES) {
@@ -197,7 +205,7 @@ export async function readClaudePidSessionId(
       text = await readFile(filePath, "utf8");
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      if (code === "ENOENT" || code === "ENOTDIR") return missing();
       throw unreadable(extractErrorCode(err));
     }
     record = parseJsonObject(text);

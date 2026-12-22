@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## 0.6.1 (unreleased)
+
+### Fixes
+
+- Claude Code: running `/restart` in the terminal no longer makes the open chat read-only. Claude Code deletes its session file and writes it again a second or two later, and Mux took the missing file for a changed session. Mux now pauses the chat until the file is back.
+
 ## 0.6.0 (2026-12-21)
 
 ### Features

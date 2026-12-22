@@ -570,8 +570,9 @@ describe("session-ref resolution observability (#304 Area 3)", () => {
     await mkdir(sessionsDir, { recursive: true });
     const ctx = { env: { CLAUDE_CONFIG_DIR: dir } };
 
-    // 1. Claude ENOENT -> silent
-    expect(await readClaudePidSessionId(1001, ctx)).toBeNull();
+    // 1. Claude ENOENT -> silent, whether the process is gone (a pid above every OS limit) or alive
+    expect(await readClaudePidSessionId(99_999_999, ctx)).toBeNull();
+    await expect(readClaudePidSessionId(process.pid, ctx)).rejects.toBeInstanceOf(SessionRefUnreadableError);
     expect(capturedLogs).toHaveLength(0);
 
     // 2. Claude symlink -> unsafe_or_oversized
