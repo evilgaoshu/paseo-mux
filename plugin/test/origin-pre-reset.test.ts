@@ -1,8 +1,16 @@
 import type { ProviderConnection, ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { AgentListResultSchema } from "../server/backend/protocol.js";
 import { OpenSessions } from "../server/bound-sessions.js";
-import { createPreResetStore, PRE_RESET_ARCHIVE_WINDOW_MS, takePreReset } from "../server/origin-pre-reset.js";
+import {
+  createPreResetStore,
+  PRE_RESET_ARCHIVE_WINDOW_MS,
+  settleFreshPane,
+  takePreReset,
+  type EagerFreshProcess,
+} from "../server/origin-pre-reset.js";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter as realPiAdapter } from "../server/harness/pi/adapter.js";
@@ -721,5 +729,310 @@ describe("resetAgentInPane with freshSessionRef", () => {
     expect(prompts).toHaveLength(1);
     expect(signals).toEqual([]);
     expect(bound?.sessionRef).toEqual({ kind: "id", value: "codex-new-2222" });
+  });
+
+  /**
+   * A herdr-core-like pane running agy, which has no in-process reset: every `/clear` is a Stage 2 restart that reports
+   * no session ref. `state` is what the backend reports; tests change it between the eager reset and the first message.
+   */
+  function lazyRig() {
+    const state = {
+      phase: "old" as "old" | "shell" | "fresh",
+      ref: null as { source: string; agent: string; kind: "id"; value: string } | null,
+      sessionUnreadable: false,
+      pid: 300,
+      instanceId: "300@t1",
+      seq: 1,
+      completionSeq: null as number | null,
+      history: "",
+      failedReads: 0,
+      /** Statuses the restarted agent reports before it settles on `idle`. */
+      startup: [] as Array<{ agent_status: string; blocked_unconfirmed?: boolean }>,
+      reported: "",
+    };
+    let clock = 0;
+    const signals: number[] = [];
+    const starts: Array<Record<string, unknown>> = [];
+    const agyConfig: ProviderSessionConfig = { ...config, model: "gemini-4-neon", thinkingOption: "high", mode: "full-access" };
+    const agyOrigin = { terminalId: "hc:t9", paneId: "hc:t9", model: "gemini-4-neon", thinkingOption: "high", mode: "full-access" };
+    const oldRef = { source: "herdr-core:agy-pid", agent: "agy", kind: "id" as const, value: "ae034b36-old" };
+    const processInfo = (pid: number, name: string, argv: string[]) => ({
+      type: "pane_process_info",
+      process_info: { pane_id: "hc:t9", shell_pid: 100, foreground_process_group_id: pid, foreground_processes: [{ pid, name, argv0: name, argv }] },
+    });
+
+    const request = mockBackendRequest(async (method: string) => {
+      if (method === "pane.list") {
+        const pane = { pane_id: "hc:t9", terminal_id: "hc:t9", workspace_id: "hc:ws:repo", tab_id: "hc:tab:repo:main" };
+        return { type: "pane_list", panes: [{ ...pane, focused: true, agent_status: "idle", cwd: "/repo", revision: 1 }] };
+      }
+      if (method === "agent.list" || method === "agent.get") {
+        if (state.phase === "shell") return method === "agent.list" ? { type: "agent_list", agents: [] } : { type: "agent_info", agent: null };
+        const startup = method === "agent.get" ? state.startup.shift() : undefined;
+        if (method === "agent.get") state.reported = startup?.agent_status ?? "idle";
+        const agent = {
+          terminal_id: "hc:t9",
+          name: "paseo-agy",
+          agent: "agy",
+          agent_status: "idle",
+          agent_session: state.phase === "old" ? oldRef : state.ref,
+          ...(state.sessionUnreadable ? { agent_session_unreadable: true } : {}),
+          workspace_id: "hc:ws:repo",
+          tab_id: "hc:tab:repo:main",
+          pane_id: "hc:t9",
+          focused: true,
+          interactive_ready: true,
+          state_change_seq: state.seq,
+          completion_seq: state.completionSeq,
+          cwd: "/repo",
+          revision: 1,
+          ...startup,
+        };
+        return method === "agent.list" ? { type: "agent_list", agents: [agent] } : { type: "agent_info", agent };
+      }
+      if (method === "pane.process_info") {
+        if (state.phase === "shell") return processInfo(100, "bash", ["-bash"]);
+        const argv = ["agy", "--model", "gemini-4-neon", "--effort", "high", "--dangerously-skip-permissions"];
+        return processInfo(state.pid, "agy", argv);
+      }
+      if (method === "pane.process_identity") {
+        const shell = state.phase === "shell";
+        const identity = { pid: shell ? 100 : state.pid, instanceId: shell ? "100@t0" : state.instanceId };
+        return { type: "pane_process_identity", supported: true, remote: false, host: null, tty: "/dev/pts/3", ...identity };
+      }
+      if (method === "pane.read") {
+        if (state.failedReads > 0) {
+          state.failedReads--;
+          throw new Error("read failed");
+        }
+        const composer = "───\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n───\n? for shortcuts\n";
+        return { type: "pane_read", read: { pane_id: "hc:t9", text: state.history + composer } };
+      }
+      if (method === "pane.send_keys") return { type: "ok" };
+      if (method === "agent.start") {
+        starts.push({});
+        state.phase = "fresh";
+        state.ref = null;
+        state.pid = 400 + starts.length;
+        state.instanceId = `${state.pid}@t2`;
+        return { type: "agent_started", agent: { terminal_id: "hc:t9", pane_id: "hc:t9", agent: "agy", agent_status: "idle" } };
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+
+    const deps = {
+      request,
+      now: () => clock,
+      sleep: async (ms: number) => { clock += ms; },
+      signal: (pid: number) => {
+        signals.push(pid);
+        state.phase = "shell";
+      },
+      checkDirectory: async () => {},
+      readProcessInstanceId: async (pid: number) => (pid === state.pid ? state.instanceId : `${pid}@t0`),
+      inspectLocalProcess: async (pid: number) => ({ pid, name: "bash", argv: ["-bash"], cmdline: "-bash", instanceId: `${pid}@t0` }),
+    };
+    const adapter = { ...agyAdapter, inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }) };
+    const reset = (origin: ResetOrigin) => resetAgentInPane(deps, adapter, agyConfig, origin, new AbortController().signal);
+    const listAgents = async () => {
+      const reply = (await request("agent.list")) as { agents: Array<Record<string, unknown>> };
+      return AgentListResultSchema.parse(reply).agents;
+    };
+    /** The eager `/clear` as the provider runs it, returning the first message's origin. */
+    const eagerClear = async () => {
+      const launched = await reset(agyOrigin);
+      const settled = await settleFreshPane({ listAgents, request }, launched!, new AbortController().signal);
+      const freshProcess: EagerFreshProcess = {
+        ...launched!.freshProcess!,
+        activity: settled!.activity,
+        previousRef: { kind: oldRef.kind, value: oldRef.value },
+      };
+      return { launched, origin: { ...agyOrigin, freshProcess } };
+    };
+    return { state, signals, starts, reset, eagerClear, listAgents, request, oldRef };
+  }
+
+  it("reuses a lazy-ref Stage 2 eager /clear restart (e.g. agy at turn 0 with sessionRef: null) without restarting twice", async () => {
+    const { signals, starts, reset, eagerClear } = lazyRig();
+    const { launched, origin } = await eagerClear();
+    expect(launched).toMatchObject({ terminalId: "hc:t9", sessionRef: null, freshProcess: { pid: 401, instanceId: "401@t2" } });
+
+    expect(await reset(origin)).toMatchObject({ terminalId: "hc:t9", sessionRef: null });
+    expect(signals).toEqual([300]);
+    expect(starts).toHaveLength(1);
+  });
+
+  it("binds a session ref that arrived after the eager restart, while nothing happened in the pane", async () => {
+    const { state, starts, reset, eagerClear } = lazyRig();
+    const { origin } = await eagerClear();
+    state.ref = { source: "herdr-core:agy-pid", agent: "agy", kind: "id", value: "late-conv" };
+
+    expect(await reset(origin)).toMatchObject({ sessionRef: { kind: "id", value: "late-conv" } });
+    expect(starts).toHaveLength(1);
+  });
+
+  type Rig = ReturnType<typeof lazyRig>;
+  it.each<[string, (rig: Rig) => void]>([
+    ["a turn ran in the terminal", ({ state }) => { state.seq = 6; state.completionSeq = 6; }],
+    ["the output changed without the counters moving", ({ state }) => { state.history = "> remember 42\n  Noted.\n"; }],
+    ["the output cannot be read", ({ state }) => { state.failedReads = 1; }],
+    ["the previous conversation is reported", ({ state, oldRef }) => { state.ref = oldRef; }],
+    ["the session ref is unreadable", ({ state }) => { state.sessionUnreadable = true; }],
+    ["the process was replaced", ({ state }) => { state.instanceId = "replaced"; }],
+  ])("restarts again when %s", async (_name, change) => {
+    const rig = lazyRig();
+    const { origin } = await rig.eagerClear();
+    change(rig);
+    await rig.reset(origin);
+    expect(rig.starts).toHaveLength(2);
+  });
+
+  it("takes no baseline from a pane that never holds still or cannot be read", async () => {
+    const { state, listAgents, request, eagerClear } = lazyRig();
+    await eagerClear();
+    const pane = { terminalId: "hc:t9", paneId: "hc:t9" };
+    let paints = 0;
+    const painting = mockBackendRequest(async () => ({ type: "pane_read", read: { pane_id: "hc:t9", text: `frame ${paints++}` } }));
+    vi.useFakeTimers();
+    try {
+      const never = settleFreshPane({ listAgents, request: painting }, pane, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await never).toBeNull();
+      state.failedReads = Number.POSITIVE_INFINITY;
+      const unreadable = settleFreshPane({ listAgents, request }, pane, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await unreadable).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not take the restarted agent for ready on one unconfirmed sign-in block", async () => {
+    const { state, reset } = lazyRig();
+    state.startup = [{ agent_status: "blocked", blocked_unconfirmed: true }];
+    const launched = await reset({ terminalId: "hc:t9", paneId: "hc:t9" });
+    expect(launched?.sessionRef).toBeNull();
+    expect(state.reported).toBe("idle");
+  });
+
+  it("eager /clear provider flow skips the 10s waitForFreshRef stall and reuses freshProcess for lazy-ref agy", async () => {
+    const transcript = new FakeTranscript();
+    const adapter = {
+      ...makeFakeAdapter(transcript, { launch: { kind: "agy", args: () => [] } }),
+      binding: "native-ref" as const,
+      sessionRefTiming: "lazy" as const,
+    };
+    let phase: "old" | "fresh" = "old";
+    const resets: ResetOrigin[] = [];
+    const reuses: EagerFreshProcess[] = [];
+
+    const backend = await FakeBackend.create();
+    fakeBackends.push(backend);
+    backend.handle("agent.list", (req, stream) => {
+      const agents = [
+        {
+          terminal_id: "hc:t9",
+          name: "agy-one",
+          agent: "agy",
+          agent_status: "idle",
+          agent_session: phase === "old" ? { source: "hc:agy-pid", agent: "agy", kind: "id", value: "old-conv" } : null,
+          workspace_id: "hc:ws:repo",
+          tab_id: "hc:tab:repo:main",
+          pane_id: "hc:t9",
+          focused: true,
+          interactive_ready: true,
+          cwd: "/repo",
+          revision: 1,
+        },
+      ];
+      stream.end(`${JSON.stringify({ id: req.id, result: { type: "agent_list", agents } })}\n`);
+    });
+    backend.handle("pane.process_info", (req, stream) => {
+      const pid = phase === "old" ? 300 : 401;
+      stream.end(
+        `${JSON.stringify({
+          id: req.id,
+          result: {
+            type: "pane_process_info",
+            process_info: { pane_id: "hc:t9", foreground_process_group_id: pid, foreground_processes: [{ pid, name: "agy" }] },
+          },
+        })}\n`,
+      );
+    });
+
+    backend.handle("pane.read", (req, stream) => {
+      stream.end(`${JSON.stringify({ id: req.id, result: { type: "pane_read", read: { pane_id: "hc:t9", text: "> \n" } } })}\n`);
+    });
+
+    const provider = createSocketProvider(adapter, async () => backend.socketPath, {
+      ignoreDraftControlsProbe: true,
+      openSessions: new OpenSessions(),
+      isAgentArchived: () => false,
+      getPaseo: () => ({
+        agents: {
+          ref: (id: string) => ({
+            respondToPermission: async () => {},
+            refresh: async () => ({ agent: { id, archivedAt: recently() } }),
+          }),
+        },
+      }),
+      resetInPane: async (cfg, origin) => {
+        if (origin.freshProcess?.pid === 401 && origin.freshProcess.instanceId === "401@start") {
+          reuses.push(origin.freshProcess);
+        } else {
+          resets.push(origin);
+          phase = "fresh";
+        }
+        return {
+          agentName: "agy-one",
+          terminalId: origin.terminalId,
+          paneId: origin.paneId ?? origin.terminalId,
+          tabId: "hc:tab:repo:main",
+          workspaceId: "hc:ws:repo",
+          createdWorkspace: false,
+          cwd: cfg.cwd,
+          sessionRef: null,
+          freshProcess: { pid: 401, instanceId: "401@start" },
+        };
+      },
+      launch: async () => {
+        throw new Error("unexpected launch in a new pane");
+      },
+    });
+
+    const connection = await provider.connect({
+      versions: [1],
+      capabilities: ["session.list", "session.persistence", "prompt.message"],
+    });
+    openConnections.push(connection);
+    const events: ProviderEvent[] = [];
+    connection.onEvent((e) => events.push(e));
+
+    const lazyOrigin = { terminalId: "hc:t9", paneId: "hc:t9", agentId: "paseo-agy-1" };
+    await connection.send({
+      type: "session.open",
+      requestId: "probe-agy",
+      sessionId: "p-agy",
+      config: { ...BASE_CONFIG, env: {}, providerOptions: { [MUX_ORIGIN_OPTION]: lazyOrigin } },
+      history: "skip",
+    });
+    await vi.waitFor(() => expect(resets).toHaveLength(1));
+
+    const t0 = Date.now();
+    await connection.send({
+      type: "session.open",
+      requestId: "open-agy",
+      sessionId: "s-agy",
+      config: { ...BASE_CONFIG, env: { PASEO_AGENT_ID: "paseo-agy-2" }, providerOptions: { [MUX_ORIGIN_OPTION]: lazyOrigin } },
+      history: "skip",
+    });
+    await vi.waitFor(() => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-agy")).toBe(true));
+
+    // Must complete promptly (no 10s waitForFreshRef stall) and reuse the fresh process with zero second reset.
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(resets).toHaveLength(1);
+    expect(reuses).toEqual([
+      { pid: 401, instanceId: "401@start", activity: expect.any(String), previousRef: { kind: "id", value: "old-conv" } },
+    ]);
   });
 });

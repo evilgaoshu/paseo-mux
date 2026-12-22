@@ -39,7 +39,8 @@ import { BackendError } from "./backend/types.js";
 export { stripSessionArgsFromArgv };
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
-import { LaunchError, type LaunchResult } from "./launch.js";
+import { createBlockedGate, LaunchError, type LaunchResult } from "./launch.js";
+import { readPaneActivity } from "./origin-pre-reset.js";
 import { isPlainShellForeground } from "./shell.js";
 import {
   isDefinitePreWriteStartError,
@@ -50,6 +51,7 @@ import {
 } from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
 import {
+  matchesEagerFreshOrigin,
   normalizeResetInputs,
   planInPaneResetConfig,
   syncCompanionOnFreshBind,
@@ -350,30 +352,26 @@ export async function resetAgentInPane(
 
       const resetConfigPlan = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
       const configCaps = configureCapabilitiesOf(adapter);
-      // An eager `/clear` already started this conversation: bind it as is, writing nothing to the terminal
-      // (only re-syncing over the local companion socket if a companion-configurable adapter drifted).
-      const fresh = origin.freshSessionRef;
-      if (fresh && oldRef && sameRef(oldRef, fresh) && resetConfigPlan.unchanged) {
-        const freshPaneCaps = deps.capabilities?.(target.paneId);
-        await syncCompanionOnFreshBind({
-          adapter,
-          caps: configCaps,
-          changes: resetConfigPlan.syncChanges,
-          pid,
-          ref: oldRef,
-          pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
-          ...(freshPaneCaps ? { paneCaps: freshPaneCaps } : {}),
-          signal,
-        });
+      // An eager `/clear` already started this conversation (or fresh lazy-ref process): bind it as is, writing nothing.
+      const matchedFresh = matchesEagerFreshOrigin({
+        adapter, origin, liveRef: oldRef, sessionUnreadable: liveAgent.agent_session_unreadable, pid,
+        liveInstanceId: initialInstanceResult.ok ? initialInstanceResult.id : null,
+        liveActivity: origin.freshProcess ? await readPaneActivity(deps.request, liveAgent, signal) : null,
+      });
+      if (matchedFresh && resetConfigPlan.unchanged) {
+        if (oldRef) {
+          const freshPaneCaps = deps.capabilities?.(target.paneId);
+          await syncCompanionOnFreshBind({
+            adapter, caps: configCaps, changes: resetConfigPlan.syncChanges, pid, ref: oldRef,
+            pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
+            ...(freshPaneCaps ? { paneCaps: freshPaneCaps } : {}), signal,
+          });
+        }
         if (signal.aborted) throw abortedError();
         const name = agentName ?? makeName();
         if (!agentName) await call("agent.rename", { target: target.paneId, name }).catch(() => undefined);
         return {
-          ...target,
-          agentName: name,
-          createdWorkspace: false,
-          cwd,
-          sessionRef: oldRef,
+          ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef,
           ...(origin.freshResolvedConfig ? { resolvedConfig: origin.freshResolvedConfig } : {}),
           ...(origin.freshConfigureAttempted ? { configureAttempted: true } : {}),
         };
@@ -764,6 +762,7 @@ export async function resetAgentInPane(
   let agentEverSet = false;
   let ghostSince: number | null = null;
   const allowBlocked = supportsApprovals(adapter);
+  const blockedCounts = createBlockedGate(now);
 
   const getAgent = async (key: string): Promise<AgentInfo | null> => {
     let reply: unknown;
@@ -782,7 +781,7 @@ export async function resetAgentInPane(
 
   const freshReady = async (info: AgentInfo): Promise<LaunchResult | null> => {
     if (info.agent !== kind) return null;
-    const isBlockedAllowed = info.agent_status === "blocked" && allowBlocked;
+    const isBlockedAllowed = blockedCounts(info) && info.agent_status === "blocked" && allowBlocked;
     const isIdleReady = info.interactive_ready && (info.agent_status === "idle" || info.agent_status === "done");
     if (!isIdleReady && !isBlockedAllowed) return null;
 
@@ -795,16 +794,15 @@ export async function resetAgentInPane(
     if (!after || after.pane_id !== target.paneId) return null;
     const nextPid = after.foreground_process_group_id;
     if (!nextPid || (previousPid !== null && nextPid === previousPid) || !adapter.isOccupant(after)) return null;
+    const nextInstanceId =
+      reportedRef === null && adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy"
+        ? await readInstanceId(nextPid, { fresh: true }).catch(() => null)
+        : null;
 
     return {
-      agentName: name,
-      terminalId: target.terminalId,
-      paneId: target.paneId,
-      tabId: target.tabId,
-      workspaceId: target.workspaceId,
-      createdWorkspace: false,
-      cwd,
-      sessionRef: reportedRef,
+      agentName: name, terminalId: target.terminalId, paneId: target.paneId,
+      tabId: target.tabId, workspaceId: target.workspaceId, createdWorkspace: false, cwd, sessionRef: reportedRef,
+      ...(nextInstanceId ? { freshProcess: { pid: nextPid, instanceId: nextInstanceId } } : {}),
     };
   };
 
@@ -828,7 +826,7 @@ export async function resetAgentInPane(
       if (byName.agent && byName.agent !== kind) {
         throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
       }
-      if (byName.agent_status === "blocked" && !allowBlocked) {
+      if (byName.agent_status === "blocked" && !allowBlocked && blockedCounts(byName)) {
         throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
       }
       const ready = await freshReady(byName);
@@ -879,7 +877,7 @@ export async function resetAgentInPane(
           }
           registered = true;
           agentEverSet = true;
-          if (byPane.agent_status === "blocked" && !allowBlocked) {
+          if (byPane.agent_status === "blocked" && !allowBlocked && blockedCounts(byPane)) {
             throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
           }
           const ready = await freshReady(byPane);

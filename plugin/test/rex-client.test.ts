@@ -3538,6 +3538,98 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       client.dispose();
     }
   });
+
+  it("classifies Rex OSC 7501 blocked/auth as working while agy shows its Signing in... spinner, failing closed on login menus or read errors", async () => {
+    const signingInScreen = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " ⣷  Signing in...",
+    ].join("\n");
+    const loginMenuScreen = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " Select login method:",
+      " > 1. Continue with Google",
+      "   2. Use enterprise SSO",
+      "   ↑/↓ Navigate · enter Select",
+    ].join("\n");
+    let screenMode: "signing_in" | "login_menu" | "error" = "signing_in";
+    let formatCalls = 0;
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "auth-rex-hooks"),
+      env: {},
+      localCacheTtlMs: 0,
+      readProcArgv: async () => ["agy", "--model", "gemini-4-neon"],
+      readProcTty: async () => "/dev/pts/8",
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] }), stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "agy" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "agy" }), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 9000, name: "bash" },
+                foreground: { pid: 9001, name: "agy", argv0: "agy", argv: ["agy", "--model", "gemini-4-neon"], cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "program_status") {
+            return {
+              stdout: JSON.stringify({
+                records: [{ app: "antigravity", state: "blocked", kind: "auth", msg: "Sign in required" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "format") {
+            formatCalls++;
+            if (screenMode === "error") throw new Error("format failed");
+            return {
+              stdout: JSON.stringify({
+                content: screenMode === "signing_in" ? signingInScreen : loginMenuScreen,
+                eof: true,
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    try {
+      const signingIn = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(signingIn.agents[0]?.agent_status).toBe("working");
+      expect(signingIn.agents[0]?.interactive_ready).toBe(false);
+      expect(formatCalls).toBe(1);
+
+      screenMode = "login_menu";
+      const loginPrompt = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(loginPrompt.agents[0]?.agent_status).toBe("blocked");
+
+      screenMode = "error";
+      const failed = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(failed.agents[0]?.agent_status).toBe("blocked");
+    } finally {
+      client.dispose();
+    }
+  });
 });
 
 describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {
@@ -3568,6 +3660,99 @@ describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures re
         PaneReadResultSchema.parse(await client.request("pane.read", { pane_id: firstPane.pane_id }));
       }
       expect(handle.unmatchedCalls).toEqual([]);
+    } finally {
+      client.dispose();
+    }
+  });
+});
+
+describe("Rex sign-in blocked reports (OSC 7501 blocked/auth)", () => {
+  const SPINNER = " ⣷  Signing in...";
+  const BANNER = " Welcome to the Antigravity CLI. You are currently not signed in.";
+  const MENU = [" Select login method:", " > 1. Google OAuth", "   2. Use a Google Cloud project"].join("\n");
+
+  function signInRex() {
+    const state = {
+      format: { content: `${BANNER}\n${SPINNER}` } as Record<string, unknown>,
+      tail: null as Record<string, unknown> | null,
+      failing: null as string | null,
+    };
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "sign-in-rex-hooks"),
+      env: {},
+      localCacheTtlMs: 0,
+      readProcArgv: async () => ["agy"],
+      readProcTty: async () => "/dev/pts/8",
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        const json = (value: unknown) => ({ stdout: JSON.stringify(value), stderr: "" });
+        if (rest[0] === "version") return json({ rex_version: "1.0.1" });
+        if (rest[0] === "ls") return json({ sessions: [{ session_id: "session:s-1", label: "Work" }] });
+        if (rest[0] === "window") return json({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] });
+        if (rest[1] === "ls") {
+          const block = { block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal" };
+          return json({ blocks: [{ ...block, label: "agy" }] });
+        }
+        if (rest[1] !== "call") return json({});
+        const method = rest[rest.indexOf("-b") + 2]!;
+        if (method === state.failing) throw new Error(`${method} failed`);
+        if (method === "pwd") return json("file://host/repo");
+        if (method === "title") return json({ title: "agy" });
+        if (method === "process") {
+          const foreground = { pid: 9001, name: "agy", argv0: "agy", argv: ["agy"], cwd: "/repo" };
+          return json({ child: { pid: 9000, name: "bash" }, foreground });
+        }
+        if (method === "program_status") return json({ records: [{ app: "antigravity", state: "blocked", kind: "auth" }] });
+        if (method === "format") return json({ eof: true, ...state.format });
+        if (method === "blob_read") return json(state.tail);
+        return json({});
+      },
+    });
+    const agent = async () => AgentListResultSchema.parse(await client.request("agent.list")).agents[0]!;
+    return { state, client, agent };
+  }
+
+  it("marks the block unconfirmed until a spinner or an input menu is seen", async () => {
+    const { state, client, agent } = signInRex();
+    try {
+      state.format = { content: BANNER };
+      expect(await agent()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      state.failing = "format";
+      expect(await agent()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      state.failing = null;
+      state.format = { content: `${BANNER}\n${MENU}` };
+      expect((await agent()).blocked_unconfirmed).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it.each(["program_status", "process"])("keeps the screen result while a failed %s call preserves the block", async (method) => {
+    const { state, client, agent } = signInRex();
+    try {
+      expect((await agent()).agent_status).toBe("working");
+      state.failing = method;
+      expect((await agent()).agent_status).toBe("working");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("reads the end of output larger than one format reply, never its head", async () => {
+    const { state, client, agent } = signInRex();
+    const head = `${BANNER}\n${SPINNER}`;
+    const tail = `\n${MENU}`;
+    const total = Buffer.byteLength(head + tail, "utf8");
+    try {
+      state.format = { content: head, id: 7, total, eof: false };
+      state.tail = { id: 7, data: tail, total, eof: true };
+      const prompt = await agent();
+      expect(prompt.agent_status).toBe("blocked");
+      expect(prompt.blocked_unconfirmed).toBeUndefined();
+      // A short tail read leaves only a partial window: never taken as the end of the screen.
+      state.tail = { id: 7, data: "", total, eof: false };
+      expect(await agent()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
     } finally {
       client.dispose();
     }

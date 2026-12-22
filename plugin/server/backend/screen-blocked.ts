@@ -258,6 +258,34 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
   return null;
 }
 
+const AUTH_IN_PROGRESS_SPINNER_RE =
+  /^[\u2801-\u28FF◐◓◑◒✢✳✶✻✽]\s+(?:signing\s+in|logging\s+in|authenticating|verifying(?:\s+(?:account|login|session|credentials|sign[- ]?in))?|checking\s+(?:account|login|auth|credentials|session))(?:\.{0,3}|…)?\s*$/i;
+
+/** A sign-in that is not running on its own: a browser or code step to complete, or a failure. */
+const AUTH_NEEDS_USER_RE =
+  /https?:\/\/|\b(?:authorization|verification|one[- ]time|device)\s+code\b|\b(?:enter|paste)\b.*\bcode\b|\bfail(?:ed|ure)?\b|\berror\b|\bretry(?:ing)?\b|\btry\s+again\b|\bexpired\b/i;
+
+/**
+ * What a screen shows while OSC 7501 reports `state: "blocked", kind: "auth"`: `"in_progress"` for an automatic
+ * credential check (e.g. Antigravity's `⣷  Signing in...`), `"prompt"` for a positively recognised input menu
+ * (`Select login method:`), else `"unconfirmed"` (nothing painted yet, or something else).
+ */
+export type AuthScreen = "in_progress" | "prompt" | "unconfirmed";
+
+/** True for an OSC 7501 record saying the agent is blocked on signing in. */
+export function isAuthBlockedReport(report: { state?: string | null; kind?: string | null } | null | undefined): boolean {
+  return report?.state?.trim().toLowerCase() === "blocked" && report.kind?.trim().toLowerCase() === "auth";
+}
+
+export function classifyAuthScreen(kind: string, plainScreen: string): AuthScreen {
+  if (!plainScreen) return "unconfirmed";
+  if (detectScreenBlockedPrompt(kind, plainScreen) !== null) return "prompt";
+  const bottom8Lines = bottomNonEmptyLines(plainScreen, 8);
+  // Only a spinner that is still the last line is live: anything printed below it has superseded it.
+  if (!AUTH_IN_PROGRESS_SPINNER_RE.test(bottom8Lines.at(-1) ?? "")) return "unconfirmed";
+  return bottom8Lines.some((line) => AUTH_NEEDS_USER_RE.test(line)) ? "unconfirmed" : "in_progress";
+}
+
 /**
  * True when `plainScreen` displays a recognized startup confirmation that must stay terminal-only
  * (`allowScope: "none"`, remote Allow strictly refused) yet is complete and should surface its

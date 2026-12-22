@@ -1050,9 +1050,10 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       new AbortController().signal,
     );
 
-    expect(instanceIdCalls.length).toBeGreaterThanOrEqual(2);
+    expect(instanceIdCalls.filter((c) => c.pid === 500).length).toBeGreaterThanOrEqual(2);
+    expect(instanceIdCalls.some((c) => c.pid === 600)).toBe(true);
     for (const call of instanceIdCalls) {
-      expect(call).toEqual({ pid: 500, options: { fresh: true } });
+      expect(call.options).toEqual({ fresh: true });
     }
 
     expect(prompts).toHaveLength(1);
@@ -1074,6 +1075,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       createdWorkspace: false,
       cwd: "/repo",
       sessionRef: null,
+      freshProcess: { pid: 600, instanceId: "600@t" },
     });
   });
 
