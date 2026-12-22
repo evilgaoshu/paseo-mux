@@ -6,10 +6,10 @@
  * Run with `npm run test:e2e:fake-model`. PR CI pins the Claude Code version (`CLAUDE_CODE_VERSION` in `ci.yml`).
  */
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { muxOverviewRpc } from "../shared/rpc.js";
+import { muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { type FakeAnthropicApi, PROMPT_SUGGESTION, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
 import { hasBackend, hasBinary, type RealBackend, type RealCliSandbox, startRealCliSandbox, waitFor } from "./support/real-cli-sandbox.js";
 
@@ -164,5 +164,30 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       );
       expect(api.userTexts()).not.toContain(PROMPT_SUGGESTION);
     }, 60_000);
+
+    // `/restart` (only offered with a login, so not here) leaves Claude alive without its session file for a second or two.
+    it("the chat pauses while Claude Code's session file is missing, and goes on once it is back", async () => {
+      const sync = async () =>
+        muxChatResyncRpc.output.parse(await sandbox.client.invokePluginRpc("paseo-mux", muxChatResyncRpc.name, { agentId })).status;
+      const sessionsDir = join(sandbox.home, ".claude", "sessions");
+      const files = (await readdir(sessionsDir)).filter((name) => name.endsWith(".json"));
+      expect(files).toHaveLength(1);
+      const file = join(sessionsDir, files[0]!);
+      await rename(file, `${file}.away`);
+      try {
+        // Not "readonly", which would be for good.
+        expect(await waitFor("the chat to notice", async () => {
+          const status = await sync();
+          return status === "idle" ? undefined : status;
+        })).toBe("unknown");
+      } finally {
+        await rename(`${file}.away`, file);
+      }
+      await waitFor("the chat to go on", async () => ((await sync()) === "idle" ? true : undefined));
+
+      await send("after the gap");
+      await waitForReply("reply: after the gap");
+      expect(api.userTexts().filter((text) => text === "after the gap")).toHaveLength(1);
+    }, 90_000);
   });
 });

@@ -61,7 +61,7 @@ export interface ProcessIdentityDeps extends ProcessIdentityReadOptions {
 const execFileAsync = promisify(execFile);
 
 /** `kill(pid, 0)` delivers no signal; ESRCH means no such process, EPERM means it exists but belongs to another user. */
-function pidExists(pid: number): boolean {
+export function pidExists(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

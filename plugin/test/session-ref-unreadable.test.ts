@@ -175,8 +175,16 @@ describe("the agents' own session readers", () => {
       await writeFile(file, partial);
       await expect(readClaudePidSessionId(77, ctx)).rejects.toBeInstanceOf(SessionRefUnreadableError);
     }
-    await rm(file);
-    expect(await readClaudePidSessionId(77, ctx)).toBeNull();
+  });
+
+  // `/restart` deletes the file, and the new program writes it again under the same PID a second or two later.
+  it("claude: a missing file is unreadable while the process lives, and no session once it is gone", async () => {
+    const ctx = { env: { CLAUDE_CONFIG_DIR: dir } };
+    await expect(readClaudePidSessionId(process.pid, ctx)).rejects.toBeInstanceOf(SessionRefUnreadableError);
+    await mkdir(join(dir, "sessions"));
+    await expect(readClaudePidSessionId(process.pid, ctx)).rejects.toBeInstanceOf(SessionRefUnreadableError);
+    // Above every OS pid limit.
+    expect(await readClaudePidSessionId(99_999_999, ctx)).toBeNull();
   });
 
   it.each([["codex", readCodexPidSessionId], ["agy", readAgyPidSessionId]] as const)(
