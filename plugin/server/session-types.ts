@@ -109,6 +109,14 @@ export interface SessionDeps {
   configureTimeoutMs?: number;
   /** Tests: override poll cadence when waiting for a TUI slash configure command to confirm (default 120ms). */
   configurePollMs?: number;
+  /** Tests: override max wait (ms) for re-checking transient startup `working` before the first write (default 1500ms). */
+  startupIdleTimeoutMs?: number;
+  /** Tests: override poll cadence (ms) when re-checking transient startup `working` before the first write (default 150ms). */
+  startupIdlePollMs?: number;
+  /** Tests: override max age (ms) after launch eligible for the startup `working` re-check (default 15000ms). */
+  startupIdleWindowMs?: number;
+  /** Tests: override sleep used during the startup `working` re-check. */
+  startupIdleSleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Tests: override live local process identity reader (default `processInstanceId`). */
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
   /** Connection-scoped read-only subsession registry shared with `provider.ts`. */
@@ -218,6 +226,12 @@ export interface SessionState {
   switchingSession?: boolean;
   /** True while a TUI slash runtime configure command is executing and polling for confirmation (defers reconcile). */
   configuring?: boolean;
+  /** Epoch ms when `session.create()` finished launching this session (`null` for bound/reopened sessions). */
+  launchedAtMs: number | null;
+  /** True once any turn has started or any first-write delivery/rebind has occurred on this session. */
+  hasHadTurn: boolean;
+  /** One-shot latch: true once the startup transient-`working` re-check has run for this session. */
+  startupIdleChecked: boolean;
   tracker: TurnTracker;
 }
 

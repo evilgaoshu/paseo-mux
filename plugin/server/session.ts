@@ -108,6 +108,7 @@ export class MuxHarnessSession {
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
       pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
       discoveredCommands: [], terminalOverlay: "closed", backgroundShellCount: null,
+      launchedAtMs: null, hasHadTurn: false, startupIdleChecked: false,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {
@@ -139,6 +140,8 @@ export class MuxHarnessSession {
     });
   }
   get adapter(): HarnessAdapter { return this.deps.adapter; }
+  /** True when this session launched its agent via `session.create()` (never true for bind/reopen). */
+  get isLaunchedHere(): boolean { return this.launchedHere; }
   /** True for native-ref adapters whose backend `agent_session` may arrive lazily after launch (e.g. on turn 1). */
   get lazySessionRef(): boolean { return this.adapter.binding === "native-ref" && this.adapter.sessionRefTiming === "lazy"; }
   get signal(): AbortSignal { return this.controller.signal; }
@@ -290,6 +293,7 @@ export class MuxHarnessSession {
     const launched = await this.deps.launch(config, this.signal);
     if (this.isAborted) return;
     this.launchedHere = true;
+    this.state.launchedAtMs = this.now();
     this.state.binding = {
       harness: this.adapter.id,
       terminalId: launched.terminalId,
@@ -509,6 +513,7 @@ export class MuxHarnessSession {
       this.state.connected = false;
     }
     if (history === "replay") this.subsessions.emitPreparedReplay();
+    if (this.launchedHere) this.state.launchedAtMs = this.now();
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
     if (active) {
       // Live loop's initial reconcile emits `session.usage` / `session.metrics` after `session.ready`,
@@ -739,6 +744,7 @@ export class MuxHarnessSession {
     this.state.staleWorking = null;
     this.state.turnBaselineEndId = null;
     this.state.workingSeen = false;
+    this.state.hasHadTurn = true;
     this.state.uncorrelatedPrompts = [];
     this.clearPendingSteers();
     this.subsessions.onParentRebind();

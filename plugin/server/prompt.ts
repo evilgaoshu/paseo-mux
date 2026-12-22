@@ -26,6 +26,7 @@ import {
 } from "./prompt-idempotency.js";
 import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
+import { reportBusyVerdictFailure, waitForStartupIdleBeforeFirstWrite } from "./prompt-startup-idle.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
 import { answerEndedSteer, EndedTurnLedger } from "./ended-turn-ledger.js";
 import {
@@ -119,6 +120,8 @@ export function classifyPromptDelivery(result: unknown, error: unknown, expect: 
 export class PromptController {
   /** The submission being admitted/delivered; a Stop that arrives meanwhile waits for it (see `interrupt`). */
   private inFlight: Promise<void> | null = null;
+  /** Cancels any sleeping startup-idle re-check immediately when Stop or session close arrives. */
+  private startupIdleAbort: AbortController | null = null;
   private readonly idempotency: PromptIdempotencyStore;
   private readonly interrupts: PromptInterruptController;
   /**
@@ -264,6 +267,8 @@ export class PromptController {
 
   /** Release cached results and wake any pending duplicate waiters when the session closes. */
   close(): void {
+    this.startupIdleAbort?.abort();
+    this.startupIdleAbort = null;
     this.idempotency.clear();
     this.inFlight = null;
     this.writtenNotSubmittedFormat = null;
@@ -496,8 +501,10 @@ export class PromptController {
     /** A nested admission took over and has already released `admitting`, which may belong to another prompt by now. */
     let handedOver = false;
     let pastedCount = 0;
+    const pollAbort = !isSteer ? new AbortController() : null;
+    if (pollAbort) this.startupIdleAbort = pollAbort;
     try {
-      const agent = await session.validateAgent();
+      let agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected) {
         if (!session.isAborted) fail("The bound native agent is unavailable; input was not sent", "not_written", "agent_unavailable");
         return;
@@ -512,7 +519,7 @@ export class PromptController {
       }
       const liveOverlayMsg = terminalOverlayBlockMessage(state.terminalOverlay);
       if (liveOverlayMsg) return fail(liveOverlayMsg, "not_written", "terminal_overlay_open");
-      const snapshot = state.snapshot;
+      let snapshot = state.snapshot;
       // An unreadable transcript cannot confirm delivery or turn state; say why instead of "unknown turn".
       if (session.adapter.turnEvidence === "transcript" && snapshot?.unreadable) {
         return fail(
@@ -521,7 +528,7 @@ export class PromptController {
           snapshot.unreadable === "oversized" ? "transcript_oversized" : "transcript_unsafe",
         );
       }
-      const baselineUserIds = new Set(snapshot?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
+      let baselineUserIds = new Set(snapshot?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
           if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) { handedOver = true; return; }
@@ -543,31 +550,34 @@ export class PromptController {
           transcriptReadFailed: session.live.transcriptReadFailed,
         });
         if (verdict.kind !== "idle") {
-          if (verdict.reason === "status_working") {
-            session.live.syncBusyFromValidation(agent);
-          } else if (verdict.reason === "status_blocked") {
-            session.approvals.observeStatus("blocked");
-          } else if (verdict.kind === "unknown" && verdict.disagreed) {
-            session.live.reportUnknownVerdict(verdict);
+          if (verdict.reason === "status_working" && pollAbort) {
+            const settled = await waitForStartupIdleBeforeFirstWrite({
+              session,
+              generation,
+              initialAgent: agent,
+              initialVerdict: verdict,
+              isSteer,
+              cancelSignal: pollAbort.signal,
+            });
+            if (this.startupIdleAbort === pollAbort) this.startupIdleAbort = null;
+            if (settled.kind === "aborted") return;
+            if (settled.kind === "fail") {
+              if (!session.isAborted) fail(settled.message, "not_written", settled.reason);
+              return;
+            }
+            if (settled.kind === "busy") {
+              reportBusyVerdictFailure(session, settled.agent, state.snapshot, settled.verdict, fail);
+              return;
+            }
+            agent = settled.agent;
+            snapshot = state.snapshot;
+            baselineUserIds = new Set(snapshot?.items.filter((item) => item.type === "user_message").map((item) => item.id) ?? []);
+          } else {
+            reportBusyVerdictFailure(session, agent, snapshot, verdict, fail);
+            return;
           }
-          if (verdict.reason === "status_blocked") {
-            return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
-          }
-          if (verdict.reason === "transcript_unreadable") {
-            return fail(
-              snapshot?.unreadable
-                ? unreadableTranscriptPromptError(snapshot.unreadable, session.adapter.label)
-                : "The native transcript could not be read; check the terminal before sending.",
-              "not_written",
-              snapshot?.unreadable === "oversized"
-                ? "transcript_oversized"
-                : snapshot?.unreadable === "unsafe"
-                  ? "transcript_unsafe"
-                  : "transcript_unreadable",
-            );
-          }
-          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
         }
+        if (pollAbort && this.startupIdleAbort === pollAbort) this.startupIdleAbort = null;
       }
       const occupant = state.binding.occupant;
       const ref = state.binding.sessionRef;
@@ -627,30 +637,8 @@ export class PromptController {
             transcriptReadFailed: session.live.transcriptReadFailed,
           });
           if (postVerdict.kind !== "idle") {
-            if (postVerdict.reason === "status_working") {
-              session.live.syncBusyFromValidation(postSaveAgent);
-            } else if (postVerdict.reason === "status_blocked") {
-              session.approvals.observeStatus("blocked");
-            } else if (postVerdict.kind === "unknown" && postVerdict.disagreed) {
-              session.live.reportUnknownVerdict(postVerdict);
-            }
-            if (postVerdict.reason === "status_blocked") {
-              return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
-            }
-            if (postVerdict.reason === "transcript_unreadable") {
-              return fail(
-                state.snapshot?.unreadable
-                  ? unreadableTranscriptPromptError(state.snapshot.unreadable, session.adapter.label)
-                  : "The native transcript could not be read; check the terminal before sending.",
-                "not_written",
-                state.snapshot?.unreadable === "oversized"
-                  ? "transcript_oversized"
-                  : state.snapshot?.unreadable === "unsafe"
-                    ? "transcript_unsafe"
-                    : "transcript_unreadable",
-              );
-            }
-            return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
+            reportBusyVerdictFailure(session, postSaveAgent, state.snapshot, postVerdict, fail);
+            return;
           }
         }
         activeAgent = postSaveAgent;
@@ -677,6 +665,7 @@ export class PromptController {
       };
       const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
       if (!isSteer && slash?.effect === "local") {
+        state.hasHadTurn = true;
         await deliverLocalSlashCommand({
           session, generation, clientMessageId: prompt.clientMessageId, commandLabel: slash.commandLabel,
           activeAgent, target, text: fallbackText, ctx, progress, fail,
@@ -685,6 +674,7 @@ export class PromptController {
         return;
       }
       if (!isSteer && slash?.effect === "session") {
+        state.hasHadTurn = true;
         await deliverSessionSlashCommand({
           session, generation, clientMessageId: prompt.clientMessageId, commandLabel: slash.commandLabel,
           occupantPid: occupant.pid, target, rawText, text: fallbackText, ctx, progress, fail,
@@ -735,6 +725,7 @@ export class PromptController {
 
       let outcome: PromptDelivery;
       let deliveryReason: string | undefined;
+      state.hasHadTurn = true;
       progress.deliveryStarted = true;
       if (bracketedPasteMode !== null) {
         const delivery = await deliverBracketedImagePrompt({
@@ -884,11 +875,13 @@ export class PromptController {
         );
       }
     } finally {
+      if (pollAbort && this.startupIdleAbort === pollAbort) this.startupIdleAbort = null;
       if (!handedOver) state.admitting = false;
     }
   }
 
   async interrupt(requestId: string): Promise<void> {
+    this.startupIdleAbort?.abort();
     await this.interrupts.interrupt(requestId, this.inFlight);
   }
 }

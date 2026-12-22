@@ -97,6 +97,7 @@ export class LiveSession {
   get transcriptReadFailed(): boolean { return this.lastTranscriptReadFailed; }
 
   observeTurn(turnId: string, state: string): void {
+    this.session.state.hasHadTurn = true;
     if (state === "started") {
       this.screenTurn = null;
       if (this.session.state.pending) this.session.state.pending.accepted = true;
