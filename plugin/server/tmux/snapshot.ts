@@ -202,8 +202,8 @@ export class TmuxSnapshotStore {
 
   /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
   async snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
-    const { panes, agents } = await this.get(options, fresh);
-    return { panes, agents };
+    const { panes, agents, paneOverlayTokens } = await this.get(options, fresh);
+    return { panes, agents, ...(paneOverlayTokens ? { paneOverlayTokens } : {}) };
   }
 
   /** `force` bypasses the cache and the shared in-flight fetch (a live capture with the caller's own signal). */
@@ -441,6 +441,7 @@ export class TmuxSnapshotStore {
     pane: PaneInfo;
     agent: AgentInfo | null;
     screenStatus: AgentStatus;
+    overlayToken: string | null;
     hookOutcome?: HookStatusResolutionOutcome;
   } {
     const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
@@ -491,7 +492,7 @@ export class TmuxSnapshotStore {
     };
 
     if (detectedKind === null && !state.launchPending) {
-      return { pane, agent: null, screenStatus, ...(hookOutcome ? { hookOutcome } : {}) };
+      return { pane, agent: null, screenStatus, overlayToken: null, ...(hookOutcome ? { hookOutcome } : {}) };
     }
     const agent: AgentInfo = {
       terminal_id: nsPaneId,
@@ -521,7 +522,8 @@ export class TmuxSnapshotStore {
       revision: state.revision,
       ...(preservedUnknown ? { stale: true } : {}),
     };
-    return { pane, agent, screenStatus, ...(hookOutcome ? { hookOutcome } : {}) };
+    const overlayToken = `${state.panelOpen ? "1" : "0"}:${state.panelChangeSeq}`;
+    return { pane, agent, screenStatus, overlayToken, ...(hookOutcome ? { hookOutcome } : {}) };
   }
 
   private async captureSnapshot(options: RequestOptions): Promise<TmuxCachedSnapshot> {
@@ -561,6 +563,7 @@ export class TmuxSnapshotStore {
 
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
+    const paneOverlayTokens = new Map<string, string>();
     const processByPaneId = new Map<string, PaneProcessInfo>();
     const paneStateByPaneId = new Map<string, TmuxPaneState>();
     const shadowTargets: Array<{ entry: EnrichedPane; screenStatus: AgentStatus; hookStatus?: HookDerivedStatus }> = [];
@@ -574,11 +577,14 @@ export class TmuxSnapshotStore {
         height: entry.raw.height,
       });
       const hookResult = preferHook ? hookResultByPaneId.get(entry.nsPaneId) : undefined;
-      const { pane, agent, screenStatus, hookOutcome } = this.buildPane(entry, hookResult);
+      const { pane, agent, screenStatus, overlayToken, hookOutcome } = this.buildPane(entry, hookResult);
       if (preferHook) {
         this.recordHookResolution(entry, screenStatus, hookResult, hookOutcome);
       }
       panes.push(pane);
+      if (overlayToken !== null) {
+        paneOverlayTokens.set(entry.nsPaneId, overlayToken);
+      }
       if (agent) {
         agents.push(agent);
         if (entry.detectedKind === "claude" && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null) {
@@ -593,7 +599,7 @@ export class TmuxSnapshotStore {
       await this.observeHookShadow(shadowTargets, fetchedAt);
     }
 
-    return { panes, agents, processByPaneId, paneStateByPaneId, fetchedAt };
+    return { panes, agents, paneOverlayTokens, processByPaneId, paneStateByPaneId, fetchedAt };
   }
 
   /**
