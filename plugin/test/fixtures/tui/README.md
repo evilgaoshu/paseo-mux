@@ -24,7 +24,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `claude` | `2.1.352` | `question-other-cursor-{nano,vscode}` | `blocked` | `AskUserQuestion` `EDITOR=nano`/`code --wait` (`edit in nano`/`VS Code`) | Same |
 | `claude` | `2.1.352` | `question-wrapped-cjk` | `blocked` | `AskUserQuestion` wrapped CJK question & options | Same |
 | `claude` | `2.1.352` | `slash-config-{collapsed,search,no-results}-80x24`, `slash-config-short-80x12`, `slash-config-expanded-120x70`, `slash-status-80x24` | `idle` | `/config` & `/status` panels (`▔` top rule, `esc to go back`/`esc to clear`, short/scrolled footers) | Isolated `CLAUDE_CONFIG_DIR` + placeholder key |
-| `claude` | `2.1.353` | `background-shell-*` | `idle` | Footer `· N shell(s)` (`run_in_background`); `-statusline*` with a custom `statusLine` above it | Loopback fake API |
+| `claude` | `2.1.353` | `background-shell-*` | `idle` | Footer `· N shell(s)` (`run_in_background`), + `statusLine` | Loopback fake API |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
 | `codex` | `codex-cli 0.179.0` | `slash-resume-80x24` | `idle` | `/resume` (`enter resume   esc exit`) | Isolated `CODEX_HOME` + placeholder key |
