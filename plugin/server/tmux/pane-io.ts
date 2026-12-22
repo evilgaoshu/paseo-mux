@@ -85,6 +85,12 @@ export interface TmuxPaneIoDeps {
 const NEW_PANE_SHELL_READY_TIMEOUT_MS = 2_000;
 const NEW_PANE_SHELL_POLL_MS = 50;
 const NEW_PANE_SHELL_MAX_ATTEMPTS = Math.ceil(NEW_PANE_SHELL_READY_TIMEOUT_MS / NEW_PANE_SHELL_POLL_MS);
+/**
+ * Text payloads up to this UTF-8 byte length go as a positional argument (`set-buffer` or `send-keys -l`);
+ * larger payloads stream over stdin via `load-buffer -b <name> -` so they never hit tmux's 16 KiB `imsg`
+ * command ceiling (`command too long`) or Linux's 128 KiB per-argument `MAX_ARG_STRLEN` (`E2BIG`).
+ */
+export const TMUX_ARGV_TEXT_MAX_BYTES = 8 * 1024;
 
 /** Pane reads and writes: screen capture, keys, text, agent launch, prompt delivery and renaming. */
 export class TmuxPaneIo {
@@ -213,6 +219,41 @@ export class TmuxPaneIo {
     }
   }
 
+  private async pasteViaNamedBuffer(
+    rawPane: string,
+    payload: string,
+    options: {
+      bracketed: boolean;
+      useStdin: boolean;
+      signal?: AbortSignal;
+      verifyBeforePaste?: () => Promise<void>;
+    },
+  ): Promise<void> {
+    const bufName = `p4h-${process.pid}-${++this.bufferSeq}`;
+    // Literal mode uses `-r` (raw: no LF->CR rewrite) and omits `-p` (no bracketed paste wrappers), matching
+    // `send-keys -l` byte-for-byte even when the pane has enabled DECSET 2004.
+    const pasteArgs = options.bracketed
+      ? ["paste-buffer", "-p", "-d", "-b", bufName, "-t", rawPane]
+      : ["paste-buffer", "-d", "-r", "-b", bufName, "-t", rawPane];
+    try {
+      if (options.useStdin) {
+        await this.execTmux(["load-buffer", "-b", bufName, "-"], {
+          stdin: payload,
+          signal: options.signal,
+        });
+      } else {
+        await this.execTmux(["set-buffer", "-b", bufName, "--", payload], { signal: options.signal });
+      }
+      if (options.verifyBeforePaste) {
+        await options.verifyBeforePaste();
+      }
+      await this.execTmux(pasteArgs, { signal: options.signal });
+    } catch (error) {
+      await this.execTmux(["delete-buffer", "-b", bufName]).catch(() => undefined);
+      throw error;
+    }
+  }
+
   async sendText(
     paneId: string,
     text: string,
@@ -240,14 +281,13 @@ export class TmuxPaneIo {
         );
       }
       await this.assertPaneWritable(paneId, rawPane, options);
-      const bufName = `p4h-${process.pid}-${++this.bufferSeq}`;
-      await this.execTmux(["set-buffer", "-b", bufName, "--", safeText], { signal: options.signal });
-      try {
-        await this.execTmux(["paste-buffer", "-p", "-d", "-b", bufName, "-t", rawPane], { signal: options.signal });
-      } catch (error) {
-        await this.execTmux(["delete-buffer", "-b", bufName]).catch(() => undefined);
-        throw error;
-      }
+      const useStdin = Buffer.byteLength(safeText, "utf8") > TMUX_ARGV_TEXT_MAX_BYTES;
+      await this.pasteViaNamedBuffer(rawPane, safeText, {
+        bracketed: true,
+        useStdin,
+        signal: options.signal,
+        verifyBeforePaste: useStdin ? () => this.assertPaneWritable(paneId, rawPane, options) : undefined,
+      });
       this.snapshots.invalidate();
       return { type: "ok" };
     }
@@ -258,7 +298,16 @@ export class TmuxPaneIo {
       );
     }
     await this.assertPaneWritable(paneId, rawPane, options);
-    await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", text], { signal: options.signal });
+    if (Buffer.byteLength(text, "utf8") > TMUX_ARGV_TEXT_MAX_BYTES) {
+      await this.pasteViaNamedBuffer(rawPane, text, {
+        bracketed: false,
+        useStdin: true,
+        signal: options.signal,
+        verifyBeforePaste: () => this.assertPaneWritable(paneId, rawPane, options),
+      });
+    } else {
+      await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", text], { signal: options.signal });
+    }
     this.snapshots.invalidate();
     return { type: "ok" };
   }
@@ -478,8 +527,12 @@ export class TmuxPaneIo {
     // A literal newline acts as Enter (submitting the first line early) and a literal Tab can trigger
     // completion or mode toggles: send prompts containing CR/LF/Tab as one bracketed paste, then press Enter once.
     // Harnesses that mistake fast typing for a paste ask for a real one through `bracketed`.
+    const sendTextOptions: SendTextOptions =
+      params.expectedPid !== undefined ? { ...options, expectedPid: params.expectedPid } : options;
     if (params.bracketed === true || /[\r\n\t]/.test(params.text)) {
-      await this.sendText(agent.pane_id, params.text, options, true);
+      await this.sendText(agent.pane_id, params.text, sendTextOptions, true);
+    } else if (Buffer.byteLength(params.text, "utf8") > TMUX_ARGV_TEXT_MAX_BYTES) {
+      await this.sendText(agent.pane_id, params.text, sendTextOptions, false);
     } else {
       await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", params.text], { signal: options.signal });
     }

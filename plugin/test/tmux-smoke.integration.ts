@@ -1280,4 +1280,119 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
     }
   }, 30_000);
+
+  it("delivers 180,000-byte UTF-8 text via load-buffer in bracketed, literal, and agentPrompt modes against real tmux without stray buffers (#546)", async () => {
+    const probes = createAgentProbeTable([
+      {
+        kind: "claude",
+        isProcess: (proc) =>
+          proc.foreground_processes.some(
+            (p) =>
+              p.pid === proc.foreground_process_group_id &&
+              [p.name, p.argv0 ?? "", p.cmdline ?? ""].some(
+                (value) => value.includes("long-utf8-receiver.mjs") || /(?:^|\/)node$/.test(value),
+              ),
+          ),
+      },
+    ]);
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-long-utf8"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      promptEnterDelayMs: 50,
+      snapshotCacheTtlMs: 0,
+      probes,
+    });
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+
+    const recvScript = join(workDir, "long-utf8-receiver.mjs");
+    const captureFile = join(workDir, "long-utf8-captured.bin");
+    await writeFile(captureFile, "", "utf8");
+    await writeFile(
+      recvScript,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "const outPath = process.argv[2];",
+        "process.stdin.setRawMode(true);",
+        // Enable DECSET 2004 bracketed-paste mode so we can prove literal mode omits paste brackets while bracketed mode includes them.
+        'process.stdout.write("\\x1b[?2004hReady\\n? for shortcuts\\n");',
+        'process.stdin.on("data", (chunk) => appendFileSync(outPath, chunk));',
+        "setInterval(() => {}, 10_000);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "long-utf8" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const paneId = createdWs.root_pane.pane_id;
+    const readVisible = async () =>
+      PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi: true })).read.text;
+
+    const waitForBytes = async (expectedBytes: number, timeoutMs = 10_000): Promise<Buffer> => {
+      const deadline = Date.now() + timeoutMs;
+      let buf = Buffer.alloc(0);
+      while (Date.now() < deadline) {
+        buf = await readFile(captureFile);
+        if (buf.byteLength >= expectedBytes) return buf;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return buf;
+    };
+
+    try {
+      const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(recvScript)} ${JSON.stringify(captureFile)}`;
+      await client.sendText(paneId, cmd, {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+      await waitForOutput(readVisible, "? for shortcuts");
+
+      let fgPid = 0;
+      const pidDeadline = Date.now() + 5000;
+      while (Date.now() < pidDeadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+        const candidate = proc.foreground_process_group_id ?? 0;
+        if (candidate > 0 && candidate !== (proc.shell_pid ?? 0)) {
+          fgPid = candidate;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(fgPid).toBeGreaterThan(0);
+
+      const longUtf8 = "长文本".repeat(20000);
+      expect(Buffer.byteLength(longUtf8, "utf8")).toBe(180000);
+
+      // 1. Bracketed sendText (180,000 UTF-8 bytes) arrives wrapped in DECSET 2004 brackets.
+      await writeFile(captureFile, "", "utf8");
+      await client.sendText(paneId, longUtf8, { expectedPid: fgPid }, true);
+      const expectedBracketed = Buffer.from(`\x1b[200~${longUtf8}\x1b[201~`, "utf8");
+      const gotBracketed = await waitForBytes(expectedBracketed.byteLength);
+      expect(gotBracketed.equals(expectedBracketed)).toBe(true);
+
+      // 2. Literal sendText (180,016 UTF-8 bytes with LF/CR/Tab) arrives verbatim with LF preserved as 0x0a and NO paste brackets.
+      await writeFile(captureFile, "", "utf8");
+      const longLiteral = `line1\nline2\rc\td${longUtf8}`;
+      await client.sendText(paneId, longLiteral, { expectedPid: fgPid }, false);
+      const expectedLiteral = Buffer.from(longLiteral, "utf8");
+      const gotLiteral = await waitForBytes(expectedLiteral.byteLength);
+      expect(gotLiteral.equals(expectedLiteral)).toBe(true);
+
+      // 3. Single-line agentPrompt (180,000 UTF-8 bytes, bracketed unset) arrives verbatim followed by one CR (Enter).
+      await writeFile(captureFile, "", "utf8");
+      await client.agentPrompt({ target: paneId, text: longUtf8, expectedPid: fgPid });
+      const expectedPrompt = Buffer.from(`${longUtf8}\r`, "utf8");
+      const gotPrompt = await waitForBytes(expectedPrompt.byteLength);
+      expect(gotPrompt.equals(expectedPrompt)).toBe(true);
+
+      // 4. Named paste buffers were cleaned up on completion (no stray `p4h-*` buffers left in tmux).
+      const buffersOut = await execFileAsync("tmux", ["list-buffers"], { env: tmuxEnv, timeout: 5000 })
+        .then((r) => r.stdout)
+        .catch(() => "");
+      expect(buffersOut).not.toContain("p4h-");
+    } finally {
+      await client.closeWorkspace(workspaceId).catch(() => undefined);
+      client.dispose();
+    }
+  }, 25_000);
 });
