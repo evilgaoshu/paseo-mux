@@ -1232,7 +1232,7 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
 
     expect(claudeAdapter.quotaCache?.path(host)).toBe(claudeQuotaCachePath(host));
     expect(claudeAdapter.refreshQuota).toBeUndefined();
-    expect(claudeAdapter.quotaEmptyHint).toBe("Install Hooks, then run a turn");
+    expect(claudeAdapter.quotaEmptyHint).toBe("Needs Hooks and a Pro/Max/Ultra plan");
     expect(claudeAdapter.quotaRefreshHint).toBeUndefined();
 
     expect(typeof codexAdapter.readQuota).toBe("function");
