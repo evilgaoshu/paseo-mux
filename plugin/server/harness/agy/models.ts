@@ -47,7 +47,10 @@ interface GroupedAgyModel {
   rawLabels: Map<string, string>;
 }
 
-/** Resolve known context window size (in tokens) for an Antigravity model ID. */
+/** Default auto-compact window that `agy /context` counts usage against on 1M-window models. */
+export const AGY_DEFAULT_AUTO_COMPACT_WINDOW = 512_000;
+
+/** Resolve known native context window size (in tokens) for an Antigravity model ID. */
 export function agyContextWindowMaxTokens(model: string | undefined): number | undefined {
   if (!model) return undefined;
   const normalized = model.trim().toLowerCase().replace(/^[^/]+\//, "");
@@ -57,6 +60,49 @@ export function agyContextWindowMaxTokens(model: string | undefined): number | u
   }
   if (/^(?:gpt-|o3(?:\b|[-_])|o4(?:\b|[-_]))/.test(normalized)) return 200_000;
   return undefined;
+}
+
+/**
+ * Parse `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`800000`, `800K`, `1M`, or `80%`) against a model's native window.
+ * Invalid or non-positive values return `undefined`.
+ */
+export function parseAgyAutoCompactOverride(value: string | undefined, modelLimit: number): number | undefined {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!trimmed || !Number.isFinite(modelLimit) || modelLimit <= 0) return undefined;
+  const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(trimmed);
+  if (pctMatch) {
+    const pct = Number(pctMatch[1]);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return undefined;
+    return Math.min(modelLimit, Math.max(1, Math.round((modelLimit * pct) / 100)));
+  }
+  const absMatch = /^(\d+(?:\.\d+)?)([km]?)$/i.exec(trimmed);
+  if (!absMatch) return undefined;
+  const unit = absMatch[2]!.toLowerCase();
+  const tokens = Math.round(Number(absMatch[1]) * (unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1));
+  return Number.isSafeInteger(tokens) && tokens > 0 ? Math.min(modelLimit, tokens) : undefined;
+}
+
+export interface AgyWindowInput {
+  readonly model: string | undefined;
+  readonly usedTokens?: number;
+  /** Value of `AGY_CLI_AUTO_COMPACT_OVERRIDE` from the local host environment, when known. */
+  readonly autoCompactOverride?: string;
+}
+
+/**
+ * The window `agy /context` counts usage against: the auto-compact window (`512k` server default or
+ * `AGY_CLI_AUTO_COMPACT_OVERRIDE`), capped at the model's native window.
+ *
+ * A pane started in a shell with a higher `AGY_CLI_AUTO_COMPACT_OVERRIDE` is not visible to the daemon,
+ * so usage above the assumed window falls back to the model's native window.
+ */
+export function agyEffectiveContextWindow(input: AgyWindowInput): number | undefined {
+  const limit = agyContextWindowMaxTokens(input.model);
+  if (limit === undefined) return undefined;
+  const usedTokens = input.usedTokens ?? 0;
+  const override = parseAgyAutoCompactOverride(input.autoCompactOverride, limit);
+  const window = override ?? Math.min(limit, AGY_DEFAULT_AUTO_COMPACT_WINDOW);
+  return window >= limit || usedTokens > window ? limit : window;
 }
 
 /**

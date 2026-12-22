@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EMPTY_SUMMARY, TranscriptSummaryCache } from "../server/activity.js";
 import { foldAgyTranscriptLines } from "../server/harness/agy/activity.js";
 import {
+  agyAdapter,
   createAgyIncrementalParser,
   openAgyTranscript,
   parseAgySnapshot,
@@ -21,7 +22,13 @@ import {
   observeAgyEntries,
   parseAgyEntries,
 } from "../server/harness/agy/transcript.js";
-import { normalizeAgyModelConfig, splitAgyModelEffort } from "../server/harness/agy/models.js";
+import {
+  AGY_DEFAULT_AUTO_COMPACT_WINDOW,
+  agyEffectiveContextWindow,
+  normalizeAgyModelConfig,
+  parseAgyAutoCompactOverride,
+  splitAgyModelEffort,
+} from "../server/harness/agy/models.js";
 
 let tempDir: string;
 
@@ -887,7 +894,7 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       cachedInputTokens: 118633,
       outputTokens: 710,
       contextWindowUsedTokens: 120498,
-      contextWindowMaxTokens: 1_000_000,
+      contextWindowMaxTokens: AGY_DEFAULT_AUTO_COMPACT_WINDOW,
     });
 
     // Non-effort model IDs and bare effort tokens must stay intact (never stripped to empty).
@@ -955,6 +962,82 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       });
     } finally {
       reader.close();
+    }
+  });
+
+  it("counts Antigravity context usage against the 512k auto-compact window and honors AGY_CLI_AUTO_COMPACT_OVERRIDE on local panes only", async () => {
+    expect(agyEffectiveContextWindow({ model: "gemini-4-neon-high", usedTokens: 16_800 })).toBe(512_000);
+    expect(agyEffectiveContextWindow({ model: "claude-opus-4-6[1m]", usedTokens: 100_000 })).toBe(512_000);
+    expect(agyEffectiveContextWindow({ model: "claude-sonnet-4-6", usedTokens: 50_000 })).toBe(200_000);
+    expect(agyEffectiveContextWindow({ model: "gpt-5", usedTokens: 50_000 })).toBe(200_000);
+    expect(agyEffectiveContextWindow({ model: "custom-local-model", usedTokens: 50_000 })).toBeUndefined();
+
+    // Usage above the assumed auto-compact window falls back to the model's native window.
+    expect(agyEffectiveContextWindow({ model: "gemini-4-neon", usedTokens: 512_001 })).toBe(1_000_000);
+    expect(
+      agyEffectiveContextWindow({ model: "gemini-4-neon", usedTokens: 600_000, autoCompactOverride: "500K" }),
+    ).toBe(1_000_000);
+
+    // Parses absolute, K/M-scaled, and percentage overrides, capping at the model limit and ignoring invalid values.
+    expect(parseAgyAutoCompactOverride("800000", 1_000_000)).toBe(800_000);
+    expect(parseAgyAutoCompactOverride("800K", 1_000_000)).toBe(800_000);
+    expect(parseAgyAutoCompactOverride("80%", 1_000_000)).toBe(800_000);
+    expect(parseAgyAutoCompactOverride("80%", 200_000)).toBe(160_000);
+    expect(parseAgyAutoCompactOverride("1M", 1_000_000)).toBe(1_000_000);
+    expect(parseAgyAutoCompactOverride("2M", 1_000_000)).toBe(1_000_000);
+    expect(parseAgyAutoCompactOverride("0", 1_000_000)).toBeUndefined();
+    expect(parseAgyAutoCompactOverride("120%", 1_000_000)).toBeUndefined();
+    expect(parseAgyAutoCompactOverride("not-a-size", 1_000_000)).toBeUndefined();
+
+    expect(
+      agyEffectiveContextWindow({ model: "gemini-4-neon", usedTokens: 20_000, autoCompactOverride: "80%" }),
+    ).toBe(800_000);
+    expect(
+      agyEffectiveContextWindow({ model: "gemini-4-neon", usedTokens: 20_000, autoCompactOverride: "invalid" }),
+    ).toBe(512_000);
+
+    // Local openAgyTranscript reads AGY_CLI_AUTO_COMPACT_OVERRIDE from agyHost.env; remote panes ignore it.
+    const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const host = { home: tempDir, env: { AGY_DATA_DIR: tempDir, AGY_CLI_AUTO_COMPACT_OVERRIDE: "800K" } };
+    const logsDir = join(tempDir, "brain", id, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      fullPath,
+      jsonl([
+        { step_index: 1, type: "USER_INPUT", status: "DONE", content: "hi" },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          input_tokens: 16_800,
+          cache_read_tokens: 0,
+          output_tokens: 120,
+          content: "hello",
+        },
+      ]),
+    );
+
+    const localLocator = await agyAdapter.resolveTranscript({ kind: "id", value: id }, host);
+    const remoteLocator = await agyAdapter.resolveTranscript({ kind: "id", value: id }, { ...host, remote: true });
+    expect(localLocator?.remote).toBeUndefined();
+    expect(remoteLocator?.remote).toBe(true);
+
+    const localReader = openAgyTranscript(localLocator!, { pollMs: 50 });
+    const remoteReader = openAgyTranscript(remoteLocator!, { pollMs: 50 });
+    try {
+      expect((await localReader.snapshot()).usage).toMatchObject({
+        contextWindowUsedTokens: 16_800,
+        contextWindowMaxTokens: 800_000,
+      });
+      expect((await remoteReader.snapshot()).usage).toMatchObject({
+        contextWindowUsedTokens: 16_800,
+        contextWindowMaxTokens: 512_000,
+      });
+    } finally {
+      localReader.close();
+      remoteReader.close();
     }
   });
 

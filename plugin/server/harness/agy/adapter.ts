@@ -36,12 +36,15 @@ import {
   observeAgyEntries,
   parseAgyEntries,
   type AgyEntry,
+  type AgyObservationOptions,
   type AgyObservationState,
 } from "./transcript.js";
 
 export interface AgyTranscriptLocator extends TranscriptLocator {
   readonly agyRef?: AgentSessionRef;
   readonly agyHost?: AgyPathContext;
+  /** True when the bound pane is on a remote host (local host env overrides must not apply). */
+  readonly remote?: boolean;
 }
 
 const AGY_BINARY_NAMES = new Set(["agy", "antigravity", "antigravity-cli"]);
@@ -95,10 +98,11 @@ export function parseAgySnapshot(
   lines: readonly string[],
   namespace: string,
   updatedAt?: string,
+  options?: AgyObservationOptions,
 ): ParsedJsonlSnapshot {
   const entries = parseAgyEntries(lines);
   const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
-  const observed = observeAgyEntries(entries);
+  const observed = observeAgyEntries(entries, options);
   const chainIds: string[] = [];
   appendAgyChainIds(chainIds, new Map(), entries);
   return {
@@ -116,7 +120,10 @@ export function parseAgySnapshot(
   };
 }
 
-export function createAgyIncrementalParser(namespace: string): IncrementalJsonlParser<AgyIncrementalState> {
+export function createAgyIncrementalParser(
+  namespace: string,
+  options?: AgyObservationOptions,
+): IncrementalJsonlParser<AgyIncrementalState> {
   return {
     createState: () => ({
       timeline: createAgyTimelineState(namespace),
@@ -133,7 +140,7 @@ export function createAgyIncrementalParser(namespace: string): IncrementalJsonlP
     },
     chainGeneration: () => 0,
     toSnapshot(state, { updatedAt }) {
-      const observed = agyObservationFromState(state.observation);
+      const observed = agyObservationFromState(state.observation, options);
       const chainIds = [...state.chainIds];
       return {
         items: [...state.timeline.items],
@@ -160,18 +167,21 @@ export function openAgyTranscript(
   const namespace = `agy:${locator.nativeSessionKey}`;
   const ref: AgentSessionRef = locator.agyRef ?? { kind: "path", value: locator.path };
   const host = locator.agyHost;
+  // A remote pane runs on another host's environment; only the server default applies there.
+  const autoCompactOverride =
+    locator.remote === true ? undefined : (host?.env ?? process.env).AGY_CLI_AUTO_COMPACT_OVERRIDE;
 
   return openJsonlTranscript({
     resolvePath: (signal) => resolveAgyTranscriptPath(ref, host, { requireExists: true, signal }),
     pollMs: options.pollMs,
-    incremental: createAgyIncrementalParser(namespace),
+    incremental: createAgyIncrementalParser(namespace, { autoCompactOverride }),
   });
 }
 
 type AgyAdapter = HarnessAdapter & {
   resolveTranscript(
     ref: AgentSessionRef | null,
-    ctx?: AgyPathContext & { cwd?: string },
+    ctx?: AgyPathContext & { cwd?: string; remote?: boolean },
   ): Promise<AgyTranscriptLocator | null>;
 };
 
@@ -216,7 +226,7 @@ export const agyAdapter: AgyAdapter = {
   },
   async resolveTranscript(
     ref: AgentSessionRef | null,
-    ctx?: AgyPathContext & { cwd?: string },
+    ctx?: AgyPathContext & { cwd?: string; remote?: boolean },
   ): Promise<AgyTranscriptLocator | null> {
     if (!ref) return null;
     const hostCtx: AgyPathContext | undefined =
@@ -233,6 +243,7 @@ export const agyAdapter: AgyAdapter = {
         nativeSessionKey: normalized,
         agyRef: { kind: "path", value: normalized },
         ...(hostCtx ? { agyHost: hostCtx } : {}),
+        ...(ctx?.remote ? { remote: true } : {}),
       };
     }
     const candidates = agyTranscriptCandidates(ref.value, hostCtx);
@@ -243,6 +254,7 @@ export const agyAdapter: AgyAdapter = {
       nativeSessionKey: candidates.id,
       agyRef: { kind: "id", value: candidates.id },
       ...(hostCtx ? { agyHost: hostCtx } : {}),
+      ...(ctx?.remote ? { remote: true } : {}),
     };
   },
   openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
@@ -269,6 +281,7 @@ export const agyAdapter: AgyAdapter = {
   quotaRefreshCooldownMs: 60_000,
   legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
   quotaEmptyHint: "Run /refresh-quota",
+  quotaRefreshHint: "Run /refresh-quota",
   ...createTuiApprovalSupport({ label: "Antigravity", harness: "agy", allowNonOnceOptionTargets: true }),
   isOccupant: isAgyProcess,
   blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",
