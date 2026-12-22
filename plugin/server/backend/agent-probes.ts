@@ -36,6 +36,8 @@ export interface AgentProcessProbe {
   readPidSessionRef?(pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null>;
   /** Which PID from `PaneProcessInfo` to pass to `readPidSessionId` / `readPidSessionRef` (`"pgrp-first"` default, or `"fg-first"`). */
   readonly pidStrategy?: "pgrp-first" | "fg-first";
+  /** Optional screen-text detector for positively recognised non-blocking terminal panels (e.g. `/config`, `/status`, `/model`). */
+  detectTerminalPanelMarker?(screenText: string): boolean;
 }
 
 /** Injected probe table used by backend drivers for process detection, app-hint mapping, and PID session lookup. */
@@ -55,6 +57,8 @@ export interface AgentProbeTable {
   readPidSessionId(kind: string, pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
   /** Invoke `kind`'s local typed PID session ref reader (falling back to `readPidSessionId` as `kind: "id"`). */
   readPidSessionRef?(kind: string, pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null>;
+  /** True when `kind`'s registered probe positively recognises a non-blocking terminal panel on `screenText`. */
+  detectTerminalPanelMarker?(kind: string, screenText: string): boolean;
 }
 
 /** Build a neutral `AgentProbeTable` from an ordered list of `AgentProcessProbe` entries. */
@@ -112,6 +116,9 @@ export function createAgentProbeTable(entries: readonly AgentProcessProbe[]): Ag
         return id ? { kind: "id", value: id } : null;
       }
       return null;
+    },
+    detectTerminalPanelMarker(kind: string, screenText: string): boolean {
+      return byKind.get(kind)?.detectTerminalPanelMarker?.(screenText) === true;
     },
   };
 }

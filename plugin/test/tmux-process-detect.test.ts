@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   classifyTmuxScreenStatus,
@@ -336,5 +339,183 @@ describe("tmux process inspection & agent detection", () => {
       "? for shortcuts",
     ].join("\n");
     expect(detectTmuxScreenStatus("claude", quotedWithoutFooter)).toBe("idle");
+  });
+});
+
+describe("tmux passive terminal panel classification (#534)", () => {
+  const fixturesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
+  const readFixture = (relPath: string) => readFile(path.join(fixturesDir, relPath), "utf8");
+
+  it("keeps positively recognised passive panels idle across screen redraws for Claude, Codex, agy, and Pi", async () => {
+    const idleDefaultPanels: ReadonlyArray<{ kind: string; file: string }> = [
+      { kind: "claude", file: "claude/slash-config-collapsed-80x24.screen.txt" },
+      { kind: "claude", file: "claude/slash-config-search-80x24.screen.txt" },
+      { kind: "claude", file: "claude/slash-config-no-results-80x24.screen.txt" },
+      { kind: "claude", file: "claude/slash-config-short-80x12.screen.txt" },
+      { kind: "claude", file: "claude/slash-config-expanded-120x70.screen.txt" },
+      { kind: "claude", file: "claude/slash-status-80x24.screen.txt" },
+      { kind: "claude", file: "claude/slash-cost-5.0s.screen.txt" },
+      { kind: "claude", file: "claude/slash-model.screen.txt" },
+      { kind: "codex", file: "codex/slash-resume-80x24.screen.txt" },
+      { kind: "codex", file: "codex/slash-status-1.5s.screen.txt" },
+      { kind: "codex", file: "codex/slash-diff-1.5s.screen.txt" },
+      { kind: "codex", file: "codex/slash-btw-1.5s.screen.txt" },
+      { kind: "codex", file: "codex/slash-model.screen.txt" },
+      { kind: "agy", file: "agy/slash-effort-1.5s.screen.txt" },
+      { kind: "agy", file: "agy/slash-model-1.5s.screen.txt" },
+      { kind: "agy", file: "agy/slash-usage-1.5s.screen.txt" },
+      { kind: "pi", file: "pi/slash-model-1.5s.screen.txt" },
+      { kind: "pi", file: "pi/slash-thinking-1.5s.screen.txt" },
+    ];
+
+    for (const { kind, file } of idleDefaultPanels) {
+      const screen = await readFixture(file);
+      expect(classifyTmuxScreenStatus(kind, screen), `${file} quiet`).toEqual({
+        status: "idle",
+        rule: "idle_default",
+      });
+      expect(classifyTmuxScreenStatus(kind, screen, { changedSinceLastSample: true }), `${file} changed`).toEqual({
+        status: "idle",
+        rule: "idle_default",
+      });
+    }
+
+    // Floating Claude /diff sits above an intact idle composer and retains positive idle_prompt.
+    const claudeDiff = await readFixture("claude/slash-diff-5.0s.screen.txt");
+    expect(classifyTmuxScreenStatus("claude", claudeDiff, { changedSinceLastSample: true })).toEqual({
+      status: "idle",
+      rule: "idle_prompt",
+    });
+  });
+
+  it("keeps TmuxStateTracker idle when opening Claude /config and typing in its search box", async () => {
+    const tracker = new TmuxStateTracker();
+    const idle = await readFixture("claude/idle.screen.txt");
+    const configOpen = await readFixture("claude/slash-config-collapsed-80x24.screen.txt");
+    const configSearch = await readFixture("claude/slash-config-search-80x24.screen.txt");
+    const configNoResults = await readFixture("claude/slash-config-no-results-80x24.screen.txt");
+
+    const r0 = tracker.observe("tmux:%1", "claude", idle);
+    expect(r0.state.status).toBe("idle");
+
+    const r1 = tracker.observe("tmux:%1", "claude", configOpen);
+    expect(r1.state.status).toBe("idle");
+    expect(r1.statusChanged).toBe(false);
+    expect(r1.state.revision).toBeGreaterThan(r0.state.revision);
+
+    const r2 = tracker.observe("tmux:%1", "claude", configSearch);
+    expect(r2.state.status).toBe("idle");
+    expect(r2.statusChanged).toBe(false);
+    expect(r2.state.revision).toBeGreaterThan(r1.state.revision);
+
+    const r3 = tracker.observe("tmux:%1", "claude", configNoResults);
+    expect(r3.state.status).toBe("idle");
+    expect(r3.statusChanged).toBe(false);
+    expect(r3.state.revision).toBeGreaterThan(r2.state.revision);
+  });
+
+  it("still lets real spinners, cancel footers, approvals, and unrecognised changing screens win", async () => {
+    const insertAboveBottom = (screen: string, line: string, linesFromBottom = 1): string => {
+      const lines = screen.split(/\r?\n/);
+      let remaining = linesFromBottom;
+      let idx = lines.length - 1;
+      for (; idx > 0; idx--) {
+        if (lines[idx]!.trim() === "") continue;
+        remaining--;
+        if (remaining === 0) break;
+      }
+      return [...lines.slice(0, idx), line, ...lines.slice(idx)].join("\n");
+    };
+
+    // 1. Real spinners win even when a recognised passive panel is visible.
+    const claudeConfig = await readFixture("claude/slash-config-no-results-80x24.screen.txt");
+    expect(
+      classifyTmuxScreenStatus("claude", `✽ Thinking…\n${claudeConfig}`, { changedSinceLastSample: true }),
+    ).toEqual({ status: "working", rule: "working_indicator" });
+
+    const codexStatus = await readFixture("codex/slash-status-1.5s.screen.txt");
+    expect(
+      classifyTmuxScreenStatus("codex", insertAboveBottom(codexStatus, "⠋ Loading…"), {
+        changedSinceLastSample: true,
+      }),
+    ).toEqual({ status: "working", rule: "braille_spinner" });
+
+    const codexDiff = await readFixture("codex/slash-diff-1.5s.screen.txt");
+    expect(
+      classifyTmuxScreenStatus(
+        "codex",
+        insertAboveBottom(codexDiff, "• Working (2s • esc to interrupt)", 4),
+        { changedSinceLastSample: true },
+      ),
+    ).toEqual({ status: "working", rule: "working_indicator" });
+
+    const piModel = await readFixture("pi/slash-model-1.5s.screen.txt");
+    const piWithWorkingBorder = piModel.replace(/─{20,}/, `── ⠇ Working ${"─".repeat(60)}`);
+    expect(classifyTmuxScreenStatus("pi", piWithWorkingBorder, { changedSinceLastSample: true })).toEqual({
+      status: "working",
+      rule: "braille_spinner",
+    });
+
+    // Real working captures across all 4 harnesses stay working.
+    for (const { kind, file } of [
+      { kind: "claude", file: "claude/working.screen.txt" },
+      { kind: "codex", file: "codex/working.screen.txt" },
+      { kind: "agy", file: "agy/working.screen.txt" },
+      { kind: "pi", file: "pi/working.screen.txt" },
+    ]) {
+      const screen = await readFixture(file);
+      expect(classifyTmuxScreenStatus(kind, screen, { changedSinceLastSample: true }).status, file).toBe("working");
+    }
+
+    // 2. Cancel footers still win over recognised panels.
+    for (const file of ["claude/slash-export-5.0s.screen.txt", "claude/slash-fast-5.0s.screen.txt"]) {
+      const screen = await readFixture(file);
+      expect(classifyTmuxScreenStatus("claude", screen, { changedSinceLastSample: true }), file).toEqual({
+        status: "working",
+        rule: "esc_cancel_footer",
+      });
+    }
+    expect(
+      classifyTmuxScreenStatus("claude", `${claudeConfig}\nesc to interrupt`, { changedSinceLastSample: true }),
+    ).toEqual({ status: "working", rule: "esc_cancel_footer" });
+
+    // 3. Approval, trust, question, and numbered selection dialogs still win as blocked.
+    const blockedFixtures: ReadonlyArray<{ kind: string; file: string }> = [
+      { kind: "claude", file: "claude/approval-bash.screen.txt" },
+      { kind: "claude", file: "claude/trust-prompt.screen.txt" },
+      { kind: "claude", file: "claude/question-single-select.screen.txt" },
+      { kind: "codex", file: "codex/approval-command.screen.txt" },
+      { kind: "codex", file: "codex/slash-new-1.5s.screen.txt" },
+      { kind: "agy", file: "agy/approval-command.screen.txt" },
+      { kind: "pi", file: "pi/trust-prompt.screen.txt" },
+    ];
+    for (const { kind, file } of blockedFixtures) {
+      const screen = await readFixture(file);
+      expect(classifyTmuxScreenStatus(kind, screen, { changedSinceLastSample: true }).status, file).toBe("blocked");
+    }
+
+    // 4. Unrecognised changing screens (streaming output, external editors, prose quoting markers) stay working.
+    const streaming = "Streaming partial output line 1\nStill printing without footer";
+    for (const kind of ["claude", "codex", "agy", "pi", "generic"]) {
+      expect(classifyTmuxScreenStatus(kind, streaming, { changedSinceLastSample: true }), kind).toEqual({
+        status: "working",
+        rule: "screen_changed",
+      });
+    }
+    for (const { kind, file } of [
+      { kind: "claude", file: "claude/slash-keybindings-5.0s.screen.txt" },
+      { kind: "agy", file: "agy/slash-keybindings-1.5s.screen.txt" },
+    ]) {
+      const screen = await readFixture(file);
+      expect(classifyTmuxScreenStatus(kind, screen, { changedSinceLastSample: true }), file).toEqual({
+        status: "working",
+        rule: "screen_changed",
+      });
+    }
+    expect(
+      classifyTmuxScreenStatus("claude", "The user can press esc to close the dialog in vim.", {
+        changedSinceLastSample: true,
+      }),
+    ).toEqual({ status: "working", rule: "screen_changed" });
   });
 });

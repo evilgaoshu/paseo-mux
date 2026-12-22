@@ -216,7 +216,7 @@ export interface TmuxStatusClassification {
 export function classifyTmuxScreenStatus(
   kind: TmuxDetectedAgentKind | string,
   screenText: string,
-  options: { changedSinceLastSample?: boolean } = {},
+  options: { changedSinceLastSample?: boolean; probes?: AgentProbeTable } = {},
 ): TmuxStatusClassification {
   const clean = stripAnsi(screenText);
   const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
@@ -267,8 +267,15 @@ export function classifyTmuxScreenStatus(
     (kind === "pi" && hasPiIdlePrompt(clean));
   if (options.changedSinceLastSample) {
     // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
-    if (!looksIdle) return { status: "working", rule: "screen_changed" };
-    return { status: "idle", rule: "idle_prompt" };
+    if (looksIdle) return { status: "idle", rule: "idle_prompt" };
+    // Positively recognised passive terminal panels (e.g. `/config`, `/status`, `/resume`, `/usage`, `/effort`,
+    // Pi `/model`) redraw on search typing, scrolling, and tab switches without being an agent turn; keep them
+    // `idle_default` (never positive `idle_prompt`) so Close panel is not refused as `working`.
+    const probes = options.probes ?? getDefaultAgentProbes();
+    if (probes.detectTerminalPanelMarker?.(kind, clean) === true) {
+      return { status: "idle", rule: "idle_default" };
+    }
+    return { status: "working", rule: "screen_changed" };
   }
 
   return { status: "idle", rule: looksIdle ? "idle_prompt" : "idle_default" };
@@ -277,7 +284,7 @@ export function classifyTmuxScreenStatus(
 export function detectTmuxScreenStatus(
   kind: TmuxDetectedAgentKind | string,
   screenText: string,
-  options: { changedSinceLastSample?: boolean } = {},
+  options: { changedSinceLastSample?: boolean; probes?: AgentProbeTable } = {},
 ): AgentStatus {
   return classifyTmuxScreenStatus(kind, screenText, options).status;
 }
@@ -377,6 +384,8 @@ export class TmuxStateTracker {
       nowMs?: number;
       /** Read only while the pane is launching; without it a pending launch stays pending. */
       launch?: LaunchObservation;
+      /** Probe table supplying positively recognised panel detectors; defaults to `getDefaultAgentProbes()`. */
+      probes?: AgentProbeTable;
     },
   ): {
     state: TrackedPaneState;
@@ -401,7 +410,10 @@ export class TmuxStateTracker {
       screenStatus = "unknown";
       screenRule = "no_agent";
     } else if (screenText !== null) {
-      const classified = classifyTmuxScreenStatus(agent, screenText, { changedSinceLastSample });
+      const classified = classifyTmuxScreenStatus(agent, screenText, {
+        changedSinceLastSample,
+        ...(options?.probes ? { probes: options.probes } : {}),
+      });
       screenStatus = classified.status;
       screenRule = classified.rule;
     } else if (prev?.agent === agent) {

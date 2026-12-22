@@ -449,6 +449,7 @@ export class TmuxSnapshotStore {
       ...(hookResult ? { hookStatusResult: hookResult } : {}),
       hookStaleSettle: this.hookStaleSettle,
       nowMs: this.now(),
+      probes: this.getProbes(),
       launch: {
         inputMode: launchInputMode ?? "unknown",
         foregroundPid: proc.foreground_unknown ? null : (proc.foreground_process_group_id ?? null),
