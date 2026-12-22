@@ -1,0 +1,23 @@
+› stream-now
+  streamed line 13 of the answer
+
+  streamed line 14 of the answer
+
+  streamed line 15 of the answer
+
+  streamed line 16 of the answer
+
+  streamed line 17 of the answer
+
+
+  >_ Session status                                                   v0.177.4
+
+   Overview   Configuration   Session
+
+  Model:               gpt-fixture (reasoning none, summaries auto)
+  Token usage:         0 total  (0 input + 0 output)
+  Limits:              data not available yet
+
+
+
+  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close

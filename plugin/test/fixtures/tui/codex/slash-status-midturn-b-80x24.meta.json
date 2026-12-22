@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-status-midturn-b-80x24",
+  "description": "Codex /status over the same reply, later (turn running) (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-22T15:47:46.109Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "5d2c4b20cef06052905827153c27c59b0c983c3bdf95bb2ef545ee74ac041a22"
+}

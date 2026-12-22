@@ -997,6 +997,220 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done") 
 }
 
 /**
+ * Local loopback model for both the Anthropic Messages and the OpenAI Responses APIs (zero network, zero tokens). A
+ * request that mentions `stream-now` gets `lines` text lines, one every 500 ms; any other request gets a short reply.
+ * @param {number} lines
+ * @returns {Promise<{ baseUrl: string; close: () => Promise<void> }>}
+ */
+async function startStreamingModelServer(lines) {
+  const server = http.createServer((req, res) => {
+    /** @type {Buffer[]} */
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on("end", async () => {
+      const url = (req.url ?? "").split("?")[0];
+      const anthropic = url === "/v1/messages";
+      if (req.method !== "POST" || (!anthropic && url !== "/v1/responses")) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      /** @type {Record<string, any>} */
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      const main = JSON.stringify((anthropic ? body.messages : body.input) ?? "");
+      // Claude Code's side requests (titles, suggestions) carry no tools and must answer at once.
+      const stream = /stream-now/.test(main) && !/SUGGESTION MODE/.test(main) && (!anthropic || body.tools?.length > 0);
+      /** @param {Record<string, unknown> & { type: string }} event */
+      const send = (event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: null, output_tokens_details: null };
+      const item = { type: "message", id: "item_1", role: "assistant", content: [] };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (anthropic) {
+        const message = { id: "msg_1", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null };
+        send({ type: "message_start", message: { ...message, stop_sequence: null, usage } });
+        send({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      } else {
+        send({ type: "response.created", response: { id: "resp_1" } });
+        send({ type: "response.output_item.added", output_index: 0, item });
+      }
+      let text = "";
+      for (let i = 1; i <= (stream ? lines : 1) && !res.destroyed; i++) {
+        const delta = stream ? `streamed line ${i} of the answer\n\n` : "ok";
+        text += delta;
+        send(
+          anthropic
+            ? { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: delta } }
+            : { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta },
+        );
+        if (stream) await new Promise((r) => setTimeout(r, 500));
+      }
+      if (anthropic) {
+        send({ type: "content_block_stop", index: 0 });
+        send({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage });
+        send({ type: "message_stop" });
+      } else {
+        const done = { ...item, content: [{ type: "output_text", text }] };
+        send({ type: "response.output_item.done", output_index: 0, item: done });
+        send({ type: "response.completed", response: { id: "resp_1", usage } });
+      }
+      res.end();
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve(undefined));
+  });
+  const addr = /** @type {import("node:net").AddressInfo} */ (server.address());
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve(undefined));
+        server.closeAllConnections();
+      }),
+  };
+}
+
+/**
+ * Screens around a slash panel opened while idle and while a reply is streaming (#534). Each scenario replays the flow
+ * in a fresh session up to its own frame.
+ * @param {"claude" | "codex"} agent
+ * @returns {ScenarioSpec[]}
+ */
+function panelTurnScenarios(agent) {
+  const apiKey = "sk-ant-api03-fixture-placeholder-not-real-000000000000";
+  /** @type {Map<string, () => Promise<void>>} */
+  const servers = new Map();
+  /**
+   * @param {string} scenario
+   * @param {string} description
+   * @param {(ctx: InteractContext & { slash: (command: string) => Promise<void>; prompt: () => Promise<void> }) => Promise<string | null>} run
+   * @param {{ lines?: number; cols?: number; rows?: number }} [cfg]
+   * @returns {ScenarioSpec}
+   */
+  const scene = (scenario, description, run, cfg = {}) => ({
+    agent,
+    scenario,
+    description: `${description} (isolated ${agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"} + loopback fake API, zero tokens)`,
+    expectedStatus: "idle",
+    expectedDialog: false,
+    captureMode: "safe",
+    isolatedConfig: true,
+    cols: cfg.cols ?? 80,
+    rows: cfg.rows ?? 24,
+    // `--no-daemon`: the background app-server daemon would outlive the tmux server.
+    argv: agent === "claude" ? ["claude", "--permission-mode", "default"] : ["codex", "--no-daemon"],
+    extraEnv: ({ configDir }) => {
+      /** @type {Record<string, string>} */
+      const claudeEnv = {
+        CLAUDE_CONFIG_DIR: configDir,
+        ANTHROPIC_API_KEY: apiKey,
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        DISABLE_AUTOUPDATER: "1",
+      };
+      return agent === "claude" ? claudeEnv : { CODEX_HOME: configDir };
+    },
+    setup: async ({ cwd, configDir }) => {
+      const server = await startStreamingModelServer(cfg.lines ?? 60);
+      servers.set(configDir, server.close);
+      if (agent === "claude") {
+        await fsp.writeFile(
+          path.join(configDir, ".claude.json"),
+          JSON.stringify({
+            hasCompletedOnboarding: true,
+            theme: "dark",
+            customApiKeyResponses: { approved: [apiKey.slice(-20)], rejected: [] },
+            projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+          }),
+        );
+        return { extraEnv: { ANTHROPIC_BASE_URL: server.baseUrl } };
+      }
+      await fsp.writeFile(
+        path.join(configDir, "config.toml"),
+        [
+          'model_provider = "fixture"',
+          'model = "gpt-fixture"',
+          "check_for_update_on_startup = false",
+          "[model_providers.fixture]",
+          'name = "fixture"',
+          `base_url = "${server.baseUrl}/v1"`,
+          'wire_api = "responses"',
+          "requires_openai_auth = false",
+          "supports_websockets = false",
+          `[projects.${JSON.stringify(cwd)}]`,
+          'trust_level = "trusted"',
+          "",
+        ].join("\n"),
+      );
+    },
+    teardown: async ({ configDir }) => {
+      const close = servers.get(configDir);
+      servers.delete(configDir);
+      if (close) await close();
+    },
+    interact: async (ctx) => {
+      if ((await ctx.waitFor(/\? for shortcuts/, 30_000)) === null) return null;
+      const submit = async (/** @type {string} */ text) => {
+        await ctx.sendText(text);
+        await ctx.sleep(700);
+        await ctx.sendKeys(["Enter"]);
+      };
+      const prompt = async () => {
+        await submit("stream-now");
+        await ctx.waitFor(/streamed line [3-9]/, 30_000);
+      };
+      return run({ ...ctx, slash: submit, prompt });
+    },
+  });
+
+  /** Open `command` over a streaming reply, then capture `delayMs` later. */
+  const midTurn = (/** @type {string} */ command, /** @type {number} */ delayMs) =>
+    /** @param {InteractContext & { slash: (c: string) => Promise<void>; prompt: () => Promise<void> }} ctx */ async (ctx) => {
+      await ctx.prompt();
+      await ctx.slash(command);
+      await ctx.sleep(delayMs);
+      return ctx.capture();
+    };
+  /** Open `command` over a short reply and capture once the reply has finished. */
+  const turnEnded = (/** @type {string} */ command, /** @type {RegExp} */ done) =>
+    /** @param {InteractContext & { slash: (c: string) => Promise<void>; prompt: () => Promise<void> }} ctx */ async (ctx) => {
+      await ctx.prompt();
+      await ctx.slash(command);
+      return ctx.waitFor(done, 40_000);
+    };
+
+  if (agent === "claude") {
+    return [
+      scene("panel-composer-80x24", "Claude idle composer at 80x24, the screen before /config", (ctx) => ctx.capture()),
+      scene("slash-config-idle-80x24", "Claude /config opened from the idle composer", async (ctx) => {
+        await ctx.slash("/config");
+        return ctx.waitFor(/Search settings/, 15_000);
+      }),
+      scene("slash-config-idle-search-80x24", "Claude idle /config after typing `auto` in its search box", async (ctx) => {
+        await ctx.slash("/config");
+        await ctx.waitFor(/Search settings/, 15_000);
+        await ctx.sendText("auto");
+        return ctx.waitFor(/⌕ auto/, 15_000);
+      }),
+      scene("slash-config-midturn-a-80x24", "Claude /config over a streaming reply (turn running)", midTurn("/config", 1500)),
+      scene("slash-config-midturn-b-80x24", "Claude /config over the same reply, later (turn running)", midTurn("/config", 5000)),
+      scene("slash-config-turn-ended-80x24", "Claude /config still open after the reply finished", turnEnded("/config", /for \d+s · done/), {
+        lines: 12,
+      }),
+    ];
+  }
+  return [
+    scene("slash-status-midturn-a-80x24", "Codex /status over a streaming reply (turn running)", midTurn("/status", 1500)),
+    scene("slash-status-midturn-b-80x24", "Codex /status over the same reply, later (turn running)", midTurn("/status", 5000)),
+    scene("slash-status-turn-ended-80x24", "Codex /status still open after the reply finished", turnEnded("/status", /Worked for \d+s/), {
+      lines: 12,
+    }),
+    scene("slash-diff-midturn-a", "Codex /diff sidebar beside a streaming reply (turn running)", midTurn("/diff", 1500), { cols: 120, rows: 40 }),
+    scene("slash-diff-midturn-b", "Codex /diff sidebar beside the same reply, later (turn running)", midTurn("/diff", 5000), { cols: 120, rows: 40 }),
+  ];
+}
+
+/**
  * Poll the pane until `pattern` matches, let the dialog finish drawing, and return the settled frame.
  * @param {() => Promise<string>} capture
  * @param {RegExp} pattern
@@ -3276,6 +3490,9 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
     }
   }
 
+  for (const agent of agents) {
+    if (agent === "claude" || agent === "codex") specs.push(...panelTurnScenarios(agent));
+  }
   return specs;
 }
 

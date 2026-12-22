@@ -4,7 +4,7 @@ import type { BackendCapabilities, BackendRequestFn } from "../../backend/pane-b
 import { stripAnsi } from "../../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../../backend/types.js";
 import { classifyPromptDelivery } from "../../prompt.js";
-import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
+import { COMPANION_UPDATE_STEP } from "../../../shared/companion.js";
 import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import {
@@ -741,7 +741,7 @@ export async function inspectPiPaneInput(
       throw new InputValidationFreezeError(
         "companion_incompatible",
         "Input companion unavailable",
-        `The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen.`,
+        `The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_UPDATE_STEP}, then run /reload in Pi and reopen it from the Mux screen.`,
       );
     }
     throw new InputValidationFreezeError(
@@ -849,7 +849,7 @@ export async function configurePiPane(
       code: "companion_unavailable",
       message: installed
         ? "The Pi input companion is installed but not active for this Pi process (degraded backend fallback). Run /reload in Pi (or restart Pi in a herdr-core, Rex, or tmux pane with HC_TERMINAL_ID, REX_BLOCK, or TMUX_PANE set), then reopen this chat from the Mux screen to change model or thinking level."
-        : "Changing model or thinking level requires the Pi input companion (currently in degraded backend fallback). Install or update it via the Mux screen or Settings → Plugins → Mux, run /reload in a Pi TUI started inside herdr-core, Rex, or tmux (HC_TERMINAL_ID, REX_BLOCK, or TMUX_PANE), then reopen this chat from the Mux screen.",
+        : "Changing model or thinking level requires the Pi input companion (currently in degraded backend fallback). Install or update it from Enable input (or ⋯) on the Pi row on the Mux screen or in Settings → Plugins → Mux → Pi input companion, run /reload in a Pi TUI started inside herdr-core, Rex, or tmux (HC_TERMINAL_ID, REX_BLOCK, or TMUX_PANE), then reopen this chat from the Mux screen.",
     };
   }
   return configurePi(pid, ref, instanceId, changes, signal);

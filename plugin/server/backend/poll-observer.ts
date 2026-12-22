@@ -11,6 +11,12 @@ const IDLE_BACKOFF_STREAK = 4;
 export interface PollObserverSnapshot {
   panes: PaneInfo[];
   agents: AgentInfo[];
+  /**
+   * Optional per-pane screen-overlay token (e.g. passive terminal panel open/closed state + sequence
+   * from screen-polling backends such as tmux) so `createPollObserver` emits `pane.updated` on idle
+   * panel open/close transitions without faking `"working"` or bumping `state_change_seq`.
+   */
+  paneOverlayTokens?: ReadonlyMap<string, string>;
 }
 
 export interface PollObserverSource {
@@ -42,10 +48,11 @@ interface PaneFingerprint {
   sessionKey: string | null;
   title: string | null;
   cwd: string | null;
+  overlayToken: string | null;
   revision: number;
 }
 
-function fingerprintOf(pane: PaneInfo, agent?: AgentInfo): PaneFingerprint {
+function fingerprintOf(pane: PaneInfo, agent?: AgentInfo, overlayToken: string | null = null): PaneFingerprint {
   const session = agent?.agent_session ?? pane.agent_session;
   return {
     paneId: pane.pane_id,
@@ -56,6 +63,7 @@ function fingerprintOf(pane: PaneInfo, agent?: AgentInfo): PaneFingerprint {
     sessionKey: session ? `${session.kind}:${session.value}` : null,
     title: agent?.title ?? pane.title ?? null,
     cwd: agent?.cwd ?? pane.cwd ?? null,
+    overlayToken,
     revision: agent?.revision ?? pane.revision,
   };
 }
@@ -168,7 +176,8 @@ export function createPollObserver(
 
           for (const pane of snap.panes) {
             const agent = agentsByPane.get(pane.pane_id);
-            const fp = fingerprintOf(pane, agent);
+            const overlayToken = snap.paneOverlayTokens?.get(pane.pane_id) ?? null;
+            const fp = fingerprintOf(pane, agent, overlayToken);
             current.set(pane.pane_id, fp);
             const prev = previous.get(pane.pane_id);
 
@@ -222,7 +231,8 @@ export function createPollObserver(
               prev.sessionKey !== fp.sessionKey ||
               prev.title !== fp.title ||
               prev.cwd !== fp.cwd ||
-              prev.agent !== fp.agent
+              prev.agent !== fp.agent ||
+              prev.overlayToken !== fp.overlayToken
             ) {
               events.push({
                 event: "pane.updated",

@@ -145,7 +145,11 @@ export class TmuxPaneIo {
     try {
       const { stdout } = await this.execTmux(args, { signal: options.signal });
       const text = params.stripAnsi === false ? stdout : stripAnsi(stdout);
-      return { type: "pane_read", read: { pane_id: toTmuxPaneId(rawPane), text } };
+      const nsPaneId = toTmuxPaneId(rawPane);
+      if (!params.source || params.source === "visible") {
+        this.tracker.observeVisiblePanel(nsPaneId, text, this.getProbes());
+      }
+      return { type: "pane_read", read: { pane_id: nsPaneId, text } };
     } catch (error) {
       if (isNoServerError(error)) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
       throw error;

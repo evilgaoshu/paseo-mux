@@ -304,17 +304,35 @@ describe("Pi working-screen detection (real Pi 1.8.0–1.10.0 fixtures)", () => 
       expect(classifyTmuxScreenStatus("pi", plain, { changedSinceLastSample: true }).status, file).toBe("working");
     }
 
-    // Draft in editor (`slash-model-arg-1.5s`) and open selector panels (`slash-model-1.5s`, `slash-thinking-1.5s`)
-    // MUST NOT match positive `idle_prompt`: when steady they stay `idle_default`, when changing they stay `working`.
-    for (const file of ["slash-model-arg-1.5s.screen.txt", "slash-model-1.5s.screen.txt", "slash-thinking-1.5s.screen.txt"] as const) {
+    // Draft in editor (`slash-model-arg-1.5s`) MUST NOT match positive `idle_prompt`: when steady it
+    // stays `idle_default`, and when changing it stays `working` (`screen_changed`).
+    {
+      const plain = stripAnsi(readPiFixture("slash-model-arg-1.5s.screen.txt"));
+      expect(classifyTmuxScreenStatus("pi", plain), "slash-model-arg-1.5s.screen.txt steady").toEqual({
+        status: "idle",
+        rule: "idle_default",
+      });
+      expect(
+        classifyTmuxScreenStatus("pi", plain, { changedSinceLastSample: true }),
+        "slash-model-arg-1.5s.screen.txt changed",
+      ).toEqual({
+        status: "working",
+        rule: "screen_changed",
+      });
+    }
+
+    // Positively recognised passive selector panels (`slash-model-1.5s`, `slash-thinking-1.5s`) MUST
+    // still refuse positive `idle_prompt`, staying `idle_default` across redraws (#534) so typing or
+    // navigating inside the picker does not flip to `working` and refuse Close panel.
+    for (const file of ["slash-model-1.5s.screen.txt", "slash-thinking-1.5s.screen.txt"] as const) {
       const plain = stripAnsi(readPiFixture(file));
       expect(classifyTmuxScreenStatus("pi", plain), `${file} steady`).toEqual({
         status: "idle",
         rule: "idle_default",
       });
       expect(classifyTmuxScreenStatus("pi", plain, { changedSinceLastSample: true }), `${file} changed`).toEqual({
-        status: "working",
-        rule: "screen_changed",
+        status: "idle",
+        rule: "idle_default",
       });
     }
 

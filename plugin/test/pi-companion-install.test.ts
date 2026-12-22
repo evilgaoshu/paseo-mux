@@ -123,6 +123,11 @@ describe("install-pi-companion", () => {
   it("installs, stays idempotent, updates its own file and uninstalls, leaving the backend's integration alone", async () => {
     const herdr = path.join(agentDir(), "extensions", "herdr-agent-state.ts");
     await put(herdr, "// herdr\n");
+    const missingDiag = (await piCompanionDiagnostic({}, home)).diagnostic ?? "";
+    expect(missingDiag).toContain("Enable input (or ⋯)");
+    expect(missingDiag).toContain("press Install");
+    expect(missingDiag).toContain("Settings → Plugins → Mux → Pi input companion");
+    expect(missingDiag).not.toContain("Install companion");
     expect(run()).toBe(0);
     expect(await read(target())).toBe(await read(SOURCE));
     expect(await status()).toBe("current");
@@ -132,7 +137,14 @@ describe("install-pi-companion", () => {
 
     await put(target(), `${PI_COMPANION_MARKER} older\n`);
     expect(await status()).toBe("outdated");
-    expect((await piCompanionDiagnostic({}, home)).diagnostic).toContain("outdated");
+    const outdatedDiag = (await piCompanionDiagnostic({}, home)).diagnostic ?? "";
+    expect(outdatedDiag).toContain("outdated");
+    expect(outdatedDiag).toContain("Enable input (or ⋯)");
+    expect(outdatedDiag).toContain("press Update");
+    expect(outdatedDiag).toContain("Update companion");
+    expect(outdatedDiag).toContain("Settings → Plugins → Mux → Pi input companion");
+    expect(outdatedDiag).not.toContain("Install companion");
+    expect(outdatedDiag).not.toContain("press Install");
     expect(run()).toBe(0);
     expect(await status()).toBe("current");
 
@@ -146,7 +158,12 @@ describe("install-pi-companion", () => {
   it("refuses a foreign file unless forced, and stays non-fatal under --optional", async () => {
     await put(target(), "// mine\n");
     expect(await status()).toBe("foreign");
-    expect((await piCompanionDiagnostic({}, home)).diagnostic).toContain("Replace file");
+    const foreignDiag = (await piCompanionDiagnostic({}, home)).diagnostic ?? "";
+    expect(foreignDiag).toContain("Enable input (or ⋯)");
+    expect(foreignDiag).toContain("confirm Replace");
+    expect(foreignDiag).toContain("Replace file");
+    expect(foreignDiag).toContain("Settings → Plugins → Mux → Pi input companion");
+    expect(foreignDiag).not.toContain("Install companion");
     expect(run()).toBe(1);
     expect(run(["--optional"])).toBe(0);
     expect(run(["--uninstall"])).toBe(1);

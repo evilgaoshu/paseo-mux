@@ -50,6 +50,11 @@ const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
   claude: new Set([
     "slash-config-collapsed-80x24",
     "slash-config-expanded-120x70",
+    "slash-config-idle-80x24",
+    "slash-config-idle-search-80x24",
+    "slash-config-midturn-a-80x24",
+    "slash-config-midturn-b-80x24",
+    "slash-config-turn-ended-80x24",
     "slash-config-no-results-80x24",
     "slash-config-search-80x24",
     "slash-config-short-80x12",
@@ -65,12 +70,17 @@ const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
   codex: new Set([
     "slash-btw-1.5s",
     "slash-diff-1.5s",
+    "slash-diff-midturn-a",
+    "slash-diff-midturn-b",
     "slash-model",
     "slash-model-effort",
     "slash-model-narrow80",
     "slash-new-1.5s",
     "slash-resume-80x24",
     "slash-status-1.5s",
+    "slash-status-midturn-a-80x24",
+    "slash-status-midturn-b-80x24",
+    "slash-status-turn-ended-80x24",
   ]),
   agy: new Set([
     "slash-effort-1.5s",
@@ -193,7 +203,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 27 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 37 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -205,7 +215,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(27);
+    expect(checkedSlashPanels).toBe(37);
 
     for (const stepFile of CODEX_OPEN_PICKER_STEPS) {
       const screen = await readFixtureScreen(stepFile);

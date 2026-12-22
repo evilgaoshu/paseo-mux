@@ -1,0 +1,40 @@
+                                                                               │ Diff       ×                     +  ›
+  >_ OpenAI Codex (v0.177.4)                                                   │ `/diff` — _not inside a git
+     /tmp/pmx-workspace                                                       │ repository_
+                                                                               │
+                                                                               │
+› stream-now                                                                   │
+                                                                               │
+                                                                               │
+• streamed line 1 of the answer                                                │
+                                                                               │
+  streamed line 2 of the answer                                                │
+                                                                               │
+  streamed line 3 of the answer                                                │
+                                                                               │
+  streamed line 4 of the answer                                                │
+                                                                               │
+  streamed line 5 of the answer                                                │
+                                                                               │
+  streamed line 6 of the answer                                                │
+                                                                               │
+  streamed line 7 of the answer                                                │
+                                                                               │
+  streamed line 8 of the answer                                                │
+                                                                               │
+  streamed line 9 of the answer                                                │
+                                                                               │
+  streamed line 10 of the answer                                               │
+                                                                               │
+                                                                               │
+                                                                               │
+                                                                               │
+                                                                               │
+                                                                               │
+                                                                               │
+                                                                               │
+───────────────────────────────────────────────────────────────────────────────│
+›                                                                              │
+───────────────────────────────────────────────────────────────────────────────│
+  gpt-fixture default · /tmp/pmx-workspace · stream-now                       │
+                                                                               │ esc close · ↑/↓ read · f3 find …
