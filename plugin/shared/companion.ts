@@ -8,8 +8,8 @@ export const COMPANION_INSTALL_STEP =
 
 /** Explicit user steps to update an outdated companion; nothing updates it automatically. */
 export const COMPANION_UPDATE_STEP =
-  "open Enable input (or ⋯) on the Pi row on the Mux screen and press Update (or press Update companion on the Mux banner), or press Update in Settings → Plugins → Mux → Pi input companion (or run `node scripts/install-pi-companion.mjs` from the plugin directory)";
+  "open Enable input (or ⋯) on the Pi row on the Mux screen and press Update (or press Update companion on the Mux banner when shown), or press Update in Settings → Plugins → Mux → Pi input companion (or run `node scripts/install-pi-companion.mjs` from the plugin directory)";
 
 /** Explicit user steps to replace a foreign file at the companion path; nothing replaces it automatically. */
 export const COMPANION_REPLACE_STEP =
-  "open Enable input (or ⋯) on the Pi row on the Mux screen and confirm Replace (or press Replace file on the Mux banner), or confirm Replace in Settings → Plugins → Mux → Pi input companion (or run `node scripts/install-pi-companion.mjs --force` from the plugin directory)";
+  "open Enable input (or ⋯) on the Pi row on the Mux screen and confirm Replace (or, when shown, press Replace file on the Mux banner and then Replace), or confirm Replace in Settings → Plugins → Mux → Pi input companion (or run `node scripts/install-pi-companion.mjs --force` from the plugin directory)";
