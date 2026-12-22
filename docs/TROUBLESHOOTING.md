@@ -194,13 +194,13 @@ Mux never guesses transcripts by folder or timestamp. To show replies in Paseo C
 
 ## Pi history and replies are hidden in this chat
 
-> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Install the Pi input companion (Install companion on the Mux screen or Install in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Install the Pi input companion (click Enable input or ⋯ on the Pi row on the Mux screen and press Install, or press Install in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
 
 >
-> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Update the Pi input companion (Update companion on the Mux screen or Update in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). Update the Pi input companion (click Enable input or ⋯ on the Pi row on the Mux screen and press Update, press Update companion on the Mux banner if shown, or press Update in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
 
 >
-> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). A file that is not this plugin's companion is in the companion's place: inspect it, then press Replace file on the Mux screen (or Replace in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
+> Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal). A file that is not this plugin's companion is in the companion's place: inspect it, then replace it (click Enable input or ⋯ on the Pi row on the Mux screen and confirm Replace, press Replace file on the Mux banner if shown, or confirm Replace in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
 
 >
 > The Pi input companion is installed on disk but not active in this Pi process (and no session hook or live session ref is reporting a session file), so prior history and replies will not appear here (messages still run in Pi in the terminal). Run /reload in Pi (or restart it), then reopen this chat from the Mux screen. If Pi was started with --no-session, no session file is saved at all: restart Pi without it.
@@ -214,7 +214,7 @@ A running Pi retitles itself `pi`, which hides its launch arguments, so Mux cann
 To show Pi history and replies in Paseo Chat:
 
 1. If Pi was started with `--no-session`, restart Pi without it.
-2. Otherwise, install or update the Pi input companion (**Install companion** / **Update companion** on the **Mux** screen, or **Install** / **Update** in **Settings → Plugins → Mux → Pi input companion**; for a file that is not the plugin's companion, inspect it and use **Replace file** / **Replace**), run `/reload` in Pi (or restart it), then **reopen this chat from the Mux screen** (reloading the companion switches input identity, so the old degraded chat freezes read-only and reopening starts a fresh companion chat with full history).
+2. Otherwise, install or update the Pi input companion (click **Enable input** or **⋯** on the Pi row on the **Mux** screen and press **Install** / **Update**, press **Update companion** on the Mux banner when shown, or press **Install** / **Update** in **Settings → Plugins → Mux → Pi input companion**; for a file that is not the plugin's companion, inspect it and confirm **Replace** from the Pi row's **Enable input** / **⋯** sheet, press **Replace file** on the Mux banner when shown, or confirm **Replace** in **Settings → Plugins → Mux → Pi input companion**), run `/reload` in Pi (or restart it), then **reopen this chat from the Mux screen** (reloading the companion switches input identity, so the old degraded chat freezes read-only and reopening starts a fresh companion chat with full history).
 
 ## Agent is read-only
 
@@ -230,9 +230,9 @@ The **Pi (Mux)** provider status and a warning on the Mux screen report the comp
 
 | Status | Fix |
 |---|---|
-| not installed | Choose **Install companion** on the Mux screen or **Install** in **Settings → Plugins → Mux**, then run `/reload` in Pi or restart it |
-| outdated | Choose **Update companion** on the Mux screen or **Update** in **Settings → Plugins → Mux** (or the pane's **⋯** sheet), then run `/reload` in Pi or restart it |
-| A different file exists at … | A file Mux didn't write is in the way. Inspect it; if it's safe to lose, choose **Replace file** on the Mux screen (or **Replace** in **Settings → Plugins → Mux**). A directory is never replaced. |
+| not installed | Click **Enable input** (or **⋯**) on a local Pi row on the **Mux** screen and press **Install**, or press **Install** in **Settings → Plugins → Mux → Pi input companion**, then run `/reload` in Pi or restart it |
+| outdated | Click **Enable input** (or **⋯**) on a local Pi row on the **Mux** screen and press **Update** (or press **Update companion** on the Mux banner when shown), or press **Update** in **Settings → Plugins → Mux → Pi input companion**, then run `/reload` in Pi or restart it |
+| A different file exists at … | A file Mux didn't write is in the way. Inspect it; if it's safe to lose, click **Enable input** (or **⋯**) on a local Pi row on the **Mux** screen and confirm **Replace** (or press **Replace file** on the Mux banner when shown), or confirm **Replace** in **Settings → Plugins → Mux → Pi input companion**. A directory is never replaced. |
 | Pi isn't set up yet: there is no Pi profile at … | Pi isn't set up for the daemon's user. Run Pi once, or set `PI_CODING_AGENT_DIR` for the daemon if Pi uses a non-default profile (default `~/.pi/agent`). |
 
 Nothing installs the companion automatically; it is written only when you press one of those buttons. To run the installer by hand instead, from the installed plugin directory (the DIRECTORY column of `paseo plugin ls`, or `plugin/` in a clone):
