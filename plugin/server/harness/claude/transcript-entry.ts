@@ -1,8 +1,13 @@
+import { stripAnsi } from "../../backend/shell-quote.js";
 import { record, string, type ClaudeEntry, type Row } from "./transcript.js";
 
 const TASK_NOTIFICATION_PREFIX_RE = /^<task-notification(?:\s*\/?>|\s)/;
 const SYNTHETIC_USER_PREFIX_RE =
   /^<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name|bash-input|bash-stdout|bash-stderr|task-notification)(?:\s*\/?>|\s)/;
+const COMPACT_COMMAND_NAME_RE = /^<command-name>\s*\/compact\s*<\/command-name>(?:$|\s)/i;
+const LOCAL_COMMAND_STDOUT_RE = /^<local-command-stdout>([\s\S]*?)<\/local-command-stdout>$/;
+const COMPACT_SUCCESS_STDOUT_RE = /^(?:compacted(?:\b|$)|conversation compacted(?:\b|$))/i;
+const COMPACT_FAILURE_WORD_RE = /\b(?:error|failed)\b/i;
 
 const INTERRUPT_ESC_TEXT = "[Request interrupted by user]";
 const INTERRUPT_TOOL_USE_TEXT = "[Request interrupted by user for tool use]";
@@ -206,4 +211,45 @@ export function hasToolResultBlocks(entry: ClaudeEntry): boolean {
   if (entry.type !== "user") return false;
   const content = record(entry.raw.message)?.content;
   return Array.isArray(content) && content.some((block) => record(block)?.type === "tool_result");
+}
+
+function extractLocalCommandRawText(entry: ClaudeEntry): string | undefined {
+  if (entry.type === "user") {
+    if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return undefined;
+    if (hasHumanOrigin(entry.raw)) return undefined;
+    return string(record(entry.raw.message)?.content);
+  }
+  if (entry.type === "system" && string(entry.raw.subtype) === "local_command") {
+    return string(entry.raw.content);
+  }
+  return undefined;
+}
+
+/**
+ * True when an entry is Claude Code's synthetic `/compact` command invocation (`<command-name>/compact</command-name>`).
+ * Excludes human-origin prompts and unrelated slash commands.
+ */
+export function isClaudeManualCompactCommandEntry(entry: ClaudeEntry): boolean {
+  const raw = extractLocalCommandRawText(entry);
+  if (!raw) return false;
+  return COMPACT_COMMAND_NAME_RE.test(raw.trim());
+}
+
+/**
+ * True when an entry is a successful `<local-command-stdout>` receipt for manual `/compact`
+ * (e.g. `<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>`).
+ * Strips ANSI escapes before matching and rejects `<local-command-stderr>`, failed `commandOutcome`,
+ * and non-compaction stdout such as `"Not enough messages to compact."`.
+ */
+export function isClaudeSuccessfulCompactStdoutEntry(entry: ClaudeEntry): boolean {
+  if (entry.type === "system" && string(record(entry.raw.commandOutcome)?.kind) === "failed") {
+    return false;
+  }
+  const raw = extractLocalCommandRawText(entry);
+  if (!raw) return false;
+  const match = LOCAL_COMMAND_STDOUT_RE.exec(raw.trim());
+  if (!match) return false;
+  const plain = stripAnsi(match[1]!).trim();
+  if (!plain || COMPACT_FAILURE_WORD_RE.test(plain)) return false;
+  return COMPACT_SUCCESS_STDOUT_RE.test(plain);
 }

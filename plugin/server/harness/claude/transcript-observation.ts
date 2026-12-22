@@ -5,6 +5,8 @@ import {
   classifyClaudeInterruptEntry,
   extractUserPromptText,
   hasToolResultBlocks,
+  isClaudeManualCompactCommandEntry,
+  isClaudeSuccessfulCompactStdoutEntry,
   isClaudeTaskNotificationEntry,
   isRejectedOrInterruptedToolResult,
 } from "./transcript-entry.js";
@@ -53,6 +55,8 @@ export interface ClaudeObservationState {
   lastTurnEndId?: string;
   lastSystemTurnStartId?: string;
   pendingToolIds: Set<string>;
+  /** UUIDs of observed `/compact` command entries whose direct `<local-command-stdout>` child ends the turn. */
+  compactCommandUuids: Set<string>;
   lastEntryWasRejectedToolResult: boolean;
   totalInput: number;
   totalOutput: number;
@@ -70,6 +74,7 @@ export function createClaudeObservationState(): ClaudeObservationState {
   return {
     turnState: "idle",
     pendingToolIds: new Set(),
+    compactCommandUuids: new Set(),
     lastEntryWasRejectedToolResult: false,
     totalInput: 0,
     totalOutput: 0,
@@ -134,6 +139,21 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.lastTurnEnd = "aborted";
         state.lastTurnEndId = entry.id;
         state.lastEntryWasRejectedToolResult = false;
+        continue;
+      }
+      if (!sawToolResult && isClaudeManualCompactCommandEntry(entry)) {
+        if (entry.uuid) state.compactCommandUuids.add(entry.uuid);
+        continue;
+      }
+      if (!sawToolResult && isClaudeSuccessfulCompactStdoutEntry(entry)) {
+        if (typeof entry.parentUuid === "string" && state.compactCommandUuids.has(entry.parentUuid)) {
+          state.compactCommandUuids.delete(entry.parentUuid);
+          state.pendingToolIds.clear();
+          state.turnState = "idle";
+          state.lastTurnEnd = "completed";
+          state.lastTurnEndId = entry.id;
+          state.lastEntryWasRejectedToolResult = false;
+        }
         continue;
       }
       if (sawToolResult) {
@@ -237,6 +257,21 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
       } else if (subtype === "compact_boundary") {
         state.latestContextUsed = contextUsedAfterCompaction(state, entry);
         state.contextUsedEstimated = state.latestContextUsed !== undefined;
+      } else if (subtype === "local_command") {
+        if (isClaudeManualCompactCommandEntry(entry)) {
+          if (entry.uuid) state.compactCommandUuids.add(entry.uuid);
+        } else if (
+          isClaudeSuccessfulCompactStdoutEntry(entry) &&
+          typeof entry.parentUuid === "string" &&
+          state.compactCommandUuids.has(entry.parentUuid)
+        ) {
+          state.compactCommandUuids.delete(entry.parentUuid);
+          state.pendingToolIds.clear();
+          state.turnState = "idle";
+          state.lastTurnEnd = "completed";
+          state.lastTurnEndId = entry.id;
+          state.lastEntryWasRejectedToolResult = false;
+        }
       } else if (subtype === "api_error") {
         const isTransientRetry =
           entry.raw.isRetry === true ||

@@ -169,6 +169,7 @@ interface ClaudeSnapshotRevision {
   readonly chainIds: readonly string[];
   readonly chainGeneration: number;
   readonly trailingUnanswered: TrailingUnansweredUser | null;
+  readonly syntheticCompactUuids: ReadonlySet<string>;
 }
 
 export interface ClaudeIncrementalParserOptions extends ClaudeTranscriptParseOptions {
@@ -229,6 +230,7 @@ export function createClaudeIncrementalParser(
       const allNodesLength = allNodes.length;
       const chainGeneration = state.chainGeneration;
       const stateToken = state.stateToken;
+      const syntheticCompactUuids = new Set(state.transcript.syntheticCompactUuids);
       const trailingUnanswered = findTrailingUnansweredUser(branchSnapshot, observation.turnState);
       revisions.set(chainIds, {
         path,
@@ -236,6 +238,7 @@ export function createClaudeIncrementalParser(
         chainIds,
         chainGeneration,
         trailingUnanswered,
+        syntheticCompactUuids,
       });
       if (options?.unresolvedPlanFilesByChain && state.timeline.unresolvedPlanFiles?.size) {
         options.unresolvedPlanFilesByChain.set(chainIds, [...state.timeline.unresolvedPlanFiles.values()]);
@@ -264,7 +267,13 @@ export function createClaudeIncrementalParser(
           const earlier = revisions.get(previous.chainIds);
           if (!earlier) return previous.chainIds.every((id, index) => chainIds[index] === id);
           if (earlier.path !== path) return false;
-          if (chainIds.length >= earlier.chainIds.length) {
+          // Linking a missing manual compact logicalParentUuid is only trusted on an append-only file
+          // (never across a truncation/rewrite that introduces a new synthetic compact boundary link).
+          const hasNewSyntheticCompactLink =
+            earlier.stateToken !== stateToken &&
+            syntheticCompactUuids.size > 0 &&
+            [...syntheticCompactUuids].some((id) => !earlier.syntheticCompactUuids.has(id));
+          if (!hasNewSyntheticCompactLink && chainIds.length >= earlier.chainIds.length) {
             if (earlier.stateToken === stateToken && earlier.chainGeneration === chainGeneration) return true;
             if (earlier.chainIds.every((id, index) => chainIds[index] === id)) return true;
           }
