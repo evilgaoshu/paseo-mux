@@ -849,8 +849,10 @@ export interface HarnessAdapter {
   refreshQuota?(ctx?: QuotaRefreshContext): Promise<QuotaSnapshot>;
   /** Optional: minimum server-side cooldown between manual quota refreshes, in ms (defaults to 60s). */
   readonly quotaRefreshCooldownMs?: number;
-  /** Optional: short hint shown as `{ label: "Quota", value }` in `session.metrics` when `readQuota` returns null. */
+  /** Optional: short hint shown as `{ label: "Quota", value }` in `session.metrics` when no quota data is available. */
   readonly quotaEmptyHint?: string;
+  /** Optional: short hint shown as `{ label: "Refresh", value }` beneath active quota rows for manual-refresh harnesses. */
+  readonly quotaRefreshHint?: string;
   /** Optional: legacy single-harness quota refresh RPC name routed to this adapter for backwards compatibility. */
   readonly legacyQuotaRefreshRpc?: string;
   /** Optional: arguments that reopen `ref` in a fresh process (in-place restart, R35). Without it the harness can't be restarted from Paseo. */

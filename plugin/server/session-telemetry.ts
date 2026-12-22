@@ -128,7 +128,7 @@ export class SessionTelemetry {
         this.passiveMetricsBase = null;
         // A fetched snapshot is the freshest quota there is; later snapshot-driven rows start from it.
         if (explicitQuota) this.passiveQuota = { quota: explicitQuota, readAt: session.now() };
-        this.emitMetrics(baseMetrics, inlineQuota);
+        this.emitMetrics(baseMetrics, [...inlineQuota, ...this.refreshHintRows()]);
       } else if (explicitQuota === null && this.quotaError) {
         this.passiveMetricsBase = null;
         this.emitMetrics(baseMetrics, this.fallbackQuotaRows());
@@ -151,11 +151,17 @@ export class SessionTelemetry {
     return this.session.adapter.quotaEmptyHint ? [{ label: "Quota", value: this.session.adapter.quotaEmptyHint }] : [];
   }
 
+  private refreshHintRows(): ProviderMetric[] {
+    return this.session.adapter.quotaRefreshHint
+      ? [{ label: "Refresh", value: this.session.adapter.quotaRefreshHint }]
+      : [];
+  }
+
   /** Rows for the last passive read, re-formatted now so expired windows drop out; none before the first read. */
   private passiveQuotaRows(): ProviderMetric[] {
     if (!this.passiveQuota) return [];
     const rows = formatQuotaMetrics(this.passiveQuota.quota);
-    return rows.length > 0 ? rows : this.fallbackQuotaRows();
+    return rows.length > 0 ? [...rows, ...this.refreshHintRows()] : this.fallbackQuotaRows();
   }
 
   private emitMetrics(baseMetrics: ProviderMetric[], quotaRows: ProviderMetric[]): void {

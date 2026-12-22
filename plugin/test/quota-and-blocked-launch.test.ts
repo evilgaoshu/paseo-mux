@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const execFileAsync = promisify(execFile);
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
 import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/guarded-write.js";
 import {
   agyQuotaCachePath,
@@ -796,6 +797,88 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
         expect(last?.metrics.some((m) => m.label === "Weekly limit")).toBe(true);
         expect(last?.metrics.some((m) => m.label === "5h limit")).toBe(true);
         expect(last?.metrics.some((m) => m.label === "Quota")).toBe(false);
+        expect(last?.metrics.some((m) => m.label === "Refresh")).toBe(false);
+      });
+    } finally {
+      session.close();
+    }
+  });
+
+  it("keeps quotaRefreshHint beneath active quota rows for manual-refresh harnesses on both passive cache reads and explicit refreshes", async () => {
+    const now = Date.now();
+    let cached: { fiveHour?: { usedPercent: number; resetsAt?: number } } | null = {
+      fiveHour: { usedPercent: 0 },
+    };
+    const adapter = {
+      ...makeFakeAdapter(),
+      readQuota: async () => cached,
+      quotaEmptyHint: "Run /refresh-quota",
+      quotaRefreshHint: "Run /refresh-quota",
+    };
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession(
+      "s-metrics-refresh-hint",
+      {
+        harness: adapter.id,
+        terminalId: "hc:t12",
+        agentName: "demo",
+        sessionRef: { kind: "id", value: "ref-refresh-hint" },
+        cwd: "/repo",
+        submittedMessages: {},
+      },
+      {
+        adapter,
+        listAgents: async () => [],
+        request: mockBackendRequest(async () => ({})),
+        subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        emit: (ev) => events.push(ev),
+        negotiatedCapabilities: ["session.metrics"],
+      },
+    );
+
+    try {
+      const snap = {
+        items: [],
+        timestamps: {},
+        chainHead: null,
+        chainIds: [],
+        turnState: "idle" as const,
+        model: "gemini-4-neon",
+        extendsPrevious: () => true,
+      };
+      session.state.snapshot = snap;
+      session.publishSnapshotTelemetry(snap);
+
+      // 1. Passive cached quota still displays the manual refresh hint beneath the window row.
+      await vi.waitFor(() => {
+        const last = events.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
+          metrics: Array<{ label: string; value: string }>;
+        } | undefined;
+        expect(last?.metrics).toContainEqual({ label: "5h limit", value: "100% left", tone: "ok" });
+        expect(last?.metrics).toContainEqual({ label: "Refresh", value: "Run /refresh-quota" });
+        expect(last?.metrics.some((m) => m.label === "Quota")).toBe(false);
+      });
+
+      // 2. Explicit push via refreshQuotaMetrics(snapshot) also keeps the Refresh row.
+      session.refreshQuotaMetrics(
+        { fiveHour: { usedPercent: 12, resetsAt: now + 3600_000 } },
+        { error: null },
+      );
+      const afterPush = events.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
+        metrics: Array<{ label: string; value: string }>;
+      };
+      expect(afterPush.metrics).toContainEqual({ label: "Refresh", value: "Run /refresh-quota" });
+      expect(afterPush.metrics.some((m) => m.label === "Quota")).toBe(false);
+
+      // 3. When cache becomes empty, falls back to Quota empty hint without a duplicate Refresh row.
+      cached = null;
+      session.refreshQuotaMetrics();
+      await vi.waitFor(() => {
+        const last = events.filter((e) => (e as { type: string }).type === "session.metrics").at(-1) as unknown as {
+          metrics: Array<{ label: string; value: string }>;
+        } | undefined;
+        expect(last?.metrics).toContainEqual({ label: "Quota", value: "Run /refresh-quota" });
+        expect(last?.metrics.some((m) => m.label === "Refresh")).toBe(false);
       });
     } finally {
       session.close();
@@ -1138,18 +1221,28 @@ describe("quota.ts & session.metrics 5h / weekly formatting", () => {
     }
   });
 
-  it("exposes optional quota capabilities on claude, codex, and agy adapters", () => {
+  it("exposes optional quota capabilities and per-harness hints on claude, codex, agy, and pi adapters", () => {
     const host = { home: dir, env: { XDG_STATE_HOME: join(dir, "state") } };
     expect(agyAdapter.quotaCache?.path(host)).toBe(agyQuotaCachePath(host));
     expect(typeof agyAdapter.refreshQuota).toBe("function");
     expect(agyAdapter.legacyQuotaRefreshRpc).toBe("mux.quota.refresh-agy");
     expect(agyAdapter.quotaRefreshCooldownMs).toBe(60_000);
+    expect(agyAdapter.quotaEmptyHint).toBe("Run /refresh-quota");
+    expect(agyAdapter.quotaRefreshHint).toBe("Run /refresh-quota");
 
     expect(claudeAdapter.quotaCache?.path(host)).toBe(claudeQuotaCachePath(host));
     expect(claudeAdapter.refreshQuota).toBeUndefined();
+    expect(claudeAdapter.quotaEmptyHint).toBe("Needs Hooks and a Pro/Max/Ultra plan");
+    expect(claudeAdapter.quotaRefreshHint).toBeUndefined();
 
     expect(typeof codexAdapter.readQuota).toBe("function");
     expect(codexAdapter.refreshQuota).toBeUndefined();
+    expect(codexAdapter.quotaEmptyHint).toBe("Run a turn (ChatGPT plan)");
+    expect(codexAdapter.quotaRefreshHint).toBeUndefined();
+
+    expect(piAdapter.readQuota).toBeUndefined();
+    expect(piAdapter.quotaEmptyHint).toBeUndefined();
+    expect(piAdapter.quotaRefreshHint).toBeUndefined();
   });
 
   it("mux.quota.refresh supports adapterId routing, per-adapter cooldown, in-flight dedup, adapter-scoped session notifications, and shared state with legacy alias", async () => {

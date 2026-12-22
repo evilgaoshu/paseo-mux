@@ -530,6 +530,7 @@ export const claudeAdapter: ClaudeAdapter = {
     read: readClaudeQuotaCache,
   },
   readQuota: ({ host }) => readClaudeQuotaCache(host),
+  quotaEmptyHint: "Needs Hooks and a Pro/Max/Ultra plan",
   ...createClaudeTuiDecisionSupport({
     hookDetailSource: claudeHookApprovalDetailSource,
     // Cards bind session/persistent actions 1:1 (`approvals-actions.ts`), so explicit targets may use them.
