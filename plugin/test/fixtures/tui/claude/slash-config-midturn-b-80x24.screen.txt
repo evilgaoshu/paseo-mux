@@ -1,0 +1,24 @@
+
+  streamed line 17 of the answer
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Settings  Status   Config   Usage   Stats
+
+  ⌕ Search settings…
+
+  ❯ Auto-compact                      on
+    Auto-compact window               auto (400k tokens) ›
+    Idle compaction                   on
+    Continue automatically at usage   on
+      limit
+    Switch models when a message is   Switch automatically ›
+      flagged
+    Show tips                         on
+    Reduce motion                     off
+    Thinking mode                     on
+    Session recap                     on
+    Rewind code (checkpoints)         on
+    Dynamic workflows                 on
+    Ultracode keyword trigger         on
+    ↓ 30 more
+
+  ↓ to navigate · ↑ to switch tabs · esc to go back

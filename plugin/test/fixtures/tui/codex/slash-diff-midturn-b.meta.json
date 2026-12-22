@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-diff-midturn-b",
+  "description": "Codex /diff sidebar beside the same reply, later (turn running) (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-22T15:48:19.952Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "9e938c8f230c77591785bad0a0d48c66b8fda455792a3dd4da28f4926b607750"
+}

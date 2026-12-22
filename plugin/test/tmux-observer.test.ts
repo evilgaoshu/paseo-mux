@@ -190,9 +190,9 @@ describe("createPollObserver", () => {
 
   it("emits pane.updated (without faking working) when an idle tmux pane opens, closes, or fast-reopens a passive panel (#534)", async () => {
     const fixturesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
-    const idleScreen = await readFile(path.join(fixturesDir, "claude/idle.screen.txt"), "utf8");
-    const configOpen = await readFile(path.join(fixturesDir, "claude/slash-config-collapsed-80x24.screen.txt"), "utf8");
-    const configSearch = await readFile(path.join(fixturesDir, "claude/slash-config-search-80x24.screen.txt"), "utf8");
+    const idleScreen = await readFile(path.join(fixturesDir, "claude/panel-composer-80x24.screen.txt"), "utf8");
+    const configOpen = await readFile(path.join(fixturesDir, "claude/slash-config-idle-80x24.screen.txt"), "utf8");
+    const configSearch = await readFile(path.join(fixturesDir, "claude/slash-config-idle-search-80x24.screen.txt"), "utf8");
 
     const tracker = new TmuxStateTracker();
     const screens = [

@@ -388,32 +388,6 @@ describe("tmux passive terminal panel classification (#534)", () => {
     });
   });
 
-  it("keeps TmuxStateTracker idle when opening Claude /config and typing in its search box", async () => {
-    const tracker = new TmuxStateTracker();
-    const idle = await readFixture("claude/idle.screen.txt");
-    const configOpen = await readFixture("claude/slash-config-collapsed-80x24.screen.txt");
-    const configSearch = await readFixture("claude/slash-config-search-80x24.screen.txt");
-    const configNoResults = await readFixture("claude/slash-config-no-results-80x24.screen.txt");
-
-    const r0 = tracker.observe("tmux:%1", "claude", idle);
-    expect(r0.state.status).toBe("idle");
-
-    const r1 = tracker.observe("tmux:%1", "claude", configOpen);
-    expect(r1.state.status).toBe("idle");
-    expect(r1.statusChanged).toBe(false);
-    expect(r1.state.revision).toBeGreaterThan(r0.state.revision);
-
-    const r2 = tracker.observe("tmux:%1", "claude", configSearch);
-    expect(r2.state.status).toBe("idle");
-    expect(r2.statusChanged).toBe(false);
-    expect(r2.state.revision).toBeGreaterThan(r1.state.revision);
-
-    const r3 = tracker.observe("tmux:%1", "claude", configNoResults);
-    expect(r3.state.status).toBe("idle");
-    expect(r3.statusChanged).toBe(false);
-    expect(r3.state.revision).toBeGreaterThan(r2.state.revision);
-  });
-
   it("still lets real spinners, cancel footers, approvals, and unrecognised changing screens win", async () => {
     const insertAboveBottom = (screen: string, line: string, linesFromBottom = 1): string => {
       const lines = screen.split(/\r?\n/);

@@ -14,6 +14,7 @@ import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
 import { isLaunchSettled, nextLaunchSettle, type LaunchObservation, type LaunchSettle } from "./launch-settle.js";
+import { locatePanelChange, type PanelChange } from "./panel-change.js";
 
 const statusLog = createLogger("status");
 
@@ -216,7 +217,12 @@ export interface TmuxStatusClassification {
 export function classifyTmuxScreenStatus(
   kind: TmuxDetectedAgentKind | string,
   screenText: string,
-  options: { changedSinceLastSample?: boolean; probes?: AgentProbeTable } = {},
+  options: {
+    changedSinceLastSample?: boolean;
+    /** Where that change happened, when the caller kept the previous sample; omitted means inside the panel. */
+    panelChange?: PanelChange;
+    probes?: AgentProbeTable;
+  } = {},
 ): TmuxStatusClassification {
   const clean = stripAnsi(screenText);
   const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
@@ -255,7 +261,8 @@ export function classifyTmuxScreenStatus(
   ) {
     return { status: "working", rule: "working_indicator" };
   }
-  if (isModelPicker) {
+  const panelChange = options.changedSinceLastSample ? (options.panelChange ?? "inside") : "inside";
+  if (isModelPicker && panelChange !== "outside") {
     // Keep interactive `/model` / reasoning-effort pickers `idle_default` even across arrow-key redraws
     // (never claiming positive `idle_prompt`, and never flickering to `working` via `screen_changed`).
     return { status: "idle", rule: "idle_default" };
@@ -270,9 +277,10 @@ export function classifyTmuxScreenStatus(
     if (looksIdle) return { status: "idle", rule: "idle_prompt" };
     // Positively recognised passive terminal panels (e.g. `/config`, `/status`, `/resume`, `/usage`, `/effort`,
     // Pi `/model`) redraw on search typing, scrolling, and tab switches without being an agent turn; keep them
-    // `idle_default` (never positive `idle_prompt`) so Close panel is not refused as `working`.
+    // `idle_default` (never positive `idle_prompt`) so Close panel is not refused as `working`. A panel also hides
+    // the spinner of a running turn, so this needs a change proven to be inside the panel of an idle pane.
     const probes = options.probes ?? getDefaultAgentProbes();
-    if (probes.detectTerminalPanelMarker?.(kind, clean) === true) {
+    if (panelChange === "inside" && probes.detectTerminalPanelMarker?.(kind, clean) === true) {
       return { status: "idle", rule: "idle_default" };
     }
     return { status: "working", rule: "screen_changed" };
@@ -303,6 +311,10 @@ export interface TrackedPaneState {
   /** Monotonic counter incremented when `panelOpen` toggles, so fast close->reopen cycles notify poll observers. */
   panelChangeSeq: number;
   screenHash: string | null;
+  /** The last readable screen, kept to locate the next change; never logged or returned. */
+  screen: string | null;
+  /** A live `pane.read` toggled `panelOpen`, so the next sample re-evaluates it even on an unchanged screen. */
+  panelRecheck: boolean;
   stateChangeSeq: number;
   completionSeq: number | null;
   revision: number;
@@ -341,6 +353,8 @@ export class TmuxStateTracker {
       panelOpen: false,
       panelChangeSeq: 0,
       screenHash: null,
+      screen: null,
+      panelRecheck: false,
       stateChangeSeq: 0,
       completionSeq: null,
       revision: 1,
@@ -361,6 +375,8 @@ export class TmuxStateTracker {
       panelOpen: false,
       panelChangeSeq: existing?.panelChangeSeq ?? 0,
       screenHash: existing?.screenHash ?? null,
+      screen: existing?.screen ?? null,
+      panelRecheck: false,
       stateChangeSeq: (existing?.stateChangeSeq ?? 0) + 1,
       completionSeq: existing?.completionSeq ?? null,
       revision: (existing?.revision ?? 0) + 1,
@@ -404,9 +420,9 @@ export class TmuxStateTracker {
     if (nextPanelOpen !== existing.panelOpen) {
       existing.panelOpen = nextPanelOpen;
       existing.panelChangeSeq++;
-      // Clear cached hash so the next snapshot poll re-evaluates the screen even if a reopened panel
-      // renders identical bytes to the pre-close screen.
-      existing.screenHash = null;
+      // A reopened panel can render identical bytes to the pre-close screen. The sample itself is kept, so the
+      // next poll still sees whether the screen changed.
+      existing.panelRecheck = true;
     }
   }
 
@@ -450,15 +466,22 @@ export class TmuxStateTracker {
       screenRule = "no_agent";
       panelOpen = false;
     } else if (screenText !== null) {
+      // Only a pane that was idle can change inside its panel without that being a turn.
+      const panelChange = !changedSinceLastSample
+        ? undefined
+        : prev?.agent === agent && prev.screenStatus === "idle" && prev.screen !== null
+          ? locatePanelChange(prev.screen, screenText)
+          : "outside";
       const classified = classifyTmuxScreenStatus(agent, screenText, {
         changedSinceLastSample,
+        ...(panelChange ? { panelChange } : {}),
         probes,
       });
       screenStatus = classified.status;
       screenRule = classified.rule;
       if (screenStatus !== "idle") {
         panelOpen = false;
-      } else if (prev?.agent === agent && prev.screenHash !== null && !changedSinceLastSample) {
+      } else if (prev?.agent === agent && prev.screenHash !== null && !changedSinceLastSample && !prev.panelRecheck) {
         panelOpen = prev.panelOpen;
       } else {
         panelOpen = isRecognisedPassivePanel(agent, stripAnsi(screenText), probes);
@@ -567,6 +590,8 @@ export class TmuxStateTracker {
       panelOpen,
       panelChangeSeq,
       screenHash: screenHash ?? prev?.screenHash ?? null,
+      screen: screenText ?? prev?.screen ?? null,
+      panelRecheck: screenText === null && prev?.panelRecheck === true,
       stateChangeSeq,
       completionSeq,
       revision,
