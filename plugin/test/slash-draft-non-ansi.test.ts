@@ -128,12 +128,13 @@ function makeBackend(opts: {
   const agentInfo = makeAgentInfo(opts.harness, paneId);
   const calls: Array<{ method: string; params: unknown }> = [];
   let readCount = 0;
+  let submitted = false;
 
   const request = mockBackendRequest(async (method, params) => {
     calls.push({ method, params });
     if (method === "pane.read") {
       readCount += 1;
-      const text = readCount === 1 ? opts.preScreen : (opts.postScreen ?? opts.preScreen);
+      const text = submitted || readCount === 1 ? opts.preScreen : (opts.postScreen ?? opts.preScreen);
       return { type: "pane_read", read: { pane_id: paneId, text } };
     }
     if (method === "agent.get") {
@@ -154,6 +155,7 @@ function makeBackend(opts: {
       return { type: "agent_prompted", agent: agentInfo };
     }
     if (method === "pane.guarded_send_keys") {
+      submitted = true;
       return { type: "ok", mode: "best-effort" };
     }
     return { type: "ok" };
