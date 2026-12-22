@@ -522,6 +522,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
 
     // herdr-core adds the turn only now, when the shell exits: that is not another finished turn.
     store.clearTerminal("hc:t6");
+    expect(await observe()).toEqual(["idle", false]);
     t6Status = { app: "claude-code", state: "idle" };
     turn = 6;
     expect(await observe()).toEqual(["idle", false]);
