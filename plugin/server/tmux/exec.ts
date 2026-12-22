@@ -1,8 +1,6 @@
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 
-const execFileAsync = promisify(execFile);
 const DEFAULT_TMUX_TIMEOUT_MS = 5000;
 /** Message of tmux's `BackendError("aborted", ...)`, passed to the shared `raceAbort`. */
 export const TMUX_ABORT_MESSAGE = "tmux request aborted";
@@ -11,7 +9,7 @@ export const TMUX_FIELD_SEP = "\t";
 
 export type TmuxExecFn = (
   args: readonly string[],
-  options?: { signal?: AbortSignal; timeoutMs?: number },
+  options?: { stdin?: string; signal?: AbortSignal; timeoutMs?: number },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 function abortErrorForSignal(signal: AbortSignal | undefined): BackendError {
@@ -37,22 +35,46 @@ export function createTmuxExec({
     abortError ? abortError(TMUX_ABORT_MESSAGE, signal) : abortErrorForSignal(signal);
   const baseExec: TmuxExecFn =
     execTmux ??
-    (async (args, execOpts) => {
+    ((args, execOpts) => {
       if (execOpts?.signal?.aborted) {
-        throw toAbortError(execOpts.signal);
+        return Promise.reject(toAbortError(execOpts.signal));
       }
-      try {
-        const { stdout, stderr } = await execFileAsync(tmuxBin, [...args], {
-          encoding: "utf8",
-          timeout: execOpts?.timeoutMs ?? DEFAULT_TMUX_TIMEOUT_MS,
-          signal: execOpts?.signal,
-          maxBuffer: 4 * 1024 * 1024,
-        });
-        return { stdout: stdout ?? "", stderr: stderr ?? "" };
-      } catch (error) {
-        if (isAbortError(error)) throw toAbortError(execOpts?.signal);
-        throw error;
-      }
+      return new Promise((resolvePromise, reject) => {
+        if (execOpts?.signal?.aborted) {
+          reject(toAbortError(execOpts.signal));
+          return;
+        }
+        const child = execFile(
+          tmuxBin,
+          [...args],
+          {
+            encoding: "utf8",
+            timeout: execOpts?.timeoutMs ?? DEFAULT_TMUX_TIMEOUT_MS,
+            signal: execOpts?.signal,
+            maxBuffer: 4 * 1024 * 1024,
+          },
+          (error, stdout, stderr) => {
+            if (error) {
+              if (isAbortError(error)) {
+                reject(toAbortError(execOpts?.signal));
+                return;
+              }
+              const enriched = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
+              if (enriched.stdout === undefined) enriched.stdout = stdout ?? "";
+              if (enriched.stderr === undefined) enriched.stderr = stderr ?? "";
+              reject(enriched);
+              return;
+            }
+            resolvePromise({ stdout: stdout ?? "", stderr: stderr ?? "" });
+          },
+        );
+        child.stdin?.on("error", () => {});
+        if (execOpts?.stdin !== undefined) {
+          child.stdin?.end(execOpts.stdin, "utf8");
+        } else {
+          child.stdin?.end();
+        }
+      });
     });
   return (args, execOpts) => {
     const signal = effectiveSignal(execOpts?.signal);
